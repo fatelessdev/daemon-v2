@@ -14,12 +14,13 @@ import { getFactoryHome } from '@factory/runtime/cli';
 import { fetch } from '@factory/utils/api/fetch';
 import { getFactoryDirName } from '@factory/utils/environment';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { SlashCommand, CommandContext, CommandResult } from '@/commands/types';
+import { getMachineDaemonVersionLabel } from '@/components/droids-view/utils';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getI18n } from '@/i18n';
 import { getTuiModelConfig } from '@/models/config';
 import { PaneKind } from '@/panes/enums';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { getSessionService } from '@/services/SessionService';
 import { calculateSessionMetrics } from '@/utils/messageUtils';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
@@ -41,6 +42,8 @@ interface StatusPaneData {
    * off.
    */
   remoteMachine?: string;
+  /** The daemon version label of `remoteMachine`, once known. */
+  remoteMachineVersion?: string;
   /** The template `remoteMachine` was made from, for a template computer. */
   remoteTemplate?: string;
   workingDirectory: string;
@@ -130,7 +133,7 @@ function buildStatusLines(data: StatusPaneData): string[] {
       : []),
     ...(data.remoteMachine
       ? [
-          `   • ${t('common:statusCommand.machineLabel')}         ${sanitizeTerminalDisplayText(data.remoteMachine, { stripSgr: true })}`,
+          `   • ${t('common:statusCommand.machineLabel')}         ${sanitizeTerminalDisplayText(data.remoteMachine, { stripSgr: true })}${data.remoteMachineVersion ? ` ${data.remoteMachineVersion}` : ''}`,
         ]
       : []),
     ...(data.remoteTemplate
@@ -235,16 +238,15 @@ async function refreshStatusPane({
       : fetchBackendHealth({ premHost, globalHost });
 
     let devMetrics: StatusPaneData['devMetrics'];
-    if (
+    const messageEvents =
       process.env.FACTORY_ENV !== 'production' &&
       data.sessionId &&
       !data.remoteMachine
-    ) {
+        ? getCommandSession(context).getMessageEvents()
+        : undefined;
+    if (messageEvents) {
       try {
-        devMetrics =
-          calculateSessionMetrics(
-            await getSessionService().getAllMessageEvents()
-          ) ?? undefined;
+        devMetrics = calculateSessionMetrics(await messageEvents) ?? undefined;
       } catch (error) {
         logException(error, 'Failed to calculate development metrics');
       }
@@ -296,18 +298,17 @@ export const statusCommand: SlashCommand = {
       const version = process.env.CLI_VERSION || 'unknown';
 
       // Get session info
-      const sessionService = getSessionService();
-      const currentSessionId = sessionService.getCurrentSessionId();
-      const parentSessionId = sessionService.getParentSessionId(
+      const session = getCommandSession(context);
+      const currentSessionId = session.sessionId;
+      const parentSessionId = getSessionService().getParentSessionId(
         currentSessionId || undefined
       );
 
       const remote = context.remoteDroid;
-      const workingDirectory = remote
-        ? sanitizeTerminalDisplayText(formatStatusValue(remote.cwd), {
-            stripSgr: true,
-          })
-        : getAgentWorkingDirectory();
+      const workingDirectory = sanitizeTerminalDisplayText(
+        formatStatusValue(remote ? remote.cwd : session.getCwd()),
+        { stripSgr: true }
+      );
 
       // Get IDE integration status
       const ideConnected = !!process.env.FACTORY_VSCODE_MCP_PORT;
@@ -346,12 +347,12 @@ export const statusCommand: SlashCommand = {
 
       // Show the user's choice ("Auto Model"), not the routed concrete pick.
       const modelName = getTuiModelConfig(
-        sessionService.getDisplayModel()
+        session.getDisplayModelId()
       ).displayName;
 
       // Get current mode
-      const isAGI = sessionService.isMissionMode();
-      const currentMode = sessionService.getCurrentAutonomyMode();
+      const isAGI = session.isMissionMode();
+      const currentMode = session.getAutonomyMode();
       const modeDisplay = isAGI
         ? t('common:statusCommand.missionPreview')
         : currentMode === AutonomyMode.Spec
@@ -370,6 +371,9 @@ export const statusCommand: SlashCommand = {
         sessionId: currentSessionId,
         parentSessionId,
         remoteMachine: remote?.computerName,
+        remoteMachineVersion: getMachineDaemonVersionLabel(
+          remote?.daemonVersion
+        ),
         remoteTemplate: remote?.templateName,
         workingDirectory,
         ideStatus,

@@ -2,11 +2,12 @@
  * Mission Control worker/validator model selector wrapper.
  */
 
-import { Box } from 'ink';
+import { Box, Text } from 'ink';
 import { useCallback, useState } from 'react';
 
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 
+import { MC_COLORS } from '@/components/mission-control/constants';
 import { MissionModelTarget } from '@/components/mission-control/enums';
 import type { MissionModelSelectorViewProps } from '@/components/mission-control/types';
 import { ModelSelector } from '@/components/ModelSelector';
@@ -15,6 +16,7 @@ import { useMissionDefaultModelSettings } from '@/hooks/useMissionDefaultModelSe
 import { useSessionSettings } from '@/hooks/useSessionSettings';
 import { getTuiModelConfig } from '@/models/config';
 import { resolveIfFactoryRouterOrFallback } from '@/models/factoryRouterAvailability';
+import { getSettingsUpdateErrorMessage } from '@/services/daemon/daemonErrorMessages';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { resolveMissionSettingsSnapshot } from '@/services/mission/missionSettingsSnapshot';
 import { getSessionService } from '@/services/SessionService';
@@ -32,6 +34,7 @@ export function MissionModelSelectorView({
 
   const [step, setStep] = useState<SelectorStep>('model');
   const [pendingModel, setPendingModel] = useState<string | null>(null);
+  const [saveError, setSaveError] = useState<string>();
   const missionDefaults = useMissionDefaultModelSettings();
 
   const effectiveMissionSettings = resolveMissionSettingsSnapshot(
@@ -85,19 +88,26 @@ export function MissionModelSelectorView({
         return;
       }
 
-      await getTuiDaemonAdapter().updateSessionSettings({
-        sessionId: activeSessionId,
-        missionSettings:
-          target === MissionModelTarget.Validation
-            ? {
-                validationWorkerModel: model,
-                validationWorkerReasoningEffort: effort,
-              }
-            : {
-                workerModel: model,
-                workerReasoningEffort: effort,
-              },
-      });
+      setSaveError(undefined);
+      try {
+        await getTuiDaemonAdapter().updateSessionSettings({
+          sessionId: activeSessionId,
+          missionSettings:
+            target === MissionModelTarget.Validation
+              ? {
+                  validationWorkerModel: model,
+                  validationWorkerReasoningEffort: effort,
+                }
+              : {
+                  workerModel: model,
+                  workerReasoningEffort: effort,
+                },
+        });
+      } catch (error) {
+        // The picker stays open so the user can read why and choose again.
+        setSaveError(getSettingsUpdateErrorMessage(error));
+        return;
+      }
       onDone();
     },
     [onDone, target]
@@ -143,19 +153,21 @@ export function MissionModelSelectorView({
   if (step === 'reasoning' && pendingModel) {
     const modelConfig = getTuiModelConfig(pendingModel);
     return (
-      <Box>
+      <Box flexDirection="column">
         <ReasoningEffortSelector
           currentEffort={currentReasoningEffort}
           supportedEfforts={modelConfig.supportedReasoningEfforts}
+          disabledEfforts={modelConfig.disabledReasoningEfforts}
           onSelect={handleReasoningSelect}
           onCancel={handleReasoningCancel}
         />
+        {saveError && <Text color={MC_COLORS.fail}>{saveError}</Text>}
       </Box>
     );
   }
 
   return (
-    <Box>
+    <Box flexDirection="column">
       <ModelSelector
         currentModel={currentModel}
         currentReasoningEffort={currentReasoningEffort}
@@ -165,6 +177,7 @@ export function MissionModelSelectorView({
         onCancel={onCancel ?? (() => {})}
         hideTabs
       />
+      {saveError && <Text color={MC_COLORS.fail}>{saveError}</Text>}
     </Box>
   );
 }

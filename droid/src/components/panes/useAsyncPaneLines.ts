@@ -7,8 +7,8 @@ import { PaneContentReportContext } from '@/panes/PaneContentReportContext';
 import type { DependencyList } from 'react';
 
 /**
- * Shared loading→content effect for the read-only info panes (`ContextPane`,
- * `StatsPane`). Opens on the fixed-size `initialLines`, and when `enabled` runs
+ * Shared loading→content effect for the read-only info panes (`StatsPane`,
+ * `ExperimentsPane`). Opens on the fixed-size `initialLines`, and when `enabled` runs
  * `loadLines` and swaps in its result — or logs via `logException` and shows
  * `errorLines` on failure. Every state write is guarded by a cancelled flag so a
  * pane that closes before the async work settles never sets state after unmount.

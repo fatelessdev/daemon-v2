@@ -23,6 +23,32 @@ export class DiagnosticCommandError extends Data.TaggedError(
   readonly killed: boolean;
 }> {}
 
+/** Reading the on-disk copy of a bundled binary failed. */
+export class BundledBinaryInspectError extends Data.TaggedError(
+  'BundledBinaryInspectError'
+)<{ readonly cause: unknown }> {}
+
+/** A native library on disk that could not be loaded. */
+export class NativeLibraryLoadError extends Data.TaggedError(
+  'NativeLibraryLoadError'
+)<{ readonly cause: unknown }> {}
+
+/** The nearest existing folder of a path does not allow this user to create files in it. */
+export class DirectoryNotWritable extends Data.TaggedError(
+  'DirectoryNotWritable'
+)<{ readonly cause: unknown }> {}
+
+/** A git command that did not run or did not exit 0; `command` is its subcommand. */
+export class GitCommandError extends Data.TaggedError('GitCommandError')<{
+  readonly command: string;
+  readonly cause: unknown;
+}> {}
+
+/** A bundled binary on disk that did not work; `reason` is a short fact safe to show. */
+export class BundledBinaryBroken extends Data.TaggedError(
+  'BundledBinaryBroken'
+)<{ readonly reason: string }> {}
+
 export class DnsLookupError extends Data.TaggedError('DnsLookupError')<{
   readonly host: string;
   readonly cause: unknown;
@@ -46,6 +72,16 @@ export class LoopbackError extends Data.TaggedError('LoopbackError')<{
 export class FileReadError extends Data.TaggedError('FileReadError')<{
   readonly path: string;
   /** The errno code, e.g. `ENOENT`. */
+  readonly code?: string;
+  readonly cause: unknown;
+}> {}
+
+/** A PATH candidate could not be inspected for a reason other than absence. */
+export class ExecutableLookupError extends Data.TaggedError(
+  'ExecutableLookupError'
+)<{
+  readonly path: string;
+  /** The errno code, e.g. `EIO`. */
   readonly code?: string;
   readonly cause: unknown;
 }> {}

@@ -209,7 +209,9 @@ class ImageStorageService {
     if (!mimeType) return null;
     const parts = mimeType.split('/');
     if (parts.length !== 2) return null;
-    return parts[1].toLowerCase();
+    // Structured-syntax suffixes name the encoding, not the format:
+    // image/svg+xml is an .svg file.
+    return parts[1].toLowerCase().split('+')[0];
   }
 
   /**

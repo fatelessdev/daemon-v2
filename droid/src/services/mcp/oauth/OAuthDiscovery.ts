@@ -1,17 +1,26 @@
-import {
-  discoverOAuthProtectedResourceMetadata,
-  discoverAuthorizationServerMetadata,
-} from '@modelcontextprotocol/sdk/client/auth.js';
+import { discoverOAuthProtectedResourceMetadata } from '@modelcontextprotocol/sdk/client/auth.js';
 
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import {
+  fetchFeatureFlags,
+  getFlag,
+  waitForFeatureFlagsRefresh,
+} from '@factory/runtime/feature-flags';
+import {
+  authorizationServerIssuerMatches,
+  determineScopes,
+  discoverAuthorizationServerMetadataWithIssuerParameter,
+  parseAuthorizationChallenge,
+  resourceMetadataDiscoveryOptions,
+} from '@factory/utils/mcp-oauth';
 
-import type {
-  OAuthAuthorizationChallenge,
-  OAuthDiscoveryResult,
-} from '@/services/mcp/oauth/types';
+import { McpOAuthGuidanceError } from '@/services/mcp/oauth/core/errors';
+import type { OAuthDiscoveryResult } from '@/services/mcp/oauth/types';
 import { getUrlOrigin } from '@/services/mcp/oauth/url';
 
+import type { McpOAuthAuthorizationChallenge } from '@factory/common/mcp-oauth';
 import type {
   OAuthProtectedResourceMetadata,
   AuthorizationServerMetadata,
@@ -24,44 +33,56 @@ import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
  */
 export class OAuthDiscovery {
   /**
-   * Parses the Bearer challenge fields used by MCP OAuth discovery and retries.
+   * Reads the opt-in `mcp_oauth_iss_validation_enabled` gate after joining
+   * the flag fetch in flight, so a one-shot sign-in that starts on a cold
+   * cache still sees a gate the operator turned on. A failed fetch falls back
+   * to the cached value, so a blocked flag request cannot turn the checks off.
    */
-  static parseAuthorizationChallenge(
-    headerValue: string | null
-  ): OAuthAuthorizationChallenge | undefined {
-    if (!headerValue?.toLowerCase().startsWith('bearer')) {
-      return undefined;
-    }
-
-    const params = new Map<string, string>();
-    for (const match of headerValue.matchAll(/([a-zA-Z_]+)="([^"]*)"/g)) {
-      params.set(match[1], match[2]);
-    }
-
-    return {
-      resourceMetadataUrl: params.get('resource_metadata'),
-      scope: params.get('scope'),
-      error: params.get('error'),
-    };
+  static async isIssuerValidationEnabled(): Promise<boolean> {
+    await fetchFeatureFlags()
+      .then(() => waitForFeatureFlagsRefresh())
+      .catch((error: unknown) => {
+        logWarn(
+          'Failed to refresh feature flags before MCP OAuth issuer validation',
+          { cause: error }
+        );
+      });
+    return getFlag(FactoryFeatureFlags.McpOAuthIssValidationEnabled);
   }
 
-  // Some authorization servers (e.g. Vercel) host their metadata on a
-  // sub-origin while keeping the canonical issuer on the parent domain, so
-  // RFC 8414 §3.3's strict equality check rejects them. Log the divergence
-  // and trust metadata.issuer for downstream credential keying so those
-  // servers remain connectable.
-  private static validateAuthorizationServerIssuer(
+  // The direct fallback dials a URL it built from the server URL, so it
+  // passes a URL; an issuer from protected resource metadata is a string.
+  private static async validateAuthorizationServerIssuer(
+    serverUrl: string,
     authorizationServerUrl: string | URL,
     metadata: AuthorizationServerMetadata | undefined
-  ): void {
+  ): Promise<void> {
     if (
-      metadata?.issuer &&
-      new URL(metadata.issuer).href !== new URL(authorizationServerUrl).href
+      metadata === undefined ||
+      authorizationServerIssuerMatches(authorizationServerUrl, metadata)
     ) {
-      logWarn('OAuth authorization server issuer differs from discovery URL', {
-        url: getUrlOrigin(authorizationServerUrl.toString()),
-      });
+      return;
     }
+    const url = getUrlOrigin(serverUrl);
+    const baseUrl = getUrlOrigin(authorizationServerUrl.toString());
+    if (!(await this.isIssuerValidationEnabled())) {
+      logWarn('OAuth authorization server issuer differs from discovery URL', {
+        url: baseUrl,
+      });
+      return;
+    }
+    throw new McpOAuthGuidanceError(
+      'OAuth authorization server metadata names a different issuer',
+      {
+        name: url,
+        url,
+        baseUrl,
+        reason: 'authorization_server_issuer_mismatch',
+        errorMessage:
+          `The authorization server metadata fetched from ${baseUrl} names a different issuer (${getUrlOrigin(metadata.issuer)}). ` +
+          'Sign-in stopped before any authorization request, to prevent a mix-up attack. Contact the MCP server operator.',
+      }
+    );
   }
 
   private static async discoverDirectFallback(
@@ -71,11 +92,16 @@ export class OAuthDiscovery {
   ): Promise<OAuthDiscoveryResult> {
     const baseUrl = new URL('/', serverUrl);
     try {
-      const authServerMetadata = await discoverAuthorizationServerMetadata(
+      const authServerMetadata =
+        await discoverAuthorizationServerMetadataWithIssuerParameter(
+          baseUrl,
+          fetchFn
+        );
+      await this.validateAuthorizationServerIssuer(
+        serverUrl,
         baseUrl,
-        { fetchFn }
+        authServerMetadata
       );
-      this.validateAuthorizationServerIssuer(baseUrl, authServerMetadata);
 
       if (!authServerMetadata) {
         logInfo('OAuth not advertised by MCP server', {
@@ -94,7 +120,7 @@ export class OAuthDiscovery {
         requiresAuth: true,
         resourceMetadata,
         authServerMetadata,
-        scopes: this.determineScopes(resourceMetadata, authServerMetadata),
+        scopes: determineScopes(resourceMetadata, authServerMetadata),
       };
     } catch (error) {
       if (error instanceof MetaError) {
@@ -109,34 +135,10 @@ export class OAuthDiscovery {
     }
   }
 
-  private static resourceMetadataDiscoveryOptions(
-    serverUrl: string,
-    challenge?: OAuthAuthorizationChallenge
-  ): { resourceMetadataUrl: URL } | undefined {
-    if (!challenge?.resourceMetadataUrl) {
-      return undefined;
-    }
-
-    if (!URL.canParse(challenge.resourceMetadataUrl)) {
-      return undefined;
-    }
-    const resourceMetadataUrl = new URL(challenge.resourceMetadataUrl);
-
-    if (
-      resourceMetadataUrl.origin !== new URL(serverUrl).origin ||
-      (resourceMetadataUrl.protocol !== 'https:' &&
-        resourceMetadataUrl.protocol !== 'http:')
-    ) {
-      return undefined;
-    }
-
-    return { resourceMetadataUrl };
-  }
-
   private static async probeResourceMetadataChallenge(
     serverUrl: string,
     fetchFn?: FetchLike
-  ): Promise<OAuthAuthorizationChallenge | undefined> {
+  ): Promise<McpOAuthAuthorizationChallenge | undefined> {
     try {
       const response = await (fetchFn ?? globalThis.fetch)(serverUrl, {
         redirect: 'manual',
@@ -149,7 +151,7 @@ export class OAuthDiscovery {
         if (response.status !== 401 && response.status !== 403) {
           return undefined;
         }
-        return this.parseAuthorizationChallenge(
+        return parseAuthorizationChallenge(
           response.headers.get('www-authenticate')
         );
       } finally {
@@ -166,35 +168,6 @@ export class OAuthDiscovery {
   }
 
   /**
-   * Determines appropriate scopes from server metadata
-   */
-  private static determineScopes(
-    resourceMetadata?: OAuthProtectedResourceMetadata,
-    authServerMetadata?: AuthorizationServerMetadata,
-    challenge?: OAuthAuthorizationChallenge
-  ): string[] | undefined {
-    if (challenge?.scope) {
-      return challenge.scope.split(/\s+/).filter(Boolean);
-    }
-
-    // Resource metadata takes precedence
-    if (resourceMetadata?.scopes_supported?.length) {
-      return resourceMetadata.scopes_supported;
-    }
-
-    // Then check authorization server metadata
-    if (authServerMetadata?.scopes_supported?.length) {
-      return authServerMetadata.scopes_supported;
-    }
-
-    // No scopes advertised anywhere: per RFC 6749 §3.3, omit scope from the
-    // authorization request so the server applies its own defaults. Inventing
-    // scopes here gets rejected outright by servers like Statsig
-    // (invalid_scope).
-    return undefined;
-  }
-
-  /**
    * Check if a server requires OAuth and get its metadata.
    */
   static async discoverOAuthSupport(
@@ -203,14 +176,14 @@ export class OAuthDiscovery {
       challenge,
       fetchFn,
     }: {
-      challenge?: OAuthAuthorizationChallenge;
+      challenge?: McpOAuthAuthorizationChallenge;
       fetchFn?: FetchLike;
     } = {}
   ): Promise<OAuthDiscoveryResult> {
     let resourceMetadata: OAuthProtectedResourceMetadata | undefined;
     let authServerMetadata: AuthorizationServerMetadata | undefined;
     let effectiveChallenge = challenge;
-    let resourceMetadataOptions = this.resourceMetadataDiscoveryOptions(
+    let resourceMetadataOptions = resourceMetadataDiscoveryOptions(
       serverUrl,
       effectiveChallenge
     );
@@ -227,7 +200,7 @@ export class OAuthDiscovery {
           scope: challenge?.scope ?? probedChallenge.scope,
           error: challenge?.error ?? probedChallenge.error,
         };
-        resourceMetadataOptions = this.resourceMetadataDiscoveryOptions(
+        resourceMetadataOptions = resourceMetadataDiscoveryOptions(
           serverUrl,
           effectiveChallenge
         );
@@ -246,11 +219,13 @@ export class OAuthDiscovery {
       if (resourceMetadata?.authorization_servers?.length) {
         const authServerUrl = resourceMetadata.authorization_servers[0];
         try {
-          authServerMetadata = await discoverAuthorizationServerMetadata(
-            authServerUrl,
-            { fetchFn }
-          );
-          this.validateAuthorizationServerIssuer(
+          authServerMetadata =
+            await discoverAuthorizationServerMetadataWithIssuerParameter(
+              authServerUrl,
+              fetchFn
+            );
+          await this.validateAuthorizationServerIssuer(
+            serverUrl,
             authServerUrl,
             authServerMetadata
           );
@@ -280,7 +255,7 @@ export class OAuthDiscovery {
           requiresAuth: true,
           resourceMetadata,
           authServerMetadata,
-          scopes: this.determineScopes(
+          scopes: determineScopes(
             resourceMetadata,
             authServerMetadata,
             effectiveChallenge
@@ -298,7 +273,7 @@ export class OAuthDiscovery {
       }
       return {
         ...fallback,
-        scopes: this.determineScopes(
+        scopes: determineScopes(
           fallback.resourceMetadata,
           fallback.authServerMetadata,
           effectiveChallenge
@@ -324,7 +299,7 @@ export class OAuthDiscovery {
       }
       return {
         ...fallback,
-        scopes: this.determineScopes(
+        scopes: determineScopes(
           fallback.resourceMetadata,
           fallback.authServerMetadata,
           effectiveChallenge

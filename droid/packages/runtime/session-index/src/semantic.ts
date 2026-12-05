@@ -10,6 +10,8 @@ import {
   semanticSpanSnippet,
 } from '@factory/utils/session-search';
 
+import { getFlag } from '../../feature-flags/src';
+import { sessionFilePathsForProjectKey } from '../../session-paths/src';
 import {
   FOREIGN_SPACE_SQL,
   SCORABLE_VECTOR_SQL,
@@ -31,8 +33,6 @@ import {
   embeddingSpaceOf,
   warnForeignEmbeddingSpace,
 } from './vectors';
-import { getFlag } from '../../feature-flags/src';
-import { sessionFilePathsForProjectKey } from '../../session-paths/src';
 
 import type {
   Int8Rows,

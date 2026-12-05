@@ -1,15 +1,15 @@
 import z from 'zod';
 
 import {
-  DaemonTerminalMethod,
-  DaemonTerminalEvent,
-  CreateTerminalError,
-} from './enums';
-import {
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseSuccessSchema,
   JsonRpcBaseResponseFailureSchema,
 } from '../../shared';
+import {
+  DaemonTerminalMethod,
+  DaemonTerminalEvent,
+  CreateTerminalError,
+} from './enums';
 
 // Terminal request params schemas
 export const CreateTerminalRequestParamsSchema = z.object({

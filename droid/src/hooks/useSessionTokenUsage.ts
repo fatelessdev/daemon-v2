@@ -2,8 +2,8 @@
  * Hook to read token usage from the daemon's SessionStateManager (SSM).
  *
  * Uses useSyncExternalStore to efficiently subscribe to token usage changes
- * for a specific session. Returns the latest provider-reported token count
- * used by threshold compaction (input + output + cache read).
+ * for a specific session. Returns the latest main-conversation call's token
+ * count (input + output + cache read).
  *
  * @param sessionId - Session to read token usage from (null if no active session)
  * @returns Last-call compaction token count, or null if no data is available
@@ -55,8 +55,8 @@ function createGetSnapshot(sessionId: string | null) {
 }
 
 /**
- * Hook that reads last-call threshold-compaction token usage from the active
- * session's SSM using useSyncExternalStore.
+ * Hook that reads the latest main-conversation call's token usage from the
+ * active session's SSM using useSyncExternalStore.
  *
  * Returns null if:
  * - No sessionId provided
@@ -76,6 +76,44 @@ export function useSessionTokenUsage(sessionId: string | null): number | null {
     [sessionId]
   );
   const getSnapshot = useMemo(() => createGetSnapshot(sessionId), [sessionId]);
+
+  return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+}
+
+/**
+ * Share of the context window the session's last call filled (0-1), or null
+ * before any call. Meters fall back to it when the last call's token counts
+ * are hidden from the viewer and read as zero.
+ */
+export function useSessionContextUsageRatio(
+  sessionId: string | null
+): number | null {
+  const subscribe = useMemo(
+    () =>
+      createSessionStoreSubscribe(sessionId, [
+        SessionStateEvent.SessionRegistered,
+        SessionStateEvent.SessionMetadataUpdated,
+      ]),
+    [sessionId]
+  );
+  const getSnapshot = useMemo(
+    () => (): number | null => {
+      if (!sessionId) return null;
+      const store = getTuiDaemonAdapter()
+        .getSessionStateManager()
+        .getSessionManager(sessionId)
+        ?.getStore();
+      const storeRatio = store?.getContextUsageRatio?.() ?? null;
+      if (storeRatio !== null || store?.getLastCallTokenUsage?.()) {
+        return storeRatio;
+      }
+      const sessionService = getSessionService();
+      return sessionService.getCurrentSessionId() === sessionId
+        ? (sessionService.getContextUsageRatio() ?? null)
+        : null;
+    },
+    [sessionId]
+  );
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

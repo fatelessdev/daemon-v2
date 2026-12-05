@@ -1,15 +1,25 @@
-import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
+import { isDeepStrictEqual } from 'node:util';
+
+import {
+  AgentTurnCompletionReason,
+  DroidIdleActivity,
+  DroidWorkingState,
+  InterruptReason,
+  type WorkingStateActivity,
+} from '@factory/droid-sdk-core/protocol/droid';
 import {
   MessageRole as SessionMessageRole,
   MessageVisibility,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  ToolExecutionMode,
+  type ClientRequestAttribution,
+} from '@factory/droid-sdk-core/protocol/shared';
 import { EnvironmentVariable } from '@factory/environment';
 import { logException, logWarn } from '@factory/logging';
 import { buildTaskCompletionTurnMessageId } from '@factory/utils/session';
 
 import { EndOfTurnContinuationAction } from '@/core/enums';
-import { takeLateToolCatalogWake } from '@/core/lateToolCatalogWake';
 import type { EndOfTurnContinuationResult } from '@/core/types';
 import { getEnv } from '@/environment';
 import {
@@ -34,33 +44,38 @@ import { getScriptRunsIfStarted } from '@/repl/ScriptRuns';
 import { getEffectiveToolExecutionMode } from '@/repl/settings';
 import { getAgentEnvironmentVariable } from '@/runtime/agent/AgentRuntimeScope';
 import type { AgentProcessHost } from '@/runtime/agent/types';
+import { isWorkstreamWakeDeadlineArmed } from '@/services/ambient/workstreamWakeGate';
 import {
+  buildBackgroundExecuteCompletionTurnId,
   buildBackgroundExecuteStillRunningReminder,
   describeBackgroundLifetime,
   formatWakeDuration,
+  getBackgroundExecuteKeepAliveDeadlineMs,
   getBackgroundExecuteKeepAliveMaxMs,
   getBackgroundExecuteReminderMs,
   getRunningOwedWakes,
+  buildTimeLimitHeldTurnReminder,
 } from '@/services/backgroundExecuteWakes';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import { getConversationStateManager } from '@/services/ConversationStateManager';
 import { queueSessionTurn } from '@/services/daemon/sessionTurnDelivery';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { OwedCompletionWakeState } from '@/services/enums';
-import { isTurnEndFinalSession } from '@/services/mission/sessionTags';
+import {
+  OwedCompletionReminderCause,
+  OwedCompletionWakeState,
+} from '@/services/enums';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { getBackgroundTaskCompletionInjector } from '@/services/task-invocations/BackgroundTaskCompletionInjector';
 import {
+  endTaskInvocation,
   getBackgroundTaskCompletionCandidatesForParent,
   isResumableTaskInvocationStatus,
-  reconcileTaskInvocationOutcome,
 } from '@/services/task-invocations/taskInvocationStore';
 import type { OwedCompletionWake } from '@/services/types';
 import { isPermissionDenialTurnReason } from '@/utils/agentTurnCompletion';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
 import { ShutdownSignal } from '@/utils/enums';
-import { persistSystem } from '@/utils/messages/persistSystem';
 import { getSignalExitCode } from '@/utils/shutdownCoordinator';
 import { generateUUID } from '@/utils/uuid';
 
@@ -209,6 +224,8 @@ function createBackgroundTaskOwedWorkSource(params: {
   sessionId: string;
   deliveredMessageIds: ReadonlySet<string>;
   idleTimeoutMs?: number;
+  /** Whether Fusion behavior applies to the session now. */
+  isFusionContext: () => boolean;
 }): OwedWorkSource {
   const idleTimeoutMs = params.idleTimeoutMs ?? BACKGROUND_TASK_IDLE_TIMEOUT_MS;
   return {
@@ -224,8 +241,10 @@ function createBackgroundTaskOwedWorkSource(params: {
       const activityTimeoutMs =
         getSettingsService().getSubagentInactivityTimeout();
       return owedBackgroundInvocations(params).map((invocation) => {
-        const liveness =
-          completionInjector.getBackgroundChildLiveness(invocation);
+        const liveness = completionInjector.getBackgroundChildLiveness(
+          invocation,
+          { countAwaitedResume: params.isFusionContext() }
+        );
         // A working child's progress is any notification from it that
         // isChildProgressNotification accepts, including the heartbeat a
         // quiet foreground command sends; the working state
@@ -262,9 +281,9 @@ function createBackgroundTaskOwedWorkSource(params: {
       );
       for (const invocation of unfinished) {
         try {
-          await reconcileTaskInvocationOutcome({
+          await endTaskInvocation({
             taskInvocationId: invocation.taskInvocationId,
-            completionReason: AgentTurnCompletionReason.ProcessExit,
+            completion: { reason: AgentTurnCompletionReason.ProcessExit },
           });
         } catch (error) {
           logException(
@@ -284,13 +303,17 @@ function createBackgroundTaskOwedWorkSource(params: {
  * exited command's completion is already on its way, so it always holds.
  * Each running command gets one reminder for its whole life. For an exec
  * root, a command's activity (log growth and, on Linux, file writes) is its
- * progress: only a quiet command is reminded, a turn ending after the
+ * progress: a quiet command is reminded, and a turn ending after that
  * reminder stops the wait for it once it has gone a reminder interval
- * without activity, and its keep-alive budget, measured from its start, caps
- * the wait.
+ * without activity. Its keep-alive budget, measured from its start, brings
+ * the reminder to a command still active when it runs out, and the turn end
+ * after that reminder releases it; a command reminded earlier was told the
+ * budget, so it ends the wait for that command outright.
  */
 function createBackgroundExecuteOwedWorkSource(params: {
   sessionId: string;
+  /** Whether Fusion behavior applies to the session now. */
+  isFusionContext: () => boolean;
   /**
    * Set for a held single turn: the command's activity is not progress and
    * nothing caps the hold, so the reminder comes a full interval after the
@@ -309,11 +332,15 @@ function createBackgroundExecuteOwedWorkSource(params: {
     backgroundProcessTracker
       .getOwedCompletionWakes(params.sessionId)
       .filter((wake) => !heldTurn?.isReleased(wake));
-  const deliverReminder =
+  const deliverReminder: (
+    text: string,
+    requestAttribution?: ClientRequestAttribution
+  ) => Promise<void> =
     heldTurn?.deliverReminder ??
-    (async (text: string) => {
+    (async (text, requestAttribution) => {
       await queueSessionTurn({
         client: getTuiDaemonAdapter(),
+        requestAttribution,
         sessionId: params.sessionId,
         messageId: `background-execute-reminder:${generateUUID()}`,
         text,
@@ -342,29 +369,50 @@ function createBackgroundExecuteOwedWorkSource(params: {
         : ''
     }`,
     list: () =>
-      owedWakes().map((wake) => ({
-        id: wake.toolUseId,
-        arriving: wake.state !== OwedCompletionWakeState.Running,
-        progressToken: heldTurn ? undefined : String(wake.lastActivityAtMs),
-        reminded: wake.reminded,
-        bounds:
-          wake.state === OwedCompletionWakeState.Running && !heldTurn
-            ? [
-                {
-                  type: OwedWorkBoundType.Deadline,
-                  atMs: wake.startedAtMs + getBackgroundExecuteKeepAliveMaxMs(),
-                  reason: OwedCompletionDrainAbandonReason.BackgroundExecuteCap,
-                },
-              ]
-            : [],
-      })),
+      owedWakes().map((wake) => {
+        const item = {
+          id: wake.toolUseId,
+          arriving: wake.state !== OwedCompletionWakeState.Running,
+          reminded: wake.remindedFor !== undefined,
+        };
+        if (heldTurn) {
+          return {
+            ...item,
+            releasedAtTurnEnd:
+              OwedCompletionDrainAbandonReason.EndedTurnAfterReminder,
+            bounds: [],
+          };
+        }
+        return {
+          ...item,
+          progressToken: String(wake.lastActivityAtMs),
+          remindByMs:
+            wake.remindedFor === undefined
+              ? getBackgroundExecuteKeepAliveDeadlineMs(wake)
+              : undefined,
+          releasedAtTurnEnd:
+            wake.remindedFor === OwedCompletionReminderCause.Budget
+              ? OwedCompletionDrainAbandonReason.BackgroundExecuteCap
+              : undefined,
+          bounds:
+            wake.remindedFor === OwedCompletionReminderCause.Quiet
+              ? [
+                  {
+                    type: OwedWorkBoundType.Deadline,
+                    atMs: getBackgroundExecuteKeepAliveDeadlineMs(wake),
+                    reason:
+                      OwedCompletionDrainAbandonReason.BackgroundExecuteCap,
+                  },
+                ]
+              : [],
+        };
+      }),
     reminder: {
       afterQuietMs: getBackgroundExecuteReminderMs(),
-      releasesAtTurnEnd: heldTurn !== undefined,
       // The 1s exit poll may not have seen a kill the model ran just before
-      // ending its turn.
-      refreshBeforeRelease: () =>
-        backgroundProcessTracker.detectRemindedOwedWakeExits(params.sessionId),
+      // ending its turn, or an exit just before the reminder came due.
+      refresh: (itemIds) =>
+        backgroundProcessTracker.detectOwedWakeExits(params.sessionId, itemIds),
       // Without open files to read, log growth is the only activity.
       ...(!heldTurn && canReadFilesOpenForWriting()
         ? {
@@ -378,19 +426,56 @@ function createBackgroundExecuteOwedWorkSource(params: {
       deliver: async (itemIds, nowMs) => {
         const wakes = runningWakes(itemIds);
         if (wakes.length === 0) return;
+        const scriptOnly =
+          getEffectiveToolExecutionMode() === ToolExecutionMode.ScriptOnly;
+        // A held turn waits past the budget, so it never spends one. For an
+        // exec root, a command past its budget gets a different reminder
+        // from one that is merely quiet, and both can come due in one step.
+        const causeOf = (
+          wake: OwedCompletionWake
+        ): OwedCompletionReminderCause =>
+          heldTurn
+            ? OwedCompletionReminderCause.HeldTurn
+            : nowMs >= getBackgroundExecuteKeepAliveDeadlineMs(wake)
+              ? OwedCompletionReminderCause.Budget
+              : OwedCompletionReminderCause.Quiet;
+        const groups = Object.values(OwedCompletionReminderCause)
+          .map(
+            (cause) =>
+              [cause, wakes.filter((wake) => causeOf(wake) === cause)] as const
+          )
+          .filter(([, group]) => group.length > 0);
+        // One decision turn must see every command marked reminded here.
+        // Separate turns could release the second group's commands when
+        // the first group's turn ends, before the model has seen them.
+        // The host can fold queued notices into one inference, and a held
+        // turn accepts just one reminder. Keep the batch intact; mixed
+        // producers must not inherit whichever caller happens to come first.
+        const requestAttribution = wakes[0]?.requestAttribution;
+        const sameProducer = wakes.every((wake) =>
+          isDeepStrictEqual(requestAttribution, wake.requestAttribution)
+        );
         await deliverReminder(
-          buildBackgroundExecuteStillRunningReminder({
-            runningWakes: wakes,
-            nowMs,
-            heldTurn: heldTurn !== undefined,
-            scriptOnly:
-              getEffectiveToolExecutionMode() === ToolExecutionMode.ScriptOnly,
-          })
+          groups
+            .map(([cause, group]) =>
+              buildBackgroundExecuteStillRunningReminder({
+                runningWakes: group,
+                nowMs,
+                cause,
+                scriptOnly,
+                fusionContext: params.isFusionContext(),
+              })
+            )
+            .join('\n'),
+          sameProducer ? requestAttribution : undefined
         );
-        backgroundProcessTracker.markOwedCompletionWakesReminded(
-          params.sessionId,
-          wakes.map((wake) => wake.toolUseId)
-        );
+        for (const [cause, group] of groups) {
+          backgroundProcessTracker.markOwedCompletionWakesReminded(
+            params.sessionId,
+            group.map((wake) => wake.toolUseId),
+            cause
+          );
+        }
       },
     },
   };
@@ -408,31 +493,44 @@ const scriptRunsStoppedAtSessionClose = new Map<string, Set<string>>();
  * the session, and persist one LLM-only notice naming them. The notice is
  * their terminal publication, so recovery does not announce them again. An
  * exec process also names them in its exit notice.
+ *
+ * A `kill` also closes the Tasks those runs detached, for a session nothing
+ * reads after this turn. Either strength resolves with the outer Script
+ * calls it left `cancelled`, the ones its notice names.
  */
 export async function stopScriptRunsAtSessionClose(
-  sessionId: string
-): Promise<void> {
+  sessionId: string,
+  cancellation: 'interrupt' | 'kill'
+): Promise<string[]> {
   const scriptRuns = getScriptRunsIfStarted();
-  if (!scriptRuns || scriptRuns.runningScripts(sessionId).length === 0) return;
+  if (!scriptRuns || scriptRuns.runningScripts(sessionId).length === 0) {
+    return [];
+  }
+  let stoppedScriptCalls: string[] = [];
   try {
-    const stopped = await scriptRuns.interruptSession(sessionId);
+    // An automatic cleanup, not a stop of the agent: its runs take the
+    // ordinary cancellation receipt on purpose, and its notice is its own.
+    const stopped = await scriptRuns.interruptSession(
+      sessionId,
+      InterruptReason.User,
+      {
+        cancellation,
+        formatNotice: (states, _reason, carried) =>
+          getScriptRunsStoppedAtSessionCloseNoticeText(states, carried),
+      }
+    );
+    stoppedScriptCalls = stopped.map((state) => state.toolUseId);
     const reported = scriptRunsStoppedAtSessionClose.get(sessionId);
     for (const state of stopped) reported?.add(state.toolUseId);
-    await scriptRuns.publishInterruptNotice(
-      sessionId,
-      (text) =>
-        persistSystem(
-          (action) => getConversationStateManager().updateAction(action),
-          text,
-          MessageVisibility.LLMOnly
-        ),
-      getScriptRunsStoppedAtSessionCloseNoticeText
+    await scriptRuns.publishInterruptNotice(sessionId, (action) =>
+      getConversationStateManager().updateAction(action)
     );
   } catch (error) {
     logWarn('[Daemon] Failed to stop Script runs at session close', {
       cause: error,
     });
   }
+  return stoppedScriptCalls;
 }
 
 /**
@@ -474,7 +572,7 @@ function createScriptRunOwedWorkSource(params: {
         ],
       })),
     settleOnExit: async () => {
-      await stopScriptRunsAtSessionClose(params.sessionId);
+      await stopScriptRunsAtSessionClose(params.sessionId, 'interrupt');
       if (scriptRunsStoppedAtSessionClose.get(params.sessionId) === stopped) {
         scriptRunsStoppedAtSessionClose.delete(params.sessionId);
       }
@@ -483,31 +581,191 @@ function createScriptRunOwedWorkSource(params: {
 }
 
 /**
- * How much background work the session still has: background commands that
- * are running or whose completions are queued, Script runs still
- * evaluating, and background Task results still owed. The daemon lists it,
- * so a caller can tell an idle session that will wake on its own or still
- * runs something.
+ * The completion turn the session queued for an owed completion wake, if it
+ * queued one. The tracker owns the wake from its command's start until the
+ * delivery settles, after that turn's own Idle.
+ */
+function queuedWakeTurnId(wake: OwedCompletionWake): string | undefined {
+  return wake.state === OwedCompletionWakeState.Queued
+    ? buildBackgroundExecuteCompletionTurnId(wake.toolUseId)
+    : undefined;
+}
+
+/**
+ * How many of its Script runs the session is still owed, by the lifecycle's
+ * rule (`RunLifecycleCore.countOwedRuns`); `releases` accepts a completion
+ * turn the session queued for a run. A run an interrupt stopped owes none.
+ */
+function countOwedScriptRuns(
+  sessionId: string,
+  releases: (turnId: string) => boolean
+): number {
+  return getScriptRunsIfStarted()?.countOwedRuns(sessionId, releases) ?? 0;
+}
+
+/**
+ * Whether the session's direct Task children owe it a turn they will start
+ * on their own and it has not queued. A queued completion turn reports its
+ * own working states, and its delivery settles only after that turn's own
+ * Idle. A child waiting on a permission prompt is left out, like a
+ * background command past its keep-alive budget: an answer is a human's to
+ * give, so its wait must not keep the machine active. The result a Script
+ * that called Task still owes is that run's own ({@link countOwedScriptRuns}),
+ * which alone knows that a run an interrupt stopped owes none.
+ */
+function childrenOweTurn(sessionId: string): boolean {
+  const { running, completionOwed } =
+    getBackgroundTaskCompletionInjector().getChildActivity(sessionId);
+  return running || completionOwed;
+}
+
+/**
+ * For each background Task result the ledger names that the injector still
+ * owns, the completion turn the session queued for it, if it queued one.
+ * The injector owns a result from its Task's start until the delivery
+ * settles, after that turn's own Idle.
+ */
+function ownedTaskResultTurnIds(sessionId: string): Array<string | undefined> {
+  const completionInjector = getBackgroundTaskCompletionInjector();
+  return owedBackgroundInvocations({
+    sessionId,
+    deliveredMessageIds: new Set(),
+  }).map(({ taskInvocationId }) =>
+    completionInjector.isParentCompletionTurnQueued(taskInvocationId)
+      ? buildTaskCompletionTurnMessageId(taskInvocationId)
+      : undefined
+  );
+}
+
+/**
+ * The part of {@link isAwaitingBackgroundWork} the session started itself:
+ * - a background Execute whose completion wake is owed. It starts a turn only
+ *   within its keep-alive budget, as an exec root waits on it: while it runs
+ *   inside that budget or, once it exited inside it, until its completion
+ *   turn is queued. A dev server left running would otherwise keep its
+ *   session Waiting for good. A queued wake is left out: its turn is the
+ *   session's own and reports its own working states, and the wake stays
+ *   tracked until that turn's outcome is durable, after the turn's own Idle;
+ * - a Script run ({@link countOwedScriptRuns}) until its completion turn is
+ *   queued, for the same reason;
+ * - a Workstreams orchestrator's armed wake deadline for the agent messages
+ *   it deferred.
+ * A mission agent's hosted status reads it (`registerOwnBackgroundWorkSource`).
+ */
+export function isAwaitingOwnBackgroundWork(sessionId: string): boolean {
+  const nowMs = Date.now();
+  return (
+    backgroundProcessTracker
+      .getOwedCompletionWakes(sessionId)
+      .some(
+        (wake) =>
+          queuedWakeTurnId(wake) === undefined &&
+          (wake.exitedAtMs ?? nowMs) <
+            getBackgroundExecuteKeepAliveDeadlineMs(wake)
+      ) ||
+    countOwedScriptRuns(sessionId, () => true) > 0 ||
+    isWorkstreamWakeDeadlineArmed(sessionId)
+  );
+}
+
+/**
+ * Whether a background Execute, Task or Script completion is queued as a turn
+ * of the session. Each kind reads the queued turns
+ * {@link countOwedBackgroundWork} holds: a Task's are its owned ledger
+ * results, not its child's latest invocation, since a completion turn can
+ * resume that child before its own delivery settles.
+ */
+export function hasQueuedBackgroundCompletion(sessionId: string): boolean {
+  return (
+    backgroundProcessTracker
+      .getOwedCompletionWakes(sessionId)
+      .some((wake) => wake.state === OwedCompletionWakeState.Queued) ||
+    (getScriptRunsIfStarted()?.completionQueued(sessionId) ?? false) ||
+    ownedTaskResultTurnIds(sessionId).some((turnId) => turnId !== undefined)
+  );
+}
+
+/**
+ * The activity projection: whether some background work will start a turn of
+ * the session, its own ({@link isAwaitingOwnBackgroundWork}) or its direct
+ * Task children's ({@link childrenOweTurn}). Each Idle report and
+ * LoadSession result carries it as `activity: awaiting_background_work`,
+ * which drives the Waiting display, keep-awake, and the remote activity
+ * clock. Orthogonal to the working state: an Idle session can owe work. It
+ * reads no transcript or ledger, so the Idle's re-check can poll it.
+ */
+export function isAwaitingBackgroundWork(sessionId: string): boolean {
+  return isAwaitingOwnBackgroundWork(sessionId) || childrenOweTurn(sessionId);
+}
+
+/** The refinement reported beside `state`; see WorkingStateActivitySchema. */
+export function reportedActivity(
+  sessionId: string,
+  state: DroidWorkingState
+): WorkingStateActivity | undefined {
+  if (state === DroidWorkingState.Authenticating) return state;
+  return state === DroidWorkingState.Idle && isAwaitingBackgroundWork(sessionId)
+    ? DroidIdleActivity.AwaitingBackgroundWork
+    : undefined;
+}
+
+/**
+ * The count projection: how much background work the session's agent process
+ * still runs or owes it. Each Idle report and LoadSession result carries it
+ * as `backgroundWork`, and the daemon lists it, so ArchiveAgent and
+ * InterruptAgent can tell an idle agent that still runs something:
+ * - each owed completion wake, whatever its keep-alive budget, and each
+ *   background command without one;
+ * - each Script run still owed ({@link countOwedScriptRuns});
+ * - each background Task result still owed ({@link ownedTaskResultTurnIds}),
+ *   and at least 1 while the children owe a turn: that also covers children
+ *   the ledger does not name (one a Script launched, one a background Script
+ *   awaits). The Script's own result is its run's, counted above;
+ * - an armed Workstreams wake deadline.
+ * One event releases a completion wake, a Script run or a Task result: its
+ * completion turn's outcome on record. Queuing that turn releases nothing,
+ * since it can wait behind its durable-outcome lookup, a stop or a
+ * compaction while the session reads Idle. Its producer owns the completion
+ * until the delivery settles, after the turn's own Idle, and the turn writes
+ * its outcome before that Idle, so that Idle already counts without it. Only
+ * a queued turn can have run, so the transcript is read for no other: once
+ * for all the turns the session has queued, and not at all when it has none.
+ * It counts all the work {@link isAwaitingBackgroundWork} reads, so a Waiting
+ * session always counts at least 1.
  */
 export function countOwedBackgroundWork(sessionId: string): number {
   const owedWakes = backgroundProcessTracker.getOwedCompletionWakes(sessionId);
   const owedPids = new Set(owedWakes.map((wake) => wake.pid));
-  // A command launched without a completion wake never wakes the session,
-  // but it still runs for it.
   const unowedCommands = backgroundProcessTracker
     .getProcesses(sessionId)
-    .filter((tracked) => !owedPids.has(tracked.pid));
-  // A queued completion is a turn of the session's own, which its working
-  // state shows; once that turn ends, the wake is only waiting for release.
-  const pendingWakes = owedWakes.filter(
-    (wake) => wake.state !== OwedCompletionWakeState.Queued
+    .filter((tracked) => !owedPids.has(tracked.pid)).length;
+  const wakeTurnIds = owedWakes.map(queuedWakeTurnId);
+  const taskTurnIds = ownedTaskResultTurnIds(sessionId);
+  const queuedTurnIds = new Set(
+    [
+      ...wakeTurnIds,
+      ...taskTurnIds,
+      ...(getScriptRunsIfStarted()?.heldCompletionTurnIds(sessionId) ?? []),
+    ].flatMap((turnId) => turnId ?? [])
   );
+  const recordedTurnIds =
+    queuedTurnIds.size > 0
+      ? getSessionService().readAgentTurnOutcomeTurnIdsSync({
+          sessionId,
+          turnIds: queuedTurnIds,
+        })
+      : new Set<string>();
+  const owed = (turnId: string | undefined): boolean =>
+    turnId === undefined || !recordedTurnIds.has(turnId);
   return (
-    pendingWakes.length +
-    unowedCommands.length +
-    (getScriptRunsIfStarted()?.runningScripts(sessionId).length ?? 0) +
-    owedBackgroundInvocations({ sessionId, deliveredMessageIds: new Set() })
-      .length
+    wakeTurnIds.filter(owed).length +
+    unowedCommands +
+    countOwedScriptRuns(sessionId, (turnId) => recordedTurnIds.has(turnId)) +
+    Math.max(
+      taskTurnIds.filter(owed).length,
+      childrenOweTurn(sessionId) ? 1 : 0
+    ) +
+    (isWorkstreamWakeDeadlineArmed(sessionId) ? 1 : 0)
   );
 }
 
@@ -541,29 +799,70 @@ function boundRemainingMs(
 }
 
 /**
- * Time until a quiet item's reminder is due or, once a turn has ended after
- * that reminder, its release; Infinity for a reminded item no turn has ended
- * after yet.
+ * Time until an item's reminder is due (once it is quiet, or at its
+ * `remindByMs`) or, once a turn has ended after that reminder, its release
+ * for being quiet; Infinity for a reminded item no turn has ended after yet.
  */
-function quietDecisionRemainingMs(
+function decisionRemainingMs(
   reminder: OwedWorkReminder,
   item: OwedWorkItem,
   clock: OwedItemClock,
   nowMs: number
 ): number {
-  if (item.reminded === true && !clock.releaseWhenQuiet) {
-    return Number.POSITIVE_INFINITY;
+  const quietRemainingMs = reminder.afterQuietMs - (nowMs - clock.progressAtMs);
+  if (item.reminded === true) {
+    return clock.releaseWhenQuiet ? quietRemainingMs : Number.POSITIVE_INFINITY;
   }
-  return reminder.afterQuietMs - (nowMs - clock.progressAtMs);
+  return Math.min(
+    quietRemainingMs,
+    (item.remindByMs ?? Number.POSITIVE_INFINITY) - nowMs
+  );
+}
+
+/** What an evaluation at one instant does with an item it still holds. */
+type HeldItemVerdict =
+  | { abandon: OwedCompletionDrainAbandonReason; waitedMs?: number }
+  | { abandon?: undefined; remind: boolean; nextCheckInMs: number };
+
+function judgeHeldItem(
+  reminder: OwedWorkReminder | undefined,
+  item: OwedWorkItem,
+  clock: OwedItemClock,
+  nowMs: number
+): HeldItemVerdict {
+  const trippedBound = item.bounds.find(
+    (bound) => boundRemainingMs(bound, clock, nowMs) <= 0
+  );
+  if (trippedBound) {
+    return {
+      abandon: trippedBound.reason,
+      ...(trippedBound.type === OwedWorkBoundType.Inactivity
+        ? { waitedMs: nowMs - clock.progressAtMs }
+        : {}),
+    };
+  }
+  const decisionMs = reminder
+    ? decisionRemainingMs(reminder, item, clock, nowMs)
+    : Number.POSITIVE_INFINITY;
+  if (item.reminded === true && decisionMs <= 0) {
+    return { abandon: OwedCompletionDrainAbandonReason.EndedTurnAfterReminder };
+  }
+  return {
+    remind: decisionMs <= 0,
+    nextCheckInMs: Math.min(
+      decisionMs <= 0 ? Number.POSITIVE_INFINITY : decisionMs,
+      ...item.bounds.map((bound) => boundRemainingMs(bound, clock, nowMs))
+    ),
+  };
 }
 
 /**
  * Per-item clocks for owed work. Use it wherever a run decides how long to
  * hold for owed background work, so every holder shares one policy: each
  * item is bounded on its own clock, abandonment is per item, a kind's
- * reminder fires once per item after it goes quiet, and once a turn has
- * ended after that, the item is released when it is quiet again (or at that
- * turn end, for a reminder that releases there).
+ * reminder fires once per item after it goes quiet or at its `remindByMs`,
+ * and once a turn has ended after that, the item is released when it is
+ * quiet again (or at that turn end, for an item released there).
  */
 class OwedWorkTracker {
   private readonly clocks = new Map<string, OwedItemClock>();
@@ -579,64 +878,57 @@ class OwedWorkTracker {
    * turn rather than restart, because a busy parent can delay a delivery but
    * is no evidence that any other item made progress. Ending the turn with a
    * reminded item still running is the model leaving it to finish on its
-   * own: one that made no progress for its reminder's interval, or whose
-   * reminder releases at the turn end, is released now, and one still making
+   * own: one that made no progress for its reminder's interval, or that is
+   * released at the turn end, is released now, and one still making
    * progress is released once it is that quiet.
    */
   async noteTurnRan(
     startedAtMs: number,
     endedAtMs: number
   ): Promise<OwedWorkAbandonment[]> {
-    for (const clock of this.clocks.values()) {
-      clock.progressAtMs = Math.min(
-        endedAtMs,
-        clock.progressAtMs + (endedAtMs - startedAtMs)
-      );
-    }
+    this.pauseClocks(startedAtMs, endedAtMs);
     const abandonments: OwedWorkAbandonment[] = [];
     for (const source of this.sources) {
       const { reminder } = source;
       if (!reminder) continue;
-      reminder.refreshBeforeRelease();
       const reminded = () =>
-        source
-          .list(endedAtMs)
-          .filter(
-            (item) =>
-              item.reminded === true &&
-              !item.arriving &&
-              !this.clocks.get(this.clockKey(source.kind, item.id))?.abandoned
-          );
-      if (reminder.progressSampler && reminded().length > 0) {
-        await reminder.progressSampler.sample();
-      }
-      const itemIds: string[] = [];
-      for (const item of reminded()) {
-        const clock = this.observe(
-          this.clockKey(source.kind, item.id),
-          item,
-          endedAtMs
+        this.heldItems(source, endedAtMs).filter(
+          ({ item }) => item.reminded === true
         );
-        if (clock.abandoned) continue;
+      await this.probe(
+        reminder,
+        reminded().map(({ item }) => item.id)
+      );
+      const released = new Map<OwedCompletionDrainAbandonReason, string[]>();
+      for (const { item, clock } of reminded()) {
         if (
-          !reminder.releasesAtTurnEnd &&
+          item.releasedAtTurnEnd === undefined &&
           endedAtMs - clock.progressAtMs < reminder.afterQuietMs
         ) {
           clock.releaseWhenQuiet = true;
           continue;
         }
         clock.abandoned = true;
-        itemIds.push(item.id);
+        const reason =
+          item.releasedAtTurnEnd ??
+          OwedCompletionDrainAbandonReason.EndedTurnAfterReminder;
+        released.set(reason, [...(released.get(reason) ?? []), item.id]);
       }
-      if (itemIds.length > 0) {
-        abandonments.push({
-          kind: source.kind,
-          reason: OwedCompletionDrainAbandonReason.EndedTurnAfterReminder,
-          itemIds,
-        });
+      for (const [reason, itemIds] of released) {
+        abandonments.push({ kind: source.kind, reason, itemIds });
       }
     }
     return abandonments;
+  }
+
+  /** Item clocks do not run from `startedAtMs` to `endedAtMs`. */
+  pauseClocks(startedAtMs: number, endedAtMs: number): void {
+    for (const clock of this.clocks.values()) {
+      clock.progressAtMs = Math.min(
+        endedAtMs,
+        clock.progressAtMs + (endedAtMs - startedAtMs)
+      );
+    }
   }
 
   /** Abandon the current items of every kind a failed completion turn releases. */
@@ -661,33 +953,27 @@ class OwedWorkTracker {
   }
 
   /**
-   * Bring sampled progress up to date before an evaluation: start every due
-   * reading, and await a fresh one for a kind with an item whose reminder or
-   * release for being quiet is due, so neither acts on a stale reading.
+   * Decide at one instant. The items this evaluation acts on (abandons at a
+   * tripped bound, releases, or reminds about) are selected at `nowMs` and
+   * probed first, then everything is judged at that same `nowMs`, so no item
+   * is acted on unprobed: one whose completion turns out to be on its way
+   * holds instead.
    */
-  async refreshProgress(nowMs: number): Promise<void> {
+  async evaluate(nowMs: number): Promise<OwedWorkEvaluation> {
     for (const source of this.sources) {
       const { reminder } = source;
-      const sampler = reminder?.progressSampler;
-      if (!reminder || !sampler) continue;
-      sampler.sampleWhenDue();
-      const decisionDue = source.list(nowMs).some((item) => {
-        if (item.arriving) return false;
-        const clock = this.observe(
-          this.clockKey(source.kind, item.id),
-          item,
-          nowMs
-        );
-        return (
-          !clock.abandoned &&
-          quietDecisionRemainingMs(reminder, item, clock, nowMs) <= 0
-        );
-      });
-      if (decisionDue) await sampler.sample();
+      if (!reminder) continue;
+      reminder.progressSampler?.sampleWhenDue();
+      await this.probe(
+        reminder,
+        this.heldItems(source, nowMs)
+          .filter(({ item, clock }) => {
+            const verdict = judgeHeldItem(reminder, item, clock, nowMs);
+            return verdict.abandon !== undefined || verdict.remind;
+          })
+          .map(({ item }) => item.id)
+      );
     }
-  }
-
-  evaluate(nowMs: number): OwedWorkEvaluation {
     const abandonments: OwedWorkAbandonment[] = [];
     const seen = new Set<string>();
     let holding = false;
@@ -708,46 +994,25 @@ class OwedWorkTracker {
           holding = true;
           continue;
         }
-        const trippedBound = item.bounds.find(
-          (bound) => boundRemainingMs(bound, clock, nowMs) <= 0
-        );
-        const quietRemainingMs = source.reminder
-          ? quietDecisionRemainingMs(source.reminder, item, clock, nowMs)
-          : Number.POSITIVE_INFINITY;
-        const trippedReason =
-          trippedBound?.reason ??
-          (item.reminded === true && quietRemainingMs <= 0
-            ? OwedCompletionDrainAbandonReason.EndedTurnAfterReminder
-            : undefined);
-        if (trippedReason !== undefined) {
+        const verdict = judgeHeldItem(source.reminder, item, clock, nowMs);
+        if (verdict.abandon !== undefined) {
           clock.abandoned = true;
-          const waitedMs =
-            trippedBound?.type === OwedWorkBoundType.Inactivity
-              ? nowMs - clock.progressAtMs
-              : undefined;
-          const existing = tripped.get(trippedReason);
-          tripped.set(trippedReason, {
+          const existing = tripped.get(verdict.abandon);
+          tripped.set(verdict.abandon, {
             kind: source.kind,
-            reason: trippedReason,
+            reason: verdict.abandon,
             itemIds: [...(existing?.itemIds ?? []), item.id],
-            ...(waitedMs !== undefined
-              ? { waitedMs: Math.max(waitedMs, existing?.waitedMs ?? 0) }
+            ...(verdict.waitedMs !== undefined
+              ? {
+                  waitedMs: Math.max(verdict.waitedMs, existing?.waitedMs ?? 0),
+                }
               : {}),
           });
           continue;
         }
         holding = true;
-        for (const bound of item.bounds) {
-          nextCheckInMs = Math.min(
-            nextCheckInMs,
-            boundRemainingMs(bound, clock, nowMs)
-          );
-        }
-        if (quietRemainingMs <= 0) {
-          dueReminderIds.push(item.id);
-        } else {
-          nextCheckInMs = Math.min(nextCheckInMs, quietRemainingMs);
-        }
+        nextCheckInMs = Math.min(nextCheckInMs, verdict.nextCheckInMs);
+        if (verdict.remind) dueReminderIds.push(item.id);
       }
       abandonments.push(...tripped.values());
       if (dueReminderIds.length > 0) {
@@ -767,6 +1032,37 @@ class OwedWorkTracker {
 
   private clockKey(kind: OwedWorkKind, id: string): string {
     return `${kind}\0${id}`;
+  }
+
+  /** The source's items still held at `nowMs`: not arriving, not abandoned. */
+  private heldItems(
+    source: OwedWorkSource,
+    nowMs: number
+  ): Array<{ item: OwedWorkItem; clock: OwedItemClock }> {
+    const held: Array<{ item: OwedWorkItem; clock: OwedItemClock }> = [];
+    for (const item of source.list(nowMs)) {
+      if (item.arriving) continue;
+      const clock = this.observe(
+        this.clockKey(source.kind, item.id),
+        item,
+        nowMs
+      );
+      if (!clock.abandoned) held.push({ item, clock });
+    }
+    return held;
+  }
+
+  /**
+   * Probe these items' exits and await a fresh progress reading, so the
+   * decision about them acts on their current state.
+   */
+  private async probe(
+    reminder: OwedWorkReminder,
+    itemIds: readonly string[]
+  ): Promise<void> {
+    if (itemIds.length === 0) return;
+    reminder.refresh(itemIds);
+    await reminder.progressSampler?.sample();
   }
 
   private observe(
@@ -847,7 +1143,8 @@ function delay(ms: number): Promise<void> {
 
 /**
  * One step of an owed-work wait with no turn to run: report abandoned items,
- * deliver a due reminder, then wait until the next check. It waits even
+ * deliver a due reminder to the items still held after a fresh look at them,
+ * then wait until the next check. It waits even
  * right after a reminder, so a delivery that queued nothing cannot spin the
  * caller's loop. Returns false once nothing holds the wait.
  */
@@ -856,17 +1153,21 @@ async function stepIdleOwedWork(
   params: {
     pollIntervalMs: number;
     onAbandoned: (abandonment: OwedWorkAbandonment) => void;
+    hasPendingTurn: () => boolean;
     wait: (ms: number) => Promise<void>;
   }
 ): Promise<boolean> {
-  await tracker.refreshProgress(Date.now());
   const nowMs = Date.now();
-  const evaluation = tracker.evaluate(nowMs);
+  const evaluation = await tracker.evaluate(nowMs);
   for (const abandonment of evaluation.abandonments) {
     params.onAbandoned(abandonment);
   }
   if (!evaluation.holding) return false;
-  if (evaluation.dueReminder) {
+  // A turn that arrived while the evaluation awaited its probe runs before
+  // any reminder queued now, and its end would release the reminded items
+  // before the model has seen them; it runs first, and the reminder is
+  // decided again after it.
+  if (evaluation.dueReminder && !params.hasPendingTurn()) {
     const { source, itemIds } = evaluation.dueReminder;
     await source.reminder?.deliver(itemIds, nowMs);
   }
@@ -878,7 +1179,7 @@ async function stepIdleOwedWork(
 
 /**
  * Turn-end hold for a session whose host reads only its one turn (a Task
- * child or a Software Factory worker): ending it while a promised background
+ * child): ending it while a promised background
  * Execute still runs would hand the caller a result without the command's
  * outcome. The turn waits under the one-shot exec wait's tracker. Once a
  * command's completion turn is queued on the session it is folded into this
@@ -886,12 +1187,18 @@ async function stepIdleOwedWork(
  * end gets its one reminder inside the turn, whatever it did. Ending the turn
  * again while a reminded command still runs is the model choosing not to
  * wait, so that command no longer holds it; no keep-alive budget applies.
- * Cancellation releases the wait at once.
+ * Cancellation releases the wait at once. At the Task time limit
+ * (`getDeadlineAtMs`) the running commands are released and the turn resumes
+ * once, so the model reads the limit-reached reminder and reports before its
+ * caller stops it.
  */
 export function createSingleTurnOwedExecuteContinuation(params: {
   sessionId: string;
   cancelSignal: AbortSignal;
   pollIntervalMs?: number;
+  getDeadlineAtMs?: () => number | undefined;
+  /** Whether Fusion behavior applies to the session now. */
+  isFusionContext: () => boolean;
 }): () => Promise<EndOfTurnContinuationResult> {
   const pollIntervalMs = params.pollIntervalMs ?? OWED_WORK_POLL_INTERVAL_MS;
   // Folded and abandoned completions stay owed (a folded one until its turn
@@ -903,6 +1210,7 @@ export function createSingleTurnOwedExecuteContinuation(params: {
   let reminder: string | undefined;
   const source = createBackgroundExecuteOwedWorkSource({
     sessionId: params.sessionId,
+    isFusionContext: params.isFusionContext,
     heldTurn: {
       isReleased,
       deliverReminder: async (text) => {
@@ -921,8 +1229,35 @@ export function createSingleTurnOwedExecuteContinuation(params: {
   // One tracker per held turn, so reminder clocks and the reminder's release
   // carry across the continuations that resume the turn.
   let resumed: { tracker: OwedWorkTracker; atMs: number } | undefined;
+  let wokeForDeadlineAtMs: number | undefined;
+  /**
+   * Past the deadline, releases the running commands; returns the one wake
+   * text per deadline when any was released, else undefined.
+   */
+  const releaseAtDeadline = (
+    deadlineAtMs: number | undefined,
+    nowMs: number
+  ): string | undefined => {
+    if (deadlineAtMs === undefined || nowMs < deadlineAtMs) return undefined;
+    const running = getRunningOwedWakes(
+      backgroundProcessTracker
+        .getOwedCompletionWakes(params.sessionId)
+        .filter((wake) => !isReleased(wake))
+    );
+    if (running.length === 0) return undefined;
+    for (const wake of running) released.add(wake.toolUseId);
+    logWarn('[Daemon] Releasing held-turn commands at the Task time limit', {
+      sessionId: params.sessionId,
+      reason: 'task_time_limit',
+      count: running.length,
+    });
+    if (wokeForDeadlineAtMs === deadlineAtMs) return undefined;
+    wokeForDeadlineAtMs = deadlineAtMs;
+    return buildTimeLimitHeldTurnReminder({ runningWakes: running, nowMs });
+  };
   return async () => {
     const tracker = resumed?.tracker ?? new OwedWorkTracker([source]);
+    const deadlineAtMs = params.getDeadlineAtMs?.();
     if (resumed) {
       for (const abandonment of await tracker.noteTurnRan(
         resumed.atMs,
@@ -942,15 +1277,17 @@ export function createSingleTurnOwedExecuteContinuation(params: {
       params.sessionId,
       (wake) => !isReleased(wake)
     );
+    const queuedWakes = () =>
+      backgroundProcessTracker
+        .getOwedCompletionWakes(params.sessionId)
+        .filter(
+          (wake) =>
+            wake.state === OwedCompletionWakeState.Queued && !isReleased(wake)
+        );
     try {
       for (;;) {
         if (params.cancelSignal.aborted) return null;
-        const queued = backgroundProcessTracker
-          .getOwedCompletionWakes(params.sessionId)
-          .filter(
-            (wake) =>
-              wake.state === OwedCompletionWakeState.Queued && !isReleased(wake)
-          );
+        const queued = queuedWakes();
         if (queued.length > 0) {
           for (const wake of queued) released.add(wake.toolUseId);
           resumed = { tracker, atMs: Date.now() };
@@ -958,9 +1295,15 @@ export function createSingleTurnOwedExecuteContinuation(params: {
             action: EndOfTurnContinuationAction.ContinueWithQueuedMessages,
           };
         }
+        const deadlineWake = releaseAtDeadline(deadlineAtMs, Date.now());
+        if (deadlineWake !== undefined) {
+          resumed = { tracker, atMs: Date.now() };
+          return deadlineWake;
+        }
         const holding = await stepIdleOwedWork(tracker, {
           pollIntervalMs,
           onAbandoned: release,
+          hasPendingTurn: () => queuedWakes().length > 0,
           wait,
         });
         if (!holding) return null;
@@ -971,39 +1314,6 @@ export function createSingleTurnOwedExecuteContinuation(params: {
       }
     } finally {
       releaseHold();
-    }
-  };
-}
-
-/**
- * The step a runner takes the moment a physical turn's loop returns, however
- * it ended, and before anything that can wait: a spec handoff can run a whole
- * further session, completion persistence can retry, and the post-turn drain
- * and the terminal Idle come after. Where the host takes the turn's end as
- * final (`isTurnEndFinalSession`), a background Execute the hold released (or
- * that an error or cancellation left running, exited with its completion on
- * its way, or queued but not yet consumed) must not restart the settled
- * session later, after the host moved on, and neither may the idle wake the
- * loop armed for a tool catalog still settling. An ordinary session keeps
- * that continuation: its turn's end is not final. Decided from the turn's own
- * session at turn start, because a spec handoff can switch the SessionService
- * to a new session before the turn's end. A physical turn ends once, so later
- * calls are no-ops: a catch-all finally can settle setup and error exits
- * without settling twice or a later turn.
- */
-export function captureTurnEndFinality(sessionId: string): () => void {
-  const isFinal = isTurnEndFinalSession(
-    getSessionService().getCurrentSessionTags()
-  );
-  let settled = false;
-  return () => {
-    if (settled) return;
-    settled = true;
-    if (isFinal) {
-      backgroundProcessTracker.abandonOwedCompletionWakes(sessionId);
-      // A settlement in flight reads the arm before it queues, and a wake it
-      // already queued is refused at admission and dropped at turn start.
-      takeLateToolCatalogWake(sessionId);
     }
   };
 }
@@ -1058,9 +1368,22 @@ export async function drainOwedWork(deps: OwedWorkDrainDeps): Promise<void> {
       }
       continue;
     }
+    if (deps.isParentBusy?.()) {
+      // A parent busy outside a completion turn (e.g. awaiting a resumed
+      // child) can still be about to consume an owed completion, so a quiet
+      // owed item is not evidence that its completion can no longer arrive.
+      const startedAtMs = Date.now();
+      await waitUnlessAborted(
+        deps.turns.waitForPendingTurn(pollIntervalMs),
+        deps.abortSignal
+      );
+      tracker.pauseClocks(startedAtMs, Date.now());
+      continue;
+    }
     const holding = await stepIdleOwedWork(tracker, {
       pollIntervalMs,
       onAbandoned: deps.onAbandoned,
+      hasPendingTurn: () => deps.turns.hasPendingTurn(),
       // A queued reminder turn ends this wait at once.
       wait: (ms) =>
         waitUnlessAborted(deps.turns.waitForPendingTurn(ms), deps.abortSignal),

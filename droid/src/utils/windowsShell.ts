@@ -1,16 +1,22 @@
-import { execFile, spawnSync, type ExecFileOptions } from 'child_process';
+import { execFile, spawnSync } from 'child_process';
 import path from 'path';
 import { promisify } from 'util';
 
 import { logWarn } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
+import { UNKNOWN_START_TOKEN } from '@factory/runtime/host/constants';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
 
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import { WindowsFamilySweepOutcome } from '@/utils/enums';
 import { WindowsPowerShellNotFoundError } from '@/utils/errors';
-import type { WindowsProcessIdentity } from '@/utils/types';
+import {
+  readProcessTable,
+  startTokenAtMs,
+  terminateWindowsProcess,
+} from '@/utils/processTable';
+import type { OsProcessRow, WindowsProcessIdentity } from '@/utils/types';
 
-const WINDOWS_FORCE_KILL_TIMEOUT_MS = 5_000;
 const WINDOWS_TREE_KILL_TIMEOUT_MS = 2_000;
 const WINDOWS_POWERSHELL_PROBE_TIMEOUT_MS = 5_000;
 const execFileAsync = promisify(execFile);
@@ -234,34 +240,16 @@ export function resetWindowsPowerShellResolverForTests(): void {
   pendingWindowsPowerShellResolution = undefined;
 }
 
-/**
- * Runs `file` to completion and resolves with its exit code, or null when a
- * signal or the timeout ended it. Rejects only when it could not be spawned.
- */
-function runPowerShellForExitCode(
-  file: string,
-  args: string[],
-  options: ExecFileOptions
-): Promise<number | null> {
-  return new Promise((resolve, reject) => {
-    execFile(file, args, options, (error) => {
-      if (!error) resolve(0);
-      else if (typeof error.code === 'number') resolve(error.code);
-      else if (error.code === undefined || error.code === null) resolve(null);
-      else reject(error);
-    });
-  });
-}
-
 /** Upper bound on how long the sweep waits to confirm its targets are gone. */
 const WINDOWS_FAMILY_VERIFY_TIMEOUT_MS = 750;
+const WINDOWS_FAMILY_VERIFY_POLL_MS = 100;
 
 /**
  * Force-kills one live Windows process tree through the native taskkill path.
  *
  * This intentionally does not search for already-reparented orphans; callers
  * that need that stronger guarantee must fall back to
- * `forceKillWindowsProcessFamily`.
+ * `sweepWindowsProcessFamily`.
  */
 export function forceKillWindowsProcessTree(pid: number): boolean {
   if (process.platform !== 'win32') return false;
@@ -278,28 +266,125 @@ export function forceKillWindowsProcessTree(pid: number): boolean {
   return true;
 }
 
+/** A known start token strictly before another; unknown tokens order with nothing. */
+function startsBefore(left: string, right: string): boolean {
+  return (
+    left !== UNKNOWN_START_TOKEN &&
+    right !== UNKNOWN_START_TOKEN &&
+    left < right
+  );
+}
+
+/** A known start token at or after another; unknown tokens order with nothing. */
+function startsAtOrAfter(left: string, right: string): boolean {
+  return (
+    left !== UNKNOWN_START_TOKEN &&
+    right !== UNKNOWN_START_TOKEN &&
+    left >= right
+  );
+}
+
+/**
+ * The snapshot rows a sweep of `rootPid` targets.
+ *
+ * A live root's family follows parent links, which the table already cuts
+ * where a later holder of a PID would claim an earlier holder's children. An
+ * exited root's children still name it as creator, and only those created
+ * after the root started, before its exit, and before any replacement holder
+ * of its PID can have descended from it; without both bounds none is
+ * adopted. A snapshot with no row at `rootPid` still means the root is not
+ * running, whatever the caller claimed, and only the exited rule's caller
+ * bounds select; a present row under a caller that did not observe an exit
+ * is the root itself, terminated or live, so the live rule adopts its
+ * children, unless it was created after the caller already knew the root's
+ * PID. A kill-set PID with no row is never a target: there is nothing to pin
+ * its identity to. The sweep never targets its own process, which could not
+ * report the outcome.
+ */
+function selectWindowsFamily(
+  rows: readonly OsProcessRow[],
+  rootPid: number,
+  identity: WindowsProcessIdentity
+): OsProcessRow[] {
+  const killIds = new Set<number>();
+  const addTree = (parent: OsProcessRow): void => {
+    if (killIds.has(parent.pid) || parent.pid === process.pid) return;
+    killIds.add(parent.pid);
+    for (const child of rows) {
+      if (child.parentPid === parent.pid && child.pid !== parent.pid) {
+        addTree(child);
+      }
+    }
+  };
+  const root = rows.find((row) => row.pid === rootPid);
+  const replaced =
+    root !== undefined &&
+    identity.rootKnownAtMs !== undefined &&
+    startsAtOrAfter(
+      root.startToken,
+      startTokenAtMs(identity.rootKnownAtMs + 1)
+    );
+  if (!identity.rootExited && root !== undefined && !replaced) {
+    addTree(root);
+  } else if (
+    identity.startedAtMs !== undefined &&
+    identity.rootExitedAtMs !== undefined
+  ) {
+    // Reached with no row at `rootPid`, or with a row there that is a later
+    // holder of the PID (`rootExited` set, or created after `rootKnownAtMs`).
+    const startedAt = startTokenAtMs(identity.startedAtMs);
+    const exitedAt = startTokenAtMs(identity.rootExitedAtMs);
+    for (const child of rows) {
+      if (
+        child.creatorPid === rootPid &&
+        child.pid !== rootPid &&
+        startsAtOrAfter(child.startToken, startedAt) &&
+        startsBefore(child.startToken, exitedAt) &&
+        (root === undefined || startsBefore(child.startToken, root.startToken))
+      ) {
+        addTree(child);
+      }
+    }
+  }
+  return rows.filter((row) => killIds.has(row.pid));
+}
+
+async function readNonEmptyProcessTable(): Promise<OsProcessRow[]> {
+  // A machine always has processes: an empty read is a failed read, and
+  // treating it as "nothing to kill" would report success.
+  const rows = await readProcessTable({ memory: false });
+  if (rows.length === 0) {
+    throw new MetaError('Windows process table read back empty', {
+      reason: 'empty_table',
+    });
+  }
+  return rows;
+}
+
+const rowIdentity = (row: OsProcessRow): string =>
+  `${row.pid}:${row.startToken}`;
+
 /**
  * Force-kill a process and everything descended from it on Windows.
  *
  * `taskkill /T` walks the parent chain as it exists at kill time, so it misses
  * a grandchild whose intermediate parent already exited or was reparented -
  * which is the common shape for anything launched through a subagent or a
- * shell wrapper. With `rootExited`, the children still naming the exited PID
- * as their parent are adopted instead (see `WindowsProcessIdentity`). Nothing
- * is ever matched by command line: an identical command line is no evidence
- * of ownership, so a descendant whose intermediate parent was never recorded
- * by the caller is out of reach here (callers reap recorded descendants
- * through `ProcessTracker`).
+ * shell wrapper. The sweep instead reads the process table in-process,
+ * selects the family from parent links and creation order (with `rootExited`,
+ * the children still naming the exited PID as their creator are adopted; see
+ * `WindowsProcessIdentity`), and terminates each target through a handle
+ * whose creation time still matches the snapshot, so a reused PID is never
+ * touched. Nothing is ever matched by command line: an identical command line
+ * is no evidence of ownership, so a descendant whose intermediate parent was
+ * never recorded by the caller is out of reach here (callers reap recorded
+ * descendants through `ProcessTracker`).
  *
- * The script exits 0 when every targeted process is verified gone (a sweep
- * that targeted nothing included), 3 when a target is still alive after the
- * bounded wait, and 4 when the process table read back empty (a failed
- * query). Any other exit, a PowerShell failure, or a timeout is reported as a
- * failed inspection.
- *
- * PowerShell startup plus the CIM query take hundreds of milliseconds, so the
- * sweep never blocks the event loop: a blocked loop stalls the TUI and holds
- * a scheduled exit past its deadline.
+ * Resolves `Verified` when every target is gone from a re-read of the table
+ * (a sweep that targeted nothing included), `Survivors` when a target is
+ * still listed after the bounded wait, and `InspectionFailed` when the table
+ * could not be read, which is logged here. Survivors are reported by the
+ * caller that owns the cleanup.
  */
 export async function sweepWindowsProcessFamily(
   pid: number,
@@ -309,90 +394,29 @@ export async function sweepWindowsProcessFamily(
     return WindowsFamilySweepOutcome.InspectionFailed;
   }
 
-  let status: number | null;
   try {
-    status = await withWindowsPowerShellFallback((powershellExecutable) =>
-      runPowerShellForExitCode(
-        powershellExecutable,
-        [
-          '-NoProfile',
-          '-NonInteractive',
-          '-Command',
-          [
-            "$ErrorActionPreference = 'SilentlyContinue'",
-            '$targetPid = [int]$env:FACTORY_BACKGROUND_PID',
-            "$rootExited = $env:FACTORY_BACKGROUND_ROOT_EXITED -eq '1'",
-            // Without a proven exit time no child of an exited root is
-            // adopted: nothing then excludes a short-lived later holder's.
-            '$exitedAt = if ([string]::IsNullOrWhiteSpace($env:FACTORY_BACKGROUND_EXITED_AT)) { [datetime]::MinValue } else { [datetime]::Parse($env:FACTORY_BACKGROUND_EXITED_AT, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() }',
-            '$startedAt = if ([string]::IsNullOrWhiteSpace($env:FACTORY_BACKGROUND_STARTED_AT)) { [datetime]::MaxValue } else { [datetime]::Parse($env:FACTORY_BACKGROUND_STARTED_AT, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime() }',
-            '$processes = @(Get-CimInstance Win32_Process)',
-            // A machine always has processes, so an empty read is a failed
-            // query; treating it as "nothing to kill" would report success.
-            'if ($processes.Count -eq 0) { exit 4 }',
-            '$killIds = New-Object "System.Collections.Generic.HashSet[int]"',
-            // $pid is a read-only automatic variable in PowerShell; using it as a
-            // parameter name throws (silenced by SilentlyContinue) and the tree walk
-            // never runs, so the fallback would kill nothing yet still report success.
-            // Windows never reparents, so a live process can be named as parent
-            // by children of an earlier holder of its PID; a real child is
-            // never older than its parent.
-            'function Add-Tree([int]$procId) {',
-            '  if ($killIds.Add($procId)) {',
-            '    $parent = $script:processes | Where-Object { [int]$_.ProcessId -eq $procId } | Select-Object -First 1',
-            '    $script:processes | Where-Object { $_.ParentProcessId -eq $procId -and ($null -eq $parent -or $null -eq $parent.CreationDate -or ($null -ne $_.CreationDate -and $_.CreationDate -ge $parent.CreationDate)) } | ForEach-Object { Add-Tree ([int]$_.ProcessId) }',
-            '  }',
-            '}',
-            // Windows never reparents, so the exited root's children still name
-            // it as parent. A later holder of the PID can have children of its
-            // own; only those created after the root started, before its exit
-            // time, and before any replacement can have descended from it.
-            'if ($rootExited) {',
-            '  $replacement = $processes | Where-Object { [int]$_.ProcessId -eq $targetPid } | Select-Object -First 1',
-            '  $processes | Where-Object { [int]$_.ParentProcessId -eq $targetPid -and [int]$_.ProcessId -ne $targetPid -and $null -ne $_.CreationDate -and $_.CreationDate.ToUniversalTime() -ge $startedAt -and $_.CreationDate.ToUniversalTime() -lt $exitedAt -and ($null -eq $replacement -or ($null -ne $replacement.CreationDate -and $_.CreationDate -lt $replacement.CreationDate)) } | ForEach-Object { Add-Tree ([int]$_.ProcessId) }',
-            '} else { Add-Tree $targetPid }',
-            '$targets = @($processes | Where-Object { $killIds.Contains([int]$_.ProcessId) })',
-            '$killIds | ForEach-Object { Stop-Process -Id $_ -Force }',
-            // Stop-Process errors are silenced above, so a requested kill is
-            // only reported as done once each target's identity is gone.
-            '$survivors = @()',
-            'if ($targets.Count -gt 0) {',
-            `  $deadline = [DateTime]::UtcNow.AddMilliseconds(${WINDOWS_FAMILY_VERIFY_TIMEOUT_MS})`,
-            '  do {',
-            '    $liveById = @{}',
-            '    @(Get-CimInstance Win32_Process) | ForEach-Object { $liveById[[int]$_.ProcessId] = $_ }',
-            '    if ($liveById.Count -eq 0) { exit 4 }',
-            '    $survivors = @($targets | Where-Object { $live = $liveById[[int]$_.ProcessId]; $null -ne $live -and $live.CreationDate -eq $_.CreationDate })',
-            '    if ($survivors.Count -eq 0) { break }',
-            '    Start-Sleep -Milliseconds 100',
-            '  } while ([DateTime]::UtcNow -lt $deadline)',
-            '}',
-            'if ($survivors.Count -gt 0) { exit 3 }',
-            'exit 0',
-          ].join('; '),
-        ],
-        {
-          env: stripWholeProcessSandboxBridgeEnv({
-            ...process.env,
-            FACTORY_BACKGROUND_PID: String(pid),
-            FACTORY_BACKGROUND_ROOT_EXITED: identity.rootExited ? '1' : '',
-            FACTORY_BACKGROUND_EXITED_AT:
-              identity.rootExitedAtMs === undefined
-                ? ''
-                : new Date(identity.rootExitedAtMs).toISOString(),
-            FACTORY_BACKGROUND_STARTED_AT:
-              identity.startedAtMs === undefined
-                ? ''
-                : new Date(identity.startedAtMs).toISOString(),
-          }),
-          windowsHide: true,
-          timeout: WINDOWS_FORCE_KILL_TIMEOUT_MS,
-        }
-      )
+    const targets = selectWindowsFamily(
+      await readNonEmptyProcessTable(),
+      pid,
+      identity
     );
+    if (targets.length === 0) return WindowsFamilySweepOutcome.Verified;
+    await Promise.all(targets.map((row) => terminateWindowsProcess(row)));
+    const deadline = Date.now() + WINDOWS_FAMILY_VERIFY_TIMEOUT_MS;
+    for (;;) {
+      const live = new Set((await readNonEmptyProcessTable()).map(rowIdentity));
+      if (!targets.some((row) => live.has(rowIdentity(row)))) {
+        return WindowsFamilySweepOutcome.Verified;
+      }
+      if (Date.now() >= deadline) return WindowsFamilySweepOutcome.Survivors;
+      await new Promise((resolve) => {
+        setTimeout(resolve, WINDOWS_FAMILY_VERIFY_POLL_MS);
+      });
+    }
   } catch (error) {
-    // The thrown value carries unbounded PowerShell stderr, so only a bounded
-    // category of the failure is logged.
+    // Set only by this sweep and its reader, so its fields stay bounded.
+    const metadata = error instanceof MetaError ? error.metadata : undefined;
+    // The message is dropped so the record carries only bounded categories.
     logWarn('[windowsShell] Windows force-kill fallback threw', {
       pid,
       terminalId: identity.terminalId,
@@ -401,36 +425,40 @@ export async function sweepWindowsProcessFamily(
       reason: identity.reason,
       errnoCode: getErrorCode(error),
       errorName: error instanceof Error ? error.name : 'unknown',
+      failureReason:
+        typeof metadata?.reason === 'string' ? metadata.reason : undefined,
+      statusCode:
+        typeof metadata?.statusCode === 'string'
+          ? metadata.statusCode
+          : undefined,
     });
     return WindowsFamilySweepOutcome.InspectionFailed;
   }
-
-  if (status === 0) {
-    return WindowsFamilySweepOutcome.Verified;
-  }
-  logWarn('[windowsShell] Windows force-kill fallback exited unsuccessfully', {
-    pid,
-    terminalId: identity.terminalId,
-    toolId: identity.toolId,
-    sessionId: identity.sessionId,
-    reason: identity.reason,
-    exitCode: status ?? undefined,
-  });
-  return status === 3
-    ? WindowsFamilySweepOutcome.Survivors
-    : WindowsFamilySweepOutcome.InspectionFailed;
 }
 
 /**
- * `sweepWindowsProcessFamily` reduced to success: true only when every
- * targeted process is verified gone.
+ * Quote one argument the way the MSVC runtime (and Node's own Windows spawn)
+ * parses it back.
  */
-export async function forceKillWindowsProcessFamily(
-  pid: number,
-  identity: WindowsProcessIdentity = {}
-): Promise<boolean> {
-  return (
-    (await sweepWindowsProcessFamily(pid, identity)) ===
-    WindowsFamilySweepOutcome.Verified
-  );
+export function quoteWindowsArg(arg: string): string {
+  if (arg === '') return '""';
+  if (!/[\s"]/.test(arg)) return arg;
+  let quoted = '"';
+  let backslashes = 0;
+  for (const char of arg) {
+    if (char === '\\') {
+      backslashes++;
+      continue;
+    }
+    quoted +=
+      char === '"'
+        ? `${'\\'.repeat(backslashes * 2 + 1)}"`
+        : `${'\\'.repeat(backslashes)}${char}`;
+    backslashes = 0;
+  }
+  return `${quoted}${'\\'.repeat(backslashes * 2)}"`;
+}
+
+export function quoteWindowsCommandLine(argv: readonly string[]): string {
+  return argv.map(quoteWindowsArg).join(' ');
 }

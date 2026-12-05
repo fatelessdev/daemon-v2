@@ -1,3 +1,7 @@
+import { StreamingContentBlockType } from '@factory/droid-core/llms/client/enums';
+
+import type { StreamingContentBlock } from '@factory/droid-core/llms/client/types';
+
 const THINKING_TAG_REGEX = /<thinking>[\s\S]*?<\/thinking>/gi;
 
 /**
@@ -15,4 +19,25 @@ const THINKING_TAG_REGEX = /<thinking>[\s\S]*?<\/thinking>/gi;
  */
 export function getVisibleAssistantText(content: string): string {
   return content.replace(THINKING_TAG_REGEX, '').trim();
+}
+
+/**
+ * Everything a streamed turn showed the user: its visible text plus any
+ * progress updates, which arrive as thinking blocks but are written for the
+ * user rather than as reasoning.
+ */
+export function getVisibleAssistantOutput(result: {
+  content: string;
+  contentBlocks?: readonly StreamingContentBlock[];
+}): string {
+  const parts = [getVisibleAssistantText(result.content)];
+  for (const block of result.contentBlocks ?? []) {
+    if (
+      block.type === StreamingContentBlockType.Thinking &&
+      block.progressUpdate
+    ) {
+      parts.push(block.content.trim());
+    }
+  }
+  return parts.filter(Boolean).join('\n\n');
 }

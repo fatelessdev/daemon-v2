@@ -1,26 +1,21 @@
 import { z } from 'zod';
 
+import { FactoryDatasetRefSchema } from '@factory/common/api/datasets';
 import { EvaluationSkillsResponseSchema } from '@factory/common/api/v0/evaluations';
-import { ToolExecutionErrorType } from '@factory/common/session';
 import { fetch } from '@factory/droid-core/api/fetch';
-import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
-import { isFetchError, ToolAbortError } from '@factory/logging/errors';
+import { SandboxSideEffect } from '@factory/droid-core/tools/enums';
+import { HttpStatusCode, isFetchError } from '@factory/logging/errors';
 import { toError } from '@factory/utils/errors';
-import { parseEvaluationDatasetRef } from '@factory/utils/evaluations';
 
 import { getFactoryApiConfig } from '@/api/config';
-import { EvaluationToolError } from '@/tools/executors/client/evaluations/errors';
-import type {
-  CliClientSpecificToolDependencies,
-  CliClientToolDependencies,
-} from '@/tools/types';
+import { refusalOf } from '@/api/schemas';
+import { DroidCommandFailureCode } from '@/droid-commands/enums';
+import { DroidCommandError } from '@/droid-commands/errors';
+import type { DroidCommand } from '@/droid-commands/types';
 
 import type { EvaluationSkill } from '@factory/common/api/evaluations';
-import type { EvaluationDatasetRef } from '@factory/common/api/v0/evaluations';
-import type {
-  ClientToolExecutor,
-  DraftToolFeedback,
-} from '@factory/droid-core/tools/types';
+import type { FactoryApiConfig } from '@factory/droid-core/api/types';
+import type { DroidCliCommandInput } from '@factory/droid-core/tools/definitions/cli';
 
 const OUTPUT_MAX_BYTES = 64_000;
 
@@ -39,67 +34,85 @@ export function paginate<T>(
   };
 }
 
-export function requireDatasetRef(reference: string): EvaluationDatasetRef {
-  const ref = parseEvaluationDatasetRef(reference);
-  if (ref) return ref;
-  throw new EvaluationToolError({
-    llmError:
-      "Use a dataset version reference from ListDatasets: 'factory:<name>@<version>' for organization datasets, '<name>@<version>' or '<org>/<name>@<version>' for public datasets.",
-  });
+export function requireDatasetRef(dataset: string) {
+  const parsed = FactoryDatasetRefSchema.safeParse(dataset);
+  if (parsed.success) return parsed.data;
+  throw new DroidCommandError(
+    DroidCommandFailureCode.InvalidInput,
+    'Use a dataset name from evals datasets list, optionally followed by @<tag> or @sha256:<digest>.'
+  );
 }
 
-export function getHttpStatus(error: unknown): number | undefined {
-  return isFetchError(error) ? error.response.status : undefined;
+/** Names each dataset an evaluation call selects, with its task count. */
+export function describeEvaluationDatasets(
+  datasets: readonly { dataset: string; taskNames?: readonly string[] }[]
+): string {
+  return datasets
+    .map(
+      ({ dataset, taskNames }) =>
+        `${dataset} (${taskNames ? `${taskNames.length} tasks` : 'all tasks'})`
+    )
+    .join(', ');
 }
+
+/**
+ * A request that got no answer its command can use: the network failed or
+ * the body did not match the response schema. It never names the caller's
+ * input, and its cause stays out of the result like any response body.
+ */
+class UnusableResponseError extends Error {}
 
 export function isTransient(status: number | undefined): boolean {
   return status === undefined || status >= 500;
 }
 
-export function evaluationErrorMessage(error: unknown): string {
-  return error instanceof EvaluationToolError
-    ? error.llmError
-    : toError(error).message;
+/**
+ * A failed request as evaluationCommand words it: a refusal stays its
+ * FetchError, and anything else (the network, an unreadable body) is a
+ * request with no usable answer.
+ */
+export function asRequestFailure(error: unknown): Error {
+  if (isFetchError(error)) return error;
+  return new UnusableResponseError(toError(error).message, { cause: error });
 }
 
-const ApiRejectionSchema = z.union([
-  z.object({ detail: z.string() }),
-  z.object({ message: z.string() }),
-]);
-
-/** The API's own explanation of a rejected request, when it sent one. */
-export function getRejectionReason(error: unknown): string | undefined {
-  const body = isFetchError(error) ? error.metadata?.errorMessage : undefined;
-  if (typeof body !== 'string') return undefined;
-  try {
-    const parsed = ApiRejectionSchema.safeParse(JSON.parse(body));
-    if (!parsed.success) return undefined;
-    return 'detail' in parsed.data ? parsed.data.detail : parsed.data.message;
-  } catch {
-    return undefined;
-  }
-}
-
+/**
+ * A GET without `body` and a POST with it unless `method` says otherwise; a
+ * refusal throws its FetchError. A 204 parses as `{}`.
+ */
 export async function requestEvaluationsApi<T extends z.ZodTypeAny>(
   path: string,
   schema: T,
   signal: AbortSignal | undefined,
-  body?: unknown,
-  method: 'POST' | 'PUT' = 'POST'
+  {
+    body,
+    method = body === undefined ? 'GET' : 'POST',
+    config = getFactoryApiConfig(),
+  }: {
+    body?: unknown;
+    method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+    config?: FactoryApiConfig;
+  } = {}
 ): Promise<z.output<T>> {
-  const response = await fetch(
-    path,
-    body === undefined
-      ? { method: 'GET', signal }
-      : {
-          method,
-          signal,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        },
-    getFactoryApiConfig()
-  );
-  return schema.parse(await response.json());
+  try {
+    const response = await fetch(
+      path,
+      body === undefined
+        ? { method, signal }
+        : {
+            method,
+            signal,
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+          },
+      config
+    );
+    return schema.parse(
+      response.status === HttpStatusCode.NoContent ? {} : await response.json()
+    );
+  } catch (error) {
+    throw asRequestFailure(error);
+  }
 }
 
 /**
@@ -128,115 +141,127 @@ export async function resolveEvaluationSkills(
     );
     if (matches.length === 1) return matches[0];
     if (matches.length > 1)
-      throw new EvaluationToolError({
-        llmError: `Skill "${selector}" matches several organization skills; pass one ID instead: ${matches
+      throw new DroidCommandError(
+        DroidCommandFailureCode.InvalidInput,
+        `Skill "${selector}" matches several organization skills; pass one ID instead: ${matches
           .map((skill) => `${skill.id} (${skill.marketplace}/${skill.plugin})`)
-          .join(', ')}.`,
-      });
+          .join(', ')}.`
+      );
     const unavailable = catalog.unavailable.map((entry) => entry.marketplace);
-    throw new EvaluationToolError({
-      llmError: `Skill "${selector}" is not in the organization's skill marketplaces.${
+    throw new DroidCommandError(
+      DroidCommandFailureCode.InvalidInput,
+      `Skill "${selector}" is not in the organization's skill marketplaces.${
         unavailable.length
           ? ` These marketplaces could not be read: ${unavailable.join(', ')}.`
           : ''
-      }`,
-    });
+      }`
+    );
   });
 }
 
-/**
- * Owns what every evaluation tool shares: input defaults, cancellation,
- * the output byte cap, and HTTP failures that never read as empty results.
- * API response bodies are not surfaced unless a tool opts in via
- * EvaluationToolError.
- */
-export abstract class EvaluationToolExecutor<
-  TSchema extends z.ZodTypeAny,
-  TResult,
-> implements ClientToolExecutor<
-  CliClientSpecificToolDependencies,
-  TResult,
-  never,
-  z.input<TSchema>
-> {
-  protected abstract readonly inputSchema: TSchema;
-
+/** How a command's failed Factory API request reads. */
+interface EvaluationRequestWording {
   /** Completes "Failed to …", e.g. "list evaluation runs". */
-  protected abstract readonly action: string;
+  action: string;
+  /**
+   * Appended to a request that got no usable answer, so it is not mistaken
+   * for an empty result.
+   */
+  failureNote?: string;
+  /** Replaces the API's explanation of a refusal with this status. */
+  statusMessages?: Partial<Record<number, string>>;
+}
 
-  protected abstract readonly oversizeMessage: string;
-
-  /** Appended to generic failures so they are not mistaken for empty results. */
-  protected readonly failureNote: string = '';
-
-  protected readonly statusMessages: Partial<Record<number, string>> = {};
-
-  protected abstract run(
+interface EvaluationCommandSpec<
+  TSchema extends DroidCliCommandInput,
+  TResult extends z.ZodType<Record<string, unknown>>,
+  TApproved = unknown,
+> extends Pick<
+  DroidCommand<TSchema, TResult, TApproved>,
+  | 'name'
+  | 'description'
+  | 'input'
+  | 'result'
+  | 'readOnly'
+  | 'confirmation'
+  | 'replaces'
+  | 'sessionOnly'
+> {
+  /** Defaults to a Factory API call and nothing else. */
+  sideEffects?: DroidCommand['sideEffects'];
+  /** Absent for a command that makes no Factory API request. */
+  request?: EvaluationRequestWording;
+  oversizeMessage: string;
+  run(
     params: z.output<TSchema>,
-    signal: AbortSignal | undefined
-  ): Promise<TResult>;
+    signal: AbortSignal | undefined,
+    approved: TApproved | undefined
+  ): Promise<z.output<TResult>>;
+}
 
-  async *execute(
-    dependencies: CliClientToolDependencies,
-    parameters: z.input<TSchema>
-  ): AsyncGenerator<DraftToolFeedback<TResult>> {
-    const signal = dependencies.abortSignal;
-    if (signal?.aborted) throw new ToolAbortError();
-
-    // Dispatch already validated the input; parsing applies schema defaults.
-    const input = this.inputSchema.parse(parameters);
-
-    try {
-      const value = await this.run(input, signal);
-      if (Buffer.byteLength(JSON.stringify(value), 'utf8') > OUTPUT_MAX_BYTES) {
-        yield this.error(
-          this.oversizeMessage,
-          ToolExecutionErrorType.ExternalAPIError
+/**
+ * One `droid evals` command. Owns what every evaluation command shares: the
+ * Factory backend it needs (so airgap hides it), the output byte cap, and
+ * the wording of a failed request. A refusal reads as the API's explanation,
+ * as for every droid command, unless the command words that status itself;
+ * a request with no usable answer never surfaces its cause.
+ */
+export function evaluationCommand<
+  TSchema extends DroidCliCommandInput,
+  TResult extends z.ZodType<Record<string, unknown>>,
+  TApproved = unknown,
+>(
+  spec: EvaluationCommandSpec<TSchema, TResult, TApproved>
+): DroidCommand<TSchema, TResult, TApproved> {
+  const {
+    name,
+    description,
+    input,
+    result,
+    readOnly,
+    confirmation,
+    replaces,
+    sessionOnly,
+    request,
+    run,
+  } = spec;
+  return {
+    name,
+    description,
+    input,
+    result,
+    sideEffects: spec.sideEffects ?? [SandboxSideEffect.ExternalService],
+    backendOnly: true,
+    replaces,
+    ...(readOnly && { readOnly }),
+    ...(sessionOnly && { sessionOnly }),
+    ...(confirmation && { confirmation }),
+    async run(params, { signal, approved }) {
+      let data: z.output<TResult>;
+      try {
+        data = await run(params, signal, approved);
+      } catch (error) {
+        if (!request) throw error;
+        const refusal = refusalOf(error);
+        if (refusal) {
+          throw new DroidCommandError(
+            DroidCommandFailureCode.RequestFailed,
+            request.statusMessages?.[refusal.status] ?? refusal.error,
+            { status: refusal.status }
+          );
+        }
+        if (!(error instanceof UnusableResponseError)) throw error;
+        throw new DroidCommandError(
+          DroidCommandFailureCode.RequestFailed,
+          `Failed to ${request.action}. The request failed or the API returned an invalid response. ${request.failureNote ?? ''}`.trim()
         );
-        return;
       }
-      yield { type: DraftToolFeedbackType.Result, isError: false, value };
-    } catch (error) {
-      if (signal?.aborted) throw new ToolAbortError();
-      if (error instanceof EvaluationToolError) {
-        yield this.error(error.llmError, error.errorType);
-        return;
-      }
-      yield this.error(
-        this.describeFailure(getHttpStatus(error)),
-        ToolExecutionErrorType.ExternalAPIError
-      );
-    }
-  }
-
-  private describeFailure(status: number | undefined): string {
-    const message =
-      status === undefined ? undefined : this.statusMessages[status];
-    if (message) return message;
-    switch (status) {
-      case 401:
-        return `Authentication is required to ${this.action}. Sign in and try again.`;
-      case 403:
-        return 'Evaluations are not accessible in the selected organization. Check organization access and evaluation availability.';
-      case 429:
-        return `The request to ${this.action} was rate limited. Try again later.`;
-      case undefined:
-        return `Failed to ${this.action}. The request failed or the API returned an invalid response. ${this.failureNote}`.trim();
-      default:
-        return `Failed to ${this.action} (HTTP ${status}). ${this.failureNote}`.trim();
-    }
-  }
-
-  private error(
-    message: string,
-    errorType: EvaluationToolError['errorType']
-  ): DraftToolFeedback<TResult> {
-    return {
-      type: DraftToolFeedbackType.Result,
-      isError: true,
-      errorType,
-      llmError: message,
-      userError: message,
-    };
-  }
+      if (Buffer.byteLength(JSON.stringify(data), 'utf8') > OUTPUT_MAX_BYTES)
+        throw new DroidCommandError(
+          DroidCommandFailureCode.ResultTooLarge,
+          spec.oversizeMessage
+        );
+      return data;
+    },
+  };
 }

@@ -9,10 +9,14 @@ import { Metric, Metrics } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getAuthedUser } from '@factory/runtime/auth';
 import {
+  loggableModelRef,
   MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS,
-  MISSION_ORCHESTRATOR_RECOMMENDED_MODELS,
 } from '@factory/utils/llm';
-import { evaluateMissionAccess } from '@factory/utils/mission';
+import {
+  evaluateMissionAccess,
+  ORG_ACCESS_SETTINGS_UNVERIFIED_MESSAGE,
+} from '@factory/utils/mission';
+import { isMissionOrchestratorRecommendedModel } from '@factory/utils/models';
 
 import { getRuntimeAuthConfig } from '@/environment';
 import { areMissionsHidden } from '@/feature-flags/service';
@@ -53,8 +57,11 @@ export async function assertMissionEntryAllowed(): Promise<void> {
   if (sessionId && getActiveMigrationRecord(sessionId)) {
     throw new MetaError(MIGRATE_ACTIVE_MISSION_ENTRY_ERROR);
   }
-  const missionPolicy =
-    getSettingsService().getSettings().general?.missionPolicy;
+  const orgAccess = await getSettingsService().getOrgAccessSettings();
+  if (!orgAccess.verified) {
+    throw new MetaError(ORG_ACCESS_SETTINGS_UNVERIFIED_MESSAGE);
+  }
+  const { missionPolicy } = orgAccess;
   const user = missionPolicy?.restrictedAccess
     ? await getAuthedUser(getRuntimeAuthConfig())
     : undefined;
@@ -81,7 +88,7 @@ export async function enterMissionMode(): Promise<EnterMissionResult> {
     return {
       wasNew: false,
       modelId: sessionService.getModel(),
-      reasoningEffort: sessionService.getReasoningEffort(),
+      reasoningEffort: sessionService.getRequestedReasoningEffort(),
       tags: sessionService.getCurrentSessionTags(),
     };
   }
@@ -90,13 +97,18 @@ export async function enterMissionMode(): Promise<EnterMissionResult> {
   sessionService.setInteractionMode(DroidInteractionMode.Mission);
 
   const currentModel = sessionService.getModel();
-  const currentEffort = sessionService.getReasoningEffort();
+  const currentEffort = sessionService.getRequestedReasoningEffort();
   const defaultOrchestratorModel =
     getSettingsService().getMissionOrchestratorModel();
   const defaultOrchestratorEffort =
     getSettingsService().getMissionOrchestratorReasoningEffort();
 
-  if (MISSION_ORCHESTRATOR_RECOMMENDED_MODELS.includes(currentModel)) {
+  if (
+    isMissionOrchestratorRecommendedModel(
+      currentModel,
+      getSettingsService().getCustomModels()
+    )
+  ) {
     if (!MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS.includes(currentEffort)) {
       sessionService.setReasoningEffort(defaultOrchestratorEffort);
     }
@@ -116,11 +128,11 @@ export async function enterMissionMode(): Promise<EnterMissionResult> {
   }
 
   const resolvedModel = sessionService.getModel();
-  const resolvedEffort = sessionService.getReasoningEffort();
+  const resolvedEffort = sessionService.getRequestedReasoningEffort();
   const resolvedTags = sessionService.getCurrentSessionTags();
 
   Metrics.addToCounter(Metric.MISSION_ENTERED_COUNT, 1, {
-    modelId: resolvedModel,
+    modelId: loggableModelRef(resolvedModel),
     reasoningEffort: resolvedEffort,
   });
 

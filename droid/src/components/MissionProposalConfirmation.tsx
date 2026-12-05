@@ -11,6 +11,7 @@ import {
   quickSelectIndex,
   useMenuListSelection,
 } from '@/components/common/menuListSelection';
+import { MouseTargetBox } from '@/components/common/MouseTargetBox';
 import { TextInput } from '@/components/common/TextInput';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
@@ -103,7 +104,7 @@ export function MissionProposalConfirmation({
   // re-anchors the selection to the first option (the old setSelectedIndex(0)
   // on Esc-back). Char keys stay off so j/k/q can't fire while the comment
   // TextInput owns input.
-  const { selectedIndex } = useMenuListSelection<MenuItem>({
+  const { selectedIndex, hoverRow, pressRow } = useMenuListSelection<MenuItem>({
     rows: menuItems,
     rowKey: (item) => item.action,
     wrapAround: true,
@@ -188,14 +189,18 @@ export function MissionProposalConfirmation({
               const isSelected = index === selectedIndex;
 
               return (
-                <Box key={item.action}>
+                <MouseTargetBox
+                  key={item.action}
+                  onPress={pressRow && (() => pressRow(index))}
+                  onHover={() => hoverRow(index)}
+                >
                   <Text
                     color={isSelected ? COLORS.text.primary : COLORS.text.muted}
                     bold={isSelected}
                   >
                     {item.label}
                   </Text>
-                </Box>
+                </MouseTargetBox>
               );
             })}
           </Box>

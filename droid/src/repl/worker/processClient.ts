@@ -1,54 +1,69 @@
+import { AsyncResource } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import path from 'node:path';
 import { Readable, Writable } from 'node:stream';
 
-import shellQuote from 'shell-quote';
-
 import { ScriptFailureCategory } from '@factory/common/session';
-import {
-  REPL_MAX_OUTSTANDING_TOOL_CALLS,
-  REPL_MAX_OUTSTANDING_TOOL_INPUT_BYTES,
-} from '@factory/droid-core/tools/definitions/cli/script';
+import { scriptPathKey } from '@factory/droid-core/tools/utils';
 import { TOOL_LLM_ID_TASK } from '@factory/droid-sdk-core/protocol/tools';
 import { logWarn, Metrics } from '@factory/logging';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
-import {
-  getStartupTraceRecorder,
-  SpanName,
-  StartupOperationJoin,
-  StartupPhase,
-} from '@factory/logging/tracing/startup';
 import { wrapWorkloadCommand } from '@factory/runtime/shell';
-import { getErrorKind } from '@factory/utils/errors/errorCode';
 
-import { REPL_WORKER_MAX_PROTOCOL_LINE_BYTES } from '@/repl/protocol/constants';
+import { MAX_CONCURRENT_INNER_TOOL_CALLS } from '@/repl/constants';
+import {
+  REPL_EVALUATE_LIMITS,
+  REPL_PROTOCOL_VERSION,
+  REPL_WORKER_FRAME_MAX_BYTES,
+} from '@/repl/protocol/constants';
+import {
+  createFrameReader,
+  encodeFrame,
+  encodePayload,
+  encodeToolResultFrame,
+} from '@/repl/protocol/frame';
 import { replWorkerOutboundFrameSchema } from '@/repl/protocol/schema';
 import type {
-  ReplInnerToolCall,
-  ReplInnerToolResult,
-  ReplOutputContent,
+  ReplQueuedToolCall,
   ReplSerializedError,
-  ReplWorkerClient,
+  ReplToolBinding,
   ReplWorkerEvaluation,
+  ReplToolReply,
   ReplWorkerEvaluationRequest,
   ReplWorkerExitDiagnostic,
   ReplWorkerInboundFrame,
   ReplWorkerOutboundFrame,
+  TranspiledScript,
 } from '@/repl/protocol/types';
-import { ScriptRunError } from '@/repl/worker/errors';
+import {
+  ScriptProtocolError,
+  ScriptProtocolMismatchError,
+  ScriptRunError,
+} from '@/repl/worker/errors';
 import { ensureScriptRuntimeBinary } from '@/repl/worker/nativeBinary';
-import { ScriptTranspiler, scriptStatementAt } from '@/repl/worker/transpiler';
-import { getAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
+import { classifyRuntimeError } from '@/repl/worker/runtimeErrorClass';
+import { ScriptTranspiler } from '@/repl/worker/transpiler';
 import {
   airgapWorkerDescriptor,
   isHackbotAirgapSession,
 } from '@/sandbox/hackbotAirgap';
-import { ProcessCleanupTrigger, ProcessSource } from '@/services/enums';
-import { processTracker } from '@/services/ProcessTracker';
+import type { SandboxLaunch } from '@/sandbox/types';
+import type { LaunchedWorker, LaunchIdentity } from '@/repl/worker/types';
+import {
+  getAgentProcessHost,
+  getAgentRuntimeScope,
+} from '@/runtime/agent/AgentRuntimeScope';
+import { ProcessSource } from '@/services/enums';
+import {
+  getProcessTracker,
+  type ProcessTracker,
+} from '@/services/ProcessTracker';
 import { getSandboxService } from '@/services/SandboxService';
-import { quoteCommand } from '@/utils/command-utils';
+import type { TrackedProcessRegistration } from '@/services/types';
 import { ExitStage } from '@/utils/enums';
+import { isExitShown, readChildStartToken } from '@/utils/processTable';
 import { PoolRequestLimiter } from '@/utils/requestLimiter';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 
@@ -59,19 +74,32 @@ const WORKER_START_TIMEOUT_MS = 10_000;
 const WORKER_EVALUATION_START_TIMEOUT_MS = 10_000;
 const WORKER_EXIT_GRACE_MS = 500;
 const PROCESS_STDERR_TAIL_MAX_BYTES = 16 * 1024;
-const WORKER_WARMUP_EVALUATION_TIMEOUT_MS = 5_000;
-let workerWarmup: Promise<void> | undefined;
-let workerAvailable = true;
+
+/** The stale-runtime mismatch behind a failed start, wherever its cause chain holds it. */
+export function staleRuntimeMismatch(
+  error: unknown
+): ScriptProtocolMismatchError | undefined {
+  for (let cause = error; cause instanceof Error; cause = cause.cause) {
+    if (cause instanceof ScriptProtocolMismatchError) return cause;
+  }
+  return undefined;
+}
 
 /**
- * The host form of a worker tool call. The guest's Task wrapper reports
- * whether the program awaited the call as `input.await`, an observation of
- * the program rather than a Task input.
+ * The host form of a worker tool call. The worker names the binding a
+ * program called by its path key; the host names the call by `binding`'s
+ * tool name and finds its tool by `binding`'s path. The
+ * guest's Task wrapper reports whether the program awaited the call as
+ * `input.await`, an observation of the program rather than a Task input.
  */
-function innerToolCall({
-  type: _type,
-  ...call
-}: Extract<ReplWorkerOutboundFrame, { type: 'tool_call' }>): ReplInnerToolCall {
+export function queuedToolCall(
+  {
+    type: _type,
+    ...frame
+  }: Extract<ReplWorkerOutboundFrame, { type: 'tool_call' }>,
+  binding: ReplToolBinding
+): ReplQueuedToolCall {
+  const call = { ...frame, toolName: binding.toolName, path: binding.path };
   if (call.toolName !== TOOL_LLM_ID_TASK) return call;
   const { await: awaited, ...input } = call.input;
   return awaited === false
@@ -79,16 +107,14 @@ function innerToolCall({
     : { ...call, input };
 }
 
-/** A startup failure disables new Script runs for this process, not saved settings. */
-export function isReplWorkerAvailable(): boolean {
-  return workerAvailable;
-}
-
 /**
- * Parent-side cap on concurrently dispatched inner tool calls per evaluation.
- * Additional calls wait in FIFO order.
+ * Bytes stdin may hold past what the pipe has taken before the writer waits
+ * for it to drain. A worker in a long synchronous turn reads nothing, so
+ * results written meanwhile are this process's memory until it does;
+ * waiting on every refused write instead serialised results on the pipe,
+ * one round trip each, a fifth of the worker's read throughput.
  */
-const MAX_CONCURRENT_INNER_TOOL_CALLS = 8;
+const STDIN_UNSENT_MAX_BYTES = 64 * 1024 * 1024;
 
 const SAFE_ENV_KEYS = new Set([
   'LANG',
@@ -102,22 +128,39 @@ const SAFE_ENV_KEYS = new Set([
   'WINDIR',
 ]);
 
-type ReplWorkerResult = Awaited<ReplWorkerEvaluation['result']>;
-
-type ActiveEvaluation = {
-  request: ReplWorkerEvaluationRequest;
-  result: ReturnType<typeof Promise.withResolvers<ReplWorkerResult>>;
-  started: ReturnType<typeof Promise.withResolvers<void>>;
-  startedFrameReceived: boolean;
+/** A request as the transport sends it, after the client wrapper transpiled its program. */
+type PreparedEvaluationRequest = ReplWorkerEvaluationRequest & {
+  /** The sites tagged in `code`; a frame's site is kept only when it is one of these. */
+  sites?: TranspiledScript['sites'];
 };
 
-type ProtocolLineFramer = {
-  push(chunk: Buffer): void;
+type ActiveEvaluation = {
+  request: PreparedEvaluationRequest;
+  /** The request's bindings by the key the worker names each one with. */
+  bindings: ReadonlyMap<string, ReplToolBinding>;
+  result: ReturnType<typeof Promise.withResolvers<void>>;
+  started: ReturnType<typeof Promise.withResolvers<void>>;
+  startedFrameReceived: boolean;
+  /** Every call the worker has made in this evaluation. */
+  toolUseIds: Set<string>;
+  /**
+   * Runs work in the evaluating caller's async context. Frames arrive on the
+   * listener the spawning caller attached, and a parked worker serves later
+   * callers, so the callbacks a frame reaches would otherwise run in the
+   * context of whoever spawned the worker.
+   */
+  inCallerContext: <T>(work: () => T) => T;
 };
 
 type ReplWorkerProcessClientOptions = {
   child: ChildProcess;
-  lifecycleTrackerId: string;
+  /**
+   * Resolved while the spawning scope was current: the worker can outlive
+   * that scope's services, and the module proxy throws once it is disposed.
+   */
+  tracker: ProcessTracker;
+  sessionId: string;
+  cwd: string;
 };
 
 type PendingControlFailure = {
@@ -129,7 +172,7 @@ const WORKER_EXIT_BEFORE_TERMINAL_CODE = 'SCRIPT_WORKER_EXIT_BEFORE_TERMINAL';
 const WORKER_EXIT_BEFORE_READY_CODE = 'SCRIPT_WORKER_EXIT_BEFORE_READY';
 const workerExitDiagnostics = new WeakMap<Error, ReplWorkerExitDiagnostic>();
 
-function workerRuntimeError(
+export function workerRuntimeError(
   message: string,
   metadata?: ErrorMetadata
 ): ScriptRunError {
@@ -236,17 +279,38 @@ async function waitForPromiseWithin(
   return settled;
 }
 
+/**
+ * Resolves on `stream`'s next 'drain'; rejects if it closes or fails first.
+ * Called only after a refused write. Bun's child stdin refuses writes and
+ * emits 'drain' without ever setting writableNeedDrain, so the flag is not
+ * consulted.
+ */
+async function stdinDrained(stream: Writable): Promise<void> {
+  const settled = new AbortController();
+  const drain = once(stream, 'drain', { signal: settled.signal });
+  const close = once(stream, 'close', { signal: settled.signal });
+  try {
+    const event = await Promise.race([
+      drain.then(() => 'drain'),
+      close.then(() => 'close'),
+    ]);
+    if (event === 'close') {
+      throw workerRuntimeError(
+        'Script worker stdin closed before taking a frame'
+      );
+    }
+  } catch (error) {
+    if (error instanceof ScriptRunError) throw error;
+    throw workerRuntimeError('Script worker stdin failed', { cause: error });
+  } finally {
+    settled.abort();
+  }
+}
+
 function deserializeWorkerError(
   workerError: ReplSerializedError
 ): ScriptRunError {
   if (workerError.origin === 'runtime') {
-    // The native completion-size guard reports its refusal as a runtime error.
-    if (workerError.message === 'Script result exceeds 5 MiB') {
-      return new ScriptRunError(
-        workerError.message,
-        ScriptFailureCategory.OutputLimit
-      );
-    }
     return workerRuntimeError(workerError.message);
   }
   if (workerError.origin === 'output_limit') {
@@ -256,95 +320,79 @@ function deserializeWorkerError(
     });
   }
   const { message, position, toolUseId } = workerError;
-  return new ScriptRunError(
-    message,
-    toolUseId === undefined
-      ? ScriptFailureCategory.ProgramRuntime
-      : ScriptFailureCategory.NestedTool,
-    { position, toolUseId }
-  );
+  return toolUseId === undefined
+    ? new ScriptRunError(message, ScriptFailureCategory.ProgramRuntime, {
+        position,
+        runtimeErrorClass: classifyRuntimeError(message),
+      })
+    : new ScriptRunError(message, ScriptFailureCategory.NestedTool, {
+        position,
+        toolUseId,
+      });
 }
 
 /**
  * The guest knows where it failed; only the host holds the evaluated text.
  * The statement at that position is inserted after the error's first line
- * so the model reads its own statement, reformatted by the transpiler,
- * instead of a line number into text it never saw.
+ * so the model reads its own statement, as Bun printed it, instead of a
+ * line number into text it never saw.
  */
-export function withFailingStatement(error: unknown, code: string): unknown {
+export function withFailingStatement(
+  error: unknown,
+  { statementAt }: Pick<TranspiledScript, 'statementAt'>
+): unknown {
   if (!(error instanceof ScriptRunError) || !error.position) return error;
-  const statement = scriptStatementAt(code, error.position.line);
+  const statement = statementAt(error.position.line);
   if (!statement) return error;
   const [first, ...rest] = error.message.split('\n');
   error.message = [first, `  at: ${statement}`, ...rest].join('\n');
   return error;
 }
 
-function createProtocolLineFramer(options: {
-  onLine(line: string): void;
-  onOversizedFrame(): void;
-}): ProtocolLineFramer {
-  let segments: Buffer[] = [];
-  let bufferedBytes = 0;
-  let failed = false;
-
-  return {
-    push(chunk) {
-      if (failed) {
-        return;
-      }
-      let offset = 0;
-      while (offset < chunk.length) {
-        const newlineIndex = chunk.indexOf(0x0a, offset);
-        const end = newlineIndex === -1 ? chunk.length : newlineIndex;
-        const segment = chunk.subarray(offset, end);
-        if (
-          bufferedBytes + segment.length >
-          REPL_WORKER_MAX_PROTOCOL_LINE_BYTES
-        ) {
-          failed = true;
-          segments = [];
-          bufferedBytes = 0;
-          options.onOversizedFrame();
-          return;
-        }
-        if (segment.length > 0) {
-          segments.push(Buffer.from(segment));
-          bufferedBytes += segment.length;
-        }
-        if (newlineIndex === -1) {
-          return;
-        }
-
-        const encodedLine =
-          segments.length === 1
-            ? segments[0]!
-            : Buffer.concat(segments, bufferedBytes);
-        const line =
-          encodedLine.at(-1) === 0x0d
-            ? encodedLine.subarray(0, -1).toString('utf8')
-            : encodedLine.toString('utf8');
-        bufferedBytes = 0;
-        segments = [];
-        options.onLine(line);
-        if (failed) {
-          return;
-        }
-        offset = newlineIndex + 1;
-      }
-    },
-  };
+/**
+ * A frame's `site` is the worker relaying what the program claimed, and the
+ * program can name `__script_tools` itself. Only an offset this run's own
+ * transpile tagged is kept, with the step the transpile read for it; any
+ * other claim is recorded as no site, so a row never groups under another
+ * site.
+ */
+function attributedCall(
+  frame: Extract<ReplWorkerOutboundFrame, { type: 'tool_call' }>,
+  binding: ReplToolBinding,
+  sites: TranspiledScript['sites'] | undefined
+): ReplQueuedToolCall {
+  const { site, ...call } = queuedToolCall(frame, binding);
+  const attribution = site === undefined ? undefined : sites?.get(site);
+  return { ...call, ...attribution };
 }
 
 /**
- * Parent-side transport for a one-shot native Script worker process.
+ * Parent-side transport for a native Script worker process. Evaluations run
+ * one at a time, each in a fresh isolate; the next may start once the
+ * previous one's result has settled.
  */
-export class ReplWorkerProcessClient implements ReplWorkerClient {
+export class ReplWorkerProcessClient {
+  /**
+   * Workers whose process is alive. `limits.heldBytes` bounds what every
+   * Script in this process holds together: each worker admits a result
+   * against its own exact held bytes plus the host's figure for the others,
+   * and that figure is summed over this set whenever a result is sent. A
+   * worker joins once it is constructed and leaves on the one flip of
+   * `exited`; its charge is spent earlier only by `release`, once its
+   * evaluation has dropped everything it held.
+   */
+  private static readonly live = new Set<ReplWorkerProcessClient>();
+
   readonly pid: number;
 
   private readonly child: ChildProcess;
 
-  private readonly lifecycleTrackerId: string;
+  /**
+   * Bound to this process's identity in its scope's tracker: a kill or
+   * release after the tracker has already dropped the process signals
+   * nothing, and never touches a later owner that reuses the PID.
+   */
+  private readonly registration: TrackedProcessRegistration;
 
   private activeEvaluation: ActiveEvaluation | null = null;
 
@@ -352,9 +400,10 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
 
   private readonly activeContentDispatches = new Set<Promise<void>>();
 
-  private readonly activeToolCallDispatches = new Set<Promise<void>>();
+  private writes: Promise<void> = Promise.resolve();
 
-  private outstandingToolInputBytes = 0;
+  /** Bytes stdin has refused since it last drained: what its queue holds. */
+  private stdinUnsentBytes = 0;
 
   private readonly toolCallLimiter = new PoolRequestLimiter(
     MAX_CONCURRENT_INNER_TOOL_CALLS
@@ -376,13 +425,31 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
 
   private transportFenced = false;
 
+  /**
+   * Aborted once the worker serves no evaluation after its current one: its
+   * program called exit() and may still be running, its evaluation ended in
+   * an error, its transport failed, or its process is exiting or stopped.
+   */
+  private readonly retirement = new AbortController();
+
   private pendingControlFailure: PendingControlFailure | null = null;
 
-  private disposalReason: 'abort' | 'complete' | null = null;
+  private disposalReason: 'kill' | 'close' | null = null;
+
+  /** Settles once the first {@link close} or {@link kill} has. */
+  private readonly stopped = Promise.withResolvers<void>();
 
   private stderrTail = Buffer.alloc(0);
 
   private readonly startedAt = Date.now();
+
+  /** Cumulative held bytes of results handed to this worker's pipe. */
+  private heldSent = 0;
+
+  /** From the worker's last `held` report: cumulative bytes taken, and bytes held then. */
+  private heldTaken = 0;
+
+  private heldBytes = 0;
 
   private exited = false;
 
@@ -404,7 +471,6 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
     }
     this.child = options.child;
     this.pid = options.child.pid;
-    this.lifecycleTrackerId = options.lifecycleTrackerId;
     this.exitPromise = new Promise((resolve) => {
       this.resolveExit = resolve;
     });
@@ -412,7 +478,108 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       this.resolveReady = resolve;
       this.rejectReady = reject;
     });
+    // Startup can be cancelled before waitUntilReady attaches a handler.
+    // Observe readiness failures from transport errors or forced termination.
+    void this.readyPromise.catch(() => {});
     this.attachListeners();
+    this.registration = options.tracker.registerProcess(
+      `repl:${options.sessionId}:${this.pid}`,
+      this.pid,
+      {
+        command: 'Script worker',
+        cwd: options.cwd,
+        startTime: Date.now(),
+        startToken: readChildStartToken(options.child),
+        exitShown: () => isExitShown(options.child),
+        keepsIntervalSample: true,
+        source: ProcessSource.ScriptWorker,
+      }
+    );
+    // Last, so a client that failed to attach never becomes a member.
+    ReplWorkerProcessClient.live.add(this);
+  }
+
+  /**
+   * What this worker may hold: what it last reported, plus every result sent
+   * since that it has not reported taking. Never below the truth, since held
+   * bytes grow only through results the worker takes.
+   */
+  private heldFigure(): number {
+    return this.heldBytes + this.heldSent - this.heldTaken;
+  }
+
+  /** Aborts when the worker retires; see {@link retirement}. */
+  get retired(): AbortSignal {
+    return this.retirement.signal;
+  }
+
+  private retire(): void {
+    this.retirement.abort();
+  }
+
+  /**
+   * Whether a caller waits on the worker: for its ready frame, or for the
+   * terminal frame of the evaluation it runs. Only then is the end of its
+   * process or transport unexpected.
+   */
+  private get awaited(): boolean {
+    return (
+      !this.readyFrameReceived ||
+      (this.activeEvaluation !== null && !this.terminalFrameReceived)
+    );
+  }
+
+  /**
+   * Return the worker to the state it reached at `ready`, once its last
+   * evaluation settled with nothing of it still in flight; true when it is
+   * ready for another evaluation, and again each time it is asked while
+   * nothing has changed. Every reply that evaluation was sent is queued ahead
+   * of the next evaluate frame, and the worker drops the isolate, with every
+   * string it held, before it reads that frame, so the held charge is spent.
+   * The worker writes its terminal frame just before that drop: a release
+   * inside the teardown undercounts this worker's held bytes for at most
+   * that long.
+   */
+  release(): boolean {
+    if (
+      !this.readyFrameReceived ||
+      this.retired.aborted ||
+      this.activeEvaluation !== null ||
+      this.activeDispatches.size > 0
+    ) {
+      return false;
+    }
+    this.terminalFrameReceived = false;
+    this.heldBytes = 0;
+    this.heldTaken = this.heldSent;
+    this.setInUse(false);
+    return true;
+  }
+
+  /** Whether the worker is in use, as it is from spawn until it is first released. */
+  private inUse = true;
+
+  /**
+   * A worker keeps the CLI's event loop alive, and its tracker sampling the
+   * process table, only while it is in use: a parked one never holds open a
+   * process that is otherwise done, and costs no table read each second it
+   * waits. Only a change is applied: Bun counts `ref()` on a child and its
+   * pipes, so one more `ref()` than `unref()` keeps the process alive.
+   * Bun's child stdin has neither method; its subprocess handle holds the
+   * loop for it.
+   */
+  private setInUse(held: boolean): void {
+    if (this.inUse === held) return;
+    this.inUse = held;
+    this.registration.keepIntervalSample(held);
+    const { stdin, stdout, stderr } = this.child;
+    for (const handle of [this.child, stdin, stdout, stderr] as Array<{
+      ref?: () => void;
+      unref?: () => void;
+    } | null>) {
+      if (held) handle?.ref?.();
+      else handle?.unref?.();
+    }
   }
 
   /** Wait until the worker has entered its validated protocol loop. */
@@ -433,8 +600,8 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
     }
   }
 
-  /** Evaluate the worker's single script and dispatch inner-tool events. */
-  evaluate(request: ReplWorkerEvaluationRequest): ReplWorkerEvaluation {
+  /** Evaluate one script and dispatch its inner-tool events. */
+  evaluate(request: PreparedEvaluationRequest): ReplWorkerEvaluation {
     if (this.transportFailure) {
       throw this.transportFailure;
     }
@@ -447,23 +614,37 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
     if (this.exited) {
       throw workerRuntimeError('Script worker has exited');
     }
-    if (this.terminalFrameReceived) {
-      throw workerRuntimeError(
-        'Script worker has already completed an evaluation'
-      );
+    // `activeEvaluation` clears while an aborted worker may still be running
+    // the program, which a second evaluate frame would collide with.
+    if (this.disposalReason) {
+      throw workerRuntimeError('Script worker has been disposed');
     }
     if (this.activeEvaluation) {
       throw workerRuntimeError(
         'Script worker already has an active evaluation'
       );
     }
+    if (this.terminalFrameReceived) {
+      throw workerRuntimeError(
+        'Script worker has not been released since its last evaluation'
+      );
+    }
 
     const active: ActiveEvaluation = {
       request,
-      result: Promise.withResolvers<ReplWorkerResult>(),
+      bindings: new Map(
+        request.bindings.map((binding) => [
+          scriptPathKey(binding.path),
+          binding,
+        ])
+      ),
+      result: Promise.withResolvers<void>(),
       started: Promise.withResolvers<void>(),
       startedFrameReceived: false,
+      toolUseIds: new Set(),
+      inCallerContext: AsyncResource.bind(<T>(work: () => T): T => work()),
     };
+    this.setInUse(true);
     this.activeEvaluation = active;
     this.acceptingToolCalls = true;
     this.acceptingContent = true;
@@ -474,18 +655,23 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       () => this.clearEvaluation(active),
       () => this.clearEvaluation(active)
     );
-    try {
-      this.sendFrame({
-        type: 'evaluate',
-        code: request.code,
-        bindings: request.bindings,
-        inputs: request.inputs,
-      });
-    } catch (cause) {
+    void this.sendFrame({
+      type: 'evaluate',
+      code: request.code,
+      // The worker echoes a binding's `toolName` in its call frame, and two
+      // bindings can share a tool name, so each is sent under its path key.
+      bindings: Array.from(active.bindings, ([toolName, binding]) => ({
+        path: binding.path,
+        toolName,
+      })),
+      inputs: request.inputs,
+      ...(request.dryRun ? { dryRun: true } : {}),
+      limits: REPL_EVALUATE_LIMITS,
+    }).catch((cause: unknown) => {
       this.handleTransportFailure(
         workerRuntimeError('Failed to send Script worker evaluation', { cause })
       );
-    }
+    });
     return { started, result: active.result.promise };
   }
 
@@ -500,7 +686,7 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
 
   private clearEvaluation(active: ActiveEvaluation): void {
     if (this.activeEvaluation !== active) return;
-    if (this.disposalReason === 'abort' && this.acceptingContent) return;
+    if (this.disposalReason === 'kill' && this.acceptingContent) return;
     this.acceptingToolCalls = false;
     this.acceptingContent = false;
     this.activeEvaluation = null;
@@ -527,24 +713,48 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
     }
   }
 
-  /** Stop the worker, immediately killing the process tree on abort. */
-  async dispose(reason: 'abort' | 'complete'): Promise<void> {
-    this.disposalReason ??= reason;
-    if (reason === 'abort') {
-      this.abortEvaluation();
-      // The worker stays registered with the process tracker until it exits,
-      // so an exit that stops waiting here leaves it to the exit courier. On
-      // Windows the kill alone spawns process-table reads that outlast the
-      // exit schedule.
-      await getShutdownCoordinator().withinExitStage(
-        ExitStage.Trigger,
-        this.killAfterAbort()
+  /**
+   * Stop the worker once nothing needs it: end its stdin, which ends the
+   * process, and signal its tree only if it outlasts the grace. The first
+   * of this and {@link kill} decides; a later call waits for that one.
+   */
+  close(): Promise<void> {
+    return this.stop('close');
+  }
+
+  /** Stop the worker now, killing its process tree whatever it runs. */
+  kill(): Promise<void> {
+    return this.stop('kill');
+  }
+
+  private stop(reason: 'kill' | 'close'): Promise<void> {
+    if (this.disposalReason === null) {
+      this.disposalReason = reason;
+      // Before retiring, whose listeners may stop this worker again.
+      this.retire();
+      this.stopped.resolve(
+        reason === 'kill' ? this.killNow() : this.closeNow()
       );
-      this.acceptingContent = false;
-      await this.drainActiveContentDispatches();
-      this.clearAbortedEvaluation();
-      return;
     }
+    return this.stopped.promise;
+  }
+
+  private async killNow(): Promise<void> {
+    this.abortEvaluation();
+    // The worker stays registered with the process tracker until it exits,
+    // so an exit that stops waiting here leaves it to the exit courier. On
+    // Windows the kill alone spawns process-table reads that outlast the
+    // exit schedule.
+    await getShutdownCoordinator().withinExitStage(
+      ExitStage.Trigger,
+      this.killAfterAbort()
+    );
+    this.acceptingContent = false;
+    await this.drainActiveContentDispatches();
+    this.clearAbortedEvaluation();
+  }
+
+  private async closeNow(): Promise<void> {
     if (this.exited) {
       await this.killWorkerProcesses('SIGKILL');
       await this.drainActiveDispatches();
@@ -621,11 +831,7 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
         });
       }
     }
-    await processTracker.killToolProcesses(
-      this.lifecycleTrackerId,
-      signal,
-      ProcessCleanupTrigger.OwnerKill
-    );
+    await this.registration.kill(signal);
   }
 
   private signalProcessGroup(signal: NodeJS.Signals): boolean {
@@ -653,64 +859,64 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
         'Script worker stdout protocol channel is unavailable'
       );
     }
-    const controlFrames = createProtocolLineFramer({
-      onLine: (line) => {
-        try {
-          this.handleFrame(
-            replWorkerOutboundFrameSchema.parse(JSON.parse(line))
-          );
-        } catch (error) {
-          this.handleTransportFailure(
-            workerRuntimeError('Script worker sent an invalid protocol frame', {
-              cause: error,
-            })
-          );
-        }
-      },
-      onOversizedFrame: () => {
+    const invalidFrame = (cause: unknown) => {
+      this.ingress(() =>
         this.handleTransportFailure(
-          workerRuntimeError('Script worker sent an invalid protocol frame', {
-            cause: new MetaError(
-              'Script worker protocol frame exceeds size budget'
-            ),
-          })
-        );
-      },
+          workerRuntimeError(
+            cause instanceof ScriptProtocolError
+              ? cause.message
+              : 'Script worker sent an invalid protocol frame',
+            { cause }
+          )
+        )
+      );
+    };
+    const controlFrames = createFrameReader({
+      maxBytes: REPL_WORKER_FRAME_MAX_BYTES,
+      onFrame: (frame) =>
+        this.ingress(() => {
+          try {
+            // A call's input crosses as one slot of JSON text, never as
+            // header JSON, so the worker counts its bytes without a second
+            // encoding.
+            if (frame.type === 'tool_call' && typeof frame.input === 'string') {
+              frame.input = JSON.parse(frame.input);
+            }
+            this.handleFrame(replWorkerOutboundFrameSchema.parse(frame));
+          } catch (error) {
+            invalidFrame(error);
+          }
+        }),
+      onFailure: invalidFrame,
     });
     control.on('data', (chunk: Buffer | string) => {
       controlFrames.push(
         typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk
       );
     });
-    const handleControlChannelClosed = (
-      eventType: 'control_end' | 'control_close'
-    ) => {
-      if (this.terminalFrameReceived || this.exited || this.disposalReason) {
-        return;
-      }
-      this.observeControlFailure(
-        workerRuntimeError('Script worker control channel closed unexpectedly'),
-        eventType
-      );
-    };
-    control.once('end', () => {
-      this.controlClosed.resolve();
-      handleControlChannelClosed('control_end');
-    });
-    control.once('close', () => {
-      this.controlClosed.resolve();
-      handleControlChannelClosed('control_close');
-    });
-    control.once('error', (cause) => {
-      this.controlClosed.resolve();
-      if (this.terminalFrameReceived || this.exited || this.disposalReason) {
-        return;
-      }
-      this.observeControlFailure(
-        workerRuntimeError('Script worker control channel failed', { cause }),
-        'control_error'
-      );
-    });
+    const controlEnded = (
+      eventType: 'control_end' | 'control_close' | 'control_error',
+      error: () => Error
+    ) =>
+      this.ingress(() => {
+        this.controlClosed.resolve();
+        this.observeTransportEnd(error(), eventType);
+      });
+    control.once('end', () =>
+      controlEnded('control_end', () =>
+        workerRuntimeError('Script worker control channel closed unexpectedly')
+      )
+    );
+    control.once('close', () =>
+      controlEnded('control_close', () =>
+        workerRuntimeError('Script worker control channel closed unexpectedly')
+      )
+    );
+    control.once('error', (cause) =>
+      controlEnded('control_error', () =>
+        workerRuntimeError('Script worker control channel failed', { cause })
+      )
+    );
 
     // Script code cannot access console, process, or stdout. Stderr remains a
     // diagnostic-only channel and is drained so a failing worker cannot block.
@@ -718,70 +924,109 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       this.stderrTail = appendStderrTail(this.stderrTail, chunk);
     });
     this.child.stderr?.resume();
-    this.child.stdin?.on('error', (cause) => {
-      if (this.pendingControlFailure) {
-        this.logUnexpectedTransportEvent('stdin_error_after_control_close', {
-          errorMessage: cause instanceof Error ? cause.message : String(cause),
+    this.child.stdin?.on('drain', () => {
+      this.stdinUnsentBytes = 0;
+    });
+    this.child.stdin?.once('close', () =>
+      this.ingress(() =>
+        this.observeTransportEnd(
+          workerRuntimeError('Script worker stdin closed unexpectedly'),
+          'stdin_close'
+        )
+      )
+    );
+    this.child.stdin?.on('error', (cause) =>
+      this.ingress(() => {
+        if (this.pendingControlFailure) {
+          this.logUnexpectedTransportEvent('stdin_error_after_control_close', {
+            errorMessage:
+              cause instanceof Error ? cause.message : String(cause),
+          });
+          return;
+        }
+        this.handleTransportFailure(
+          workerRuntimeError('Script worker stdin failed', { cause })
+        );
+      })
+    );
+    this.child.once('error', (error) =>
+      this.ingress(() => {
+        this.logUnexpectedTransportEvent('child_error', {
+          errorMessage: error.message,
         });
-        return;
-      }
-      this.handleTransportFailure(
-        workerRuntimeError('Script worker stdin failed', { cause })
-      );
-    });
-    this.child.once('error', (error) => {
-      this.logUnexpectedTransportEvent('child_error', {
-        errorMessage: error.message,
-      });
-      this.handleTransportFailure(
-        workerRuntimeError('Script worker failed', {
-          cause: error,
-        })
-      );
-    });
-    this.child.once('exit', (exitCode, signal) => {
-      const stderrClassification = classifyWorkerStderr(this.stderrTail);
-      const diagnostic = {
-        pid: this.pid,
+        this.handleTransportFailure(
+          workerRuntimeError('Script worker failed', {
+            cause: error,
+          })
+        );
+      })
+    );
+    this.child.once('exit', (exitCode, signal) =>
+      this.ingress(() => this.handleExit(exitCode, signal))
+    );
+  }
+
+  /**
+   * Run `work` in the async context of the caller whose evaluation is
+   * active: every effect the worker's process has on an evaluation, a frame
+   * or the end of its transport, reaches that caller from here, never in the
+   * context of the caller the process was started for.
+   */
+  private ingress(work: () => void): void {
+    const active = this.activeEvaluation;
+    if (active) active.inCallerContext(work);
+    else work();
+  }
+
+  private handleExit(
+    exitCode: number | null,
+    signal: NodeJS.Signals | null
+  ): void {
+    const stderrClassification = classifyWorkerStderr(this.stderrTail);
+    const diagnostic = {
+      pid: this.pid,
+      exitCode,
+      signal,
+      stderrClassification,
+      stderrTail: this.stderrTail.toString('utf8'),
+    };
+    if (this.awaited && !this.disposalReason) {
+      this.logUnexpectedTransportEvent('child_exit', {
         exitCode,
         signal,
-        stderrClassification,
-        stderrTail: this.stderrTail.toString('utf8'),
-      };
-      if (!this.terminalFrameReceived && !this.disposalReason) {
-        this.logUnexpectedTransportEvent('child_exit', {
-          exitCode,
-          signal,
-          reason: stderrClassification,
-          length: this.stderrTail.length,
-        });
-      }
-      if (this.disposalReason) {
-        this.completeExpectedExit();
-      } else {
-        this.completeExit(
-          this.readyFrameReceived
-            ? createReplWorkerProcessExitError(
-                'Script worker exited before completing the request',
-                WORKER_EXIT_BEFORE_TERMINAL_CODE,
-                diagnostic
-              )
-            : createReplWorkerProcessExitError(
-                'Script worker exited before readiness',
-                WORKER_EXIT_BEFORE_READY_CODE,
-                diagnostic
-              )
-        );
-      }
-    });
+        reason: stderrClassification,
+        length: this.stderrTail.length,
+      });
+    }
+    if (this.disposalReason) {
+      this.completeExpectedExit();
+    } else {
+      this.completeExit(
+        this.readyFrameReceived
+          ? createReplWorkerProcessExitError(
+              'Script worker exited before completing the request',
+              WORKER_EXIT_BEFORE_TERMINAL_CODE,
+              diagnostic
+            )
+          : createReplWorkerProcessExitError(
+              'Script worker exited before readiness',
+              WORKER_EXIT_BEFORE_READY_CODE,
+              diagnostic
+            )
+      );
+    }
   }
 
   private handleFrame(frame: ReplWorkerOutboundFrame): void {
-    if (
-      this.transportFenced ||
-      this.transportFailure ||
-      this.terminalFrameReceived
-    ) {
+    if (this.transportFenced || this.transportFailure) return;
+    // The worker drops the evaluation's isolate once it writes the terminal
+    // frame, so nothing of that evaluation follows it.
+    if (this.terminalFrameReceived) {
+      this.handleTransportFailure(
+        workerRuntimeError(
+          'Script worker sent a frame after its terminal frame'
+        )
+      );
       return;
     }
     if (frame.type === 'ready') {
@@ -790,6 +1035,9 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
           workerRuntimeError('Script worker sent more than one ready frame')
         );
         return;
+      }
+      if (frame.protocolVersion !== REPL_PROTOCOL_VERSION) {
+        throw new ScriptProtocolMismatchError(frame.protocolVersion);
       }
       // Only the directly spawned worker owns this protocol pipe.
       this.readyFrameReceived = true;
@@ -803,6 +1051,9 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       return;
     }
 
+    // A report is the one frame a worker sends between turns on its own, so
+    // one may still be buffered after disposal has cleared the evaluation.
+    if (frame.type === 'held' && this.disposalReason !== null) return;
     const active = this.activeEvaluation;
     if (!active) {
       this.handleTransportFailure(
@@ -813,9 +1064,10 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       return;
     }
     if (
-      this.disposalReason === 'abort' &&
+      this.disposalReason === 'kill' &&
       frame.type !== 'content' &&
-      frame.type !== 'notify'
+      frame.type !== 'notify' &&
+      frame.type !== 'oracle'
     ) {
       return;
     }
@@ -850,52 +1102,61 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
           );
           return;
         }
-        if (
-          this.activeToolCallDispatches.size >= REPL_MAX_OUTSTANDING_TOOL_CALLS
-        ) {
+        // The host keeps each call's records under its id, so a second call
+        // under one would take over the first's.
+        if (active.toolUseIds.has(frame.toolUseId)) {
+          this.handleTransportFailure(
+            workerRuntimeError('Script worker reused the id of an earlier call')
+          );
+          return;
+        }
+        active.toolUseIds.add(frame.toolUseId);
+        const binding = active.bindings.get(frame.toolName);
+        if (!binding) {
           this.handleTransportFailure(
             workerRuntimeError(
-              'Script worker exceeded outstanding tool-call budget',
-              {
-                limit: REPL_MAX_OUTSTANDING_TOOL_CALLS,
-              }
+              'Script worker called a tool its evaluation did not bind'
             )
           );
           return;
         }
-        const inputBytes = Buffer.byteLength(JSON.stringify(frame.input));
-        if (
-          this.outstandingToolInputBytes + inputBytes >
-          REPL_MAX_OUTSTANDING_TOOL_INPUT_BYTES
-        ) {
-          this.handleTransportFailure(
-            workerRuntimeError(
-              'Script worker exceeded outstanding tool-input byte budget',
-              { limit: REPL_MAX_OUTSTANDING_TOOL_INPUT_BYTES }
-            )
-          );
-          return;
-        }
-        this.outstandingToolInputBytes += inputBytes;
-        this.trackDispatch(
-          this.dispatchToolCall(frame, active.request),
-          inputBytes
-        );
+        // The worker's kernel owns the outstanding-call and in-flight input
+        // budgets; the host dispatches what it admitted.
+        this.trackDispatch(this.dispatchToolCall(frame, binding, active));
         return;
       }
+      case 'held':
+        if (!active.startedFrameReceived) {
+          this.handleTransportFailure(
+            workerRuntimeError(
+              'Script worker reported held results before starting its evaluation'
+            )
+          );
+          return;
+        }
+        // Taken bytes only grow, never past what was sent, and a worker
+        // cannot hold more than it has taken.
+        if (
+          frame.taken < this.heldTaken ||
+          frame.taken > this.heldSent ||
+          frame.bytes > frame.taken
+        ) {
+          this.handleTransportFailure(
+            workerRuntimeError(
+              'Script worker reported held results out of range'
+            )
+          );
+          return;
+        }
+        this.heldTaken = frame.taken;
+        this.heldBytes = frame.bytes;
+        return;
       case 'content':
         this.dispatchOutputEvent(
           active,
           'Script worker emitted content before starting its evaluation',
           'Script worker emitted content after evaluation was fenced',
-          () =>
-            'textCallId' in frame
-              ? active.request.onContent?.(
-                  frame.content,
-                  frame.textCallId,
-                  frame.more
-                )
-              : active.request.onContent?.(frame.content)
+          () => active.request.onContent?.(frame.content, frame.textCallId)
         );
         return;
       case 'notify':
@@ -904,6 +1165,22 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
           'Script worker sent a notification before starting its evaluation',
           'Script worker sent a notification after evaluation was fenced',
           () => active.request.onNotify?.(frame.eventId, frame.message)
+        );
+        return;
+      case 'oracle':
+        if (!active.request.dryRun) {
+          this.handleTransportFailure(
+            workerRuntimeError(
+              'Script worker sent an oracle record outside a dry run'
+            )
+          );
+          return;
+        }
+        this.dispatchOutputEvent(
+          active,
+          'Script worker sent an oracle record before starting its evaluation',
+          'Script worker sent an oracle record after evaluation was fenced',
+          () => active.request.onOracle?.(frame.record)
         );
         return;
       case 'exit':
@@ -917,18 +1194,40 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
         }
         this.trackDispatch(
           Promise.resolve().then(async () => await active.request.onExit?.()),
-          0,
           true
         );
         this.terminalFrameReceived = true;
         this.acceptingToolCalls = false;
         this.acceptingContent = false;
+        // exit() settles the evaluation while its program may still be
+        // running in the worker, so that worker takes no other.
+        this.retire();
         this.evaluationAbortController?.abort();
         void this.settleAfterDispatches(
           active,
-          () => active.result.resolve(null),
+          () => active.result.resolve(),
           this.activeContentDispatches
         );
+        return;
+      // Handed over as it arrives, so every claim is in before the terminal
+      // frame settles the evaluation. The guest claims a background launch
+      // once, after the frame that made the call and before its terminal one.
+      case 'task_claimed':
+        if (!active.startedFrameReceived) {
+          this.handleTransportFailure(
+            workerRuntimeError(
+              'Script worker claimed a Task before starting its evaluation'
+            )
+          );
+          return;
+        }
+        if (active.request.onTaskClaimed?.(frame.toolUseId) !== true) {
+          this.handleTransportFailure(
+            workerRuntimeError(
+              'Script worker claimed a call that is not an unclaimed background Task'
+            )
+          );
+        }
         return;
       case 'result':
         if (!active.startedFrameReceived) {
@@ -942,15 +1241,19 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
         this.terminalFrameReceived = true;
         this.acceptingToolCalls = false;
         this.acceptingContent = false;
-        void this.settleAfterDispatches(active, () =>
-          active.result.resolve(frame.output)
-        );
+        void this.settleAfterDispatches(active, () => active.result.resolve());
         return;
       case 'error': {
         const error = deserializeWorkerError(frame.error);
         this.terminalFrameReceived = true;
+        // A failed evaluation may leave its worker unlike the one that
+        // started it (a heap it filled, a budget it hit), so it serves no other.
+        this.retire();
         this.acceptingToolCalls = false;
         this.acceptingContent = false;
+        // The runtime reports its own failures this way, and may exit right
+        // after, so a worker that sent one is never released.
+        if (frame.error.origin === 'runtime') this.fenceTransport(error);
         if (!active.startedFrameReceived) active.started.reject(error);
         void this.settleAfterDispatches(active, () =>
           active.result.reject(error)
@@ -978,50 +1281,142 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       this.handleTransportFailure(workerRuntimeError(afterFenceMessage));
       return;
     }
-    this.trackDispatch(dispatch() ?? Promise.resolve(), 0, true);
+    this.trackDispatch(dispatch() ?? Promise.resolve(), true);
   }
 
   private async dispatchToolCall(
     frame: Extract<ReplWorkerOutboundFrame, { type: 'tool_call' }>,
-    request: ReplWorkerEvaluationRequest
+    binding: ReplToolBinding,
+    active: ActiveEvaluation
   ): Promise<void> {
-    let result: ReplInnerToolResult;
+    const { request } = active;
+    const queued = attributedCall(frame, binding, request.sites);
+    const { seen: _seen, ...call } = queued;
+    const refused = (error: unknown): ReplToolReply => ({
+      isError: true,
+      payload: encodePayload(
+        error instanceof Error ? error.message : String(error)
+      ),
+      sent: () => request.onToolCallRefused?.(call),
+    });
+    let reply: ReplToolReply | undefined;
     try {
-      const call = innerToolCall(frame);
-      request.onToolCallQueued?.(call);
-      const signal = this.getDispatchAbortSignal(request);
-      result = await this.toolCallLimiter.run(async () => {
-        if (signal.aborted) {
-          throw new ToolAbortError();
-        }
-        return await request.onToolCall({ ...call, abortSignal: signal });
-      });
+      request.onToolCallQueued?.(queued);
     } catch (error) {
-      result = {
-        isError: true,
-        content: error instanceof Error ? error.message : String(error),
-      };
+      reply = refused(error);
     }
+    const signal = this.getDispatchAbortSignal(request);
+    const settle = async () => {
+      if (reply === undefined) {
+        try {
+          if (signal.aborted) {
+            throw new ToolAbortError();
+          }
+          reply = await request.onToolCall({ abortSignal: signal, ...call });
+        } catch (error) {
+          reply = refused(error);
+        }
+      }
+      await this.sendToolResult(frame.toolUseId, reply);
+    };
+    // The limiter slot is held until the result is queued on stdin within
+    // STDIN_UNSENT_MAX_BYTES. The worker stops reading stdin at its
+    // queued-results bound, so results past both bounds wait in the tools
+    // behind the limiter, one per slot, instead of in this process's
+    // writable queue.
+    await (call.toolName === TOOL_LLM_ID_TASK
+      ? settle()
+      : this.toolCallLimiter.run(settle));
+  }
+
+  private async sendToolResult(
+    toolUseId: string,
+    reply: ReplToolReply
+  ): Promise<void> {
     if (this.transportFenced || this.transportFailure) {
       return;
     }
-    this.sendFrame({
-      type: 'tool_result',
-      toolUseId: frame.toolUseId,
-      isError: result.isError,
-      content: result.content,
-    });
+    // Charged and enqueued in one step, so the charge order is the wire
+    // order and the figure sent is the one every other worker's later charge
+    // will count this result in.
+    let heldElsewhere = 0;
+    for (const worker of ReplWorkerProcessClient.live) {
+      if (worker !== this) heldElsewhere += worker.heldFigure();
+    }
+    this.heldSent += reply.payload.heldBytes;
+    try {
+      // `sent` runs once the frame is queued on stdin, where the worker can
+      // already read it: a wait for the drain past the stdin bound holds
+      // the limiter slot, not the fingerprint a text() echoing this result
+      // is checked against.
+      await this.write(
+        encodeToolResultFrame(
+          { toolUseId, isError: reply.isError, heldElsewhere },
+          reply.payload
+        ),
+        () => reply.sent?.()
+      );
+    } catch (error) {
+      // A pipe that closed under an abort, or after a failure, is reported
+      // by the event that closed it.
+      if (
+        this.transportFenced ||
+        this.transportFailure ||
+        this.disposalReason
+      ) {
+        return;
+      }
+      throw error;
+    }
   }
 
-  private sendFrame(frame: ReplWorkerInboundFrame): void {
+  private sendFrame(
+    frame: Exclude<ReplWorkerInboundFrame, { type: 'tool_result' }>
+  ): Promise<void> {
+    return this.write(encodeFrame(frame));
+  }
+
+  /**
+   * Frames leave one at a time; `queued` runs when the frame is stdin's.
+   * Once stdin holds more than STDIN_UNSENT_MAX_BYTES the pipe has not
+   * taken, the next frame waits for the drain, so a worker that has stopped
+   * reading stdin holds the writer rather than growing its queue past that
+   * bound.
+   */
+  private write(buffers: Buffer[], queued?: () => void): Promise<void> {
+    const written = this.writes.then(() => this.writeFrame(buffers, queued));
+    this.writes = written.catch(() => {});
+    return written;
+  }
+
+  private async writeFrame(
+    buffers: Buffer[],
+    queued?: () => void
+  ): Promise<void> {
     const stdin = this.child.stdin as Writable | null;
     if (!stdin || stdin.destroyed || !stdin.writable) {
       throw workerRuntimeError('Script worker stdin is unavailable');
     }
-    stdin.write(`${JSON.stringify(frame)}\n`);
+    stdin.cork();
+    let taken = true;
+    let bytes = 0;
+    for (const buffer of buffers) {
+      taken = stdin.write(buffer) && taken;
+      bytes += buffer.length;
+    }
+    stdin.uncork();
+    queued?.();
+    if (taken) return;
+    this.stdinUnsentBytes += bytes;
+    if (this.stdinUnsentBytes > STDIN_UNSENT_MAX_BYTES) {
+      await stdinDrained(stdin);
+    }
   }
 
   private handleTransportFailure(error: Error): void {
+    this.retire();
+    // A result already received stands: only an evaluation still waiting
+    // for its terminal frame fails with the transport.
     if (this.transportFailure || this.terminalFrameReceived) {
       return;
     }
@@ -1048,20 +1443,26 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
   }
 
   /**
-   * A worker exit normally closes its outbound pipe before Bun emits the child
-   * `exit` event. Keep EOF provisional for one bounded exit grace so the
+   * The end of a pipe to the worker. A worker exit normally closes its pipes
+   * before Bun emits the child `exit` event, so while a caller waits on the
+   * worker the end stays provisional for one bounded exit grace, and the
    * process code, signal, and stderr diagnostic can remain the primary error.
+   * A worker that is exiting or stopped already retired.
    */
-  private observeControlFailure(
+  private observeTransportEnd(
     error: Error,
-    eventType: 'control_end' | 'control_close' | 'control_error'
+    eventType: 'control_end' | 'control_close' | 'control_error' | 'stdin_close'
   ): void {
     if (
       this.pendingControlFailure ||
       this.transportFailure ||
-      this.terminalFrameReceived ||
-      this.exited
+      this.exited ||
+      this.disposalReason
     ) {
+      return;
+    }
+    if (!this.awaited) {
+      this.handleTransportFailure(error);
       return;
     }
     this.fenceTransport(error);
@@ -1079,6 +1480,7 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
   private fenceTransport(error: Error): void {
     if (this.transportFenced) return;
     this.transportFenced = true;
+    this.retire();
     this.acceptingToolCalls = false;
     this.evaluationAbortController?.abort(error);
   }
@@ -1125,20 +1527,12 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       : request.abortSignal;
   }
 
-  private trackDispatch(
-    dispatch: Promise<void>,
-    inputBytes: number,
-    isContent = false
-  ): void {
-    const typedDispatches = isContent
-      ? this.activeContentDispatches
-      : this.activeToolCallDispatches;
+  private trackDispatch(dispatch: Promise<void>, isContent = false): void {
     this.activeDispatches.add(dispatch);
-    typedDispatches.add(dispatch);
+    if (isContent) this.activeContentDispatches.add(dispatch);
     const finish = () => {
       this.activeDispatches.delete(dispatch);
-      typedDispatches.delete(dispatch);
-      this.outstandingToolInputBytes -= inputBytes;
+      this.activeContentDispatches.delete(dispatch);
     };
     void dispatch.then(finish, (cause) => {
       finish();
@@ -1197,135 +1591,171 @@ export class ReplWorkerProcessClient implements ReplWorkerClient {
       return false;
     }
     this.exited = true;
-    processTracker.unregisterProcess(this.lifecycleTrackerId, this.pid);
+    // Whatever an unreleased evaluation held lives until the process does,
+    // so its charge leaves here, on every exit path.
+    ReplWorkerProcessClient.live.delete(this);
+    this.registration.unregister();
+    this.retire();
     this.resolveExit();
     return true;
   }
 }
 
 /**
- * Startup awaits the binary, sandbox policy, and any warmup before it spawns.
- * A scope that disposed or changed cwd meanwhile must cancel: continuing would
- * select the replacement cwd's sandbox for a stale cwd, or fail on the disposed
- * scope and disable Script process-wide. Outside a scope startup is always
- * current.
+ * Startup awaits the binary and sandbox policy before it spawns. A scope
+ * that disposed or changed cwd meanwhile must cancel: continuing would select
+ * the replacement cwd's sandbox for a stale cwd, or fail on the disposed
+ * scope and hide Script until a later start succeeds. Outside a scope startup
+ * is always current.
  */
-function captureStartupGeneration(): () => void {
-  const isCurrent = getAgentRuntimeScope()?.captureWorkingDirectoryGeneration();
-  return () => {
-    if (isCurrent && !isCurrent()) throw new ToolAbortError();
-  };
+export function captureStartupGeneration(): () => boolean {
+  const captured = getAgentRuntimeScope()?.captureWorkingDirectoryGeneration();
+  return () => captured?.() ?? true;
+}
+
+/** Excludes extraction, sandbox setup, transpilation, and failure cleanup. */
+function recordStartupLatency(
+  spawnedAt: number,
+  source: 'prewarm' | 'script' | 'oracle',
+  outcome: 'success' | 'error' | 'cancelled'
+): void {
+  Metrics.recordHistogram(
+    Metric.CLI_SCRIPT_WORKER_STARTUP_LATENCY,
+    performance.now() - spawnedAt,
+    { os: process.platform, arch: process.arch, source, outcome }
+  );
+}
+
+/** The identity a launch for this session and cwd has under the policy published now. */
+export function launchIdentity(sessionId: string, cwd: string): LaunchIdentity {
+  const resolved = path.resolve(cwd);
+  const env = createWorkerEnvironment(getAgentProcessHost().env());
+  const key = JSON.stringify([
+    sessionId,
+    resolved,
+    getSandboxService().launchGeneration,
+    Object.entries(env).toSorted(),
+  ]);
+  return { key, sessionId, cwd: resolved, env };
 }
 
 /**
- * Spawn the isolated native worker under the configured sandbox policy.
+ * The identity a launch for this session and cwd has once the sandbox has
+ * initialized: an initialization in flight publishes the policy a worker
+ * started now launches under. A failed initialization leaves the sandbox
+ * failing closed, which the launch reports as it wraps the worker. Rejects
+ * with a {@link ToolAbortError} once `isCurrent` says the scope moved on,
+ * whose services the identity must not be read from.
  */
-async function spawnReplWorkerClient({
-  sessionId,
-  cwd,
-  source,
-}: {
-  sessionId: string;
-  cwd: string;
-  source: 'prewarm' | 'script';
-}): Promise<ReplWorkerClient & { assertSuccessfulExit(): void }> {
-  const assertCurrent = captureStartupGeneration();
+export async function settledLaunchIdentity(
+  sessionId: string,
+  cwd: string,
+  isCurrent = captureStartupGeneration()
+): Promise<LaunchIdentity> {
+  if (!isCurrent()) throw new ToolAbortError();
+  await getSandboxService()
+    .waitForInitialization()
+    .catch(() => {});
+  if (!isCurrent()) throw new ToolAbortError();
+  return launchIdentity(sessionId, cwd);
+}
+
+/**
+ * Spawn the isolated native worker for `identity` under the sandbox policy
+ * published as it is prepared. A reinitialization since the identity was
+ * read moves the policy past the generation in its key, so a worker launched
+ * then serves no later caller.
+ */
+export async function spawnReplWorkerClient(
+  { key, sessionId, cwd, env }: LaunchIdentity,
+  source: 'prewarm' | 'script' | 'oracle'
+): Promise<LaunchedWorker> {
+  const isCurrent = captureStartupGeneration();
+  const assertCurrent = () => {
+    if (!isCurrent()) throw new ToolAbortError();
+  };
   // Daemon (Hackbot ADR-0003): an airgapped session's worker runs under
-  // bubblewrap, not the process-wide sandbox, and its failing to start says
-  // nothing about Script for the other sessions. The process-wide warmup
-  // runs no program and keeps the shared path.
-  const airgapped = source === 'script' && isHackbotAirgapSession();
+  // bubblewrap, not the sandbox service. Decided by the session for every
+  // source: the pool keys workers by session, so a prewarmed worker serves
+  // that session's Script calls.
+  const airgapped = isHackbotAirgapSession();
   let client: ReplWorkerProcessClient | undefined;
+  let spawnedAt: number | undefined;
   try {
     const binary = await ensureScriptRuntimeBinary();
     assertCurrent();
-    const sandbox = getSandboxService();
-    await sandbox.waitForInitialization();
-    assertCurrent();
-    const command =
-      process.platform === 'win32'
-        ? quoteCommand(binary)
-        : shellQuote.quote([binary]);
-    const descriptor = airgapped
-      ? airgapWorkerDescriptor(binary, cwd)
-      : await sandbox.wrapCommandArgv(command, [binary]);
-    assertCurrent();
-    const startedAt = performance.now();
-    let outcome: 'success' | 'error' | 'cancelled' = 'error';
-    let child: ChildProcess;
-    try {
-      const workload = wrapWorkloadCommand(
-        descriptor.argv[0]!,
-        descriptor.argv.slice(1)
-      );
-      child = spawn(workload.command, workload.args, {
-        detached: process.platform !== 'win32',
-        env: createWorkerEnvironment(descriptor.env),
-        shell: false,
-        stdio: ['pipe', 'pipe', 'pipe'],
-        windowsHide: true,
-      });
-      try {
-        // Observe spawn errors before a failed child has a PID.
-        await once(child, 'spawn');
-      } catch (error) {
-        child.stdin?.destroy();
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        throw error;
-      }
-      if (!child.pid) throw new MetaError('Failed to spawn Script worker');
-      const lifecycleTrackerId = `repl:${sessionId}:${child.pid}`;
-      processTracker.registerProcess(lifecycleTrackerId, child.pid, {
-        command: 'Script worker',
-        cwd,
-        startTime: Date.now(),
-        source: ProcessSource.ScriptWorker,
-      });
-      client = new ReplWorkerProcessClient({ child, lifecycleTrackerId });
-      await client.waitUntilReady();
-      outcome = 'success';
-    } catch (error) {
-      if (error instanceof ToolAbortError) outcome = 'cancelled';
-      throw error;
-    } finally {
-      // Excludes extraction, sandbox setup, transpilation, and failure cleanup.
-      Metrics.recordHistogram(
-        Metric.CLI_SCRIPT_WORKER_STARTUP_LATENCY,
-        performance.now() - startedAt,
-        { os: process.platform, arch: process.arch, source, outcome }
-      );
-    }
-    const readyClient = client;
-    return {
-      evaluate: (request) => {
-        const code = new ScriptTranspiler().transpile(
-          request.code,
-          request.bindings
-        );
-        const evaluation = readyClient.evaluate({ ...request, code });
-        const result = evaluation.result.catch((error: unknown) => {
-          throw withFailingStatement(error, code);
-        });
-        return { started: evaluation.started, result };
-      },
-      dispose: async (reason) => await readyClient.dispose(reason),
-      assertSuccessfulExit: () => {
-        if (child.exitCode !== 0 || child.signalCode !== null) {
-          throw new MetaError('Script worker warmup did not exit cleanly');
+    const airgap = airgapped ? airgapWorkerDescriptor(binary, cwd) : undefined;
+    const descriptor: SandboxLaunch = airgap
+      ? {
+          file: airgap.argv[0],
+          args: airgap.argv.slice(1),
+          cwd,
+          env: { ...env, ...airgap.env },
+          windowsVerbatimArguments: false,
         }
-      },
-    };
-  } catch (error) {
-    if (!(error instanceof ToolAbortError) && !airgapped) {
-      workerAvailable = false;
+      : await getSandboxService().prepareLaunch({
+          file: binary,
+          args: [],
+          cwd,
+          env,
+        });
+    try {
+      assertCurrent();
+    } catch (error) {
+      descriptor.release?.();
+      throw error;
     }
-    await client?.dispose('abort');
-    if (error instanceof ToolAbortError) throw error;
+    const tracker = getProcessTracker();
+    const workload = wrapWorkloadCommand(descriptor.file, descriptor.args);
+    spawnedAt = performance.now();
+    const child = spawn(workload.command, workload.args, {
+      cwd,
+      detached: process.platform !== 'win32',
+      env: createWorkerEnvironment(descriptor.env),
+      shell: false,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    if (descriptor.release) {
+      child.once('exit', descriptor.release);
+      child.once('error', descriptor.release);
+    }
+    try {
+      // Observe spawn errors before a failed child has a PID.
+      await once(child, 'spawn');
+    } catch (error) {
+      child.stdin?.destroy();
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      throw error;
+    }
+    if (!child.pid) throw new MetaError('Failed to spawn Script worker');
+    client = new ReplWorkerProcessClient({ child, tracker, sessionId, cwd });
+    assertCurrent();
+    await client.waitUntilReady();
+    assertCurrent();
+    recordStartupLatency(spawnedAt, source, 'success');
+    return { key, client };
+  } catch (error) {
+    // A scope that moved on cancelled this startup, whatever its worker
+    // reported while the scope's services tore it down.
+    const cancelled = !isCurrent();
+    if (spawnedAt !== undefined) {
+      recordStartupLatency(
+        spawnedAt,
+        source,
+        cancelled ? 'cancelled' : 'error'
+      );
+    }
+    await client?.kill();
+    if (cancelled) throw new ToolAbortError();
+    // A stale binary is named up front: the fix is the user's, not a retry.
+    const mismatch = staleRuntimeMismatch(error);
+    const stale = mismatch ? ` ${mismatch.message}` : '';
     const failure = new ScriptRunError(
       airgapped
         ? `Script worker could not start under hackbot-airgap: ${error instanceof Error ? error.message : String(error)}. Use direct tools instead.`
-        : 'Script worker could not start. Use direct tools instead; Script is disabled until Droid restarts.',
+        : `Script worker could not start.${stale} Use direct tools instead.`,
       ScriptFailureCategory.WorkerStartup,
       { cause: error }
     );
@@ -1335,96 +1765,23 @@ async function spawnReplWorkerClient({
   }
 }
 
-/** Start an optional, process-wide warmup during session setup, never a user turn. */
-export function prewarmReplWorker({ cwd }: { cwd: string }): Promise<void> {
-  if (!workerAvailable) return Promise.resolve();
-  workerWarmup ??= Promise.resolve()
-    .then(() =>
-      getStartupTraceRecorder().runOperation(
-        {
-          name: SpanName.CLI_STARTUP_PHASE,
-          phase: StartupPhase.ScriptWorkerWarm,
-          join: StartupOperationJoin.Detached,
-        },
-        async () => {
-          const client = await spawnReplWorkerClient({
-            sessionId: 'prewarm',
-            cwd,
-            source: 'prewarm',
-          });
-          const abort = new AbortController();
-          let completed = false;
-          let unexpectedTool = false;
-          const output: ReplOutputContent[] = [];
-          let timeout: ReturnType<typeof setTimeout> | undefined;
-          const deadline = new Promise<never>((_, reject) => {
-            timeout = setTimeout(() => {
-              abort.abort();
-              reject(new MetaError('Script worker warmup timed out'));
-            }, WORKER_WARMUP_EVALUATION_TIMEOUT_MS);
-            timeout.unref?.();
-          });
-          try {
-            const evaluation = client.evaluate({
-              code: 'text(1 + 1)',
-              bindings: [],
-              abortSignal: abort.signal,
-              onContent: async (content) => {
-                output.push(content);
-              },
-              onToolCall: async () => {
-                unexpectedTool = true;
-                throw new MetaError(
-                  'Unexpected tool call during Script worker warmup'
-                );
-              },
-            });
-            await Promise.race([
-              Promise.all([evaluation.started, evaluation.result]),
-              deadline,
-            ]);
-            // The worker discards a program's trailing value (its result is
-            // always null), so the probe checks the text() output instead.
-            const [content] = output;
-            if (
-              unexpectedTool ||
-              output.length !== 1 ||
-              content?.type !== 'text' ||
-              content.text !== '2'
-            )
-              throw new MetaError('Invalid Script worker warmup result');
-            completed = true;
-          } finally {
-            clearTimeout(timeout);
-            await client.dispose(completed ? 'complete' : 'abort');
-          }
-          client.assertSuccessfulExit();
-        }
-      )
-    )
-    .catch((error: unknown) => {
-      // Evaluation failures may retry; creation failures use direct tools instead.
-      workerWarmup = undefined;
-      logWarn('[Script] Worker warmup failed', {
-        errorName: getErrorKind(error),
-      });
-    });
-  return workerWarmup;
-}
-
-/** Each evaluation still owns a fresh worker after any startup warmup settles. */
-export async function createReplWorkerClient(options: {
-  sessionId: string;
-  cwd: string;
-}): Promise<ReplWorkerClient> {
-  const assertCurrent = captureStartupGeneration();
-  if (workerWarmup) await workerWarmup;
-  assertCurrent();
-  if (!workerAvailable) {
-    throw new ScriptRunError(
-      'Script worker is unavailable. Use direct tools instead; restart Droid to retry Script.',
-      ScriptFailureCategory.WorkerStartup
-    );
-  }
-  return await spawnReplWorkerClient({ ...options, source: 'script' });
+/** Evaluate on `client`, transpiling a real run's program; a dry run's code arrives instrumented. */
+export function evaluateTranspiled(
+  client: ReplWorkerProcessClient,
+  request: ReplWorkerEvaluationRequest
+): ReplWorkerEvaluation {
+  if (request.dryRun) return client.evaluate(request);
+  const script = new ScriptTranspiler().transpile(
+    request.code,
+    request.bindings
+  );
+  const evaluation = client.evaluate({
+    ...request,
+    code: script.code,
+    sites: script.sites,
+  });
+  const result = evaluation.result.catch((error: unknown) => {
+    throw withFailingStatement(error, script);
+  });
+  return { started: evaluation.started, result };
 }

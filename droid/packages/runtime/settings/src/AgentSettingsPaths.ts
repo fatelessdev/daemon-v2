@@ -1,6 +1,6 @@
+import { getFactoryHome } from '../../cli/src';
 import { AGENT_DIR_NAME, AGENTS_DIR_NAME } from './constants';
 import { DotFolderPaths } from './DotFolderPaths';
-import { getFactoryHome } from '../../cli/src';
 
 import type { AgentSettingsPathsResult } from './types';
 

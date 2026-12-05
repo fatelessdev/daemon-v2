@@ -5,6 +5,23 @@ import { SessionTagSchema } from '@factory/droid-sdk-core/protocol/session';
 import { DroidExecutionStatus } from '../../session/enums';
 import { PrincipalKindSchema } from '../service-accounts/schemas';
 
+/** Service-only existence facts, not a caller's readable session list. */
+export const PremSessionExistenceReadRequestSchema = z.object({
+  organizationId: z.string().min(1).max(256),
+  sessionIds: z
+    .array(z.string().uuid())
+    .max(1000)
+    .transform((ids) => [...new Set(ids.map((id) => id.toLowerCase()))]),
+});
+export const PremSessionExistenceReadResponseSchema = z.object({
+  sessionIds: z.array(
+    z
+      .string()
+      .uuid()
+      .transform((id) => id.toLowerCase())
+  ),
+});
+
 /** Global attests a current execution binding; this scope never grants org-wide access. */
 const backgroundSessionScope = z.object({
   organizationId: z.string().min(1).max(256),

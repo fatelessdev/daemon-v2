@@ -4,7 +4,12 @@ import { randomUUID } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
-import { ClientType, DroidMode, DroidSubMode } from '@factory/common/shared';
+import {
+  ClientType,
+  DroidMode,
+  DroidSubMode,
+  FactoryTelemetryConsent,
+} from '@factory/common/shared';
 import {
   setLogToConsole,
   getSentryAdapter,
@@ -16,7 +21,10 @@ import {
 } from '@factory/logging';
 import { LogLevel } from '@factory/logging/enums';
 import { MetaError } from '@factory/logging/errors';
-import { NodeTelemetryClient } from '@factory/logging/node';
+import {
+  getTelemetryIngestUrl,
+  NodeTelemetryClient,
+} from '@factory/logging/node';
 import { SpanAttribute } from '@factory/logging/tracing';
 import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
 
@@ -31,16 +39,16 @@ import {
 import { getAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { getFactoryTelemetryConsent } from '@/telemetry/consent';
-import { FactoryTelemetryConsent } from '@/telemetry/enums';
 import { ClientMode } from '@/utils/enums';
 import {
   classifyStartupProcess,
   getStartupRunId,
   isStartupMetricName,
 } from '@/utils/startupProcess';
-import { getTerminalInfo } from '@/utils/terminalInfo';
+import { getTerminalInfo, getTerminalSession } from '@/utils/terminalInfo';
 import type { StartupProcessContext } from '@/utils/types';
 
+import type { ToolOutputDisplay, TuiDisplay } from '@factory/common/cli';
 import type { MissionV2SessionTagMetadata } from '@factory/common/session';
 
 type MissionV2TelemetryIdentity = Pick<
@@ -77,6 +85,19 @@ export function setMissionIdProvider(
   provider: (() => string | null) | null
 ): void {
   missionIdProvider = provider;
+}
+
+/** Mission v1 id of the session in the current runtime scope. */
+export function getAmbientMissionId(): string | undefined {
+  const scope = getAgentRuntimeScope();
+  const provider = scope
+    ? scope.telemetryContext.missionIdProvider
+    : missionIdProvider;
+  try {
+    return provider?.() ?? undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // Pluggable accessor for the Missions 2.0 identity of the current session,
@@ -127,17 +148,49 @@ export function setHostIdentityProvider(
   hostIdentityProvider = provider;
 }
 
+// The TUI's chat display and tool output display, on every event so crashes
+// and errors split by them. Unset outside the TUI, and the display also where
+// the fullscreen gate is off.
+let tuiDisplay: TuiDisplay | undefined;
+let toolOutputDisplay: ToolOutputDisplay | undefined;
+
+export function setTuiDisplayTag(display: TuiDisplay): void {
+  tuiDisplay = display;
+  if (isSentryEnabled()) getSentryAdapter()?.setTag('tuiDisplay', display);
+}
+
+export function setToolOutputDisplayTag(mode: ToolOutputDisplay): void {
+  toolOutputDisplay = mode;
+  if (isSentryEnabled()) {
+    getSentryAdapter()?.setTag('toolOutputDisplay', mode);
+  }
+}
+
 // Tags copied onto aggregated product metric datapoints, which otherwise
 // carry only each emission's own labels. Restricted to bounded enums so they
 // add at most a small constant factor to per-process series cardinality; join
-// keys (sessionId, modelId, ...) stay on the per-event leg.
+// keys (sessionId, modelId, ...) stay on the per-event leg. missionV2Id is the
+// exception: analytics attributes model calls to workstreams with it, and it
+// only splits series by the workstreams one process serves per interval.
 const PRODUCT_METRIC_CONTEXT_TAG_KEYS = [
   'clientMode',
   'droidMode',
+  'inScreen',
+  'inTmux',
   'isByok',
   'isDroidExec',
+  'isSsh',
+  'isWsl',
+  'missionV2Id',
+  'missionV2Role',
+  'outerTerminal',
+  'platform',
   'terminal',
+  'toolOutputDisplay',
+  'tuiDisplay',
 ] as const;
+
+const DAEMON_TERMINAL_TAG = 'factory-daemon-terminal';
 
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -205,6 +258,7 @@ export class CliTelemetryClient extends NodeTelemetryClient {
         getFactoryTelemetryConsent() === FactoryTelemetryConsent.Denied,
       isWebTelemetryDeferred: () =>
         getFactoryTelemetryConsent() === FactoryTelemetryConsent.Unknown,
+      getWebIngestUrl: getTelemetryIngestUrl,
     });
 
     this.deploymentEnv = config.deploymentEnv;
@@ -248,19 +302,29 @@ export class CliTelemetryClient extends NodeTelemetryClient {
     const osName = this.getOsName();
     if (osName) tags.os = osName;
 
-    const termInfo = getTerminalInfo();
+    // A daemon pane passes on whichever terminal the daemon's own shell ran
+    // in, so its emulator tags would name the wrong terminal.
+    const termInfo = this.startupProcessContext.isDaemonTerminal
+      ? { name: DAEMON_TERMINAL_TAG, version: undefined }
+      : getTerminalInfo();
     if (termInfo.name) tags.terminal = termInfo.name;
     if (termInfo.version) tags.terminalVersion = termInfo.version;
+    if (!this.startupProcessContext.isDaemonTerminal) {
+      const session = getTerminalSession();
+      tags.inTmux = String(session.inTmux);
+      tags.inScreen = String(session.inScreen);
+      tags.isSsh = String(session.isSsh);
+      tags.isWsl = String(session.isWsl);
+      if (session.outerTerminal) tags.outerTerminal = session.outerTerminal;
+    }
+    if (tuiDisplay) tags.tuiDisplay = tuiDisplay;
+    if (toolOutputDisplay) tags.toolOutputDisplay = toolOutputDisplay;
 
-    // Client mode tag
-    // Embedded agents share the process telemetry exporter but carry their
-    // own runtime/session attribution.
+    // The client mode is the process's front end, so agents hosted in it
+    // report it too.
+    if (this.clientMode) tags.clientMode = this.clientMode;
     const runtimeScope = getAgentRuntimeScope();
     const scopedTelemetry = runtimeScope?.telemetryContext;
-    const clientMode = runtimeScope
-      ? scopedTelemetry?.clientMode
-      : this.clientMode;
-    if (clientMode) tags.clientMode = clientMode;
     try {
       const scopedRuntime = runtimeScope ? getDroidRuntimeService() : undefined;
       const droidMode = runtimeScope
@@ -363,20 +427,8 @@ export class CliTelemetryClient extends NodeTelemetryClient {
     // rather than relying on each call site to pass it explicitly. Returns
     // null outside mission sessions; in that case we OMIT the key entirely.
     // Wrapped in try/catch for the same reasons as factoryTier above.
-    const activeMissionIdProvider = runtimeScope
-      ? scopedTelemetry?.missionIdProvider
-      : missionIdProvider;
-    if (activeMissionIdProvider) {
-      try {
-        const missionId = activeMissionIdProvider();
-        if (missionId) {
-          tags.missionId = missionId;
-        }
-      } catch {
-        // Session service not available yet — omit missionId rather than
-        // risking recursive logging (this class must never call logging).
-      }
-    }
+    const missionId = getAmbientMissionId();
+    if (missionId) tags.missionId = missionId;
 
     // Missions 2.0 tags: the orchestrator's session id joins every session of
     // one mission, and the role splits orchestrator from agent work.
@@ -432,15 +484,13 @@ export class CliTelemetryClient extends NodeTelemetryClient {
       const value = tags[key];
       if (value !== undefined) context[key] = value;
     }
+    // Stamped by NodeTelemetryClient.addEvent rather than getAdditionalTags.
+    if (this.config.isCi) context.ci = 'true';
+    if (this.config.isEvaluationTrial) context.evaluation = 'true';
     return context;
   }
 
   public setClientMode(clientMode: ClientMode): void {
-    const runtimeScope = getAgentRuntimeScope();
-    if (runtimeScope) {
-      runtimeScope.telemetryContext.clientMode = clientMode;
-      return;
-    }
     this.clientMode = clientMode;
     if (isSentryEnabled()) {
       const adapter = getSentryAdapter();
@@ -601,29 +651,21 @@ export class CliTelemetryClient extends NodeTelemetryClient {
   }
 
   /**
-   * Synchronously initialize the logging system at module load time
-   * This ensures telemetry client is ready before any other code runs
+   * Installs the process's log sink and returns the process's telemetry
+   * client. A repeat call returns the existing client.
    */
-  public static initializeSync(): void {
+  public static initializeSync(): CliTelemetryClient {
     if (CliTelemetryClient.instance) {
-      return; // Already initialized
+      return CliTelemetryClient.instance; // Already initialized
     }
 
     // Allow overriding the log file path via env var
     const envLogFile = getLogFileOverride();
-    let logFilePath: string;
-
-    let logsDir: string;
-    if (envLogFile) {
-      logFilePath = path.resolve(envLogFile);
-      logsDir = path.dirname(logFilePath);
-    } else {
-      logsDir = getFactoryHomeOperationalPath('logs');
-      logFilePath = path.join(logsDir, 'droid-log-single.log');
-    }
-    if (!fs.existsSync(logsDir)) {
-      fs.mkdirSync(logsDir, { recursive: true });
-    }
+    // Every disk flush creates the log folder itself, so a folder that cannot
+    // be made costs the file, never the sink.
+    const logFilePath = envLogFile
+      ? path.resolve(envLogFile)
+      : getFactoryHomeOperationalPath('logs', 'droid-log-single.log');
 
     // Create telemetry client instance (constructor is already synchronous)
     CliTelemetryClient.instance = new CliTelemetryClient({
@@ -633,6 +675,7 @@ export class CliTelemetryClient extends NodeTelemetryClient {
 
     // Route logs through the telemetry client's sink
     setLogToConsole(CliTelemetryClient.instance.getLogFunction());
+    return CliTelemetryClient.instance;
   }
 
   private static isValidDroidInstallationId(

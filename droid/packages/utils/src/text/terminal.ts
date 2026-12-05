@@ -21,7 +21,17 @@ function isControlByte(code: number): boolean {
   return code < 0x20 || code === 0x7f || (code >= 0x80 && code <= 0x9f);
 }
 
-function consumeCsi(input: string, start: number): number | null {
+interface EscapeScan {
+  /** Index just past the sequence, or past the bytes skipped when malformed. */
+  end: number;
+  /** False when the input ended before the sequence did. */
+  terminated: boolean;
+  /** Parameters of an SGR sequence, which a caller may keep. */
+  sgrParams?: string;
+}
+
+/** CSI from its parameter bytes; a malformed one skips only its introducer. */
+function scanCsi(input: string, start: number): EscapeScan {
   let index = start;
   while (index < input.length && isParamByte(input.charCodeAt(index))) {
     index++;
@@ -29,35 +39,78 @@ function consumeCsi(input: string, start: number): number | null {
   while (index < input.length && isIntermediateByte(input.charCodeAt(index))) {
     index++;
   }
-  if (index >= input.length || !isFinalByte(input.charCodeAt(index))) {
-    return null;
+  if (index >= input.length) return { end: start, terminated: false };
+  if (!isFinalByte(input.charCodeAt(index))) {
+    return { end: start, terminated: true };
   }
-  return index;
+  return {
+    end: index + 1,
+    terminated: true,
+    ...(input[index] === 'm' ? { sgrParams: input.slice(start, index) } : {}),
+  };
 }
 
 /** nF escape (e.g. ESC ( B charset selection): intermediates, then a final byte. */
-function consumeNfEscape(input: string, start: number): number {
+function scanNfEscape(input: string, start: number): EscapeScan {
   let index = start;
   while (index < input.length && isIntermediateByte(input.charCodeAt(index))) {
     index++;
   }
   const code = input.charCodeAt(index);
-  return code >= 0x30 && code <= 0x7e ? index + 1 : index;
+  if (code >= 0x30 && code <= 0x7e) return { end: index + 1, terminated: true };
+  return { end: index, terminated: index < input.length };
 }
 
-function consumeToStringTerminator(input: string, start: number): number {
+/** OSC, DCS, SOS, PM, or APC payload up to its BEL, ST, or ESC \ terminator. */
+function scanControlString(input: string, start: number): EscapeScan {
   let index = start;
   while (index < input.length) {
     const char = input[index];
     if (char === BEL || char === ST) {
-      return index + 1;
+      return { end: index + 1, terminated: true };
     }
     if (char === ESC && input[index + 1] === '\\') {
-      return index + 2;
+      return { end: index + 2, terminated: true };
     }
     index++;
   }
-  return input.length;
+  return { end: input.length, terminated: false };
+}
+
+/** The escape sequence introduced at `index`, or undefined for other bytes. */
+function scanEscape(text: string, index: number): EscapeScan | undefined {
+  const code = text.charCodeAt(index);
+  if (code === 0x1b) {
+    const next = text[index + 1];
+    if (next === undefined) return { end: text.length, terminated: false };
+    if (next === '[') return scanCsi(text, index + 2);
+    if (
+      next === ']' ||
+      next === 'P' ||
+      next === 'X' ||
+      next === '^' ||
+      next === '_'
+    ) {
+      return scanControlString(text, index + 2);
+    }
+    if (isIntermediateByte(next.charCodeAt(0))) {
+      return scanNfEscape(text, index + 1);
+    }
+    // The sequence takes the whole character after ESC, astral ones included.
+    const width = (text.codePointAt(index + 1) ?? 0) > 0xffff ? 2 : 1;
+    return { end: index + 1 + width, terminated: true };
+  }
+  if (code === 0x9b) return scanCsi(text, index + 1);
+  if (
+    code === 0x9d ||
+    code === 0x90 ||
+    code === 0x98 ||
+    code === 0x9e ||
+    code === 0x9f
+  ) {
+    return scanControlString(text, index + 1);
+  }
+  return undefined;
 }
 
 interface LineEditor {
@@ -126,21 +179,29 @@ function createLineEditor(): LineEditor {
   };
 }
 
-/**
- * Removes terminal control sequences while preserving newlines and expanding
- * tabs. SGR color and styling sequences are preserved unless explicitly
- * stripped for security-sensitive surfaces.
- */
-export function sanitizeTerminalText(
-  text: string,
-  options: SanitizeTerminalTextOptions = {}
-): string {
+/** Options only `stripEscapeSequences` sets on top of the public ones. */
+interface TerminalScanOptions extends SanitizeTerminalTextOptions {
+  /** Keeps every control character outside an escape sequence verbatim. */
+  preserveControlCharacters?: boolean;
+  /**
+   * Drops only the introducer of a sequence the text ends before finishing
+   * and keeps what follows, instead of consuming the rest of the text.
+   */
+  keepUnterminated?: boolean;
+}
+
+/** ESC plus the byte after it, or a lone ESC or 8-bit introducer. */
+function introducerLength(text: string, index: number): number {
+  return text.charCodeAt(index) === 0x1b && index + 1 < text.length ? 2 : 1;
+}
+
+function scanTerminalText(text: string, options: TerminalScanOptions): string {
   if (!text) {
     return text;
   }
-
   const stripSgr = options.stripSgr === true;
   const preserveTabs = options.preserveTabs === true;
+  const preserveControlCharacters = options.preserveControlCharacters === true;
   // Text without line controls renders the same with or without an editor.
   const editor =
     options.applyLineControls && /[\r\b]/.test(text)
@@ -170,60 +231,22 @@ export function sanitizeTerminalText(
     }
     emit(text.slice(runStart, index));
 
-    if (text[index] === ESC) {
-      const next = text[index + 1];
-      if (!next) {
-        index = text.length;
-      } else if (next === '[') {
-        const csiEnd = consumeCsi(text, index + 2);
-        if (csiEnd !== null) {
-          if (text[csiEnd] === 'm') {
-            emitSgr(
-              text.slice(index, csiEnd + 1),
-              text.slice(index + 2, csiEnd)
-            );
-          }
-          index = csiEnd + 1;
-        } else {
-          index += 2;
-        }
-      } else if (
-        next === ']' ||
-        next === 'P' ||
-        next === 'X' ||
-        next === '^' ||
-        next === '_'
-      ) {
-        index = consumeToStringTerminator(text, index + 2);
-      } else if (isIntermediateByte(next.charCodeAt(0))) {
-        index = consumeNfEscape(text, index + 1);
-      } else {
-        index += 2;
+    const escape = scanEscape(text, index);
+    if (escape && !escape.terminated && options.keepUnterminated) {
+      index += introducerLength(text, index);
+    } else if (escape) {
+      if (escape.sgrParams !== undefined) {
+        emitSgr(text.slice(index, escape.end), escape.sgrParams);
       }
-    } else if (code === 0x9b) {
-      const csiEnd = consumeCsi(text, index + 1);
-      if (csiEnd !== null) {
-        if (text[csiEnd] === 'm') {
-          emitSgr(text.slice(index, csiEnd + 1), text.slice(index + 1, csiEnd));
-        }
-        index = csiEnd + 1;
-      } else {
-        index++;
-      }
-    } else if (
-      code === 0x9d ||
-      code === 0x90 ||
-      code === 0x98 ||
-      code === 0x9e ||
-      code === 0x9f
-    ) {
-      index = consumeToStringTerminator(text, index + 1);
+      index = escape.end;
     } else {
       const char = text.charAt(index);
       if (char === '\r' && editor) {
         editor.carriageReturn();
       } else if (char === '\b' && editor) {
         editor.backspace();
+      } else if (preserveControlCharacters) {
+        emit(char);
       } else if (char === '\t') {
         emit(preserveTabs ? '\t' : TAB_REPLACEMENT);
       }
@@ -234,6 +257,39 @@ export function sanitizeTerminalText(
 
   emit(text.slice(runStart));
   return editor ? editor.finish() : sanitized;
+}
+
+/**
+ * Removes terminal control sequences while preserving newlines and expanding
+ * tabs. SGR color and styling sequences are preserved unless explicitly
+ * stripped for security-sensitive surfaces.
+ */
+export function sanitizeTerminalText(
+  text: string,
+  options: SanitizeTerminalTextOptions = {}
+): string {
+  return scanTerminalText(text, options);
+}
+
+/**
+ * Removes escape sequences and nothing else: tabs, newlines, and other
+ * control characters stay for the caller to handle. For text a person typed
+ * or pasted, pass `unterminated: 'keep'`: a sequence the text ends inside of
+ * then loses only its introducer, so a stray `ESC ]` cannot swallow the rest
+ * of a command. Terminal output keeps the default, which consumes it.
+ */
+export function stripEscapeSequences(
+  text: string,
+  {
+    keepSgr = false,
+    unterminated = 'consume',
+  }: { keepSgr?: boolean; unterminated?: 'consume' | 'keep' } = {}
+): string {
+  return scanTerminalText(text, {
+    stripSgr: !keepSgr,
+    preserveControlCharacters: true,
+    keepUnterminated: unterminated === 'keep',
+  });
 }
 
 /**

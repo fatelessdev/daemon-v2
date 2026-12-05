@@ -1,30 +1,84 @@
-import { Box, measureElement, Text, type DOMElement } from 'ink';
-import React, { useLayoutEffect, useMemo, useRef } from 'react';
+import {
+  Box,
+  measureElement,
+  Text,
+  useIsScreenReaderEnabled,
+  type DOMElement,
+} from 'ink';
+import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 
-import { ToolResultDisplay } from '@factory/common/cli';
+import { ToolOutputDisplay } from '@factory/common/cli';
 
 import { COLORS } from '@/components/chat/themedColors';
+import {
+  ImageCellsProvider,
+  mentionedImageScope,
+  useImageScopeVersion,
+} from '@/components/InlineImages';
 import { buildUiMessages } from '@/components/useUiMessages';
 import { MessageRole } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { getSettingsService } from '@/services/SettingsService';
 import { deriveCliMessages } from '@/utils/deriveCliMessages';
+import { getWrappedTextRowCount } from '@/utils/displayWidth';
+import { getHistoryMessageSourceId } from '@/utils/messageUtils';
+import { buildLanedTranscriptUnits } from '@/utils/scriptLanes';
 import {
   getTranscriptHistoryPageNumber,
   getTranscriptHistoryViewportOffset,
   hasOlderTranscriptHistoryRows,
 } from '@/utils/transcriptHistoryWindow';
 import {
-  buildTranscriptRenderUnits,
+  getUnitMentionClaims,
   renderTranscriptUnit,
+  requestMentionedImages,
 } from '@/utils/transcriptRenderPlan';
+import { useTranscriptShellSearchDialect } from '@/utils/transcriptView';
 import type {
+  ImageScope,
+  RemoteImageScope,
   TranscriptHistoryDaemonPage,
   TranscriptHistoryWindow,
   TranscriptRenderUnit,
 } from '@/utils/types';
 
 const UNMEASURED_PAGE_OFFSET_ROWS = 1_000_000;
+/** The footer's padding on each side. */
+const FOOTER_INSET = 1;
+/** A page number at least as wide as any a footer shows. */
+const WIDEST_FOOTER_PAGE = 9_999;
+
+function getTranscriptHistoryFooterText(page: number, older: boolean): string {
+  const t = getI18n().t.bind(getI18n());
+  return `${t('common:transcriptScroll.header', { page })} · ${t(
+    older ? 'common:transcriptScroll.hint' : 'common:transcriptScroll.startHint'
+  )}`;
+}
+
+/**
+ * The rows under the history's pages at `width`, margins included: the
+ * footer, whichever hint it shows, and `error` above it. A narrow terminal
+ * wraps them.
+ */
+export function getTranscriptHistoryFooterRows(
+  width: number,
+  error?: string
+): number {
+  const textWidth = Math.max(1, width - 2 * FOOTER_INSET);
+  const errorRows = error ? 1 + getWrappedTextRowCount(error, textWidth) : 0;
+  return (
+    errorRows +
+    1 +
+    Math.max(
+      ...[true, false].map((older) =>
+        getWrappedTextRowCount(
+          getTranscriptHistoryFooterText(WIDEST_FOOTER_PAGE, older),
+          textWidth
+        )
+      )
+    )
+  );
+}
 
 /**
  * Reports a page's rendered rows and, ascending, the rows between the page's
@@ -37,12 +91,13 @@ type TranscriptHistoryPageMeasureHandler = (
   messageRows: number[]
 ) => void;
 
-function isUserMessageUnit(unit: TranscriptRenderUnit): boolean {
-  return (
-    unit.kind === 'item' &&
+/** The id of the user message a unit draws a text block of, if it does. */
+function getUserMessageId(unit: TranscriptRenderUnit): string | undefined {
+  return unit.kind === 'item' &&
     'role' in unit.item &&
     unit.item.role === MessageRole.User
-  );
+    ? getHistoryMessageSourceId(unit.item)
+    : undefined;
 }
 
 interface TranscriptHistoryPanelProps {
@@ -51,15 +106,21 @@ interface TranscriptHistoryPanelProps {
   maxRows: number;
   error?: string;
   showThinking?: boolean;
+  /** Bumped by a chat repaint; remounts the pages so they reread settings. */
+  repaintKey: number;
   onPageHeight: TranscriptHistoryPageMeasureHandler;
+  /** Where the images replies name are read, for a remote transcript. */
+  remoteImageScope?: RemoteImageScope;
 }
 
 interface TranscriptHistoryPageSegmentProps {
   page: TranscriptHistoryDaemonPage;
   isMeasured: boolean;
   contentWidth: number;
-  compact: boolean;
+  toolOutputMode: ToolOutputDisplay;
+  hookRowsShown: boolean;
   showThinking?: boolean;
+  images: ImageScope | undefined;
   onPageHeight: TranscriptHistoryPageMeasureHandler;
 }
 
@@ -73,45 +134,69 @@ const TranscriptHistoryPageSegment = React.memo(
     page,
     isMeasured,
     contentWidth,
-    compact,
+    toolOutputMode,
+    hookRowsShown,
     showThinking = false,
+    images,
     onPageHeight,
   }: TranscriptHistoryPageSegmentProps) => {
     const contentRef = useRef<DOMElement | null>(null);
-    const messageNodesRef = useRef(
-      new Map<string, { node: DOMElement; isUser: boolean }>()
-    );
+    const messageNodesRef = useRef(new Map<string, DOMElement>());
+    const imagesVersion = useImageScopeVersion(images);
+    const shellSearchDialect = useTranscriptShellSearchDialect();
     const units = useMemo(
       () =>
-        buildTranscriptRenderUnits(
+        buildLanedTranscriptUnits(
           buildUiMessages(deriveCliMessages(page.messages)),
           {
             includeHeader: false,
             reskin: true,
             view: { kind: 'chat', showThinking },
+            images,
+            toolOutputMode,
+            hookRowsShown,
+            shellSearchDialect,
           }
         ),
-      [page.messages, showThinking]
+      [
+        hookRowsShown,
+        images,
+        imagesVersion,
+        page.messages,
+        shellSearchDialect,
+        showThinking,
+        toolOutputMode,
+      ]
     );
+    useEffect(() => {
+      requestMentionedImages(units.map(getUnitMentionClaims));
+    }, [units]);
 
     useLayoutEffect(() => {
       const node = contentRef.current;
       if (!node) return;
       const { height } = measureElement(node);
-      const userTurnRows: number[] = [];
+      // A user message with several text blocks draws a unit per block; its
+      // turn ends below the last of them.
+      const userTurnRows = new Map<string, number>();
       const messageRows: number[] = [];
-      for (const message of messageNodesRef.current.values()) {
-        const layout = message.node.yogaNode;
+      for (const unit of units) {
+        const layout = messageNodesRef.current.get(unit.unitId)?.yogaNode;
         if (!layout) continue;
         const rows =
           height - layout.getComputedTop() - layout.getComputedHeight();
         messageRows.push(rows);
-        if (message.isUser) userTurnRows.push(rows);
+        const userMessageId = getUserMessageId(unit);
+        if (userMessageId === undefined) continue;
+        userTurnRows.set(
+          userMessageId,
+          Math.min(rows, userTurnRows.get(userMessageId) ?? rows)
+        );
       }
       onPageHeight(
         page.index,
         height,
-        userTurnRows.toSorted((a, b) => a - b),
+        [...userTurnRows.values()].toSorted((a, b) => a - b),
         messageRows.toSorted((a, b) => a - b)
       );
     });
@@ -132,11 +217,11 @@ const TranscriptHistoryPageSegment = React.memo(
           const rendered = renderTranscriptUnit(unit, {
             contentWidth,
             showThinking,
-            compact,
+            compact: toolOutputMode !== ToolOutputDisplay.Expanded,
             renderRegion: 'dynamic',
+            printed: true,
           });
           if (!rendered) return rendered;
-          const isUser = isUserMessageUnit(unit);
           // A direct child of the page box, so its Yoga top is its row on
           // the page.
           return (
@@ -144,10 +229,7 @@ const TranscriptHistoryPageSegment = React.memo(
               key={unit.unitId}
               ref={(messageNode: DOMElement | null) => {
                 if (messageNode) {
-                  messageNodesRef.current.set(unit.unitId, {
-                    node: messageNode,
-                    isUser,
-                  });
+                  messageNodesRef.current.set(unit.unitId, messageNode);
                 } else {
                   messageNodesRef.current.delete(unit.unitId);
                 }
@@ -178,10 +260,16 @@ export const TranscriptHistoryPanel = React.memo(
     maxRows,
     error,
     showThinking,
+    repaintKey,
     onPageHeight,
+    remoteImageScope,
   }: TranscriptHistoryPanelProps) => {
-    const compact =
-      getSettingsService().getToolResultDisplay() === ToolResultDisplay.Compact;
+    const toolOutputMode = getSettingsService().getToolOutputDisplay();
+    const hookRowsShown = getSettingsService().getShowHookOutput();
+    const images = mentionedImageScope(
+      useIsScreenReaderEnabled(),
+      remoteImageScope
+    );
     const t = getI18n().t.bind(getI18n());
 
     let viewport: React.ReactNode = null;
@@ -215,12 +303,14 @@ export const TranscriptHistoryPanel = React.memo(
           <Box flexDirection="column" flexShrink={0} marginTop={-hiddenAbove}>
             {pages.map((page) => (
               <TranscriptHistoryPageSegment
-                key={page.index}
+                key={`${repaintKey}:${page.index}`}
                 page={page}
                 isMeasured={historyWindow.pageHeights[page.index] !== undefined}
                 contentWidth={contentWidth}
-                compact={compact}
+                toolOutputMode={toolOutputMode}
+                hookRowsShown={hookRowsShown}
                 showThinking={showThinking}
+                images={images}
                 onPageHeight={onPageHeight}
               />
             ))}
@@ -231,7 +321,7 @@ export const TranscriptHistoryPanel = React.memo(
 
     return (
       <Box flexDirection="column" width="100%">
-        {viewport}
+        <ImageCellsProvider scope={images}>{viewport}</ImageCellsProvider>
         {!historyWindow && !error ? (
           <Box width="100%" paddingX={1} marginTop={1}>
             <Text color={COLORS.text.muted}>
@@ -240,23 +330,16 @@ export const TranscriptHistoryPanel = React.memo(
           </Box>
         ) : null}
         {error ? (
-          <Box width="100%" paddingX={1} marginTop={1}>
+          <Box width="100%" paddingX={FOOTER_INSET} marginTop={1}>
             <Text color={COLORS.error}>{error}</Text>
           </Box>
         ) : null}
-        <Box width="100%" paddingX={1} marginTop={1}>
+        <Box width="100%" paddingX={FOOTER_INSET} marginTop={1}>
           <Text color={COLORS.text.muted}>
-            {t('common:transcriptScroll.header', {
-              page: historyWindow
-                ? getTranscriptHistoryPageNumber(historyWindow)
-                : 1,
-            })}
-            {' · '}
-            {t(
+            {getTranscriptHistoryFooterText(
+              historyWindow ? getTranscriptHistoryPageNumber(historyWindow) : 1,
               !historyWindow ||
                 hasOlderTranscriptHistoryRows(historyWindow, maxRows)
-                ? 'common:transcriptScroll.hint'
-                : 'common:transcriptScroll.startHint'
             )}
           </Text>
         </Box>

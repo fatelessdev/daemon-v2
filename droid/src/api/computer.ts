@@ -1,5 +1,7 @@
 import os from 'os';
 
+import { z } from 'zod';
+
 import { BackendRoute } from '@factory/common/api/backend';
 import {
   AvailableComputerProvider,
@@ -10,29 +12,63 @@ import {
   ComputerProviderType,
   ComputerSchema,
   ComputerSource,
+  RecordComputerActivityRequest,
+  UpdateComputerRequestSchema,
 } from '@factory/common/api/v0/computers';
-import { isFetchError, MetaError } from '@factory/logging/errors';
+import { ComputerReadSchema } from '@factory/droid-sdk-core/computers';
+import {
+  AuthenticationError,
+  isFetchError,
+  MetaError,
+} from '@factory/logging/errors';
+import {
+  ComputerListPhase,
+  OtelTracing,
+  SpanAttribute,
+  SpanName,
+} from '@factory/logging/tracing';
+import { getCredentialAvailability } from '@factory/runtime/auth';
+import { CredentialAvailability, redactedZodIssues } from '@factory/utils/api';
 
 import { BackendClient } from '@/api/BackendClient';
+import type { BackendRouteRequest } from '@/api/types';
+import { getRuntimeAuthConfig } from '@/environment';
 
 /**
- * Fetch computer details by ID from the backend API.
- * Returns null if computer is not found (404).
+ * Refuses a computer lookup unsent when no Factory credential is stored: it
+ * could only be refused, and a refusal is not a missing computer. A credential
+ * that cannot be read right now is sent as before.
  */
-export async function getComputerById(
-  computerId: string
+async function assertFactoryCredentialStored(): Promise<void> {
+  if (
+    (await getCredentialAvailability(getRuntimeAuthConfig())) ===
+    CredentialAvailability.Absent
+  ) {
+    throw new AuthenticationError('No access token available');
+  }
+}
+
+/**
+ * Reads one computer, or null when the backend has none (404). With no
+ * Factory credential stored it throws an AuthenticationError unsent, and a
+ * request whose signal aborts during that check is not sent either.
+ * `tolerant` reads a status or source this client does not know as absent
+ * instead of failing the read.
+ */
+async function readComputer(
+  request: BackendRouteRequest,
+  { tolerant = false }: { tolerant?: boolean } = {}
 ): Promise<Computer | null> {
+  await assertFactoryCredentialStored();
+  request.init?.signal?.throwIfAborted();
   try {
-    const response = await new BackendClient().request({
-      route: BackendRoute.GetComputer,
-      params: { computerId },
-    });
-    const data = await response.json();
-    const result = ComputerSchema.safeParse(data);
+    const response = await new BackendClient().request(request);
+    const result = (tolerant ? ComputerReadSchema : ComputerSchema).safeParse(
+      await response.json()
+    );
     if (!result.success) {
-      throw new MetaError('Invalid computer response:', {
-        data,
-        serializedErrors: result.error.issues,
+      throw new MetaError('Invalid computer response', {
+        data: { issues: redactedZodIssues(result.error) },
       });
     }
     return result.data;
@@ -45,31 +81,37 @@ export async function getComputerById(
 }
 
 /**
- * Fetch computer details by name from the backend API.
- * Returns null if computer is not found (404).
+ * Fetch computer details by ID from the backend API. `sharedSessionId` reads
+ * a service account's computer through membership of that shared session.
+ * `tolerant` reads a status or source this client does not know as absent.
  */
-export async function getComputerByName(
-  name: string
+export function getComputerById(
+  computerId: string,
+  {
+    sharedSessionId,
+    signal,
+    tolerant = false,
+  }: { sharedSessionId?: string; signal?: AbortSignal; tolerant?: boolean } = {}
 ): Promise<Computer | null> {
-  try {
-    const response = await new BackendClient().request({
-      route: BackendRoute.GetComputerByName,
-      params: { computerName: name },
-    });
-    const data = await response.json();
-    const result = ComputerSchema.safeParse(data);
-    if (!result.success) {
-      throw new MetaError('Invalid computer response:', {
-        data,
-      });
-    }
-    return result.data;
-  } catch (error) {
-    if (isFetchError(error) && error.response.status === 404) {
-      return null;
-    }
-    throw error;
-  }
+  return readComputer(
+    {
+      route: BackendRoute.GetComputer,
+      params: { computerId },
+      init: { signal },
+      ...(sharedSessionId && {
+        query: new URLSearchParams({ sharedSessionId }),
+      }),
+    },
+    { tolerant }
+  );
+}
+
+/** Fetch computer details by name from the backend API. */
+export function getComputerByName(name: string): Promise<Computer | null> {
+  return readComputer({
+    route: BackendRoute.GetComputerByName,
+    params: { computerName: name },
+  });
 }
 
 interface RegisterByomComputerParams {
@@ -105,7 +147,8 @@ export async function registerByomComputer({
 interface ListComputersOptions {
   /**
    * List a service account's computers instead of the caller's own. The
-   * backend admits this only for a human Manager+ (`resolveEffectiveOwner`);
+   * backend admits this only for a human who may use the account
+   * (`resolveEffectiveOwner`);
    * anyone else gets a 403.
    */
   serviceAccountId?: string;
@@ -113,7 +156,10 @@ interface ListComputersOptions {
   includeUnlisted?: boolean;
 }
 
-/** List the caller's computers, or a service account's when asked. */
+/**
+ * List the caller's computers, or a service account's when asked. The request
+ * runs inside its phase span, so the backend's spans join this trace.
+ */
 export async function listComputers(
   options: ListComputersOptions = {}
 ): Promise<ComputerListResponse> {
@@ -121,17 +167,58 @@ export async function listComputers(
   if (options.serviceAccountId) {
     params.set('serviceAccountId', options.serviceAccountId);
   }
-  if (options.includeUnlisted) params.set('includeUnlisted', 'true');
-  const response = await new BackendClient().request({
-    route: BackendRoute.ListComputers,
-    query: params,
-  });
-  const data = await response.json();
-  const result = ComputerListResponseSchema.safeParse(data);
-  if (!result.success) {
-    throw new MetaError('Invalid computer list response', { data });
-  }
-  return result.data;
+  const includeUnlisted = options.includeUnlisted === true;
+  if (includeUnlisted) params.set('includeUnlisted', 'true');
+  return await OtelTracing.trace(
+    SpanName.COMPUTER_LIST,
+    async () => {
+      const response = await OtelTracing.traceComputerListPhase(
+        ComputerListPhase.Request,
+        () =>
+          new BackendClient().request({
+            route: BackendRoute.ListComputers,
+            query: params,
+          })
+      );
+      const body = await OtelTracing.traceComputerListPhase(
+        ComputerListPhase.Body,
+        async (span) => {
+          const bytes = new Uint8Array(await response.arrayBuffer());
+          span.setAttributes({
+            [SpanAttribute.FACTORY_COMPUTER_LIST_BYTES]: bytes.byteLength,
+          });
+          return bytes;
+        }
+      );
+      return OtelTracing.traceComputerListPhase(
+        ComputerListPhase.Validate,
+        (span) => {
+          const result = ComputerListResponseSchema.safeParse(
+            JSON.parse(new TextDecoder().decode(body))
+          );
+          if (!result.success) {
+            throw new MetaError('Invalid computer list response', {
+              data: { issues: redactedZodIssues(result.error) },
+            });
+          }
+          const { computers } = result.data;
+          span.setAttributes({
+            [SpanAttribute.FACTORY_COMPUTER_LIST_RETURNED]: computers.length,
+            [SpanAttribute.FACTORY_COMPUTER_LIST_UNLISTED]: computers.filter(
+              (computer) => computer.isListed === false
+            ).length,
+          });
+          return result.data;
+        }
+      );
+    },
+    {
+      sanitizeErrors: true,
+      attributes: {
+        [SpanAttribute.FACTORY_COMPUTER_LIST_INCLUDE_UNLISTED]: includeUnlisted,
+      },
+    }
+  );
 }
 
 /**
@@ -156,16 +243,14 @@ export async function listAvailableComputerProviders(): Promise<
 
 /**
  * One computer per task; never adds it to the durable computer list. The idle
- * GC reclaims it unless `keepWhenIdle`.
+ * GC reclaims it.
  */
 export async function createTemplateComputer({
   templateId,
   name,
-  keepWhenIdle,
 }: {
   templateId: string;
   name: string;
-  keepWhenIdle?: boolean;
 }): Promise<Computer> {
   const response = await new BackendClient().request({
     route: BackendRoute.CreateComputer,
@@ -177,7 +262,6 @@ export async function createTemplateComputer({
           kind: ComputerSource.Template,
           templateId,
           isListed: false,
-          ...(keepWhenIdle !== undefined && { keepWhenIdle }),
         },
       }),
     },
@@ -206,6 +290,73 @@ export async function repairComputerHostId({
       body: JSON.stringify({ hostId }),
     },
   });
+}
+
+interface UpdateComputerRemoteUserParams {
+  computerId: string;
+  remoteUser: string;
+}
+
+/** Update a BYOM computer's remoteUser field to match the daemon's current OS account. */
+export async function updateComputerRemoteUser({
+  computerId,
+  remoteUser,
+}: UpdateComputerRemoteUserParams): Promise<void> {
+  const body = UpdateComputerRequestSchema.parse({ remoteUser });
+  await new BackendClient().request({
+    route: BackendRoute.UpdateComputer,
+    params: { computerId },
+    init: {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    },
+  });
+}
+
+/**
+ * Records activity on a computer at `observedAt` (epoch milliseconds), which
+ * keeps the backend from idling it. A Factory Private OpenCompute deployment
+ * requires the observation time; hosted ignores the body.
+ */
+export async function recordComputerActivity(
+  computerId: string,
+  observedAt: number
+): Promise<void> {
+  await new BackendClient().request({
+    route: BackendRoute.RecordComputerActivity,
+    params: { computerId },
+    init: {
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        observedAt,
+      } satisfies RecordComputerActivityRequest),
+    },
+  });
+}
+
+/** The part of a computer's session list that names its sessions. */
+const ComputerSessionListSchema = z.object({
+  sessions: z.array(z.object({ sessionId: z.string() })),
+});
+
+/**
+ * The IDs of up to `limit` sessions on a computer, which the backend reads
+ * from the computer's daemon. A customer Prem serves no such read, so it is
+ * refused there unsent.
+ */
+export async function listComputerSessionIds(
+  computerId: string,
+  { limit }: { limit: number }
+): Promise<string[]> {
+  const response = await new BackendClient().request({
+    route: BackendRoute.ListComputerSessions,
+    query: new URLSearchParams({ computerId, limit: String(limit) }),
+  });
+  const result = ComputerSessionListSchema.safeParse(await response.json());
+  if (!result.success) {
+    throw new MetaError('Invalid computer session list response');
+  }
+  return result.data.sessions.map(({ sessionId }) => sessionId);
 }
 
 /** Delete a computer by ID. */

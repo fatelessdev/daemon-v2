@@ -7,6 +7,7 @@ import { isFactoryRouterCandidateAllowed } from '@/models/factoryRouterByok';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { isMissionWorkerSession } from '@/services/mission/sessionTags';
 import { getSessionService } from '@/services/SessionService';
+import { isCompactionContextRow, isHookContextRow } from '@/utils/messageUtils';
 
 import type { EffectiveFactoryRouterModel } from '@factory/common/session/settings';
 import type { ModelRoutingDeps } from '@factory/droid-core/llms/client/types';
@@ -46,5 +47,7 @@ export function buildCliModelRoutingDeps(): ModelRoutingDeps {
       getSessionService().clearEffectiveFactoryRouterModel(),
     isModelAllowed: (modelId: string) =>
       isFactoryRouterCandidateAllowed(modelId),
+    isHookContext: (message) =>
+      isHookContextRow(message) || isCompactionContextRow(message),
   };
 }

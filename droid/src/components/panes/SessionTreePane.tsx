@@ -14,6 +14,7 @@ import type { ReactElement } from 'react';
  */
 export function SessionTreePane({
   payload,
+  width,
   height,
   onClose,
 }: PaneComponentProps<PaneKind.Tree>): ReactElement {
@@ -26,7 +27,10 @@ export function SessionTreePane({
     <SessionTreeView
       tree={payload.tree}
       currentSessionId={payload.currentSessionId}
+      paneWidth={width}
       paneHeight={height}
+      defaultLabels={wiring.getSessionTreeLabels()}
+      onLabelsChange={wiring.onSessionTreeLabelsChange}
       onSelect={(selection) => {
         wiring.onSessionTreeSelect(selection);
         onClose();

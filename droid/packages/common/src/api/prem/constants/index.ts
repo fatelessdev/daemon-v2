@@ -1,3 +1,4 @@
+import { IntegrationType } from '../../../integrations/enums';
 import { PremAuthEndpoint } from '../enums';
 
 /** Current JSON format stored in Prem's user-preferences snapshot. */
@@ -6,8 +7,21 @@ export const USER_PREFERENCES_SCHEMA_VERSION = 1 as const;
 /** Maximum UTF-8 size of a compact serialized user-preferences PUT request. */
 export const USER_PREFERENCES_REQUEST_MAX_BYTES = 1024;
 
+/** Installation operator API, authorized only by an installation-scoped operator proof. */
+export const PREM_OPERATOR_API_PATH = '/api/internal/prem-operator';
+
+/** Path segment, after the deployment id, of the operator's workflow build status read. */
+export const PREM_OPERATOR_WORKFLOW_BUILDS_SEGMENT = 'workflow-builds';
+
 /** Version of the Prem native-client federated authentication protocol. */
 export const PREM_FEDERATED_AUTH_PROTOCOL_VERSION = 1;
+
+/**
+ * Value `1` identifies a response from the native DELETE receiver, including
+ * its missing-record errors. An older Prem's unknown-route 404 has no marker.
+ */
+export const PREM_COMPUTER_DELETE_SUPPORT_HEADER =
+  'x-factory-computer-delete-support';
 
 /**
  * Sub-organization target sent from Prem to the global authorization endpoint.
@@ -17,18 +31,25 @@ export const PREM_TARGET_SUB_ORGANIZATION_QUERY_PARAM =
   'targetSubOrganizationId';
 
 /**
- * Desktop settings deep-link parameter carrying the sealed ticket the
- * signed-in user redeems to finish a Bitbucket connection.
+ * SCM integrations served by a customer-hosted Private deployment that predates
+ * `PremWhoamiResponse.scmIntegrations`. Frozen: Private reports providers added
+ * later in that field, so never append to this list.
  */
-export const PREM_BITBUCKET_TICKET_QUERY_PARAM = 'bitbucketTicket';
-/** Selects the organization completion route; absent for personal connections. */
-export const PREM_BITBUCKET_INTEGRATION_QUERY_PARAM = 'bitbucketIntegration';
-/** The organization that started the attempt; its ticket redeems only there. */
-export const PREM_BITBUCKET_ORGANIZATION_QUERY_PARAM = 'bitbucketOrganization';
+export const PREM_LEGACY_SCM_INTEGRATIONS = [
+  IntegrationType.BITBUCKET,
+  IntegrationType.BITBUCKET_DC,
+  IntegrationType.BITBUCKET_PERSONAL,
+] as const;
 
 /** Caller-authenticated Prem counterpart of metadata-only session registration. */
 export const PREM_SESSION_METADATA_PATH =
   '/api/apps/cloud-sync/sessions/metadata';
+
+/** Customer-hosted Prem's deployment cloud SCM app status and management. */
+export const SCM_CLOUD_APPS_PATH = '/api/integrations/scm/cloud-apps';
+
+/** Customer-hosted Prem: the signed-in desktop app finishes a provider callback. */
+export const SCM_OAUTH_FINISH_PATH = '/api/integrations/oauth/finish';
 
 /** Prem counterpart of the hosted session batch route. */
 export const PREM_CLOUD_SYNC_SESSION_BATCH_PATH =
@@ -48,6 +69,13 @@ export const CLOUD_SYNC_BATCH_MAX_MESSAGES = 500;
 export const CLOUD_SYNC_BATCH_MAX_BYTES = 3 * 1024 * 1024;
 /** Serialized-size cap for one transcript message, single or batched. */
 export const CLOUD_SYNC_MESSAGE_MAX_BYTES = 1024 * 1024;
+/**
+ * Most reactions one session's reaction snapshot may carry. Local admission
+ * caps distinct emoji per message, not a session's total, so a large session
+ * can exceed this: the CLI then warns once and stops sending its list, and
+ * the cloud copy keeps the last list it took until the total drops back.
+ */
+export const CLOUD_SYNC_MESSAGE_REACTIONS_MAX = 10_000;
 /** Most tags a sync-off session metadata registration may carry. */
 export const CLOUD_SYNC_SESSION_METADATA_MAX_TAGS = 64;
 /**
@@ -55,14 +83,18 @@ export const CLOUD_SYNC_SESSION_METADATA_MAX_TAGS = 64;
  * fits a Firestore document and many fit one batch request.
  */
 export const CLOUD_SYNC_SESSION_METADATA_MAX_TAGS_BYTES = 64 * 1024;
+/** Longest value, in characters, a synced session tag's metadata may hold. */
+export const CLOUD_SYNC_SESSION_TAG_METADATA_VALUE_MAX_LENGTH = 4096;
 
 /** Carries the original client IP only inside an authenticated Prem envelope. */
 export const PREM_FORWARDED_CLIENT_IP_HEADER = 'x-factory-prem-client-ip';
 
 /**
- * Authenticates a hosted-backend Edge rewrite to Factory-managed Prem. It only
- * lets Prem trust the forwarded client IP and serve the legacy-path proxy; it
- * grants none of the service privileges the usage-reporting header does.
+ * Carries the secret only Factory-managed deployments hold. On a
+ * hosted-backend Edge rewrite to Prem, it only lets Prem trust the forwarded
+ * client IP and serve the legacy-path proxy. From Prem to the backend, it
+ * admits only the profile Slack app routes, alongside the usage-reporting
+ * header.
  */
 export const PREM_EDGE_PROXY_SECRET_HEADER = 'x-factory-prem-edge-proxy-secret';
 
@@ -90,3 +122,24 @@ export const PREM_AUTH_ENDPOINT_PATHS = {
 
 /** Longest opaque Cloud Sync cursor a request accepts. */
 export const CLOUD_SYNC_CURSOR_MAX_LENGTH = 2048;
+
+/** Most shared usage caps one batch write accepts. */
+export const SHARED_USAGE_LIMIT_BATCH_MAX = 100;
+
+/**
+ * Largest site icon the favicon proxy returns. Icons are drawn at 12px, so a
+ * larger file is not an icon worth sending.
+ */
+export const SESSION_ARTIFACT_FAVICON_MAX_BYTES = 64 * 1024;
+
+/**
+ * Raster types the favicon proxy returns, named from the icon's own bytes
+ * rather than the site's `Content-Type`. SVG is never returned.
+ */
+export const SESSION_ARTIFACT_FAVICON_CONTENT_TYPES = [
+  'image/png',
+  'image/x-icon',
+  'image/gif',
+  'image/jpeg',
+  'image/webp',
+] as const;

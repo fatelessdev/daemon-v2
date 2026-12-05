@@ -10,11 +10,20 @@ export const SKILLS_REMINDER_HEADER = `${SKILLS_REMINDER_HEADER_PREFIX}name: whe
 
 /**
  * Header line of the append-only skills delta reminder announcing skills that
- * became available mid-session (see planSkillsAnnouncement). Same prefix rule.
+ * became available or changed their entry mid-session (see
+ * planSkillsAnnouncement). Same prefix rule.
  */
 export const SKILLS_DELTA_REMINDER_HEADER_PREFIX =
   'Additional skills now available (';
-export const SKILLS_DELTA_REMINDER_HEADER = `${SKILLS_DELTA_REMINDER_HEADER_PREFIX}they extend the earlier skills list; activate by exact name with the Skill tool):`;
+export const SKILLS_DELTA_REMINDER_HEADER = `${SKILLS_DELTA_REMINDER_HEADER_PREFIX}they extend the earlier skills list, and a name listed again replaces its earlier entry; activate by exact name with the Skill tool):`;
+
+/**
+ * Header line of the skills delta section naming skills the earlier list
+ * names the Skill tool no longer activates (see planSkillsAnnouncement). It ends a delta
+ * that announces additions, and opens one that announces none.
+ */
+export const SKILLS_REMOVED_REMINDER_HEADER =
+  'Skills no longer available (drop them from the earlier skills list; the Skill tool no longer activates these names):';
 
 /** Longest trigger a listing entry carries; longer first sentences are cut with an ellipsis. */
 export const SKILL_TRIGGER_MAX_CHARS = 200;

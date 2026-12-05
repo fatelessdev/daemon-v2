@@ -1,9 +1,46 @@
+import { AutomationRunStatus } from '@factory/common/api/v0/automations';
+import { MISSED_RUN_AUTO_PAUSE_DAYS } from '@factory/common/automations';
+
+import type { AutomationRunRecord } from '@factory/common/automations';
+
 /**
  * Upper bound on the slot-expansion loop when counting missed occurrences
  * (an `* * * * *` schedule missing for a month is ~43k slots). Counts that
  * hit the cap are floors, not exact values.
  */
 export const MISSED_SLOT_COUNT_CAP = 1000;
+
+/**
+ * How long the missed-run sweep defers its next look at an outage it has
+ * reported: one "still down" report a day, in step with the owner's digest.
+ */
+export const MISSED_RUN_SNOOZE_MS = 24 * 60 * 60 * 1000;
+
+/** Upper bound of the delay-only jitter on a snooze, so one sweep's reports do not all come due together. */
+export const MISSED_RUN_SNOOZE_JITTER_MS = 2 * 60 * 60 * 1000;
+
+/**
+ * Age of a reported outage, from its first missed slot, at which the sweep
+ * pauses the automation (`pausedReason: missed_runs`) instead of reporting
+ * it again. The owner-facing copy quotes the same day count.
+ */
+export const MISSED_RUN_AUTO_PAUSE_MS =
+  MISSED_RUN_AUTO_PAUSE_DAYS * 24 * 60 * 60 * 1000;
+
+/**
+ * How far back a sweep's fresh pass reaches: three cron intervals, so a row
+ * that came due since the last sweep is visited first even when one sweep
+ * was skipped. Older rows are the ring's.
+ */
+export const MISSED_RUN_FRESH_WINDOW_MS = 90 * 60 * 1000;
+
+/**
+ * Longest one sweep visit may take. A visit is a handful of reads and
+ * writes against one organization's authority, and a Prem request aborts at
+ * 10 s, so a visit past this is stuck: its row is held, and an authority
+ * whose read took this long is not asked again in that sweep.
+ */
+export const MISSED_RUN_VISIT_TIMEOUT_MS = 30 * 1000;
 
 /**
  * How long a deferScaffold create may stay `creating` before the read paths
@@ -71,3 +108,32 @@ export const RUN_TRIGGER_CONTEXT_MAX_CHARS = 32_000;
  */
 export const UPSTREAM_RUN_OUTPUT_MAX_CHARS =
   RUN_TRIGGER_CONTEXT_MAX_CHARS - 2_000;
+
+/**
+ * Why a store refuses a file operation before the engine's rules are
+ * reached (`planAutomationFileOperation`); see `AutomationFilePlanRefusal`.
+ * A cloud store answers one over the wire as a string, and its reader
+ * narrows to these.
+ */
+export const AUTOMATION_FILE_PLAN_REFUSALS = [
+  'invalid_operation',
+  'invalid_name',
+  'duplicate_path',
+  'content_not_synced',
+  'too_large',
+  'path_collision',
+] as const;
+
+/**
+ * Run status a shared-session row reports: its delivery state, when known, is
+ * the run's whole outcome (posted into the session or not), so the row never
+ * shows a status that disagrees with it.
+ */
+export const SHARED_SESSION_STATUS_BY_DELIVERY: Record<
+  NonNullable<NonNullable<AutomationRunRecord['delivery']>['status']>,
+  AutomationRunStatus
+> = {
+  delivered: AutomationRunStatus.Success,
+  failed: AutomationRunStatus.Failure,
+  pending: AutomationRunStatus.InProgress,
+};

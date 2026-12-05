@@ -1,9 +1,14 @@
 import { EventEmitter } from 'events';
+import { statSync } from 'node:fs';
 import * as path from 'path';
 
 import { spawn, IPty } from 'bun-pty';
 
 import { DaemonTerminalEvent } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  daemonTerminalMarker,
+  EnvironmentVariable,
+} from '@factory/environment';
 import {
   logException,
   logInfo,
@@ -13,14 +18,21 @@ import {
 } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { OtelTracing, SpanName } from '@factory/logging/tracing';
-import { wrapWorkloadCommand } from '@factory/runtime/shell';
+import {
+  ExecutableProbeStatus,
+  probeExecutable,
+  wrapWorkloadCommand,
+} from '@factory/runtime/shell';
+import { isMissingPathError } from '@factory/utils/errors';
 
-import { TerminalCleanupScheduler } from './terminal-cleanup-scheduler';
-import { TerminalStateTracker } from './terminal-state-tracker';
-import { TerminalInfo, Terminal, CreateTerminalParams } from './types';
 import { TerminalManagerConfig } from '../types';
 import { debugLog } from '../utils/debug-log';
 import { resolveExistingWorkingDirectory } from '../utils/validate-working-directory';
+import { TerminalSpawnFailureReason } from './enums';
+import { InvalidTerminalDimensionsError } from './errors';
+import { TerminalCleanupScheduler } from './terminal-cleanup-scheduler';
+import { TerminalStateTracker } from './terminal-state-tracker';
+import { TerminalInfo, Terminal, CreateTerminalParams } from './types';
 
 import type { IAuthedDaemonConnection } from '../server/types';
 
@@ -48,6 +60,111 @@ const DEFAULT_SHELL_BY_PLATFORM: Record<string, string> = {
 };
 
 const DEFAULT_TERMINAL_CLEANUP_DELAY_MS = 30000;
+const MAX_TERMINAL_DIMENSION = 65535;
+const BUN_PTY_NATIVE_LOAD_ERROR_PREFIX =
+  'bun-pty could not load its native library';
+
+function assertValidTerminalDimensions(cols: number, rows: number): void {
+  if (
+    !Number.isInteger(cols) ||
+    !Number.isInteger(rows) ||
+    cols <= 0 ||
+    rows <= 0 ||
+    cols > MAX_TERMINAL_DIMENSION ||
+    rows > MAX_TERMINAL_DIMENSION
+  ) {
+    throw new InvalidTerminalDimensionsError(cols, rows);
+  }
+}
+
+function isShellConfirmedMissing(
+  shell: string,
+  cwd: string,
+  env: Record<string, string>
+): boolean {
+  if (!WINDOWS_PLATFORMS.includes(process.platform)) {
+    return (
+      probeExecutable(shell, { cwd, env }).status ===
+      ExecutableProbeStatus.Missing
+    );
+  }
+  // Matches portable-pty's Windows CommandBuilder::search_path, which searches
+  // the child environment's PATH (plus process cwd for bare shell names)
+  // without falling back to SystemRoot\System32 when PATH is set.
+  const pathEntry = Object.entries(env).findLast(
+    ([key]) => key.toLowerCase() === 'path'
+  );
+  // Without PATH in env, portable-pty falls back to the system environment /
+  // registry, so we cannot confirm the shell is absent.
+  if (pathEntry === undefined) {
+    return false;
+  }
+  const pathDirs = pathEntry[1]
+    .split(';')
+    .map((entry) => entry.trim().replace(/^"(.*)"$/, '$1'))
+    .filter(Boolean);
+  const candidates =
+    shell.includes('\\') || shell.includes('/')
+      ? [path.isAbsolute(shell) ? shell : path.join(cwd, shell)]
+      : [process.cwd(), ...pathDirs].map((dir) => path.join(dir, shell));
+
+  let sawInaccessible = false;
+  for (const candidate of candidates) {
+    try {
+      if (statSync(candidate).isFile()) {
+        return false;
+      }
+      // Existing non-file entry (e.g. directory) is not confirmed absence.
+      sawInaccessible = true;
+    } catch (error) {
+      if (error instanceof Error) {
+        if (!isMissingPathError(error)) {
+          sawInaccessible = true;
+        }
+        continue;
+      }
+      throw error;
+    }
+  }
+  return !sawInaccessible;
+}
+
+function classifyTerminalSpawnFailure(
+  error: unknown,
+  shell: string,
+  cwd: string,
+  env: Record<string, string>
+): TerminalSpawnFailureReason {
+  if (
+    error instanceof Error &&
+    error.message.startsWith(BUN_PTY_NATIVE_LOAD_ERROR_PREFIX)
+  ) {
+    return TerminalSpawnFailureReason.PtySpawnFailed;
+  }
+  return isShellConfirmedMissing(shell, cwd, env)
+    ? TerminalSpawnFailureReason.MissingShell
+    : TerminalSpawnFailureReason.PtySpawnFailed;
+}
+
+/**
+ * Returns the allowlisted terminal spawn failure reason when `error` is a
+ * classified terminal startup `MetaError`.
+ */
+export function getTerminalSpawnFailureReason(
+  error: unknown
+): TerminalSpawnFailureReason | undefined {
+  if (!(error instanceof MetaError)) {
+    return undefined;
+  }
+  const reason = error.metadata?.reason;
+  if (
+    reason === TerminalSpawnFailureReason.MissingShell ||
+    reason === TerminalSpawnFailureReason.PtySpawnFailed
+  ) {
+    return reason;
+  }
+  return undefined;
+}
 
 export class TerminalManager extends EventEmitter {
   private terminals: Map<string, Terminal> = new Map();
@@ -135,7 +252,9 @@ export class TerminalManager extends EventEmitter {
     env,
     cols = 80,
     rows = 24,
+    memberUserId,
   }: CreateTerminalParams): Promise<void> {
+    assertValidTerminalDimensions(cols, rows);
     const resolvedPath = cwd
       ? await resolveExistingWorkingDirectory(cwd)
       : process.cwd();
@@ -172,6 +291,8 @@ export class TerminalManager extends EventEmitter {
     }
 
     Object.assign(safeEnv, this.getChildEnvironment?.(safeEnv));
+    safeEnv[EnvironmentVariable.FACTORY_DAEMON_TERMINAL] =
+      daemonTerminalMarker(safeEnv);
 
     const { ptyProcess, terminal, stateTracker } = OtelTracing.trace(
       SpanName.DAEMON_TERMINAL_CREATE,
@@ -193,6 +314,12 @@ export class TerminalManager extends EventEmitter {
           throw new MetaError('Failed to spawn terminal with shell', {
             cause: error,
             cwd: resolvedPath,
+            reason: classifyTerminalSpawnFailure(
+              error,
+              this.defaultShell,
+              resolvedPath,
+              safeEnv
+            ),
           });
         }
 
@@ -203,6 +330,7 @@ export class TerminalManager extends EventEmitter {
           stateTracker: tracker,
           createdAt: new Date(),
           lastActivity: new Date(),
+          ...(memberUserId !== undefined && { memberUserId }),
         };
 
         try {

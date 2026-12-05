@@ -15,3 +15,36 @@ export class ConnectorToolsResponseError extends MetaError {
     this.name = 'ConnectorToolsResponseError';
   }
 }
+
+/**
+ * Thrown in place of a catalog listing while a recorded request hold for its
+ * scope is still running. No request was sent, so a startup offer rejected
+ * with it stands in for none.
+ */
+export class ConnectorCatalogRequestHeldError extends MetaError {
+  constructor() {
+    super('Connector catalog requests are held after a 429 or 503.');
+    Object.setPrototypeOf(this, ConnectorCatalogRequestHeldError.prototype);
+    this.name = 'ConnectorCatalogRequestHeldError';
+  }
+}
+
+/**
+ * A connector call's local file argument could not be turned into content:
+ * the path is unreadable, not a file, too large, or given alongside inline
+ * content. {@link modelMessage} tells the model how to correct the call; it
+ * stays off `message`, which reaches logs, because it names local paths.
+ */
+export class ConnectorFileArgumentError extends MetaError {
+  readonly modelMessage: string;
+
+  constructor(
+    modelMessage: string,
+    options?: ConstructorParameters<typeof MetaError>[1]
+  ) {
+    super('Invalid connector file argument', options);
+    this.modelMessage = modelMessage;
+    Object.setPrototypeOf(this, ConnectorFileArgumentError.prototype);
+    this.name = 'ConnectorFileArgumentError';
+  }
+}

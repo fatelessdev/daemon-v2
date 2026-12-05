@@ -48,7 +48,7 @@ function isDiagnosticsPane(
  *
  * `reportedContentRows` is the row count a pane reports up via
  * `PaneContentReportContext`: the settled body of a self-loading info pane
- * (`/context`, `/stats`), which is the info-family fallback when the pane
+ * (`/stats`, `/experiments`), which is the info-family fallback when the pane
  * carries no `payload.lines`, or the measured frame of a self-measuring form.
  */
 export function usePaneContentRows(
@@ -94,13 +94,15 @@ export function usePaneContentRows(
         ? countMissionRosterListRows(
             missionRosterModel,
             missionRosterController.list,
-            missionRosterController.currentSessionId
+            missionRosterController.currentSessionId,
+            missionRosterController.templateNames
           )
         : undefined,
     [
       missionRosterModel,
       missionRosterController?.list,
       missionRosterController?.currentSessionId,
+      missionRosterController?.templateNames,
       missionSettings,
     ]
   );
@@ -178,9 +180,10 @@ export function usePaneContentRows(
       ? payload.turns.length
       : undefined,
     // /model self-windows a fixed-size list; no host-visible count is needed.
-    // Tabbed managers report their current-tab, search-independent count up onto
-    // the wiring / controller (undefined until the open pane reports it → the
-    // pane keeps preference sizing until then).
+    // Tabbed managers report their current-tab count up onto the wiring /
+    // controller (undefined until the open pane reports it → the pane keeps
+    // preference sizing until then). Settings and Skills counts ignore the
+    // search; the sessions count grows while a search unfolds callers.
     sessionCount: managerWiring?.sessionRowCount,
     // The rename / archive-confirm panel lives below the list; while one is
     // open the pane budget must grow by its rows (SessionList subtracts the

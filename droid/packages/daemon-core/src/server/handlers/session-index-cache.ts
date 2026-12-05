@@ -13,8 +13,8 @@ import {
   TokenUsageSchema,
 } from '@factory/droid-sdk-core/protocol/session';
 import { logInfo, logWarn, logWarnOnce } from '@factory/logging';
-import { MetaError } from '@factory/logging/errors';
 import { getFactoryHome } from '@factory/runtime/cli';
+import { withFileLockSyncSection } from '@factory/runtime/file-lock';
 import {
   BTW_SESSION_PROJECT_KEY,
   listSessionEntriesFromIndex,
@@ -22,11 +22,25 @@ import {
   noteSessionFilesChanged,
   type IndexedSessionEntry,
 } from '@factory/runtime/session-index';
-import { readFirstJsonlLine } from '@factory/runtime/session-paths';
+import {
+  readFirstJsonlLine,
+  sessionFilePathsForProjectKey,
+} from '@factory/runtime/session-paths';
+import { readSessionStartRecord } from '@factory/runtime/session-paths/summary';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { getErrorKind, isErrnoException } from '@factory/utils/errors';
+import { mapConcurrently } from '@factory/utils/promise';
+import { hasBtwForkSessionTag } from '@factory/utils/session';
 
-import type { SessionIndexEntry } from './types';
+import { SessionInventoryFailure, SessionInventoryFinding } from './enums';
+import { SessionInventoryError } from './errors';
+import { InventorySummarySchema, SalvagedWorktreePathSchema } from './schemas';
+
+import type {
+  InventoriedSession,
+  SessionIndexEntry,
+  SessionInventory,
+} from './types';
 import type { SessionSettings } from '@factory/common/session/settings';
 
 const FIRST_LINE_READ_BYTES = 4096;
@@ -88,6 +102,12 @@ const SettingsMetadataSchema = z.object({
 const StrictInventorySettingsSchema = SettingsMetadataSchema.extend({
   worktree: SessionWorktreeMetadataSchema.optional(),
 });
+
+/**
+ * How recently changed a transcript with no `session_start` may still be one
+ * mid-write: a write in place empties the file before refilling it.
+ */
+const TRANSCRIPT_SETTLE_MS = 10_000;
 
 // Compile-time check: ensure schema output stays compatible with SessionSettings.
 // If the inferred type drifts, this line will produce a type error.
@@ -296,6 +316,22 @@ type DraftSettingsCheck =
   | { state: 'present'; raw: unknown };
 
 /**
+ * What kind of damage unparseable settings show, which tells a write that
+ * never landed (empty, or the zero fill a crash leaves behind a rename) from
+ * one cut short and from a file written wrong.
+ */
+function unparseableSettingsShape(
+  content: string
+): 'empty' | 'nul_bytes' | 'truncated' | 'malformed' {
+  if (content.trim() === '') return 'empty';
+  const text = content.replaceAll('\0', '').trim();
+  if (text === '') return 'nul_bytes';
+  return text.startsWith('{') && !text.endsWith('}')
+    ? 'truncated'
+    : 'malformed';
+}
+
+/**
  * Settings read for the deletion predicate. Only a confirmed-missing file
  * counts as "no settings" here; any other read failure or unparseable JSON
  * reports `unreadable` so the caller refuses to delete.
@@ -332,10 +368,46 @@ async function readSettingsForDraftCheck(
     logWarnOnce(
       'session-index-cache-draft-settings-invalid',
       '[Daemon] Session index cache draft check could not parse settings',
-      { sessionId: loggableSessionId(sessionId), reason: getErrorKind(error) }
+      {
+        sessionId: loggableSessionId(sessionId),
+        reason: getErrorKind(error),
+        subtype: unparseableSettingsShape(content),
+      }
     );
     return { state: 'unreadable' };
   }
+}
+
+type InventorySettings =
+  | { state: 'absent' }
+  | { state: 'usable'; settings: z.infer<typeof StrictInventorySettingsSchema> }
+  | { state: 'unusable'; worktreePath: string | undefined };
+
+/**
+ * Settings as the deletion inventory uses them. A file that cannot be read,
+ * parsed, or validated is `unusable` rather than absent: what it recorded is
+ * unknown, apart from a worktree path when one can still be picked out.
+ */
+async function readInventorySettings(
+  sessionId: string,
+  settingsPath: string
+): Promise<InventorySettings> {
+  const check = await readSettingsForDraftCheck(sessionId, settingsPath);
+  if (check.state === 'absent') {
+    return check;
+  }
+  if (check.state === 'unreadable') {
+    return { state: 'unusable', worktreePath: undefined };
+  }
+  const settings = StrictInventorySettingsSchema.safeParse(check.raw);
+  if (settings.success) {
+    return { state: 'usable', settings: settings.data };
+  }
+  const salvaged = SalvagedWorktreePathSchema.safeParse(check.raw);
+  return {
+    state: 'unusable',
+    worktreePath: salvaged.success ? salvaged.data.worktree.path : undefined,
+  };
 }
 
 const RawDraftSettingsSchema = z.object({
@@ -442,85 +514,139 @@ function scanSessionFiles({
   return result;
 }
 
+/** Every session file an inventory accounts for, or a rejection. */
+function scanInventoryFiles(): ReturnType<typeof scanSessionFiles> {
+  try {
+    return scanSessionFiles({ throwOnError: true });
+  } catch (error) {
+    throw new SessionInventoryError(
+      SessionInventoryFailure.DirectoryUnreadable,
+      { cause: error }
+    );
+  }
+}
+
 /**
- * Read only the metadata needed to prove whether a session references a
- * worktree. Any unreadable or malformed metadata rejects the whole inventory;
- * unlike the sidebar index, this must never turn uncertainty into absence.
+ * Read what one session file says about the worktrees it runs in, and name
+ * each state that keeps the read from being a plain one. The file decides for
+ * itself only: uncertainty about it never becomes absence, and never spreads
+ * to the sessions around it either.
+ *
+ * - No `session_start` record anywhere: no client can load the file, so it is
+ *   not a session, unless it changed moments ago and may be mid-write, which
+ *   fails the inventory. Its settings still count for the worktree they name:
+ *   a process that loaded the session before the record was lost may be
+ *   running there yet.
+ * - A `session_start` the summary schema rejects: still a session, placed by
+ *   the directories it names.
+ * - Settings that cannot be used: an unarchived session wherever its summary
+ *   places it, and at any worktree path the settings still show.
  */
-async function buildStrictInventoryEntry(
+async function readInventoriedSession(
   sessionId: string,
   filePath: string
-): Promise<SessionIndexEntry> {
-  const settingsPath = getSessionSettingsPath(filePath);
-  const [stats, firstLine, settingsCheck] = await Promise.all([
-    statSessionFile(filePath),
-    retryOnTransientFsError(() =>
-      readFirstJsonlLine(filePath, { chunkSize: FIRST_LINE_READ_BYTES })
-    ),
-    readSettingsForDraftCheck(sessionId, settingsPath),
-  ]);
-  if (settingsCheck.state === 'unreadable') {
-    throw new MetaError('Failed to read session settings');
+): Promise<{
+  session: InventoriedSession | undefined;
+  findings: SessionInventoryFinding[];
+}> {
+  let found: { record: unknown } | undefined;
+  let settings: InventorySettings;
+  let stats: fs.Stats;
+  try {
+    [found, settings] = await Promise.all([
+      retryOnTransientFsError(() => readSessionStartRecord(filePath)),
+      readInventorySettings(sessionId, getSessionSettingsPath(filePath)),
+    ]);
+    // Taken after the read, so a truncation the read saw shows in the times.
+    stats = await retryOnTransientFsError(() => fs.promises.stat(filePath));
+  } catch (error) {
+    if (isMissingFileError(error)) {
+      return {
+        session: undefined,
+        findings: [SessionInventoryFinding.Vanished],
+      };
+    }
+    throw new SessionInventoryError(
+      SessionInventoryFailure.TranscriptUnreadable,
+      { cause: error }
+    );
   }
-  if (!stats || !firstLine) {
-    throw new MetaError('Session changed during strict inventory');
+  if (!found) {
+    // The change time counts as well: a rewrite that puts the old mtime back
+    // once the file is refilled cannot do the same to it.
+    const now = Date.now();
+    if (
+      [stats.mtimeMs, stats.ctimeMs].some(
+        (changedAt) => Math.abs(now - changedAt) < TRANSCRIPT_SETTLE_MS
+      )
+    ) {
+      throw new SessionInventoryError(
+        SessionInventoryFailure.TranscriptChanging
+      );
+    }
   }
-  const summary = SessionSummaryEventSchema.parse(JSON.parse(firstLine));
-  const settings =
-    settingsCheck.state === 'present'
-      ? StrictInventorySettingsSchema.parse(settingsCheck.raw)
-      : undefined;
+
+  const findings: SessionInventoryFinding[] = [];
+  let summary: Partial<SessionSummaryEvent> = {};
+  if (found) {
+    const validSummary = SessionSummaryEventSchema.safeParse(found.record);
+    if (!validSummary.success) {
+      findings.push(SessionInventoryFinding.SummaryInvalid);
+    }
+    summary = validSummary.success
+      ? validSummary.data
+      : InventorySummarySchema.parse(found.record);
+  } else {
+    findings.push(SessionInventoryFinding.NoSessionStart);
+  }
+  if (settings.state === 'unusable') {
+    findings.push(SessionInventoryFinding.SettingsUnusable);
+  }
+  const recorded = settings.state === 'usable' ? settings.settings : undefined;
+  const otherDirectories = [
+    summary.lastCwd,
+    settings.state === 'unusable' ? settings.worktreePath : undefined,
+  ].filter(
+    (directory): directory is string =>
+      directory !== undefined && directory !== summary.cwd
+  );
+  if (!found && !recorded?.worktree?.path && otherDirectories.length === 0) {
+    return { session: undefined, findings };
+  }
   return {
-    sessionId,
-    hostId: summary.hostId,
-    mtime: stats.mtimeMs,
-    title: summary.title,
-    cwd: summary.cwd,
-    messagesCount: 0,
-    archivedAt: settings?.archivedAt,
-    callingSessionId: summary.callingSessionId,
-    callingToolUseId: summary.callingToolUseId,
-    organizationId: summary.organizationId,
-    tags: settings?.tags,
-    worktree: settings?.worktree,
-    artifacts: settings?.artifacts,
+    session: {
+      sessionId,
+      hostId: summary.hostId,
+      mtime: stats.mtimeMs,
+      title: summary.title,
+      cwd: summary.cwd,
+      messagesCount: 0,
+      archivedAt: recorded?.archivedAt,
+      callingSessionId: summary.callingSessionId,
+      callingToolUseId: summary.callingToolUseId,
+      organizationId: summary.organizationId,
+      tags: recorded?.tags,
+      worktree: recorded?.worktree,
+      artifacts: recorded?.artifacts,
+      ...(otherDirectories.length > 0 && { otherDirectories }),
+      ...(settings.state === 'unusable' && { settingsUnusable: true }),
+    },
+    findings,
   };
 }
 
 /**
- * Simple bounded concurrency runner.
+ * Whether the daemon leaves a session out of its list for being empty. The
+ * rule is the CLI picker's, so both list the same sessions.
  */
-async function runPool(
-  tasks: Array<() => Promise<void>>,
-  concurrency: number
-): Promise<void> {
-  let i = 0;
-  const run = async () => {
-    while (i < tasks.length) {
-      const task = tasks[i++]!;
-      await task();
-    }
-  };
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, tasks.length) }, () => run())
+function isEmpty(indexed: IndexedSessionEntry): boolean {
+  return (
+    indexed.messagesCount === 0 || indexed.hasUserVisibleMessages === false
   );
 }
 
-/**
- * A session index row as the daemon lists it, or undefined for a session it
- * leaves out: one under `sessions/btw/`, or an empty one. The empty-session
- * rule is the CLI picker's, so both list the same sessions.
- */
-function toSessionIndexEntry(
-  indexed: IndexedSessionEntry
-): SessionIndexEntry | undefined {
-  if (
-    indexed.projectKey === BTW_SESSION_PROJECT_KEY ||
-    indexed.messagesCount === 0 ||
-    indexed.hasUserVisibleMessages === false
-  ) {
-    return undefined;
-  }
+/** A session index row as the daemon lists it. */
+function toSessionIndexEntry(indexed: IndexedSessionEntry): SessionIndexEntry {
   return {
     sessionId: indexed.sessionId,
     hostId: indexed.hostId,
@@ -544,8 +670,8 @@ function toSessionIndexEntry(
  * The daemon's session list, read from the session index, which every writer
  * keeps current, so nothing here scans or persists. Daemon edits to a session's
  * files go through none of the CLI's mutation hooks, so `invalidate` re-reads
- * the session into the index. `getAllStrict` is the one direct scan, kept for
- * destructive reconciliation.
+ * the session into the index. `readInventory` and `readSession` read session
+ * files directly, for deciding whether a worktree may be deleted.
  */
 class SessionIndexCache {
   /** Each session's transcript path, as of the last listing. */
@@ -555,11 +681,11 @@ class SessionIndexCache {
     | {
         readonly rows: readonly IndexedSessionEntry[];
         readonly entries: readonly SessionIndexEntry[];
+        readonly emptyEntries: readonly SessionIndexEntry[];
       }
     | undefined;
 
-  /** Rejects when the index cannot be read: there is no scan to fall back to. */
-  async getAll(): Promise<SessionIndexEntry[]> {
+  private async read(): Promise<NonNullable<SessionIndexCache['indexedRead']>> {
     const indexed = await listSessionEntriesFromIndex();
     // The store hands back the same rows until one changes; see
     // `listSessionEntries`.
@@ -567,36 +693,83 @@ class SessionIndexCache {
       this.filePathBySessionId = new Map(
         indexed.map((entry) => [entry.sessionId, entry.transcriptPath])
       );
+      // /btw forks under `sessions/btw/` are never listed.
+      const listable = indexed.filter(
+        (row) => row.projectKey !== BTW_SESSION_PROJECT_KEY
+      );
       this.indexedRead = {
         rows: indexed,
         // Newest first, the order the session list sorts into. A client syncs
         // page by page and each page sorts every entry, so sorting once here
         // turns that per-page sort into a single pass over sorted entries.
-        entries: indexed
-          .flatMap((row) => {
-            const entry = toSessionIndexEntry(row);
-            return entry ? [entry] : [];
-          })
+        entries: listable
+          .filter((row) => !isEmpty(row))
+          .map(toSessionIndexEntry)
           .sort((a, b) => b.mtime - a.mtime),
+        emptyEntries: listable.filter(isEmpty).map(toSessionIndexEntry),
       };
     }
-    return [...this.indexedRead.entries];
+    return this.indexedRead;
+  }
+
+  /** Rejects when the index cannot be read: there is no scan to fall back to. */
+  async getAll(): Promise<SessionIndexEntry[]> {
+    return [...(await this.read()).entries];
   }
 
   /**
-   * Read a complete, uncached inventory for destructive reconciliation.
-   * Unlike the sidebar listing, any unreadable directory, transcript, or session
-   * summary rejects the scan so absence can never become deletion authority.
+   * The empty sessions `getAll` leaves out. A session can own files before
+   * its first message, such as a mission folder, and whoever lists those
+   * needs the session's archive state and organization.
    */
-  async getAllStrict(): Promise<SessionIndexEntry[]> {
-    const files = scanSessionFiles({ throwOnError: true });
-    const entries: SessionIndexEntry[] = [];
-    const tasks = files.map(({ sessionId, filePath }) => async () => {
-      const entry = await buildStrictInventoryEntry(sessionId, filePath);
-      entries.push(entry);
-    });
-    await runPool(tasks, FILE_READ_CONCURRENCY);
-    return entries;
+  async getEmpty(): Promise<SessionIndexEntry[]> {
+    return [...(await this.read()).emptyEntries];
+  }
+
+  /**
+   * Read a complete, uncached inventory for deciding whether a worktree may
+   * be deleted. Every session file is accounted for: counted as a session,
+   * or left out for a reason `findings` counts; see `readInventoriedSession`.
+   * Rejects with a `SessionInventoryError` when a directory or transcript
+   * cannot be read or is still being written, so a file the scan could not
+   * see into never reads as a session that is not there.
+   */
+  async readInventory(): Promise<SessionInventory> {
+    const files = scanInventoryFiles();
+    const reads = await mapConcurrently(
+      files,
+      FILE_READ_CONCURRENCY,
+      ({ sessionId, filePath }) => readInventoriedSession(sessionId, filePath)
+    );
+    const sessions: InventoriedSession[] = [];
+    const findings = new Map<SessionInventoryFinding, number>();
+    for (const read of reads) {
+      if (read.session) {
+        sessions.push(read.session);
+      }
+      for (const finding of read.findings) {
+        findings.set(finding, (findings.get(finding) ?? 0) + 1);
+      }
+    }
+    return { sessions, findings, fileCount: files.length };
+  }
+
+  /**
+   * Read one session as `readInventory` lists it: the first file of that id
+   * that reads as a session, read the same way, with no file of another id
+   * opened. Undefined when the inventory would not list it; rejects as
+   * `readInventory` does when a directory or a transcript of that id cannot
+   * be read, or one is still being written.
+   */
+  async readSession(
+    sessionId: string
+  ): Promise<InventoriedSession | undefined> {
+    const reads = await mapConcurrently(
+      scanInventoryFiles().filter((file) => file.sessionId === sessionId),
+      FILE_READ_CONCURRENCY,
+      ({ filePath }) => readInventoriedSession(sessionId, filePath)
+    );
+    return reads.find((read) => read.session)?.session;
   }
 
   /**
@@ -626,6 +799,55 @@ class SessionIndexCache {
 /** Singleton instance */
 export const sessionIndexCache = new SessionIndexCache();
 
+function isSameFile(
+  proven: fs.Stats | null,
+  current: fs.Stats | undefined
+): boolean {
+  if (proven === null || current === undefined) {
+    return proven === null && current === undefined;
+  }
+  return (
+    proven.ino === current.ino &&
+    proven.size === current.size &&
+    proven.mtimeMs === current.mtimeMs
+  );
+}
+
+/**
+ * Removes a session's transcript and sidecars inside the lock a creator of
+ * the ID holds while it writes them, and only while the transcript is the
+ * one `proven` was taken from before it was proved deletable (`null`:
+ * there was none). A creator that wrote meanwhile keeps its files.
+ * `onTranscriptRemoved` runs in the step that removed a transcript, so no
+ * start opens the session between the removal and what the caller ends.
+ */
+async function removeSessionFiles({
+  transcriptPath,
+  proven,
+  sidecarPaths,
+  isSessionInUse,
+  onTranscriptRemoved,
+}: {
+  transcriptPath: string;
+  proven: fs.Stats | null;
+  sidecarPaths: readonly string[];
+  isSessionInUse?: () => boolean;
+  onTranscriptRemoved: () => void;
+}): Promise<boolean> {
+  return withFileLockSyncSection(`${transcriptPath}.lock`, () => {
+    const current = fs.statSync(transcriptPath, { throwIfNoEntry: false });
+    if (isSessionInUse?.() || !isSameFile(proven, current)) return false;
+    if (current) {
+      fs.unlinkSync(transcriptPath);
+      onTranscriptRemoved();
+    }
+    for (const sidecarPath of sidecarPaths) {
+      fs.rmSync(sidecarPath, { force: true });
+    }
+    return true;
+  });
+}
+
 /**
  * Deletes a session's transcript and settings files if the session is an
  * empty draft: no real conversation content (only the session_start summary
@@ -640,13 +862,16 @@ export const sessionIndexCache = new SessionIndexCache();
  * Returns true when the session files were deleted.
  */
 export async function deleteSessionIfEmptyDraft(
-  sessionId: string
+  sessionId: string,
+  onTranscriptRemoved: () => void
 ): Promise<boolean> {
   try {
     const filePath = scanSessionFiles().find(
       (file) => file.sessionId === sessionId
     )?.filePath;
     if (!filePath) return false;
+    const proven = await statSessionFile(filePath);
+    if (!proven) return false;
 
     const fileData = await readSessionFileFast(filePath);
     if (!fileData || fileData.hasRealContent) return false;
@@ -684,8 +909,13 @@ export async function deleteSessionIfEmptyDraft(
       return false;
     }
 
-    await fs.promises.rm(filePath, { force: true });
-    await fs.promises.rm(settingsPath, { force: true });
+    const removed = await removeSessionFiles({
+      transcriptPath: filePath,
+      proven,
+      sidecarPaths: [settingsPath],
+      onTranscriptRemoved,
+    });
+    if (!removed) return false;
     await sessionIndexCache.invalidate(sessionId);
     logInfo('[Daemon] Session index cache deleted empty draft session', {
       sessionId,
@@ -700,5 +930,194 @@ export async function deleteSessionIfEmptyDraft(
       }
     );
     return false;
+  }
+}
+
+/** Side-chat fork files untouched for this long are swept at daemon start. */
+const ORPHANED_BTW_FORK_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+
+const SETTINGS_SUFFIX = '.settings.json';
+const SETTINGS_BACKUP_SUFFIX = `${SETTINGS_SUFFIX}.bak`;
+
+function getBtwSessionsDir(): string {
+  return path.join(getSessionsDir(), BTW_SESSION_PROJECT_KEY);
+}
+
+/**
+ * Whether a settings file (or its backup) is readable and its own tags
+ * include btw-fork. Anything else, including a missing file, is not proof.
+ */
+async function settingsFileCarriesBtwForkTag(
+  sessionId: string,
+  settingsPath: string
+): Promise<boolean> {
+  const settingsCheck = await readSettingsForDraftCheck(
+    sessionId,
+    settingsPath
+  );
+  if (settingsCheck.state !== 'present') return false;
+  const parsed = SettingsMetadataSchema.safeParse(settingsCheck.raw);
+  return parsed.success && hasBtwForkSessionTag(parsed.data.tags);
+}
+
+async function removeFiles(filePaths: readonly string[]): Promise<void> {
+  for (const filePath of filePaths) {
+    await fs.promises.rm(filePath, { force: true });
+  }
+}
+
+/**
+ * Deletes a side-chat fork's transcript, settings and settings backup from
+ * `sessions/btw/`, only when its settings file carries the btw-fork tag.
+ * A promoted fork has neither: promotion clears the tag and moves its files
+ * out of `sessions/btw/`. Callers invoke this after the session's worker
+ * process has been closed so the worker cannot write to the files afterwards.
+ *
+ * Returns true when the files were deleted.
+ */
+export async function deleteBtwForkSessionFiles(
+  sessionId: string,
+  isSessionInUse: (id: string) => boolean,
+  onTranscriptRemoved: () => void
+): Promise<boolean> {
+  try {
+    // The id comes from a client. The resolver rejects any id with a
+    // separator, so an alias such as `./victim` cannot reach a fork whose
+    // access checks and registry entries are keyed by its canonical id.
+    const paths = sessionFilePathsForProjectKey({
+      sessionsDir: getSessionsDir(),
+      projectKey: BTW_SESSION_PROJECT_KEY,
+      sessionId,
+    });
+    if (!paths) return false;
+    const { transcriptPath: filePath, settingsPath } = paths;
+    const proven = await statSessionFile(filePath);
+    if (!(await settingsFileCarriesBtwForkTag(sessionId, settingsPath))) {
+      return false;
+    }
+    const removed = await removeSessionFiles({
+      transcriptPath: filePath,
+      proven,
+      sidecarPaths: [settingsPath, `${settingsPath}.bak`],
+      isSessionInUse: () => isSessionInUse(sessionId),
+      onTranscriptRemoved,
+    });
+    if (!removed) return false;
+    logInfo('[Daemon] Session index cache deleted btw fork session files', {
+      sessionId,
+    });
+    return true;
+  } catch (error) {
+    logWarn(
+      '[Daemon] Session index cache failed to delete btw fork session files',
+      {
+        sessionId,
+        cause: error,
+      }
+    );
+    return false;
+  }
+}
+
+function btwForkFileSessionId(fileName: string): string | null {
+  for (const suffix of ['.jsonl', SETTINGS_BACKUP_SUFFIX, SETTINGS_SUFFIX]) {
+    if (fileName.endsWith(suffix) && fileName.length > suffix.length) {
+      return fileName.slice(0, -suffix.length);
+    }
+  }
+  return null;
+}
+
+/**
+ * Deletes side-chat fork files a client never closed with
+ * `deleteBtwForkFiles` (a crash, an older client, a dropped connection).
+ * A fork is swept only when it is not loaded or loading in this daemon
+ * (checked again right before its files are removed), its settings carry the
+ * btw-fork tag, and its transcript has not changed for
+ * {@link ORPHANED_BTW_FORK_MAX_AGE_MS}; the age also protects a fork another
+ * daemon process still has open. Settings or backups left in `sessions/btw/`
+ * without a transcript (promotion on older daemons left the settings backup
+ * behind) are swept by the same age and tag rules, each file on its own tags.
+ *
+ * Never rejects.
+ */
+export async function sweepOrphanedBtwForkSessions({
+  isSessionLoaded,
+  onTranscriptRemoved,
+  now = Date.now(),
+}: {
+  isSessionLoaded: (sessionId: string) => boolean;
+  onTranscriptRemoved: (sessionId: string) => void;
+  now?: number;
+}): Promise<void> {
+  const btwDir = getBtwSessionsDir();
+  let fileNames: string[];
+  try {
+    fileNames = (await fs.promises.readdir(btwDir, { withFileTypes: true }))
+      .filter((entry) => entry.isFile())
+      .map((entry) => entry.name);
+  } catch (error) {
+    if (!isMissingFileError(error)) {
+      logWarn('[Daemon] Session index cache failed to list btw fork sessions', {
+        cause: error,
+      });
+    }
+    return;
+  }
+
+  const fileNamesBySessionId = new Map<string, string[]>();
+  for (const fileName of fileNames) {
+    const sessionId = btwForkFileSessionId(fileName);
+    if (sessionId === null) continue;
+    const names = fileNamesBySessionId.get(sessionId) ?? [];
+    names.push(fileName);
+    fileNamesBySessionId.set(sessionId, names);
+  }
+
+  const isStale = async (filePath: string): Promise<boolean> => {
+    const stats = await statSessionFile(filePath);
+    return stats !== null && now - stats.mtimeMs > ORPHANED_BTW_FORK_MAX_AGE_MS;
+  };
+
+  let swept = 0;
+  for (const [sessionId, names] of fileNamesBySessionId) {
+    if (isSessionLoaded(sessionId)) continue;
+    try {
+      const transcriptPath = path.join(btwDir, `${sessionId}.jsonl`);
+      if (names.includes(`${sessionId}.jsonl`)) {
+        if (!(await isStale(transcriptPath))) continue;
+        if (
+          await deleteBtwForkSessionFiles(sessionId, isSessionLoaded, () =>
+            onTranscriptRemoved(sessionId)
+          )
+        ) {
+          swept++;
+        }
+        continue;
+      }
+      const leftovers: string[] = [];
+      for (const name of names) {
+        const filePath = path.join(btwDir, name);
+        if (
+          (await isStale(filePath)) &&
+          (await settingsFileCarriesBtwForkTag(sessionId, filePath))
+        ) {
+          leftovers.push(filePath);
+        }
+      }
+      if (leftovers.length === 0 || isSessionLoaded(sessionId)) continue;
+      await removeFiles(leftovers);
+      swept++;
+    } catch (error) {
+      logWarn('[Daemon] Session index cache failed to sweep btw fork session', {
+        sessionId,
+        cause: error,
+      });
+    }
+  }
+  if (swept > 0) {
+    logInfo('[Daemon] Session index cache swept orphaned btw fork sessions', {
+      count: swept,
+    });
   }
 }

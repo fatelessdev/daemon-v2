@@ -9,14 +9,17 @@ import { getDesktopCdpSessionEnv } from '@factory/utils/agent-browser';
 import {
   applyAgentEnvironmentOverrides,
   getAgentRuntimeScope,
+  withoutAgentSessionExports,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getTaskInvocationRootSessionId } from '@/services/task-invocations/taskInvocationStore';
 
 const DROID_WHOLE_PROCESS_SANDBOX_ENV_PREFIX = 'DROID_WHOLE_PROCESS_SANDBOX_';
-const TOOL_CHILD_RUNTIME_SETTINGS_ENV_KEYS = new Set<string>([
-  EnvironmentVariable.FACTORY_RUNTIME_SETTINGS_PATH,
-  ...RUNTIME_SETTINGS_AUTHORITY_ENV_KEYS,
-]);
+/** Runtime-settings markers no tool child inherits, in upper case. */
+export const TOOL_CHILD_RUNTIME_SETTINGS_ENV_KEYS: ReadonlySet<string> =
+  new Set([
+    EnvironmentVariable.FACTORY_RUNTIME_SETTINGS_PATH,
+    ...RUNTIME_SETTINGS_AUTHORITY_ENV_KEYS,
+  ]);
 
 function isWholeProcessSandboxBridgeEnvKey(key: string): boolean {
   return key.startsWith(DROID_WHOLE_PROCESS_SANDBOX_ENV_PREFIX);
@@ -35,15 +38,18 @@ export function stripWholeProcessSandboxBridgeEnv<
 }
 
 /**
- * Prepares an environment for a terminal, shell, or MCP child by removing
- * supervisor-only sandbox state and Runtime settings markers, then adding
- * bounded CA trust.
+ * A child's environment from the agent's: the command's own `overrides` go
+ * over it, then supervisor-only sandbox state and Runtime settings markers
+ * are removed and bounded CA trust is added.
  */
-export function prepareToolChildProcessEnv(
-  env: NodeJS.ProcessEnv
+function prepareChildProcessEnv(
+  agentEnv: NodeJS.ProcessEnv,
+  overrides: ReadonlyArray<{ name: string; value: string }>
 ): NodeJS.ProcessEnv {
+  const merged = { ...agentEnv };
+  for (const { name, value } of overrides) merged[name] = value;
   const sanitized = Object.fromEntries(
-    Object.entries(applyAgentEnvironmentOverrides(env)).filter(
+    Object.entries(merged).filter(
       ([key]) =>
         !isWholeProcessSandboxBridgeEnvKey(key) &&
         !TOOL_CHILD_RUNTIME_SETTINGS_ENV_KEYS.has(
@@ -54,25 +60,23 @@ export function prepareToolChildProcessEnv(
   return addFactoryChildCaBundleToEnv(sanitized);
 }
 
-// A session's Task parent never changes, so its root is stable once resolved.
-// Bounded because a daemon hosts sessions for its whole lifetime.
-const MAX_CACHED_ROOT_SESSION_IDS = 256;
-const rootSessionIds = new Map<string, string>();
+/**
+ * Prepares an environment for a hook, an MCP server, or any other child
+ * that sources no session part: the agent scope's variables, a SessionStart
+ * hook's exports among them, go over the inherited ones.
+ */
+export function prepareToolChildProcessEnv(
+  env: NodeJS.ProcessEnv,
+  overrides: ReadonlyArray<{ name: string; value: string }> = []
+): NodeJS.ProcessEnv {
+  return prepareChildProcessEnv(applyAgentEnvironmentOverrides(env), overrides);
+}
 
 function getRootSessionId(agentSessionId: string): string {
-  const cached = rootSessionIds.get(agentSessionId);
-  if (cached !== undefined) return cached;
   try {
-    const rootSessionId = getTaskInvocationRootSessionId(agentSessionId);
-    if (rootSessionIds.size >= MAX_CACHED_ROOT_SESSION_IDS) {
-      const oldest = rootSessionIds.keys().next().value;
-      if (oldest !== undefined) rootSessionIds.delete(oldest);
-    }
-    rootSessionIds.set(agentSessionId, rootSessionId);
-    return rootSessionId;
+    return getTaskInvocationRootSessionId(agentSessionId);
   } catch {
     // Store errors can contain user content; only the fallback is diagnostic.
-    // The fallback is not cached so a later spawn can still find the root.
     logWarn('[Tool] Falling back to own session for desktop CDP identity', {
       reason: 'lineage_unavailable',
     });
@@ -80,19 +84,25 @@ function getRootSessionId(agentSessionId: string): string {
   }
 }
 
-export function resetDesktopCdpRootSessionIdsForTests(): void {
-  rootSessionIds.clear();
-}
-
 /**
- * Attribute shell children only after scoped overrides have supplied the
- * desktop endpoint. MCP children keep the generic preparation above.
+ * Prepares an environment for a command's shell: the generic preparation
+ * above, but without session exports, the agent's or the ones `env` holds
+ * for the process owner hosting it, which the shell gets from the parts it
+ * sources ahead of the command. Attribute shell children only after scoped
+ * overrides have supplied the desktop endpoint. MCP children keep the
+ * generic preparation. The command's `overrides` (an automation run's
+ * context and droid) go over the scope's variables, as in the generic
+ * preparation.
  */
 export function prepareShellChildProcessEnv(
   env: NodeJS.ProcessEnv,
-  agentSessionId = getAgentRuntimeScope()?.sessionId
+  agentSessionId = getAgentRuntimeScope()?.sessionId,
+  overrides: ReadonlyArray<{ name: string; value: string }> = []
 ): NodeJS.ProcessEnv {
-  const prepared = prepareToolChildProcessEnv(env);
+  const prepared = prepareChildProcessEnv(
+    withoutAgentSessionExports(env),
+    overrides
+  );
   // Older desktops reject identity parameters on the CDP URL.
   if (prepared.FACTORY_DESKTOP_CDP_IDENTITY !== '1') return prepared;
   if (!agentSessionId) {

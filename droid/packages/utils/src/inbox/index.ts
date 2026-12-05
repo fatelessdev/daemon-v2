@@ -2,7 +2,10 @@ import { EXIT, SKIP, visit } from 'unist-util-visit';
 
 import {
   AttentionRequestKind,
+  INBOX_ID_MAX_LENGTH,
   INBOX_LISTED_QUEUES,
+  INBOX_SESSION_MENTION_KEY_PREFIX,
+  INBOX_SESSION_REACTION_KEY_PREFIX,
   INBOX_SUMMARY_LINE_MAX_LENGTH,
   INBOX_TITLE_MAX_LENGTH,
   INBOX_TITLE_SEPARATOR,
@@ -17,18 +20,24 @@ import {
   InboxScopeType,
   InboxSourceDomain,
   InboxTitleLabel,
+  MissionGeneration,
 } from '@factory/common/api/inbox';
 import { NotificationCategory } from '@factory/common/api/notifications';
 
 import { formatPullRequestReference, parseSupportedPullRequest } from '../git';
 import {
   decodeHtmlTextEntities,
-  parseMarkdown,
+  parseMarkdownPrefixes,
   stripHtmlComments,
 } from '../text/markdown';
 import { truncateString } from '../text/unicode';
 
-import type { InboxGroupKeyResult, InboxItemSelection } from './types';
+import type { parseMarkdown } from '../text/markdown';
+import type {
+  InboxGroupKeyResult,
+  InboxItemSelection,
+  InboxLabelledItemType,
+} from './types';
 import type {
   AttentionMissionRef,
   InboxItem,
@@ -36,7 +45,7 @@ import type {
   InboxRouteDescriptor,
 } from '@factory/common/api/inbox';
 
-export type { InboxGroupKeyResult, InboxItemSelection } from './types';
+export type { InboxLabelledItemType } from './types';
 
 // ---------------------------------------------------------------------------
 // API paths
@@ -48,6 +57,16 @@ export function buildAttentionEventsPath(sessionId: string): string {
 
 export function buildAttentionSnapshotPath(sessionId: string): string {
   return `/api/sessions/${encodeURIComponent(sessionId)}/attention-snapshot`;
+}
+
+/** Where a session's agent posts a message it composed for inboxes. */
+export function buildInboxMessagesPath(sessionId: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/inbox-messages`;
+}
+
+/** Where a session's agent asks to notify the members its reply mentions. */
+export function buildAgentMentionsPath(sessionId: string): string {
+  return `/api/sessions/${encodeURIComponent(sessionId)}/agent-mentions`;
 }
 
 // ---------------------------------------------------------------------------
@@ -91,51 +110,51 @@ export function buildInboxGroupKey({
 }
 
 /**
+ * Request kinds the recipient answers per tool call. One question or approval
+ * can be filed under several request ids (a prompt relayed between agents, a
+ * question raised again when its session reopens), always with the same tool
+ * call id.
+ */
+const TOOL_CALL_KEYED_REQUEST_KINDS: ReadonlySet<AttentionRequestKind> =
+  new Set([AttentionRequestKind.AskUser, AttentionRequestKind.Permission]);
+
+/**
  * Stable child identity for one underlying request. Retries and replays of
- * the same request upsert this key instead of creating a duplicate.
+ * the same request upsert this key instead of creating a duplicate. With its
+ * tool call id, an ask or permission is keyed by the tool call instead, so
+ * every filing of one question or approval on a session shares a key; the
+ * daemon leaves it out to keep a revision sequence per request. A tool call
+ * id too long for that key, or the item id derived from it, to fit
+ * `INBOX_ID_MAX_LENGTH` keeps the request key, so its filings do not merge.
  */
 export function buildInboxDedupeKey({
   sessionId,
   requestKind,
   requestId,
+  toolCallId,
 }: {
   sessionId: string;
   requestKind: AttentionRequestKind;
   requestId: string;
+  toolCallId?: string;
 }): string {
+  if (toolCallId && TOOL_CALL_KEYED_REQUEST_KINDS.has(requestKind)) {
+    const toolCallKey = `${requestKind}:${sessionId}:tool:${toolCallId}`;
+    if (toInboxDocumentId(toolCallKey).length <= INBOX_ID_MAX_LENGTH) {
+      return toolCallKey;
+    }
+  }
   return `${requestKind}:${sessionId}:${requestId}`;
 }
 
 /**
- * Workstream-owned work groups under the workstream, the highest stable
- * user-facing scope for Software Factory items.
+ * One invite per workstream and recipient: a member removed and added again
+ * reopens the same item rather than stacking a second one.
  */
-export function buildInboxWorkstreamGroupKey(
-  workstreamId: string
-): InboxGroupKeyResult {
-  return {
-    groupKey: `workstream:${workstreamId}`,
-    scopeType: InboxScopeType.Workstream,
-    scopeEntityId: workstreamId,
-  };
-}
-
-/**
- * Stable identity for one Software Factory decision or failure: the review
- * gate (or failure) family plus the activity or change it is about. A
- * re-review of the same change is a new activity, so it is a new item; the
- * earlier one resolves.
- */
-export function buildInboxWorkstreamDedupeKey({
-  type,
-  workstreamId,
-  sourceEntityId,
-}: {
-  type: InboxItemType;
-  workstreamId: string;
-  sourceEntityId: string;
-}): string {
-  return `${type}:${workstreamId}:${sourceEntityId}`;
+export function buildInboxWorkstreamInviteDedupeKey(
+  orchestratorSessionId: string
+): string {
+  return `${InboxItemType.WorkstreamInvite}:${orchestratorSessionId}`;
 }
 
 export function buildInboxScopeId(groupKey: string): string {
@@ -152,7 +171,7 @@ export function buildInboxItemId(dedupeKey: string): string {
 
 export function inboxItemTypeForRequestKind(
   requestKind: AttentionRequestKind
-): InboxItemType {
+): InboxLabelledItemType {
   switch (requestKind) {
     case AttentionRequestKind.AskUser:
       return InboxItemType.AskUser;
@@ -173,7 +192,11 @@ export function inboxItemTypeForRequestKind(
  * Software Factory families: a review gate holds the change until a human
  * decides, and a failed change waits for a retry or takeover, so those need
  * action. A workstream error names no change to retry, so it reports what
- * happened and waits to be read.
+ * happened and waits to be read, as do a mention and a shared-session invite.
+ * A message an agent composed shares their type but is written as needing
+ * action (`buildInboxMessageItem`). An invite to a workstream asks
+ * the member to go and look, and holds the badge until they do or set it
+ * aside.
  */
 export function inboxAttentionClassForItemType(
   type: InboxItemType
@@ -186,10 +209,13 @@ export function inboxAttentionClassForItemType(
     case InboxItemType.SpecificationReview:
     case InboxItemType.PullRequestReview:
     case InboxItemType.ChangeFailed:
+    case InboxItemType.WorkstreamInvite:
       return InboxAttentionClass.ActionRequired;
     case InboxItemType.SessionCompleted:
     case InboxItemType.MissionCompleted:
     case InboxItemType.WorkstreamError:
+    case InboxItemType.Message:
+    case InboxItemType.Reaction:
       return InboxAttentionClass.Informational;
     default:
       return type satisfies never;
@@ -214,10 +240,44 @@ export function inboxPriorityForItemType(type: InboxItemType): InboxPriority {
     case InboxItemType.MissionCompleted:
     case InboxItemType.ChangeFailed:
     case InboxItemType.WorkstreamError:
+    case InboxItemType.Message:
+    case InboxItemType.WorkstreamInvite:
       return InboxPriority.Normal;
+    case InboxItemType.Reaction:
+      return InboxPriority.Low;
     default:
       return type satisfies never;
   }
+}
+
+const INBOX_ITEM_TYPES: ReadonlySet<string> = new Set(
+  Object.values(InboxItemType)
+);
+
+/**
+ * Item kinds written for one named person rather than projected from a
+ * source every member follows: a message is addressed to its recipients, an
+ * invite to the member who was added, a reaction to the message's author.
+ * Such an item is the recipient's
+ * alone; a member who joins the session behind it later was not addressed,
+ * so it is never copied to them.
+ */
+const ADDRESSED_INBOX_ITEM_TYPES: ReadonlySet<InboxItemType> = new Set([
+  InboxItemType.Message,
+  InboxItemType.WorkstreamInvite,
+  InboxItemType.Reaction,
+]);
+
+export function isAddressedInboxItemType(type: InboxItemType): boolean {
+  return ADDRESSED_INBOX_ITEM_TYPES.has(type);
+}
+
+/**
+ * Whether this build knows `type`. Prem and Global deploy apart, so one may
+ * hand the other an item kind it has not learned yet.
+ */
+export function isInboxItemType(type: string): type is InboxItemType {
+  return INBOX_ITEM_TYPES.has(type);
 }
 
 /**
@@ -246,17 +306,32 @@ export function inboxNotificationCategoryForItemType(
       return NotificationCategory.WorkstreamChangeFailed;
     case InboxItemType.WorkstreamError:
       return NotificationCategory.WorkstreamErrors;
+    case InboxItemType.Message:
+      return NotificationCategory.AgentMessages;
+    case InboxItemType.WorkstreamInvite:
+      return NotificationCategory.WorkstreamMembership;
+    case InboxItemType.Reaction:
+      return NotificationCategory.Reactions;
     default:
       return type satisfies never;
   }
 }
 
+/**
+ * The domain an item reads as, from the scope it is filed under. A
+ * session-scoped item from an automation run's session reads as the
+ * automation's rather than a session's; a Mission's items keep their
+ * Mission whoever started it.
+ */
 export function inboxSourceDomainForScopeType(
-  scopeType: InboxScopeType
+  scopeType: InboxScopeType,
+  { automationRun = false }: { automationRun?: boolean } = {}
 ): InboxSourceDomain {
   switch (scopeType) {
     case InboxScopeType.Session:
-      return InboxSourceDomain.Session;
+      return automationRun
+        ? InboxSourceDomain.Automation
+        : InboxSourceDomain.Session;
     case InboxScopeType.Mission:
       return InboxSourceDomain.Mission;
     case InboxScopeType.Workstream:
@@ -339,10 +414,13 @@ export function isInboxItemListedBy(
  * Typed title prefix for an item. Mission attention (awaiting input or
  * paused) asks the user to step in, so it reads "Input needed"; a worker's
  * permission request stays "Approval needed" through its `Permission` type;
- * every Software Factory review gate reads "Review needed".
+ * every Software Factory review gate reads "Review needed". A message an
+ * agent composed has no prefix, its title is the one the sender wrote, and
+ * neither does a reaction, whose title names its emoji, so their types are
+ * not accepted here.
  */
 export function inboxTitleLabelForItemType(
-  type: InboxItemType
+  type: InboxLabelledItemType
 ): InboxTitleLabel {
   switch (type) {
     case InboxItemType.AskUser:
@@ -363,31 +441,48 @@ export function inboxTitleLabelForItemType(
       return InboxTitleLabel.ChangeFailed;
     case InboxItemType.WorkstreamError:
       return InboxTitleLabel.WorkstreamError;
+    case InboxItemType.WorkstreamInvite:
+      return InboxTitleLabel.WorkstreamInvite;
     default:
       return type satisfies never;
   }
 }
 
 /**
+ * Which Mission product a Mission item belongs to, so a label and the route
+ * that opens it agree. The route names it, else the scope, else V1: the rule
+ * `resolveInboxRoute` has always applied.
+ */
+export function inboxMissionGenerationFor(
+  item: Pick<InboxItem, 'route' | 'scopeRefs'>
+): MissionGeneration {
+  return (
+    item.route.missionGeneration ??
+    item.scopeRefs.missionGeneration ??
+    MissionGeneration.V1
+  );
+}
+
+/**
  * Primary action label derived from where the item resolves to. Anything
  * under a Mission (including a worker's AskUser or permission request) opens
- * the Mission, or its results once complete; a workstream item opens the
- * Software Factory change, as a review or as the failed change, or the
- * workstream itself when no change is behind it; everything else opens a
- * session. Never a label that implies a mutation.
+ * the Mission, or its results once complete; a V2 Mission is a Workstream
+ * to the user, so its items open the workstream. A Software Factory item
+ * opens the change, as a review or as the failed change, or the workstream
+ * itself when no change is behind it; everything else opens a session.
+ * Never a label that implies a mutation.
  */
-export function inboxPrimaryActionLabelFor({
-  type,
-  route,
-}: {
-  type: InboxItemType;
-  route: Pick<InboxRouteDescriptor, 'scopeType'>;
-}): InboxPrimaryActionLabel {
+export function inboxPrimaryActionLabelFor(
+  item: Pick<InboxItem, 'type' | 'route' | 'scopeRefs'>
+): InboxPrimaryActionLabel {
+  const { type, route } = item;
   switch (route.scopeType) {
     case InboxScopeType.Mission:
       return type === InboxItemType.MissionCompleted
         ? InboxPrimaryActionLabel.ViewResults
-        : InboxPrimaryActionLabel.OpenMission;
+        : inboxMissionGenerationFor(item) === MissionGeneration.V2
+          ? InboxPrimaryActionLabel.OpenWorkstream
+          : InboxPrimaryActionLabel.OpenMission;
     case InboxScopeType.Workstream:
       return type === InboxItemType.ChangeFailed
         ? InboxPrimaryActionLabel.OpenChange
@@ -402,6 +497,18 @@ export function inboxPrimaryActionLabelFor({
     default:
       return route.scopeType satisfies never;
   }
+}
+
+/**
+ * What the server calls a Mission's product in the English it writes into
+ * an item when the daemon sent no name for the source: a V2 Mission is a
+ * Workstream to the user. No generation reads as V1, as in
+ * `inboxMissionGenerationFor`.
+ */
+export function inboxMissionProductName(
+  generation: MissionGeneration | undefined
+): 'Mission' | 'Workstream' {
+  return generation === MissionGeneration.V2 ? 'Workstream' : 'Mission';
 }
 
 /** A scope needs action while any unresolved actionable child remains. */
@@ -502,6 +609,28 @@ function inboxBlockText(block: MarkdownBlock): string {
   return fragments.join('');
 }
 
+/** The first paragraph or HTML block with a readable line, and that line. */
+function firstReadableBlock(
+  root: ReturnType<typeof parseMarkdown>
+): { line: string; block: MarkdownBlock } | undefined {
+  let found: { line: string; block: MarkdownBlock } | undefined;
+  visit(root, ['paragraph', 'html'], (block) => {
+    if (block.type !== 'paragraph' && block.type !== 'html') {
+      return undefined;
+    }
+    const candidate = collapsedInboxLines(inboxBlockText(block)).find((part) =>
+      READABLE_TEXT.test(part)
+    );
+    if (candidate === undefined) {
+      // A paragraph's inline HTML was already read with it.
+      return SKIP;
+    }
+    found = { line: candidate, block };
+    return EXIT;
+  });
+  return found;
+}
+
 /**
  * One queue line from raw producer text that may span paragraphs: the
  * first line of the first paragraph (inside a list item or quote included)
@@ -523,24 +652,23 @@ export function formatInboxSummaryLine(
   if (value === undefined || value.trim().length === 0) {
     return undefined;
   }
-  let line: string | undefined;
-  visit(parseMarkdown(value), ['paragraph', 'html'], (block) => {
-    if (block.type !== 'paragraph' && block.type !== 'html') {
-      return undefined;
+  for (const { root, settledBefore } of parseMarkdownPrefixes(value)) {
+    const found = firstReadableBlock(root);
+    // Every cut lands just past a blank line, which closes every paragraph, so
+    // a paragraph is never cut short, and an HTML block cut short ends exactly
+    // at the prefix's end. Both of the block types read here therefore settle
+    // once one ends inside the prefix.
+    const settled =
+      settledBefore === Infinity ||
+      (found !== undefined &&
+        (found.block.position?.end.offset ?? Infinity) < settledBefore);
+    if (settled) {
+      return found === undefined
+        ? undefined
+        : truncateInboxText(found.line, INBOX_SUMMARY_LINE_MAX_LENGTH);
     }
-    const candidate = collapsedInboxLines(inboxBlockText(block)).find((part) =>
-      READABLE_TEXT.test(part)
-    );
-    if (candidate === undefined) {
-      // A paragraph's inline HTML was already read with it.
-      return SKIP;
-    }
-    line = candidate;
-    return EXIT;
-  });
-  return line === undefined
-    ? undefined
-    : truncateInboxText(line, INBOX_SUMMARY_LINE_MAX_LENGTH);
+  }
+  return undefined;
 }
 
 /**
@@ -638,4 +766,88 @@ export function inboxItemTitleSubject(title: string): string | undefined {
     }
   }
   return undefined;
+}
+
+interface InboxSessionMessageRef {
+  sessionId: string;
+  messageId: string;
+}
+
+/**
+ * The `originId` of a mention item, `mention:<sessionId>:<messageId>`: the
+ * route descriptor has no message field, so the message rides here.
+ */
+export function buildInboxSessionMentionOriginId({
+  sessionId,
+  messageId,
+}: InboxSessionMessageRef): string {
+  return `${INBOX_SESSION_MENTION_KEY_PREFIX}${sessionId}:${messageId}`;
+}
+
+/**
+ * The `originId` of a reaction item, `reaction:<sessionId>:<messageId>`, or
+ * `reaction:<sessionId>` when that is too long for an `originId`, so clients
+ * just open the session.
+ */
+export function buildInboxSessionReactionOriginId({
+  sessionId,
+  messageId,
+}: InboxSessionMessageRef): string {
+  const session = `${INBOX_SESSION_REACTION_KEY_PREFIX}${sessionId}`;
+  const message = `${session}:${messageId}`;
+  return message.length <= INBOX_ID_MAX_LENGTH ? message : session;
+}
+
+/**
+ * The message id a mention (`originType` message) or reaction item's
+ * `originId` names for `sessionId`, or `undefined` when it names none.
+ */
+export function parseInboxSessionMessageOriginId({
+  originType,
+  originId,
+  sessionId,
+}: Pick<InboxRouteDescriptor, 'originType' | 'originId'> & {
+  sessionId: string;
+}): string | undefined {
+  let prefix: string;
+  if (originType === InboxItemType.Message) {
+    prefix = `${INBOX_SESSION_MENTION_KEY_PREFIX}${sessionId}:`;
+  } else if (originType === InboxItemType.Reaction) {
+    prefix = `${INBOX_SESSION_REACTION_KEY_PREFIX}${sessionId}:`;
+  } else {
+    return undefined;
+  }
+  if (!originId?.startsWith(prefix)) return undefined;
+  const messageId = originId.slice(prefix.length);
+  return messageId.length > 0 ? messageId : undefined;
+}
+
+/**
+ * Control and format characters (bidi overrides, zero-width marks) a sender
+ * name is stripped of; the rest shows as sent. The zero-width joiner and
+ * non-joiner stay: they hold emoji sequences and Persian and Indic words
+ * together, and the address test reads through them.
+ */
+const CONTROL_CHARACTERS = /(?![\u200C\u200D])[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
+/**
+ * A name that carries an at sign, or the brackets a mail header wraps an
+ * address in; tested on the name's compatibility form, so a fullwidth at
+ * sign or bracket counts as the ASCII one. Any at sign, not only one inside
+ * a well-formed address: `ricky@factory`, `ricky @factory.ai`, or a dot
+ * drawn with another character read as addresses too.
+ */
+const POSES_AS_ADDRESS = /[@<>]/u;
+
+/**
+ * A requested actor name as an item may carry it: stripped of control
+ * characters, or none when nothing is left or it poses as an address.
+ */
+export function cleanInboxActorName(
+  requested: string | undefined
+): string | undefined {
+  const name = requested?.replace(CONTROL_CHARACTERS, '').trim();
+  return name && !POSES_AS_ADDRESS.test(name.normalize('NFKC'))
+    ? name
+    : undefined;
 }

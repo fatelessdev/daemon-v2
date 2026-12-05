@@ -1,6 +1,8 @@
 /** Workflows that run only on a Private deployment's Postgres worker. */
 export enum PrivateWorkflowKey {
   Qualification = 'qualification-v1',
+  SandboxEnvironmentBuild = 'sandbox-environment-build-v1',
+  AutomationRun = 'automation-run-v1',
 }
 
 export enum WorkflowIntakeKind {

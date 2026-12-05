@@ -4,9 +4,22 @@
  */
 import fs from 'node:fs';
 
+import { mapValues } from 'lodash-es';
+
 import { BuiltInThemeName } from '@factory/common/theme/enums';
 
 import type { ColorPalette } from '@/components/chat/types';
+import {
+  DARK_TONE,
+  KIND_HUES,
+  LIGHT_TONE,
+} from '@/components/context-map/constants';
+import { ContextMapSyntheticKind } from '@/components/context-map/enums';
+import type {
+  ContextMapTileColors,
+  ContextMapTone,
+  TileKind,
+} from '@/components/context-map/types';
 import type { McColorPalette } from '@/components/mission-control/types';
 import { getThemeColors, setThemeColors } from '@/theme/themeColorState';
 import { loadUserThemes } from '@/theme/themeLoader';
@@ -18,6 +31,7 @@ import type {
   ThemeMarkdownColors,
 } from '@/theme/types';
 import { TerminalAppearance } from '@/utils/terminalAppearanceDetector/enums';
+import type { KnownTerminalAppearance } from '@/utils/terminalAppearanceDetector/types';
 
 /** Ordered ANSI-16 color names matching OSC 4 indices 0–15 */
 const ANSI_INDEX_ORDER: (keyof AnsiPalette)[] = [
@@ -41,6 +55,46 @@ const ANSI_INDEX_ORDER: (keyof AnsiPalette)[] = [
 
 /** Default MC palette — matches the factory-dark theme */
 const DEFAULT_MC: McColorPalette = factoryDark.colors.mc as McColorPalette;
+
+function hslToHex(hue: number, saturation: number, lightness: number): string {
+  const a = saturation * Math.min(lightness, 1 - lightness);
+  const channel = (n: number) => {
+    const k = (n + hue / 30) % 12;
+    const value = lightness - a * Math.max(-1, Math.min(k - 3, 9 - k, 1));
+    return Math.round(value * 255)
+      .toString(16)
+      .padStart(2, '0');
+  };
+  return `#${channel(0)}${channel(8)}${channel(4)}`;
+}
+
+/** Each tile kind's tone at one lightness; a fold has no hue, so it is grey. */
+function tileTones(
+  saturation: number,
+  lightness: number
+): Record<TileKind, string> {
+  return {
+    ...mapValues(KIND_HUES, (hue) => hslToHex(hue, saturation, lightness)),
+    [ContextMapSyntheticKind.Folded]: hslToHex(0, 0, lightness),
+  };
+}
+
+function builtInContextMapColors(tone: ContextMapTone): ContextMapTileColors {
+  return {
+    tile: tileTones(tone.saturation, tone.lightness),
+    selectedTile: tileTones(tone.saturation, tone.selectedLightness),
+  };
+}
+
+/** Default `/context` tile palettes, one per appearance */
+const DEFAULT_CONTEXT_MAP: Record<
+  ResolvedTheme['appearance'],
+  ContextMapTileColors
+> = {
+  dark: builtInContextMapColors(DARK_TONE),
+  light: builtInContextMapColors(LIGHT_TONE),
+};
+
 const TERMINAL_PALETTE_RESET =
   '\x1b]110\x07\x1b]111\x07\x1b]112\x07\x1b]104\x07';
 
@@ -86,18 +140,20 @@ class ThemeEngineImpl {
   private processExitSafetyRegistered = false;
 
   /**
-   * Detected terminal appearance. Set once at startup by main.tsx after
-   * the OSC 11 query resolves; consumed by `loadTheme(BuiltInThemeName.Auto)`.
-   * Defaults to 'dark' so anything that calls loadTheme(Auto) before
-   * detection completes still gets a sane palette.
+   * Detected terminal appearance, consumed by `loadTheme(BuiltInThemeName.Auto)`.
+   * Set at startup after the OSC 11 query resolves, and updated when the
+   * terminal reports a background change. Defaults to dark so anything that
+   * calls loadTheme(Auto) before detection completes still gets a sane palette.
    */
-  private detectedAppearance: 'light' | 'dark' = 'dark';
+  private detectedAppearance: KnownTerminalAppearance = TerminalAppearance.Dark;
 
   /**
    * True when the current activeTheme was resolved from BuiltInThemeName.Auto.
    * Lets the theme selector show "auto (currently factory-light)".
    */
   private resolvedFromAuto = false;
+
+  private readonly autoThemeChangeListeners = new Set<() => void>();
 
   constructor() {
     this.activeTheme = this.resolveTheme(factoryDark);
@@ -155,12 +211,11 @@ class ThemeEngineImpl {
   }
 
   /**
-   * Set the terminal appearance detected at startup. Used by
+   * Set the detected terminal appearance. Used by
    * `loadTheme(BuiltInThemeName.Auto)` to pick between factory-light and
-   * factory-dark. Should be called before render(), after OSC 11 detection
-   * finishes.
+   * factory-dark.
    */
-  setDetectedAppearance(appearance: 'light' | 'dark'): void {
+  setDetectedAppearance(appearance: KnownTerminalAppearance): void {
     this.detectedAppearance = appearance;
     if (this.resolvedFromAuto) {
       // Re-resolve so the in-memory active theme reflects the latest
@@ -169,9 +224,50 @@ class ThemeEngineImpl {
     }
   }
 
+  /**
+   * Follow a terminal background change reported while running. Re-resolves
+   * and applies the Auto theme when it is active and the appearance flipped,
+   * then notifies listeners so committed output repaints in the new palette.
+   */
+  followTerminalAppearance(appearance: KnownTerminalAppearance): void {
+    // The override can turn on while a background query is in flight.
+    if (
+      !this.shouldQueryTerminalBackground() ||
+      appearance === this.detectedAppearance
+    ) {
+      return;
+    }
+    this.restoreTheme();
+    this.setDetectedAppearance(appearance);
+    this.applyTheme();
+    for (const listener of this.autoThemeChangeListeners) {
+      listener();
+    }
+  }
+
+  /**
+   * Whether a terminal color scheme report should be answered with a
+   * background query. While the theme overrides the terminal background, the
+   * reply is the theme's own color and cannot reveal the user's switch.
+   */
+  shouldQueryTerminalBackground(): boolean {
+    return (
+      this.resolvedFromAuto &&
+      !(this.overrideTerminalColors && this.activeTheme.terminal?.background)
+    );
+  }
+
+  /** Subscribe to Auto theme switches made by `followTerminalAppearance`. */
+  onAutoThemeChange(listener: () => void): () => void {
+    this.autoThemeChangeListeners.add(listener);
+    return () => {
+      this.autoThemeChangeListeners.delete(listener);
+    };
+  }
+
   /** Resolve BuiltInThemeName.Auto to a concrete theme name. */
   resolveAutoTheme(): BuiltInThemeName {
-    return this.detectedAppearance === 'light'
+    return this.detectedAppearance === TerminalAppearance.Light
       ? BuiltInThemeName.FactoryLight
       : BuiltInThemeName.FactoryDark;
   }
@@ -222,6 +318,27 @@ class ThemeEngineImpl {
     return this.activeTheme.appearance;
   }
 
+  /**
+   * The terminal background and foreground the active theme draws against:
+   * its own, or those of the built-in theme of its appearance where it sets
+   * no pair.
+   */
+  getTerminalColors(): { background?: string; foreground?: string } {
+    const own = this.activeTheme.terminal;
+    const terminal =
+      own?.background && own.foreground
+        ? own
+        : builtInThemes[
+            this.activeTheme.appearance === 'light'
+              ? BuiltInThemeName.FactoryLight
+              : BuiltInThemeName.FactoryDark
+          ]?.terminal;
+    return {
+      background: terminal?.background,
+      foreground: terminal?.foreground,
+    };
+  }
+
   /** Get all available theme names */
   getAvailableThemes(): Array<{
     name: string;
@@ -246,6 +363,20 @@ class ThemeEngineImpl {
     const mc = this.activeTheme.colors.mc;
     if (!mc) return DEFAULT_MC;
     return { ...DEFAULT_MC, ...mc } as McColorPalette;
+  }
+
+  /**
+   * The `/context` map's tile backgrounds: the theme's own over the built-in
+   * tones of its appearance, so text stays readable on a tile a theme
+   * leaves unset.
+   */
+  getContextMapColors(): ContextMapTileColors {
+    const base = DEFAULT_CONTEXT_MAP[this.activeTheme.appearance];
+    const own = this.activeTheme.colors.contextMap;
+    return {
+      tile: { ...base.tile, ...own?.tile },
+      selectedTile: { ...base.selectedTile, ...own?.selectedTile },
+    };
   }
 
   /** Map resolved theme colors to the markdown color palette */

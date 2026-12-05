@@ -36,6 +36,7 @@ Write criteria that are mutually exclusive and specific; the answer quality depe
 export const decisionModelTool = createTool({
   id: 'decision-model',
   llmId: TOOL_LLM_ID_DECISION_MODEL,
+  backendOnly: true,
   uiGroupId: ToolUIGroupId.DecisionModel,
   displayName: 'Decision Model',
   description: DECISION_MODEL_DESCRIPTION,

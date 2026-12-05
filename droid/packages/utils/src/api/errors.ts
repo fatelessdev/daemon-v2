@@ -3,6 +3,14 @@ import { MetaError } from '@factory/common/errors';
 // eslint-disable-next-line factory/errors-file-organization
 import type { ApiResponse } from './response';
 
+/** A URL validation failure whose message contains the whole diagnosis. */
+export class FactoryApiUrlError extends MetaError {
+  constructor(...args: ConstructorParameters<typeof MetaError>) {
+    super(...args);
+    Object.setPrototypeOf(this, FactoryApiUrlError.prototype);
+  }
+}
+
 /**
  * API error with structured error information
  * Includes status code, request ID, and full response for debugging

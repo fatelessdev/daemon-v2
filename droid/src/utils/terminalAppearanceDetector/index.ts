@@ -16,64 +16,25 @@ import { getProcessEnvironment } from '@factory/runtime/environment';
 import { getErrorKind } from '@factory/utils/errors/errorCode';
 
 import { deferStartupWarning } from '@/utils/startupTrace';
+import {
+  appearanceFromLuminance,
+  parseOsc11Response,
+} from '@/utils/terminalAppearanceDetector/backgroundColor';
+import { OSC_11_QUERY } from '@/utils/terminalAppearanceDetector/constants';
 import { TerminalAppearance } from '@/utils/terminalAppearanceDetector/enums';
 import type {
   DetectOptions,
   DetectorStdin,
   DetectorStdout,
 } from '@/utils/terminalAppearanceDetector/types';
+import { expectTerminalReply } from '@/utils/terminalGiveBack';
 
-const ESC = String.fromCharCode(0x1b);
-const BEL = String.fromCharCode(0x07);
-const OSC_11_QUERY = `${ESC}]11;?${BEL}`;
 // 500ms rather than the original 150ms: over kubectl exec / ssh the reply
 // round-trips through the remote PTY and routinely lands after 150ms,
 // which silently defaulted light-background users to the dark theme.
 const DEFAULT_TIMEOUT_MS = 500;
-const LUMA_LIGHT_THRESHOLD = 0.5;
-
-/** Match `rgb:RRRR/GGGG/BBBB` (16-bit) or `rgb:RR/GG/BB` (8-bit). */
-const OSC_11_RESPONSE = new RegExp(
-  `${ESC}\\]11;rgb:([0-9a-fA-F]+)\\/([0-9a-fA-F]+)\\/([0-9a-fA-F]+)(?:${BEL}|${ESC}\\\\)`
-);
 
 let detectionPromise: Promise<TerminalAppearance> | undefined;
-
-/** Convert a hex component (any width) to a normalized 0..1 value. */
-function normalizeHexComponent(hex: string): number {
-  const max = 16 ** hex.length - 1;
-  return parseInt(hex, 16) / max;
-}
-
-/**
- * Relative luminance per WCAG 2.x. Inputs are 0..1 sRGB components.
- * https://www.w3.org/TR/WCAG21/#dfn-relative-luminance
- */
-export function computeRelativeLuminance(
-  r: number,
-  g: number,
-  b: number
-): number {
-  const f = (c: number) =>
-    c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
-  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
-}
-
-/**
- * Parse an OSC 11 background-color response.
- * Returns the relative luminance, or null if the buffer doesn't contain a
- * valid response yet.
- */
-export function parseOsc11Response(buffer: string): number | null {
-  const match = OSC_11_RESPONSE.exec(buffer);
-  if (!match) return null;
-  const [, rHex, gHex, bHex] = match;
-  return computeRelativeLuminance(
-    normalizeHexComponent(rHex),
-    normalizeHexComponent(gHex),
-    normalizeHexComponent(bHex)
-  );
-}
 
 /**
  * Heuristic fallback using the COLORFGBG env var.
@@ -117,11 +78,10 @@ function queryViaOsc11(
       stdin.setRawMode?.(true);
     }
 
-    let buffer = '';
     let finished = false;
-    let listener: ((data: Buffer) => void) | null = null;
     let errorListener: ((error: Error) => void) | null = null;
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let reply: ReturnType<typeof expectTerminalReply>;
 
     const finish = (result: TerminalAppearance): void => {
       if (finished) return;
@@ -130,10 +90,7 @@ function queryViaOsc11(
         clearTimeout(timer);
         timer = null;
       }
-      if (listener) {
-        stdin.removeListener('data', listener);
-        listener = null;
-      }
+      reply.cancel();
       if (errorListener) {
         stdin.removeListener('error', errorListener);
         errorListener = null;
@@ -150,10 +107,10 @@ function queryViaOsc11(
           );
         }
       }
-      // A `data` listener still attached once the probe's own is gone belongs
-      // to an owner that took the stream flowing while the reply was pending
-      // (the startup shell mounts beside this probe); pausing would revoke
-      // its input until the next owner resumed the stream.
+      // A `data` listener still attached once the reply's reader is gone
+      // belongs to an owner that took the stream flowing while the reply was
+      // pending (the startup shell mounts beside this probe); pausing would
+      // revoke its input until the next owner resumed the stream.
       if (wasPaused && stdin.listenerCount('data') === 0) {
         try {
           stdin.pause?.();
@@ -168,16 +125,14 @@ function queryViaOsc11(
       resolve(result);
     };
 
-    listener = (data: Buffer): void => {
-      buffer += data.toString('binary');
-      const luma = parseOsc11Response(buffer);
-      if (luma === null) return;
-      finish(
-        luma > LUMA_LIGHT_THRESHOLD
-          ? TerminalAppearance.Light
-          : TerminalAppearance.Dark
-      );
-    };
+    reply = expectTerminalReply({
+      input: stdin,
+      timeoutMs,
+      parse: parseOsc11Response,
+      hear: (_sequence, luma) => {
+        if (luma !== null) finish(appearanceFromLuminance(luma));
+      },
+    });
     errorListener = (error: Error) => {
       // A stdin stream error on a TTY is not an ordinary "terminal did not
       // answer" outcome; keep it distinguishable from the probe timeout.
@@ -189,7 +144,6 @@ function queryViaOsc11(
       finish(TerminalAppearance.Unknown);
     };
 
-    stdin.on('data', listener);
     stdin.once?.('error', errorListener);
 
     try {

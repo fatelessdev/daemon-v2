@@ -11,16 +11,13 @@ import { VSCODE_IDE_NOT_CONNECTED_MESSAGE } from '@factory/common/cli';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
-import { IdeFileInfo, IdeSelection, IdeDiagnostic } from '@/hooks/types';
+import { IdeFileInfo, IdeSelection } from '@/hooks/types';
 import type { McpTool } from '@/mcp/schema';
+import type { IdeToolCallResult } from '@/services/types';
 
 interface IdeClientOptions {
   onActiveFileChange?: (file: IdeFileInfo, selection: IdeSelection) => void;
   onOpenFilesChange?: (files: IdeFileInfo[]) => void;
-  onDiagnosticsChange?: (
-    filePath: string,
-    diagnostics: IdeDiagnostic[]
-  ) => void;
   onDisconnect?: () => void;
 }
 
@@ -38,25 +35,6 @@ const ActiveFileNotificationSchema = z.object({
       endCharacter: z.number(),
       selectedText: z.string(),
     }),
-  }),
-});
-
-const DiagnosticsNotificationSchema = z.object({
-  method: z.literal('notifications/diagnostics'),
-  params: z.object({
-    filePath: z.string(),
-    diagnostics: z.array(
-      z.object({
-        severity: z.number(),
-        message: z.string(),
-        source: z.string().optional(),
-        range: z.object({
-          start: z.object({ line: z.number(), character: z.number() }),
-          end: z.object({ line: z.number(), character: z.number() }),
-        }),
-        code: z.any().optional(),
-      })
-    ),
   }),
 });
 
@@ -82,7 +60,6 @@ const HeartbeatNotificationSchema = z.object({
 });
 
 type ActiveFileNotification = z.infer<typeof ActiveFileNotificationSchema>;
-type DiagnosticsNotification = z.infer<typeof DiagnosticsNotificationSchema>;
 type OpenFilesNotification = z.infer<typeof OpenFilesNotificationSchema>;
 
 export class VSCodeIdeClient {
@@ -192,7 +169,10 @@ export class VSCodeIdeClient {
     return this.availableTools;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+  async callTool(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<IdeToolCallResult> {
     if (!this.client || !this.connected) {
       throw new MetaError(VSCODE_IDE_NOT_CONNECTED_MESSAGE);
     }
@@ -234,10 +214,13 @@ export class VSCodeIdeClient {
         timeoutPromise,
       ]);
 
-      return response.content
-        .filter((c) => c.type === 'text')
-        .map((c) => (c as { type: 'text'; text: string }).text)
-        .join('\n');
+      return {
+        text: response.content
+          .filter((c) => c.type === 'text')
+          .map((c) => (c as { type: 'text'; text: string }).text)
+          .join('\n'),
+        isError: response.isError === true,
+      };
     } finally {
       if (timeoutId) {
         clearTimeout(timeoutId);
@@ -257,20 +240,6 @@ export class VSCodeIdeClient {
           logException(
             error,
             '[IDE Client] Error handling active file notification'
-          );
-        }
-      }
-    );
-
-    this.client.setNotificationHandler(
-      DiagnosticsNotificationSchema,
-      (notification: DiagnosticsNotification) => {
-        try {
-          this.handleDiagnosticsNotification(notification);
-        } catch (error) {
-          logException(
-            error,
-            '[IDE Client] Error handling diagnostics notification'
           );
         }
       }
@@ -344,17 +313,6 @@ export class VSCodeIdeClient {
     }
   }
 
-  private handleDiagnosticsNotification(
-    notification: DiagnosticsNotification
-  ): void {
-    const { params } = notification;
-
-    // Update IDE context store if callback is provided
-    if (this.options.onDiagnosticsChange) {
-      this.options.onDiagnosticsChange(params.filePath, params.diagnostics);
-    }
-  }
-
   private handleOpenFilesNotification(
     notification: OpenFilesNotification
   ): void {
@@ -403,7 +361,15 @@ export class VSCodeIdeClient {
       throw new MetaError(VSCODE_IDE_NOT_CONNECTED_MESSAGE);
     }
 
-    await this.callTool('openDiff', { filePath, newContent });
+    const { isError } = await this.callTool('openDiff', {
+      filePath,
+      newContent,
+    });
+    if (isError) {
+      throw new MetaError('VS Code did not complete the diff request', {
+        toolName: 'openDiff',
+      });
+    }
   }
 
   async closeDiff(filePath: string): Promise<void> {
@@ -411,7 +377,12 @@ export class VSCodeIdeClient {
       throw new MetaError(VSCODE_IDE_NOT_CONNECTED_MESSAGE);
     }
 
-    await this.callTool('closeDiff', { filePath });
+    const { isError } = await this.callTool('closeDiff', { filePath });
+    if (isError) {
+      throw new MetaError('VS Code did not complete the diff request', {
+        toolName: 'closeDiff',
+      });
+    }
   }
 
   async openFile(filePath: string, waitForSave?: boolean): Promise<void> {

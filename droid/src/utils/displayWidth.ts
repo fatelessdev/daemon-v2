@@ -1,11 +1,16 @@
 import { eastAsianWidth } from 'get-east-asian-width';
 
-import type { DisplayWidthCacheStats } from '@/utils/types';
+import { BEL, C1_ST, ESC } from '@/utils/constants';
+import { AnsiRunKind } from '@/utils/enums';
+import type {
+  AnsiRun,
+  DisplayWidthCacheStats,
+  VisibleCluster,
+} from '@/utils/types';
 
-const DISPLAY_TAB_WIDTH = 4;
-const ESC = '\u001b';
-const BEL = '\u0007';
-const ST = '\u009c';
+// Ink expands a tab to the next multiple of this column, counted from the
+// start of the line its <Text> draws.
+const TAB_STOP = 8;
 const MAX_CACHE_ENTRIES = 10_000;
 const MAX_CACHE_KEY_LENGTH = 512;
 
@@ -54,22 +59,18 @@ export function singleCellTextWidth(text: string): number | undefined {
   return text.length;
 }
 
-export function splitGraphemes(text: string): string[] {
+export function getGraphemeSegmenter(): Intl.Segmenter {
   graphemeSegmenter ??= new Intl.Segmenter(undefined, {
     granularity: 'grapheme',
   });
-  return Array.from(
-    graphemeSegmenter.segment(text),
-    (segment) => segment.segment
-  );
+  return graphemeSegmenter;
 }
 
-function countTabs(text: string): number {
-  let tabCount = 0;
-  for (const char of text) {
-    if (char === '\t') tabCount++;
-  }
-  return tabCount;
+export function splitGraphemes(text: string): string[] {
+  return Array.from(
+    getGraphemeSegmenter().segment(text),
+    (segment) => segment.segment
+  );
 }
 
 function isAnsiParamByte(code: number): boolean {
@@ -84,28 +85,11 @@ function isAnsiFinalByte(code: number): boolean {
   return code >= 0x40 && code <= 0x7e;
 }
 
-function getAnsiCsiEnd(text: string, start: number): number | undefined {
-  let index = start;
-  while (index < text.length && isAnsiParamByte(text.charCodeAt(index))) {
-    index++;
-  }
-  while (
-    index < text.length &&
-    isAnsiIntermediateByte(text.charCodeAt(index))
-  ) {
-    index++;
-  }
-  if (index >= text.length || !isAnsiFinalByte(text.charCodeAt(index))) {
-    return undefined;
-  }
-  return index + 1;
-}
-
 function getAnsiStringEnd(text: string, start: number): number {
   let index = start;
   while (index < text.length) {
     const char = text[index];
-    if (char === BEL || char === ST) {
+    if (char === BEL || char === C1_ST) {
       return index + 1;
     }
     if (char === ESC && text[index + 1] === '\\') {
@@ -116,104 +100,239 @@ function getAnsiStringEnd(text: string, start: number): number {
   return text.length;
 }
 
-function getAnsiSgrSequenceEnd(
+type AnsiEscape = {
+  end: number;
+  kind: Exclude<AnsiRunKind, AnsiRunKind.Visible>;
+};
+
+/**
+ * The CSI sequence whose parameters start at `paramsStart`, as xterm reads
+ * it: parameter bytes (`0` to `?`, a private marker `<=>?` only first), then
+ * intermediate bytes (space to `/`), then one final byte (`@` to `~`). SGR is
+ * the sequence with final byte `m` and neither an intermediate byte nor a
+ * marker; a byte out of order (`CSI 1 > m`, `CSI 1 SP 3 1 m`) makes one the
+ * terminal ignores through its final byte. Inside it a C0 control is executed
+ * and DEL dropped, as is the byte order mark the decoder drops; CAN and SUB
+ * cancel it, ESC or a C1 control ends it before itself (an introducer among
+ * them starts the next sequence), and any other character aborts it, consumed
+ * with it, unless the sequence is ignored and goes on. One no final byte
+ * completes is unterminated.
+ */
+function csiEscape(text: string, paramsStart: number): AnsiEscape {
+  let isPrivate: boolean | undefined;
+  let intermediate = false;
+  let ignored = false;
+  let index = paramsStart;
+  for (; index < text.length; index++) {
+    const code = text.charCodeAt(index);
+    if (code === 0xfeff) continue;
+    if (isAnsiFinalByte(code)) {
+      const isSgr = code === 0x6d && !intermediate && !isPrivate && !ignored;
+      const kind = isSgr ? AnsiRunKind.Sgr : AnsiRunKind.Escape;
+      return { end: index + 1, kind };
+    }
+    if (isAnsiParamByte(code)) {
+      ignored ||= intermediate || (isPrivate !== undefined && code >= 0x3c);
+      isPrivate ??= code >= 0x3c;
+    } else if (isAnsiIntermediateByte(code)) intermediate = true;
+    else if (
+      code >= 0xa0
+        ? !ignored
+        : code === 0x18 || code === 0x1a || code === 0x1b || code >= 0x80
+    ) {
+      // CAN, SUB, ESC and a C1 control end it before them; a consumed
+      // character ends it after its code units, both of a surrogate pair.
+      if (code >= 0xa0) index += text.codePointAt(index)! > 0xffff ? 2 : 1;
+      break;
+    }
+  }
+  return { end: index, kind: AnsiRunKind.Unterminated };
+}
+
+// ESC, and the C1 controls DCS, SOS, CSI, OSC, PM and APC.
+function isAnsiIntroducer(code: number): boolean {
+  return (
+    code === 0x1b ||
+    code === 0x90 ||
+    code === 0x98 ||
+    code === 0x9b ||
+    (code >= 0x9d && code <= 0x9f)
+  );
+}
+
+/**
+ * The escape sequence the introducer at `index` begins: a CSI sequence, a
+ * string sequence (OSC, DCS, SOS, PM, APC) through its terminator, an nF
+ * sequence (`ESC ( B`: intermediates, then one final byte), or a two-byte ESC
+ * sequence. A string or ESC sequence the text cuts short ends with the text.
+ */
+function ansiEscapeAt(text: string, index: number): AnsiEscape {
+  let code = text.charCodeAt(index);
+  let start = index + 1;
+  if (code === 0x1b && isAnsiIntermediateByte(text.charCodeAt(start))) {
+    while (isAnsiIntermediateByte(text.charCodeAt(start))) start++;
+    const final = text.charCodeAt(start);
+    if (final >= 0x30 && final <= 0x7e) start++;
+    return { end: Math.min(start, text.length), kind: AnsiRunKind.Escape };
+  }
+  // ESC Fe is the 7-bit form of the C1 control Fe + 0x40. Any other character
+  // after ESC ends the sequence whole, astral ones included.
+  if (code === 0x1b) {
+    const next = text.codePointAt(start) ?? Number.NaN;
+    start += next > 0xffff ? 2 : 1;
+    code = next + 0x40;
+  }
+  if (code === 0x9b) return csiEscape(text, start);
+  const isString =
+    code === 0x90 || code === 0x98 || (code >= 0x9d && code <= 0x9f);
+  return {
+    end: isString
+      ? getAnsiStringEnd(text, start)
+      : Math.min(start, text.length),
+    kind: AnsiRunKind.Escape,
+  };
+}
+
+/** The first escape sequence of `text` at or after `from`, with its start. */
+function nextAnsiEscape(
   text: string,
-  start: number
-): number | undefined {
-  const char = text[start];
-  const code = text.charCodeAt(start);
-
-  if (char === ESC) {
-    const next = text[start + 1];
-    if (!next) {
-      return undefined;
+  from: number
+): (AnsiEscape & { start: number }) | undefined {
+  for (let index = from; index < text.length; index++) {
+    if (isAnsiIntroducer(text.charCodeAt(index))) {
+      return { start: index, ...ansiEscapeAt(text, index) };
     }
-    if (next === '[') {
-      const csiEnd = getAnsiCsiEnd(text, start + 2);
-      return csiEnd !== undefined && text[csiEnd - 1] === 'm'
-        ? csiEnd
-        : undefined;
-    }
-    return undefined;
   }
-
-  if (code === 0x9b) {
-    const csiEnd = getAnsiCsiEnd(text, start + 1);
-    return csiEnd !== undefined && text[csiEnd - 1] === 'm'
-      ? csiEnd
-      : undefined;
-  }
-
   return undefined;
+}
+
+export function hasAnsiEscape(text: string): boolean {
+  return nextAnsiEscape(text, 0) !== undefined;
+}
+
+/**
+ * `text` as its visible runs and single escape sequences, in order, so a
+ * consumer can process the two streams separately with one grammar.
+ */
+export function ansiRuns(text: string): AnsiRun[] {
+  const runs: AnsiRun[] = [];
+  let index = 0;
+  for (;;) {
+    const escape = nextAnsiEscape(text, index);
+    if (escape === undefined) break;
+    if (escape.start > index) {
+      runs.push({
+        text: text.slice(index, escape.start),
+        kind: AnsiRunKind.Visible,
+      });
+    }
+    runs.push({
+      text: text.slice(escape.start, escape.end),
+      kind: escape.kind,
+    });
+    index = escape.end;
+  }
+  if (index < text.length) {
+    runs.push({ text: text.slice(index), kind: AnsiRunKind.Visible });
+  }
+  return runs;
+}
+
+/**
+ * An SGR sequence without the controls and byte order marks inside it: a
+ * terminal executes or ignores them there rather than reading parameters,
+ * and Ink stops parsing the line at one. The introducer stays, ESC or its
+ * one-byte C1 form.
+ */
+export function sgrWithoutControls(sgr: string): string {
+  return sgr.replace(/[\p{Cc}\uFEFF]/gu, (c, index: number) =>
+    index ? '' : c
+  );
 }
 
 /**
  * Drop every ANSI escape sequence, or with `keepSgr` every one except SGR
- * styling, so what remains is the text a terminal would place in cells.
+ * styling without its controls, so what remains is the text a terminal
+ * would place in cells.
  */
-function stripAnsiSequences(text: string, keepSgr: boolean): string {
-  let stripped = '';
-  let index = 0;
+export function stripAnsiSequences(text: string, keepSgr: boolean): string {
+  return ansiRuns(text)
+    .map((run) => {
+      if (run.kind === AnsiRunKind.Visible) return run.text;
+      return keepSgr && run.kind === AnsiRunKind.Sgr
+        ? sgrWithoutControls(run.text)
+        : '';
+    })
+    .join('');
+}
 
-  while (index < text.length) {
-    const char = text[index];
-    const code = text.charCodeAt(index);
+/**
+ * NFC-normalize the visible text, leaving every escape sequence byte-identical.
+ * Normalizing the raw string would compose an SGR final byte `m` with a
+ * combining mark after it into `ḿ`, corrupting both the style and the width.
+ */
+export function normalizeVisibleNFC(text: string): string {
+  return ansiRuns(text)
+    .map((run) =>
+      run.kind === AnsiRunKind.Visible ? run.text.normalize('NFC') : run.text
+    )
+    .join('');
+}
 
-    if (char === ESC) {
-      const next = text[index + 1];
-      if (!next) {
-        break;
-      }
-      if (next === '[') {
-        const csiEnd = getAnsiCsiEnd(text, index + 2);
-        if (csiEnd !== undefined) {
-          if (keepSgr && text[csiEnd - 1] === 'm') {
-            stripped += text.slice(index, csiEnd);
-          }
-          index = csiEnd;
-          continue;
-        }
-        index += 2;
-        continue;
-      }
-      if (next === ']') {
-        index = getAnsiStringEnd(text, index + 2);
-        continue;
-      }
-      if (next === 'P' || next === 'X' || next === '^' || next === '_') {
-        index = getAnsiStringEnd(text, index + 2);
-        continue;
-      }
-      index += 2;
+/**
+ * The visible code units of `text`, each with its raw offset and its raw end
+ * extended over the complete escape sequences after it (not an unterminated
+ * one: it stays with the text after it, from which a terminal reads on).
+ */
+export function visibleUnits(text: string): {
+  visible: string;
+  starts: number[];
+  ends: number[];
+} {
+  let visible = '';
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let runStart = 0;
+  let growing = false;
+  for (let index = 0; index < text.length;) {
+    if (!isAnsiIntroducer(text.charCodeAt(index))) {
+      starts.push(index);
+      ends.push(++index);
+      growing = true;
       continue;
     }
-
-    if (code === 0x9b) {
-      const csiEnd = getAnsiCsiEnd(text, index + 1);
-      if (csiEnd !== undefined) {
-        if (keepSgr && text[csiEnd - 1] === 'm') {
-          stripped += text.slice(index, csiEnd);
-        }
-        index = csiEnd;
-        continue;
-      }
-      index++;
-      continue;
-    }
-    if (code === 0x9d) {
-      index = getAnsiStringEnd(text, index + 1);
-      continue;
-    }
-    if (code === 0x90 || code === 0x98 || code === 0x9e || code === 0x9f) {
-      index = getAnsiStringEnd(text, index + 1);
-      continue;
-    }
-
-    stripped += char;
-    index++;
+    const escape = ansiEscapeAt(text, index);
+    visible += text.slice(runStart, index);
+    index = escape.end;
+    runStart = index;
+    if (escape.kind === AnsiRunKind.Unterminated) growing = false;
+    else if (growing) ends[ends.length - 1] = index;
   }
+  return { visible: visible + text.slice(runStart), starts, ends };
+}
 
-  return stripped;
+/**
+ * The visible grapheme clusters of `text` in order, each with the raw end of
+ * its span: from the end of the cluster before it (the start of the text for
+ * the first) through the complete escape sequences after it, so a span holds
+ * the sequences inside its cluster and the spans tile the text up to an
+ * unterminated sequence. The segmenter finds each cluster in place, so a
+ * consumer that stops early segments only what it read.
+ */
+export function* visibleClusters(text: string): Generator<VisibleCluster> {
+  const { visible, ends } = visibleUnits(text);
+  const segments = getGraphemeSegmenter().segment(visible);
+  for (let index = 0; index < visible.length;) {
+    // A single-cell code unit followed by one (or by the end) is a whole
+    // cluster: no single-cell code unit extends or is extended by another.
+    let end = index + 1;
+    if (singleCellTextWidth(visible.slice(index, end + 1)) === undefined) {
+      const cluster = segments.containing(index)!;
+      end = cluster.index + cluster.segment.length;
+    }
+    yield { end: ends[end - 1]!, cluster: visible.slice(index, end) };
+    index = end;
+  }
 }
 
 function clusterWidth(cluster: string): number {
@@ -229,32 +348,37 @@ function clusterWidth(cluster: string): number {
   return width;
 }
 
+// Composition never crosses a cluster, and a cluster's width is that of its
+// composed form, so the visible text is normalized whole once stripped. A tab
+// is as wide as Ink draws it on a line starting with `text`: to the next stop.
 function measureStringWidth(text: string): number {
-  let width = countTabs(text) * DISPLAY_TAB_WIDTH;
-  for (const cluster of splitGraphemes(stripAnsiSequences(text, false))) {
-    width += clusterWidth(cluster);
+  let width = 0;
+  let column = 0;
+  for (const cluster of splitGraphemes(
+    stripAnsiSequences(text, false).normalize('NFC')
+  )) {
+    const clusterCells =
+      cluster === '\t' ? TAB_STOP - (column % TAB_STOP) : clusterWidth(cluster);
+    column = cluster.includes('\n') ? 0 : column + clusterCells;
+    width += clusterCells;
   }
   return width;
 }
 
-function cachedDisplayWidth(
-  mode: DisplayWidthMode,
-  text: string,
-  measure: (value: string) => number
-): number {
+function cachedDisplayWidth(mode: DisplayWidthMode, text: string): number {
   if (text.length > MAX_CACHE_KEY_LENGTH) {
-    return measure(text);
+    return measureStringWidth(text);
   }
 
   const key = `${mode}\u0000${text}`;
   const cached = widthCache.get(key);
-  if (cached !== undefined || widthCache.has(key)) {
+  if (cached !== undefined) {
     cacheHits++;
-    return cached ?? 0;
+    return cached;
   }
 
   cacheMisses++;
-  const width = measure(text);
+  const width = measureStringWidth(text);
   if (widthCache.size >= MAX_CACHE_ENTRIES) {
     const firstKey = widthCache.keys().next().value;
     if (firstKey !== undefined) {
@@ -269,17 +393,46 @@ function cachedDisplayWidth(
 export function displayWidth(text: string): number {
   const singleCellWidth = singleCellTextWidth(text);
   if (singleCellWidth !== undefined) return singleCellWidth;
-
-  const normalized = text.normalize('NFC');
-  return cachedDisplayWidth('plain', normalized, measureStringWidth);
+  return cachedDisplayWidth('plain', text);
 }
 
 export function ansiDisplayWidth(text: string): number {
   const singleCellWidth = singleCellTextWidth(text);
   if (singleCellWidth !== undefined) return singleCellWidth;
+  return cachedDisplayWidth('ansi', text);
+}
 
-  const normalized = text.normalize('NFC');
-  return cachedDisplayWidth('ansi', normalized, measureStringWidth);
+/**
+ * `text` with each tab replaced by the spaces that reach the next tab stop,
+ * as Ink draws it: a line's columns count the display width since its start
+ * (`startColumn` for the first line), and escape sequences take none and stay
+ * in place. Columns come from whole grapheme clusters, so a cluster an escape
+ * sequence splits counts once. Text measured or wrapped once expanded places
+ * its rows where Ink draws them.
+ */
+export function expandTabStops(text: string, startColumn = 0): string {
+  if (!text.includes('\t')) return text;
+  let column = startColumn;
+  let expanded = '';
+  let spanStart = 0;
+  for (const { end, cluster } of visibleClusters(text)) {
+    const span = text.slice(spanStart, end);
+    spanStart = end;
+    if (cluster !== '\t') {
+      expanded += span;
+      column = cluster.includes('\n') ? 0 : column + displayWidth(cluster);
+      continue;
+    }
+    const spaces = TAB_STOP - (column % TAB_STOP);
+    column += spaces;
+    for (const run of ansiRuns(span)) {
+      expanded +=
+        run.kind === AnsiRunKind.Visible
+          ? run.text.replace('\t', ' '.repeat(spaces))
+          : run.text;
+    }
+  }
+  return expanded + text.slice(spanStart);
 }
 
 export function clearDisplayWidthCache(): void {
@@ -298,6 +451,83 @@ export function getDisplayWidthCacheStats(): DisplayWidthCacheStats {
   };
 }
 
+/**
+ * Cuts `text` into rows in order, each the longest prefix of what is left
+ * whose display width is at most the target, at the span ends of
+ * `visibleClusters`. A row of its own takes clusters until it has width,
+ * even past the target, so callers always make progress; a row that goes on
+ * from text already placed takes none past it. Every row continues from the
+ * cluster that did not fit the one before, so each unit is segmented and
+ * measured once however many rows the text yields.
+ */
+export class RowCutter {
+  private readonly clusters: Iterator<VisibleCluster>;
+
+  private next: IteratorResult<VisibleCluster>;
+
+  private nextWidth = 0;
+
+  private readonly text: string;
+
+  end = 0;
+
+  constructor(text: string) {
+    this.text = text;
+    this.clusters = visibleClusters(text);
+    this.next = this.advance();
+  }
+
+  private advance(): IteratorResult<VisibleCluster> {
+    const next = this.clusters.next();
+    if (!next.done) this.nextWidth = displayWidth(next.value.cluster);
+    return next;
+  }
+
+  /**
+   * Cuts the next row, returning its width; `end` moves to its end. A row
+   * that `goesOn` from text already placed takes nothing past the target,
+   * and starts at `startColumn`, the width that text takes on the row.
+   */
+  cut(targetWidth: number, goesOn = false, startColumn = 0): number {
+    let width = 0;
+    while (!this.next.done) {
+      // Ink draws a row from its own start, so a tab reaches the next stop
+      // from there.
+      const nextWidth =
+        this.next.value.cluster === '\t'
+          ? TAB_STOP - ((startColumn + width) % TAB_STOP)
+          : this.nextWidth;
+      if (width + nextWidth > targetWidth && (width > 0 || goesOn)) break;
+      width += nextWidth;
+      this.end = this.next.value.end;
+      this.next = this.advance();
+    }
+    if (this.next.done) this.end = this.text.length;
+    return width;
+  }
+}
+
+/**
+ * The display width of `text` when it is at most `limit`, else undefined.
+ * Text too long for the width cache is scanned once for its visible units
+ * and measured only up to the limit.
+ */
+export function displayWidthWithin(
+  text: string,
+  limit: number
+): number | undefined {
+  let width = singleCellTextWidth(text);
+  if (width === undefined && text.length <= MAX_CACHE_KEY_LENGTH) {
+    width = cachedDisplayWidth('plain', text);
+  }
+  if (width === undefined) {
+    const cutter = new RowCutter(text);
+    width = cutter.cut(limit);
+    if (cutter.end < text.length) return undefined;
+  }
+  return width <= limit ? width : undefined;
+}
+
 export function sliceByDisplayWidth(
   text: string,
   targetWidth: number
@@ -306,47 +536,24 @@ export function sliceByDisplayWidth(
 
   if (targetWidth <= 0) return { slice: '', rest: safeText };
 
-  if (singleCellTextWidth(safeText) !== undefined) {
-    return {
-      slice: safeText.slice(0, targetWidth),
-      rest: safeText.slice(targetWidth),
-    };
-  }
-
-  let currentWidth = 0;
-  let sliceIndex = 0;
-  let index = 0;
-
-  while (index < safeText.length) {
-    const ansiEnd = getAnsiSgrSequenceEnd(safeText, index);
-    if (ansiEnd !== undefined) {
-      sliceIndex = ansiEnd;
-      index = ansiEnd;
-      continue;
-    }
-
-    const char = String.fromCodePoint(safeText.codePointAt(index)!);
-    const charWidth = displayWidth(char);
-    if (currentWidth + charWidth > targetWidth) {
-      if (currentWidth === 0) {
-        sliceIndex = index + char.length;
-      }
-      break;
-    }
-    currentWidth += charWidth;
-    index += char.length;
-    sliceIndex = index;
-  }
-
+  const cutter = new RowCutter(safeText);
+  cutter.cut(targetWidth);
   return {
-    slice: safeText.slice(0, sliceIndex),
-    rest: safeText.slice(sliceIndex),
+    slice: safeText.slice(0, cutter.end),
+    rest: safeText.slice(cutter.end),
   };
 }
-
 /**
  * Truncate text to the target display width, keeping the head and appending
  * a trailing ellipsis when content is dropped.
+ *
+ * The result never exceeds `targetWidth` cells. `sliceByDisplayWidth` cuts on
+ * whole clusters and takes a cluster even when that cluster alone exceeds the
+ * target, so the slice can be wider than the room the ellipsis needs, by up to
+ * one cell less than the width of the cluster that carries it past. The guard
+ * fires only when the slice carries no other visible cluster, so there is no
+ * head left to keep and the ellipsis stands alone. Without it the result would
+ * overrun the budget, and the renderer would clip the caller's last cell.
  */
 export function truncateEndByDisplayWidth(
   text: string,
@@ -356,7 +563,7 @@ export function truncateEndByDisplayWidth(
   if (displayWidth(text) <= targetWidth) return text;
 
   const { slice } = sliceByDisplayWidth(text, targetWidth - 1);
-  return `${slice}…`;
+  return displayWidth(slice) + 1 > targetWidth ? '…' : `${slice}…`;
 }
 
 export function padEndByDisplayWidth(
@@ -376,10 +583,15 @@ export function padEndByDisplayWidth(
  * prose lines whose height varies with terminal width, so a menu's row
  * accounting stays exact instead of assuming one line.
  *
- * Greedy word fill, matching the renderer: a word that does not fit on the
- * current line moves to the next, and a word longer than a whole line is
- * hard-broken across rows. Estimation errs on the side of overcounting (a
- * spare row shrinks the list slightly; a missing row overflows the pane).
+ * Greedy word fill, as Ink's `wrap-ansi` call (`trim: false`, `hard: true`)
+ * does it: every separating space takes a column, even at the start of a row,
+ * so leading and repeated spaces count; a word that does not fit on the
+ * current row moves to the next; and a word longer than a whole row is
+ * hard-broken, starting on the current row unless that adds a break. A
+ * hard-broken word is placed a cluster at a time, so a wide character that
+ * does not fit the rest of a row starts the next one, and a character wider
+ * than the whole row still takes a single row. Tabs expand to their stops
+ * before wrapping, as Ink expands them.
  */
 export function getWrappedRowCount(text: string, width: number): number {
   if (width < 1 || text.length === 0) {
@@ -388,25 +600,45 @@ export function getWrappedRowCount(text: string, width: number): number {
 
   let rows = 1;
   let col = 0;
-  for (const word of text.split(' ')) {
+  for (const [index, word] of expandTabStops(text).split(' ').entries()) {
     const wordWidth = displayWidth(word);
-    if (col > 0) {
-      if (col + 1 + wordWidth <= width) {
-        col += 1 + wordWidth;
-        continue;
+    if (index > 0) {
+      if (col >= width) {
+        rows += 1;
+        col = 0;
       }
+      col += 1;
+    }
+    if (wordWidth > width) {
+      const breaksStartingThisRow =
+        1 + Math.floor((wordWidth - (width - col) - 1) / width);
+      const breaksStartingNextRow = Math.floor((wordWidth - 1) / width);
+      if (breaksStartingNextRow < breaksStartingThisRow) {
+        rows += 1;
+        col = 0;
+      }
+      for (const { cluster } of visibleClusters(word)) {
+        const cells = displayWidth(cluster);
+        if (cells > 0 && col > 0 && col + cells > width) {
+          rows += 1;
+          col = 0;
+        }
+        col += cells;
+      }
+      continue;
+    }
+    if (col + wordWidth > width && col > 0 && wordWidth > 0) {
       rows += 1;
       col = 0;
     }
-    if (wordWidth > width) {
-      // Hard-break the overlong word across rows; an exactly-full final row
-      // leaves no room for the next word's separating space.
-      rows += Math.ceil(wordWidth / width) - 1;
-      const remainder = wordWidth % width;
-      col = remainder === 0 ? width : remainder;
-    } else {
-      col = wordWidth;
-    }
+    col += wordWidth;
   }
   return rows;
+}
+
+/** {@link getWrappedRowCount} over each of the lines in `text`. */
+export function getWrappedTextRowCount(text: string, width: number): number {
+  return text
+    .split('\n')
+    .reduce((rows, line) => rows + getWrappedRowCount(line, width), 0);
 }

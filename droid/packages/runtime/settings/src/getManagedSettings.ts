@@ -1,11 +1,13 @@
 import { PremManagedSettingsPath } from '@factory/common/api/prem';
 import {
   ManagedSettingsResponseSchema,
+  QuarantinedMarketplaceEntriesSchema,
   type ManagedSettingsResponse,
 } from '@factory/common/settings';
 import { getFactoryApiConfig, type FactoryApiConfig } from '@factory/utils/api';
 import { fetch } from '@factory/utils/api/fetch';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
+import { countQuarantinedStrictMarketplaces } from '@factory/utils/managedSettings';
 
 import { MANAGED_SETTINGS_REMOTE_TIMEOUT_MS } from './constants';
 
@@ -71,7 +73,7 @@ async function getManagedSettingsUnbounded(
     },
     requestConfig
   );
-  const json = await response.json();
+  const json: unknown = await response.json();
   const parseResult = ManagedSettingsResponseSchema.safeParse(json);
 
   if (!parseResult.success) {
@@ -84,7 +86,22 @@ async function getManagedSettingsUnbounded(
     };
   }
 
-  return parseResult.data;
+  if (!parseResult.data.success) return parseResult.data;
+  // A server can send a malformed strict entry the tolerant parse just
+  // dropped; it narrows the allowlist the same as one the server dropped.
+  const rawSettings =
+    typeof json === 'object' && json !== null && 'settings' in json
+      ? json.settings
+      : undefined;
+  const quarantinedStrictMarketplaceCount =
+    (parseResult.data.quarantinedStrictMarketplaceCount ?? 0) +
+    countQuarantinedStrictMarketplaces(
+      QuarantinedMarketplaceEntriesSchema.safeParse(rawSettings ?? {}).data ??
+        []
+    );
+  return quarantinedStrictMarketplaceCount > 0
+    ? { ...parseResult.data, quarantinedStrictMarketplaceCount }
+    : parseResult.data;
 }
 
 /**

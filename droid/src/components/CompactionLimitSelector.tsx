@@ -123,7 +123,7 @@ export function CompactionLimitSelector({
             </Box>
             {isSelected && option.warning && (
               <Box paddingLeft={4}>
-                <Text dimColor color={COLORS.warning}>
+                <Text color={COLORS.warning}>
                   {t('common:compactionLimitSelector.warning')}
                 </Text>
               </Box>
@@ -132,7 +132,7 @@ export function CompactionLimitSelector({
         );
       })}
       <Box marginTop={1} paddingLeft={2}>
-        <Text dimColor>
+        <Text color={COLORS.text.muted}>
           {t('common:compactionLimitSelector.modelLimitNote')}
         </Text>
       </Box>

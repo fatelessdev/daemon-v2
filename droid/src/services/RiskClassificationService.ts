@@ -5,6 +5,7 @@ import { logInfo, logWarn, Metric, Metrics } from '@factory/logging';
 import { readDynamicConfig } from '@factory/runtime/feature-flags';
 import { isByokOnlyPolicy } from '@factory/utils/models/policy';
 
+import { getUsageTurnAttributionHeaders } from '@/agent/turnContext';
 import { RISK_CLASSIFICATION_METRIC_OPTIONS } from '@/services/constants';
 import { RiskClassificationFailureStage } from '@/services/enums';
 import {
@@ -179,6 +180,9 @@ export async function observeIndependentRiskClassification(params: {
     logWarn('[RiskClassification] Risk subject extraction unavailable');
   }
 
+  // Read before the first wait: the call this observes does not wait for it,
+  // so its turn can end, and the next one open, before the request is sent.
+  const usageTurnAttributionHeaders = getUsageTurnAttributionHeaders();
   let result: RiskClassifierResult;
   if (!subject) {
     result = { failureStage: RiskClassificationFailureStage.SubjectExtraction };
@@ -191,6 +195,7 @@ export async function observeIndependentRiskClassification(params: {
         cwd: params.cwd,
         sessionId: params.sessionId,
         toolCallId: params.toolCallId,
+        usageTurnAttributionHeaders,
       });
     } catch (error) {
       logWarn('[RiskClassification] Independent classifier failed', {

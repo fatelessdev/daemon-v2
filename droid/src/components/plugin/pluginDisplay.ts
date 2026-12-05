@@ -4,6 +4,11 @@ import path from 'path';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { formatMarketplaceSourceForDisplay } from '@factory/runtime/plugins';
 
+import {
+  PLUGIN_SEARCH_ROWS,
+  PLUGIN_TABS_OUTER_CHROME_ROWS,
+} from '@/components/plugin/constants';
+import type { PluginTabsChrome } from '@/components/plugin/types';
 import type { InstalledPluginInfo } from '@/hooks/types';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
@@ -129,5 +134,46 @@ export function buildMarketplaceDisplayNames(
       name,
       sanitizePluginText(displayName ?? name),
     ])
+  );
+}
+
+/**
+ * The plugin tabs frame for a pane of `paneHeight` rows. `bodyHeaderRows` are
+ * the fixed rows a tab body draws above its list (the search input). A pane
+ * without room for the full frame, those rows, and one list row drops the
+ * title and its gap, then the top margin, then the footer, then the tab row
+ * and its gap: Yoga would otherwise collapse the body to zero rows and draw
+ * it over the tab bar or the bottom border.
+ */
+export function getPluginTabsChrome(
+  paneHeight: number | undefined,
+  bodyHeaderRows = 0
+): PluginTabsChrome {
+  const full = {
+    rows: PLUGIN_TABS_OUTER_CHROME_ROWS,
+    showTitle: true,
+    marginTop: 1,
+    showHelp: true,
+    showTabs: true,
+  };
+  const fits = (frame: PluginTabsChrome) =>
+    paneHeight === undefined || paneHeight > frame.rows + bodyHeaderRows;
+  if (fits(full)) return full;
+  const untitled = { ...full, rows: full.rows - 2, showTitle: false };
+  if (fits(untitled)) return untitled;
+  const flush = { ...untitled, rows: untitled.rows - 1, marginTop: 0 };
+  if (fits(flush)) return flush;
+  const helpless = { ...flush, rows: flush.rows - 1, showHelp: false };
+  if (fits(helpless)) return helpless;
+  return { ...helpless, rows: helpless.rows - 2, showTabs: false };
+}
+
+/** Rows around the Available or Installed list: the frame plus the search input. */
+export function getPluginSearchTabChromeRows(
+  paneHeight: number | undefined
+): number {
+  return (
+    getPluginTabsChrome(paneHeight, PLUGIN_SEARCH_ROWS).rows +
+    PLUGIN_SEARCH_ROWS
   );
 }

@@ -10,11 +10,13 @@ import {
   AutonomyLevel,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
-import { subscribeFeatureFlagChanges } from '@factory/runtime/feature-flags';
 import { parseReasoningEffort } from '@factory/utils/llm';
 
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToSettingsAndFlags,
+} from '@/services/SettingsService';
 
 import type { MissionModelSettings } from '@factory/common/settings';
 import type { AvailableModelConfig } from '@factory/droid-sdk-core/protocol/droid';
@@ -32,6 +34,7 @@ type SettingsStore = {
   getMissionSettings: () => MissionModelSettings | null;
   getCompactionThresholdCheckEnabled: () => boolean | null;
   getTags: () => SessionTag[] | null;
+  getFusion: () => boolean | undefined;
 };
 
 /**
@@ -113,22 +116,6 @@ function readDefaultStore<T>(read: (store: SettingsStore) => T): T {
   return read(store);
 }
 
-// The visibility read depends on two external sources: the effective
-// settings and the feature-flag cache. Startup hydrates flags after input
-// readiness (SWR disk values first, remote refresh later), so a flag commit
-// can flip the read without any settings diff; subscribe to both.
-const subscribeToRoutedModelVisibility = (
-  onStoreChange: () => void
-): (() => void) => {
-  const unsubscribeSettings =
-    getSettingsService().subscribeToEffectiveSettings(onStoreChange);
-  const unsubscribeFlags = subscribeFeatureFlagChanges(onStoreChange);
-  return () => {
-    unsubscribeSettings();
-    unsubscribeFlags();
-  };
-};
-
 const readRoutedModelVisibility = (): boolean =>
   getSettingsService().isRoutedModelVisibilityEnabled();
 
@@ -139,7 +126,7 @@ export function useSessionSettings(sessionId?: string | null) {
   // this surface names it is a display preference applied here, so a
   // preference change re-renders without a round trip through the session.
   const showRoutedModel = useSyncExternalStore(
-    subscribeToRoutedModelVisibility,
+    subscribeToSettingsAndFlags,
     readRoutedModelVisibility
   );
 
@@ -254,6 +241,16 @@ export function useSessionSettings(sessionId?: string | null) {
     },
     [id]
   );
+  // The daemon reports Fusion per live session. Before one exists, a choice
+  // waits in the pending store and goes out with session creation; Fusion is
+  // never a default setting.
+  const getFusion = useMemo(
+    () => (): boolean | undefined => {
+      const { sessionStore, pendingStore } = getStores(id);
+      return sessionStore?.getFusion() ?? pendingStore.getFusion();
+    },
+    [id]
+  );
   const getTags = useMemo(
     () => (): SessionTag[] | null => {
       const { sessionStore, pendingStore, defaultStore } = getStores(id);
@@ -287,6 +284,7 @@ export function useSessionSettings(sessionId?: string | null) {
       getCompactionThresholdCheckEnabled
     ),
     tags: useSyncExternalStore(subscribe, getTags),
+    fusion: useSyncExternalStore(subscribe, getFusion),
   };
 }
 
@@ -316,11 +314,13 @@ export function useSessionAvailableModels(
 }
 
 /**
- * A session's own model, reasoning effort and tags, without the pending and
- * default stores standing in; unset until this client holds the session.
+ * A session's own model, reasoning effort, autonomy and tags, without the
+ * pending and default stores standing in; unset until this client holds the
+ * session.
  */
 export function useLoadedSessionSettings(sessionId: string): {
   modelId: string | undefined;
+  autonomyLevel: AutonomyLevel | undefined;
   reasoningEffort: ReasoningEffort | undefined;
   tags: SessionTag[] | undefined;
 } {
@@ -329,6 +329,7 @@ export function useLoadedSessionSettings(sessionId: string): {
     const getStore = () => getStores(sessionId).sessionStore;
     return {
       modelId: () => getStore()?.getModelId() ?? undefined,
+      autonomyLevel: () => getStore()?.getAutonomyLevel() ?? undefined,
       reasoningEffort: () =>
         parseReasoningEffort(getStore()?.getReasoningEffort() ?? undefined),
       tags: () => getStore()?.getTags() ?? undefined,
@@ -336,6 +337,7 @@ export function useLoadedSessionSettings(sessionId: string): {
   }, [sessionId]);
   return {
     modelId: useSyncExternalStore(subscribe, getters.modelId),
+    autonomyLevel: useSyncExternalStore(subscribe, getters.autonomyLevel),
     reasoningEffort: useSyncExternalStore(subscribe, getters.reasoningEffort),
     tags: useSyncExternalStore(subscribe, getters.tags),
   };

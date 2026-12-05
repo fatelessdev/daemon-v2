@@ -1,10 +1,9 @@
 import { useMemo, useRef, useSyncExternalStore } from 'react';
 
-import type { SubagentInvocationSummary } from '@factory/droid-sdk-core/protocol/droid';
-
 import { SessionStateEvent } from '../state/enums';
 
 import type { MultiSessionStateManager } from '../state/MultiSessionStateManager';
+import type { SubagentInvocationSummary } from '@factory/droid-sdk-core/protocol/droid';
 
 interface UseSubagentSessionIdParams {
   ssm: MultiSessionStateManager | null;

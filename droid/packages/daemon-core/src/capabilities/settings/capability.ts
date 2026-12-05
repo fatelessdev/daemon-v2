@@ -1,7 +1,7 @@
 import { DaemonSettingsMethod } from '@factory/droid-sdk-core/protocol/daemon';
 
-import type { SettingsCapabilityOptions } from './types';
 import type { DaemonCapability } from '../../server/core/types';
+import type { SettingsCapabilityOptions } from './types';
 
 export function createSettingsCapability(
   options: SettingsCapabilityOptions

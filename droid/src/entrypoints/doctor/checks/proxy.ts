@@ -11,8 +11,6 @@ import { describeNetworkError } from '@/entrypoints/doctor/probe';
 import { DoctorHost, SystemProxy } from '@/entrypoints/doctor/services';
 import type {
   ProcessEnvSnapshot,
-  ProxyEnvironment,
-  ProxyEnvVar,
   ProxyEnvVarName,
   SystemProxyInfo,
 } from '@/entrypoints/doctor/types';
@@ -92,65 +90,38 @@ export function parseWindowsProxyRegistryOutput(
   };
 }
 
-function firstProxyEnvVar(
-  env: ProcessEnvSnapshot,
-  names: readonly ProxyEnvVarName[]
-): ProxyEnvVar | undefined {
-  for (const name of names) {
-    const value = env[name]?.trim();
-    if (value) {
-      return { name, value };
-    }
-  }
-  return undefined;
-}
+const NO_PROXY_NAMES: ReadonlySet<ProxyEnvVarName> = new Set([
+  PROXY_ENV_VAR_NAMES.NoProxy,
+  PROXY_ENV_VAR_NAMES.NoProxyLowercase,
+]);
 
-/**
- * Read the proxy environment variables, honoring the lowercase forms that
- * fetch also uses (the norm on Linux).
- */
+/** Names only: proxy environment values can contain credentials. */
 export function readProxyEnvironment(
   env: ProcessEnvSnapshot
-): ProxyEnvironment {
-  return {
-    httpProxy: firstProxyEnvVar(env, [
-      PROXY_ENV_VAR_NAMES.HttpProxy,
-      PROXY_ENV_VAR_NAMES.HttpProxyLowercase,
-    ]),
-    httpsProxy: firstProxyEnvVar(env, [
-      PROXY_ENV_VAR_NAMES.HttpsProxy,
-      PROXY_ENV_VAR_NAMES.HttpsProxyLowercase,
-    ]),
-    noProxy: firstProxyEnvVar(env, [
-      PROXY_ENV_VAR_NAMES.NoProxy,
-      PROXY_ENV_VAR_NAMES.NoProxyLowercase,
-    ]),
-  };
+): ProxyEnvVarName[] {
+  return Object.values(PROXY_ENV_VAR_NAMES).filter((name) => env[name]?.trim());
+}
+
+/** Whether a variable that can send requests through a proxy is set. */
+export function requestProxySet(
+  variables: readonly ProxyEnvVarName[]
+): boolean {
+  return variables.some((name) => !NO_PROXY_NAMES.has(name));
 }
 
 /** Pure evaluation so the proxy diagnosis logic is unit-testable. */
 export function evaluateProxyChecks(
-  envProxies: ProxyEnvironment,
+  variables: readonly ProxyEnvVarName[],
   system: SystemProxyInfo
 ): DiagnosticResult[] {
   const results: DiagnosticResult[] = [];
 
-  const envParts: string[] = [];
-  for (const entry of [
-    envProxies.httpProxy,
-    envProxies.httpsProxy,
-    envProxies.noProxy,
-  ]) {
-    if (entry) {
-      envParts.push(`${entry.name}=${redactProxyUrl(entry.value)}`);
-    }
-  }
   results.push({
     id: 'proxy.env',
     category: DoctorCategory.Proxy,
     label: 'Proxy environment variables',
     status: DiagnosticStatus.Pass,
-    detail: envParts.length > 0 ? envParts.join(', ') : 'none set',
+    detail: variables.join(', ') || 'none set',
   });
 
   if (!system.supported) {
@@ -159,7 +130,7 @@ export function evaluateProxyChecks(
       category: DoctorCategory.Proxy,
       label: 'System proxy configuration',
       status: DiagnosticStatus.Skip,
-      detail: `no OS-level proxy store on ${system.platform}; only HTTP(S)_PROXY environment variables apply`,
+      detail: `no OS-level proxy store on ${system.platform}; only proxy environment variables apply`,
     });
     return results;
   }
@@ -175,9 +146,7 @@ export function evaluateProxyChecks(
     return results;
   }
 
-  const isProxyConfigured = Boolean(
-    envProxies.httpsProxy || envProxies.httpProxy
-  );
+  const isProxyConfigured = requestProxySet(variables);
   const systemParts: string[] = [];
   if (system.proxyServer) {
     systemParts.push(`proxy ${redactProxyUrl(system.proxyServer)}`);
@@ -195,9 +164,9 @@ export function evaluateProxyChecks(
       category: DoctorCategory.Proxy,
       label: 'System proxy configuration',
       status: DiagnosticStatus.Warn,
-      detail: `system proxy is configured (${systemParts.join(', ')}) but HTTPS_PROXY is not set`,
+      detail: `system proxy is configured (${systemParts.join(', ')}) but no proxy environment variable is set`,
       remediation:
-        'Droid only uses the HTTP_PROXY/HTTPS_PROXY environment variables and ignores the OS proxy/PAC settings. If your network requires the proxy, set HTTPS_PROXY to it (ask IT for the proxy host if only a PAC URL is configured), e.g. HTTPS_PROXY=http://proxy.example.com:8080',
+        'Droid only uses the HTTPS_PROXY, HTTP_PROXY and ALL_PROXY environment variables and ignores the OS proxy/PAC settings. If your network requires the proxy, set HTTPS_PROXY to it (ask IT for the proxy host if only a PAC URL is configured), e.g. HTTPS_PROXY=http://proxy.example.com:8080',
       data: {
         ...(system.proxyServer
           ? { proxyServer: redactProxyUrl(system.proxyServer) }
@@ -211,7 +180,7 @@ export function evaluateProxyChecks(
       category: DoctorCategory.Proxy,
       label: 'System proxy configuration',
       status: DiagnosticStatus.Pass,
-      detail: `${systemParts.join(', ')} (HTTP(S)_PROXY is set, so droid routes through the environment proxy)`,
+      detail: `${systemParts.join(', ')} (a proxy environment variable is set)`,
     });
   } else {
     results.push({

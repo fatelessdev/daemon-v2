@@ -15,19 +15,33 @@ export enum PluginInstallOrigin {
   CloudSync = 'cloud-sync',
 }
 
+/** Why an `archive` plugin download or extraction was refused; safe to log. */
+export enum ArchiveFailureReason {
+  InvalidUrl = 'invalid-url',
+  BlockedHost = 'blocked-host',
+  HttpError = 'http-error',
+  TooManyRedirects = 'too-many-redirects',
+  TooLarge = 'too-large',
+  ChecksumMismatch = 'checksum-mismatch',
+  UnsafeEntry = 'unsafe-entry',
+  ExtractionLimit = 'extraction-limit',
+  InvalidArchive = 'invalid-archive',
+}
+
 /**
  * Why a plugin or marketplace operation failed, as a bounded metric label.
  *
- * Not `classifyGitErrorMessage` or `GitFailureCategory`, which phrase advice for
- * the user and fall through to raw git output carrying URLs, org names and
- * paths. This set also splits `RemoteRejected`, which folds org-policy denials,
- * SSO and missing repos into one member.
+ * Not `GitFailureCategory`, which phrases advice for the user and falls through
+ * to raw git output carrying URLs, org names and paths. This set also splits
+ * `RemoteRejected`, which folds org-policy denials, SSO and missing repos into
+ * one member.
  */
 export enum PluginFailureReason {
   AlreadyRegistered = 'already-registered',
   AuthDenied = 'auth-denied',
   Filesystem = 'filesystem',
   GitMissing = 'git-missing',
+  HostKey = 'host-key',
   ManifestInvalid = 'manifest-invalid',
   MarketplaceNotFound = 'marketplace-not-found',
   Network = 'network',

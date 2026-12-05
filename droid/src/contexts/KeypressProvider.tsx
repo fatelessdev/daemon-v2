@@ -29,15 +29,18 @@
  *   sent as regular input to this provider.
  */
 
-import { useStdin } from 'ink';
+import { useApp, useStdin } from 'ink';
 import React, {
   createContext,
   useContext,
+  useEffect,
   useLayoutEffect,
+  useReducer,
   useRef,
   useCallback,
   useMemo,
   useState,
+  useSyncExternalStore,
 } from 'react';
 
 import { logException } from '@factory/logging';
@@ -45,20 +48,25 @@ import { MetaError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import { assertNever } from '@factory/utils/errors';
 
-import { ANSI } from '@/components/chat/constants';
+import { isFocusClick } from '@/components/mouse/utils';
 import type { EarlyInputParserTransfer } from '@/components/types';
+import { KEYPRESS_LAYER_ORDER } from '@/contexts/constants';
 import { KeypressLayer } from '@/contexts/enums';
 import {
+  getTerminalFocusedAt,
   getTerminalFocusState,
   setTerminalFocusState,
 } from '@/contexts/terminalFocusState';
 import type {
+  KeyArrival,
   KeypressHandler,
+  KeypressHandlerResult,
   KeypressContextValue,
   KeypressSubscribeOptions,
 } from '@/contexts/types';
 import {
   KeyEventKind,
+  MouseAction,
   NamedKey,
   TerminalInputOutputKind,
 } from '@/keyboard/enums';
@@ -72,6 +80,7 @@ import type {
   TerminalInputDriver,
   TerminalInputStep,
 } from '@/keyboard/types';
+import { getThemeEngine } from '@/theme/ThemeEngine';
 import {
   detachEarlyInputShellListener,
   forwardEarlyInputRead,
@@ -81,11 +90,15 @@ import {
   recordInputLatency,
 } from '@/utils/inputLatencyMetrics';
 import {
+  getInputModesOff,
+  isMouseHoverReporting,
   isProcessHandoffInProgress,
   restoreInteractiveTerminalState,
+  takeKeyboardProtocolOff,
 } from '@/utils/interactiveTerminalState';
 import { deferStartupBackgroundWorkForInput } from '@/utils/startupLatency';
-import { disableKittyProtocol } from '@/utils/terminalCapabilityProbe';
+import { OSC_11_QUERY } from '@/utils/terminalAppearanceDetector/constants';
+import { writeProtocolSequence } from '@/utils/terminalCapabilityProbe';
 import {
   processTerminalClipboardPacket,
   rejectPendingTerminalClipboardRequests,
@@ -94,14 +107,6 @@ import {
 const LINE_FEED = 0x0a;
 const TERMINAL_SHUTDOWN_QUIET_MS = 30;
 const TERMINAL_SHUTDOWN_TIMEOUT_MS = 100;
-const KEYPRESS_LAYER_ORDER = [
-  KeypressLayer.System,
-  KeypressLayer.Overlay,
-  KeypressLayer.Navigation,
-  KeypressLayer.Input,
-  KeypressLayer.AgentControl,
-  KeypressLayer.Observer,
-] as const;
 
 type EventListener = Parameters<NodeJS.EventEmitter['on']>[1];
 
@@ -111,19 +116,10 @@ class EffectResourceOwner {
   private cleanups: Array<() => void> = [];
 
   schedule(callback: () => void, delayMs: number): NodeJS.Timeout {
-    const timer = setTimeout(() => {
-      this.pending.delete(timer);
-      callback();
-    }, delayMs);
+    const timer = setTimeout(callback, delayMs);
     timer.unref?.();
     this.pending.add(timer);
     return timer;
-  }
-
-  clear(timer: NodeJS.Timeout | null): void {
-    if (!timer) return;
-    clearTimeout(timer);
-    this.pending.delete(timer);
   }
 
   listen(
@@ -147,30 +143,27 @@ class EffectResourceOwner {
   }
 }
 
-async function writeTerminalSequence(sequence: string): Promise<void> {
-  if (!process.stdout.isTTY) {
-    return;
-  }
-
-  await new Promise<void>((resolve) => {
-    const timeout = setTimeout(resolve, TERMINAL_SHUTDOWN_QUIET_MS);
-    timeout.unref?.();
-
-    process.stdout.write(sequence, () => {
-      clearTimeout(timeout);
-      resolve();
-    });
-  });
-}
-
 interface KeypressSubscription {
   layer: KeypressLayer;
   renderBetweenEvents: boolean;
+  receivesMouse: boolean;
+  fresh?: () => boolean;
 }
 
 interface QueuedKeyEvent {
   event: KeyEvent;
-  receivedAtMs: number;
+  arrival: KeyArrival;
+  read: number;
+}
+
+/** What an event reaching the provider at `receivedAtMs` finds. */
+export function readArrival(receivedAtMs: number): KeyArrival {
+  const unfocused = !getTerminalFocusState();
+  return {
+    focusClick: unfocused || isFocusClick(receivedAtMs, getTerminalFocusedAt()),
+    unfocused,
+    receivedAtMs,
+  };
 }
 
 interface EarlyInputParserTransferContextValue {
@@ -183,6 +176,35 @@ export const KeypressContext = createContext<KeypressContextValue | undefined>(
 const EarlyInputParserTransferContext = createContext<
   EarlyInputParserTransferContextValue | undefined
 >(undefined);
+interface PromptInput {
+  /** Terminal reads counted as they arrive. */
+  received: number;
+  /** The read whose key is being delivered. */
+  delivering: number;
+  /**
+   * What the user has seen: by the place prompts are answered in, each
+   * request shown there since that place's last answer, with the reads
+   * received when the first frame that drew it was flushed.
+   */
+  shown: Map<string | undefined, Map<string, number>>;
+  /** Called when an answer empties a place. */
+  emptied: Set<() => void>;
+}
+
+const PromptInputContext = createContext<PromptInput | undefined>(undefined);
+
+/** The requests shown in `place` since its last answer. */
+function shownIn(
+  input: PromptInput,
+  place: string | undefined
+): Map<string, number> {
+  let requests = input.shown.get(place);
+  if (!requests) {
+    requests = new Map();
+    input.shown.set(place, requests);
+  }
+  return requests;
+}
 const MISSING_EARLY_INPUT_PARSER_TRANSFER_CONTEXT = {
   adoptEarlyInputParserTransfer: () => {
     throw new MetaError(
@@ -225,7 +247,20 @@ export function isActualScrollInputEvent(event: KeyEvent): boolean {
   return event.kind === KeyEventKind.Named && SCROLL_INPUT_KEYS.has(event.key);
 }
 
-export function useKeypressProvider() {
+/**
+ * A hover report: one per cell the pointer crosses, so it records no latency
+ * and isn't typing.
+ */
+function isPointerMove(event: KeyEvent): boolean {
+  return event.kind === KeyEventKind.Mouse && event.action === MouseAction.Move;
+}
+
+/** Whether a subscriber's result owns the event, so no later one sees it. */
+export function isKeypressHandled(result: KeypressHandlerResult): boolean {
+  return result === true || result === 'handled' || result === 'commit';
+}
+
+export function useKeypressProvider(): KeypressContextValue {
   const context = useContext(KeypressContext);
   // In NonInteractiveCLI (exec) we render without the full TUI provider tree.
   // Some hooks read keypress state opportunistically; provide a safe no-op context.
@@ -241,6 +276,13 @@ export function useKeypressProvider() {
       setExitSpecModeComment: () => {},
       getMissionProposalComment: () => undefined,
       setMissionProposalComment: () => {},
+      deliverPaste: () => {},
+      deliverKey: () => {},
+      getArrival: () => ({
+        focusClick: false,
+        unfocused: false,
+        receivedAtMs: performance.now(),
+      }),
     } satisfies KeypressContextValue;
   }
   return context;
@@ -284,9 +326,134 @@ export function KeypressProvider({
   // a real, observed keystroke drop for anyone typing across an
   // input-surface remount.
   const keypressQueueRef = useRef<QueuedKeyEvent[]>([]);
-  const drainScheduledRef = useRef(false);
-  const kickDrainRef = useRef<() => void>(() => {});
-  const drainOwnerRef = useRef(0);
+  const input = useRef<PromptInput>({
+    received: 0,
+    delivering: 0,
+    shown: new Map(),
+    emptied: new Set(),
+  }).current;
+  const awaitingCommitRef = useRef(false);
+  const deliveringArrivalRef = useRef<KeyArrival>({
+    focusClick: false,
+    unfocused: false,
+    receivedAtMs: 0,
+  });
+  const [commitRequest, requestCommit] = useReducer(
+    (count: number) => count + 1,
+    0
+  );
+
+  const awaitCommit = useCallback(() => {
+    if (awaitingCommitRef.current) return;
+    awaitingCommitRef.current = true;
+    requestCommit();
+  }, []);
+
+  // Returns whether the next event waits for this one's commit.
+  const broadcastImmediate = useCallback(
+    ({ event, arrival, read }: QueuedKeyEvent): boolean => {
+      input.delivering = read;
+      deliveringArrivalRef.current = arrival;
+      // A wheel step is queued by the report it answers, not read from input.
+      if (!isPointerMove(event) && !arrival.wheel) {
+        recordInputLatency(
+          Metric.CLI_TUI_KEYPRESS_QUEUE_LATENCY,
+          performance.now() - arrival.receivedAtMs,
+          { inputKind: classifyKeyEvent(event) }
+        );
+      }
+
+      const mouse = event.kind === KeyEventKind.Mouse;
+      for (const layer of KEYPRESS_LAYER_ORDER) {
+        for (const [handler, subscription] of subscribers) {
+          if (
+            subscription.layer !== layer ||
+            (mouse && !subscription.receivesMouse)
+          ) {
+            continue;
+          }
+          if (subscription.fresh?.() === false) {
+            return subscription.renderBetweenEvents;
+          }
+
+          try {
+            const result = handler(event);
+            if (result === 'commit') return true;
+            if (isKeypressHandled(result)) {
+              return subscription.renderBetweenEvents;
+            }
+          } catch (error) {
+            // Swallow subscriber errors to keep input pipeline alive
+            logException(error, 'KeypressProvider subscriber error');
+          }
+        }
+      }
+      return true;
+    },
+    [input, subscribers]
+  );
+
+  // A subscriber that opts out with `renderBetweenEvents: false` reads live
+  // refs, so a burst it consumes is delivered in one turn and React batches
+  // it into one commit, unless an event's handler returns `'commit'`. Any
+  // other event, consumed or not, ends the turn:
+  // most handlers close over their component's latest render, so the next
+  // event waits for this one's commit. Input that arrives during a
+  // zero-subscriber window stays queued until subscribe() installs a
+  // consumer. No drain starts while the provider is disabled, so input in
+  // the queue then stays queued until it is enabled again.
+  const drainQueue = useCallback((): void => {
+    if (!currentEnabledRef.current) return;
+    const keypressQueue = keypressQueueRef.current;
+    while (
+      !awaitingCommitRef.current &&
+      keypressQueue.length > 0 &&
+      subscribers.size > 0
+    ) {
+      if (broadcastImmediate(keypressQueue.shift()!)) awaitCommit();
+    }
+  }, [subscribers, awaitCommit, broadcastImmediate]);
+
+  // Counted as read with the event it answers, so a prompt drawn since that
+  // event's read does not take it either.
+  const deliverKey = useCallback(
+    (event: KeyEvent, { wheel }: Pick<KeyArrival, 'wheel'> = {}) => {
+      keypressQueueRef.current.unshift({
+        event,
+        arrival: {
+          focusClick: false,
+          unfocused: false,
+          receivedAtMs: performance.now(),
+          wheel,
+        },
+        read: input.delivering,
+      });
+    },
+    [input]
+  );
+  const deliverPaste = useCallback(
+    (text: string) => {
+      deliverKey({ kind: KeyEventKind.Paste, text, selection: true });
+    },
+    [deliverKey]
+  );
+
+  // The boundary after an event that needs one (every event except those a
+  // `renderBetweenEvents: false` subscriber consumes) is a React commit,
+  // which no handler can call: `awaitCommit` asks for one and the queue
+  // continues only from here. By then React has run every layout and passive
+  // effect of a commit holding the updates that event's handlers made
+  // synchronously, on this root, at default priority or above, so the next
+  // event reaches the subscriptions and closures that commit installed.
+  // Passive, because a subscriber that subscribes in useEffect is replaced in
+  // the passive flush, after every layout effect of the same commit. The
+  // microtask lets React finish the flush first: the effects of components
+  // above this provider run after this one, and an update made inside the
+  // flush counts towards React's nested-update limit.
+  useEffect(() => {
+    awaitingCommitRef.current = false;
+    queueMicrotask(drainQueue);
+  }, [commitRequest, drainQueue]);
 
   // The one decoder this provider instance owns. It outlives the stdin effect
   // (disable/re-enable keeps held bytes and their deadline) and dies with the
@@ -307,17 +474,25 @@ export function KeypressProvider({
       decoderRef.current = transfer.decoder;
       skipLineFeedRef.current = transfer.skipLineFeed;
       // Latency accounting starts when this provider could first see them.
-      const receivedAtMs = performance.now();
+      const arrival = readArrival(performance.now());
       for (const event of transfer.declined) {
-        keypressQueueRef.current.push({ event, receivedAtMs });
+        keypressQueueRef.current.push({ event, arrival, read: 0 });
       }
       // Focus reports decoded under startup ownership reached only the module
       // state; bring the React mirror up to date with it.
       setIsTerminalFocused(getTerminalFocusState());
+      // Before the decoder attaches: it can emit an expired prefix at once,
+      // and the claiming commit mounts the consumers of these keys.
+      awaitCommit();
       attachDecoderRef.current(transfer.decoder);
-      kickDrainRef.current();
+      if (
+        transfer.colorSchemeReported &&
+        getThemeEngine().shouldQueryTerminalBackground()
+      ) {
+        void writeProtocolSequence(OSC_11_QUERY);
+      }
     },
-    []
+    [awaitCommit]
   );
 
   // Keep this declared above the stdin layout effect below: React runs layout
@@ -344,13 +519,14 @@ export function KeypressProvider({
       subscribers.set(handler, {
         layer: options.layer ?? KeypressLayer.Overlay,
         renderBetweenEvents: options.renderBetweenEvents !== false,
+        receivesMouse: options.receivesMouse === true,
+        fresh: options.fresh,
       });
-      // Deliver any keypresses held while no subscriber existed (typed
-      // across an input-surface remount); the drain is a macrotask, so the
-      // subscribing component's commit finishes first.
-      kickDrainRef.current();
+      // Keypresses held while no subscriber existed (typed across an
+      // input-surface remount) wait for the subscribing commit to finish.
+      if (keypressQueueRef.current.length > 0) awaitCommit();
     },
-    [subscribers]
+    [subscribers, awaitCommit]
   );
 
   const unsubscribe = useCallback(
@@ -420,145 +596,54 @@ export function KeypressProvider({
 
     restoreInteractiveTerminalState({ setRawMode });
     lastActualScrollInputAt = 0;
-    const drainOwner = ++drainOwnerRef.current;
 
-    let terminalShutdownQuietTimer: NodeJS.Timeout | null = null;
-    let terminalShutdownTimeout: NodeJS.Timeout | null = null;
     const resources = new EffectResourceOwner();
     let isShuttingDown = false;
-    let lastShutdownInputAt = 0;
+    let shutdownQuietTimer: NodeJS.Timeout | undefined;
     let driver: TerminalInputDriver | null = null;
     let pasteOpen = false;
 
-    const clearTerminalShutdownTimers = () => {
-      if (terminalShutdownQuietTimer) {
-        resources.clear(terminalShutdownQuietTimer);
-        terminalShutdownQuietTimer = null;
-      }
-      if (terminalShutdownTimeout) {
-        resources.clear(terminalShutdownTimeout);
-        terminalShutdownTimeout = null;
-      }
-    };
-
-    // Returns the subscription that consumed the event, if any.
-    const broadcastImmediate = ({
-      event,
-      receivedAtMs,
-    }: QueuedKeyEvent): KeypressSubscription | undefined => {
-      if (isShuttingDown) {
-        return undefined;
-      }
-
-      recordInputLatency(
-        Metric.CLI_TUI_KEYPRESS_QUEUE_LATENCY,
-        performance.now() - receivedAtMs,
-        { inputKind: classifyKeyEvent(event) }
-      );
-
-      for (const layer of KEYPRESS_LAYER_ORDER) {
-        for (const [handler, subscription] of subscribers) {
-          if (subscription.layer !== layer) {
-            continue;
-          }
-
-          try {
-            const result = handler(event);
-            if (result === true || result === 'handled') {
-              return subscription;
-            }
-          } catch (error) {
-            // Swallow subscriber errors to keep input pipeline alive
-            logException(error, 'KeypressProvider subscriber error');
-          }
-        }
-      }
-      return undefined;
-    };
-
-    // Most handlers close over their component's latest render, so a second
-    // event in the same turn would read pre-first-event state. After such a
-    // handler consumes an event (or nobody does), the rest of the queue waits
-    // for a setTimeout(0), which fires after React's MessageChannel render and
-    // gives that keypress its own commit. A subscriber that opts out with
-    // `renderBetweenEvents: false` reads live refs instead, so a burst it
-    // consumes is delivered in one turn and React batches it into one commit.
     const keypressQueue = keypressQueueRef.current;
 
-    const consumedSameTurnSafe = (
-      consumer: KeypressSubscription | undefined
-    ): boolean => consumer !== undefined && !consumer.renderBetweenEvents;
-
-    const scheduleDrainQueue = (): void => {
-      drainScheduledRef.current = true;
-      resources.schedule(() => {
-        if (drainOwnerRef.current !== drainOwner) {
-          return;
-        }
-        if (isShuttingDown) {
-          keypressQueue.length = 0;
-          drainScheduledRef.current = false;
-          return;
-        }
-
-        while (keypressQueue.length > 0) {
-          // Input that arrived during a zero-subscriber window stays queued
-          // until subscribe() installs a consumer and kicks the drain.
-          if (subscribers.size === 0) {
-            break;
-          }
-          const consumer = broadcastImmediate(keypressQueue.shift()!);
-          if (!consumedSameTurnSafe(consumer)) {
-            // Let React commit before the next event reaches that handler.
-            scheduleDrainQueue();
-            return;
-          }
-        }
-        drainScheduledRef.current = false;
-      }, 0);
-    };
-
-    const broadcast = (event: KeyEvent) => {
+    const broadcast = (event: KeyEvent, read: number) => {
       if (isShuttingDown) {
         return;
       }
-
-      const queued: QueuedKeyEvent = { event, receivedAtMs: performance.now() };
 
       if (isActualScrollInputEvent(event)) {
         lastActualScrollInputAt = Date.now();
       }
 
-      // Preserve input across a zero-subscriber mount gap. Once any subscriber
-      // exists, normal dispatch semantics apply even if every handler passes.
-      if (subscribers.size === 0) {
-        keypressQueue.push(queued);
-        return;
-      }
-
-      // Anything already queued (declined startup keys included) must be
-      // delivered first to keep byte order.
-      if (drainScheduledRef.current || keypressQueue.length > 0) {
-        keypressQueue.push(queued);
-        if (!drainScheduledRef.current) scheduleDrainQueue();
-        return;
-      }
-
-      const consumer = broadcastImmediate(queued);
-      if (!consumedSameTurnSafe(consumer)) {
-        // Later events in this turn queue behind React's commit of this one.
-        scheduleDrainQueue();
-      }
+      keypressQueue.push({
+        event,
+        arrival: readArrival(performance.now()),
+        read,
+      });
+      drainQueue();
     };
 
     const applyStep = (step: TerminalInputStep, read: Uint8Array): void => {
+      // A single terminal read can span several React commits during delivery.
+      const arrived = read.length ? ++input.received : input.received;
+      let key = 0;
       let focused = getTerminalFocusState();
-      let activity = read.length > 0 && !step.idle;
+      const decoder = decoderRef.current;
+      // A held sequence may be an unsolicited report (an appearance change
+      // while away, or hover over the unfocused window), not typing.
+      let activity =
+        read.length > 0 &&
+        !step.idle &&
+        !decoder?.holdsReport &&
+        !(decoder?.mayHoldMouseReport && isMouseHoverReporting());
       for (const output of step.outputs) {
         switch (output.kind) {
           case TerminalInputOutputKind.Key:
-            broadcast(output.event);
-            activity = true;
+            // A key belongs to the read that carried its first byte,
+            // however long the decoder held it.
+            broadcast(output.event, arrived - step.readsAgo[key]!);
+            key += 1;
+            // Terminals report hover over an unfocused window too.
+            if (!isPointerMove(output.event)) activity = true;
             break;
           case TerminalInputOutputKind.Focus:
             // Each report is a transition against the current state, in byte
@@ -568,10 +653,24 @@ export function KeypressProvider({
             if (output.focused === focused) break;
             focused = output.focused;
             updateTerminalFocusState(focused);
-            if (focused) restoreInteractiveTerminalState({ setRawMode });
+            // Modes only: Ink counts raw-mode holds, and this provider already
+            // holds one while it reads, so a hold here would never be given
+            // back and a suspend would hand the next program a raw tty.
+            if (focused) restoreInteractiveTerminalState({});
             break;
           case TerminalInputOutputKind.Clipboard:
             processTerminalClipboardPacket(output.packet);
+            break;
+          case TerminalInputOutputKind.ColorScheme:
+            // The report carries the OS appearance, not the terminal's
+            // background (Ghostty sends it even with a fixed theme), so the
+            // background reply decides whether the auto theme switches.
+            if (getThemeEngine().shouldQueryTerminalBackground()) {
+              void writeProtocolSequence(OSC_11_QUERY);
+            }
+            break;
+          case TerminalInputOutputKind.BackgroundColor:
+            getThemeEngine().followTerminalAppearance(output.appearance);
             break;
           default:
             assertNever(output);
@@ -604,13 +703,7 @@ export function KeypressProvider({
       active.feed(read);
     };
 
-    const disableTmuxExtendedKeyMode = (): Promise<void> =>
-      process.env.TMUX
-        ? writeTerminalSequence(ANSI.DISABLE_XTERM_MODIFY_OTHER_KEYS)
-        : Promise.resolve();
-
     const dropDecoder = () => {
-      drainScheduledRef.current = false;
       keypressQueue.length = 0;
       driver?.pause();
       driver = null;
@@ -623,13 +716,11 @@ export function KeypressProvider({
     }: {
       keepDecoder?: boolean;
     } = {}) => {
-      clearTerminalShutdownTimers();
       resources.dispose();
       stdin.pause();
       setRawMode(false);
       if (keepDecoder) {
         driver?.pause();
-        drainScheduledRef.current = false;
       } else {
         dropDecoder();
       }
@@ -642,56 +733,35 @@ export function KeypressProvider({
       }
     };
 
-    const waitForTerminalQuietPeriod = () =>
-      new Promise<void>((resolve) => {
-        const maybeResolve = () => {
-          const elapsed = Date.now() - lastShutdownInputAt;
-          if (elapsed >= TERMINAL_SHUTDOWN_QUIET_MS) {
-            clearTerminalShutdownTimers();
-            resolve();
-            return;
-          }
-
-          terminalShutdownQuietTimer = resources.schedule(
-            maybeResolve,
-            TERMINAL_SHUTDOWN_QUIET_MS - elapsed
-          );
-        };
-
-        terminalShutdownQuietTimer = resources.schedule(
-          maybeResolve,
-          TERMINAL_SHUTDOWN_QUIET_MS
-        );
-
-        terminalShutdownTimeout = resources.schedule(() => {
-          clearTerminalShutdownTimers();
-          resolve();
-        }, TERMINAL_SHUTDOWN_TIMEOUT_MS);
+    // A terminal that refuses these still gets its input released.
+    const writeInputModesOff = (sequence: string) =>
+      writeProtocolSequence(sequence).catch((error: unknown) => {
+        logException(error, 'KeypressProvider could not turn input modes off');
       });
 
     const startTerminalShutdownQuarantine = async () => {
       isShuttingDown = true;
-      lastShutdownInputAt = Date.now();
       if (activeKeypressProviderInstanceId === instanceIdRef.current) {
         setTerminalFocusState(true);
         lastActualScrollInputAt = 0;
       }
       dropDecoder();
 
-      await Promise.allSettled([
-        disableKittyProtocol({ force: true }),
-        disableTmuxExtendedKeyMode(),
-        writeTerminalSequence(ANSI.DISABLE_FOCUS_REPORTING),
-        writeTerminalSequence(ANSI.DISABLE_BRACKETED_PASTE),
-      ]);
+      await writeInputModesOff(takeKeyboardProtocolOff() + getInputModesOff());
 
-      await waitForTerminalQuietPeriod();
+      await new Promise<void>((resolve) => {
+        shutdownQuietTimer = resources.schedule(
+          resolve,
+          TERMINAL_SHUTDOWN_QUIET_MS
+        );
+        resources.schedule(resolve, TERMINAL_SHUTDOWN_TIMEOUT_MS);
+      });
       finalizeInputCleanup();
     };
 
     const handleRawData = (data: Buffer | string) => {
       if (isShuttingDown) {
-        lastShutdownInputAt = Date.now();
+        shutdownQuietTimer?.refresh();
         return;
       }
 
@@ -719,26 +789,17 @@ export function KeypressProvider({
     detachEarlyInputShellListener();
     resources.listen(stdin, 'data', handleRawData);
     stdin.resume();
-    // Events preserved from a previous effect run still need a drain, and
-    // subscribe() needs a way to release events held while nobody listened.
-    kickDrainRef.current = () => {
-      if (drainOwnerRef.current !== drainOwner) {
-        return;
-      }
-      if (keypressQueue.length > 0 && !drainScheduledRef.current) {
-        scheduleDrainQueue();
-      }
-    };
-    if (decoderRef.current) attachDecoder(decoderRef.current);
-    kickDrainRef.current();
+    if (decoderRef.current) {
+      // Before the decoder resumes: what the previous run left queued, and
+      // an expired prefix the decoder emits at once, wait for this commit.
+      awaitCommit();
+      attachDecoder(decoderRef.current);
+    }
     currentEnabledRef.current = true;
     resolveTransitionWaiters(true);
 
     return () => {
       attachDecoderRef.current = () => {};
-      if (drainOwnerRef.current === drainOwner) {
-        drainOwnerRef.current += 1;
-      }
       if (isUnmountingRef.current) {
         if (isProcessHandoffInProgress()) {
           // The replacement TUI is the next stdin consumer. Bypass the normal
@@ -752,15 +813,21 @@ export function KeypressProvider({
         return;
       }
 
-      void Promise.allSettled([
-        disableKittyProtocol(),
-        disableTmuxExtendedKeyMode(),
-        writeTerminalSequence(ANSI.DISABLE_FOCUS_REPORTING),
-        writeTerminalSequence(ANSI.DISABLE_BRACKETED_PASTE),
-      ]);
+      // Kitty stays on: a screen suspend pops its flags and the suspend's
+      // restore pushes them back.
+      void writeInputModesOff(getInputModesOff());
       finalizeInputCleanup({ keepDecoder: true });
     };
-  }, [stdin, setRawMode, subscribers, updateTerminalFocusState, isEnabled]);
+  }, [
+    stdin,
+    setRawMode,
+    subscribers,
+    updateTerminalFocusState,
+    isEnabled,
+    awaitCommit,
+    drainQueue,
+    input,
+  ]);
 
   const contextValue = useMemo(
     () => ({
@@ -769,6 +836,9 @@ export function KeypressProvider({
       isTerminalFocused,
       setEnabled: setIsEnabled,
       setEnabledAndWait,
+      deliverPaste,
+      deliverKey,
+      getArrival: () => deliveringArrivalRef.current,
       isEnabled,
       setExitSpecModeComment: (comment: string | undefined) => {
         exitSpecModeCommentRef.current = comment;
@@ -779,7 +849,15 @@ export function KeypressProvider({
       },
       getMissionProposalComment: () => missionProposalCommentRef.current,
     }),
-    [subscribe, unsubscribe, isTerminalFocused, setEnabledAndWait, isEnabled]
+    [
+      subscribe,
+      unsubscribe,
+      isTerminalFocused,
+      setEnabledAndWait,
+      deliverPaste,
+      deliverKey,
+      isEnabled,
+    ]
   );
   const earlyInputParserTransferContextValue = useMemo(
     () => ({ adoptEarlyInputParserTransfer }),
@@ -790,9 +868,199 @@ export function KeypressProvider({
     <EarlyInputParserTransferContext.Provider
       value={earlyInputParserTransferContextValue}
     >
-      <KeypressContext.Provider value={contextValue}>
-        {children}
-      </KeypressContext.Provider>
+      <PromptInputContext.Provider value={input}>
+        <KeypressContext.Provider value={contextValue}>
+          {children}
+        </KeypressContext.Provider>
+      </PromptInputContext.Provider>
     </EarlyInputParserTransferContext.Provider>
+  );
+}
+
+/**
+ * A keypress context for a subtree that records which of its handlers are
+ * text fields, so a pane whose keys come first, such as a transcript taking
+ * Ctrl+Home and End, can leave a key to a text field there that has focus.
+ * Provide `keypress` around the subtree; `textFieldFocused` is live.
+ */
+export function useTextFieldWatch(): {
+  keypress: KeypressContextValue | undefined;
+  textFieldFocused: () => boolean;
+} {
+  const keypress = useContext(KeypressContext);
+  const [fields] = useState(() => new Set<KeypressHandler>());
+  const watched = useMemo(
+    (): KeypressContextValue | undefined =>
+      keypress && {
+        ...keypress,
+        subscribe: (handler, options) => {
+          if (options?.editsText) fields.add(handler);
+          else fields.delete(handler);
+          keypress.subscribe(handler, options);
+        },
+        unsubscribe: (handler) => {
+          fields.delete(handler);
+          keypress.unsubscribe(handler);
+        },
+      },
+    [keypress, fields]
+  );
+  return { keypress: watched, textFieldFocused: () => fields.size > 0 };
+}
+
+/**
+ * What the answer to a question, a picker or a queued round calls with the
+ * place it is given in; an approval's answer calls nothing. The place forgets
+ * every prompt shown there, so the one the answer reveals, and the same one
+ * handed back when the answer fails to send, take no input read before a
+ * frame shows them. Nothing else makes a place forget.
+ */
+export function usePromptAnswered(): (place: string | undefined) => void {
+  const input = useContext(PromptInputContext);
+  return useCallback(
+    (place) => {
+      if (!input) return;
+      input.shown.delete(place);
+      for (const notify of input.emptied) notify();
+    },
+    [input]
+  );
+}
+
+/**
+ * What the user's own opening of a hidden queued form calls, with the place
+ * and the requests the form holds. They count as shown before the key that
+ * opened it, so what is typed behind that key reaches the form, as it does
+ * for a prompt seen and returned to. Everything else is shown by a frame.
+ */
+export function usePromptOpened(): (
+  place: string | undefined,
+  requests: readonly string[]
+) => void {
+  const input = useContext(PromptInputContext);
+  return useCallback(
+    (place, requests) => {
+      if (!input) return;
+      const shown = shownIn(input, place);
+      for (const request of requests) shown.set(request, input.delivering - 1);
+    },
+    [input]
+  );
+}
+
+function isPromptInputFresh(
+  input: PromptInput,
+  place: string | undefined,
+  prompt: string | undefined
+) {
+  return (
+    prompt === undefined ||
+    input.delivering > (input.shown.get(place)?.get(prompt) ?? Infinity)
+  );
+}
+
+/**
+ * Whether the input being delivered was read after a frame showed `prompt`
+ * in `place`, as `InputAfterDraw` tells the handlers under it; for a host
+ * that acts for the prompt from outside it.
+ */
+export function usePromptInputFresh(): (
+  place: string | undefined,
+  prompt: string | undefined
+) => boolean {
+  const input = useContext(PromptInputContext);
+  return useCallback(
+    (place, prompt) => !input || isPromptInputFresh(input, place, prompt),
+    [input]
+  );
+}
+
+/**
+ * Input reaches `children` only from terminal reads that came after the
+ * first frame that showed `prompt` was flushed, so a key or press typed at
+ * what it replaced stops at their first handler instead of answering it.
+ * `place` is the session the prompt is answered in: the one on screen in the
+ * main chat, or a Workstream Control tab's. `prompt` names the request the
+ * input is for, by its request id, or its tool call's where it has none;
+ * unset, as while nothing here can be answered, the input waits for nothing.
+ * `alongside` names requests the same frame shows, as a queued form shows
+ * each of its rounds, so the user's step to one finds it shown. The provider
+ * remembers a showing until `usePromptAnswered` empties its place: a prompt
+ * that leaves the screen and comes back, or gets the keys back, was seen.
+ * Under another `InputAfterDraw` this one adds nothing: a host that draws a
+ * prompt in its own frame says what it shows there.
+ */
+export function InputAfterDraw({
+  place,
+  prompt,
+  alongside = [],
+  children,
+}: {
+  place: string | undefined;
+  prompt: string | undefined;
+  alongside?: readonly string[];
+  children: React.ReactNode;
+}) {
+  const keypress = useContext(KeypressContext);
+  const input = useContext(PromptInputContext);
+  const { waitUntilRenderFlush } = useApp();
+  const watch = useCallback(
+    (notify: () => void) => {
+      input?.emptied.add(notify);
+      return () => {
+        input?.emptied.delete(notify);
+      };
+    },
+    [input]
+  );
+  // The place's memory, another one once an answer empties it: a prompt
+  // still drawn then is shown anew by its next frame, and a frame flushed
+  // late writes to the memory nobody reads.
+  const shown = useSyncExternalStore(
+    watch,
+    () => input && shownIn(input, place)
+  );
+  // One string, so the effect follows the requests rather than each render.
+  const drawn = JSON.stringify(
+    prompt === undefined ? alongside : [prompt, ...alongside]
+  );
+  const nested = keypress?.fresh !== undefined;
+  useLayoutEffect(() => {
+    if (!input || !shown || nested) return;
+    const unseen = (JSON.parse(drawn) as string[]).filter(
+      (request) => !shown.has(request)
+    );
+    if (unseen.length === 0) return;
+    let current = true;
+    void waitUntilRenderFlush().then(() => {
+      if (!current) return;
+      for (const request of unseen) shown.set(request, input.received);
+    });
+    // A frame it left before the flush may never have shown it.
+    return () => {
+      current = false;
+    };
+  }, [input, shown, drawn, nested, waitUntilRenderFlush]);
+  // What the input is for as of this render, read by the handlers that
+  // subscribed under an earlier one and by this commit's effects, which run
+  // children first. It holds nothing of what was shown.
+  const awaited = useRef({ place, prompt });
+  awaited.current = { place, prompt };
+  const scoped = useMemo((): KeypressContextValue | undefined => {
+    if (!keypress || !input || nested) return keypress;
+    const fresh = () =>
+      isPromptInputFresh(input, awaited.current.place, awaited.current.prompt);
+    return {
+      ...keypress,
+      fresh,
+      subscribe: (handler, options) => {
+        keypress.subscribe(handler, { ...options, fresh });
+      },
+    };
+  }, [keypress, input, nested]);
+  return (
+    <KeypressContext.Provider value={scoped}>
+      {children}
+    </KeypressContext.Provider>
   );
 }

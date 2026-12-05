@@ -13,6 +13,7 @@ import {
 } from './constants';
 import { FileOperation } from './enums';
 import { PatchApplicationError, PatchDecompositionError } from './errors';
+import { normalizeToLF } from './file-encoding';
 import {
   ApplyPatchFileResult,
   ApplyPatchResult,
@@ -84,7 +85,9 @@ function isValidStructuralLine(line: string): boolean {
  * Splits a (possibly multi-file) V4A patch into standalone single-file
  * patches, in patch order. This is the canonical decomposition of a patch:
  * execution, confirmation, TUI rendering, and sandbox pre-checks all consume
- * it so no surface can disagree about which files a patch touches.
+ * it so no surface can disagree about which files a patch touches. Line
+ * endings are normalized here, so a CRLF patch decomposes like its LF form
+ * on every surface.
  */
 export function splitPatchHunks(
   patchText: string,
@@ -117,7 +120,7 @@ export function splitPatchHunks(
     current = undefined;
   };
 
-  for (const line of patchText.split('\n')) {
+  for (const line of normalizeToLF(patchText).split('\n')) {
     if (
       options.strict &&
       line.startsWith('*** ') &&

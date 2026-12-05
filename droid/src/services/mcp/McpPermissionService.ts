@@ -31,11 +31,15 @@
 import { McpImpactLevel } from '@factory/common/settings';
 import { riskLevelToNumber } from '@factory/droid-core/messages/utils';
 import { AutonomyLevel } from '@factory/droid-sdk-core/protocol/shared';
-import { RiskLevel } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  MCP_TOOL_NAME_SEPARATOR,
+  RiskLevel,
+} from '@factory/droid-sdk-core/protocol/tools';
 import { logInfo, logWarn } from '@factory/logging';
-import { autonomyLevelToNumber, impactLevelToNumber } from '@factory/utils';
+import { autonomyAllows, impactLevelToNumber } from '@factory/utils';
 
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import { mcpServerIdentityMatches } from '@/services/mcp/mcpServerIdentity';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 
@@ -55,16 +59,6 @@ function riskLevelToMcpImpactLevel(level: RiskLevel): McpImpactLevel {
     default:
       return McpImpactLevel.None;
   }
-}
-
-function autonomyAllows(
-  requestedImpact: RiskLevel,
-  managedMax: AutonomyLevel | undefined
-): boolean {
-  if (managedMax === undefined) return true;
-  return (
-    riskLevelToNumber(requestedImpact) <= autonomyLevelToNumber(managedMax)
-  );
 }
 
 const UNSAFE_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -107,10 +101,10 @@ function normalizeToolsMap(raw: unknown):
       Object.hasOwn(value, 'impactLevel')
     ) {
       // Legacy flat entry: split on first ___ delimiter.
-      const idx = key.indexOf('___');
+      const idx = key.indexOf(MCP_TOOL_NAME_SEPARATOR);
       if (idx < 0) continue;
       const serverName = key.slice(0, idx);
-      const toolName = key.slice(idx + 3);
+      const toolName = key.slice(idx + MCP_TOOL_NAME_SEPARATOR.length);
       if (
         !serverName ||
         !toolName ||
@@ -245,7 +239,12 @@ export class McpPermissionService {
 
     const toolPermission = permissions.tools?.[serverName]?.[toolName];
     if (toolPermission) {
-      if (!this.identityMatches(toolPermission, currentServerIdentity)) {
+      if (
+        !mcpServerIdentityMatches(
+          toolPermission.serverIdentity,
+          currentServerIdentity
+        )
+      ) {
         logInfo(
           '[McpPermissionService] Tool permission denied: server identity changed',
           {
@@ -274,7 +273,12 @@ export class McpPermissionService {
 
     const serverPermission = permissions.servers?.[serverName];
     if (serverPermission) {
-      if (!this.identityMatches(serverPermission, currentServerIdentity)) {
+      if (
+        !mcpServerIdentityMatches(
+          serverPermission.serverIdentity,
+          currentServerIdentity
+        )
+      ) {
         logInfo(
           '[McpPermissionService] Server permission denied: server identity changed',
           {
@@ -475,7 +479,10 @@ export class McpPermissionService {
       permissions.tools ?? {}
     )) {
       for (const [toolName, entry] of Object.entries(perServer)) {
-        toolsFlat.set(`${serverName}___${toolName}`, entry);
+        toolsFlat.set(
+          `${serverName}${MCP_TOOL_NAME_SEPARATOR}${toolName}`,
+          entry
+        );
       }
     }
     return {
@@ -487,27 +494,6 @@ export class McpPermissionService {
   // ===========================================================================
   // Private helpers
   // ===========================================================================
-
-  /**
-   * Strict identity check. An entry without `serverIdentity` (legacy
-   * pre-identity-binding write, or a write where identity resolution
-   * failed) cannot be auto-approved — the trust-boundary problem that
-   * motivated identity binding (#1) is still open for those entries,
-   * so we fail closed: re-prompt the user, and on approval the new
-   * write will carry the current identity.
-   *
-   * An entry WITH `serverIdentity` requires the current server's
-   * identity to be resolvable AND match — otherwise the server config
-   * has drifted (or McpService is unavailable) and we again fail closed.
-   */
-  private identityMatches(
-    entry: McpPersistentPermissionEntry,
-    currentIdentity: string | undefined
-  ): boolean {
-    if (!entry.serverIdentity) return false;
-    if (!currentIdentity) return false;
-    return entry.serverIdentity === currentIdentity;
-  }
 
   private getPersistentPermissions(): McpPersistentPermissions | undefined {
     return McpPermissionService.normalizePermissions(

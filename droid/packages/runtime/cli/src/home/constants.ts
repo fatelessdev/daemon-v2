@@ -21,6 +21,7 @@ export const FACTORY_HOME_OPERATIONAL_SUBPATHS = [
   'commands',
   'plugins',
   'updates',
+  'update-cache',
   'mermaid',
   'automations',
   'software-factory',
@@ -29,4 +30,6 @@ export const FACTORY_HOME_OPERATIONAL_SUBPATHS = [
   'telemetry',
   'generated-images',
   'spaces',
+  'workstreams',
+  'evidence',
 ] as const;

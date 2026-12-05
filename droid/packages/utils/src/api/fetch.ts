@@ -7,6 +7,8 @@ import { AirgapBlockedError } from './errors';
 import { isRedirectHttpStatus } from './httpStatus';
 import { FactoryApiConfig } from './types';
 
+import type { FetchLike } from './types';
+
 /** Enforce a captured application's authority before resolving credentials or sending. */
 function assertApiRequestAllowed(
   config: FactoryApiConfig,
@@ -110,27 +112,26 @@ function urlMatchesBaseUrl(url: string, baseUrl: string): boolean {
   );
 }
 
-function getRequestHeaders(input: Request): Record<string, string> {
-  const headers: Record<string, string> = {};
-  input.headers.forEach((value, key) => {
-    headers[key] = value;
-  });
-  return headers;
-}
-
-function removeCaseInsensitiveOverriddenHeaders(
-  headers: Record<string, string>,
-  overridingHeaders: Record<string, string>
+/**
+ * Merges header sources case-insensitively; a later source wins and its
+ * spelling is kept, so a record caller sees its own names on the wire.
+ */
+export function mergeHeaders(
+  ...sources: ReadonlyArray<HeadersInit | undefined>
 ): Record<string, string> {
-  const overridingHeaderNames = new Set(
-    Object.keys(overridingHeaders).map((headerName) => headerName.toLowerCase())
-  );
-
-  return Object.fromEntries(
-    Object.entries(headers).filter(
-      ([headerName]) => !overridingHeaderNames.has(headerName.toLowerCase())
-    )
-  );
+  const merged = new Map<string, [name: string, value: string]>();
+  for (const source of sources) {
+    // Iterability, not `instanceof Headers`: a Request's headers can come from
+    // another realm's Headers class (jsdom installs its own beside Node's).
+    const entries =
+      source && Symbol.iterator in source
+        ? source
+        : Object.entries(source ?? {});
+    for (const [name, value] of entries) {
+      merged.set(name.toLowerCase(), [name, value]);
+    }
+  }
+  return Object.fromEntries(merged.values());
 }
 
 /**
@@ -264,26 +265,12 @@ async function customFetch(
       const traceHeaders: Record<string, string> = {};
       OtelTracing.injectContext(traceHeaders, OtelTracing.getCurrentContext());
 
-      const requestHeaders = isRequestInput ? getRequestHeaders(input) : {};
-      const initHeaders =
-        (fetchOptions.headers as Record<string, string> | undefined) || {};
-      const baseHeaders = removeCaseInsensitiveOverriddenHeaders(
-        requestHeaders,
-        {
-          ...factoryConfigHeaders,
-          ...traceHeaders,
-          ...initHeaders,
-        }
+      fetchOptions.headers = mergeHeaders(
+        isRequestInput ? input.headers : undefined,
+        factoryConfigHeaders,
+        traceHeaders,
+        fetchOptions.headers
       );
-
-      const headers: Record<string, string> = {
-        ...baseHeaders,
-        ...factoryConfigHeaders,
-        ...traceHeaders,
-        ...initHeaders,
-      };
-
-      fetchOptions.headers = headers;
     } else if (!isRequestInput || fetchOptions.headers) {
       // External API: Use normal fetch behavior, preserve existing headers only
       fetchOptions.headers = fetchOptions.headers || {};
@@ -322,3 +309,39 @@ async function customFetch(
 }
 
 export { customFetch as fetch };
+
+/**
+ * Sends a string or byte body gzipped with `content-encoding: gzip`. A
+ * `Request` input, a body of any other type (a stream, form or blob), and a
+ * body that already declares an encoding reach `baseFetch` unchanged. Wrap only
+ * a transport whose server decodes gzip request bodies.
+ */
+export function withGzipRequestBody(baseFetch: FetchLike): FetchLike {
+  return async (input, init) => {
+    const body = init?.body;
+    const headers = new Headers(init?.headers);
+    if (
+      input instanceof Request ||
+      !(
+        typeof body === 'string' ||
+        body instanceof ArrayBuffer ||
+        ArrayBuffer.isView(body)
+      ) ||
+      headers.has('content-encoding')
+    ) {
+      return await baseFetch(input, init);
+    }
+    headers.delete('content-length');
+    headers.set('content-encoding', 'gzip');
+    return await baseFetch(input, {
+      ...init,
+      headers,
+      // A Response built from a string or bytes always has a body stream.
+      body: await new Response(
+        new Response(body).body!.pipeThrough(new CompressionStream('gzip'), {
+          signal: init?.signal ?? undefined,
+        })
+      ).arrayBuffer(),
+    });
+  };
+}

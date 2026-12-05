@@ -1,6 +1,9 @@
 import {
   SecureChannelError,
   SecureChannelFailureCode,
+  type SecureChannelCleanupErrorDetails,
+  type SecureChannelNativeErrorDetails,
+  type SecureChannelPhase,
 } from '@factory/crypto/secure-channel';
 
 import { MetaError } from '../errors';
@@ -9,19 +12,32 @@ import { SecureSessionFailure } from './enums';
 export class SecureSessionError extends MetaError {
   readonly code: SecureChannelFailureCode;
 
+  readonly nativeError?: SecureChannelNativeErrorDetails;
+
+  readonly cleanupError?: SecureChannelCleanupErrorDetails;
+
+  readonly phase?: SecureChannelPhase;
+
   constructor(
     public readonly failure: SecureSessionFailure,
     message: string,
     cause?: unknown,
-    code?: SecureChannelFailureCode
+    code?: SecureChannelFailureCode,
+    phase?: SecureChannelPhase
   ) {
     super(message, { cause });
     this.name = 'SecureSessionError';
+    if (cause instanceof SecureChannelError) {
+      this.nativeError = cause.nativeError;
+      this.cleanupError = cause.cleanupError;
+    }
+    this.phase = phase;
     if (code !== undefined) {
       this.code = code;
     } else if (
       cause instanceof SecureChannelError &&
-      cause.code !== SecureChannelFailureCode.InternalFailure
+      (cause.code !== SecureChannelFailureCode.InternalFailure ||
+        cause.nativeError !== undefined)
     ) {
       this.code = cause.code;
     } else {

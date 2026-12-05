@@ -1,6 +1,9 @@
 import { MetaError } from '@factory/logging/errors';
+import { pluginEnvVars } from '@factory/utils/settings';
 
 import { applyAgentEnvironmentOverrides } from '@/runtime/agent/AgentRuntimeScope';
+
+import type { McpServerConfig } from '@factory/common/settings';
 
 const MCP_ENV_REFERENCE_PATTERN =
   /\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}/g;
@@ -47,25 +50,31 @@ export function resolveMcpSecretReference({
  * Resolves `${NAME}` references in an MCP credential record at connection time.
  *
  * Use for configured headers or stdio environment overrides immediately before
- * initializing their transport.
+ * initializing their transport. A plugin server's path variables resolve to
+ * its `plugin` paths ahead of the environment.
  */
 export function resolveMcpSecretReferences({
   serverName,
   values,
+  plugin,
   environment = applyAgentEnvironmentOverrides(process.env),
 }: {
   serverName: string;
   values: Record<string, string> | undefined;
+  plugin?: McpServerConfig['plugin'];
   environment?: Readonly<Record<string, string | undefined>>;
 }): Record<string, string> | undefined {
   if (!values) {
     return undefined;
   }
 
+  const scope = plugin
+    ? { ...environment, ...pluginEnvVars(plugin) }
+    : environment;
   return Object.fromEntries(
     Object.entries(values).map(([name, value]) => [
       name,
-      resolveMcpSecretReference({ serverName, value, environment }),
+      resolveMcpSecretReference({ serverName, value, environment: scope }),
     ])
   );
 }

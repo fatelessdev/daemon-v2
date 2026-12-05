@@ -1,21 +1,19 @@
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logInfo, logWarn } from '@factory/logging';
-import { logout } from '@factory/runtime/auth';
-import { clearFeatureFlagDiskCache } from '@factory/runtime/feature-flags';
-import { resetCloudUserPreferencesAuthState } from '@factory/runtime/settings';
 import { withTimeout } from '@factory/utils/function/timeout';
 
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { getRuntimeAuthConfig } from '@/environment';
-import { MessageType } from '@/hooks/enums';
+import { AuthStatus, MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
-import { assertAuthChangesAllowed } from '@/services/auth/deployment';
+import { assertAuthChangesAllowed, signOut } from '@/services/auth/deployment';
 import {
   getTuiDaemonAdapter,
   rotateTuiDaemonAuthenticationContext,
 } from '@/services/daemon/TuiDaemonAdapter';
 import { getSessionService } from '@/services/SessionService';
-import { getSettingsService } from '@/services/SettingsService';
+
+import type { RuntimeAuthConfig } from '@factory/runtime/auth';
 
 const SESSION_CLOSE_DEADLINE_MS = 750;
 
@@ -27,17 +25,43 @@ const SESSION_CLOSE_DEADLINE_MS = 750;
  * machine keeps running there. The client-side hooks wait for the close at
  * most until the deadline; the authentication rotation that follows them
  * still waits for the close to finish, so the worker's own SessionEnd hooks
- * complete before its process is torn down.
+ * complete before its process is torn down. The close keeps the session off
+ * screen, so the conversation is not put back as it ends.
  */
 function startLocalSessionClose(sessionId: string): Promise<void> {
   const adapter = getTuiDaemonAdapter();
   if (adapter.getRemoteDroidMachineId(sessionId)) return Promise.resolve();
   return withTimeout(
-    adapter.closeSession(sessionId),
+    adapter.screenSwitches.keepOffScreen(
+      (id) => id === sessionId,
+      () => getSessionService().getCurrentSessionId(),
+      () => adapter.closeSession(sessionId)
+    ),
     SESSION_CLOSE_DEADLINE_MS
   ).catch((error: unknown) => {
     logWarn('[logout] Failed to close the session', { cause: error });
   });
+}
+
+/**
+ * A logout that leaves the app signed in says what keeps it so, in the order
+ * the credential read takes them. Signed in by anything else, such as a
+ * login in a file the removal does not select, it has no reason to name.
+ */
+function logoutReceipt(
+  status: AuthStatus | undefined,
+  config: RuntimeAuthConfig
+): string {
+  const i18n = getI18n();
+  if (status === AuthStatus.Authenticated) {
+    if (config.airgapEnabled) {
+      return i18n.t('commands:slashMessages.loggedOutStillSignedInAirgap');
+    }
+    if (config.apiKey?.trim()) {
+      return i18n.t('commands:slashMessages.loggedOutStillSignedInViaKey');
+    }
+  }
+  return i18n.t('commands:slashMessages.loggedOut');
 }
 
 // eslint-disable-next-line factory/constants-file-organization
@@ -94,26 +118,19 @@ export const logoutCommand: SlashCommand = {
       await sessionClosed;
 
       // Close parent/child daemon sessions while the current credentials are
-      // still available, then clear the stored authentication and both
-      // credential-scoped disk caches: feature flags and the org
-      // managed-settings SWR snapshot (which can carry managed env values and
-      // custom-model keys).
+      // still available.
       await rotateTuiDaemonAuthenticationContext();
-      clearFeatureFlagDiskCache();
-      getSettingsService().getManager().notifyAuthRefreshed();
-      resetCloudUserPreferencesAuthState();
-      await logout(config);
+      await signOut(config);
 
       logInfo('User logged out successfully');
 
-      addEphemeralSystemMessage(
-        getI18n().t('commands:slashMessages.loggedOut'),
-        {
-          messageType: MessageType.SystemNotification,
-          visibility: MessageVisibility.UserOnly,
-        }
-      );
-      await context.onLoggedOut?.();
+      // First, so the receipt lands in the session the chat is on after the
+      // logout, not in the one closed above.
+      const status = await context.onLoggedOut?.();
+      addEphemeralSystemMessage(logoutReceipt(status, config), {
+        messageType: MessageType.SystemNotification,
+        visibility: MessageVisibility.UserOnly,
+      });
 
       return { handled: true };
     } catch (error) {

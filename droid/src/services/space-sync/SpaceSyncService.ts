@@ -7,7 +7,13 @@ import {
 } from '@factory/common/organization';
 import { MissionV2SessionKind } from '@factory/common/session';
 import { CONTEXT_NAME_MAX_LENGTH } from '@factory/droid-sdk-core/protocol/context';
-import { logWarn } from '@factory/logging';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
+import { logException, logWarn, logWarnOnce } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
+import {
+  getWorkstreamSharedFolderPath,
+  resolveWorkstreamSharedFolder,
+} from '@factory/runtime/cli/home';
 import { resolveWriteTarget } from '@factory/runtime/shell';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
 import { withTimeout } from '@factory/utils/function/timeout';
@@ -19,12 +25,15 @@ import {
 } from '@factory/utils/session';
 
 import { readBackendSession } from '@/api/sessions';
+import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import {
   type AgentRuntimeScope,
   getAgentRuntimeScope,
   runInAgentRuntimeScope,
+  runOutsideAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { isMissionsV2SharedContextEnabled } from '@/services/mission/missionV2Access';
+import { isLocalOnlyDeployment } from '@/services/mission-v2/mode';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import {
@@ -37,11 +46,13 @@ import {
 import {
   listAttachments,
   readAttachment,
+  readAttachmentSync,
   writeAttachment,
 } from '@/services/space-sync/attachments';
 import {
   FOLDER_POLICY_NOTICE_HOLD_MS,
-  IDLE_EXPIRY_MS,
+  POLL_FAILURES_REPORTED_AFTER,
+  BACKGROUND_DOCS_FRESH_MS,
   POLL_INTERVAL_MS,
   TRANSCRIPT_FLUSH_TIMEOUT_MS,
 } from '@/services/space-sync/constants';
@@ -56,6 +67,7 @@ import {
 import { readJsonFile, writeJsonFile } from '@/services/space-sync/files';
 import { planSharedFolderNotice } from '@/services/space-sync/guidance';
 import {
+  findWorkstreamLocalFolder,
   getSpaceLayout,
   getSpacesRoot,
   isContextId,
@@ -63,12 +75,16 @@ import {
 } from '@/services/space-sync/layout';
 import { RevokedSpaceSchema } from '@/services/space-sync/schema';
 import type { SpaceAttachment } from '@/services/space-sync/schema';
-import { SpaceDocCopy } from '@/services/space-sync/SpaceDocCopy';
+import {
+  emptyDocCopySyncResult,
+  SpaceDocCopy,
+} from '@/services/space-sync/SpaceDocCopy';
 import { SpaceMirror } from '@/services/space-sync/SpaceMirror';
 import { TranscriptPublisher } from '@/services/space-sync/transcripts';
 import type {
   DocCopySyncResult,
   MirrorSyncResult,
+  PreparedSharedFolder,
   SharedFolderNotice,
   SharedFolderState,
   SpaceSyncApi,
@@ -83,6 +99,8 @@ import type { ContextApiOptions } from '@factory/droid-sdk-ext/node';
 
 const API_OPTIONS_TTL_MS = 5 * 60_000;
 const MAX_SESSION_ANCESTRY = 8;
+/** Sessions the unreadable Task ledger warning is remembered for in a long-lived daemon. */
+const MAX_LEDGER_WARNING_SESSIONS = 100;
 const MISSION_RETRY_MS = 60_000;
 /**
  * How often an agent without a space reads its orchestrator's session record
@@ -188,6 +206,17 @@ function sharedFolderPolicy(): string {
   ]);
 }
 
+/**
+ * Whether the organization may keep shared folders on Prem, from the org
+ * settings loaded so far, which allow everything before they load. Only for
+ * how long a notice waits; where a folder lives waits for the settings.
+ */
+function mayKeepSharedFoldersOnPrem(): boolean {
+  return isSharedFolderAllowed(
+    getSettingsService().getLoadedOrgSharedFolderPolicy()
+  );
+}
+
 async function readRecordedMissionSpaceId(
   orchestratorSessionId: string
 ): Promise<string | undefined> {
@@ -217,7 +246,11 @@ export class SpaceSyncService {
     }
   >();
 
-  private readonly activeSessions = new Map<string, number>();
+  /**
+   * The agent turns in progress in each session. Only these sessions' spaces
+   * are polled, and only while one of them is in progress.
+   */
+  private readonly turns = new Map<string, Set<symbol>>();
 
   private apiOptions:
     | { value: Promise<ContextApiOptions>; baseUrl?: string; expiresAt: number }
@@ -225,7 +258,11 @@ export class SpaceSyncService {
 
   private timer: NodeJS.Timeout | undefined;
 
-  private polling = false;
+  /** The background poll or turn-end flush in progress; they never overlap. */
+  private pass: Promise<void> | undefined;
+
+  /** Background polls in a row that failed somewhere. */
+  private pollFailureStreak = 0;
 
   /** In-flight refreshes of each space's documents. */
   private readonly docRefreshes = new Map<string, Promise<DocCopySyncResult>>();
@@ -235,6 +272,9 @@ export class SpaceSyncService {
     string,
     Promise<MirrorSyncResult>
   >();
+
+  /** In-flight area refreshes, each until the revocation a refusal starts ends. */
+  private readonly areaRefreshes = new Set<Promise<void>>();
 
   /** When the last completed refresh of each `<spaceId>/<area>` started. */
   private readonly refreshedAt = new Map<string, number>();
@@ -249,7 +289,8 @@ export class SpaceSyncService {
     { attached: SpaceAttachment[]; missionAttachedAtRead: boolean }
   >();
 
-  private readonly missionPrepared = new Set<string>();
+  /** Each prepared session's shared folder. */
+  private readonly missionPrepared = new Map<string, PreparedSharedFolder>();
 
   /**
    * Sessions whose Mission space the organization refused, with the
@@ -308,6 +349,15 @@ export class SpaceSyncService {
    */
   private readonly missionAttached = new Set<string>();
 
+  /**
+   * Whether each orchestrator's own Mission attachment was on disk when last
+   * read under a policy that keeps folders off Prem, so redraws don't list
+   * every space again. Later reads through `findMissionAttachment` update
+   * it, a policy that allows Prem clears it, and `missionAttached` records
+   * any this process makes.
+   */
+  private readonly storedMissionAttachment = new Map<string, boolean>();
+
   private readonly missionPreparing = new Map<string, Promise<void>>();
 
   private readonly missionRetryAt = new Map<string, number>();
@@ -363,6 +413,14 @@ export class SpaceSyncService {
    */
   private enabled(): boolean {
     return isMissionsV2SharedContextEnabled();
+  }
+
+  /**
+   * Whether workstreams here have shared folders: Prem spaces, or local
+   * directories where nothing beyond this machine can be reached.
+   */
+  foldersEnabled(): boolean {
+    return this.enabled() || isLocalOnlyDeployment();
   }
 
   private apiFor(spaceId: string, baseUrl: string | undefined): SpaceSyncApi {
@@ -425,9 +483,28 @@ export class SpaceSyncService {
       ) {
         break;
       }
-      const parent =
-        getTaskInvocationByChildSessionId(current)?.parentSessionId ??
-        sessionService.getCallingSessionId(current);
+      let taskParent: string | undefined;
+      try {
+        taskParent =
+          getTaskInvocationByChildSessionId(current)?.parentSessionId;
+      } catch (error) {
+        // Unanswered, the parent is unknown: a resumed child is driven by
+        // the ledger's latest parent, not the caller it recorded at launch.
+        // Space sync must not fail the agent's request, so the walk ends.
+        logWarnOnce(
+          `taskLedgerUnreadable:${sessionId}`,
+          '[SpaceSync] Could not read the Task invocation ledger; the session lineage ends there',
+          { cause: error },
+          {
+            scope: {
+              key: 'space-sync-task-ledger-unreadable',
+              maxKeys: MAX_LEDGER_WARNING_SESSIONS,
+            },
+          }
+        );
+        break;
+      }
+      const parent = taskParent ?? sessionService.getCallingSessionId(current);
       if (!parent || lineage.includes(parent)) break;
       lineage.push(parent);
       current = parent;
@@ -479,90 +556,253 @@ export class SpaceSyncService {
     }
   }
 
-  /** Keeps the session's attached spaces polled in the background. */
+  /**
+   * Polls the session's attached spaces in the background, for as long as
+   * it has a turn in progress.
+   */
   activate(sessionId: string): void {
-    this.activeSessions.set(sessionId, Date.now());
-    this.startPolling();
+    if (this.turns.has(sessionId)) this.startPolling();
+  }
+
+  /**
+   * Starts an agent turn in the session: its spaces are polled until the
+   * returned function ends the turn; polling starts at the turn's first
+   * request (`activate`). Ending the session's last turn in progress
+   * publishes its transcripts once more, so records written after the last
+   * poll go out, then stops polling its spaces. Ending a turn twice does
+   * nothing. Neither call throws.
+   */
+  beginTurn(sessionId: string): () => Promise<void> {
+    const held = Symbol(sessionId);
+    const turn = this.turns.get(sessionId) ?? new Set<symbol>();
+    turn.add(held);
+    this.turns.set(sessionId, turn);
+    return async () => await this.endTurn(sessionId, held);
+  }
+
+  private async endTurn(sessionId: string, held: symbol): Promise<void> {
+    const turn = this.turns.get(sessionId);
+    if (!turn?.has(held)) return;
+    // Held through the flush, so the poll keeps serving the session's spaces
+    // until its last records are out.
+    if (turn.size === 1) await this.flushTurnEnd(sessionId);
+    // `stop()` may have dropped the turn meanwhile.
+    const current = this.turns.get(sessionId);
+    if (!current?.delete(held)) return;
+    if (current.size > 0) return;
+    this.turns.delete(sessionId);
+    // The notice's wait for the server is kept, so a new turn does not
+    // restart it; the answer drops it.
+    this.attachedBySession.delete(sessionId);
+    if (this.turns.size === 0) this.stopPolling();
   }
 
   private startPolling(): void {
-    if (!this.timer) {
-      this.timer = setInterval(() => {
-        this.poll().catch((error: unknown) => {
-          logWarn('[SpaceSync] Background poll failed', {
-            error: error instanceof Error ? error.message : String(error),
+    if (!this.timer && this.turns.size > 0) {
+      // The poll serves every session in the process. A timer started in the
+      // runtime scope of the session that first activated it would run each
+      // poll in that scope, whose services throw once the session is
+      // disposed, and the poll would stop for every other session.
+      this.timer = runOutsideAgentRuntimeScope(() =>
+        setInterval(() => {
+          this.poll().catch((error: unknown) => {
+            logWarn('[SpaceSync] Background poll failed', {
+              error: error instanceof Error ? error.message : String(error),
+            });
           });
-        });
-      }, POLL_INTERVAL_MS);
+        }, POLL_INTERVAL_MS)
+      );
       this.timer.unref();
     }
   }
 
-  /**
-   * Stops polling and forgets every session, then waits for the copy
-   * refreshes in flight, which keep writing into the spaces root until they
-   * finish.
-   */
-  async stop(): Promise<void> {
+  private stopPolling(): void {
     if (this.timer) clearInterval(this.timer);
     this.timer = undefined;
-    this.activeSessions.clear();
+  }
+
+  /**
+   * Stops polling and forgets every session and turn, then waits for the
+   * pass, the copy refreshes and the area refreshes in flight, revocation
+   * included, which keep writing into the spaces root until they finish.
+   */
+  async stop(): Promise<void> {
+    this.stopPolling();
+    this.pollFailureStreak = 0;
+    this.turns.clear();
     this.attachedBySession.clear();
     await Promise.allSettled([
+      this.pass,
       ...this.docRefreshes.values(),
       ...this.transcriptRefreshes.values(),
+      ...this.areaRefreshes,
     ]);
   }
 
-  /** Drops the session's attachments, which every refresh reads again. */
-  private forgetSession(sessionId: string): void {
-    this.activeSessions.delete(sessionId);
-    this.attachedBySession.delete(sessionId);
-    this.noticeHoldStarts.delete(sessionId);
-  }
-
-  /** One background pass over every space an active session uses. */
+  /**
+   * One background pass over every space a session with a turn in progress
+   * uses. Skipped while another pass runs.
+   */
   async poll(): Promise<void> {
-    if (this.polling) return;
+    if (this.pass) return;
     if (!this.enabled()) {
       await this.stop();
       return;
     }
-    this.polling = true;
-    try {
-      const now = Date.now();
-      for (const [sessionId, lastActive] of this.activeSessions) {
-        if (now - lastActive > IDLE_EXPIRY_MS) this.forgetSession(sessionId);
-      }
-      await this.retryRefusedOrchestrators();
-      if (this.activeSessions.size === 0) {
-        if (this.refusedOrchestrators.size === 0) await this.stop();
-        return;
-      }
-      const spaces = new Map<string, string | undefined>();
-      for (const sessionId of this.activeSessions.keys()) {
-        for (const attachment of await this.findAttachmentsSafely(sessionId)) {
-          if (!spaces.has(attachment.spaceId)) {
-            spaces.set(attachment.spaceId, attachment.baseUrl);
-          }
+    await this.runPass(async () => {
+      const failures: unknown[] = [];
+      try {
+        if (this.turns.size === 0) {
+          this.stopPolling();
+          return;
         }
+        await this.retryRefusedOrchestrators();
+        for (const [spaceId, baseUrl] of await this.polledSpaces(failures)) {
+          await (this.revokedSpaces.has(spaceId)
+            ? this.restoreIfAllowed(spaceId, baseUrl, failures)
+            : this.syncSpaceSafely(spaceId, baseUrl, failures));
+        }
+      } catch (error) {
+        failures.push(error);
+        throw error;
+      } finally {
+        this.recordPollOutcome(failures);
       }
-      for (const [spaceId, baseUrl] of spaces) {
-        await (this.revokedSpaces.has(spaceId)
-          ? this.restoreIfAllowed(spaceId, baseUrl)
-          : this.syncSpaceSafely(spaceId, baseUrl));
-      }
+    });
+  }
+
+  /** Runs `body` as the pass in progress, outside every session's runtime scope. */
+  private async runPass(body: () => Promise<void>): Promise<void> {
+    const run = runOutsideAgentRuntimeScope(body);
+    this.pass = run;
+    try {
+      await run;
     } finally {
-      this.polling = false;
+      if (this.pass === run) this.pass = undefined;
     }
   }
 
   /**
-   * Creates the space of each orchestrator the organization refused one as
-   * soon as the server allows shared folders again, without waiting for the
-   * orchestrator's next request: its agents may be working while it is idle.
-   * Each asks the server at most every REFUSED_MISSION_PROBE_MS, in its own
-   * runtime scope, for as long as its session stays loaded in this process.
+   * Publishes the session's own transcripts once more as its last turn in
+   * progress ends, as its close does, so records written after the last
+   * poll go out. Waits for the pass in flight first; the wait and the
+   * publish together stop at the transcript flush timeout. Runs outside the
+   * session's runtime scope, as the poll does, so a session disposed
+   * meanwhile cannot fail it. Never throws.
+   */
+  private async flushTurnEnd(sessionId: string): Promise<void> {
+    if (!this.enabled()) return;
+    let expired = false;
+    const mayContinue = () => !expired && this.mayPublishTranscript(sessionId);
+    try {
+      await withTimeout(
+        (async () => {
+          while (this.pass) await this.pass.catch(() => undefined);
+          if (!mayContinue()) return;
+          await this.runPass(async () => {
+            const attached = (
+              await this.findAttachments(sessionId, { ownOnly: true })
+            ).filter((attachment) => attachment.transcript);
+            await this.publishAttachedTranscripts(
+              sessionId,
+              attached,
+              mayContinue
+            );
+          });
+        })(),
+        this.transcriptFlushTimeoutMs
+      );
+    } catch (error) {
+      logWarn('[SpaceSync] Turn-end transcript flush failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    } finally {
+      expired = true;
+    }
+  }
+
+  /**
+   * The spaces the sessions with a turn in progress use, with the host each
+   * was attached with, read from each space's attachments. The poll runs
+   * outside every session's runtime scope, so it cannot follow a session's
+   * ancestry; a session uses the spaces it is attached to, and those of the
+   * ancestors whose attachments it inherited at its last refresh, which ran
+   * in its own scope.
+   */
+  private async polledSpaces(
+    failures: unknown[]
+  ): Promise<Map<string, string | undefined>> {
+    const own = new Set(this.turns.keys());
+    const owners = new Set(own);
+    for (const sessionId of own) {
+      for (const attachment of this.attachedBySession.get(sessionId)
+        ?.attached ?? []) {
+        owners.add(attachment.agentSessionId);
+      }
+    }
+    const spaces = new Map<string, string | undefined>();
+    let spaceIds: string[];
+    try {
+      spaceIds = await this.spaceDirs();
+    } catch (error) {
+      failures.push(error);
+      logWarn('[SpaceSync] Failed to list the spaces to poll', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return spaces;
+    }
+    for (const spaceId of spaceIds.sort()) {
+      try {
+        const usable = (await listAttachments(spaceId, this.root)).filter(
+          (attachment) => owners.has(attachment.agentSessionId)
+        );
+        // A session's own attachment wins over one it could inherit, as it
+        // does in the session's own refresh.
+        const used =
+          usable.find((attachment) => own.has(attachment.agentSessionId)) ??
+          usable[0];
+        if (used) spaces.set(spaceId, used.baseUrl);
+      } catch (error) {
+        failures.push(error);
+        logWarn(
+          '[SpaceSync] Failed to read the attachments of a polled space',
+          {
+            contextId: spaceId,
+            error: error instanceof Error ? error.message : String(error),
+          }
+        );
+      }
+    }
+    return spaces;
+  }
+
+  /**
+   * Each failure is only a warning in the log of the process that polls, so
+   * a run of failed polls is reported once to error tracking, where a poll
+   * that stopped publishing for a whole machine is seen.
+   */
+  private recordPollOutcome(failures: readonly unknown[]): void {
+    if (failures.length === 0) {
+      this.pollFailureStreak = 0;
+      return;
+    }
+    this.pollFailureStreak++;
+    if (this.pollFailureStreak === POLL_FAILURES_REPORTED_AFTER) {
+      logException(failures[0], '[SpaceSync] Background poll keeps failing', {
+        count: this.pollFailureStreak,
+        errorCount: failures.length,
+      });
+    }
+  }
+
+  /**
+   * Creates the space of each orchestrator the organization refused one once
+   * the server allows shared folders again, from the poll of any turn in
+   * progress, without waiting for the orchestrator's own next request: its
+   * agents may be working while it is idle. Between turns nothing asks; the
+   * next turn does. Each asks the server at most every
+   * REFUSED_MISSION_PROBE_MS, in its own runtime scope, for as long as its
+   * session stays loaded in this process.
    */
   private async retryRefusedOrchestrators(): Promise<void> {
     for (const [sessionId, watch] of this.refusedOrchestrators) {
@@ -590,20 +830,26 @@ export class SpaceSyncService {
   }
 
   /**
-   * One full pass over a space, the same for the daemon's poll and
-   * `droid space sync`: publishes the transcripts attached on this machine,
-   * then refreshes the copy of the space's documents and transcripts. Throws
-   * when the copy could not be refreshed, after deleting it when the
-   * organization turned shared folders off.
+   * One sync pass over a space: publishes the transcripts attached on this
+   * machine, then refreshes the copy of the space's documents and transcripts.
+   * Manual sync (`droid space sync`, `background: false`) always refreshes
+   * both areas; background polls (`background: true`) skip relisting documents
+   * when a listing that started within `BACKGROUND_DOCS_FRESH_MS` has
+   * finished. Throws when the copy could not be refreshed, after deleting it
+   * when the organization turned shared folders off.
    */
   async syncSpace(
     spaceId: string,
-    baseUrl: string | undefined
+    baseUrl: string | undefined,
+    { background = false }: { background?: boolean } = {}
   ): Promise<SpaceSyncResult> {
     const published = await this.publishTranscripts(spaceId, baseUrl);
     const resolveBaseUrl = async () => baseUrl;
     const [docs, transcripts] = await Promise.allSettled([
-      this.refreshDocs(spaceId, resolveBaseUrl),
+      background &&
+      this.isFresh(spaceId, SpaceArea.Docs, BACKGROUND_DOCS_FRESH_MS)
+        ? Promise.resolve(emptyDocCopySyncResult())
+        : this.refreshDocs(spaceId, resolveBaseUrl),
       this.refreshTranscripts(spaceId, resolveBaseUrl),
     ]);
     if (docs.status === 'rejected' || transcripts.status === 'rejected') {
@@ -723,7 +969,8 @@ export class SpaceSyncService {
   /** One request to ask whether a revoked space is back, and a full sync once it is. */
   private async restoreIfAllowed(
     spaceId: string,
-    baseUrl: string | undefined
+    baseUrl: string | undefined,
+    failures: unknown[]
   ): Promise<void> {
     try {
       await this.getSpace(spaceId, baseUrl).api.getSpace();
@@ -737,6 +984,7 @@ export class SpaceSyncService {
           revoked.reason = offReason;
         }
       } else {
+        failures.push(error);
         logWarn('[SpaceSync] Could not check whether a shared folder is back', {
           contextId: spaceId,
           error: error instanceof Error ? error.message : String(error),
@@ -744,16 +992,32 @@ export class SpaceSyncService {
       }
       return;
     }
-    await this.syncSpaceSafely(spaceId, baseUrl);
+    await this.syncSpaceSafely(spaceId, baseUrl, failures);
   }
 
+  /** Adds what failed to `failures`: the sync, or a transcript it publishes. */
   private async syncSpaceSafely(
     spaceId: string,
-    baseUrl: string | undefined
+    baseUrl: string | undefined,
+    failures: unknown[] = []
   ): Promise<void> {
     try {
-      await this.syncSpace(spaceId, baseUrl);
+      const { published } = await this.syncSpace(spaceId, baseUrl, {
+        background: true,
+      });
+      const failed = Object.values(published).filter(
+        (result) => result === TranscriptPublishResult.Failed
+      ).length;
+      if (failed > 0) {
+        failures.push(
+          new MetaError('Space transcripts failed to publish', {
+            contextId: spaceId,
+            count: failed,
+          })
+        );
+      }
     } catch (error) {
+      if (!sharedFoldersOffBy(error)) failures.push(error);
       logWarn('[SpaceSync] Background sync failed', {
         contextId: spaceId,
         error: error instanceof Error ? error.message : String(error),
@@ -814,23 +1078,36 @@ export class SpaceSyncService {
   }
 
   /**
-   * Brings one area of a space's copy up to date for a read. Concurrent
-   * calls share one run, and it does nothing when a refresh that started
-   * within READ_FRESH_MS has finished. Never throws.
+   * Brings one area of a space's copy up to date. Concurrent calls share one
+   * run, and it does nothing when a refresh that started within `freshMs` has
+   * finished (`READ_FRESH_MS` by default for explicit reads; model-request
+   * document refreshes pass `BACKGROUND_DOCS_FRESH_MS`). Never throws.
    */
-  private async refreshArea(
+  private refreshArea(
     spaceId: string,
     area: SpaceArea,
-    resolveBaseUrl: () => Promise<string | undefined>
+    resolveBaseUrl: () => Promise<string | undefined>,
+    freshMs = READ_FRESH_MS
+  ): Promise<void> {
+    const run = this.runAreaRefresh(
+      spaceId,
+      area,
+      resolveBaseUrl,
+      freshMs
+    ).finally(() => this.areaRefreshes.delete(run));
+    this.areaRefreshes.add(run);
+    return run;
+  }
+
+  /** `refreshArea`'s run, which revokes the space when the server refuses it. */
+  private async runAreaRefresh(
+    spaceId: string,
+    area: SpaceArea,
+    resolveBaseUrl: () => Promise<string | undefined>,
+    freshMs: number
   ): Promise<void> {
     if (this.revokedSpaces.has(spaceId)) return;
-    const last = this.refreshedAt.get(`${spaceId}/${area}`);
-    const running =
-      area === SpaceArea.Docs
-        ? this.docRefreshes.has(spaceId)
-        : this.transcriptRefreshes.has(spaceId);
-    if (!running && last !== undefined && Date.now() - last < READ_FRESH_MS)
-      return;
+    if (this.isFresh(spaceId, area, freshMs)) return;
     try {
       await (area === SpaceArea.Docs
         ? this.refreshDocs(spaceId, resolveBaseUrl)
@@ -843,6 +1120,24 @@ export class SpaceSyncService {
       const offReason = sharedFoldersOffBy(error);
       if (offReason) await this.revokeSpace(spaceId, offReason);
     }
+  }
+
+  /**
+   * Whether a refresh of the area that started within `freshMs` finished
+   * and none is running, which a caller would otherwise share. A recorded
+   * timestamp ahead of the current clock (for example after a backward
+   * system-clock adjustment) is treated as stale so polling cannot stall.
+   */
+  private isFresh(spaceId: string, area: SpaceArea, freshMs: number): boolean {
+    const running =
+      area === SpaceArea.Docs
+        ? this.docRefreshes.has(spaceId)
+        : this.transcriptRefreshes.has(spaceId);
+    if (running) return false;
+    const last = this.refreshedAt.get(`${spaceId}/${area}`);
+    if (last === undefined) return false;
+    const elapsedMs = Date.now() - last;
+    return elapsedMs >= 0 && elapsedMs < freshMs;
   }
 
   /** The context host a session on this machine attached the space with. */
@@ -1000,7 +1295,12 @@ export class SpaceSyncService {
       await this.readRecordedRevocation(attachment.spaceId);
       const resolveBaseUrl = async () => attachment.baseUrl;
       for (const area of SPACE_AREAS) {
-        void this.refreshArea(attachment.spaceId, area, resolveBaseUrl);
+        void this.refreshArea(
+          attachment.spaceId,
+          area,
+          resolveBaseUrl,
+          area === SpaceArea.Docs ? BACKGROUND_DOCS_FRESH_MS : READ_FRESH_MS
+        );
       }
     }
     return attached;
@@ -1109,15 +1409,23 @@ export class SpaceSyncService {
    * cannot wait for a later turn. A change to the organization's folder
    * settings does the same once for a refused session. An orchestrator
    * refused because shared folders are off is also retried from the
-   * background poll, so its space appears while it is idle.
+   * background poll of any turn in progress, such as one of its agents'.
+   *
+   * Resolves to the Prem space `sessionId` was prepared with, or undefined
+   * while it has none, which a workstream whose shared folder is a local
+   * directory never gets. Code acting for a mission reads the space here:
+   * the loaded session's tags may belong to another mission by the time it
+   * runs.
    */
   async prepareMissionSession(
     sessionId: string,
     { ignoreRetryDelay = false }: { ignoreRetryDelay?: boolean } = {}
-  ): Promise<void> {
-    if (!isContextId(sessionId) || !this.enabled()) return;
+  ): Promise<string | undefined> {
+    if (!isContextId(sessionId) || !this.foldersEnabled()) return;
     this.followFolderPolicy();
-    if (this.missionPrepared.has(sessionId)) return;
+    if (this.missionPrepared.has(sessionId)) {
+      return this.preparedSpaceId(sessionId);
+    }
     const refusal = this.missionRefused.get(sessionId);
     const retryNow =
       ignoreRetryDelay ||
@@ -1126,7 +1434,9 @@ export class SpaceSyncService {
     const inFlight = this.missionPreparing.get(sessionId);
     if (inFlight) {
       await inFlight;
-      if (!retryNow || this.missionPrepared.has(sessionId)) return;
+      if (!retryNow || this.missionPrepared.has(sessionId)) {
+        return this.preparedSpaceId(sessionId);
+      }
     } else if (
       !retryNow &&
       (this.missionRetryAt.get(sessionId) ?? 0) > Date.now()
@@ -1137,9 +1447,9 @@ export class SpaceSyncService {
     if (!pending) {
       const policy = this.folderPolicy;
       pending = this.prepareMission(sessionId)
-        .then((done) => {
-          if (!done) return;
-          this.missionPrepared.add(sessionId);
+        .then((folder) => {
+          if (!folder) return;
+          this.missionPrepared.set(sessionId, folder);
           this.missionRefused.delete(sessionId);
           this.refusedOrchestrators.delete(sessionId);
           this.missionLookupAt.delete(sessionId);
@@ -1169,11 +1479,18 @@ export class SpaceSyncService {
       this.missionPreparing.set(sessionId, pending);
     }
     await pending;
+    return this.preparedSpaceId(sessionId);
+  }
+
+  private preparedSpaceId(sessionId: string): string | undefined {
+    const folder = this.missionPrepared.get(sessionId);
+    return folder?.kind === 'prem' ? folder.spaceId : undefined;
   }
 
   /**
-   * Has the background poll create the space once the organization allows
-   * shared folders again, when `sessionId` is an orchestrator. A manager, or
+   * Has the background poll, while a turn is in progress, create the space
+   * once the organization allows shared folders again, when `sessionId` is
+   * an orchestrator. A manager, or
    * Factory for its storage policy, can lift this refusal, unlike one neither
    * explains. Called in the session's own runtime scope.
    */
@@ -1215,13 +1532,18 @@ export class SpaceSyncService {
     for (const { publisher } of this.spaces.values()) publisher.resume();
   }
 
-  /** Returns true when the session needs no further preparation. */
-  private async prepareMission(sessionId: string): Promise<boolean> {
+  /**
+   * The shared folder the session uses, after which it needs no further
+   * preparation; undefined when it does.
+   */
+  private async prepareMission(
+    sessionId: string
+  ): Promise<PreparedSharedFolder | undefined> {
     const sessionService = getSessionService();
-    if (sessionService.getCurrentSessionId() !== sessionId) return false;
+    if (sessionService.getCurrentSessionId() !== sessionId) return;
     const tags = sessionService.getCurrentSessionTags();
     const identity = getMissionV2SessionTagMetadata(tags);
-    if (!identity) return false;
+    if (!identity) return;
     if (identity.kind === MissionV2SessionKind.Agent) {
       // Daemon (Hackbot ADR-0003): a detached agent never attaches, not even
       // through the orchestrator's attachment that prepareMissionAgent falls
@@ -1233,10 +1555,38 @@ export class SpaceSyncService {
         getMissionV2SpaceId(tags)
       );
     }
-    if (identity.missionId !== sessionId) return false;
+    if (identity.missionId !== sessionId) return;
     const existing = await this.findMissionAttachment(sessionId, sessionId);
+    if (isLocalOnlyDeployment()) {
+      // A space a connected run attached stays the folder; turn admission
+      // refuses the workstream, and a directory here would split its files.
+      if (getMissionV2SpaceId(tags) ?? existing) return;
+      const folder = await resolveWorkstreamSharedFolder({
+        orchestratorSessionId: sessionId,
+        spaceId: undefined,
+      });
+      return folder.kind === 'local'
+        ? folder
+        : await this.createLocalFolder(sessionId);
+    }
     let spaceId = getMissionV2SpaceId(tags) ?? existing?.spaceId;
     if (!spaceId) {
+      // Where the folder lives is settled once, here, and never moves: a
+      // workstream that has its local folder keeps it, and one without a
+      // folder gets a local one when the organization keeps folders off Prem.
+      const folder = await resolveWorkstreamSharedFolder({
+        orchestratorSessionId: sessionId,
+        spaceId: undefined,
+      });
+      if (folder.kind === 'local') return folder;
+      // Never on a guess: while the org settings can't be read, a later
+      // turn tries again.
+      const policy =
+        await getSettingsService().getAuthoritativeOrgSharedFolderPolicy();
+      if (!policy) return;
+      if (!isSharedFolderAllowed(policy)) {
+        return await this.createLocalFolder(sessionId);
+      }
       const space = await this.createMissionSpace(
         missionSpaceName(storableSessionTitle(sessionId))
       );
@@ -1256,7 +1606,21 @@ export class SpaceSyncService {
       await sessionService.setMissionV2SpaceId(sessionId, spaceId);
     }
     await this.syncSpaceSafely(spaceId, baseUrl);
-    return true;
+    return { kind: 'prem', spaceId };
+  }
+
+  private async createLocalFolder(
+    sessionId: string
+  ): Promise<PreparedSharedFolder> {
+    const directory = getWorkstreamSharedFolderPath(sessionId);
+    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+    // Clients learn of the folder from the session's load result; one
+    // already showing the session learns of it here.
+    agentEventBus.emit(AgentEvent.SettingsUpdated, {
+      sessionId,
+      settings: { sharedFolderPath: directory },
+    });
+    return { kind: 'local', path: directory };
   }
 
   /**
@@ -1271,8 +1635,20 @@ export class SpaceSyncService {
     sessionId: string,
     orchestratorSessionId: string,
     taggedSpaceId: string | undefined
-  ): Promise<boolean> {
-    if (!isContextId(orchestratorSessionId)) return false;
+  ): Promise<PreparedSharedFolder | undefined> {
+    if (!isContextId(orchestratorSessionId)) return;
+    if (!taggedSpaceId) {
+      // Agents of a workstream with a local folder run on its machine and use
+      // the directory as it is.
+      const folder = await resolveWorkstreamSharedFolder({
+        orchestratorSessionId,
+        spaceId: undefined,
+      });
+      if (folder.kind === 'local') return folder;
+    }
+    // Nothing beyond this machine can be reached, so an agent without the
+    // local folder has none.
+    if (isLocalOnlyDeployment()) return;
     const orchestrator = await this.findMissionAttachment(
       orchestratorSessionId,
       orchestratorSessionId
@@ -1282,7 +1658,7 @@ export class SpaceSyncService {
         ? taggedSpaceId
         : orchestrator?.spaceId) ??
       (await this.lookUpMissionSpace(sessionId, orchestratorSessionId));
-    if (!spaceId) return false;
+    if (!spaceId) return;
     const baseUrl =
       orchestrator?.spaceId === spaceId ? orchestrator.baseUrl : undefined;
     await this.attachMissionSession({
@@ -1304,7 +1680,7 @@ export class SpaceSyncService {
       }
     }
     await this.syncSpaceSafely(spaceId, baseUrl);
-    return true;
+    return { kind: 'prem', spaceId };
   }
 
   /**
@@ -1488,15 +1864,32 @@ export class SpaceSyncService {
     );
   }
 
+  /** Whether the orchestrator attached its Prem space on this machine. */
+  async hasMissionAttachment(orchestratorSessionId: string): Promise<boolean> {
+    return (
+      (await this.findMissionAttachment(
+        orchestratorSessionId,
+        orchestratorSessionId
+      )) !== undefined
+    );
+  }
+
   /** The session's attachment made for the mission `ownerSessionId` owns. */
   private async findMissionAttachment(
     sessionId: string,
     ownerSessionId: string
   ): Promise<SpaceAttachment | undefined> {
     const attached = await this.findAttachments(sessionId, { ownOnly: true });
-    return attached.find(
+    const found = attached.find(
       (attachment) => attachment.mission?.ownerSessionId === ownerSessionId
     );
+    if (
+      sessionId === ownerSessionId &&
+      this.storedMissionAttachment.has(sessionId)
+    ) {
+      this.storedMissionAttachment.set(sessionId, found !== undefined);
+    }
+    return found;
   }
 
   private async createMissionSpace(name: string): Promise<ContextSpace> {
@@ -1513,16 +1906,16 @@ export class SpaceSyncService {
   checkToolWrite(filePath: string): string | undefined {
     const location = this.locate(filePath);
     if (location === undefined) {
-      return 'The symlinks in this path could not be resolved, so it may point into a shared space copy and cannot be written.';
+      return 'The symlinks in this path could not be resolved, so it may point into a Shared File Space copy and cannot be written.';
     }
     if (location.kind === SpacesPathKind.Outside) return undefined;
     if (location.kind === SpacesPathKind.Doc) {
-      return `Shared space documents are a read-only copy. To change this document, run \`droid space doc edit ${location.spaceId} ${location.docPath} --old <text> --new <text>\`. For whole-body replacement, first read the document with \`droid space doc get ${location.spaceId} --path ${location.docPath}\`, prepare the replacement from that body, then run \`droid space doc write ${location.spaceId} ${location.docPath} --document-id <read-id> --expected-version <read-version> --file <file>\` with the id and version of that read. Without them, doc write only creates documents. The command updates this copy when the change is published.`;
+      return `Shared File Space documents are a read-only copy. To change this document, run \`droid space doc edit ${location.spaceId} ${location.docPath} --old <text> --new <text>\`. For whole-body replacement, first read the document with \`droid space doc get ${location.spaceId} --path ${location.docPath}\`, prepare the replacement from that body, then run \`droid space doc write ${location.spaceId} ${location.docPath} --document-id <read-id> --expected-version <read-version> --file <file>\` with the id and version of that read. Without them, doc write only creates documents. The command updates this copy when the change is published.`;
     }
     if (location.kind === SpacesPathKind.SessionTranscript) {
-      return 'Session transcripts in shared spaces are read-only. Read them, but do not modify them.';
+      return 'Session transcripts in the Shared File Space are read-only. Read them, but do not modify them.';
     }
-    return 'This path is managed by shared space sync and cannot be edited.';
+    return 'This path is managed by Shared File Space sync and cannot be edited.';
   }
 
   /**
@@ -1582,6 +1975,14 @@ export class SpaceSyncService {
             : FolderTranscript.None,
       };
     }
+    const localFolder = this.findLocalFolder(sessionId, tags);
+    if (localFolder) {
+      return {
+        kind: SharedFolderStateKind.Local,
+        ...localFolder,
+        droidSpace: this.enabled(),
+      };
+    }
     const refusal = this.missionRefused.get(sessionId);
     if (refusal) {
       const reason = folderOffReason(refusal.code);
@@ -1622,6 +2023,111 @@ export class SpaceSyncService {
   }
 
   /**
+   * Whether the session is a lead (an orchestrator, or a top-level session
+   * on its own tag) whose every agent runs on its
+   * machine: Airgap Mode runs agents nowhere else, or its shared folder is a
+   * directory there, or will be, because the
+   * organization's loaded settings keep off Prem a folder the orchestrator's
+   * first turn hasn't set up yet. That turn comes after a client shows the
+   * new workstream. Only for an orchestrator on this machine: another
+   * machine's folders, attachments and settings are not read here.
+   */
+  isOneMachineOrchestrator(
+    sessionId: string,
+    tags: readonly Pick<SessionTag, 'name' | 'metadata'>[] | undefined
+  ): boolean {
+    if (!isMissionV2Lead(getMissionV2SessionTagMetadata(tags))) {
+      return false;
+    }
+    if (isLocalOnlyDeployment()) return true;
+    if (this.findLocalFolder(sessionId, tags) !== undefined) return true;
+    // As `prepareMission` settles it: a Prem space stays put, and settings
+    // that haven't loaded settle nothing.
+    if (getMissionV2SpaceId(tags) || this.missionAttached.has(sessionId)) {
+      return false;
+    }
+    const settings = getSettingsService();
+    if (
+      !settings.isOrgPolicyAuthoritative() ||
+      isSharedFolderAllowed(settings.getLoadedOrgSharedFolderPolicy())
+    ) {
+      // A space attached while the policy allows Prem can outlive a tag that
+      // never recorded it, so the attachments are read again once it doesn't.
+      this.storedMissionAttachment.delete(sessionId);
+      return false;
+    }
+    return !this.mayHaveStoredMissionAttachment(sessionId);
+  }
+
+  /**
+   * Whether the orchestrator's own Mission attachment is on disk, read
+   * synchronously so a render can ask. An attachment from an earlier process
+   * outlives a tag that never recorded its space. True when the attachments
+   * cannot be read, so a Prem space is never ruled out on a guess.
+   */
+  private mayHaveStoredMissionAttachment(sessionId: string): boolean {
+    if (!isContextId(sessionId)) return false;
+    const known = this.storedMissionAttachment.get(sessionId);
+    if (known !== undefined) return known;
+    let stored: boolean;
+    try {
+      stored = fs
+        .readdirSync(this.root)
+        .filter(isContextId)
+        .some(
+          (spaceId) =>
+            readAttachmentSync(spaceId, sessionId, this.root)?.mission
+              ?.ownerSessionId === sessionId
+        );
+    } catch (error) {
+      stored = getErrorCode(error) !== 'ENOENT';
+      if (stored) {
+        logWarn('[SpaceSync] Failed to read stored Mission attachments', {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    this.storedMissionAttachment.set(sessionId, stored);
+    return stored;
+  }
+
+  /**
+   * The local folder of the session's workstream, or for a Task subagent, of
+   * the workstream session that spawned it. A workstream with a Prem space
+   * has none. Read on each request: the orchestrator's first turn may create
+   * the folder after a session's earlier requests.
+   */
+  private findLocalFolder(
+    sessionId: string,
+    tags: readonly Pick<SessionTag, 'name' | 'metadata'>[] | undefined
+  ): { orchestratorSessionId: string; path: string } | undefined {
+    const identity = getMissionV2SessionTagMetadata(tags);
+    const candidates = identity
+      ? [
+          {
+            orchestratorSessionId: identity.missionId,
+            spaceId: getMissionV2SpaceId(tags),
+          },
+        ]
+      : this.sessionLineage(sessionId)
+          .slice(1)
+          .map((orchestratorSessionId) => ({
+            orchestratorSessionId,
+            spaceId: undefined,
+          }));
+    for (const candidate of candidates) {
+      const folder = findWorkstreamLocalFolder(candidate);
+      if (folder !== undefined) {
+        return {
+          orchestratorSessionId: candidate.orchestratorSessionId,
+          path: folder,
+        };
+      }
+    }
+    return undefined;
+  }
+
+  /**
    * Whether the server has yet to say if it refuses a folder the
    * organization's settings, which carry Factory's ban too, turned off, and
    * why: no refresh of it started since the settings changed has finished.
@@ -1633,12 +2139,11 @@ export class SpaceSyncService {
    */
   private awaitsFolderRefusal(sessionId: string, spaceId: string): boolean {
     if (
-      isSharedFolderAllowed({
-        managedSettings: getSettingsService().getOrgSettings().general,
-      }) ||
+      mayKeepSharedFoldersOnPrem() ||
       (this.refreshedAt.get(`${spaceId}/${SpaceArea.Docs}`) ?? -1) >=
         this.folderPolicySince
     ) {
+      this.noticeHoldStarts.delete(sessionId);
       return false;
     }
     let start = this.noticeHoldStarts.get(sessionId);
@@ -1662,7 +2167,7 @@ export class SpaceSyncService {
     tags: readonly Pick<SessionTag, 'name' | 'metadata'>[] | undefined,
     previousKey: string | undefined
   ): SharedFolderNotice | undefined {
-    if (!this.enabled()) return undefined;
+    if (!this.foldersEnabled()) return undefined;
     const current = this.describeSharedFolder(sessionId, tags);
     if (
       current?.kind === SharedFolderStateKind.Available &&
@@ -1670,10 +2175,26 @@ export class SpaceSyncService {
     ) {
       return undefined;
     }
-    if (!current && !getMissionV2SessionTagMetadata(tags)) {
-      // Nothing to describe and no Mission that could attach later: keep no
-      // record, so sessions that never attach do not pile up in a daemon.
+    if (
+      !current &&
+      !getMissionV2SessionTagMetadata(tags) &&
+      !this.attachedBySession.get(sessionId)?.attached.length
+    ) {
+      // Nothing to describe, nothing to poll, and no Mission that could
+      // attach later: keep no record, so sessions that never attach do not
+      // pile up in a daemon. A session using a space the user attached keeps
+      // its record, from which the poll learns the ancestors it inherited
+      // that space from; the end of its last turn in progress drops it.
       this.attachedBySession.delete(sessionId);
+    }
+    // A top-level session's prompt says nothing about shared folders, and it
+    // has no shell to change one, so the notice would describe a workstream
+    // folder it can't use; its agents get the notice in their own sessions.
+    if (
+      getMissionV2SessionTagMetadata(tags)?.kind ===
+      MissionV2SessionKind.TopLevel
+    ) {
+      return undefined;
     }
     return planSharedFolderNotice({
       current,

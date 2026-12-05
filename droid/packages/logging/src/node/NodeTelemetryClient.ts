@@ -6,7 +6,6 @@ import * as path from 'path';
 import { fetch } from '@factory/droid-core/api/fetch';
 import { getFactoryTelemetryIngestBaseUrl } from '@factory/utils/environment';
 
-import { rotateLogFileIfNeeded } from './logRotation';
 import { LogLevel, TelemetryEventType } from '../enums';
 import { MetaError } from '../errors';
 import { LogMetadata, LogOptions } from '../metadata/types';
@@ -19,6 +18,7 @@ import {
   TelemetryClientConfig,
 } from '../types';
 import { getTelemetryCorrelationTags, normalizedMetadata } from '../utils';
+import { rotateLogFileIfNeeded } from './logRotation';
 
 /** Where web telemetry events are posted, as one `{ events }` JSON body. */
 export function getTelemetryIngestUrl(): string {
@@ -57,7 +57,15 @@ export abstract class NodeTelemetryClient {
 
   protected readonly MAX_EVENTS_PER_FLUSH: number = 1000;
 
-  private readonly MAX_WEB_EVENTS: number = 5000;
+  /**
+   * Cap on each queue of events held while its sink is unreachable or
+   * failing, oldest dropped first: the web queue while exports fail, and the
+   * disk queue while writes to the log file fail (a full disk fails every one).
+   */
+  private readonly MAX_QUEUED_EVENTS: number = 5000;
+
+  /** Disk events dropped at the cap and not yet reported in the log file. */
+  private droppedDiskEvents: number = 0;
 
   private readonly MAX_EVENT_AGE_MS: number = 5 * 60 * 1000; // 5 minutes
 
@@ -152,8 +160,8 @@ export abstract class NodeTelemetryClient {
   }
 
   /**
-   * Hands every later web export's body to `sink` instead of sending it
-   * to {@link getTelemetryIngestUrl}: an exiting process passes its queue to
+   * Hands every later web export's body to `sink` instead of posting it to
+   * the configured web ingest URL: an exiting process passes its queue to
    * a process that outlives it rather than wait on the network. From then on
    * every flush completes before it returns, since an exiting process cannot
    * count on its event loop coming around again.
@@ -245,8 +253,28 @@ export abstract class NodeTelemetryClient {
     return `[${timestamp}] ${level.toUpperCase()}: ${message}${contextStr}`;
   }
 
-  private static formatDiskBatch(batch: readonly DiskEvent[]): string {
-    return `${batch.map((event) => NodeTelemetryClient.formatDiskEvent(event)).join('\n')}\n`;
+  /**
+   * The log file text for `batch`, led by a notice of the `dropped` events
+   * that never reached the file.
+   */
+  private static formatDiskBatch(
+    batch: readonly DiskEvent[],
+    dropped: number
+  ): string {
+    const events: readonly DiskEvent[] =
+      dropped > 0
+        ? [
+            {
+              level: LogLevel.WARN,
+              message:
+                'Dropped log events while the log file could not be written',
+              context: { count: dropped },
+              timestamp: new Date().toISOString(),
+            },
+            ...batch,
+          ]
+        : batch;
+    return `${events.map((event) => NodeTelemetryClient.formatDiskEvent(event)).join('\n')}\n`;
   }
 
   /**
@@ -299,10 +327,10 @@ export abstract class NodeTelemetryClient {
     // Only add to web events if web telemetry is not skipped
     if (!skipWebTelemetry) {
       // Cap queue size by dropping oldest events
-      if (this.webEvents.length >= this.MAX_WEB_EVENTS) {
+      if (this.webEvents.length >= this.MAX_QUEUED_EVENTS) {
         this.webEvents.splice(
           0,
-          this.webEvents.length - this.MAX_WEB_EVENTS + 1
+          this.webEvents.length - this.MAX_QUEUED_EVENTS + 1
         );
       }
 
@@ -410,6 +438,7 @@ export abstract class NodeTelemetryClient {
     // Detach the batch before awaiting so events logged during the write stay
     // queued for the next flush instead of being cleared with this batch.
     const batch = this.diskEvents;
+    const dropped = this.droppedDiskEvents;
     this.diskEvents = [];
     this.pendingDiskBatch = batch;
 
@@ -422,24 +451,38 @@ export abstract class NodeTelemetryClient {
 
       await this.appendToFile(
         this.logFilePath,
-        NodeTelemetryClient.formatDiskBatch(batch)
+        NodeTelemetryClient.formatDiskBatch(batch, dropped)
       );
+      // A synchronous write that took the batch over reported the drops too.
+      if (this.pendingDiskBatch === batch) this.droppedDiskEvents -= dropped;
     } catch (error) {
       NodeTelemetryClient.warnDiskFlushFailed(error);
       // A synchronous write that took the batch over already wrote it.
       if (this.pendingDiskBatch === batch) {
-        this.diskEvents = batch.concat(this.diskEvents);
+        this.requeueDiskEvents(batch);
       }
     } finally {
       if (this.pendingDiskBatch === batch) this.pendingDiskBatch = [];
     }
   }
 
+  private requeueDiskEvents(batch: readonly DiskEvent[]): void {
+    const events = batch.concat(this.diskEvents);
+    const excess = events.length - this.MAX_QUEUED_EVENTS;
+    if (excess > 0) {
+      events.splice(0, excess);
+      this.droppedDiskEvents += excess;
+    }
+    this.diskEvents = events;
+  }
+
   /**
    * Writes every disk event not yet on disk before returning, a pending
    * asynchronous write's batch included: should that write still land, its
    * lines appear twice rather than never. Rotation waits for the next
-   * asynchronous write, so the write is a single append.
+   * asynchronous write, so the write is a single append. A failed write
+   * requeues its batch like an asynchronous one, so pending drops always
+   * lead a queued batch and a later write reports them.
    */
   private writeDiskEventsSync(): void {
     if (!this.logFilePath) return;
@@ -447,14 +490,17 @@ export abstract class NodeTelemetryClient {
     this.pendingDiskBatch = [];
     this.diskEvents = [];
     if (batch.length === 0) return;
+    const dropped = this.droppedDiskEvents;
     try {
       mkdirSync(path.dirname(this.logFilePath), { recursive: true });
       appendFileSync(
         this.logFilePath,
-        NodeTelemetryClient.formatDiskBatch(batch)
+        NodeTelemetryClient.formatDiskBatch(batch, dropped)
       );
+      this.droppedDiskEvents -= dropped;
     } catch (error) {
       NodeTelemetryClient.warnDiskFlushFailed(error);
+      this.requeueDiskEvents(batch);
     }
   }
 
@@ -535,7 +581,8 @@ export abstract class NodeTelemetryClient {
         }
       }
 
-      const response = await fetch(getTelemetryIngestUrl(), {
+      const url = (this.config.getWebIngestUrl ?? getTelemetryIngestUrl)();
+      const response = await fetch(url, {
         method: 'POST',
         headers,
         body: JSON.stringify({ events: eventsToSend }),

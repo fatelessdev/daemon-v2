@@ -1,20 +1,28 @@
 import { v4 as uuidv4 } from 'uuid';
 
-import { Metric, Metrics, OtelTracing, SpanAttribute } from './deps';
+import { getComputerConnectRetryBucket } from './computer-connect-intent';
+import { SUPERSEDED_FAILURE_REASON } from './constants';
+import { logWarn, OtelTracing } from './deps';
 import {
+  Metric,
+  SpanAttribute,
   ComputerConnectAttemptTrigger,
   ComputerConnectStartType,
 } from './enums';
 import {
   ComputeLimitExceededError,
+  ConnectAttemptSupersededError,
   RelayConnectionError,
   RequestTimeoutError,
 } from './errors';
+import { Metrics } from './metrics';
 import { ConnectionFailureReason } from './session/enums';
 import { ConnectionFailureError } from './session/errors';
 
-import type { Attributes, ClientUiSurface, MetricLabels } from './deps';
 import type {
+  Attributes,
+  ComputerConnectDialOutcome,
+  MetricLabels,
   ComputerConnectAttemptContext,
   ComputerConnectSliOptions,
   ComputerConnectSliRunContext,
@@ -48,22 +56,55 @@ function getMetricLabels({
     surface: options.surface,
     ...(options.provider && { providerType: options.provider }),
     ...(options.audience && { audience: options.audience }),
+    ...(options.computerId && { computerId: options.computerId }),
+    ...(options.deploymentId && { deploymentId: options.deploymentId }),
     attemptTrigger,
     ...(outcome && { outcome }),
     ...(failureReason && { failureReason }),
     ...(startType && { startType }),
+    ...(options.connectIntent && {
+      retryBucket: getComputerConnectRetryBucket(
+        options.connectIntent.retryCount
+      ),
+    }),
+  };
+}
+
+/**
+ * Computer identity keys for client spans: the one builder the connect,
+ * ensure-running and SLI sites share, so required keys cannot drift. Writes
+ * the deprecated `factory.machine.provider` alias alongside the canonical key.
+ */
+export function getComputerSpanIdentity({
+  computerId,
+  provider,
+  deploymentId,
+}: Pick<
+  ComputerConnectSliOptions,
+  'computerId' | 'provider' | 'deploymentId'
+>): Record<string, string> {
+  return {
+    ...(computerId && { [SpanAttribute.FACTORY_COMPUTER_ID]: computerId }),
+    ...(provider && {
+      [SpanAttribute.FACTORY_COMPUTER_PROVIDER]: provider,
+      [SpanAttribute.FACTORY_MACHINE_PROVIDER]: provider,
+    }),
+    ...(deploymentId && {
+      [SpanAttribute.FACTORY_COMPUTE_DEPLOYMENT_ID]: deploymentId,
+    }),
   };
 }
 
 function getTraceAttributes(
   context: ComputerConnectAttemptContext,
-  surface: ClientUiSurface,
+  options: ComputerConnectSliOptions,
   outcome?: ConnectOutcome,
   failureReason?: string,
   startType?: ComputerConnectStartType
 ): Record<string, string> {
   return {
-    [SpanAttribute.FACTORY_CLIENT_SURFACE]: surface,
+    [SpanAttribute.FACTORY_CLIENT_SURFACE]: options.surface,
+    ...getComputerSpanIdentity(options),
     [SpanAttribute.FACTORY_COMPUTER_CONNECT_ATTEMPT_ID]:
       context.connectAttemptId,
     [SpanAttribute.FACTORY_COMPUTER_CONNECT_ATTEMPT_TRIGGER]:
@@ -151,12 +192,20 @@ export async function recordComputerConnectSli<T>(
   const startedAtMs = Date.now();
   let startType: ComputerConnectStartType | undefined;
   let timeToReadyRecorded = false;
+  const reportDialOutcome = (outcome: ComputerConnectDialOutcome) => {
+    try {
+      options.connectIntent?.reportDialOutcome?.(outcome);
+    } catch (error) {
+      logWarn('[Daemon] Connect intent dial report failed', { cause: error });
+    }
+  };
 
   const context: ComputerConnectSliRunContext = {
     connectAttemptId: uuidv4(),
     connectAttemptTrigger: attemptTrigger,
     setStartType: (nextStartType) => {
       startType = nextStartType;
+      reportDialOutcome({ startType: nextStartType });
     },
     markReady: () => {
       if (timeToReadyRecorded) {
@@ -176,7 +225,16 @@ export async function recordComputerConnectSli<T>(
     },
   };
 
-  stampSpanAttributes(getTraceAttributes(context, options.surface));
+  stampSpanAttributes({
+    ...getTraceAttributes(context, options),
+    ...(options.connectIntent && {
+      [SpanAttribute.FACTORY_COMPUTER_CONNECT_INTENT_ID]:
+        options.connectIntent.connectIntentId,
+      [SpanAttribute.FACTORY_COMPUTER_CONNECT_RETRY_COUNT]:
+        options.connectIntent.retryCount,
+    }),
+  });
+  reportDialOutcome({ traceContext });
 
   const recordOutcome = (outcome: ConnectOutcome, failureReason?: string) => {
     const durationMs = Math.min(
@@ -191,13 +249,7 @@ export async function recordComputerConnectSli<T>(
       startType,
     });
     stampSpanAttributes(
-      getTraceAttributes(
-        context,
-        options.surface,
-        outcome,
-        failureReason,
-        startType
-      )
+      getTraceAttributes(context, options, outcome, failureReason, startType)
     );
     Metrics.addToCounter(
       Metric.FACTORY_APP_COMPUTER_CONNECT_SLI_ATTEMPT_COUNT,
@@ -211,6 +263,10 @@ export async function recordComputerConnectSli<T>(
       labels,
       { traceContext }
     );
+    reportDialOutcome({
+      ...(startType && { startType }),
+      ...(failureReason && { failureReason }),
+    });
   };
 
   try {
@@ -227,7 +283,14 @@ export async function recordComputerConnectSli<T>(
     recordOutcome('success');
     return result;
   } catch (error) {
-    recordOutcome('failure', getComputerConnectFailureReason(error));
+    // The replaced setup fails with whatever the abort surfaced as, so the
+    // abort reason is the only reliable signal that it was superseded.
+    recordOutcome(
+      'failure',
+      options.signal?.reason instanceof ConnectAttemptSupersededError
+        ? SUPERSEDED_FAILURE_REASON
+        : getComputerConnectFailureReason(error)
+    );
     throw error;
   }
 }

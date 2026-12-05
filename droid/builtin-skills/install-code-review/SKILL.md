@@ -20,7 +20,7 @@ You are setting up Factory Droid for automated code review.
 4. **NEVER escape `${{ ... }}`** in workflow YAML. Write expressions literally (`${{ secrets.FACTORY_API_KEY }}`); never `\${{ ... }}`. To avoid shell expansion, use the base64 heredoc in Step 8 — do not add backslashes.
 5. **Run all prerequisite checks in parallel** where possible (Step 1).
 6. **Use the exact commands** listed below. Do not improvise alternative commands.
-7. **Use AskUser** for every question. Do not ask questions in plain text.
+7. **Use AskUser** for every question. Do not ask questions in plain text. Each ask below gives the header, the question, what the context must tell the user, and the options; write each option's description from the meaning given, or from its label when that says enough. When the options are names from a command's output, show the complete list in a message before the call, offer at most four as options, and keep the context short (within the 500-character limit) noting that the user can type any other listed name. A question cannot offer a single option, so when the output holds one name, ask whether to use it, with the options **Yes, use it** and **No, a different one**; the user types any other name as their own answer, and if they pick No without one, ask again and say in the question that they need to type the name. Some surfaces that answer AskUser show the question and its options but not the context, so anything the user must read to choose (what will change, a warning, a trade-off, a missing permission) is written as text before the call; the context may repeat it but never holds it alone. Do not start a step that depends on an answer until the answer arrives.
 8. **Confirm before executing** any action that creates, modifies, or deletes resources.
 9. **Track progress** for multi-repo operations. Show which repo is being processed.
 
@@ -53,20 +53,9 @@ git remote get-url origin 2>/dev/null | python3 -c "import sys,re; u=sys.stdin.r
 - Any other host is self-hosted. These URL shapes are hints, not proof, so confirm them with the second AskUser question below:
   - A path that starts with `/scm/` (`https://{host}/scm/{project}/{repo}.git`), or SSH on port 7999 (`ssh://git@{host}:7999/{project}/{repo}.git`), suggests **Bitbucket Data Center**.
   - A path that contains `/_git/` (`https://{host}/{collection}/{project}/_git/{repo}`) suggests **Azure DevOps Server**.
-- If there is no remote, or the host is self-hosted, use AskUser. Put the detected hint first in the option list, and ask the second question only when the answer to the first is Bitbucket or Azure DevOps and the hosting variant is not already known from a `bitbucket.org` or Azure DevOps Services host:
-  ```text
-  1. [question] Which platform are you using?
-  [topic] Platform
-  [option] GitHub
-  [option] GitLab
-  [option] Bitbucket
-  [option] Azure DevOps
-
-  2. [question] Is it the cloud service or a self-hosted server?
-  [topic] Hosting
-  [option] Cloud (bitbucket.org or dev.azure.com)
-  [option] Self-hosted (Bitbucket Data Center or Azure DevOps Server)
-  ```
+- If there is no remote, or the host is self-hosted, use AskUser. Put the detected hint first in the option list, and ask the second question only when the answer to the first is Bitbucket or Azure DevOps and the hosting variant is not already known from a `bitbucket.org` or Azure DevOps Services host. Each context says what the remote showed, or that there is none:
+  1. Header `Platform`: "Which platform are you using?" Options: **GitHub**; **GitLab**; **Bitbucket**; **Azure DevOps**.
+  2. Header `Hosting`: "Is it the cloud service or a self-hosted server?" Options: **Cloud** (bitbucket.org or dev.azure.com); **Self-hosted** (Bitbucket Data Center or Azure DevOps Server).
 
 Once the platform is determined, follow ONLY the steps for that platform. Do not mix steps from different platforms.
 
@@ -96,14 +85,7 @@ Only proceed when ALL four pass.
 
 ### Step 2 (GitHub): Determine Scope
 
-Use AskUser:
-
-```text
-1. [question] What scope do you want to set up Droid for?
-[topic] Scope
-[option] Single repository
-[option] Multiple repositories (org-wide)
-```
+Use AskUser, header `Scope`: "What scope do you want to set up Droid for?" Context: the repository found in Step 0, or that there is none. Options: **Single repository**; **Multiple repositories (org-wide)**.
 
 - If **Single repository**: from the repository located in Step 0, run `git remote get-url origin 2>/dev/null` to detect `owner/repo`. If found, confirm with user. If not found, use AskUser to ask for `owner/repo`. Then go to Step 4.
 - If **Multiple repositories**: go to Step 3.
@@ -149,55 +131,22 @@ Run: `gh secret list --org {org} 2>/dev/null | grep FACTORY_API_KEY`
 
 Run: `gh repo list {org} --limit 1000 --json name,isArchived,isFork --jq '.[] | "\(.name) | archived:\(.isArchived) | fork:\(.isFork)"'`
 
-Use AskUser:
-
-```text
-1. [question] Which repos should Droid be enabled on?
-[topic] Repo-selection
-[option] All repos
-[option] Filter by pattern
-[option] Let me select manually
-```
+Use AskUser, header `Repos`: "Which repos should Droid be enabled on?" Context: how many repos the org has. Options: **All repos**; **Filter by pattern**; **Let me select manually**.
 
 Do not ask about archived repos. They are read-only, so Direct commit and Open PRs skip them and list them as skipped in the summary. Required workflows keeps them in the selection: no one can open a PR on an archived repo, and if one is unarchived later, it is reviewed automatically.
 
-If "All repos" or "Filter by pattern" matched any forks, use AskUser:
-
-```text
-1. [question] Found Y forked repos. These are usually copies of other projects. Include them in Droid review?
-[topic] Forks
-[option] Yes, include forks
-[option] No, exclude forks
-```
+If "All repos" or "Filter by pattern" matched any forks, use AskUser, header `Forks`: "Include the Y forked repos in Droid review?" Context: forks are usually copies of other projects. Options: **Yes, include forks**; **No, exclude forks**.
 
 Then check which repos already have Droid workflows. For each selected repo run:
 `gh api /repos/{org}/{repo}/contents/.github/workflows/ --jq '.[].name' 2>/dev/null`
 
-Count repos that already have `droid.yml` or `droid-review.yml`. If any exist, use AskUser:
-
-```text
-1. [question] X repos already have Droid workflow files. What do you want to do?
-[topic] Existing-workflows
-[option] Skip repos that already have workflows
-[option] Overwrite existing workflow files
-```
+Count repos that already have `droid.yml` or `droid-review.yml`. If any exist, use AskUser, header `Existing`: "X repos already have Droid workflow files. What do you want to do?" Context: which repos. Options: **Skip repos that already have workflows**; **Overwrite existing workflow files**.
 
 ### Step 4 (GitHub): Check Permissions (single-repo only)
 
 Run: `gh api /repos/{owner}/{repo} --jq '.permissions.admin'`
 
-If result is `false`, tell the user:
-
-> "You don't have admin permissions on this repository. You can still proceed, but you may need a repository admin to approve the GitHub App installation, add the FACTORY_API_KEY secret, and merge the workflow PR."
-
-Use AskUser:
-
-```text
-1. [question] Continue without admin permissions?
-[topic] Permissions
-[option] Yes, continue anyway
-[option] No, cancel
-```
+If result is `false`, use AskUser, header `Permissions`: "Continue without admin permissions?" Context: "You don't have admin permissions on this repository. You can still proceed, but you may need a repository admin to approve the GitHub App installation, add the FACTORY_API_KEY secret, and merge the workflow PR." Options: **Yes, continue anyway**; **No, cancel**.
 
 ### Step 5 (GitHub): GitHub App Installation (single-repo only)
 
@@ -213,29 +162,12 @@ Wait for user to confirm. Re-run the check. Repeat if still not installed.
 
 ### Step 6 (GitHub): Workflow Selection
 
-Use AskUser with exactly these questions:
+Use AskUser with exactly these questions, in one call. Each context says what the setting does:
 
-```text
-1. [question] Enable @droid tag responses? (Responds to @droid mentions in issues and PR comments)
-[topic] Tag-responses
-[option] Yes
-[option] No
-
-2. [question] Enable automatic code review on new PRs?
-[topic] Auto-review
-[option] Yes
-[option] No
-
-3. [question] Enable automatic security review on new PRs?
-[topic] Security-review
-[option] Yes (recommended)
-[option] No
-
-4. [question] Review depth for automatic reviews?
-[topic] Review-depth
-[option] deep (thorough)
-[option] shallow (fast, cost-effective)
-```
+1. Header `Tag replies`: "Enable @droid tag responses?" Context: Droid then responds to @droid mentions in issues and PR comments. Options: **Yes**; **No**.
+2. Header `Auto-review`: "Enable automatic code review on new PRs?" Options: **Yes**; **No**.
+3. Header `Security`: "Enable automatic security review on new PRs?" Options: **Yes (recommended)**; **No**.
+4. Header `Review-depth`: "Review depth for automatic reviews?" Options: **deep** (thorough); **shallow** (fast, cost-effective).
 
 At least one of tag responses or auto review must be enabled. If user disabled both, tell them: "At least one workflow must be enabled. Please enable tag responses or automatic review."
 
@@ -243,20 +175,12 @@ At least one of tag responses or auto review must be enabled. If user disabled b
 
 First, check the org plan: `gh api /orgs/{org} --jq '.plan.name'`
 
-If plan is `team` or `enterprise`, first tell the user the trade-offs in one short message:
+Then use AskUser, header `Strategy`: "How should Droid be added to these repos?" If plan is `free`, offer only Options A and B, without a recommendation. If plan is `team` or `enterprise`, offer all three, and the context gives these trade-offs:
 
 - **Required workflows (recommended):** set up once in a central repo, and one file change updates every repo. If the user chose "All repos", new repos are covered automatically. Every PR into a default branch must pass the Droid review before it can merge. `@droid` mentions still need `droid.yml` in each repo.
 - **Open PRs or Direct commit:** adds workflow files to each repo. Reviews do not block merges. New repos and later workflow changes need another run.
 
-Then use AskUser. If plan is `free`, show only Options A and B, without a recommendation. If plan is `team` or `enterprise`, show all three:
-
-```text
-1. [question] How should Droid be added to these repos?
-[topic] Strategy
-[option] Required workflows (recommended: set up once for all repos; PRs must pass the review to merge)
-[option] Open PRs (opens a PR in each repo to add the workflow files)
-[option] Direct commit (commits the workflow files to each repo's default branch)
-```
+Options: **Required workflows (recommended)** (set up once for all repos; PRs must pass the review to merge); **Open PRs** (opens a PR in each repo to add the workflow files); **Direct commit** (commits the workflow files to each repo's default branch).
 
 If plan is `free` and user asks about required workflows, tell them:
 
@@ -264,14 +188,7 @@ If plan is `free` and user asks about required workflows, tell them:
 
 ### Step 8 (GitHub): Execute
 
-Before executing, use AskUser to confirm:
-
-```text
-1. [question] Ready to proceed? Here is what will happen: [describe exactly what will be created/modified, how many repos, which strategy]
-[topic] Confirm
-[option] Yes, go ahead
-[option] No, cancel
-```
+Before executing, tell the user exactly what will be created or modified, in how many repos, with which strategy. Then use AskUser, header `Confirm`: "Ready to proceed with these changes?" Options: **Yes, go ahead**; **No, cancel**.
 
 **CRITICAL: encode workflow content with this pattern only.** `echo|base64`, `printf|base64`, and embedding YAML in double-quoted shell strings can corrupt `${{ ... }}`. Use a single-quoted Python heredoc with a raw string:
 
@@ -319,12 +236,7 @@ For each selected repo:
 Include these consequences in the confirmation from "Step 8 (GitHub): Execute": every PR into a default branch must wait for the Droid review to pass, and a failed review blocks the merge. On public repos, PRs from forks get no secrets, so the review cannot run and those PRs cannot merge. A ruleset only runs pull request workflows, so if @droid tag responses are enabled, `droid.yml` still has to be added to each repo with Option A or B. Setup ends by opening and then closing a test PR in one repo to confirm a review posts.
 
 1. Run: `gh api /orgs/{org} --jq '.plan.name'` — if `free`, stop and tell user this requires Team/Enterprise.
-2. Use AskUser to ask for central repo name:
-   ```text
-   1. [question] Name for the central workflows repo?
-   [topic] Repo-name
-   [option] droid-workflows
-   ```
+2. Use AskUser, header `Repo-name`: "Name for the central workflows repo?" Options: **droid-workflows (Recommended)**; **Another name** (type it).
 3. Check if repo exists: `gh api /repos/{org}/{repo_name} --jq '.name' 2>/dev/null`
 4. Pick the central repo's visibility. A workflow repo can only serve repos at its own visibility or narrower: private serves private repos, internal serves internal and private repos, and public serves every repo. The workflow file holds no secrets.
    - Find public and internal repos in the selection: `gh repo list {org} --limit 1000 --visibility public --json name --jq '.[].name'`, then the same with `--visibility internal`.
@@ -340,13 +252,7 @@ Include these consequences in the confirmation from "Step 8 (GitHub): Execute": 
    `gh api /repos/{org}/{repo_name}/contents/.github/workflows/droid-review-required.yml -X PUT -f message="feat: Add droid-review-required.yml workflow" -f content="$B64"`
 9. Get repo ID: `gh api /repos/{org}/{repo_name} --jq '.id'`
 10. Get the commit SHA that contains the workflow: `gh api /repos/{org}/{repo_name}/git/refs/heads/{default_branch} --jq '.object.sha'`
-11. Ask about exclusions. If any selected repo is public, first tell the user that PRs from forks cannot pass this check there, and recommend excluding public repos that take outside contributions. Use AskUser:
-    ```text
-    1. [question] Exclude any repos from the required workflow?
-    [topic] Exclusions
-    [option] No exclusions
-    [option] Exclude specific repos
-    ```
+11. Use AskUser, header `Exclusions`: "Exclude any repos from the required workflow?" If any selected repo is public, the context says that PRs from forks cannot pass this check there, and recommends excluding public repos that take outside contributions. Options: **No exclusions**; **Exclude specific repos**.
     If excluding, ask for repo names/patterns.
 12. Create the org ruleset:
     ```text
@@ -420,15 +326,7 @@ Display a results table:
 | Skipped    | Z     | already configured (user chose to skip), or archived |
 | Failed     | W     | repo names + error reasons                           |
 
-If any repos failed, use AskUser:
-
-```text
-1. [question] {W} repos failed. Retry with a different strategy?
-[topic] Retry
-[option] Retry failed repos with direct commit
-[option] Retry failed repos with PRs
-[option] Skip, I'll handle them manually
-```
+If any repos failed, use AskUser, header `Retry`: "{W} repos failed. Retry with a different strategy?" Context: which repos failed, and why. Options: **Retry failed repos with direct commit**; **Retry failed repos with PRs**; **Skip, I'll handle them manually**.
 
 If FACTORY_API_KEY was not verified (single-repo flow skips the org secret check), remind:
 
@@ -460,6 +358,7 @@ jobs:
   droid-review:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
@@ -514,6 +413,7 @@ jobs:
       (github.event_name == 'issues' && (contains(github.event.issue.body, '@droid') || contains(github.event.issue.title, '@droid'))) ||
       (github.event_name == 'pull_request' && (contains(github.event.pull_request.body, '@droid') || contains(github.event.pull_request.title, '@droid')))
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
       pull-requests: write
@@ -550,6 +450,7 @@ jobs:
   droid-review:
     if: github.event.pull_request.draft == false
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
@@ -569,6 +470,8 @@ jobs:
           automatic_security_review: true
           allowed_bots: factory-droid
 ```
+
+Keep `timeout-minutes: 60` in every template so a hung review fails after an hour instead of running until GitHub's 6-hour job limit.
 
 Then apply the user choices from Step 6 under `with:`:
 
@@ -608,14 +511,7 @@ Only proceed when ALL pass.
 
 ### Step 2 (GitLab): Determine Scope
 
-Use AskUser:
-
-```text
-1. [question] What scope do you want to set up Droid for?
-[topic] Scope
-[option] Single project
-[option] Multiple projects (group-wide)
-```
+Use AskUser, header `Scope`: "What scope do you want to set up Droid for?" Context: the project found in Step 0, or that there is none. Options: **Single project**; **Multiple projects (group-wide)**.
 
 - If **Single project**: from the repository located in Step 0, run `git remote get-url origin 2>/dev/null` to detect the project path. Parse the GitLab project path (e.g., `group/project`). Confirm with user. Then go to Step 4 (GitLab).
 - If **Multiple projects**: go to Step 3 (GitLab).
@@ -666,15 +562,7 @@ Both must be set as **masked, non-protected** CI/CD variables at a level that al
 >
 > Ask the user about their contributor model before settling on group-wide non-protected. If they don't know, default to **per-project Project Access Tokens** and surface the trade-off explicitly in Step 8.
 
-GitLab CI/CD variables can be set at multiple levels in the hierarchy (top-level group, subgroup, or project). Ask the user where they want to set them:
-
-```text
-1. [question] Where should the FACTORY_API_KEY and GITLAB_TOKEN CI/CD variables be set? Setting them at a higher level means all descendant projects inherit them automatically.
-[topic] Variable-Scope
-[option] Top-level group (all projects in the group inherit it)
-[option] A specific subgroup (only projects in that subgroup inherit it)
-[option] Per-project (I'll set it on each project individually)
-```
+GitLab CI/CD variables can be set at multiple levels in the hierarchy (top-level group, subgroup, or project). Use AskUser, header `Variables`: "Where should the FACTORY_API_KEY and GITLAB_TOKEN CI/CD variables be set?" Context: setting them at a higher level means all descendant projects inherit them automatically. Options: **Top-level group** (all projects in the group inherit them); **A specific subgroup** (only projects in that subgroup inherit them); **Per-project** (I'll set them on each project individually).
 
 Then check whether each variable already exists at the chosen level. Run BOTH checks (in parallel where possible):
 
@@ -719,29 +607,14 @@ For each missing variable, tell the user how to set it:
 Run:
 `glab api groups/{group_url_encoded}/projects -X GET -f include_subgroups=true -f per_page=100 | python3 -c "import sys,json; [print(f\"{p['path_with_namespace']} | archived:{p['archived']}\") for p in json.load(sys.stdin)]"`
 
-Use AskUser:
-
-```text
-1. [question] Which projects should Droid be enabled on?
-[topic] Project-selection
-[option] All projects
-[option] Filter by pattern
-[option] Let me select manually
-```
+Use AskUser, header `Projects`: "Which projects should Droid be enabled on?" Context: how many projects the group has. Options: **All projects**; **Filter by pattern**; **Let me select manually**.
 
 Count archived projects. If any, use AskUser to confirm exclusion.
 
 Then check which projects already have a `.gitlab-ci.yml` with droid jobs. For each selected project, URL-encode the project path and run:
 `glab api "projects/{project_url_encoded}/repository/files/.gitlab-ci.yml/raw?ref={default_branch}" 2>&1`
 
-If the response contains "droid", the project already has droid config. Count these and if any, use AskUser:
-
-```text
-1. [question] X projects already have Droid CI configuration. What do you want to do?
-[topic] Existing-config
-[option] Skip projects that already have Droid config
-[option] Overwrite existing configuration
-```
+If the response contains "droid", the project already has droid config. Count these and if any, use AskUser, header `Existing`: "X projects already have Droid CI configuration. What do you want to do?" Context: which projects. Options: **Skip projects that already have Droid config**; **Overwrite existing configuration**.
 
 ### Step 4 (GitLab): Check Permissions (single-project only)
 
@@ -755,24 +628,11 @@ Use AskUser to confirm continuing.
 
 ### Step 5 (GitLab): Pipeline Configuration Selection
 
-Use AskUser:
+Use AskUser with these questions, in one call. Each context says what the setting does:
 
-```text
-1. [question] Enable automatic code review on merge requests?
-[topic] Auto-review
-[option] Yes
-[option] No
-
-2. [question] Enable automatic security review on merge requests?
-[topic] Security-review
-[option] Yes (recommended)
-[option] No
-
-3. [question] Review depth for automatic reviews?
-[topic] Review-depth
-[option] deep (thorough)
-[option] shallow (fast, cost-effective)
-```
+1. Header `Auto-review`: "Enable automatic code review on merge requests?" Options: **Yes**; **No**.
+2. Header `Security`: "Enable automatic security review on merge requests?" Options: **Yes (recommended)**; **No**.
+3. Header `Review-depth`: "Review depth for automatic reviews?" Options: **deep** (thorough); **shallow** (fast, cost-effective).
 
 At least auto review must be enabled.
 
@@ -784,24 +644,7 @@ First, check if the group has Ultimate tier by testing the security policies API
 - If 404: group is on Free/Premium tier. Only show Options A and B.
 - If 200 or other response: Ultimate tier. Show all three options.
 
-Use AskUser. If Free/Premium, show only Options A and B:
-
-```text
-1. [question] How should the CI configuration be added to these projects?
-[topic] Strategy
-[option] Direct commit (fastest, commits to each project's default branch)
-[option] Open merge requests (safest, opens an MR in each project for review)
-```
-
-If Ultimate tier, show all three:
-
-```text
-1. [question] How should the CI configuration be added to these projects?
-[topic] Strategy
-[option] Direct commit (fastest, commits to each project's default branch)
-[option] Open merge requests (safest, opens an MR in each project for review)
-[option] Pipeline Execution Policy (zero per-project files, enforced centrally — requires Ultimate)
-```
+Use AskUser, header `Strategy`: "How should the CI configuration be added to these projects?" Context: what each option does. Options: **Direct commit** (fastest, commits to each project's default branch); **Open merge requests** (safest, opens an MR in each project for review); on Ultimate only, also **Pipeline Execution Policy** (zero per-project files, enforced centrally).
 
 If Free/Premium and user asks about Pipeline Execution Policies, tell them:
 
@@ -886,12 +729,7 @@ This creates a centralized policy that injects droid review jobs into ALL projec
 
 3. **Create or identify the security policy project**:
 
-   - If no security policy project exists, use AskUser to ask for a project name:
-     ```text
-     1. [question] Name for the security policy project that will hold the Droid review policy?
-     [topic] Policy-project
-     [option] droid-security-policies
-     ```
+   - If no security policy project exists, use AskUser, header `Policy`: "Name for the security policy project that will hold the Droid review policy?" Options: **droid-security-policies (Recommended)**; **Another name** (type it).
    - Create the project: `glab api "groups/{group_url_encoded}/projects" -X POST -f "name={name}" -f visibility=private -f "description=Security policy project for Factory Droid review enforcement" -f auto_init=true`
    - Get the new project ID from the response.
    - Link it as the security policy project via GraphQL: `glab api graphql -f query='mutation { securityPolicyProjectAssign(input: { fullPath: "{group_path}" securityPolicyProjectId: "gid://gitlab/Project/{project_id}" }) { errors } }'`
@@ -909,6 +747,9 @@ This creates a centralized policy that injects droid review jobs into ALL projec
          stage: '.pipeline-policy-pre'
          automatic_security_review: '{automatic_security_review}' # "true" or "false"
          review_depth: '{review_depth}' # "deep" or "shallow"
+
+   droid-review:
+     timeout: 60m
    ```
 
    Notes:
@@ -999,6 +840,9 @@ include:
       droid_action_ref: main
       automatic_security_review: '{automatic_security_review}' # "true" or "false"
       review_depth: '{review_depth}' # "deep" or "shallow"
+
+droid-review:
+  timeout: 60m
 ```
 
 Substitute `{automatic_security_review}` with `"true"` (recommended; the template default) or `"false"` based on the Step 5 answers, and `{review_depth}` with `"deep"` or `"shallow"`.
@@ -1007,6 +851,7 @@ Notes:
 
 - The Component pins `factory-components/droid-action` at the `main` branch. Pin to a tag (e.g. `v0.1.0`) or commit SHA in production to make the pipeline reproducible. Both `ref:` on the include AND the `droid_action_ref:` input should match.
 - The job defaults to `stage: test`. This works for projects without a custom `stages:` list (GitLab's implicit default ordering includes `test`). For projects with a custom `stages:` list that omits `test`, see the stages-check guidance in the append snippet below.
+- The `droid-review:` entry sets `timeout: 60m` on the Component's job, so a hung review fails after an hour instead of running until the project's job timeout. Keep it in every snippet.
 - `FACTORY_API_KEY` and `GITLAB_TOKEN` CI/CD variables are inherited automatically (the template references them by name from the job environment). Do NOT add an explicit `variables:` override block for these — explicit re-interpolation can break inheritance on some projects.
 
 #### Append snippet (for existing .gitlab-ci.yml)
@@ -1034,6 +879,9 @@ When appending to an existing file:
          automatic_security_review: '{automatic_security_review}'
          review_depth: '{review_depth}'
          # Add `stage: "<existing-stage>"` here if you picked Option B above.
+
+   droid-review:
+     timeout: 60m
    ```
 
 Do NOT overwrite the existing file content — read it first, then merge.

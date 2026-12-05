@@ -1,8 +1,8 @@
+import { classifyLlmFailureReason, LLMError } from '../../errors';
 import {
   mapOpenAIResponseFailedChunkToLLMError,
   mapOpenAIResponsesErrorEventToLLMError,
 } from './openai-error-mappers';
-import { classifyLlmFailureReason, LLMError } from '../../errors';
 
 import type { ChatFailureReason } from '../../../core/enums';
 

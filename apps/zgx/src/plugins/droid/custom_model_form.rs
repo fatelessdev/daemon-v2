@@ -21,11 +21,6 @@ const BEDROCK_CONVERSE: &str = "bedrock-converse";
 /// The value of a choice that leaves the setting out (`CR`).
 pub const USE_DEFAULT: &str = "__use-default__";
 
-/// What OpenCode's gateway wants per conversation, filled by Droid with its
-/// session id (`customModelHeaders.ts`).
-pub const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
-pub const SESSION_ID_PLACEHOLDER: &str = "{sessionId}";
-
 /// One entry of the editor's Provider menu (`RQ`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Preset {
@@ -39,8 +34,6 @@ pub struct Preset {
     pub keyless: bool,
     /// Daemon: the provider's model list, for the Model suggestions.
     pub models_url: Option<&'static str>,
-    /// Daemon: send OpenCode's session header (`{sessionId}`).
-    pub session_header: bool,
 }
 
 pub const CUSTOM: Preset = Preset {
@@ -52,7 +45,6 @@ pub const CUSTOM: Preset = Preset {
     api_key_placeholder: "Your provider API key",
     keyless: false,
     models_url: None,
-    session_header: false,
 };
 
 pub const OPENCODE_GO: Preset = Preset {
@@ -64,7 +56,6 @@ pub const OPENCODE_GO: Preset = Preset {
     api_key_placeholder: "oc_sk_...",
     keyless: false,
     models_url: Some("https://opencode.ai/inference/go/v1/models"),
-    session_header: true,
 };
 
 pub const PRESETS: [Preset; 7] = [
@@ -77,7 +68,6 @@ pub const PRESETS: [Preset; 7] = [
         api_key_placeholder: "sk-ant-...",
         keyless: false,
         models_url: None,
-        session_header: false,
     },
     Preset {
         id: "openai",
@@ -88,7 +78,6 @@ pub const PRESETS: [Preset; 7] = [
         api_key_placeholder: "sk-...",
         keyless: false,
         models_url: None,
-        session_header: false,
     },
     Preset {
         id: "openrouter",
@@ -99,7 +88,6 @@ pub const PRESETS: [Preset; 7] = [
         api_key_placeholder: "sk-or-...",
         keyless: false,
         models_url: None,
-        session_header: false,
     },
     Preset {
         id: "ollama",
@@ -110,7 +98,6 @@ pub const PRESETS: [Preset; 7] = [
         api_key_placeholder: "Optional server credential",
         keyless: true,
         models_url: None,
-        session_header: false,
     },
     OPENCODE_GO,
     Preset {
@@ -122,7 +109,6 @@ pub const PRESETS: [Preset; 7] = [
         api_key_placeholder: "oc_sk_...",
         keyless: false,
         models_url: Some("https://opencode.ai/inference/v1/models"),
-        session_header: true,
     },
     CUSTOM,
 ];
@@ -422,21 +408,6 @@ impl FormState {
         if fresh {
             changes.push(("apiKey", (!preset.keyless).then(|| json!(""))));
             self.auth = if preset.keyless { Auth::None } else { Auth::ApiKey };
-        }
-        // Daemon: OpenCode's session header comes and goes with its presets.
-        let mut headers = match config.get("extraHeaders") {
-            Some(Value::Object(h)) => h.clone(),
-            _ => Map::new(),
-        };
-        let had = headers.len();
-        headers.retain(|name, value| {
-            !(name.eq_ignore_ascii_case(OPENCODE_SESSION_HEADER) && value == SESSION_ID_PLACEHOLDER)
-        });
-        if preset.session_header && !headers.keys().any(|k| k.eq_ignore_ascii_case(OPENCODE_SESSION_HEADER)) {
-            headers.insert(OPENCODE_SESSION_HEADER.into(), json!(SESSION_ID_PLACEHOLDER));
-        }
-        if headers.len() != had || preset.session_header {
-            changes.push(("extraHeaders", (!headers.is_empty()).then(|| Value::Object(headers))));
         }
         self.write(&config, changes);
     }
@@ -941,17 +912,17 @@ mod tests {
     }
 
     #[test]
-    fn the_opencode_go_preset_sets_its_endpoint_and_session_header() {
+    fn the_opencode_go_preset_sets_its_endpoint_and_no_session_header() {
         let mut state = state();
         state.set_preset(&OPENCODE_GO);
         let config = state.config().unwrap();
         assert_eq!(config["provider"], CHAT_COMPLETIONS);
         assert_eq!(config["baseUrl"], OPENCODE_GO.base_url);
-        assert_eq!(config["extraHeaders"][OPENCODE_SESSION_HEADER], SESSION_ID_PLACEHOLDER);
+        // Droid adds `x-opencode-session` itself, only when the model sets no
+        // such header (droid `provider/opencode/index.ts`): a preset header
+        // would replace the session id with its own text.
+        assert!(config.get("extraHeaders").is_none());
         assert_eq!(state.preset().id, "opencode-go");
-        // Leaving OpenCode takes the header with it.
-        state.set_preset(&PRESETS[1]);
-        assert!(state.config().unwrap().get("extraHeaders").is_none());
     }
 
     #[test]

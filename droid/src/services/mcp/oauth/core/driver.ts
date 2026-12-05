@@ -1,45 +1,45 @@
-import {
-  discoverAuthorizationServerMetadata,
-  exchangeAuthorization,
-  refreshAuthorization,
-  registerClient,
-  startAuthorization,
-} from '@modelcontextprotocol/sdk/client/auth.js';
-import {
-  InvalidClientError,
-  InvalidGrantError,
-  InvalidRequestError,
-  UnauthorizedClientError,
-} from '@modelcontextprotocol/sdk/server/auth/errors.js';
+import { startAuthorization } from '@modelcontextprotocol/sdk/client/auth.js';
 import {
   checkResourceAllowed,
   resourceUrlFromServerUrl,
 } from '@modelcontextprotocol/sdk/shared/auth-utils.js';
-import {
-  OAuthMetadataSchema,
-  OpenIdProviderDiscoveryMetadataSchema,
-} from '@modelcontextprotocol/sdk/shared/auth.js';
 
-import { MCP_OAUTH_CLIENT_METADATA } from '@factory/common/mcp-oauth';
-import { McpOAuthTokenEndpointAuthMethod } from '@factory/droid-sdk-core/protocol/mcp-oauth';
+import {
+  McpOAuthAuthorizationResponseIssuerFailure,
+  McpOAuthGrantRefreshPhase,
+  McpOAuthRefreshFailureReason,
+} from '@factory/common/mcp-oauth';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { encodeDeliveryState, splitCallbackDelivery } from '@factory/utils/mcp';
+import {
+  authorizationResponseIssuerFailure,
+  dynamicClientMetadata,
+  exchangeAuthorizationCode,
+  normalizeIssuer,
+  parseAuthorizationChallenge,
+  readGrantSnapshot,
+  refreshGrant,
+  registerClientWithRedirectFallback,
+  selectTokenEndpointAuthMethod,
+  toStoredTokens,
+  VerbatimResourceUrl,
+} from '@factory/utils/mcp-oauth';
 
 import { MCP_OAUTH_AUTHORIZATION_TIMEOUT_MS } from '@/mcp/constants';
 import {
   assertMcpNetworkAccess,
   followSandboxedMcpRedirects,
 } from '@/mcp/sandbox';
+import { fetchWithMcpToolDispatchGuard } from '@/mcp/utils';
+import type { McpVaultBinding } from '@/services/mcp/credentials/types';
 import { SettledOAuthFlowReason } from '@/services/mcp/enums';
 import type { OAuthCallbackServer } from '@/services/mcp/oauth/CallbackServer';
 import {
   MCP_OAUTH_CALLBACK_MAX_PORT_ATTEMPTS,
   MCP_OAUTH_CALLBACK_START_PORT,
   MCP_OAUTH_CLIENT_METADATA_URL,
-  MCP_OAUTH_CLIENT_NAME,
   MCP_OAUTH_CLIENT_REDIRECT_URIS,
-  MCP_OAUTH_CLIENT_URI,
   MCP_OAUTH_DYNAMIC_CLIENT_REDIRECT_URIS,
   MCP_OAUTH_PUBLIC_CLIENT_TOKEN_ENDPOINT_AUTH_METHOD,
 } from '@/services/mcp/oauth/constants';
@@ -53,20 +53,24 @@ import type {
   AuthenticateOAuthParams,
   McpOAuthDriverMetadata,
   McpOAuthDriverOptions,
+  McpOAuthDriverStorage,
+  McpRequestCredential,
 } from '@/services/mcp/oauth/core/types';
 import { OAuthDiscovery } from '@/services/mcp/oauth/OAuthDiscovery';
 import type {
-  OAuthAuthorizationChallenge,
+  AuthorizationResponseIssuerValidator,
   OAuthDiscoveryResult,
 } from '@/services/mcp/oauth/types';
-import { getUrlOrigin, VerbatimResourceUrl } from '@/services/mcp/oauth/url';
+import { getUrlOrigin } from '@/services/mcp/oauth/url';
 import { openBrowser } from '@/utils/openBrowser';
 
 import type {
-  McpOAuthCredentialStore,
+  McpOAuthAuthorizationChallenge,
+  McpOAuthGrantIdentity,
   McpOAuthServerCredential,
-  McpOAuthStoredTokens,
-} from '@factory/runtime/auth';
+  McpOAuthServerCredentialSnapshot,
+} from '@factory/common/mcp-oauth';
+import type { McpOAuthTokenEndpointAuthMethod } from '@factory/droid-sdk-core/protocol/mcp-oauth';
 import type {
   AuthorizationServerMetadata,
   OAuthClientInformationMixed,
@@ -74,6 +78,40 @@ import type {
   OAuthTokens,
 } from '@modelcontextprotocol/sdk/shared/auth.js';
 import type { FetchLike } from '@modelcontextprotocol/sdk/shared/transport.js';
+
+/**
+ * How long before `expiresAt` a stored token counts as expired. It covers
+ * clock skew and the time a request is in flight; a 401 covers the rest.
+ */
+const MCP_OAUTH_EXPIRED_TOKEN_WINDOW_MS = 60_000;
+
+function isKnownExpiredToken(
+  credential: McpOAuthServerCredential | undefined
+): credential is McpOAuthServerCredential {
+  const tokens = credential?.tokens;
+  return (
+    tokens?.refresh_token !== undefined &&
+    tokens.expiresAt !== undefined &&
+    tokens.expiresAt <= Date.now() + MCP_OAUTH_EXPIRED_TOKEN_WINDOW_MS
+  );
+}
+
+/**
+ * Whether a local token can still authorize a request: it has not expired,
+ * or a refresh can replace it. An expired token with no refresh token can
+ * only get a 401, so it does not keep the vault from answering.
+ */
+function hasUsableLocalToken(
+  credential: McpOAuthServerCredential | undefined
+): boolean {
+  const tokens = credential?.tokens;
+  if (!tokens?.access_token) return false;
+  return (
+    Boolean(tokens.refresh_token) ||
+    typeof tokens.expiresAt !== 'number' ||
+    tokens.expiresAt > Date.now()
+  );
+}
 
 function fetchInputToUrl(input: string | URL | Request): string {
   if (typeof input === 'string') {
@@ -85,35 +123,11 @@ function fetchInputToUrl(input: string | URL | Request): string {
   return input.url;
 }
 
-function toStoredTokens(
-  tokens: OAuthTokens,
-  fallbackScope: string | undefined
-): McpOAuthStoredTokens {
-  return {
-    access_token: tokens.access_token,
-    refresh_token: tokens.refresh_token,
-    token_type: tokens.token_type,
-    expiresAt:
-      tokens.expires_in !== undefined
-        ? Date.now() + tokens.expires_in * 1000
-        : undefined,
-    scope: tokens.scope ?? fallbackScope,
-  };
-}
-
 const MCP_OAUTH_CLIENT_REDIRECT_URI_SET = new Set<string>(
   MCP_OAUTH_CLIENT_REDIRECT_URIS
 );
 
 const AUTHORIZE_PREFLIGHT_TIMEOUT_MS = 5_000;
-
-function isUnexpired(tokens: McpOAuthStoredTokens | undefined): boolean {
-  return tokens?.expiresAt === undefined || tokens.expiresAt > Date.now();
-}
-
-function normalizeIssuer(issuer: string): string {
-  return new URL(issuer).href;
-}
 
 function isUrlClientId(clientId: string): boolean {
   return URL.canParse(clientId);
@@ -129,6 +143,7 @@ function isPublishedClientRedirectUri(redirectUrl: string): boolean {
 
   const redirectUri = new URL(redirectUrl);
   const port = Number(redirectUri.port);
+  // RFC 8252 §7.3 allows variable ports for loopback IP literals, not localhost.
   return (
     redirectUri.protocol === 'http:' &&
     redirectUri.hostname === '127.0.0.1' &&
@@ -151,169 +166,17 @@ function cloneRequestInitWithHeaders(
   return { ...(init ?? {}), headers };
 }
 
-function oauthErrorCode(error: unknown): string | undefined {
-  if (!error || typeof error !== 'object' || !('errorCode' in error)) {
-    return undefined;
-  }
-  return String((error as { errorCode: unknown }).errorCode);
-}
-
-// A DCR rejection aimed at the client metadata itself. invalid_redirect_uri
-// has no typed SDK error, so it surfaces as ServerError carrying the server's
-// description text.
-function isRedirectSetRejection(error: unknown): boolean {
-  const code = oauthErrorCode(error);
-  return (
-    code === 'invalid_client_metadata' ||
-    code === 'invalid_redirect_uri' ||
-    (error instanceof Error && error.message.includes('redirect_uri'))
-  );
-}
-
-function isOAuthInvalidClientError(error: unknown): boolean {
-  if (
-    oauthErrorCode(error) === 'invalid_client' ||
-    oauthErrorCode(error) === 'unauthorized_client'
-  ) {
-    return true;
-  }
-  if (
-    error instanceof InvalidClientError ||
-    error instanceof UnauthorizedClientError
-  ) {
-    return true;
-  }
-
-  return (
-    error instanceof Error &&
-    /invalid_client|unauthorized_client/.test(error.message)
-  );
-}
-
-function isOAuthInvalidGrantError(error: unknown): boolean {
-  if (oauthErrorCode(error) === 'invalid_grant') {
-    return true;
-  }
-  if (error instanceof InvalidGrantError) {
-    return true;
-  }
-
-  return error instanceof Error && /invalid_grant/.test(error.message);
-}
-
-function hasClientSecret(
-  clientInformation: OAuthClientInformationMixed
-): boolean {
-  return clientInformation.client_secret !== undefined;
-}
-
-function isClientAuthMethod(
-  method: unknown
-): method is McpOAuthTokenEndpointAuthMethod {
-  return (
-    method === McpOAuthTokenEndpointAuthMethod.ClientSecretBasic ||
-    method === McpOAuthTokenEndpointAuthMethod.ClientSecretPost ||
-    method === McpOAuthTokenEndpointAuthMethod.None
-  );
-}
-
-function selectClientAuthMethod(
-  clientInformation: OAuthClientInformationMixed,
-  authServerMetadata?: AuthorizationServerMetadata
-): McpOAuthTokenEndpointAuthMethod {
-  const supportedMethods =
-    authServerMetadata?.token_endpoint_auth_methods_supported ?? [];
-  const configuredMethod =
-    'token_endpoint_auth_method' in clientInformation
-      ? clientInformation.token_endpoint_auth_method
-      : undefined;
-
-  if (
-    isClientAuthMethod(configuredMethod) &&
-    (supportedMethods.length === 0 ||
-      supportedMethods.includes(configuredMethod))
-  ) {
-    return configuredMethod;
-  }
-
-  if (supportedMethods.length === 0) {
-    return hasClientSecret(clientInformation)
-      ? McpOAuthTokenEndpointAuthMethod.ClientSecretBasic
-      : McpOAuthTokenEndpointAuthMethod.None;
-  }
-
-  if (
-    hasClientSecret(clientInformation) &&
-    supportedMethods.includes(McpOAuthTokenEndpointAuthMethod.ClientSecretBasic)
-  ) {
-    return McpOAuthTokenEndpointAuthMethod.ClientSecretBasic;
-  }
-  if (
-    hasClientSecret(clientInformation) &&
-    supportedMethods.includes(McpOAuthTokenEndpointAuthMethod.ClientSecretPost)
-  ) {
-    return McpOAuthTokenEndpointAuthMethod.ClientSecretPost;
-  }
-  if (supportedMethods.includes(McpOAuthTokenEndpointAuthMethod.None)) {
-    return McpOAuthTokenEndpointAuthMethod.None;
-  }
-
-  return hasClientSecret(clientInformation)
-    ? McpOAuthTokenEndpointAuthMethod.ClientSecretPost
-    : McpOAuthTokenEndpointAuthMethod.None;
-}
-
-function isClientAuthenticationFailure(error: unknown): boolean {
-  if (isOAuthInvalidClientError(error)) {
-    return true;
-  }
-  if (
-    error instanceof InvalidRequestError ||
-    oauthErrorCode(error) === 'invalid_request'
-  ) {
-    const message = error instanceof Error ? error.message : String(error);
-    return /client.*credential|authorization header|client authentication|client_secret|malformed/i.test(
-      message
-    );
-  }
-  return false;
-}
-
-function withClientSecretPostAuthMethod(
-  clientInformation: OAuthClientInformationMixed
-): OAuthClientInformationMixed {
-  return {
-    ...clientInformation,
-    token_endpoint_auth_method:
-      McpOAuthTokenEndpointAuthMethod.ClientSecretPost,
-  };
-}
-
-function addClientSecretPostAuthentication(
-  clientInformation: OAuthClientInformationMixed
-): (
-  headers: Headers,
-  params: URLSearchParams,
-  tokenUrl: string | URL,
-  metadata?: AuthorizationServerMetadata
-) => void {
-  return (headers, params) => {
-    headers.delete('Authorization');
-    params.set('client_id', clientInformation.client_id);
-    if (clientInformation.client_secret !== undefined) {
-      params.set('client_secret', clientInformation.client_secret);
-    }
-  };
-}
-
-function refreshFailureReason(error: unknown): string {
-  if (isOAuthInvalidClientError(error)) {
-    return 'invalid_client';
-  }
-  if (isOAuthInvalidGrantError(error)) {
-    return 'invalid_grant';
-  }
-  return 'unexpected';
+function withBearer(
+  init: RequestInit | undefined,
+  credential: McpRequestCredential
+): RequestInit {
+  const headers = requestHeaders(init);
+  const token =
+    'lease' in credential
+      ? credential.lease.accessToken
+      : credential.stored?.tokens?.access_token;
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  return cloneRequestInitWithHeaders(init, headers);
 }
 
 function configuredIssuerMismatchGuidance(
@@ -401,16 +264,20 @@ function stateMismatchGuidance(): string {
   );
 }
 
-function parseStoredAuthorizationServerMetadata(
-  value: unknown
-): AuthorizationServerMetadata | undefined {
-  const oauthMetadata = OAuthMetadataSchema.safeParse(value);
-  if (oauthMetadata.success) {
-    return oauthMetadata.data;
-  }
-
-  const openIdMetadata = OpenIdProviderDiscoveryMetadataSchema.safeParse(value);
-  return openIdMetadata.success ? openIdMetadata.data : undefined;
+function authorizationResponseIssuerGuidance(
+  failure: McpOAuthAuthorizationResponseIssuerFailure
+): string {
+  const causes = {
+    [McpOAuthAuthorizationResponseIssuerFailure.Mismatch]:
+      'The authorization response named a different authorization server than the one this sign-in started with.',
+    [McpOAuthAuthorizationResponseIssuerFailure.Missing]:
+      'The authorization server declares that it names itself in authorization responses, but this response did not.',
+  } satisfies Record<McpOAuthAuthorizationResponseIssuerFailure, string>;
+  const cause = causes[failure];
+  return (
+    `${cause} The authorization code was not used, to prevent a mix-up attack. ` +
+    `Re-run authentication in a fresh browser session; if this keeps happening, contact the MCP server operator.`
+  );
 }
 
 export class McpOAuthDriver {
@@ -418,7 +285,7 @@ export class McpOAuthDriver {
 
   private readonly serverUrl: string;
 
-  private readonly storage: McpOAuthCredentialStore;
+  private readonly storage: McpOAuthDriverStorage;
 
   private readonly callbackServer: OAuthCallbackServer;
 
@@ -438,11 +305,20 @@ export class McpOAuthDriver {
 
   private readonly configuredAuthorizationServerIssuer?: string;
 
+  /** As configured, for RFC 9207's exact string comparison. */
+  private readonly configuredAuthorizationServerIssuerIdentifier?: string;
+
   private readonly configuredClientMetadataUrl?: string;
 
   private readonly configuredTokenEndpointAuthMethod?: McpOAuthTokenEndpointAuthMethod;
 
+  private readonly configuredUseLocalhostCallback: boolean;
+
+  private readonly skipOfflineAccessConsentPrompt: boolean;
+
   private readonly remoteCallbackUri?: string;
+
+  private warnedAboutRemoteCallback = false;
 
   private readonly discoveredMetadata?: McpOAuthDriverMetadata;
 
@@ -450,9 +326,11 @@ export class McpOAuthDriver {
 
   private readonly authorizationTimeoutMs: number;
 
-  private lastRefreshFailure?: 'invalid_client' | 'invalid_grant';
+  private lastRefreshFailure?:
+    | McpOAuthRefreshFailureReason.InvalidClient
+    | McpOAuthRefreshFailureReason.InvalidGrant;
 
-  private observedChallenge?: OAuthAuthorizationChallenge;
+  private observedChallenge?: McpOAuthAuthorizationChallenge;
 
   /**
    * Set when the authorization server rejected a CIMD URL client ID despite
@@ -473,6 +351,8 @@ export class McpOAuthDriver {
 
   private readonly onClientMetadataUrlRejected?: () => void;
 
+  private readonly vault?: McpVaultBinding;
+
   constructor({
     serverName,
     serverUrl,
@@ -488,6 +368,8 @@ export class McpOAuthDriver {
     configuredAuthorizationServerIssuer,
     configuredClientMetadataUrl,
     configuredTokenEndpointAuthMethod,
+    configuredUseLocalhostCallback = false,
+    skipOfflineAccessConsentPrompt = false,
     remoteCallbackUri,
     discoveredMetadata,
     initialAuthorizationChallenge,
@@ -495,7 +377,9 @@ export class McpOAuthDriver {
     authorizationTimeoutMs = MCP_OAUTH_AUTHORIZATION_TIMEOUT_MS,
     isClientMetadataUrlRejected,
     onClientMetadataUrlRejected,
+    vault,
   }: McpOAuthDriverOptions) {
+    this.vault = vault;
     this.serverName = serverName;
     this.serverUrl = serverUrl;
     this.storage = storage;
@@ -513,8 +397,12 @@ export class McpOAuthDriver {
       configuredAuthorizationServerIssuer
         ? normalizeIssuer(configuredAuthorizationServerIssuer)
         : undefined;
+    this.configuredAuthorizationServerIssuerIdentifier =
+      configuredAuthorizationServerIssuer || undefined;
     this.configuredClientMetadataUrl = configuredClientMetadataUrl;
     this.configuredTokenEndpointAuthMethod = configuredTokenEndpointAuthMethod;
+    this.configuredUseLocalhostCallback = configuredUseLocalhostCallback;
+    this.skipOfflineAccessConsentPrompt = skipOfflineAccessConsentPrompt;
     this.remoteCallbackUri = remoteCallbackUri;
     this.discoveredMetadata = discoveredMetadata;
     this.observedChallenge = initialAuthorizationChallenge;
@@ -528,7 +416,10 @@ export class McpOAuthDriver {
 
   private get callbackUri(): ReturnType<typeof splitCallbackDelivery> {
     return splitCallbackDelivery(
-      this.remoteCallbackUri ?? this.callbackServer.getRedirectUri()
+      this.remoteCallbackUri ??
+        this.callbackServer.getRedirectUri({
+          useLocalhost: this.configuredUseLocalhostCallback,
+        })
     );
   }
 
@@ -540,7 +431,7 @@ export class McpOAuthDriver {
     return Boolean(this.remoteCallbackUri);
   }
 
-  get authorizationChallenge(): OAuthAuthorizationChallenge | undefined {
+  get authorizationChallenge(): McpOAuthAuthorizationChallenge | undefined {
     return this.observedChallenge
       ? {
           ...this.observedChallenge,
@@ -576,7 +467,7 @@ export class McpOAuthDriver {
           url: fetchInputToUrl(input),
           phase,
         });
-        const response = await globalThis.fetch(input, init);
+        const response = await fetchWithMcpToolDispatchGuard(input, init);
         assertMcpNetworkAccess({
           serverName: this.serverName,
           url: response.url || fetchInputToUrl(input),
@@ -592,7 +483,7 @@ export class McpOAuthDriver {
     if (response.status !== 401 && response.status !== 403) {
       return;
     }
-    const challenge = OAuthDiscovery.parseAuthorizationChallenge(
+    const challenge = parseAuthorizationChallenge(
       response.headers.get('www-authenticate')
     );
     if (challenge) {
@@ -615,10 +506,20 @@ export class McpOAuthDriver {
     // reuse, registration metadata, and the authorization request below all
     // read it, so the loopback listener must be bound before any of them.
     if (!this.isRemoteSession) {
-      await this.callbackServer.start();
+      await this.callbackServer.start({
+        useLocalhost: this.configuredUseLocalhostCallback,
+      });
+    } else if (
+      this.configuredUseLocalhostCallback &&
+      !this.warnedAboutRemoteCallback
+    ) {
+      this.warnedAboutRemoteCallback = true;
+      logWarn('Ignoring useLocalhostCallback for relayed MCP OAuth sign-in', {
+        name: this.serverName,
+      });
     }
     const discovery = await this.resolveDiscovery();
-    const authorizationServerIssuer =
+    const { authorizationServerIssuer, issuerIdentifier } =
       this.resolveAuthorizationServerIssuer(discovery);
     const startingSnapshot = await this.storage.readServerCredentialSnapshot(
       this.serverName,
@@ -660,6 +561,7 @@ export class McpOAuthDriver {
     try {
       exchanged = await this.authorizeAndExchange({
         authorizationServerIssuer,
+        issuerIdentifier,
         discovery,
         clientInformation,
         scope,
@@ -707,6 +609,7 @@ export class McpOAuthDriver {
       });
       exchanged = await this.authorizeAndExchange({
         authorizationServerIssuer,
+        issuerIdentifier,
         discovery,
         clientInformation,
         scope,
@@ -764,12 +667,14 @@ export class McpOAuthDriver {
    */
   private async authorizeAndExchange({
     authorizationServerIssuer,
+    issuerIdentifier,
     discovery,
     clientInformation,
     scope,
     resource,
   }: {
     authorizationServerIssuer: string;
+    issuerIdentifier: string;
     discovery: OAuthDiscoveryResult;
     clientInformation: OAuthClientInformationMixed;
     scope: string | undefined;
@@ -792,6 +697,10 @@ export class McpOAuthDriver {
         scope,
         state,
         resource,
+        // Backported to @modelcontextprotocol/sdk 1.32.1 by
+        // patches/@modelcontextprotocol+sdk+1.32.1.patch from
+        // modelcontextprotocol/typescript-sdk#2877, which no release has yet.
+        skipOfflineAccessConsentPrompt: this.skipOfflineAccessConsentPrompt,
       }
     );
 
@@ -810,7 +719,13 @@ export class McpOAuthDriver {
       });
     }
 
-    const pendingCode = this.waitForAuthorizationCode(state);
+    const pendingCode = this.waitForAuthorizationCode(
+      state,
+      await this.authorizationResponseIssuerValidator({
+        discovery,
+        expectedIssuer: issuerIdentifier,
+      })
+    );
     try {
       this.notifyAuthorizationRequired({
         authorizationUrl,
@@ -820,9 +735,9 @@ export class McpOAuthDriver {
           this.configuredClientInformation === undefined &&
           discovery.authServerMetadata?.registration_endpoint !== undefined,
       });
-      const { code } = await pendingCode;
+      const code = await pendingCode;
       this.onAuthorizationReceived?.();
-      const exchanged = await this.exchangeAuthorizationWithClientAuthFallback({
+      const exchanged = await exchangeAuthorizationCode({
         authorizationServerIssuer,
         authServerMetadata: discovery.authServerMetadata,
         clientInformation,
@@ -831,6 +746,19 @@ export class McpOAuthDriver {
         redirectUri: this.redirectUrl,
         resource,
         fetchFn: this.buildSandboxedFetch('oauth token exchange'),
+        configuredTokenEndpointAuthMethod:
+          this.configuredTokenEndpointAuthMethod,
+        onClientSecretBasicRejected: () => {
+          logWarn(
+            'Retrying MCP OAuth code exchange with client_secret_post authentication',
+            {
+              name: this.serverName,
+              url: getUrlOrigin(this.serverUrl),
+              baseUrl: getUrlOrigin(authorizationServerIssuer),
+              reason: 'client_secret_basic_rejected',
+            }
+          );
+        },
       });
       return { ...exchanged, state };
     } catch (error) {
@@ -898,27 +826,10 @@ export class McpOAuthDriver {
   }
 
   async authenticateAfterUnauthorized(): Promise<void> {
-    const replaceClient = this.lastRefreshFailure === 'invalid_client';
+    const replaceClient =
+      this.lastRefreshFailure === McpOAuthRefreshFailureReason.InvalidClient;
     this.lastRefreshFailure = undefined;
     await this.authenticate({ replaceClient });
-  }
-
-  private async clearTokensIfCurrent(
-    snapshot:
-      | { credential?: McpOAuthServerCredential; revision: number }
-      | undefined
-  ): Promise<void> {
-    if (!snapshot?.credential?.tokens) {
-      return;
-    }
-
-    await this.storage.overwriteServerCredentialIfCurrent({
-      credential: {
-        ...snapshot.credential,
-        tokens: undefined,
-      },
-      expectedRevision: snapshot.revision,
-    });
   }
 
   async refreshCredential(
@@ -929,112 +840,54 @@ export class McpOAuthDriver {
       return false;
     }
 
-    const releaseRefreshLock = await this.storage.acquireRefreshLock({
-      serverName: this.serverName,
-      serverUrl: this.serverUrl,
-    });
-
-    let currentSnapshot:
-      | { credential?: McpOAuthServerCredential; revision: number }
-      | undefined;
-
-    try {
-      currentSnapshot = await this.readMatchingCredentialSnapshot();
-      const current = currentSnapshot.credential;
-      if (!current?.tokens?.refresh_token) {
-        return false;
-      }
-      // Another process can replace the bearer without rotating the refresh token.
-      if (
-        candidate.tokens.access_token !== current.tokens.access_token &&
-        isUnexpired(current.tokens)
-      ) {
-        return true;
-      }
-
-      const discovery = await this.resolveDiscovery({ allowNetwork: false });
-      const authorizationServerIssuer = current.authorizationServerIssuer;
-      if (!authorizationServerIssuer) {
-        return false;
-      }
-      const authServerMetadata: AuthorizationServerMetadata | undefined =
-        discovery?.authServerMetadata ??
-        parseStoredAuthorizationServerMetadata(
-          current.authorizationServerMetadata
-        ) ??
-        (await discoverAuthorizationServerMetadata(authorizationServerIssuer, {
-          fetchFn: this.buildSandboxedFetch('oauth discovery'),
-        }));
-      if (!authServerMetadata?.token_endpoint) {
-        return false;
-      }
-      const refreshClientInformation =
-        this.configuredClientInformation ?? current.clientInformation;
-      const refreshed = await this.refreshAuthorizationWithClientAuthFallback({
-        authorizationServerIssuer,
-        authServerMetadata,
-        clientInformation: refreshClientInformation,
-        refreshToken: current.tokens.refresh_token,
-        // Config overrides win; otherwise replay the grant's stored resource.
-        // Credentials without that field predate storage and used the server URL.
-        resource: this.resolveRefreshResource(current.resource),
-        fetchFn: this.buildSandboxedFetch('oauth token refresh'),
-      });
-      const tokens = refreshed.tokens;
-
-      // Retain an omitted refresh token for interoperability. MCP requires
-      // public-client servers to rotate; tolerating omission is not conformance.
-      const effectiveTokens: OAuthTokens =
-        tokens.refresh_token === undefined ||
-        tokens.refresh_token === current.tokens.refresh_token
-          ? { ...tokens, refresh_token: current.tokens.refresh_token }
-          : tokens;
-
-      const didWrite = await this.storage.overwriteServerCredentialIfCurrent({
-        credential: {
-          ...current,
-          authorizationServerMetadata: authServerMetadata,
-          clientInformation:
-            this.configuredClientInformation &&
-            refreshed.clientInformation.client_id !==
-              current.clientInformation.client_id
-              ? current.clientInformation
-              : refreshed.clientInformation,
-          tokens: toStoredTokens(effectiveTokens, current.tokens.scope),
+    return await refreshGrant(
+      {
+        grantStore: this.storage,
+        refreshCoordinator: this.storage,
+        transport: { fetchFor: (phase) => this.buildSandboxedFetch(phase) },
+        observer: {
+          onClientSecretBasicRejected: (authorizationServerIssuer) => {
+            logWarn(
+              'Retrying MCP OAuth token refresh with client_secret_post authentication',
+              {
+                name: this.serverName,
+                url: getUrlOrigin(this.serverUrl),
+                baseUrl: getUrlOrigin(authorizationServerIssuer),
+                reason: 'client_secret_basic_rejected',
+              }
+            );
+          },
+          onRefreshed: () => {
+            logInfo('MCP OAuth token refresh successful', {
+              name: this.serverName,
+              url: getUrlOrigin(this.serverUrl),
+            });
+          },
+          onRefreshFailed: (reason, error) => {
+            logWarn('MCP OAuth token refresh failed', {
+              name: this.serverName,
+              url: getUrlOrigin(this.serverUrl),
+              reason,
+              errorMessage:
+                error instanceof Error ? error.message : String(error),
+              cause: error,
+            });
+          },
         },
-        expectedRevision: currentSnapshot.revision,
-      });
-      if (!didWrite) {
-        return false;
+      },
+      {
+        grant: this.grantIdentity,
+        candidateAccessToken: candidate.tokens.access_token,
+        knownAuthServerMetadata: this.discoveredMetadata?.authServerMetadata,
+        configuredClientInformation: this.configuredClientInformation,
+        configuredResource: this.configuredResource,
+        configuredTokenEndpointAuthMethod:
+          this.configuredTokenEndpointAuthMethod,
+        onGrantRejected: (reason) => {
+          this.lastRefreshFailure = reason;
+        },
       }
-      logInfo('MCP OAuth token refresh successful', {
-        name: this.serverName,
-        url: getUrlOrigin(this.serverUrl),
-      });
-      return true;
-    } catch (error) {
-      const reason = refreshFailureReason(error);
-      logWarn('MCP OAuth token refresh failed', {
-        name: this.serverName,
-        url: getUrlOrigin(this.serverUrl),
-        reason,
-        errorMessage: error instanceof Error ? error.message : String(error),
-        cause: error,
-      });
-      if (reason === 'invalid_client') {
-        this.lastRefreshFailure = 'invalid_client';
-        await this.clearTokensIfCurrent(currentSnapshot);
-        return false;
-      }
-      if (reason === 'invalid_grant') {
-        this.lastRefreshFailure = 'invalid_grant';
-        await this.clearTokensIfCurrent(currentSnapshot);
-        return false;
-      }
-      throw error;
-    } finally {
-      await releaseRefreshLock();
-    }
+    );
   }
 
   private async fetchWithCredential(
@@ -1042,39 +895,88 @@ export class McpOAuthDriver {
     init?: Parameters<FetchLike>[1]
   ): Promise<Response> {
     const gatedFetch = this.buildSandboxedFetch('oauth transport');
-    const credential = await this.readMatchingCredential();
-    const headers = requestHeaders(init);
-    if (credential?.tokens?.access_token) {
-      headers.set('Authorization', `Bearer ${credential.tokens.access_token}`);
-    }
+    const sent = await this.pickCredential(input);
+    const response = await gatedFetch(input, withBearer(init, sent));
+    if (response.status !== 401) return response;
 
-    const response = await gatedFetch(
-      input,
-      cloneRequestInitWithHeaders(init, headers)
-    );
-    if (response.status !== 401 || !credential?.tokens?.refresh_token) {
-      return response;
+    let next: McpRequestCredential | undefined;
+    try {
+      next = await this.recover(sent);
+    } catch (error) {
+      await response.body?.cancel();
+      throw error;
     }
-
-    const refreshed = await this.refreshCredential(credential);
-    if (!refreshed) {
-      return response;
-    }
-
+    if (!next) return response;
     await response.body?.cancel();
-    const refreshedCredential = await this.readMatchingCredential();
-    const retryHeaders = requestHeaders(init);
-    if (refreshedCredential?.tokens?.access_token) {
-      retryHeaders.set(
-        'Authorization',
-        `Bearer ${refreshedCredential.tokens.access_token}`
-      );
+    const retry = await gatedFetch(input, withBearer(init, next));
+    if (retry.status === 401 && 'lease' in next && this.vault) {
+      try {
+        await this.vault.refused(next.lease);
+      } catch (error) {
+        await retry.body?.cancel();
+        throw error;
+      }
     }
+    return retry;
+  }
 
-    return await gatedFetch(
-      input,
-      cloneRequestInitWithHeaders(init, retryHeaders)
-    );
+  /**
+   * The credential of one request, chosen once: a usable local grant for the
+   * exact server URL, else a vault token for a request to the server's
+   * origin, else the local grant if any. The store key holds the exact
+   * server URL, so a grant for another URL never counts, and reading it
+   * makes no network call. A vault token never reaches the local grant
+   * store or its refresh.
+   */
+  private async pickCredential(
+    input: Parameters<FetchLike>[0]
+  ): Promise<McpRequestCredential> {
+    const stored = await this.readMatchingCredential();
+    if (
+      this.vault &&
+      !hasUsableLocalToken(stored) &&
+      new URL(fetchInputToUrl(input)).origin === new URL(this.serverUrl).origin
+    ) {
+      const lease = await this.vault.answer();
+      if (lease) return { lease };
+    }
+    if (!isKnownExpiredToken(stored)) return { stored };
+
+    logInfo('MCP OAuth stored token is expired; refreshing before request', {
+      name: this.serverName,
+      url: getUrlOrigin(this.serverUrl),
+    });
+    try {
+      await this.refreshCredential(stored);
+    } catch (error) {
+      return {
+        stored: await this.readMatchingCredential(),
+        expiryRefreshError: error,
+      };
+    }
+    return { stored: await this.readMatchingCredential() };
+  }
+
+  /**
+   * After a 401, the credential to send once more, or undefined to keep the
+   * 401: a refreshed local grant, or the vault's answer to the token this
+   * request carried.
+   */
+  private async recover(
+    sent: McpRequestCredential
+  ): Promise<McpRequestCredential | undefined> {
+    if ('lease' in sent) {
+      const lease = await this.vault?.refused(sent.lease);
+      return lease ? { lease } : undefined;
+    }
+    const { stored, expiryRefreshError } = sent;
+    if (!stored?.tokens?.refresh_token) return undefined;
+    // A refresh that failed in transit can still have rotated the refresh
+    // token at the provider, so a second attempt in this request could
+    // spend a dead token and clear the grant. Fail as a 401 refresh would.
+    if (expiryRefreshError !== undefined) throw expiryRefreshError;
+    if (!(await this.refreshCredential(stored))) return undefined;
+    return { stored: await this.readMatchingCredential() };
   }
 
   private async readMatchingCredential(): Promise<
@@ -1083,26 +985,16 @@ export class McpOAuthDriver {
     return (await this.readMatchingCredentialSnapshot()).credential;
   }
 
-  private async readMatchingCredentialSnapshot(): Promise<{
-    credential?: McpOAuthServerCredential;
-    revision: number;
-  }> {
-    const snapshot = await this.storage.readServerCredentialSnapshot(
-      this.serverName,
-      this.serverUrl
-    );
-    const credential = snapshot.credential;
-    if (!credential?.authorizationServerIssuer) {
-      return { revision: snapshot.revision };
-    }
-    const configuredIssuer = this.configuredAuthorizationServerIssuer;
-    if (
-      configuredIssuer &&
-      normalizeIssuer(credential.authorizationServerIssuer) !== configuredIssuer
-    ) {
-      return { revision: snapshot.revision };
-    }
-    return snapshot;
+  private get grantIdentity(): McpOAuthGrantIdentity {
+    return {
+      serverName: this.serverName,
+      serverUrl: this.serverUrl,
+      authorizationServerIssuer: this.configuredAuthorizationServerIssuer,
+    };
+  }
+
+  private async readMatchingCredentialSnapshot(): Promise<McpOAuthServerCredentialSnapshot> {
+    return await readGrantSnapshot(this.storage, this.grantIdentity);
   }
 
   /**
@@ -1197,20 +1089,6 @@ export class McpOAuthDriver {
     return new URL(declaredResource);
   }
 
-  private resolveRefreshResource(
-    storedResource: string | undefined
-  ): URL | undefined {
-    if (this.configuredResource === false) {
-      return undefined;
-    }
-    if (this.configuredResource !== undefined) {
-      return new VerbatimResourceUrl(this.configuredResource);
-    }
-    return storedResource
-      ? new VerbatimResourceUrl(storedResource)
-      : resourceUrlFromServerUrl(this.serverUrl);
-  }
-
   private resolveScope(discovery?: OAuthDiscoveryResult): string | undefined {
     return (
       this.configuredScopes?.join(' ') ||
@@ -1229,230 +1107,30 @@ export class McpOAuthDriver {
       return this.configuredTokenEndpointAuthMethod;
     }
 
-    const supportedAuthMethods =
-      authServerMetadata?.token_endpoint_auth_methods_supported;
-    const hasConfiguredSecret =
-      this.configuredClientInformation?.client_secret !== undefined;
-    const methods: McpOAuthTokenEndpointAuthMethod[] = hasConfiguredSecret
-      ? [
-          McpOAuthTokenEndpointAuthMethod.ClientSecretBasic,
-          McpOAuthTokenEndpointAuthMethod.ClientSecretPost,
-          McpOAuthTokenEndpointAuthMethod.None,
-        ]
-      : [
-          McpOAuthTokenEndpointAuthMethod.None,
-          McpOAuthTokenEndpointAuthMethod.ClientSecretBasic,
-          McpOAuthTokenEndpointAuthMethod.ClientSecretPost,
-        ];
-
-    for (const method of methods) {
-      if (supportedAuthMethods?.includes(method)) {
-        return method;
-      }
-    }
-
-    return hasConfiguredSecret
-      ? McpOAuthTokenEndpointAuthMethod.ClientSecretPost
-      : McpOAuthTokenEndpointAuthMethod.None;
-  }
-
-  private canRetryClientSecretBasicAsPost({
-    error,
-    clientInformation,
-    authServerMetadata,
-  }: {
-    error: unknown;
-    clientInformation: OAuthClientInformationMixed;
-    authServerMetadata?: AuthorizationServerMetadata;
-  }): boolean {
-    if (
-      this.configuredTokenEndpointAuthMethod ===
-      McpOAuthTokenEndpointAuthMethod.ClientSecretBasic
-    ) {
-      return false;
-    }
-    if (!hasClientSecret(clientInformation)) {
-      return false;
-    }
-    if (
-      !authServerMetadata?.token_endpoint_auth_methods_supported?.includes(
-        McpOAuthTokenEndpointAuthMethod.ClientSecretPost
-      )
-    ) {
-      return false;
-    }
-    if (
-      selectClientAuthMethod(clientInformation, authServerMetadata) !==
-      McpOAuthTokenEndpointAuthMethod.ClientSecretBasic
-    ) {
-      return false;
-    }
-    return isClientAuthenticationFailure(error);
-  }
-
-  private async exchangeAuthorizationWithClientAuthFallback({
-    authorizationServerIssuer,
-    authServerMetadata,
-    clientInformation,
-    authorizationCode,
-    codeVerifier,
-    redirectUri,
-    resource,
-    fetchFn,
-  }: {
-    authorizationServerIssuer: string;
-    authServerMetadata?: AuthorizationServerMetadata;
-    clientInformation: OAuthClientInformationMixed;
-    authorizationCode: string;
-    codeVerifier: string;
-    redirectUri: string;
-    resource: URL | undefined;
-    fetchFn: FetchLike;
-  }): Promise<{
-    tokens: OAuthTokens;
-    clientInformation: OAuthClientInformationMixed;
-  }> {
-    try {
-      return {
-        tokens: await exchangeAuthorization(authorizationServerIssuer, {
-          metadata: authServerMetadata,
-          clientInformation,
-          authorizationCode,
-          codeVerifier,
-          redirectUri,
-          resource,
-          fetchFn,
-        }),
-        clientInformation,
-      };
-    } catch (error) {
-      if (
-        !this.canRetryClientSecretBasicAsPost({
-          error,
-          clientInformation,
-          authServerMetadata,
-        })
-      ) {
-        throw error;
-      }
-      logWarn(
-        'Retrying MCP OAuth code exchange with client_secret_post authentication',
-        {
-          name: this.serverName,
-          url: getUrlOrigin(this.serverUrl),
-          baseUrl: getUrlOrigin(authorizationServerIssuer),
-          reason: 'client_secret_basic_rejected',
-        }
-      );
-      const postClientInformation =
-        withClientSecretPostAuthMethod(clientInformation);
-      return {
-        tokens: await exchangeAuthorization(authorizationServerIssuer, {
-          metadata: authServerMetadata,
-          clientInformation: postClientInformation,
-          authorizationCode,
-          codeVerifier,
-          redirectUri,
-          resource,
-          fetchFn,
-          addClientAuthentication: addClientSecretPostAuthentication(
-            postClientInformation
-          ),
-        }),
-        clientInformation: postClientInformation,
-      };
-    }
-  }
-
-  private async refreshAuthorizationWithClientAuthFallback({
-    authorizationServerIssuer,
-    authServerMetadata,
-    clientInformation,
-    refreshToken,
-    resource,
-    fetchFn,
-  }: {
-    authorizationServerIssuer: string;
-    authServerMetadata?: AuthorizationServerMetadata;
-    clientInformation: OAuthClientInformationMixed;
-    refreshToken: string;
-    resource: URL | undefined;
-    fetchFn: FetchLike;
-  }): Promise<{
-    tokens: OAuthTokens;
-    clientInformation: OAuthClientInformationMixed;
-  }> {
-    try {
-      return {
-        tokens: await refreshAuthorization(authorizationServerIssuer, {
-          metadata: authServerMetadata,
-          clientInformation,
-          refreshToken,
-          resource,
-          fetchFn,
-        }),
-        clientInformation,
-      };
-    } catch (error) {
-      if (
-        !this.canRetryClientSecretBasicAsPost({
-          error,
-          clientInformation,
-          authServerMetadata,
-        })
-      ) {
-        throw error;
-      }
-      logWarn(
-        'Retrying MCP OAuth token refresh with client_secret_post authentication',
-        {
-          name: this.serverName,
-          url: getUrlOrigin(this.serverUrl),
-          baseUrl: getUrlOrigin(authorizationServerIssuer),
-          reason: 'client_secret_basic_rejected',
-        }
-      );
-      const postClientInformation =
-        withClientSecretPostAuthMethod(clientInformation);
-      return {
-        tokens: await refreshAuthorization(authorizationServerIssuer, {
-          metadata: authServerMetadata,
-          clientInformation: postClientInformation,
-          refreshToken,
-          resource,
-          fetchFn,
-          addClientAuthentication: addClientSecretPostAuthentication(
-            postClientInformation
-          ),
-        }),
-        clientInformation: postClientInformation,
-      };
-    }
+    return selectTokenEndpointAuthMethod({
+      supportedMethods:
+        authServerMetadata?.token_endpoint_auth_methods_supported,
+      hasClientSecret:
+        this.configuredClientInformation?.client_secret !== undefined,
+    });
   }
 
   private clientMetadata(
     discovery?: OAuthDiscoveryResult
   ): OAuthClientMetadata {
-    return {
-      client_name: MCP_OAUTH_CLIENT_NAME,
-      client_uri: MCP_OAUTH_CLIENT_URI,
-      logo_uri: MCP_OAUTH_CLIENT_METADATA.logo_uri,
+    return dynamicClientMetadata({
       // Keep DCR coverage independent of the compact CIMD document to avoid
       // re-registration churn when callback ports drift. Include the active
       // URI for configured ports or remote callbacks outside the default set.
-      redirect_uris: [
-        ...new Set([
-          ...MCP_OAUTH_DYNAMIC_CLIENT_REDIRECT_URIS,
-          this.redirectUrl,
-        ]),
+      redirectUris: [
+        ...MCP_OAUTH_DYNAMIC_CLIENT_REDIRECT_URIS,
+        this.redirectUrl,
       ],
-      grant_types: ['authorization_code', 'refresh_token'],
-      response_types: ['code'],
-      token_endpoint_auth_method: this.getTokenEndpointAuthMethod(
+      tokenEndpointAuthMethod: this.getTokenEndpointAuthMethod(
         discovery?.authServerMetadata
       ),
       scope: this.resolveScope(discovery),
-    };
+    });
   }
 
   private resolveClientMetadataUrl(
@@ -1638,55 +1316,32 @@ export class McpOAuthDriver {
     });
   }
 
-  /**
-   * Registers with the full redirect-URI allow-list, retrying once with only
-   * the active callback URI when the authorization server rejects the large
-   * set during metadata validation. RFC 7591 permits redirect_uris arrays and
-   * GitLab accepts all 110, but strictly-validating servers are an external
-   * compatibility boundary we cannot enumerate; only a metadata rejection
-   * (never transport, quota, or policy failures) earns the retry.
-   */
   private async registerDynamicClient(
     authorizationServerIssuer: string,
     discovery: OAuthDiscoveryResult
   ): Promise<OAuthClientInformationMixed> {
-    const fetchFn = this.buildSandboxedFetch('oauth client registration');
-    try {
-      return await registerClient(authorizationServerIssuer, {
-        metadata: discovery.authServerMetadata,
-        clientMetadata: this.clientMetadata(discovery),
-        fetchFn,
-      });
-    } catch (error) {
-      if (!isRedirectSetRejection(error)) {
-        throw error;
-      }
-      logWarn(
-        'MCP OAuth redirect-set registration rejected, retrying with the active callback URI',
-        {
-          name: this.serverName,
-          url: getUrlOrigin(this.serverUrl),
-          baseUrl: getUrlOrigin(authorizationServerIssuer),
-          reason: 'registration_redirect_set_rejected',
-          cause: error,
-        }
-      );
-      return await registerClient(authorizationServerIssuer, {
-        metadata: discovery.authServerMetadata,
-        clientMetadata: {
-          ...this.clientMetadata(discovery),
-          redirect_uris: [this.redirectUrl],
-        },
-        fetchFn,
-      });
-    }
+    return await registerClientWithRedirectFallback({
+      authorizationServerIssuer,
+      authServerMetadata: discovery.authServerMetadata,
+      clientMetadata: this.clientMetadata(discovery),
+      activeRedirectUri: this.redirectUrl,
+      fetchFn: this.buildSandboxedFetch('oauth client registration'),
+      onRedirectSetRejected: (error) => {
+        logWarn(
+          'MCP OAuth redirect-set registration rejected, retrying with the active callback URI',
+          {
+            name: this.serverName,
+            url: getUrlOrigin(this.serverUrl),
+            baseUrl: getUrlOrigin(authorizationServerIssuer),
+            reason: 'registration_redirect_set_rejected',
+            cause: error,
+          }
+        );
+      },
+    });
   }
 
-  private async resolveDiscovery({
-    allowNetwork = true,
-  }: {
-    allowNetwork?: boolean;
-  } = {}): Promise<OAuthDiscoveryResult> {
+  private async resolveDiscovery(): Promise<OAuthDiscoveryResult> {
     const localMetadata = this.discoveredMetadata;
     if (localMetadata?.authServerMetadata || localMetadata?.resourceMetadata) {
       return {
@@ -1697,19 +1352,21 @@ export class McpOAuthDriver {
       };
     }
 
-    if (!allowNetwork) {
-      return { requiresAuth: true };
-    }
-
     return await OAuthDiscovery.discoverOAuthSupport(this.serverUrl, {
       challenge: this.observedChallenge,
-      fetchFn: this.buildSandboxedFetch('oauth discovery'),
+      fetchFn: this.buildSandboxedFetch(McpOAuthGrantRefreshPhase.Discovery),
     });
   }
 
-  private resolveAuthorizationServerIssuer(
-    discovery: OAuthDiscoveryResult
-  ): string {
+  /**
+   * Returns the normalized issuer that routes and stores credentials, and the
+   * identifier as published or configured, which RFC 9207 compares by exact
+   * string with the authorization response's `iss`.
+   */
+  private resolveAuthorizationServerIssuer(discovery: OAuthDiscoveryResult): {
+    authorizationServerIssuer: string;
+    issuerIdentifier: string;
+  } {
     const discoveredIssuer =
       discovery.authServerMetadata?.issuer ??
       discovery.resourceMetadata?.authorization_servers?.[0];
@@ -1757,7 +1414,13 @@ export class McpOAuthDriver {
       baseUrl: getUrlOrigin(normalized),
       reason: issuerSource,
     });
-    return normalized;
+    return {
+      authorizationServerIssuer: normalized,
+      issuerIdentifier:
+        discovery.authServerMetadata?.issuer ??
+        this.configuredAuthorizationServerIssuerIdentifier ??
+        issuer,
+    };
   }
 
   private notifyAuthorizationRequired({
@@ -1796,18 +1459,54 @@ export class McpOAuthDriver {
     });
   }
 
+  /**
+   * Undefined unless the opt-in `mcp_oauth_iss_validation_enabled` gate is
+   * on; without it, repeated `iss` parameters also go through.
+   */
+  private async authorizationResponseIssuerValidator({
+    discovery,
+    expectedIssuer,
+  }: {
+    discovery: OAuthDiscoveryResult;
+    expectedIssuer: string;
+  }): Promise<AuthorizationResponseIssuerValidator | undefined> {
+    if (!(await OAuthDiscovery.isIssuerValidationEnabled())) {
+      return undefined;
+    }
+    return (issuerParameter) => {
+      // A relayed code with no observation is treated as a response without
+      // `iss`: the gate turns on only after every supported sender forwards it.
+      const failure = authorizationResponseIssuerFailure({
+        issuerParameter: issuerParameter ?? {},
+        expectedIssuer,
+        authServerMetadata: discovery.authServerMetadata,
+      });
+      if (!failure) return undefined;
+      return new McpOAuthGuidanceError(
+        'MCP OAuth authorization response failed issuer validation',
+        {
+          name: this.serverName,
+          url: getUrlOrigin(this.serverUrl),
+          baseUrl: getUrlOrigin(expectedIssuer),
+          reason: failure,
+          errorMessage: authorizationResponseIssuerGuidance(failure),
+        }
+      );
+    };
+  }
+
   private async waitForAuthorizationCode(
-    state: string
-  ): Promise<{ code: string }> {
+    state: string,
+    validateIssuer: AuthorizationResponseIssuerValidator | undefined
+  ): Promise<string> {
+    const waitParams = {
+      state,
+      serverName: this.serverName,
+      validateIssuer,
+    };
     const pendingCode = this.isRemoteSession
-      ? this.callbackServer.waitForSubmittedCodeWithState({
-          state,
-          serverName: this.serverName,
-        })
-      : this.callbackServer.waitForCallbackWithState({
-          state,
-          serverName: this.serverName,
-        });
+      ? this.callbackServer.waitForSubmittedCodeWithState(waitParams)
+      : this.callbackServer.waitForCallbackWithState(waitParams);
 
     // When the timeout below cancels the pending callback it rejects this
     // promise too; absorb that losing-race rejection so it never surfaces as an
@@ -1854,7 +1553,7 @@ export class McpOAuthDriver {
         );
       }
 
-      return { code: result.code };
+      return result.code;
     } finally {
       if (timeoutHandle) {
         clearTimeout(timeoutHandle);

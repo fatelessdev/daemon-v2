@@ -2,6 +2,7 @@ import { ConfigItemCategory } from '@factory/common/api/config-sync';
 import { DaemonConfigSyncFailureReason as ConfigSyncFailureReason } from '@factory/droid-sdk-core/protocol/daemon';
 import { logWarn } from '@factory/logging';
 
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 import { ConfigSyncIdentity } from './ConfigSyncIdentity';
 import { ConfigSyncError } from './errors';
 import {
@@ -11,7 +12,6 @@ import {
   parseConfigSnapshot,
 } from './utils';
 import { assertValidConfigItem } from './validation';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 
 import type {
   ConfigDiscoveredSource,

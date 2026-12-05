@@ -2,15 +2,28 @@ import path from 'path';
 
 import { logWarn } from '@factory/logging';
 
-import { formatSkippedGuidelineNote } from '@/utils/agentsMdGuidelines';
+import {
+  formatSkippedGuidelineNote,
+  wrapGuidelineContent,
+} from '@/utils/agentsMdGuidelines';
 import { DynamicContextDiscovery } from '@/utils/dynamicContextDiscovery';
+import { GuidelineSurface, GuidelineTag } from '@/utils/enums';
 import {
   scanAgentsMdGuidelines,
   scanDesignMdGuidelines,
 } from '@/utils/factoryPaths';
-import type { CommandBlock, SkippedGuideline } from '@/utils/types';
+import type {
+  CommandBlock,
+  GuidelineFile,
+  SkippedGuideline,
+} from '@/utils/types';
 
 const MAX_GUIDELINES_TOTAL_SIZE = 80_000; // 80k characters
+// A cut file is included only when more than its wrapper and note fits.
+const MIN_TRUNCATED_BLOCK_SIZE = 200;
+// Room left for the wrapper and truncation note, which together take 99.
+const TRUNCATION_OVERHEAD = 100;
+const TRUNCATION_NOTE = `... [truncated - guidelines exceed ${MAX_GUIDELINES_TOTAL_SIZE} character limit]`;
 
 function getGuidelineDisplayPath(guideline: {
   filePath: string;
@@ -27,7 +40,6 @@ function getGuidelineDisplayPath(guideline: {
 /**
  * Renders guideline files that exist but were refused, so the model can tell
  * the user why their rules are missing instead of the file vanishing silently.
- * The `cat <path>` command keeps personal notes in the personal section.
  */
 function getSkippedGuidelineBlocks(
   skipped: ReadonlyArray<SkippedGuideline<readonly string[]>>
@@ -38,114 +50,38 @@ function getSkippedGuidelineBlocks(
   }));
 }
 
-export async function getGuidelinesInfo(
-  currentFolder: string
-): Promise<CommandBlock[]> {
-  const { guidelines, skipped } = await scanAgentsMdGuidelines({
-    startPath: currentFolder,
-  });
-  const skippedBlocks = getSkippedGuidelineBlocks(skipped);
-
-  const skippedFilePaths = skipped.map((guideline) => guideline.filePath);
-
-  if (guidelines.length === 0) {
-    const discovery = DynamicContextDiscovery.getInstance();
-    discovery.seedLoadedGuidelines([], skippedFilePaths);
-    return skippedBlocks;
-  }
-
+/**
+ * Wraps guideline files in order within the shared size budget, measured on
+ * the escaped, wrapped text the model reads: whole files while they fit, then
+ * the first that does not, cut to the space left. Only whole files count as
+ * included, so a cut one stays eligible for dynamic discovery.
+ */
+function getBudgetedGuidelineBlocks(
+  guidelines: ReadonlyArray<GuidelineFile<readonly string[]>>,
+  tag: GuidelineTag,
+  truncationWarning: string
+): { blocks: CommandBlock[]; includedFilePaths: string[] } {
   const blocks: CommandBlock[] = [];
   const includedFilePaths: string[] = [];
   let totalSize = 0;
 
   for (const guideline of guidelines) {
-    const displayPath = getGuidelineDisplayPath(guideline);
+    const cmd = `cat ${getGuidelineDisplayPath(guideline)}`;
+    const content = guideline.content.trimEnd();
+    const out = wrapGuidelineContent(tag, content);
 
-    const wrappedContent = `<coding_guidelines>\n${guideline.content.trimEnd()}\n</coding_guidelines>`;
-    const blockSize = wrappedContent.length;
-
-    // Check if adding this block would exceed the limit
-    if (totalSize + blockSize > MAX_GUIDELINES_TOTAL_SIZE) {
+    if (totalSize + out.length > MAX_GUIDELINES_TOTAL_SIZE) {
       const remainingSpace = MAX_GUIDELINES_TOTAL_SIZE - totalSize;
-
-      // Only include partial content if we have meaningful space (>200 chars)
-      if (remainingSpace > 200) {
-        // Calculate how much content we can fit
-        const availableContentSpace = remainingSpace - 100; // Reserve space for wrapper + marker
-        const trimmedContent = guideline.content.slice(
-          0,
-          availableContentSpace
-        );
-
+      if (remainingSpace > MIN_TRUNCATED_BLOCK_SIZE) {
         blocks.push({
-          cmd: `cat ${displayPath}`,
-          out: `<coding_guidelines>\n${trimmedContent.trimEnd()}\n... [truncated - guidelines exceed ${MAX_GUIDELINES_TOTAL_SIZE} character limit]\n</coding_guidelines>`,
+          cmd,
+          out: wrapGuidelineContent(tag, content, {
+            maxContentChars: remainingSpace - TRUNCATION_OVERHEAD,
+            note: TRUNCATION_NOTE,
+          }),
         });
       }
-
-      // Log warning about truncation
-      logWarn('Guidelines truncated due to size limit', {
-        totalCount: guidelines.length,
-        fileCount: blocks.length,
-        skippedCount: guidelines.length - blocks.length,
-      });
-      break; // Stop processing remaining files
-    }
-
-    // Add block normally
-    blocks.push({
-      cmd: `cat ${displayPath}`,
-      out: wrappedContent,
-    });
-    includedFilePaths.push(guideline.filePath);
-    totalSize += blockSize;
-  }
-
-  // Seed only guidelines that were fully included in the output,
-  // so truncated guidelines remain eligible for dynamic discovery later.
-  const discovery = DynamicContextDiscovery.getInstance();
-  discovery.seedLoadedGuidelines(includedFilePaths, skippedFilePaths);
-
-  return [...blocks, ...skippedBlocks];
-}
-
-export async function getDesignGuidelinesInfo(
-  currentFolder: string
-): Promise<CommandBlock[]> {
-  const { guidelines, skipped } = await scanDesignMdGuidelines({
-    startPath: currentFolder,
-  });
-  const skippedBlocks = getSkippedGuidelineBlocks(skipped);
-  if (guidelines.length === 0) {
-    return skippedBlocks;
-  }
-
-  const blocks: CommandBlock[] = [];
-  let totalSize = 0;
-
-  for (const guideline of guidelines) {
-    const displayPath = getGuidelineDisplayPath(guideline);
-
-    const wrappedContent = `<design_guidelines>\n${guideline.content.trimEnd()}\n</design_guidelines>`;
-    const blockSize = wrappedContent.length;
-
-    if (totalSize + blockSize > MAX_GUIDELINES_TOTAL_SIZE) {
-      const remainingSpace = MAX_GUIDELINES_TOTAL_SIZE - totalSize;
-
-      if (remainingSpace > 200) {
-        const availableContentSpace = remainingSpace - 100;
-        const trimmedContent = guideline.content.slice(
-          0,
-          availableContentSpace
-        );
-
-        blocks.push({
-          cmd: `cat ${displayPath}`,
-          out: `<design_guidelines>\n${trimmedContent.trimEnd()}\n... [truncated - guidelines exceed ${MAX_GUIDELINES_TOTAL_SIZE} character limit]\n</design_guidelines>`,
-        });
-      }
-
-      logWarn('Design guidelines truncated due to size limit', {
+      logWarn(truncationWarning, {
         totalCount: guidelines.length,
         fileCount: blocks.length,
         skippedCount: guidelines.length - blocks.length,
@@ -153,12 +89,73 @@ export async function getDesignGuidelinesInfo(
       break;
     }
 
-    blocks.push({
-      cmd: `cat ${displayPath}`,
-      out: wrappedContent,
-    });
-    totalSize += blockSize;
+    blocks.push({ cmd, out });
+    includedFilePaths.push(guideline.filePath);
+    totalSize += out.length;
   }
 
-  return [...blocks, ...skippedBlocks];
+  return { blocks, includedFilePaths };
+}
+
+/** The project's AGENTS.md files for `currentFolder`, as the environment block shows them. */
+export async function getGuidelinesInfo(
+  currentFolder: string
+): Promise<CommandBlock[]> {
+  const { guidelines, skipped } = await scanAgentsMdGuidelines({
+    startPath: currentFolder,
+    surface: GuidelineSurface.Project,
+  });
+  const { blocks, includedFilePaths } = getBudgetedGuidelineBlocks(
+    guidelines,
+    GuidelineTag.Coding,
+    'Guidelines truncated due to size limit'
+  );
+  DynamicContextDiscovery.getInstance().seedLoadedGuidelines(
+    includedFilePaths,
+    skipped.map((guideline) => guideline.filePath)
+  );
+  return [...blocks, ...getSkippedGuidelineBlocks(skipped)];
+}
+
+/** The project's DESIGN.md files for `currentFolder`, as the environment block shows them. */
+export async function getDesignGuidelinesInfo(
+  currentFolder: string
+): Promise<CommandBlock[]> {
+  const { guidelines, skipped } = await scanDesignMdGuidelines({
+    startPath: currentFolder,
+    surface: GuidelineSurface.Project,
+  });
+  const { blocks } = getBudgetedGuidelineBlocks(
+    guidelines,
+    GuidelineTag.Design,
+    'Design guidelines truncated due to size limit'
+  );
+  return [...blocks, ...getSkippedGuidelineBlocks(skipped)];
+}
+
+/**
+ * The user's personal AGENTS.md then DESIGN.md files, each kind within its
+ * own budget, so no project file can crowd them out. Dynamic discovery only
+ * walks project directories, so there is no loaded state to seed.
+ */
+export async function getPersonalGuidelinesInfo(): Promise<CommandBlock[]> {
+  const options = { surface: GuidelineSurface.Personal };
+  const [coding, design] = await Promise.all([
+    scanAgentsMdGuidelines(options),
+    scanDesignMdGuidelines(options),
+  ]);
+  return [
+    ...getBudgetedGuidelineBlocks(
+      coding.guidelines,
+      GuidelineTag.Coding,
+      'Personal guidelines truncated due to size limit'
+    ).blocks,
+    ...getSkippedGuidelineBlocks(coding.skipped),
+    ...getBudgetedGuidelineBlocks(
+      design.guidelines,
+      GuidelineTag.Design,
+      'Personal design guidelines truncated due to size limit'
+    ).blocks,
+    ...getSkippedGuidelineBlocks(design.skipped),
+  ];
 }

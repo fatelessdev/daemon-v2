@@ -10,39 +10,13 @@ export enum TaskCompletionCategory {
 }
 
 /**
- * Reason codes attached to capacity/lineage rejections. Stable identifiers for
- * control flow and metric labels; callers map them to localized user messages.
+ * Reason codes attached to depth and lineage rejections. Stable identifiers for
+ * control flow; callers map them to localized user messages.
  */
 export enum TaskInvocationRejectionReason {
   DepthLimit = 'task_depth_limit',
-  ConcurrencyLimit = 'task_concurrency_limit',
   LineageTooDeep = 'task_lineage_too_deep',
   LineageCycle = 'task_lineage_cycle',
-}
-
-/** Unsupported scope for a subagent-initiated Task call. */
-export enum NestedTaskScopeViolation {
-  OverDepth = 'over_depth',
-}
-
-/**
- * How far a durable turn recovery may go to reach the evidence.
- *
- * The policy is the caller's, not the service's: a foreground fallback and a
- * non-blocking lookup must never cause remote work, while a blocking caller
- * that already owns an overall budget may spend part of it connecting.
- */
-export enum TaskOutcomeRecoveryPolicy {
-  /**
-   * Local transcript, plus a remote machine that happens to be connected
-   * already. Never creates a manager, connects, or wakes a computer.
-   */
-  PassiveRemote = 'passive_remote',
-  /**
-   * Local transcript, plus a remote read that may connect or wake the owning
-   * computer inside the operation's single remaining budget.
-   */
-  ConnectRemote = 'connect_remote',
 }
 
 /**
@@ -59,15 +33,11 @@ export enum TaskOutcomeRecoveryUnavailableReason {
   GenerationChanged = 'generation_changed',
   /** Missing, malformed, conflicting, mismatched, or unanchored evidence. */
   EvidenceMissing = 'evidence_missing',
-  /** The owning machine is not reachable under the caller's policy. */
-  RemoteUnreachable = 'remote_unreachable',
-  /** The peer daemon does not implement the durable outcome read. */
-  Unsupported = 'unsupported',
   /** The operation's single budget was spent before evidence was applied. */
   DeadlineExceeded = 'deadline_exceeded',
   /** The caller cancelled the operation. */
   Canceled = 'canceled',
-  /** An auth, I/O, or protocol failure, whose own classification is kept. */
+  /** Any other read failure, whose own classification is kept. */
   ReadFailed = 'read_failed',
 }
 
@@ -79,6 +49,16 @@ export enum TaskHostMembership {
   ForeignHostAlive = 'foreign_host_alive',
   /** The host cannot be compared or probed, so only the lease applies. */
   Unknown = 'unknown',
+}
+
+/** What closing one exact Task generation did. */
+export enum TaskGenerationCloseOutcome {
+  /** The generation owned the child and was active: it was closed. */
+  Closed = 'closed',
+  /** The generation owns the child but already finished; nothing was done. */
+  Finished = 'finished',
+  /** A newer generation owns the child; this one was neither closed nor stamped. */
+  Superseded = 'superseded',
 }
 
 /** Outcome of the generation- and deadline-fenced recovery write. */

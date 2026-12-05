@@ -1,12 +1,11 @@
 import { trace } from '@opentelemetry/api';
 
-import { JsonRpcBaseRequest } from '@factory/droid-sdk-core/protocol/shared';
+import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
 import {
-  getRequestAttributionLogContext,
-  getRequestStore,
-  runRequestStore,
-  type RequestLocalContext,
-} from '@factory/logging';
+  ClientType,
+  JsonRpcBaseRequest,
+} from '@factory/droid-sdk-core/protocol/shared';
+import { runWithAttribution } from '@factory/logging';
 import {
   OtelTracing,
   SpanAttribute,
@@ -14,27 +13,25 @@ import {
   SpanStatusCode,
 } from '@factory/logging/tracing';
 
-import type { BaseResponse } from './types';
 import type { IAuthedDaemonConnection } from '../types';
+import type { BaseResponse } from './types';
+import type { ClientRequestAttribution } from '@factory/droid-sdk-core/protocol/shared';
 import type { Span } from '@opentelemetry/api';
 
-function clearRequestAttribution(
-  context: RequestLocalContext
-): RequestLocalContext {
-  const {
-    clientType: _clientType,
-    sdkLanguage: _sdkLanguage,
-    sdkVersion: _sdkVersion,
-    requestAttribution: _requestAttribution,
-    ...rest
-  } = context;
-  return rest;
-}
+/**
+ * What a connection declared itself as when it authenticated, for the
+ * callers taken at their word about what only the backend sends: a message's
+ * explicit source, a PR auto-fix message id, the automation surface.
+ */
+export const TRUSTED_EXPLICIT_USER_MESSAGE_SOURCE_CALLERS = new Set<string>([
+  ClientType.Backend,
+]);
 
 export abstract class BaseRequestHandler {
   protected abstract dispatch(
     context: IAuthedDaemonConnection,
-    request: JsonRpcBaseRequest
+    request: JsonRpcBaseRequest,
+    envelopeSpan?: Span
   ): BaseResponse | Promise<BaseResponse>;
 
   /**
@@ -78,6 +75,7 @@ export abstract class BaseRequestHandler {
           [SpanAttribute.FACTORY_MACHINE_TYPE]: tracing.machineType,
         }),
         ...(tracing?.machineProvider && {
+          [SpanAttribute.FACTORY_COMPUTER_PROVIDER]: tracing.machineProvider,
           [SpanAttribute.FACTORY_MACHINE_PROVIDER]: tracing.machineProvider,
         }),
         ...(tracing?.daemonTransport && {
@@ -93,17 +91,13 @@ export abstract class BaseRequestHandler {
     const result = await OtelTracing.trace(
       SpanName.DAEMON_RPC_DISPATCH,
       async (dispatchSpan) => {
-        const requestAttribution = context.requestAttribution;
-        const dispatch = async () => await this.dispatch(context, request);
-        const ambientContext = clearRequestAttribution(getRequestStore() ?? {});
-        const requestContext = requestAttribution
-          ? {
-              ...ambientContext,
-              requestAttribution,
-              ...getRequestAttributionLogContext(requestAttribution),
-            }
-          : ambientContext;
-        const res = await runRequestStore(requestContext, dispatch);
+        // The frame names its caller or the connection's default applies; a
+        // stamping connection has none, so an unnamed request is unknown.
+        const res = await runWithAttribution(
+          BaseRequestHandler.namedCaller(context, request) ??
+            context.requestAttribution,
+          async () => await this.dispatch(context, request, envelopeSpan)
+        );
         if (res.error) {
           BaseRequestHandler.markError(dispatchSpan, res.error.code);
         }
@@ -116,6 +110,30 @@ export abstract class BaseRequestHandler {
     }
 
     return result;
+  }
+
+  /**
+   * The caller a frame names. The backend names the automation surface only
+   * on a connection it opened to run an automation, so that pair is kept only
+   * from a connection that declared itself the backend when it authenticated;
+   * from any other the surface is dropped and the rest of the named caller
+   * kept. The declaration is not verified, so this narrows who can name the
+   * pair and is not proof of who did.
+   */
+  private static namedCaller(
+    context: IAuthedDaemonConnection,
+    request: JsonRpcBaseRequest
+  ): ClientRequestAttribution | undefined {
+    const named = request._meta?.requestAttribution;
+    if (
+      named?.client !== ClientType.Backend ||
+      named.requestSurface !== SessionOrigin.Automation ||
+      TRUSTED_EXPLICIT_USER_MESSAGE_SOURCE_CALLERS.has(context.caller)
+    ) {
+      return named;
+    }
+    const { requestSurface: _requestSurface, ...unsurfaced } = named;
+    return unsurfaced;
   }
 
   private static extractSessionId(params: unknown): string | undefined {

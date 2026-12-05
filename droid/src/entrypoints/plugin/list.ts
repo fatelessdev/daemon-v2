@@ -1,9 +1,12 @@
-import { sortBy } from 'lodash-es';
+import { sortBy, uniq } from 'lodash-es';
 
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { PluginMarketplaceManager } from '@factory/runtime/settings';
 
-import { pluginDisabledAttribution } from '@/components/plugin/pluginDisplay';
+import {
+  pluginDisabledAttribution,
+  sanitizePluginText,
+} from '@/components/plugin/pluginDisplay';
 import {
   PluginCommandOptions,
   PluginCommandResult,
@@ -75,9 +78,28 @@ export async function handleListCommand(
       ),
     });
 
+    // Load warnings name what failed to load, such as an ignored hook. They
+    // are keyed by plugin id, so a plugin listed at two scopes shows them once.
+    const warningsByPlugin = settingsManager.getPluginLoadWarningsByPlugin();
+    const warningLines = uniq(sortedPlugins.map(({ id }) => id)).flatMap(
+      (id) => {
+        const warnings = warningsByPlugin.get(id) ?? [];
+        return warnings.length === 0
+          ? []
+          : [
+              '',
+              `${sanitizePluginText(id)}:`,
+              ...warnings.map(
+                ({ component, error }) =>
+                  `  ${sanitizePluginText(component)}: ${sanitizePluginText(error)}`
+              ),
+            ];
+      }
+    );
+
     return {
       success: true,
-      message: table,
+      message: [table, ...warningLines].join('\n'),
     };
   } catch (error) {
     return {

@@ -30,6 +30,7 @@ import {
   toAutomationTemplateId,
   toSessionPrivacy,
 } from '@factory/utils/automations';
+import { assertNever } from '@factory/utils/errors';
 
 // =============================================================================
 // File System Helpers
@@ -300,6 +301,14 @@ async function parseAutomationConfig(automationPath: string): Promise<{
     config.creationSource = creationSource;
   }
 
+  const creationSessionId =
+    AutomationsHeartbeatSchema.shape.creationSessionId.parse(
+      metadata.creationSessionId
+    );
+  if (creationSessionId) {
+    config.creationSessionId = creationSessionId;
+  }
+
   const targetSessionId =
     AutomationsHeartbeatSchema.shape.targetSessionId.parse(
       metadata.targetSessionId
@@ -366,6 +375,53 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /**
+ * The trimmed string when the field is a nonempty string, else `undefined`:
+ * a field of another type reads as absent, as a missing one does, so a
+ * malformed field cannot fail the read of the others.
+ */
+function usableIdentityField(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  return value.trim() || undefined;
+}
+
+/**
+ * The identity the text of a `state.json` carries: the automation `id`, and
+ * the session of the run the daemon last registered (`lastRunSessionId`),
+ * which is what ties a scaffold to a running session when it has no id yet.
+ * Shared by every reader of the file's identity (the loader's async read and
+ * the file guard's sync read), so the two never disagree on malformed
+ * content. Purposefully narrow so it does not pull in the daemon-only state
+ * schema, which lives in daemon-core.
+ *
+ * - `id`: the trimmed, nonempty id
+ * - `no_id`: a JSON object without a usable `id`
+ * - `not_object`: JSON that is not an object (`null`, an array, a string)
+ * - `not_json`: text that does not parse
+ */
+export function parseAutomationIdFromState(
+  content: string
+):
+  | { kind: 'id'; id: string; lastRunSessionId?: string }
+  | { kind: 'no_id'; lastRunSessionId?: string }
+  | { kind: 'not_object' }
+  | { kind: 'not_json' } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (parseError) {
+    if (parseError instanceof SyntaxError) return { kind: 'not_json' };
+    throw parseError;
+  }
+  if (!isPlainRecord(parsed)) return { kind: 'not_object' };
+  const lastRunSessionId = usableIdentityField(parsed.lastRunSessionId);
+  const session = lastRunSessionId === undefined ? {} : { lastRunSessionId };
+  const id = usableIdentityField(parsed.id);
+  return id === undefined
+    ? { kind: 'no_id', ...session }
+    : { kind: 'id', id, ...session };
+}
+
+/**
  * Read the automation `id` from state.json if present.
  *
  * Distinguishes "no id recorded" from "identity unreadable": a missing file
@@ -394,25 +450,26 @@ async function readIdFromStateFile(
     });
     return { readable: false, id: null };
   }
-  try {
-    const parsed: unknown = JSON.parse(content);
-    if (!isPlainRecord(parsed)) {
+  const parsed = parseAutomationIdFromState(content);
+  switch (parsed.kind) {
+    case 'id':
+      return { readable: true, id: parsed.id };
+    case 'no_id':
+      return { readable: true, id: null };
+    case 'not_object':
       // Corrupt content (`null`, an array, a bare string): treat exactly
       // like unparseable JSON so the caller never mints over it.
       logWarn('[Automation] Automation state.json is not an object', {
         path: stateFilePath,
       });
       return { readable: false, id: null };
-    }
-    if (typeof parsed.id === 'string' && parsed.id.trim()) {
-      return { readable: true, id: parsed.id.trim() };
-    }
-    return { readable: true, id: null };
-  } catch (parseError) {
-    logWarn('[Automation] Failed to parse automation state.json for id', {
-      cause: parseError,
-    });
-    return { readable: false, id: null };
+    case 'not_json':
+      logWarn('[Automation] Failed to parse automation state.json for id', {
+        path: stateFilePath,
+      });
+      return { readable: false, id: null };
+    default:
+      return assertNever(parsed);
   }
 }
 

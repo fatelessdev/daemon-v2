@@ -22,6 +22,9 @@ import {
   getSessionTitleMatchScore,
 } from '@factory/utils/session-search';
 
+import { resolveActiveOrgVisibility } from '../../auth/src';
+import { getFactoryHome } from '../../cli/src';
+import { readValidatedSessionSummary } from '../../session-paths/src';
 import {
   CANDIDATE_MULTIPLIER,
   DEFAULT_CONTEXT_CHARS,
@@ -39,10 +42,8 @@ import { getExtractorOptionsByKind } from './extractors/index';
 import { listAllSessionJsonlFiles } from './file-discovery';
 import { searchWithWorkerPool } from './search-worker-pool';
 import { extractDocsFromMessageEvent } from './sessionDocExtraction';
-import { resolveActiveOrgVisibility } from '../../auth/src';
-import { getFactoryHome } from '../../cli/src';
-import { readValidatedSessionSummary } from '../../session-paths/src';
 
+import type { ActiveOrgVisibility } from '../../auth/src';
 import type {
   DroidFindHit,
   DroidFindOptions,
@@ -50,7 +51,6 @@ import type {
   DroidFindSessionResult,
   SessionJsonlFileHandle,
 } from './types';
-import type { ActiveOrgVisibility } from '../../auth/src';
 import type {
   DroidMessageEvent,
   DroidSessionEvent,

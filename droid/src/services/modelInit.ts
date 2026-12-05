@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 
+import { ChatFailureReason } from '@factory/droid-core/core/enums';
 import { ModelInit } from '@factory/droid-core/llms/client/llmClients';
 import { getCustomOpenAIResponsesWsConfig } from '@factory/droid-core/llms/client/responsesWebSocket';
+import { isMissingCredentialsError } from '@factory/droid-core/llms/errors';
 import {
   ApiProvider,
   ModelProvider,
 } from '@factory/droid-sdk-core/protocol/llm';
-import { logWarn } from '@factory/logging';
+import { logWarn, logWarnOnce } from '@factory/logging';
 import { AuthenticationError } from '@factory/logging/errors';
 import {
   getCachedRegion,
@@ -14,7 +16,8 @@ import {
   getCustomerPremOrigin,
 } from '@factory/runtime/auth';
 import { fetch as factoryFetch } from '@factory/utils/api/fetch';
-import { isAbortError } from '@factory/utils/function';
+import { isAbortError, raceWithAbort } from '@factory/utils/function';
+import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 import { supportsProviderResponsesWebSocket } from '@factory/utils/llm';
 import { findCustomModel } from '@factory/utils/models';
 
@@ -38,13 +41,15 @@ import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescri
 import { resolveScopedAwsCredentials } from '@/services/awsCredentials/runtime';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
+import { getLoadedTrustedCertificates } from '@/utils/systemCertificates';
 import { getUserAgent } from '@/utils/userAgent';
+
+const WARMUP_SETUP_TIMEOUT_MS = 15_000;
 
 interface ActiveModelInit {
   controller?: AbortController;
   connectionScope?: string;
   connectionController?: AbortController;
-  connectionSignal?: AbortSignal;
   modelId?: string;
 }
 
@@ -129,23 +134,21 @@ async function prewarmConnection(
   if (active.connectionScope !== scope) {
     active.connectionController?.abort();
     session.closeResponsesWsSession();
-  } else if (active.connectionController && !active.connectionSignal?.aborted) {
+  } else if (
+    active.connectionController &&
+    !active.connectionController.signal.aborted
+  ) {
     // RPC initialization and the first turn may both request the same warmup.
-    // Keep the handshake's original deadline rather than restarting it.
     return;
   }
   const controller = new AbortController();
   active.connectionController = controller;
   active.connectionScope = scope;
-  const signal = AbortSignal.any([
-    controller.signal,
-    AbortSignal.timeout(1_500),
-  ]);
-  active.connectionSignal = signal;
-  try {
+  const { signal } = controller;
+  const wireModelId = customModel?.model ?? modelId;
+  const prepareTransport = async () => {
     if (customModel) await assertCustomModelUsageAllowed();
     signal.throwIfAborted();
-    const wireModelId = customModel?.model ?? modelId;
     const processHost = getAgentProcessHost();
     const transport = await session.getResponsesWsSession({
       sessionId,
@@ -168,6 +171,7 @@ async function prewarmConnection(
         }),
       ...customWs,
       getProcessEnvironment: () => processHost.env(),
+      getTrustedCertificates: getLoadedTrustedCertificates,
       getIdleTimeoutMs: () => getSettingsService().getLlmRequestTimeout(),
     });
     signal.throwIfAborted();
@@ -178,14 +182,29 @@ async function prewarmConnection(
         controller.abort();
         active.connectionScope = undefined;
         session.closeResponsesWsSession();
-        return;
+        return undefined;
       }
     }
-    await transport?.prewarm(wireModelId, signal);
+    return transport;
+  };
+  try {
+    // The handshake has its own deadline, and a turn bounds its own wait for
+    // it. Setup has neither, so a hung step would hold this warmup's slot and
+    // skip every later warmup for the same scope. Racing the signal ends a
+    // warmup that a newer one or teardown cancelled, which is not a timeout.
+    const transport = await withTimeout(
+      raceWithAbort(prepareTransport(), signal),
+      WARMUP_SETUP_TIMEOUT_MS
+    ).catch((error: unknown) => {
+      if (isTimeoutError(error)) controller.abort(error);
+      throw error;
+    });
+    // The transport logs a failed handshake itself and skips one it cancelled,
+    // so a second report here would duplicate or invent a failure.
+    await transport?.prewarm(wireModelId).catch(() => {});
   } finally {
     if (active.connectionController === controller) {
       active.connectionController = undefined;
-      active.connectionSignal = undefined;
     }
   }
 }
@@ -258,6 +277,10 @@ export function initModel(
   active.modelId = modelId;
   void ModelInit.runProactively({
     customModel,
+    modelSource: getSettingsService().getModelSource(modelId),
+    orgAllowedBaseUrls:
+      getSettingsService().getOrgSettings().general?.modelPolicy
+        ?.allowedBaseUrls,
     environment,
     cwd: getAgentWorkingDirectory(),
     allowAmbientAwsCredentialProviders: getAgentRuntimeScope() === undefined,
@@ -275,11 +298,23 @@ export function initModel(
       // BYOK tags yet; carry them as fields so the warning can be split by
       // provider and joined with the turn-time failures it precedes.
       // Custom model IDs embed the user's display name, so none is logged.
-      logWarn('[LLM] Model initialization did not complete', {
+      const metadata = {
         modelProvider: customModel.provider,
         isByok: 'true',
         cause: error,
-      });
+      };
+      // A missing credential fails the same way on every session load until
+      // the user provides it, so it is warned once; the notice still fires.
+      if (isMissingCredentialsError(error)) {
+        logWarnOnce(
+          ChatFailureReason.MissingCredentials,
+          '[LLM] Model initialization did not complete',
+          metadata,
+          { scope: { key: 'model-init-credential', maxKeys: 100 } }
+        );
+      } else {
+        logWarn('[LLM] Model initialization did not complete', metadata);
+      }
       if (error instanceof AuthenticationError) {
         try {
           options?.onCredentialFailure?.(error);

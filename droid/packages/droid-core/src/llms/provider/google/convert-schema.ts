@@ -6,6 +6,7 @@
  * - Strips unsupported fields ($schema, additionalProperties, examples, uniqueItems, etc.)
  * - Converts const values to enum arrays
  * - Coerces all enum values to strings (Gemini requires TYPE_STRING for enum entries)
+ *   and drops empty-string values, which Gemini rejects
  * - Handles nullable types (array types and anyOf patterns)
  * - Converts allOf by merging schemas (Gemini only supports anyOf)
  * - Converts oneOf to anyOf (Gemini only supports anyOf)
@@ -94,6 +95,17 @@ export function convertJsonSchemaToGeminiSchema(schema: unknown): object {
     result.enum = (schemaObj.enum as unknown[]).map((v) => String(v));
   }
 
+  // Gemini rejects the whole request when any enum value is an empty string.
+  if (Array.isArray(result.enum)) {
+    const values = result.enum.filter((value) => value !== '');
+    if (values.length > 0) {
+      result.enum = values;
+    } else {
+      delete result.enum;
+      result.type ??= 'string';
+    }
+  }
+
   // Handle properties for objects
   if (
     'properties' in schemaObj &&
@@ -131,6 +143,15 @@ export function convertJsonSchemaToGeminiSchema(schema: unknown): object {
         // Merge: later schemas override earlier ones for scalar fields,
         // but properties are deep-merged
         const convertedObj = converted as Record<string, unknown>;
+        // A later empty-only enum was dropped above but still overrides.
+        if (
+          !('enum' in convertedObj) &&
+          typeof subSchema === 'object' &&
+          subSchema !== null &&
+          ('enum' in subSchema || 'const' in subSchema)
+        ) {
+          delete result.enum;
+        }
         for (const [key, value] of Object.entries(convertedObj)) {
           if (
             key === 'properties' &&

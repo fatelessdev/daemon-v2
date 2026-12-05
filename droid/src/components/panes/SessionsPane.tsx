@@ -3,6 +3,7 @@ import { useContext } from 'react';
 
 import { ManagerPanesContext } from '@/components/panes/ManagerPanesContext';
 import { SessionList } from '@/components/SessionList';
+import { useMachineEntries } from '@/hooks/useDroidsView';
 import { useMissionAgentLabels } from '@/hooks/useMissionAgentLabels';
 import { PaneKind } from '@/panes/enums';
 import type { PaneComponentProps } from '@/panes/types';
@@ -23,6 +24,9 @@ export function SessionsPane({
 }: PaneComponentProps<PaneKind.Sessions>): ReactElement {
   const wiring = useContext(ManagerPanesContext);
   const agentLabels = useMissionAgentLabels(wiring?.sessions ?? []);
+  const machines = useMachineEntries(
+    wiring?.sessions.some(({ elsewhere }) => elsewhere) ?? false
+  );
   if (!wiring) {
     return <Box />;
   }
@@ -30,6 +34,8 @@ export function SessionsPane({
     <SessionList
       sessions={wiring.sessions}
       agentLabels={agentLabels}
+      machines={machines}
+      searchingElsewhere={wiring.sessionsSearchingElsewhere}
       currentSessionId={wiring.currentSessionId}
       onSelect={wiring.onSessionSelect}
       onCancel={wiring.onSessionCancel}

@@ -2,8 +2,8 @@ import { DaemonDesktopMethod } from '@factory/droid-sdk-core/protocol/daemon';
 
 import { RemoteDesktopController } from '../../desktop/remote-desktop';
 
-import type { DesktopCapabilityDeps } from './types';
 import type { DaemonCapability } from '../../server/core/types';
+import type { DesktopCapabilityDeps } from './types';
 
 export function createDesktopCapability(): DaemonCapability<DesktopCapabilityDeps> {
   return {

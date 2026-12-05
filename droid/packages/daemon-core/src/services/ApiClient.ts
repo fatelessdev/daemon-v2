@@ -1,11 +1,13 @@
-import { BackendTargetType } from '@factory/common/api/backend';
+import { BackendRoute, BackendTargetType } from '@factory/common/api/backend';
 import { ErrorResponse, RequestOptions } from '@factory/common/api/shared';
+import { FactoryRegion } from '@factory/common/shared';
 import { ACTIVE_ORGANIZATION_HEADER } from '@factory/droid-sdk-core/protocol/droid';
 import { AuthenticationError, MetaError } from '@factory/logging/errors';
 import {
   getActiveOrganizationId,
   getAuthToken,
   getCustomerPremAuthHeaders,
+  getFreshCredentialSnapshot,
   getPremBaseHost,
   getRegion,
   resolveCliApiBaseUrl,
@@ -18,14 +20,43 @@ import {
   CUSTOMER_DEPLOYMENT_REQUEST_POLICY,
 } from '@factory/utils/api';
 import { isAbortError } from '@factory/utils/function';
+import { isRecord } from '@factory/utils/json';
 
 import { ApiRequestErrorType } from './enums';
 
+import type { CredentialScope } from './types';
 import type {
   BackendOperation,
   BackendOperationResolver,
+  BackendOperationTarget,
 } from '@factory/common/api/backend';
-import type { RuntimeAuthConfig } from '@factory/runtime/auth';
+import type {
+  CredentialSnapshot,
+  RuntimeAuthConfig,
+} from '@factory/runtime/auth';
+
+/** The scope a credential read names, if it names an account and organization. */
+export function getCredentialScope(
+  snapshot: CredentialSnapshot | null
+): CredentialScope | undefined {
+  const userId = snapshot?.user?.userId;
+  const organizationId =
+    snapshot?.activeOrganizationId ?? snapshot?.user?.orgId;
+  return userId && organizationId
+    ? { userId, organizationId, premBaseHost: snapshot.user?.premBaseHostV2 }
+    : undefined;
+}
+
+function isSameCredentialScope(
+  a: CredentialScope | undefined,
+  b: CredentialScope
+): boolean {
+  return (
+    a?.userId === b.userId &&
+    a.organizationId === b.organizationId &&
+    a.premBaseHost === b.premBaseHost
+  );
+}
 
 interface FactoryApiRequestOptions<
   TRequest = unknown,
@@ -38,6 +69,13 @@ interface FactoryApiRequestOptions<
   target?: BackendTargetType;
   /** Origin that serves the route, overriding `target`. */
   baseUrl?: string;
+  /**
+   * Sends only while the credentials name this scope. Credentials are shared
+   * with every process on the machine, so one read decides the comparison,
+   * the Authorization and organization headers, and the destination; a
+   * mismatch is a {@link ApiRequestErrorType.Precondition} failure.
+   */
+  scope?: CredentialScope;
 }
 
 /**
@@ -50,6 +88,19 @@ export function getApiErrorStatusCode(error: unknown): number | undefined {
     return error.cause.statusCode;
   }
   return undefined;
+}
+
+/** The `code` of a failed request's error body, unwrapped like {@link getApiErrorStatusCode}. */
+export function getApiErrorCode(error: unknown): string | undefined {
+  const apiError =
+    error instanceof Error && error.cause instanceof ApiError
+      ? error.cause
+      : error;
+  const data =
+    apiError instanceof ApiError ? apiError.response?.data : undefined;
+  return isRecord(data) && typeof data.code === 'string'
+    ? data.code
+    : undefined;
 }
 
 /**
@@ -92,6 +143,40 @@ function resolveCustomerDeploymentUrl(
     CUSTOMER_DEPLOYMENT_PATH.test(url.pathname)
     ? url.toString()
     : undefined;
+}
+
+/**
+ * The registered operations a customer deployment admits from its computer
+ * daemon, each with the body fields it may carry, the required one first, or
+ * false for a bodyless request: the identity key publication before Relay, an
+ * activity observation with an optional wake alarm, and a credential refresh.
+ * Unlisted operations, queries and extra body fields are refused.
+ */
+const CUSTOMER_DEPLOYMENT_OPERATION_FIELDS: Partial<
+  Record<BackendRoute, readonly [string, ...string[]] | false>
+> = {
+  [BackendRoute.UpdateComputer]: ['computerIdentity'],
+  [BackendRoute.RecordComputerActivity]: ['observedAt', 'wakeInMs'],
+  [BackendRoute.RefreshComputer]: false,
+};
+
+/** The routing owner still chooses an admitted operation's destination. */
+function isCustomerDeploymentOperation(
+  operation: BackendOperation,
+  body: unknown
+): boolean {
+  const fields = CUSTOMER_DEPLOYMENT_OPERATION_FIELDS[operation.route];
+  if (fields === undefined || operation.query !== undefined) {
+    return false;
+  }
+  if (fields === false) {
+    return body === undefined;
+  }
+  if (!isRecord(body)) {
+    return false;
+  }
+  const keys = Object.keys(body);
+  return keys.includes(fields[0]) && keys.every((key) => fields.includes(key));
 }
 
 /**
@@ -212,14 +297,22 @@ export class FactoryApiClient {
     return this.runtimeAuthConfig;
   }
 
-  private async resolveBaseUrl(target: BackendTargetType): Promise<string> {
+  /** With `snapshot`, the destination its identity names, read nowhere else. */
+  private async resolveBaseUrl(
+    target: BackendTargetType,
+    snapshot: CredentialSnapshot | null
+  ): Promise<string> {
     switch (target) {
       case BackendTargetType.Global: {
-        const region = await getRegion(this.runtimeAuthConfig);
+        const region = snapshot
+          ? (snapshot.user?.region ?? FactoryRegion.Global)
+          : await getRegion(this.runtimeAuthConfig);
         return resolveCliApiBaseUrl(this.runtimeAuthConfig, region);
       }
       case BackendTargetType.Prem: {
-        const premBaseHost = await getPremBaseHost(this.runtimeAuthConfig);
+        const premBaseHost = snapshot
+          ? snapshot.user?.premBaseHostV2
+          : await getPremBaseHost(this.runtimeAuthConfig);
         if (!premBaseHost) {
           throw new MetaError('Prem base host is unavailable', {
             type: ApiRequestErrorType.Precondition,
@@ -255,6 +348,34 @@ export class FactoryApiClient {
     return await this.send<TResponse, TRequest>(endpoint, options);
   }
 
+  /**
+   * Resolves an admitted customer operation through the routing owner before
+   * credentials or network I/O, and refuses any destination that leaves the
+   * deployment's origin.
+   */
+  private resolveCustomerOperation(
+    customerOrigin: string,
+    operation: BackendOperation,
+    body: unknown
+  ): BackendOperationTarget | undefined {
+    if (!isCustomerDeploymentOperation(operation, body)) return undefined;
+    if (!this.resolveOperation) {
+      throw new MetaError('Daemon operation resolver is not configured', {
+        type: ApiRequestErrorType.Precondition,
+      });
+    }
+    // The configured hosted base avoids a region lookup; a hosted
+    // destination is refused below in any case.
+    const resolved = this.resolveOperation({
+      ...operation,
+      hostedBaseUrl: this.runtimeAuthConfig.apiBaseUrl,
+    });
+    const url = new URL(resolved.url);
+    return url.origin === customerOrigin && !url.search && !url.hash
+      ? resolved
+      : undefined;
+  }
+
   private async send<TResponse, TRequest>(
     endpoint: string | BackendOperation,
     options: FactoryApiRequestOptions<TRequest>
@@ -266,6 +387,7 @@ export class FactoryApiClient {
       signal,
       target = BackendTargetType.Global,
       baseUrl: explicitBaseUrl,
+      scope,
     } = options;
     // A customer deployment serves only the application paths above, on its
     // own origin; this hosted client otherwise targets Factory or
@@ -278,12 +400,18 @@ export class FactoryApiClient {
         customerOrigin ?? explicitBaseUrl ?? String(endpoint)
       );
     }
+    const customerOperation =
+      customerOrigin &&
+      target === BackendTargetType.Global &&
+      typeof endpoint !== 'string'
+        ? this.resolveCustomerOperation(customerOrigin, endpoint, body)
+        : undefined;
     const customerUrl =
       customerOrigin &&
       target === BackendTargetType.Global &&
       typeof endpoint === 'string'
         ? resolveCustomerDeploymentUrl(customerOrigin, endpoint)
-        : undefined;
+        : customerOperation?.url;
     if (customerOrigin && !customerUrl) {
       throw new MetaError(
         'Hosted daemon operations are unavailable on customer deployments.',
@@ -291,7 +419,25 @@ export class FactoryApiClient {
       );
     }
 
-    const authHeaders = await resolveRequestAuth(this.runtimeAuthConfig);
+    const snapshot = scope
+      ? await getFreshCredentialSnapshot(this.runtimeAuthConfig)
+      : null;
+    if (scope && !isSameCredentialScope(getCredentialScope(snapshot), scope)) {
+      throw new MetaError(
+        'Daemon credentials no longer name the request scope',
+        {
+          type: ApiRequestErrorType.Precondition,
+        }
+      );
+    }
+    const authHeaders = snapshot
+      ? {
+          Authorization: `Bearer ${snapshot.token.token}`,
+          ...(snapshot.activeOrganizationId && {
+            [ACTIVE_ORGANIZATION_HEADER]: snapshot.activeOrganizationId,
+          }),
+        }
+      : await resolveRequestAuth(this.runtimeAuthConfig);
     if (!authHeaders.Authorization) {
       throw new MetaError('Daemon not authenticated', {
         type: ApiRequestErrorType.Precondition,
@@ -304,8 +450,8 @@ export class FactoryApiClient {
     };
 
     let url = customerUrl;
-    let requestMethod = method;
-    if (typeof endpoint !== 'string') {
+    let requestMethod = customerOperation?.method ?? method;
+    if (typeof endpoint !== 'string' && !customerOperation) {
       if (!this.resolveOperation) {
         throw new MetaError('Daemon operation resolver is not configured', {
           type: ApiRequestErrorType.Precondition,
@@ -313,12 +459,15 @@ export class FactoryApiClient {
       }
       const resolved = this.resolveOperation({
         ...endpoint,
-        hostedBaseUrl: await this.resolveBaseUrl(BackendTargetType.Global),
+        hostedBaseUrl: await this.resolveBaseUrl(
+          BackendTargetType.Global,
+          snapshot
+        ),
       });
       url = resolved.url;
       requestMethod = resolved.method;
     } else if (!url) {
-      url = `${explicitBaseUrl || (await this.resolveBaseUrl(target))}${endpoint}`;
+      url = `${explicitBaseUrl || (await this.resolveBaseUrl(target, snapshot))}${endpoint}`;
     }
 
     // Serialize body if provided

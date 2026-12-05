@@ -3,12 +3,14 @@ import { EventEmitter } from 'events';
 
 import {
   AgentTurnCompletionReason,
+  type AgentTurnStopReason,
   DecompSessionType,
   DroidWorkingState,
   ToolConfirmationOutcome,
   ToolExecutionLifecyclePhase,
   type AskUserQuestion,
   type AskUserResult,
+  type DiscardedQueuedMessage,
   type LlmRetryInfo,
   type McpAuthCompletedNotification,
   type McpAuthRequiredNotification,
@@ -17,6 +19,7 @@ import {
   type PickOptionsResult,
   type SessionNotificationParams,
   type SessionTitleUpdateType,
+  type TaskInvocationStatus,
   type ToolConfirmationInfo,
   type ToolConfirmationListItem,
   type ToolStreamingUpdate as ToolStreamingUpdatePayload,
@@ -25,7 +28,9 @@ import {
   FactoryDroidMessage,
   type MessageAuthor,
   type ToolResultBlock,
+  ScriptOracleState,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { logWarn } from '@factory/logging';
 
 import type { SessionSettings } from '@/controllers/SessionController';
 import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
@@ -54,12 +59,14 @@ export enum AgentEvent {
   ToolStreamingUpdate = 'tool-streaming-update',
   ToolExecutionHeartbeat = 'tool-execution-heartbeat',
   ToolExecutionPhaseChanged = 'tool-execution-phase-changed',
+  ScriptOracleChanged = 'script-oracle-changed',
 
   // Messages
   MessageCreated = 'message-created',
   UserMessage = 'user-message',
   AssistantMessage = 'assistant-message',
   ToolMessage = 'tool-message',
+  HookNoticeAppended = 'hook-notice-appended',
 
   // State changes
   WorkingStateChanged = 'working-state-changed',
@@ -73,6 +80,7 @@ export enum AgentEvent {
   SessionCreated = 'session-created',
   SessionLoaded = 'session-loaded',
   ChildSessionAvailable = 'child-session-available',
+  ChildSessionSettled = 'child-session-settled',
 
   // Streaming lifecycle
   StreamingStart = 'streaming-start',
@@ -125,6 +133,7 @@ export interface AgentEventPayloads {
     blockIndex: number;
     textDelta: string;
     sessionId: string;
+    progressUpdate?: boolean;
   };
   [AgentEvent.TextBlockComplete]: {
     messageId: string;
@@ -136,6 +145,7 @@ export interface AgentEventPayloads {
     blockIndex: number;
     sessionId: string;
     durationMs?: number;
+    progressUpdate?: boolean;
   };
   // Tool execution
   [AgentEvent.ToolCallStart]: {
@@ -166,6 +176,8 @@ export interface AgentEventPayloads {
     isError: boolean;
     sessionId: string;
     respondedBy?: MessageAuthor;
+    /** See `ToolResultSchema.modelOnly`. */
+    modelOnly?: boolean;
   };
   [AgentEvent.ToolStreamingUpdate]: {
     id: string;
@@ -196,6 +208,11 @@ export interface AgentEventPayloads {
     phase: ToolExecutionLifecyclePhase;
     sessionId: string;
   };
+  [AgentEvent.ScriptOracleChanged]: {
+    sessionId: string;
+    scriptToolUseId: string;
+    oracle: ScriptOracleState;
+  };
 
   // Messages
   [AgentEvent.MessageCreated]: {
@@ -218,6 +235,15 @@ export interface AgentEventPayloads {
     message: FactoryDroidMessage;
     sessionId: string;
   };
+  /**
+   * What a hook batch told the user, once the hook notice owner has written
+   * it to its session's transcript as `message`. A renderer without a
+   * transcript view shows these as they land; a notice the transcript did
+   * not take is not announced.
+   */
+  [AgentEvent.HookNoticeAppended]: {
+    message: FactoryDroidMessage;
+  };
 
   // State changes
   [AgentEvent.WorkingStateChanged]: {
@@ -230,6 +256,10 @@ export interface AgentEventPayloads {
   [AgentEvent.AgentTurnCompleted]: {
     sessionId: string;
     reason: AgentTurnCompletionReason;
+    stopReason?: AgentTurnStopReason;
+    stoppedScriptCalls?: string[];
+    /** See `AgentTurnExit.naturalStop`; set only beside a Completed reason. */
+    naturalStop?: true;
     turnId?: string;
     /** Inclusive of subagent sessions; see `childTokenUsage` for the split. */
     tokenUsage: TokenUsage;
@@ -248,7 +278,7 @@ export interface AgentEventPayloads {
     sessionId: string;
     summaryId: string;
     removedCount: number;
-    visibleBoundaryMessageId: string | null;
+    hiddenThroughMessageId: string | null;
   };
 
   // Session lifecycle
@@ -274,6 +304,13 @@ export interface AgentEventPayloads {
     toolUseId: string;
     subagentType?: string;
     description?: string;
+  };
+  /** A Task child of the parent reached a terminal outcome. */
+  [AgentEvent.ChildSessionSettled]: {
+    parentSessionId: string;
+    childSessionId: string;
+    toolUseId?: string;
+    status: TaskInvocationStatus;
   };
 
   // Streaming lifecycle
@@ -340,6 +377,8 @@ export interface AgentEventPayloads {
     toolCallId: string;
     questions: AskUserQuestion[];
     sessionId: string;
+    /** False for a queued question set. */
+    blocking?: false;
   };
 
   [AgentEvent.AskUserResponse]: {
@@ -362,15 +401,26 @@ export interface AgentEventPayloads {
     failure?: ToolRoundtripFailure;
   };
 
-  // Queue management
+  // Stop's drain: every drained request, and the steering prompts among
+  // them handed back in queue order.
   [AgentEvent.QueuedMessagesDiscarded]: {
-    text: string;
-    requestId?: string;
+    drainedRequestIds: string[];
+    messages: DiscardedQueuedMessage[];
   };
 }
 
 // eslint-disable-next-line factory/types-file-organization -- PLT-76: migrated from file-level disable
 export type AgentEventName = keyof AgentEventPayloads;
+
+/**
+ * Events that hand a request to the client that must answer it; the emitter
+ * waits on that answer. Every other event reports work already done.
+ */
+const AGENT_REQUEST_EVENTS: ReadonlySet<AgentEventName> = new Set([
+  AgentEvent.PermissionRequest,
+  AgentEvent.AskUserRequest,
+  AgentEvent.PickOptionsRequest,
+]);
 
 /**
  * TypedEventEmitter provides type-safe event emission and subscription.
@@ -442,6 +492,33 @@ class AgentEventBus extends TypedEventEmitter<AgentEventPayloads> {
   }
 
   /**
+   * A request is delivered like a plain emitter's event, so a failed delivery
+   * fails the request. A notification runs every listener even when one
+   * throws: its listeners observe work the emitter already did, so a failure
+   * is logged instead of failing the emitter or skipping later listeners.
+   */
+  emit<K extends AgentEventName>(
+    event: K,
+    payload: AgentEventPayloads[K]
+  ): boolean {
+    if (AGENT_REQUEST_EVENTS.has(event)) {
+      return super.emit(event, payload);
+    }
+    const listeners = this.rawListeners(event);
+    for (const listener of listeners) {
+      try {
+        Reflect.apply(listener, this, [payload]);
+      } catch (error) {
+        logWarn('[Agent] An event listener failed', {
+          signal: event,
+          cause: error,
+        });
+      }
+    }
+    return listeners.length > 0;
+  }
+
+  /**
    * Remove all listeners - useful for cleanup between tests
    */
   reset(): void {
@@ -479,7 +556,7 @@ export const agentEventBus = new Proxy(processAgentEventBus, {
         payload: AgentEventPayloads[AgentEventName]
       ) => {
         const invocationTarget = getAgentEventBus();
-        const emitted = EventEmitter.prototype.emit.call(
+        const emitted = AgentEventBus.prototype.emit.call(
           invocationTarget,
           event,
           payload

@@ -1,5 +1,6 @@
 import fs from 'fs';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import os from 'os';
 import path from 'path';
 
@@ -8,23 +9,37 @@ import { CloudSyncPinnedSessionsResponseSchema } from '@factory/common/api/prem'
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   ROOT_MESSAGE_ID,
+  BTW_FORK_SIDE_CHAT_ID_METADATA_KEY,
   convertMessageEventToFactoryDroidMessage,
   MachineConnectionType,
   DroidExecutionStatus,
+  SESSION_TAG_AUTOMATION,
+  SESSION_TAG_AUTOMATION_RUN_CONTEXT,
   SESSION_TAG_BTW_FORK,
   SESSION_TAG_CODE_REVIEW,
   CODE_REVIEW_SOURCE_BUILTIN_SKILL,
+  SESSION_TAG_READ_ONLY,
+  SessionListingMessageEventSchema,
+  SessionListingTextBlockSchema,
   MISSION_SESSION_TAG,
+  MISSION_V2_SESSION_TAG,
   MissionV2SessionKind,
   SessionPrivacyLevel,
   MissionAgentAttentionKind,
+  PersistedDocumentPathBlockSchema,
+  PersistedMessageBlocksRowSchema,
   type AgentTurnOutcomeEvent,
+  type DeferredToolsLoadedEvent,
+  type MessageReactionEvent,
   type MissionAgentAttention,
   type MissionV2SessionTagMetadata,
 } from '@factory/common/session';
 import {
   EffectiveFactoryRouterModel,
+  type MissionMachinesPromptBaseline,
   SessionSettings,
+  SessionSettingsSchema,
+  type SessionToolLists,
   SessionWorktreeMetadata,
   StandardModelsToRestore,
   TokenUsage,
@@ -34,6 +49,7 @@ import {
   SessionTitleAutoStage,
   type SessionSummaryEvent,
 } from '@factory/common/session/summary';
+import { TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT } from '@factory/common/sessionV2';
 import {
   DEFAULT_ALLOW_SUBAGENTS_IN_SCRIPTS,
   type GeneralSettings,
@@ -49,31 +65,44 @@ import {
   resolveLegacyModelUpgradesForGeneral,
   type LegacyModelUpgrade,
 } from '@factory/daemon-core/legacy-model-upgrades';
+import { populateMessagesWithPdfContent } from '@factory/daemon-core/session-messages';
+import { stripHiddenUserTextTags } from '@factory/daemon-sdk';
 import { discoverAllAutomations } from '@factory/droid-core/automations';
 import { resolveFactoryRouterModelForMessage } from '@factory/droid-core/llms/client/factory-router-routing';
+import { promptCacheBreakMonitor } from '@factory/droid-core/llms/client/prompt-cache-break-monitor';
 import { OpenAIResponsesWsSession } from '@factory/droid-core/llms/client/responsesWebSocket';
 import { LLMError } from '@factory/droid-core/llms/errors';
 import {
   FactoryRouterUnavailableError,
   RoutingReason,
 } from '@factory/droid-core/model-router';
+import {
+  AUTOMATION_FILE_CLI_TOOLS,
+  messageUserTool,
+} from '@factory/droid-core/tools/definitions';
 import { MAX_PDF_SIZE_BYTES } from '@factory/droid-core/tools/definitions/cli/constants';
+import { DiskBand } from '@factory/droid-sdk-core/computers';
 import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   DecompSessionType,
   DroidWorkingState,
   SessionNotificationType,
+  TokenCountsScope,
   WorktreeLifecycle,
   type AgentTurnCompletionReason,
+  type InitializeSessionParams,
   type LoadSessionResult,
+  type SessionStartCause,
   type SettingsUpdatedNotification,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
   ApiProvider,
   ModelProvider,
   ReasoningEffort,
+  ThinkingDisplay,
 } from '@factory/droid-sdk-core/protocol/llm';
 import {
+  MissionRemoteMachineTargetInputSchema,
   SessionLocation,
   SessionOrigin,
   SessionArtifactAction,
@@ -83,20 +112,35 @@ import {
   SessionPlatform,
   SessionSource,
   SessionTag,
+  type SessionTagPatch,
   SESSION_TAG_REWIND,
+  SESSION_TAG_STARTED_BY_TOP_LEVEL,
   type SystemPromptConfig,
+  applySessionTagPatch,
+  isMissionV2Lead,
+  getMissionMachineAddedBy,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
+  canonicalizeToolCallIds,
   DocumentSource,
   DocumentSourceType,
   FactoryDroidMessage,
+  findToolAnswers,
+  foldMessageReactionChanges,
   MessageContentBlockType,
   MessageRole,
   MessageVisibility,
+  systemNoticeMarker,
+  SystemNoticeKind,
   withEffectiveSeq,
   type Base64PDFSource,
+  type MessageReaction,
+  type MessageReactionChange,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
+import {
+  SandboxMode,
+  SkillLocation,
+} from '@factory/droid-sdk-core/protocol/settings';
 import {
   AutonomyLevel,
   AutonomyMode,
@@ -104,6 +148,14 @@ import {
   ToolExecutionMode,
   escapeJsonLineSeparators,
 } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  getSharedCopyMarkerKind,
+  SharedCopyMarkerKind,
+} from '@factory/droid-sdk-core/protocol/tools';
+import {
+  EnvironmentVariable,
+  resolveEnvAsPositiveInt,
+} from '@factory/environment';
 import {
   logError,
   logException,
@@ -119,40 +171,74 @@ import {
   getAuthedUser,
   getCachedInferenceRegion,
   getCachedPrincipalKind,
-  getRegion,
   resolveActiveOrgVisibility,
-  withFileLockSync,
 } from '@factory/runtime/auth';
 import { getFactoryHome } from '@factory/runtime/cli';
 import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
+import { withFileLockSync } from '@factory/runtime/file-lock';
 import { normalizeWorktreePath } from '@factory/runtime/git';
-import { getHostIdentityService } from '@factory/runtime/host';
+import { diskBand, getHostIdentityService } from '@factory/runtime/host';
 import {
+  byRecency,
   listMissionSessionsFromIndex,
   listSessionsFromIndex,
   readFavoriteSessionIds,
 } from '@factory/runtime/session-index';
-import { sanitizePathToDirectoryName } from '@factory/runtime/session-paths';
-import { rewriteSessionSummaryLine } from '@factory/runtime/session-paths/summary';
+import {
+  sanitizePathToDirectoryName,
+  visitTranscriptRecordBuffersReverseFromHandle,
+} from '@factory/runtime/session-paths';
+import {
+  isForkSidebandMessage,
+  openScriptCallIds,
+  readForkTranscriptEvents,
+  type ForkCopyBoundary,
+  type ForkTranscript,
+} from '@factory/runtime/session-paths/fork';
+import {
+  rewriteSessionSummaryLine,
+  rewriteSessionSummaryLineAsync,
+} from '@factory/runtime/session-paths/summary';
 import {
   applyChildUsageToSessionSettings,
+  commitBirthToolLists,
   mutateSessionSettingsAtomic,
   mutateSessionSettingsAtomicSync,
+  readMissionMachinesPromptBaseline,
   readSessionSettings,
   reconcileSessionSettingsForSave,
+  sessionToolLists,
+  setPendingSessionStart,
+  takePendingSessionStart,
+  withoutPendingStart,
+  type PendingSessionStart,
 } from '@factory/runtime/session-settings';
 import { expandTilde } from '@factory/runtime/shell';
 import {
   clampAutonomyLevelToMax,
   deriveAutonomyMode,
-  getAllowedAutonomyLevels,
   parseAutonomyMode,
   resolveInteractionSettingsWithLegacyFallback,
 } from '@factory/utils';
 import { getFactoryDirName } from '@factory/utils/environment';
-import { assertNever, getErrorKind } from '@factory/utils/errors';
-import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import {
+  assertNever,
+  findErrorCause,
+  getErrorCode,
+  getErrorKind,
+  isDiskFullErrno,
+} from '@factory/utils/errors';
+import {
+  isAbortError,
+  isTimeoutError,
+  nextRetryDelay,
+  raceWithAbort,
+  type RetrySchedule,
+  withTimeout,
+} from '@factory/utils/function';
+import {
+  FUSION_PRESET,
+  isCustomModelID,
   isDroidCoreModel,
   isLatestModelAlias,
   isRouterModel,
@@ -161,7 +247,6 @@ import {
   resolveDefaultAnthropicModel,
   resolveDefaultOpenAIModel,
   resolveModelId,
-  SOFTWARE_FACTORY_MODEL,
   supportsProviderResponsesWebSocket,
 } from '@factory/utils/llm';
 import {
@@ -169,6 +254,11 @@ import {
   isPersistedHookMessage,
   projectSessionListingMessage,
 } from '@factory/utils/messages';
+import {
+  findCustomModel,
+  formatMissingModelLabel,
+  getCustomModelProviderId,
+} from '@factory/utils/models';
 import {
   getByokOnlyRefusalReason,
   isByokOnlyPolicy,
@@ -181,23 +271,38 @@ import {
   createEmptyTokenUsage,
   isMissionV2AgentSession,
   isAutomationRunSession,
-  enableMissionV2Ledger,
+  isMissionV2CveRemediationOn,
+  isMissionV2EvidenceOn,
   isMissionV2LedgerOn,
   isSessionCloudSyncExcluded,
   isSessionVisibleForActiveOrg,
   hasMissionV2SessionTag,
+  getAutomationSessionInfo,
+  missionV2CveRemediationPatch,
+  missionV2EvidencePatch,
+  missionV2LedgerPatch,
   getMissionV2CloudSync,
+  getMissionV2SessionKind,
+  hasTopLevelMissionV2Marker,
   getMissionV2SessionTagMetadata,
   getMissionV2SessionTagPointer,
+  keepMissionV2MachineMetadata,
+  hasBtwForkSessionTag,
+  hasTaskSubagentSessionTag,
+  isMissionV2ToolMessagingOn,
   isSessionPlaceholderTitle,
+  mayHoldManagedTokenCounts,
   normalizeSessionTokenUsage as normalizeTokenUsage,
   parseSessionJsonlLine,
+  restoreTopLevelMissionV2Kind,
   sanitizeSessionTitle,
   upsertMissionV2SessionTag,
+  withoutMissionV2UserMessaging,
 } from '@factory/utils/session';
 import {
   findSessionArtifactMentions,
   mergeSessionArtifacts,
+  parseSessionArtifactPullRequest,
 } from '@factory/utils/sessionArtifacts';
 import {
   SettingsProvenanceSource,
@@ -215,29 +320,31 @@ import {
 } from '@factory/utils/settings';
 import { calculateFactoryTokenUsage } from '@factory/utils/usage';
 
+import { setCurrentSessionTagsSource } from '@/agent/turnContext';
 import { BackendClient } from '@/api/BackendClient';
 import { readBackendSession } from '@/api/sessions';
 import { getEnv, getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import { areAutomationMemoryToolsEnabled } from '@/feature-flags/service';
 import { CompactionSummaryKind } from '@/hooks/compaction/enums';
 import type { RetainedLists } from '@/hooks/compaction/types';
 import type { HbSandbox } from '@/sandbox/hackbotAirgapPolicy';
+import { FUSION_WORKER_RULES_HEADING } from '@/hooks/constants';
+import { HookEventName, HookExecutionStatus } from '@/hooks/enums';
 import {
-  HookEventName,
-  HookExecutionStatus,
-  PermissionMode,
-} from '@/hooks/enums';
-import {
-  HookExecutionResult,
   HookInput,
+  type HookOutcome,
   type SessionEndInput,
+  type SessionStartInput,
 } from '@/hooks/types';
-import { getI18n } from '@/i18n';
+import { getI18n, loadUserLocale } from '@/i18n';
+import { exactSelector } from '@/mcp/utils';
 import { getDefaultModelId } from '@/models/availability';
 import {
   getModelDefaultReasoningEffort,
   getReasoningEffortDisplayName,
   getTuiModelConfig,
+  predictModelSwitchEffects,
 } from '@/models/config';
 import {
   isFactoryRouterSelectable,
@@ -248,17 +355,30 @@ import {
   isFactoryRouterCandidateAllowed,
   resolveFactoryRouterGenerationModel,
 } from '@/models/factoryRouterByok';
+import type { ReplWorkerStartRecord } from '@/repl/protocol/types';
+import { createInterruptedResultMessage } from '@/repl/ScriptRunPolicy';
 import { resolveToolExecutionMode } from '@/repl/toolExecutionMode';
-import { prewarmReplWorker } from '@/repl/worker/processClient';
 import {
+  getReplWorkerStartRecord,
+  warmReplWorker,
+} from '@/repl/worker/workerPool';
+import {
+  assignEnvironmentVariable,
   getAgentProcessHost,
   getAgentRuntimeScope,
   getAgentScopedService,
   getAgentWorkingDirectory,
-  setAgentEnvironmentVariable,
+  runOutsideAgentRuntimeScope,
+  setAgentEnvironmentVariables,
+  setAgentSessionExports,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
+import {
+  getDiskAdmission,
+  sampleDirectory,
+} from '@/runtime/agent/DiskAdmission';
+import type { AgentEnvironmentRejection } from '@/runtime/agent/enums';
 import type {
   CloudSyncConsent,
   SessionMetadataRegistrationParams,
@@ -272,24 +392,29 @@ import { getDeferredToolsService } from '@/services/deferredTools/DeferredToolsS
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import {
   CloudSessionDefaultsSettlement,
+  HookSide,
   SessionAppendDropReason,
 } from '@/services/enums';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
+import {
+  getExecRuntimeConfig,
+  resolveAutonomyLevelInForce,
+} from '@/services/ExecRuntimeConfigService';
 import {
   convertAutonomyModeToPermissionMode,
   executeHooksWithDisplay,
-  getHookAdditionalContext,
   toPersistedHookStatus,
 } from '@/services/hook-utils';
 import { getHookService } from '@/services/HookService';
-import {
-  convertFactoryDroidMessageToLocallyPersistedMessage,
-  populateMessagesWithPdfContent,
-} from '@/services/message-converters';
+import { getFreshChatPrefixSnapshot } from '@/services/local-signals/chatPrefixCacheContext';
+import { convertFactoryDroidMessageToLocallyPersistedMessage } from '@/services/message-converters';
 import { getActiveMigrationRecord } from '@/services/migration/store';
 import { MIGRATE_ACTIVE_MISSION_ENTRY_ERROR } from '@/services/mission/constants';
 import { getMissionExecutionWakeLockService } from '@/services/mission/MissionExecutionWakeLockService';
-import { getMissionFileService } from '@/services/mission/MissionFileService';
+import {
+  getMissionFileService,
+  type MissionFileService,
+} from '@/services/mission/MissionFileService';
+import { isWorkstreamTasksEnabled } from '@/services/mission/missionV2Access';
 import {
   getDecompSessionTypeFromTags,
   getMissionSessionTagMetadata,
@@ -298,6 +423,7 @@ import {
 } from '@/services/mission/sessionTags';
 import { MissionAgentChildStatus } from '@/services/mission-v2/agentChildStatus';
 import { setMissionSessionTagsSource } from '@/services/mission-v2/compaction';
+import { CVE_REMEDIATION_SKILL_NAMES } from '@/services/mission-v2/constants';
 import {
   DaemonIdleReleaseReason,
   DaemonWorkingStateAction,
@@ -308,6 +434,7 @@ import {
 import { getMissionLocalComputerId } from '@/services/mission-v2/machines';
 import { getMissionStorageMode } from '@/services/mission-v2/mode';
 import {
+  getNewMissionLeadMessaging,
   MissionSessionRegistration,
   nextMissionAgentAttention,
   readMissionSessionPrivacyLevel,
@@ -318,34 +445,64 @@ import {
   releasePromptCacheKey,
   takePromptCacheKey,
 } from '@/services/promptCacheKeyHandoff';
-import { cancelAllPromptCachePromotions } from '@/services/promptCachePromotion';
+import {
+  getHeldPromptCacheSnapshot,
+  notePromptCacheSideChatActivity,
+  releaseAllIdlePromptCachePrefixes,
+} from '@/services/promptCacheLifetime';
+import { getPrService } from '@/services/PrService';
 import {
   getRemoteDelegationService,
   getRemoteDelegationLifecycleTag,
 } from '@/services/RemoteDelegationService';
+import { getSandboxService } from '@/services/SandboxService';
 import {
+  InFlightTailBlockSchema,
   PersistedCliCompactionStateEventSchema,
+  PinnedTurnToolsSchema,
   ForkSourceSessionSettingsSchema,
+  SideChatPrefixFieldsSchema,
   SystemInfoSchema,
+  type InFlightTailBlock,
   type PersistedCliCompactionStateEvent,
 } from '@/services/schemas';
+import { sessionRuns } from '@/services/session-tree/treeRows';
 import { SessionDiscoveryIndex } from '@/services/SessionDiscoveryIndex';
+import {
+  createSessionEnvStage,
+  ensureSessionEnvRoots,
+  inheritSessionEnv,
+  saveSessionEnvParts,
+  sourcesSessionEnv,
+  startSessionEnvRun,
+} from '@/services/sessionEnv';
 import {
   readLfDelimitedLines,
   readSessionStart,
   readSessionSummaryAndMessagesFromJsonl,
   readSessionWithCompactionTruncation,
+  readTranscriptAtCompaction,
 } from '@/services/sessionJsonl';
 import {
   appendAgentTurnOutcomesToTranscript,
   appendMessageEventToTranscriptSync,
+  appendTranscriptMetadataRecordSync,
   claimSessionOrganization,
-  hasAgentTurnOutcomeInTranscriptSync,
+  nextMessageSeq,
   readAgentTurnOutcomeFromTranscript,
+  readAgentTurnOutcomeTurnIdsFromTranscriptSync,
   hasTranscriptMessageSync,
+  loadTranscriptReaderCaches,
   readFirstTranscriptRecordSync,
+  readLoadedDeferredToolsSync,
   readLastTranscriptRecord,
   readLastTranscriptRecordSync,
+  appendMessageReactionToTranscriptSync,
+  getForkMessageReactionChanges,
+  isAttentionRequestLine,
+  readMessageReactionEvents,
+  readMessageReactions,
+  readNotifiedReasoningEffortStepDownSync,
 } from '@/services/sessionTranscriptEvents';
 import { getSettingsService } from '@/services/SettingsService';
 import {
@@ -353,32 +510,47 @@ import {
   TranscriptSyncState,
 } from '@/services/space-sync/enums';
 import { createTranscriptSyncRecord } from '@/services/space-sync/transcripts';
-import type { BackgroundChildActivity } from '@/services/task-invocations/types';
+import type {
+  BackgroundChildActivity,
+  ChildLifecycle,
+} from '@/services/task-invocations/types';
 import {
   DroidSession,
   DroidSessionEvent,
+  SessionAutonomy,
+  SessionStartEnvRun,
+  SessionStartHookParams,
   DroidMessageEvent,
   CompactionStateEvent,
-  ForkCopyBoundary,
   ForkModelOverrides,
   ForkSessionOptions,
+  type MessageReactionAppendOutcome,
   SessionMetadata,
   TodoStateEvent,
+  AppendMessageToSessionResult,
+  type ToolRestrictions,
+  TranscriptAtCompaction,
 } from '@/services/types';
 import { SESSION_SELECTOR_MAX_OTHER_SESSIONS } from '@/session-selector/constants';
 import { REVIEW_SKILL_NAMES } from '@/skills/review/constants';
-import { PreTurnStepOutcome } from '@/telemetry/agent/enums';
+import { recordPreTurnStep } from '@/telemetry/agent/AgentTelemetry';
+import { PreTurnStep, PreTurnStepOutcome } from '@/telemetry/agent/enums';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { setCustomerTelemetrySessionId } from '@/telemetry/customer/CustomerTelemetryContext';
-import { MetricName } from '@/telemetry/customer/enums';
+import { AttributeName, MetricName } from '@/telemetry/customer/enums';
 import { setConnectorAmbientSessionId } from '@/tools/executors/client/connectors/connector-session';
 import { prewarmConnectorToolsCache } from '@/tools/executors/client/connectors/reminder';
+import { buildSessionCommandEnv } from '@/tools/executors/client/sessionCommandEnv';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import {
   MODEL_SLOT_EFFORT_KEYS,
   SESSION_END_LISTENER_TIMEOUT_MS,
   SHUTDOWN_HOOK_PRIORITY,
 } from '@/utils/constants';
+import {
+  computeContextUsageRatio,
+  computeLastCallCompactionTokens,
+} from '@/utils/contextUsage';
 import { SessionNotFoundError } from '@/utils/errors';
 import { stripUserMessageSystemBlocks } from '@/utils/escapeUserMessageSystemTags';
 import {
@@ -386,8 +558,17 @@ import {
   setSecureFilePermissionsSync,
 } from '@/utils/filePermissions';
 import {
+  hookContextMessageIds,
+  isCompactionContextRow,
+  isHookContextRow,
+  isPromptContextRow,
+  isPromptOwnedRow,
+} from '@/utils/messageUtils';
+import type { ModelResolutionSettingsView } from '@/utils/modelResolution/types';
+import {
   clampReasoningEffortForModel,
-  isLastMessageText,
+  resolveReasoningEffortForTurn,
+  isMessageText,
   resolveHardDeprecatedModelFallback,
 } from '@/utils/modelUtils';
 import {
@@ -395,17 +576,24 @@ import {
   getOnboardingResponseEndOutcome,
 } from '@/utils/onboarding';
 import { ProviderRoutingFailoverState } from '@/utils/providerLocking';
-import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
+import {
+  assertMayStart,
+  getShutdownCoordinator,
+} from '@/utils/shutdownCoordinator';
 import {
   formatSystemReminder,
   getSystemInfo,
   restartSystemInfoPrefetch,
-  serializeSessionTagsForLog,
 } from '@/utils/systemInfo';
 import { setTerminalTabTitle } from '@/utils/terminalTitle';
+import {
+  buildIdentifierMap,
+  resolveToolsByIdentifier,
+} from '@/utils/toolCatalog';
 import type {
   ModelValidationResult,
   ModelSlotLabel,
+  ResolvedReasoningEffort,
   ShutdownContext,
   SessionSelectionRecorder,
   SystemInfo,
@@ -421,6 +609,9 @@ import type {
   AppliedModelFallback,
   ModelRoutingDeps,
   PromptCacheTurn,
+  RecordedTokenUsage,
+  RequestPrefixPin,
+  ResolvedTurnTools,
   SessionLike,
   SessionResponsesWsRequest,
 } from '@factory/droid-core/llms/client/types';
@@ -429,11 +620,46 @@ import type { IndexedListingRequest } from '@factory/runtime/session-index';
 
 // SessionStart hooks run while initialize_session/load_session responses are
 // pending, and daemon clients abandon those requests after 120s
-// (SESSION_INIT_TIMEOUT in @factory/droid-sdk). Cap the synchronous wait well
-// below that so a slow or hung hook cannot wedge session creation; over-budget
-// hook results are applied in the background once the hooks eventually settle.
+// (SESSION_INIT_TIMEOUT in @factory/droid-sdk). Cap that wait well below it so
+// a slow or hung hook cannot wedge opening the session; a prompt sent before
+// the hooks settle waits for them instead, at its admission
+// (SessionService.joinEntrySessionStartRuns).
+// Overridable via FACTORY_SESSION_START_HOOKS_WAIT_BUDGET_MS, resolved per use.
 const DEFAULT_SESSION_START_HOOKS_WAIT_BUDGET_MS = 60_000;
-let sessionStartHooksWaitBudgetMs = DEFAULT_SESSION_START_HOOKS_WAIT_BUDGET_MS;
+let sessionStartHooksWaitBudgetOverrideMs: number | undefined;
+
+function getSessionStartHooksWaitBudgetMs(): number {
+  return (
+    sessionStartHooksWaitBudgetOverrideMs ??
+    resolveEnvAsPositiveInt({
+      name: EnvironmentVariable.FACTORY_SESSION_START_HOOKS_WAIT_BUDGET_MS,
+    }) ??
+    DEFAULT_SESSION_START_HOOKS_WAIT_BUDGET_MS
+  );
+}
+
+/**
+ * `export KEY=VALUE` lines of a SessionStart env file, one entry per
+ * variable as the platform names them; a later line wins.
+ */
+function parseSessionStartExports(envContent: string): Map<string, string> {
+  const exports = new Map<string, string>();
+  for (const line of envContent.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('export ')) continue;
+    const assignment = trimmed.substring(7).trim();
+    const eqIndex = assignment.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = assignment.substring(0, eqIndex);
+    const value = assignment.substring(eqIndex + 1);
+    assignEnvironmentVariable(
+      exports,
+      key,
+      value.replace(/^(["'])(.*)\1$/s, '$2')
+    );
+  }
+  return exports;
+}
 
 // Budget for joining the startup feature-flag warmup before flag-derived
 // session settings are snapshotted. Instant on warm/SWR paths; bounds only
@@ -455,12 +681,32 @@ const ORCHESTRATOR_CLOUD_SYNC_READ_BUDGET_MS = 2_000;
 let pinnedSyncBudgetMs = DEFAULT_PINNED_SYNC_BUDGET_MS;
 
 /** What a parent with no direct background Task children, or none of its concern, sees them doing. */
-const NO_BACKGROUND_CHILD_ACTIVITY: BackgroundChildActivity = {
+const NO_CHILD_LIFECYCLE: ChildLifecycle = {
   running: false,
   waitingForPermission: false,
-  completionOwed: false,
-  scriptOwed: false,
 };
+
+const MESSAGE_RECORD_NEEDLES = ['"message"', '\\u006', '\\u007'].map((s) =>
+  Buffer.from(s)
+);
+
+/**
+ * Whether direct Task children still owe their parent a turn: one runs or
+ * waits on a permission prompt, one finished but its completion turn is owed
+ * or queued and unfinished, or a background Script that called Task still
+ * owes its result. A permission wait counts because the child resumes once
+ * answered, and a mission agent's roster or an automation run must not read
+ * the parent idle meanwhile.
+ */
+function owesChildWork(activity: Readonly<BackgroundChildActivity>): boolean {
+  return (
+    activity.running ||
+    activity.waitingForPermission ||
+    activity.completionOwed ||
+    activity.completionQueued ||
+    activity.scriptOwed
+  );
+}
 
 /**
  * Origins with no model picker to show that a fork's source model moved to
@@ -478,6 +724,20 @@ const LEGACY_MODEL_UPGRADE_NOTICE_ORIGINS: ReadonlySet<SessionOrigin> = new Set(
     SessionOrigin.SessionsApi,
   ]
 );
+
+/**
+ * Only a message the model answers starts a turn. LLM-only reminders and
+ * user-only records land mid-turn and must not replace the source of the
+ * message that started it, live or on reload.
+ */
+function startsUserTurn(
+  message: Pick<FactoryDroidMessage, 'role' | 'visibility'>
+): boolean {
+  return (
+    message.role === MessageRole.User &&
+    (message.visibility ?? MessageVisibility.Both) === MessageVisibility.Both
+  );
+}
 
 function withoutClientPath(file: DocumentSource): DocumentSource {
   if (file.mediaType !== 'application/pdf' || file.path === undefined) {
@@ -520,18 +780,21 @@ const LEGACY_MODEL_PICK_UPGRADE_ORIGINS: ReadonlySet<SessionOrigin> = new Set([
  * Child sessions (subagents, custom droids) take their models from saved
  * configuration, so they upgrade wherever they run. A mission worker runs
  * the model its mission picked: the orchestrator already applied the upgrade
- * its own surface calls for (`upgradeLegacyMissionModelSettings`).
+ * its own surface calls for (`upgradeLegacyMissionModelSettings`). A Fusion
+ * worker runs the preset model its lead picked, which the Fusion evals measured.
  */
 function upgradesPickedLegacyModels({
   origin,
   isChildSession,
   isMissionWorker,
+  isFusionWorker,
 }: {
   origin: SessionOrigin | undefined;
   isChildSession: boolean;
   isMissionWorker: boolean;
+  isFusionWorker: boolean;
 }): boolean {
-  if (isMissionWorker) return false;
+  if (isMissionWorker || isFusionWorker) return false;
   return (
     isChildSession ||
     (origin !== undefined && LEGACY_MODEL_PICK_UPGRADE_ORIGINS.has(origin))
@@ -560,16 +823,32 @@ function legacyModelUpgradeNotice(
  */
 function withoutStandardRestoreSlots(
   record: StandardModelsToRestore | undefined,
-  slots: { main: boolean; spec: boolean }
+  slots: { main?: boolean; spec?: boolean; agent?: boolean }
 ): StandardModelsToRestore | undefined {
   if (!record) return undefined;
-  const { model, reasoningEffort, specModeModel, specModeReasoningEffort } =
-    record.restore;
+  const {
+    model,
+    reasoningEffort,
+    specModeModel,
+    specModeReasoningEffort,
+    agentModel,
+    agentReasoningEffort,
+  } = record.restore;
   const restore: StandardModelsToRestore['restore'] = {
-    ...(!slots.main && { model, reasoningEffort }),
-    ...(!slots.spec && { specModeModel, specModeReasoningEffort }),
+    // A slot without a model adds no keys: an explicit undefined would
+    // override a slot the swap records when it merges with this record.
+    ...(!slots.main && model !== undefined && { model, reasoningEffort }),
+    ...(!slots.spec &&
+      specModeModel !== undefined && {
+        specModeModel,
+        specModeReasoningEffort,
+      }),
+    ...(!slots.agent &&
+      agentModel !== undefined && { agentModel, agentReasoningEffort }),
   };
-  return restore.model !== undefined || restore.specModeModel !== undefined
+  return restore.model !== undefined ||
+    restore.specModeModel !== undefined ||
+    restore.agentModel !== undefined
     ? { restore }
     : undefined;
 }
@@ -585,6 +864,34 @@ function resolveForkStandardModelsToRestore(
       overrides?.specModeModel !== undefined &&
       !isDroidCoreModel(overrides.specModeModel),
   });
+}
+
+/**
+ * Writes each file beside its target and renames them into place only once
+ * all are written, removing every one on failure, so readers see all of them
+ * or none.
+ */
+function writeFilesTogetherSync(
+  files: ReadonlyArray<{ filePath: string; content: string }>
+): void {
+  const placed: string[] = [];
+  try {
+    for (const { filePath, content } of files) {
+      const tempPath = `${filePath}.tmp`;
+      placed.push(tempPath);
+      fs.writeFileSync(tempPath, content);
+      setSecureFilePermissionsSync(tempPath);
+    }
+    for (const { filePath } of files) {
+      fs.renameSync(`${filePath}.tmp`, filePath);
+      placed.push(filePath);
+    }
+  } catch (error) {
+    for (const filePath of placed) {
+      fs.rmSync(filePath, { force: true });
+    }
+    throw error;
+  }
 }
 
 function resolveForkModelSettings(
@@ -617,6 +924,38 @@ function resolveForkModelSettings(
   };
 }
 
+/**
+ * Thinking display a new session is pinned to. Progress updates by default;
+ * a user who chose to show thinking in the main view keeps summarized
+ * thinking, as Claude Code keeps it for users who opted into thinking
+ * summaries. The TUI default for that setting is on, so only the user's own
+ * choice counts. Without the flag the session gets no pin, which keeps the
+ * registry thinking display and the unpinned AskUser description.
+ */
+function getNewSessionThinkingDisplay(): ThinkingDisplay | undefined {
+  if (!getFlag(FactoryFeatureFlags.ClaudeProgressUpdates)) return undefined;
+  return getSettingsService().getUserShowThinkingInMainView() === true
+    ? ThinkingDisplay.Summarized
+    : ThinkingDisplay.Updates;
+}
+
+/**
+ * Settings that fix the request prefix a new session starts with. They stay as
+ * set for the session's life, since changing them mid-session changes its
+ * tools and can invalidate earlier signed thinking.
+ */
+export function getNewSessionPromptSettings(): Pick<
+  SessionSettings,
+  'thinkingDisplay' | 'claudeProgressUpdateCadence'
+> {
+  return {
+    thinkingDisplay: getNewSessionThinkingDisplay(),
+    ...(getFlag(FactoryFeatureFlags.ClaudeProgressUpdateCadence) && {
+      claudeProgressUpdateCadence: true,
+    }),
+  };
+}
+
 function getManagedMaxAutonomyLevel(): AutonomyLevel | undefined {
   const settingsService = getSettingsService() as {
     getMaxAutonomyLevel?: () => AutonomyLevel | undefined;
@@ -627,9 +966,15 @@ function getManagedMaxAutonomyLevel(): AutonomyLevel | undefined {
   return settingsService.getMaxAutonomyLevel();
 }
 
+/** `level` bounded by the organization's current maximum autonomy. */
+export function clampToManagedMaxAutonomyLevel(
+  level: AutonomyLevel
+): AutonomyLevel {
+  return clampAutonomyLevelToMax(level, getManagedMaxAutonomyLevel());
+}
+
 function applyMaxAutonomyLevel(requestedLevel: AutonomyLevel): AutonomyLevel {
-  const maxLevel = getManagedMaxAutonomyLevel();
-  const clampedLevel = clampAutonomyLevelToMax(requestedLevel, maxLevel);
+  const clampedLevel = clampToManagedMaxAutonomyLevel(requestedLevel);
   if (clampedLevel === requestedLevel) {
     return requestedLevel;
   }
@@ -673,21 +1018,70 @@ async function normalizeCompactionStateEvent({
   };
 }
 
-function getAutonomyCycleLevels(): AutonomyLevel[] {
-  return getAllowedAutonomyLevels(getManagedMaxAutonomyLevel());
+type SessionStartSource = SessionStartInput['source'];
+
+/**
+ * What launches a SessionStart run, and the session it is launched for,
+ * named by the caller before the launcher's first await: the one entered,
+ * or the one compacted. A session entry's context and its stop
+ * (`continue: false`) wait for that session's next prompt; a compaction's
+ * context goes back to the compaction.
+ */
+interface SessionStartLaunch {
+  kind: 'entry' | 'compaction';
+  sessionId: string;
 }
 
-type SessionStartSource = 'startup' | 'resume' | 'clear' | 'compact';
+/** A SessionStart run from its launch until it has applied its results. */
+interface SessionStartHookExecution extends SessionStartLaunch {
+  abortController: AbortController;
+  settled: Promise<string | undefined>;
+}
 
-type SessionSettingsWithPendingStart = SessionSettings & {
-  pendingSessionStartSource?: SessionStartSource;
-};
+type SessionSettingsWithPendingStart = SessionSettings &
+  Partial<PendingSessionStart>;
 type SessionEndReason = SessionEndInput['reason'];
-type SessionEndListener = (event: {
-  sessionId: string;
-  transcriptPath: string;
-}) => Promise<void> | void;
 type SessionEndOwner = 'client' | 'agent';
+/**
+ * A migration's notice and the slot it is about. The active slot can change
+ * before the notice is posted: another request can switch the mode while
+ * load is still running.
+ */
+type SlotModelFallback = AppliedModelFallback & { slot: ModelSlotLabel };
+
+const TRANSCRIPT_DISK_WAIT_LIMIT_MS = 10 * 60_000;
+
+/** The pause before each disk sample a waiting append takes. */
+const TRANSCRIPT_DISK_SAMPLE_SCHEDULE = {
+  retries: Infinity,
+  delay: 500,
+  exponentialBackoff: true,
+  backoffFactor: 2,
+  jitter: true,
+  maxDelay: 5000,
+} as const satisfies RetrySchedule;
+
+function userOnlySystemMessage(
+  text: string,
+  hookRowId?: string,
+  noticeKind?: SystemNoticeKind,
+  reasoningEffortStepDown?: FactoryDroidMessage['reasoningEffortStepDown']
+): FactoryDroidMessage {
+  const now = Date.now();
+  return {
+    id: generateUUID(),
+    role: MessageRole.System,
+    ...systemNoticeMarker(MessageVisibility.UserOnly),
+    content: [{ type: MessageContentBlockType.Text, text }],
+    visibility: MessageVisibility.UserOnly,
+    ...(hookRowId !== undefined && { hookRowId }),
+    ...(noticeKind !== undefined && { noticeKind }),
+    ...(reasoningEffortStepDown !== undefined && { reasoningEffortStepDown }),
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
 type SessionMetadataRegistration = Omit<
   SessionMetadataRegistrationParams,
   'createdAt' | 'updatedAt' | 'title'
@@ -699,19 +1093,68 @@ type SessionMetadataRegistration = Omit<
   title: string | null;
 };
 
-function isSessionStartSource(value: unknown): value is SessionStartSource {
-  return (
-    value === 'startup' ||
-    value === 'resume' ||
-    value === 'clear' ||
-    value === 'compact'
-  );
-}
-
 function getSessionSummaryRuntimeCwd(
   session: Pick<SessionSummaryEvent, 'cwd' | 'lastCwd'>
 ): string | undefined {
   return session.lastCwd ?? session.cwd;
+}
+
+function isProviderPullRequest(artifact: SessionArtifact): boolean {
+  return (
+    (artifact.provider === SessionArtifactProvider.GitHub ||
+      artifact.provider === SessionArtifactProvider.GitLab) &&
+    artifact.kind === SessionArtifactKind.PullRequest
+  );
+}
+
+/**
+ * GitHub PRs and GitLab MRs created since `previous`. Diffing against the
+ * previously recorded list (which is persisted and reloaded on resume) yields
+ * each PR once, including when a PR first recorded as viewed is later upgraded
+ * to created.
+ */
+function findNewlyCreatedPullRequests(
+  previous: readonly SessionArtifact[] | undefined,
+  current: readonly SessionArtifact[]
+): SessionArtifact[] {
+  const isCreatedPullRequest = (artifact: SessionArtifact): boolean =>
+    artifact.action === SessionArtifactAction.Create &&
+    isProviderPullRequest(artifact);
+  const alreadyCreated = new Set(
+    (previous ?? []).filter(isCreatedPullRequest).map((artifact) => artifact.id)
+  );
+  return current.filter(
+    (artifact) =>
+      isCreatedPullRequest(artifact) && !alreadyCreated.has(artifact.id)
+  );
+}
+
+/**
+ * GitHub PRs and GitLab MRs `incoming` writes to that the session did not
+ * create, once each. Every write counts, not only the first: an earlier
+ * subscribe may have failed, or another agent's write may have taken the PR
+ * over since.
+ */
+function findWrittenPullRequests(
+  incoming: readonly SessionArtifact[],
+  merged: readonly SessionArtifact[]
+): SessionArtifact[] {
+  const created = new Set(
+    merged
+      .filter((artifact) => artifact.action === SessionArtifactAction.Create)
+      .map((artifact) => artifact.id)
+  );
+  const written = new Map<string, SessionArtifact>();
+  for (const artifact of incoming) {
+    if (
+      artifact.action === SessionArtifactAction.Update &&
+      isProviderPullRequest(artifact) &&
+      !created.has(artifact.id)
+    ) {
+      written.set(artifact.id, artifact);
+    }
+  }
+  return [...written.values()];
 }
 
 /**
@@ -751,7 +1194,7 @@ function limitAndFilterListedSessions(
   const hasExistingCwd = (cwd: string): boolean => {
     let exists = cwdExists.get(cwd);
     if (exists === undefined) {
-      exists = fs.existsSync(cwd);
+      exists = fs.existsSync(expandTilde(cwd));
       cwdExists.set(cwd, exists);
     }
     return exists;
@@ -828,6 +1271,7 @@ interface CreateSessionInitialSettings {
   orchestratorCompactionTokenLimit?: number;
   /** Daemon (Hackbot HQ): the session's workstream profile. */
   workstreamProfile?: 'hackbot-hq';
+  fusion?: boolean;
 }
 
 interface CreateSessionWithIdParams {
@@ -837,7 +1281,10 @@ interface CreateSessionWithIdParams {
   callingSessionId?: string;
   callingToolUseId?: string;
   skipRemoteCreation?: boolean;
-  source?: SessionStartSource;
+  /**
+   * Without one, a process that runs no hooks records no pending start.
+   */
+  startCause?: SessionStartCause;
   cwd?: string; // Working directory where session is created
   selectedWorkspaceId?: string;
   workspaceSandboxId?: string;
@@ -871,6 +1318,14 @@ interface CreateSessionWithIdParams {
   restrictToolIds?: string[]; // Restrictive allowlist: agent may only use these tools
   /** Settings overrides included in the initial synchronous write. */
   initialSettings?: CreateSessionInitialSettings;
+  /** Autonomy this run applies to the session without saving it. */
+  runAutonomy?: SessionAutonomy;
+  /**
+   * Whether this run bypasses confirmations. It takes effect only once the
+   * session is current, before its SessionStart hooks, so a create that fails
+   * leaves the bypass as it was. Omitted, the host's bypass carries over.
+   */
+  skipPermissionsUnsafe?: boolean;
   /**
    * When true, permission requests in this session are auto-rejected instead of
    * being forwarded to a user/approver. Defaults to false (forwarded).
@@ -878,21 +1333,57 @@ interface CreateSessionWithIdParams {
   autoRejectPermissionRequests?: boolean;
   /** When true, Factory-provided builtin skills are unavailable. */
   disableBuiltinSkills?: boolean;
+  /**
+   * Another session's transcript events the new session starts with. They
+   * follow its session_start, ahead of anything the create itself appends.
+   */
+  importedHistory?: InitializeSessionParams['importedHistory'];
+  /**
+   * Receives the saved session a create adopts instead of starting one, as
+   * its load returned it.
+   */
+  onAdopt?: (session: DroidSession) => void;
+  /**
+   * Called with each row the create writes to the transcript for the user,
+   * as it is written: its model fallback notice, then its SessionStart hook
+   * row and notices. A SessionStart run that outlives the create still
+   * reports its rows.
+   */
+  onStartRow?: (row: FactoryDroidMessage) => void;
+  /**
+   * Called in the step that makes a session with a new transcript current,
+   * before the create awaits anything else. Only the current id, folder and
+   * host are the new session's by then; its settings and message tracking
+   * are set after. Not called for an adopted session.
+   */
+  onCurrent?: () => void;
 }
 
-interface CreateInactiveSessionWithIdParams {
+interface CreateInactiveSessionWithIdParams extends ToolRestrictions {
   sessionId: string;
   parentSessionId?: string;
-  source?: SessionStartSource;
+  source?: Exclude<PendingSessionStart['pendingSessionStartSource'], 'clear'>;
   cwd?: string;
   inheritTokenUsage?: TokenUsage;
   initialSettings?: CreateSessionInitialSettings;
   tags?: SessionTag[];
+  enabledToolIds?: string[];
+  disabledToolIds?: string[];
+  restrictToolIds?: string[];
+  /** Explicit title, kept as a manual one. */
+  title?: string;
+  /**
+   * Last admission check: runs after creation's final await, right before its
+   * first write, so a throw leaves nothing persisted.
+   */
+  beforePersist?: () => void;
 }
 
 interface CreateNewSessionParams {
   firstUserMessage?: string;
   parentSessionId?: string;
+  /** See `CreateSessionWithIdParams.startCause`. */
+  startCause?: SessionStartCause;
   callingSessionId?: string;
   callingToolUseId?: string;
   cwd?: string; // Working directory (defaults to process.cwd(), pass empty string '' for base directory)
@@ -904,6 +1395,10 @@ interface CreateNewSessionParams {
   restrictToolIds?: string[]; // Restrictive allowlist: agent may only use these tools
   /** Settings overrides included in the initial synchronous write. */
   initialSettings?: CreateSessionInitialSettings;
+  /** Autonomy this run applies to the session without saving it. */
+  runAutonomy?: SessionAutonomy;
+  /** See `CreateSessionWithIdParams.skipPermissionsUnsafe`. */
+  skipPermissionsUnsafe?: boolean;
   /**
    * When true, permission requests in this session are auto-rejected instead of
    * being forwarded to a user/approver. Defaults to false (forwarded).
@@ -911,6 +1406,25 @@ interface CreateNewSessionParams {
   autoRejectPermissionRequests?: boolean;
   /** When true, Factory-provided builtin skills are unavailable. */
   disableBuiltinSkills?: boolean;
+  /** See `CreateSessionWithIdParams.onStartRow`. */
+  onStartRow?: CreateSessionWithIdParams['onStartRow'];
+  /** See `CreateSessionWithIdParams.onCurrent`. */
+  onCurrent?: CreateSessionWithIdParams['onCurrent'];
+}
+
+/** What a compaction summary event is built from. */
+interface CompactionSummaryArgs {
+  sessionId?: string;
+  summaryText: string;
+  summaryTokens: number;
+  summaryKind?: CompactionSummaryKind;
+  anchorMessage?: { id?: string; index?: number };
+  removedCount: number;
+  timestamp?: string;
+  systemInfo?: SystemInfo;
+  retainedLists?: RetainedLists;
+  skillsListingText?: string;
+  messageReactionsToldThrough?: string;
 }
 
 type LastCallTokenUsage = Pick<
@@ -944,33 +1458,6 @@ function getInclusiveTokenUsageState(settings: SessionSettings): string {
   });
 }
 
-/**
- * A message copied into a fork, with the metadata needed to trim the transcript
- * to a clean turn boundary without re-parsing the copied lines.
- */
-interface ForkCopiedMessage {
-  /** Position of this message's line within the copied events array. */
-  index: number;
-  id: string;
-  role: MessageRole;
-  /**
-   * Assistant message whose persisted content still contains a tool_use block
-   * is awaiting a tool result: it is mid-turn, not the end of a completed turn.
-   */
-  awaitingToolResult: boolean;
-  /** Ids of tool_use blocks this message issues. */
-  toolUseIds?: readonly string[];
-  /** Ids of tool_use blocks this message answers with a tool_result. */
-  toolResultIds?: readonly string[];
-  /** Transcript-only hook or receipt that must not become fork ancestry. */
-  isSideband?: boolean;
-}
-
-interface ForkCopiedTurnCompletion {
-  index: number;
-  turnId: string;
-}
-
 type AppendMessageToSessionOptions = {
   sessionId: string;
   sessionPath: string;
@@ -994,199 +1481,153 @@ type AppendMessageToSessionOptions = {
   };
 };
 
-type AppendMessageToSessionResult =
-  | { id: string; appended: false; reason: SessionAppendDropReason }
-  | {
-      id: string;
-      appended: true;
-      committedMessage: FactoryDroidMessage;
-    };
+type PreparedMessageAppend = {
+  write: () => AppendMessageToSessionResult;
+  writeWhenDiskAllows: () =>
+    | AppendMessageToSessionResult
+    | Promise<AppendMessageToSessionResult>;
+  fail: (error: unknown) => never;
+};
 
-/**
- * An assistant message whose persisted content still contains a tool_use block
- * is awaiting a tool result, so it is mid-turn rather than the end of a
- * completed turn. String content (plain text) never awaits a tool result.
- */
-function assistantMessageAwaitsToolResult(
-  message: DroidMessageEvent['message']
-): boolean {
-  if (message.role !== MessageRole.Assistant) return false;
-  const { content } = message;
-  return (
-    Array.isArray(content) && content.some((block) => block.type === 'tool_use')
-  );
+type HeldMessageWrites = {
+  /** Each returns whether its append settled in the step that ran it. */
+  behind: Array<() => boolean>;
+  drained: PromiseWithResolvers<void>;
+  /** The deadline of the full-disk episode the hold began in. */
+  cap: AbortSignal;
+};
+
+/** A write's committed result, or the full-disk error that refused it. */
+type MessageWriteAttempt<T> = { committed: T } | { diskFull: unknown };
+
+type MissionSettingsBase = {
+  globalMissionSettings: Required<MissionModelSettings>;
+  currentSettings: MissionModelSettings;
+  /** The mission's files, when its directory exists. */
+  missionFiles: MissionFileService | null;
+};
+
+const IN_FLIGHT_TAIL_LIMITS = {
+  prompt: 2000,
+  text: 1500,
+  toolInput: 300,
+  toolResult: 600,
+  total: 6000,
+} as const;
+
+function clipInFlightText(text: string, maxLength: number): string {
+  const trimmed = text.trim();
+  return trimmed.length > maxLength
+    ? `${trimmed.slice(0, maxLength)}… [truncated]`
+    : trimmed;
 }
 
-function getForkToolIds(message: DroidMessageEvent['message']): {
-  toolUseIds: string[];
-  toolResultIds: string[];
-} {
-  const toolUseIds: string[] = [];
-  const toolResultIds: string[] = [];
-  if (Array.isArray(message.content)) {
-    for (const block of message.content) {
-      if (block.type === 'tool_use') toolUseIds.push(block.id);
-      else if (block.type === 'tool_result')
-        toolResultIds.push(block.tool_use_id);
+/**
+ * Describes the part of main's turn a fork's copy boundary cut off (its
+ * prompt, replies so far, and tool calls with their results), bounded so it
+ * can ride in a side chat's reminder. Keeps the first step and the latest
+ * ones when it runs long.
+ */
+function describeInFlightTail(lines: readonly string[]): string | undefined {
+  const messages: { role: MessageRole; blocks: InFlightTailBlock[] }[] = [];
+  for (const line of lines) {
+    let row: unknown;
+    try {
+      row = JSON.parse(line);
+    } catch {
+      continue;
     }
-  }
-  return { toolUseIds, toolResultIds };
-}
-
-/**
- * Event index of the last message after which every tool_use in the copied
- * transcript has its tool_result, so the history can end there without a
- * dangling call. Only an assistant message or a tool_result message can end
- * the retained history; a trailing plain user prompt is unanswered and is
- * dropped. A durable turn-completion marker also settles everything before it,
- * so a completed turn keeps its trailing reminders. Returns -1 when no such
- * point exists.
- */
-function findLastSettledEventIndex(params: {
-  messages: readonly ForkCopiedMessage[];
-  turnCompletions: readonly ForkCopiedTurnCompletion[];
-  copiedMessageIds: ReadonlySet<string>;
-}): number {
-  const { messages, copiedMessageIds } = params;
-  const turnCompletions = params.turnCompletions.filter((completion) =>
-    copiedMessageIds.has(completion.turnId)
-  );
-  const pendingToolUseIds = new Set<string>();
-  let lastSettledEventIndex = -1;
-  let nextCompletion = 0;
-  const settleCompletionsBefore = (eventIndex: number) => {
-    while (
-      nextCompletion < turnCompletions.length &&
-      turnCompletions[nextCompletion].index < eventIndex
+    const event = SessionListingMessageEventSchema.safeParse(row);
+    if (!event.success) continue;
+    const { message } = event.data;
+    const blocks: InFlightTailBlock[] =
+      typeof message.content === 'string'
+        ? [{ type: MessageContentBlockType.Text, text: message.content }]
+        : message.content.flatMap((block) => {
+            const parsed = InFlightTailBlockSchema.safeParse(block);
+            return parsed.success ? [parsed.data] : [];
+          });
+    if (
+      !isForkSidebandMessage({ ...message, content: blocks }) &&
+      message.visibility !== MessageVisibility.LLMOnly
     ) {
-      // A completed turn has no live tool calls. Calls still unanswered here
-      // are orphans from a crash or non-resumable interrupt (their placeholder
-      // results are never persisted); request-time pairing repair fills them,
-      // so they must not pin the settled point for the rest of the session.
-      pendingToolUseIds.clear();
-      lastSettledEventIndex = turnCompletions[nextCompletion].index;
-      nextCompletion++;
-    }
-  };
-  for (const message of messages) {
-    settleCompletionsBefore(message.index);
-    if (message.isSideband) continue;
-    const toolResultIds = message.toolResultIds ?? [];
-    for (const id of message.toolUseIds ?? []) pendingToolUseIds.add(id);
-    for (const id of toolResultIds) pendingToolUseIds.delete(id);
-    const canEndHistory =
-      message.role === MessageRole.Assistant || toolResultIds.length > 0;
-    if (canEndHistory && pendingToolUseIds.size === 0) {
-      lastSettledEventIndex = message.index;
+      messages.push({ role: message.role, blocks });
     }
   }
-  settleCompletionsBefore(Number.POSITIVE_INFINITY);
-  return lastSettledEventIndex;
-}
-
-function isForkSidebandMessage(message: DroidMessageEvent['message']): boolean {
-  return (
-    message.hookEventName !== undefined ||
-    (message.visibility === MessageVisibility.UserOnly &&
-      (!Array.isArray(message.content) ||
-        !message.content.some((block) => block.type === 'tool_result')))
-  );
-}
-
-/** A prompt from the user, not a tool result or a transcript-only record. */
-function startsForkTurn(message: DroidMessageEvent['message']): boolean {
-  return (
-    message.role === MessageRole.User &&
-    !isForkSidebandMessage(message) &&
-    !(
-      Array.isArray(message.content) &&
-      message.content.some((block) => block.type === 'tool_result')
+  const answeredToolUseIds = new Set(
+    messages.flatMap(({ blocks }) =>
+      blocks.flatMap((block) =>
+        block.type === MessageContentBlockType.ToolResult
+          ? [block.tool_use_id]
+          : []
+      )
     )
   );
-}
-
-/**
- * Pure transcript transformation for a fork: given the already-copied event
- * lines plus their message metadata, apply the copy boundary and return the
- * retained lines and the id of the last retained message. Keeps forkSession
- * itself on I/O and orchestration.
- *
- * The `beforeMessage` and `throughTurn` cutoffs are applied while reading (the
- * caller stops copying at the cut), so here only `lastCompletedTurn` and
- * `lastSettledPoint` trim the tail. Index 0 (session_start) is always retained.
- */
-function computeForkedTranscript(params: {
-  events: readonly string[];
-  messages: readonly ForkCopiedMessage[];
-  copiedMessageIds: ReadonlySet<string>;
-  turnCompletions?: readonly ForkCopiedTurnCompletion[];
-  boundary: ForkCopyBoundary;
-}): { events: string[]; lastMessageId: string | null } {
-  const { messages, turnCompletions = [], boundary } = params;
-  let events = [...params.events];
-  let retainedMessages: readonly ForkCopiedMessage[] = messages;
-
-  if (boundary.kind === 'lastSettledPoint') {
-    const lastSettledEventIndex = findLastSettledEventIndex({
-      messages,
-      turnCompletions,
-      copiedMessageIds: params.copiedMessageIds,
-    });
-    const firstTrailingMessagePos = messages.findIndex(
-      (message) => message.index > lastSettledEventIndex
-    );
-    if (firstTrailingMessagePos !== -1) {
-      events = events.slice(
-        0,
-        Math.max(messages[firstTrailingMessagePos].index, 1)
-      );
-      retainedMessages = messages.slice(0, firstTrailingMessagePos);
-    }
-  }
-
-  if (boundary.kind === 'lastCompletedTurn') {
-    // A completed turn ends at its durable completion marker. Historical
-    // transcripts fall back to an assistant message that is not awaiting a
-    // tool result. Any message after the boundary (a trailing user prompt, or
-    // an in-flight assistant tool_use plus its tool_result) is unanswered:
-    // dropping only trailing user messages would leave a dangling tool_use that
-    // providers reject, so trim from the first message of that in-flight turn.
-    let lastCompletedEventIndex = -1;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const message = messages[i];
-      if (
-        message.role === MessageRole.Assistant &&
-        !message.awaitingToolResult
-      ) {
-        lastCompletedEventIndex = message.index;
-        break;
+  const toolNames = new Map<string, string>();
+  const steps: string[] = [];
+  for (const { role, blocks } of messages) {
+    const text = blocks
+      .flatMap((block) => {
+        if (block.type !== MessageContentBlockType.Text) return [];
+        const visible =
+          role === MessageRole.User
+            ? stripHiddenUserTextTags(block.text)
+            : block.text;
+        return visible.trim() ? [visible] : [];
+      })
+      .join('\n');
+    if (role === MessageRole.User) {
+      if (text.trim()) {
+        steps.push(
+          `The user asked:\n${clipInFlightText(text, IN_FLIGHT_TAIL_LIMITS.prompt)}`
+        );
+      }
+      for (const block of blocks) {
+        if (block.type !== MessageContentBlockType.ToolResult) continue;
+        const result =
+          typeof block.content === 'string'
+            ? block.content
+            : (block.content ?? [])
+                .flatMap((part) => {
+                  const parsed = SessionListingTextBlockSchema.safeParse(part);
+                  return parsed.success ? [parsed.data.text] : [];
+                })
+                .join('\n');
+        steps.push(
+          `${block.is_error ? 'Error from' : 'Result of'} ${toolNames.get(block.tool_use_id) ?? 'a tool'}:\n${clipInFlightText(result, IN_FLIGHT_TAIL_LIMITS.toolResult)}`
+        );
+      }
+    } else if (role === MessageRole.Assistant) {
+      if (text.trim()) {
+        steps.push(
+          `The main agent wrote:\n${clipInFlightText(text, IN_FLIGHT_TAIL_LIMITS.text)}`
+        );
+      }
+      for (const block of blocks) {
+        if (block.type !== MessageContentBlockType.ToolUse) continue;
+        toolNames.set(block.id, block.name);
+        const status = answeredToolUseIds.has(block.id)
+          ? 'finished'
+          : 'still running';
+        steps.push(
+          `The main agent called ${block.name} (${status}) with ${clipInFlightText(JSON.stringify(block.input ?? {}), IN_FLIGHT_TAIL_LIMITS.toolInput)}`
+        );
       }
     }
-    for (const completion of turnCompletions) {
-      if (
-        params.copiedMessageIds.has(completion.turnId) &&
-        completion.index > lastCompletedEventIndex
-      ) {
-        lastCompletedEventIndex = completion.index;
-      }
-    }
-    const firstTrailingMessagePos = messages.findIndex(
-      (message) => message.index > lastCompletedEventIndex
-    );
-    const trailingMessages =
-      firstTrailingMessagePos === -1
-        ? []
-        : messages.slice(firstTrailingMessagePos);
-    if (trailingMessages.length > 0) {
-      events = events.slice(0, Math.max(trailingMessages[0].index, 1));
-      retainedMessages = messages.slice(0, firstTrailingMessagePos);
-    }
   }
-
-  const lastMessageId =
-    retainedMessages.findLast((message) => !message.isSideband)?.id ?? null;
-
-  return { events, lastMessageId };
+  if (steps.length === 0) return undefined;
+  let omitted = 0;
+  while (
+    steps.length > 2 &&
+    steps.join('\n\n').length > IN_FLIGHT_TAIL_LIMITS.total
+  ) {
+    steps.splice(1, 1);
+    omitted++;
+  }
+  if (omitted > 0) {
+    steps.splice(1, 0, `[${omitted} earlier steps omitted]`);
+  }
+  return steps.join('\n\n');
 }
 
 /**
@@ -1209,6 +1650,7 @@ function computeForkedTranscript(params: {
 interface OutputStyleSessionSnapshot {
   sessionId: string;
   trustRoot: string;
+  folderTrusted: boolean;
   selectedId: string;
   promptSection?: string;
 }
@@ -1244,6 +1686,138 @@ function toCloudReplayMessages(
   );
 }
 
+/** The message events among copied transcript lines, in order. */
+function parseCopiedMessageEvents(
+  lines: readonly string[]
+): DroidMessageEvent[] {
+  return lines.flatMap((line) => {
+    const { event } = parseSessionJsonlLine(line);
+    return event?.type === 'message' ? [event] : [];
+  });
+}
+
+/**
+ * Whether `lines`, split from newline-terminated events, end with a history
+ * transfer's marker.
+ */
+function endsWithHistoryMarker(lines: readonly string[]): boolean {
+  const [last, end] = lines.slice(-2);
+  if (!last || end !== '') return false;
+  const { event } = parseSessionJsonlLine(last);
+  return (
+    event?.type === 'message' &&
+    getSharedCopyMarkerKind(event.id) === SharedCopyMarkerKind.History
+  );
+}
+
+/**
+ * The results recovery writes for a dead run's nested Script calls, for the
+ * calls `calls` that the message events `copied` of a copy leave open: the
+ * run that would answer them writes to the session they were copied from.
+ * Each result is stamped as an append to the rows before it stamps it, and
+ * they follow the copy's last message in a chain.
+ *
+ * A result answers the call a load names by it. They are returned only when
+ * the load's naming of `copied` then the results gives each as the first
+ * answer of one call, a Script's nested one. Otherwise, and when a load
+ * cannot read the rows, none are.
+ */
+function interruptedScriptCallResults(
+  copied: readonly DroidMessageEvent[],
+  calls: readonly string[]
+): DroidMessageEvent[] {
+  if (calls.length === 0) return [];
+  let maxSeq = copied.reduce<number | undefined>(
+    (max, { seq }) => (seq === undefined ? max : Math.max(max ?? seq, seq)),
+    undefined
+  );
+  let parentId = copied.findLast(
+    (event) => !isForkSidebandMessage(event.message)
+  )?.id;
+  const timestamp = new Date().toISOString();
+  const results: DroidMessageEvent[] = [];
+  for (const toolUseId of calls) {
+    const id = generateUUID();
+    maxSeq = nextMessageSeq(maxSeq, copied.length + results.length);
+    results.push({
+      type: 'message',
+      id,
+      timestamp,
+      message: convertFactoryDroidMessageToLocallyPersistedMessage(
+        createInterruptedResultMessage(
+          id,
+          toolUseId,
+          TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
+          undefined
+        )
+      ),
+      seq: maxSeq,
+      parentId,
+    });
+    parentId = id;
+  }
+  try {
+    const named = canonicalizeToolCallIds(
+      [...copied, ...results].map(convertMessageEventToFactoryDroidMessage)
+    );
+    const answers = findToolAnswers(named);
+    // Per result, whether each call it is the first answer of is nested.
+    const answered = results.map((): boolean[] => []);
+    for (const { content } of named) {
+      for (const block of content) {
+        if (block.type !== MessageContentBlockType.ToolUse) continue;
+        const row = answers.get(block.id)?.messageIndex ?? -1;
+        answered[row - copied.length]?.push(
+          block.scriptExecution !== undefined
+        );
+      }
+    }
+    return answered.every((nested) => nested.length === 1 && nested[0])
+      ? results
+      : [];
+  } catch (error) {
+    logWarn('[Session] Left a copy without interrupted Script results', {
+      errorName: getErrorKind(error),
+    });
+    return [];
+  }
+}
+
+/**
+ * Imported transcript lines with every document block's `path` removed. The
+ * path names a file on the machine that wrote the transcript, and a load reads
+ * whatever an empty PDF's path names, so only processFileAttachments may set
+ * one.
+ */
+function withoutImportedDocumentPaths(events: string): string {
+  return events
+    .split('\n')
+    .map((line) => {
+      if (!line) return line;
+      const row = PersistedMessageBlocksRowSchema.safeParse(
+        parseSessionJsonlLine(line).event
+      );
+      if (!row.success) return line;
+      let hadPath = false;
+      const content = row.data.message.content.map((block) => {
+        const document = PersistedDocumentPathBlockSchema.safeParse(block);
+        if (!document.success) return block;
+        hadPath = true;
+        const { path: _path, ...source } = document.data.source;
+        return { ...document.data, source };
+      });
+      return hadPath
+        ? escapeJsonLineSeparators(
+            JSON.stringify({
+              ...row.data,
+              message: { ...row.data.message, content },
+            })
+          )
+        : line;
+    })
+    .join('\n');
+}
+
 /** Reads the session_start record a transcript begins with. */
 function readSessionSummaryAt(sessionPath: string): SessionSummaryEvent | null {
   if (!fs.existsSync(sessionPath)) return null;
@@ -1277,12 +1851,20 @@ function withHeldCreateTitleAndTags(
   title: string | null | undefined,
   tags: SessionTag[] | undefined
 ): SyncSessionCreateParams {
-  const resolvedTitle = title || params.title;
-  return {
-    ...params,
-    ...(resolvedTitle && { title: sanitizeSessionTitle(resolvedTitle) }),
-    tags,
-  };
+  return { ...params, title: title || params.title, tags };
+}
+
+/** What an orchestrator's tag says about its machines, to compare writes. */
+function missionMachinesKey(
+  identity: MissionV2SessionTagMetadata | undefined
+): string {
+  return isMissionV2Lead(identity)
+    ? JSON.stringify([
+        identity.machines,
+        identity.removedMachines,
+        identity.defaultMachineLabel,
+      ])
+    : '';
 }
 
 export class SessionService implements SessionLike {
@@ -1295,6 +1877,27 @@ export class SessionService implements SessionLike {
   private providerRoutingFailoverState = new ProviderRoutingFailoverState();
 
   private currentSessionId: string | null = null;
+
+  /**
+   * The Script worker start record as last adopted. Only a running turn
+   * adopts it, never a change of the current session: a turn can outlive a
+   * session switch, and its request must keep the mode it was assembled in.
+   */
+  private scriptWorkerStart: ReplWorkerStartRecord = {
+    available: true,
+    lastFailure: 0,
+  };
+
+  /**
+   * Counts the times `currentSessionId` changed hands. A caller that captures
+   * it can tell a session that was replaced apart from one that was not; the
+   * id alone cannot, since a session can be replaced and later made current
+   * again.
+   */
+  private currentSessionGeneration = 0;
+
+  /** Requests to make another session current that have not settled yet. */
+  private pendingSessionSwitches = 0;
 
   private responsesWs:
     | { scope: string; transport: OpenAIResponsesWsSession }
@@ -1316,9 +1919,60 @@ export class SessionService implements SessionLike {
 
   private lastMessageId: string | null = null;
 
-  private persistedMessageIds = new Set<string>();
+  /**
+   * The current session's persisted message ids, each with the seq of its
+   * transcript record when one is known.
+   */
+  private persistedMessageSeqs = new Map<string, number | undefined>();
+
+  /**
+   * The appends a full disk holds for each session: those issued behind the
+   * one waiting at the disk, in issue order, and a promise for the step the
+   * last of them settles. A session has an entry only from an append's first
+   * full-disk error until then, so with room on the disk every append writes
+   * in its caller's step. The entry keeps the deadline it began under, which
+   * bounds every append it holds.
+   */
+  private heldMessageWrites = new Map<string, HeldMessageWrites>();
+
+  /**
+   * The deadline of the full-disk episode under way: set when a full disk
+   * first holds an append, in any session, and dropped once it holds none.
+   * A deadline that has passed stays until the next turn, so until then an
+   * append the full disk refuses fails at once instead of waiting again.
+   */
+  private messageWriteDeadline?: AbortSignal;
+
+  /**
+   * Aborted while appends must not wait for disk space: by Stop, or by a
+   * turn refused on a full disk. One latch serves every session, so it
+   * reaches an append issued before the current session changed and one
+   * queued or issued after the abort, until the next turn replaces it.
+   */
+  private messageWriteStop = new AbortController();
+
+  /** Aborted once, as the worker starts to exit. Nothing replaces it. */
+  private readonly diskWaitsEnded = new AbortController();
 
   private transcriptFrozen = false;
+
+  /** Reaction changes this process recorded, in any session. */
+  private messageReactionChanges = 0;
+
+  /** Sessions whose loaded reaction list was already queued for Cloud Sync. */
+  private readonly resyncedReactionSessionIds = new Set<string>();
+
+  /**
+   * The reaction changes of the last transcript read, in order. Read once per
+   * session load, then kept current from each locked write, so answering a
+   * client or noting changes for Droid does not rescan the transcript.
+   */
+  private messageReactionsRead:
+    | {
+        sessionPath: string;
+        events: Promise<MessageReactionEvent[]>;
+      }
+    | undefined;
 
   private activeUserMessageSource: SessionOrigin | undefined = undefined;
 
@@ -1377,15 +2031,20 @@ export class SessionService implements SessionLike {
   private orgContentSyncSeenOff = false;
 
   /**
-   * Droid-status posts for a session go out one at a time; the server applies
-   * whichever arrives last, so concurrent posts could leave it with a stale one.
-   * Keyed by session so a switch away and back keeps the first session's
-   * queued posts ahead of its later ones.
+   * Droid-status posts for a session enter cloud sync one at a time, in the
+   * order they were made, even when one waits on registration. Cloud sync
+   * sends them in that order and folds a queued one into the newest, so a
+   * post never waits on the answer to the one before it: an exit then hands
+   * off the latest status even while an earlier one is unanswered. Keyed by
+   * session so a switch away and back keeps the first session's posts ahead
+   * of its later ones.
    */
   private readonly droidStatusLanes = new Map<
     string,
     {
+      /** Posts not yet answered; the lane is pruned once none are left. */
       inFlight: number;
+      /** Settles once the latest post has entered cloud sync. */
       tail: Promise<void>;
       /**
        * A post from this lane passed registration and reached cloud sync,
@@ -1415,6 +2074,12 @@ export class SessionService implements SessionLike {
     parentSessionId: string
   ) => BackgroundChildActivity;
 
+  /**
+   * Whether a session is owed background work it started itself (background
+   * Execute commands, Script runs), from the host of its turns.
+   */
+  private ownBackgroundWorkSource?: (sessionId: string) => boolean;
+
   private static readonly MISSION_AGENT_RELEASE_TIMEOUT_MS = 5_000;
 
   /**
@@ -1440,6 +2105,12 @@ export class SessionService implements SessionLike {
   ) => void;
 
   /**
+   * Reconciles the Idle the daemon was told with what the session's
+   * background work owes it now; the protocol adapter registers it.
+   */
+  private idleReconciler?: () => void;
+
+  /**
    * Returns true when the current session is a hidden /btw fork.
    * Cloud sync and auto-title generation should be skipped for such sessions.
    */
@@ -1447,6 +2118,61 @@ export class SessionService implements SessionLike {
     return (this.sessionSettings.tags ?? []).some(
       (t) => t.name === SESSION_TAG_BTW_FORK
     );
+  }
+
+  /** The main session a /btw side chat was forked from. */
+  public getBtwSourceSessionId(): string | undefined {
+    return this.sessionSettings.btwSource?.sessionId;
+  }
+
+  /** What main was doing past the side chat's fork point, if anything. */
+  public getBtwInFlightTail(): string | undefined {
+    return this.sessionSettings.btwSource?.inFlightTail;
+  }
+
+  /**
+   * The main session's request prefix this /btw side chat copied at fork
+   * time, when the request targets the model it was captured for and runs in
+   * the tool execution mode it was captured in. Callers ask only during a
+   * side-chat turn.
+   */
+  public getRequestPrefixPin(
+    modelId: string,
+    toolExecutionMode: ToolExecutionMode
+  ):
+    | (RequestPrefixPin & { reattachedReminders?: readonly string[] })
+    | undefined {
+    const btwSource = this.sessionSettings.btwSource;
+    const prefix = btwSource?.prefix;
+    const reason = !prefix
+      ? 'no_pin'
+      : prefix.modelId !== modelId
+        ? 'model_mismatch'
+        : prefix.toolExecutionMode !== toolExecutionMode
+          ? 'mode_mismatch'
+          : PinnedTurnToolsSchema.safeParse(prefix.tools).success
+            ? undefined
+            : 'invalid_pin';
+    if (prefix && reason === undefined) {
+      return {
+        systemMessage:
+          prefix.systemMessage as RequestPrefixPin['systemMessage'],
+        tools: prefix.tools as ResolvedTurnTools,
+        ...(prefix.reattachedReminders
+          ? { reattachedReminders: prefix.reattachedReminders }
+          : {}),
+      };
+    }
+    const logKey = `${this.currentSessionId}:${reason}:${modelId}`;
+    if (this.lastUnusedRequestPrefixPinLogKey !== logKey) {
+      this.lastUnusedRequestPrefixPinLogKey = logKey;
+      logInfo('[Prompt-Caching] Side chat prefix pin unused', {
+        sessionId: this.currentSessionId ?? undefined,
+        baseSessionId: btwSource?.sessionId,
+        reason,
+      });
+    }
+    return undefined;
   }
 
   /** Whether the current session is excluded from session sync and Local Signals. */
@@ -1464,7 +2190,7 @@ export class SessionService implements SessionLike {
    * in-memory tags while current and otherwise from the settings saved next to
    * its transcript.
    */
-  public isSessionCloudSyncExcludedAt(
+  private isSessionCloudSyncExcludedAt(
     sessionId: string,
     sessionPath: string
   ): boolean {
@@ -1526,6 +2252,10 @@ export class SessionService implements SessionLike {
   // Set on create/load so prompting can be tailored per surface.
   private currentSessionOrigin: SessionOrigin | undefined = undefined;
 
+  // Posted before any client listens to the session, so the TUI shows it and
+  // exec prints it from here.
+  private createModelFallbackNotice: FactoryDroidMessage | undefined;
+
   // When true, permission requests in this session are auto-rejected instead of
   // being forwarded to a user/approver (headless: workers, automations,
   // `droid exec`, and subagents under such a parent). Set on
@@ -1539,6 +2269,8 @@ export class SessionService implements SessionLike {
   // Runtime-only session policy. Internal reloads and spawned continuations
   // preserve it without persisting it to the session transcript.
   private currentSessionDisableBuiltinSkills = false;
+
+  private lastUnusedRequestPrefixPinLogKey: string | undefined;
 
   // Process-level floor used by interactive CLI startup flags. Unlike the
   // per-session value, this remains active when the TUI switches sessions.
@@ -1583,12 +2315,18 @@ export class SessionService implements SessionLike {
     config: CodeChannelDiffConfig
   ): void {
     if (this.currentSessionId !== sessionId) return;
+    const previous = this.sessionSettings.codeChannelDiff;
     this.sessionSettings.codeChannelDiff = config;
-    this.saveSessionSettings({
-      async: false,
-      shouldSyncToCloud: false,
-      throwOnSyncError: true,
-    });
+    try {
+      this.saveSessionSettings({
+        async: false,
+        shouldSyncToCloud: false,
+        throwOnSyncError: true,
+      });
+    } catch (error) {
+      this.sessionSettings.codeChannelDiff = previous;
+      throw error;
+    }
     this.emitSessionSettingsChanged();
   }
 
@@ -1621,9 +2359,20 @@ export class SessionService implements SessionLike {
     factoryCredits: 0,
   };
 
-  // Latest provider-reported usage used by threshold compaction (not accumulated).
+  // The latest main-conversation call's usage (not accumulated), which the
+  // context meter shows. One-shot requests never write it.
   private lastCallTokenUsage: LastCallTokenUsage =
     createEmptyLastCallTokenUsage();
+
+  // Whether the session's token counts include managed-inference counts: a
+  // proxied call reported them instead of withholding them. Until then the
+  // counts cover only BYOK calls.
+  private hasManagedCounts = false;
+
+  // Context size the agent loop estimated for the latest call whose token
+  // counts the Factory proxy withheld. Sizes the meter in place of the zeroed
+  // counts; in memory only. Cleared when a later call reports counts.
+  private withheldLastCallContextTokens: number | undefined;
 
   // Running per-request time-to-first-token accumulator (ms) for the current
   // run. Kept in memory only and surfaced as a mean for exec/eval metrics; a
@@ -1636,22 +2385,18 @@ export class SessionService implements SessionLike {
 
   private disposed = false;
 
+  /** Set by a host's stop: this service starts no SessionStart run again. */
+  private sessionStartHooksStopped = false;
+
   private readonly heldCreateSources = new Map<string, HeldCreateSource>();
 
-  private readonly sessionStartHookExecutions = new Set<{
-    abortController: AbortController;
-    settled: Promise<void>;
-  }>();
+  private readonly sessionStartHookExecutions =
+    new Set<SessionStartHookExecution>();
+
+  /** How many reads of the session parts' exports have started. */
+  private sessionExportsReads = 0;
 
   private lastSessionTokenUsageJson = '';
-
-  // Latest cumulative usage reported by remote-computer child sessions via
-  // AGENT_TURN_COMPLETED notifications. Remote children have no local
-  // session-settings file, so this is the only local source of their usage.
-  private readonly remoteChildInclusiveTokenUsage = new Map<
-    string,
-    TokenUsage
-  >();
 
   // Track whether the current session was resumed (loaded from disk)
   // Used to determine if we need to inject fresh system info on the first message
@@ -1693,15 +2438,30 @@ export class SessionService implements SessionLike {
   // after the session working directory changes mid-session.
   private needsSystemInfoRefresh: boolean = false;
 
-  // Pending SessionStart hook context for the next user-submitted turn.
-  private pendingSessionStartContext: string | null = null;
+  // SessionStart hook context for the next user-submitted turn, filed under
+  // the session that was current when it arrived.
+  private readonly pendingSessionStartContext = new Map<
+    string | null,
+    string
+  >();
+
+  // The reason of a session entry's SessionStart stop (`continue: false`) for
+  // the session's next prompt, filed like the context above.
+  private readonly pendingSessionStartStop = new Map<string | null, string>();
 
   // Guard to prevent SessionEnd hooks from firing twice (e.g. /quit direct call + shutdown coordinator)
   private sessionEndHooksExecuted: boolean = false;
 
-  private sessionEndListenersNotified = false;
-
-  private readonly sessionEndListeners = new Set<SessionEndListener>();
+  // Autonomy a run gives the session it entered, kept out of saved settings
+  // so one run's elevation is never saved. It lasts until the session is
+  // entered again (`setCurrentSessionId`) or an explicit level change
+  // replaces it; an explicit interaction-mode change saves the new mode with
+  // the saved level and moves this override onto the new mode at its run
+  // level. The confirmation bypass and the Missions 1.0 elevation are not
+  // stored here: `getAutonomyLevel` derives their High base from the bypass
+  // flag and the session's mission kind, within the organization's current
+  // maximum.
+  private runAutonomy: SessionAutonomy | undefined;
 
   private readonly sessionDiscoveryIndex: SessionDiscoveryIndex;
 
@@ -1731,31 +2491,28 @@ export class SessionService implements SessionLike {
   public initializeAutonomyFromGlobalDefaults(): void {
     try {
       const svc = getSettingsService();
-      const resolved = resolveInteractionSettingsWithLegacyFallback({
-        interactionMode: svc.getInteractionMode(),
-        autonomyLevel: svc.getAutonomyLevel(),
-        autonomyMode: svc.getAutonomyMode(),
-      });
+      const resolved = resolveInteractionSettingsWithLegacyFallback(
+        {
+          interactionMode: svc.getInteractionMode(),
+          autonomyLevel: svc.getAutonomyLevel(),
+          autonomyMode: svc.getAutonomyMode(),
+        },
+        getManagedMaxAutonomyLevel()
+      );
       const mode = resolved.interactionMode ?? DroidInteractionMode.Auto;
       const level = resolved.autonomyLevel ?? AutonomyLevel.Off;
-      const cappedLevel = applyMaxAutonomyLevel(level);
 
-      this.sessionSettings.autonomyLevel = cappedLevel;
+      this.sessionSettings.autonomyLevel = level;
       this.sessionSettings.interactionMode = mode;
-      this.sessionSettings.autonomyMode = deriveAutonomyMode(mode, cappedLevel);
+      this.sessionSettings.autonomyMode = deriveAutonomyMode(mode, level);
       // Snapshot what startup derived so a later cloud session-defaults
       // arrival can tell "still on startup defaults" from "user or loaded
       // session changed autonomy" and only re-derive the former.
       this.autonomyDefaultsSnapshot = {
-        autonomyLevel: cappedLevel,
+        autonomyLevel: level,
         interactionMode: mode,
         autonomyMode: this.sessionSettings.autonomyMode,
       };
-
-      if (cappedLevel !== level) {
-        const clampedMode = deriveAutonomyMode(mode, cappedLevel);
-        getSettingsService().setAutonomyMode(clampedMode);
-      }
     } catch (_error) {
       // Keep defaults if settings can't be loaded
     }
@@ -1769,16 +2526,19 @@ export class SessionService implements SessionLike {
    * session clears the snapshot so persisted autonomy is never overwritten.
    */
   private reapplyGlobalAutonomyDefaultsIfUntouched(): void {
-    const snapshot = this.autonomyDefaultsSnapshot;
-    if (!snapshot) return;
-    if (
-      this.sessionSettings.autonomyLevel !== snapshot.autonomyLevel ||
-      this.sessionSettings.interactionMode !== snapshot.interactionMode ||
-      this.sessionSettings.autonomyMode !== snapshot.autonomyMode
-    ) {
-      return;
+    if (this.isOnAutonomyDefaults(this.sessionSettings)) {
+      this.initializeAutonomyFromGlobalDefaults();
     }
-    this.initializeAutonomyFromGlobalDefaults();
+  }
+
+  private isOnAutonomyDefaults(settings: SessionSettings): boolean {
+    const snapshot = this.autonomyDefaultsSnapshot;
+    return (
+      snapshot !== null &&
+      settings.autonomyLevel === snapshot.autonomyLevel &&
+      settings.interactionMode === snapshot.interactionMode &&
+      settings.autonomyMode === snapshot.autonomyMode
+    );
   }
 
   /**
@@ -1791,8 +2551,7 @@ export class SessionService implements SessionLike {
    * decomp metadata, etc.) is handled by the individual callers because their
    * inputs differ.
    *
-   * Title is optional: callers pass `undefined` when no title is available
-   * (e.g. corrupted-then-recreated session), and the tab shows the default
+   * Title is optional: when a caller has none, the tab shows the default
    * title instead of keeping the previous session's.
    */
   private setActiveSession(params: {
@@ -1817,7 +2576,8 @@ export class SessionService implements SessionLike {
     if (this.remoteSessionView?.id !== sessionId) {
       this.remoteSessionView = undefined;
     }
-    if (this.currentSessionId !== sessionId) {
+    if (this.isSessionSwitch(sessionId)) {
+      this.currentSessionGeneration += 1;
       this.closeResponsesWsSession();
       if (this.currentSessionId) {
         this.releaseHeldDaemonIdle(
@@ -1826,6 +2586,9 @@ export class SessionService implements SessionLike {
         );
       }
       this.missionAgentChildStatus.currentSessionChanged();
+      // A session's exports leave with it, so a read in the next session
+      // that does not finish leaves none of this one's behind.
+      setAgentSessionExports(new Map());
     }
     const previousSessionId = this.currentSessionId;
     if (previousSessionId && previousSessionId !== sessionId) {
@@ -1833,9 +2596,14 @@ export class SessionService implements SessionLike {
       getRemoteDelegationService().clearSession(previousSessionId);
     }
     this.currentSessionId = sessionId;
+    this.runAutonomy = undefined;
     if (previousSessionId) this.pruneDroidStatusLane(previousSessionId);
+    // Inside an agent runtime scope this moves the scope's session identity
+    // (customer telemetry and connector attribution both read it from the
+    // scope); outside one it updates their process-wide ambient ids.
     setCustomerTelemetrySessionId(sessionId);
     setConnectorAmbientSessionId(sessionId);
+    getAgentProcessHost().hostSession(sessionId ?? undefined);
   }
 
   private refreshProviderRouting({
@@ -1914,12 +2682,11 @@ export class SessionService implements SessionLike {
       });
     }
     this.sessionSettings.model = effectiveModel;
-    this.sessionSettings.refusalPin = undefined;
-    this.releaseStandardModelToRestoreUnlessDroidCore('main', effectiveModel);
-    this.invalidateFactoryRouterPickOnModelChange({
+    this.settleModelSlotChoice({
+      slot: 'main',
+      previousModel,
       previousConfigured,
-      nextConfigured: effectiveModel,
-      otherSlotConfigured: this.sessionSettings.specModeModel,
+      nextModel: effectiveModel,
     });
     if (reasoningEffort) {
       this.sessionSettings.reasoningEffort = clampReasoningEffortForModel(
@@ -1939,12 +2706,44 @@ export class SessionService implements SessionLike {
     }
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
-      if (this.isProviderChangingModelSwitch(previousModel, effectiveModel)) {
-        this.markSystemInfoRefreshNeeded();
-      }
     }
-    cancelAllPromptCachePromotions();
     this.emitSessionSettingsChanged();
+  }
+
+  /**
+   * What choosing `nextModel` for a slot changes beyond the slot itself: the
+   * refusal pin, the slot's Droid Core restore record, a routed pick the
+   * configured routers no longer cover, the held idle prompt-cache prefixes,
+   * and, after a provider switch, the environment snapshot.
+   */
+  private settleModelSlotChoice({
+    slot,
+    previousModel,
+    previousConfigured,
+    nextModel,
+  }: {
+    slot: 'main' | 'spec';
+    previousModel: string | undefined;
+    previousConfigured: string | undefined;
+    nextModel: string;
+  }): void {
+    this.sessionSettings.refusalPin = undefined;
+    this.releaseStandardModelToRestoreUnlessDroidCore(slot, nextModel);
+    this.invalidateFactoryRouterPickOnModelChange({
+      previousConfigured,
+      nextConfigured: nextModel,
+      otherSlotConfigured:
+        slot === 'main'
+          ? this.sessionSettings.specModeModel
+          : this.sessionSettings.model,
+    });
+    if (
+      this.currentSessionId &&
+      this.isProviderChangingModelSwitch(previousModel, nextModel)
+    ) {
+      this.markSystemInfoRefreshNeeded();
+    }
+    releaseAllIdlePromptCachePrefixes();
   }
 
   private validateSelectedModelAccess(modelId: string): ModelValidationResult {
@@ -1955,15 +2754,17 @@ export class SessionService implements SessionLike {
   }
 
   public setReasoningEffort(effort: ReasoningEffort): void {
-    const model = this.getModel();
+    // The configured slot belongs to the configured model: an Auto Model
+    // session's cached route carries its own effort, so clamping against the
+    // routed pick would rewrite the user's choice.
     this.sessionSettings.reasoningEffort = clampReasoningEffortForModel(
-      model,
+      this.getDisplayModel(),
       effort
     );
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
     }
-    cancelAllPromptCachePromotions();
+    releaseAllIdlePromptCachePrefixes();
     this.emitSessionSettingsChanged();
   }
 
@@ -1977,17 +2778,7 @@ export class SessionService implements SessionLike {
    * Sessions without the tag clear the source; sessions whose automation is
    * not hosted on this machine get no automation source.
    */
-  private syncAutomationSkillSource(): void {
-    const runTag = this.sessionSettings.tags?.find(
-      (tag) =>
-        tag.name === 'automation' &&
-        String(tag.metadata?.type ?? '') === 'run' &&
-        tag.metadata?.automationId !== undefined
-    );
-    const automationId = runTag
-      ? String(runTag.metadata?.automationId)
-      : undefined;
-
+  private syncAutomationSkillSource(automationId: string | undefined): void {
     void (async () => {
       let automationPath: string | undefined;
       if (automationId) {
@@ -2010,19 +2801,47 @@ export class SessionService implements SessionLike {
     });
   }
 
+  private static getAutomationRunId(
+    tags: SessionTag[] | undefined
+  ): string | undefined {
+    const runTag = tags?.find(
+      (tag) =>
+        tag.name === 'automation' &&
+        String(tag.metadata?.type ?? '') === 'run' &&
+        tag.metadata?.automationId !== undefined
+    );
+    return runTag ? String(runTag.metadata?.automationId) : undefined;
+  }
+
   /**
    * Appends artifacts the session created (see `SessionArtifact`) to the
    * current session, deduping by id. Persists to the session's settings file
-   * and syncs the cumulative list to the session's cloud record.
+   * and syncs the cumulative list to the session's cloud record. PRs recorded
+   * as created or updated reach PR auto-fix, and created ones a delegation's
+   * surface, only when `subscribePullRequests` says their reporter can be
+   * trusted to have seen that happen.
    */
   public recordSessionArtifacts(
     sessionId: string,
-    artifacts: readonly SessionArtifact[]
+    artifacts: readonly SessionArtifact[],
+    { subscribePullRequests = false }: { subscribePullRequests?: boolean } = {}
   ): void {
     if (!this.currentSessionId || this.currentSessionId !== sessionId) return;
     if (artifacts.length === 0) return;
     const previousArtifacts = this.sessionSettings.artifacts;
     const merged = mergeSessionArtifacts(previousArtifacts, artifacts);
+    const createdPullRequests = findNewlyCreatedPullRequests(
+      previousArtifacts,
+      merged.artifacts
+    );
+    // Writes subscribe even when nothing new was recorded: a repeat write
+    // retries a failed subscribe or takes the PR back from another agent.
+    if (subscribePullRequests && this.isCurrentSessionCloudSyncEligible) {
+      this.subscribePullRequestsToAutofix(sessionId, {
+        created: createdPullRequests,
+        updated: findWrittenPullRequests(artifacts, merged.artifacts),
+      });
+    }
     if (!merged.changed) return;
     this.sessionSettings.artifacts = merged.artifacts;
     logInfo('[SessionService] Recorded session artifacts', {
@@ -2038,11 +2857,32 @@ export class SessionService implements SessionLike {
         merged.artifacts,
         { consent: this.getCloudSyncConsent() }
       );
-      this.subscribeCreatedPullRequestsToAutofix(
+    } else if (!this.isCurrentSessionCloudSyncExcluded) {
+      // Pull request links are session metadata, so they still reach the
+      // session's record while its contents don't. A snapshot the server
+      // refuses falls back to them in the cloud sync queue.
+      void getCloudSyncService().syncSessionPullRequestLinks(
         sessionId,
-        previousArtifacts,
         merged.artifacts
       );
+    }
+    if (createdPullRequests.length > 0) {
+      for (const artifact of createdPullRequests) {
+        const parsed = parseSessionArtifactPullRequest(artifact);
+        CustomerMetrics.addToCounter(MetricName.GIT_PULL_REQUESTS, 1, {
+          [AttributeName.SESSION_ID]: sessionId,
+          [AttributeName.PR_URL]: parsed?.url ?? artifact.url,
+          ...(parsed && {
+            [AttributeName.PR_NUMBER]: String(parsed.number),
+            [AttributeName.REPO_HOST]: parsed.host,
+            [AttributeName.REPO_NAME]: parsed.repositoryPath,
+          }),
+        });
+      }
+      void getPrService().refresh();
+    }
+    if (subscribePullRequests) {
+      this.postLifecycleCreatedPullRequests(sessionId, createdPullRequests);
     }
     // Clients hold artifacts as session state, so ship the cumulative list
     // rather than making them reload the session or parse tool results.
@@ -2053,41 +2893,77 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Subscribes GitHub PRs and GitLab MRs this mission agent just created.
-   * Diffing against the previously recorded list (which is persisted and
-   * reloaded on resume) makes this fire once per PR, including when a PR first
-   * recorded as viewed is later upgraded to created.
+   * Whether PRs this session writes to, rather than creates, are subscribed
+   * to PR auto-fix. Writes go through their own route; an older backend
+   * without it answers 404, which counts as no subscription.
    */
-  private subscribeCreatedPullRequestsToAutofix(
+  public canSubscribeWrittenPullRequests(sessionId: string): boolean {
+    return (
+      this.currentSessionId === sessionId &&
+      this.isCurrentSessionCloudSyncEligible &&
+      getFlag(FactoryFeatureFlags.PrAutofix) &&
+      isMissionV2AgentSession(this.sessionSettings.tags)
+    );
+  }
+
+  /**
+   * Subscribes the GitHub PRs and GitLab MRs this mission agent just created
+   * or wrote to. A PR it only wrote to starts off, so a PR someone else opened
+   * is never auto-fixed until the user turns it on.
+   */
+  private subscribePullRequestsToAutofix(
     sessionId: string,
-    previous: readonly SessionArtifact[] | undefined,
-    current: readonly SessionArtifact[]
+    {
+      created,
+      updated,
+    }: {
+      created: readonly SessionArtifact[];
+      updated: readonly SessionArtifact[];
+    }
   ): void {
-    const isCreatedPullRequest = (artifact: SessionArtifact): boolean =>
-      artifact.action === SessionArtifactAction.Create &&
-      (artifact.provider === SessionArtifactProvider.GitHub ||
-        artifact.provider === SessionArtifactProvider.GitLab) &&
-      artifact.kind === SessionArtifactKind.PullRequest;
-    const alreadyCreated = new Set(
-      (previous ?? [])
-        .filter(isCreatedPullRequest)
-        .map((artifact) => artifact.id)
-    );
-    const created = current.filter(
-      (artifact) =>
-        isCreatedPullRequest(artifact) && !alreadyCreated.has(artifact.id)
-    );
     if (
-      created.length === 0 ||
+      (created.length === 0 && updated.length === 0) ||
       !getFlag(FactoryFeatureFlags.PrAutofix) ||
       !isMissionV2AgentSession(this.sessionSettings.tags)
     ) {
       return;
     }
+    const consent = this.getCloudSyncConsent();
     for (const artifact of created) {
       void getCloudSyncService().subscribePrAutofix(sessionId, artifact.url, {
-        consent: this.getCloudSyncConsent(),
+        consent,
       });
+    }
+    if (!this.canSubscribeWrittenPullRequests(sessionId)) return;
+    for (const artifact of updated) {
+      void getCloudSyncService().subscribePrAutofix(sessionId, artifact.url, {
+        consent,
+        startsOff: true,
+      });
+    }
+  }
+
+  /**
+   * Tells a lifecycle-enrolled delegation's surface about PRs the session just
+   * created, so the thread can show and follow them. Rides the lifecycle
+   * stream, which reports regardless of the cloud-session-sync setting.
+   */
+  private postLifecycleCreatedPullRequests(
+    sessionId: string,
+    created: readonly SessionArtifact[]
+  ): void {
+    if (created.length === 0 || this.isCurrentSessionCloudSyncExcluded) {
+      return;
+    }
+    const tag = getRemoteDelegationLifecycleTag(this.sessionSettings.tags);
+    if (!tag) {
+      return;
+    }
+    for (const artifact of created) {
+      void getRemoteDelegationService().postPullRequestCreated(
+        { sessionId, tag },
+        artifact.url
+      );
     }
   }
 
@@ -2126,14 +3002,84 @@ export class SessionService implements SessionLike {
     }
   }
 
-  public setTags(incomingTags: SessionTag[] | undefined): void {
-    const tags = this.keepMissionV2LedgerOn(incomingTags);
+  public setTags(
+    incomingTags: SessionTag[] | undefined,
+    { missionMachineEdit = false }: { missionMachineEdit?: boolean } = {}
+  ): void {
+    this.writeTags(
+      this.keepMissionV2UserMessaging(
+        this.keepMissionV2FlagsOn(
+          missionMachineEdit
+            ? incomingTags
+            : keepMissionV2MachineMetadata({
+                currentTags: this.sessionSettings.tags,
+                incomingTags,
+              })
+        )
+      )
+    );
+  }
+
+  private writeTags(tags: SessionTag[] | undefined): void {
     logInfo('[SessionService] setTags called', {
       sessionId: this.currentSessionId ?? undefined,
-      sessionTags: serializeSessionTagsForLog(tags),
-      previousTags: serializeSessionTagsForLog(this.sessionSettings.tags),
+      count: tags?.length ?? 0,
     });
+    const previousIdentity = getMissionV2SessionTagMetadata(
+      this.sessionSettings.tags
+    );
+    const nextIdentity = getMissionV2SessionTagMetadata(tags);
+    // A lead loaded from before baselines existed keeps the machines it was
+    // prompted with, so an edit written here is announced rather than
+    // rendered. A write that leaves the machines alone captures nothing: the
+    // next edit or request captures, keyed to the lead's latest compaction
+    // summary, which this write can't read.
+    if (
+      !this.sessionSettings.missionMachinesPromptBaseline &&
+      missionMachinesKey(previousIdentity) !== missionMachinesKey(nextIdentity)
+    ) {
+      this.captureMissionMachinesPromptBaseline();
+    }
+    const previousTags = this.sessionSettings.tags;
+    const previousBaseline = this.sessionSettings.missionMachinesPromptBaseline;
+    const previousBtwSource = this.sessionSettings.btwSource;
     this.sessionSettings.tags = tags;
+    // A session that becomes a lead here starts from these machines.
+    if (!isMissionV2Lead(previousIdentity)) {
+      this.captureMissionMachinesPromptBaseline();
+    }
+    if (
+      previousIdentity?.kind === MissionV2SessionKind.Orchestrator &&
+      nextIdentity?.kind === MissionV2SessionKind.Orchestrator &&
+      previousIdentity.agentModel !== nextIdentity.agentModel
+    ) {
+      this.releaseStandardModelToRestoreUnlessDroidCore(
+        'agent',
+        nextIdentity.agentModel
+      );
+    }
+    // A promoted side chat builds its own prefix from here on.
+    if (!hasBtwForkSessionTag(tags)) {
+      delete this.sessionSettings.btwSource;
+    }
+    if (this.currentSessionId) {
+      // Tags include worker outcomes. A settings RPC must not acknowledge
+      // them before they are durable: its owner may immediately close us.
+      try {
+        this.saveSessionSettings({
+          async: false,
+          shouldSyncToCloud: true,
+          throwOnSyncError: true,
+        });
+      } catch (error) {
+        this.sessionSettings.tags = previousTags;
+        this.sessionSettings.missionMachinesPromptBaseline = previousBaseline;
+        if (previousBtwSource !== undefined) {
+          this.sessionSettings.btwSource = previousBtwSource;
+        }
+        throw error;
+      }
+    }
     // Update derived decomp session type based on tags
     const missionTagMetadata = getMissionSessionTagMetadata(tags);
     if (missionTagMetadata) {
@@ -2155,13 +3101,6 @@ export class SessionService implements SessionLike {
       this.currentMissionStateIdBaseSession = null;
     }
     if (this.currentSessionId) {
-      // Tags include worker outcomes. A settings RPC must not acknowledge
-      // them before they are durable: its owner may immediately close us.
-      this.saveSessionSettings({
-        async: false,
-        shouldSyncToCloud: true,
-        throwOnSyncError: true,
-      });
       // The daemon lists sessions from the index, whose row carries the tags,
       // and a settings write does not reach the index on its own.
       const sessionPath = this.isViewingRemoteSession()
@@ -2175,39 +3114,251 @@ export class SessionService implements SessionLike {
       }
     }
     this.emitSessionSettingsChanged();
-    this.syncAutomationSkillSource();
+    this.syncAutomationSkillSource(
+      SessionService.getAutomationRunId(this.sessionSettings.tags)
+    );
+  }
+
+  private captureMissionMachinesPromptBaseline(recapture?: {
+    compactionSummaryId: string;
+  }): MissionMachinesPromptBaseline | undefined {
+    if (this.sessionSettings.missionMachinesPromptBaseline && !recapture) {
+      return this.sessionSettings.missionMachinesPromptBaseline;
+    }
+    const identity = getMissionV2SessionTagMetadata(this.sessionSettings.tags);
+    if (!isMissionV2Lead(identity)) return undefined;
+    // Tag entries also carry execution fields, and the stored baseline keeps
+    // whatever fields it is given, so copy only what the prompt reads.
+    // A removal's target is opaque, so a kind this version doesn't know stays.
+    const promptTarget = (target: { kind: string }) =>
+      MissionRemoteMachineTargetInputSchema.safeParse(target).data ?? {
+        kind: target.kind,
+      };
+    this.sessionSettings.missionMachinesPromptBaseline = {
+      machines: (identity.machines ?? []).map((machine) => {
+        const addedBy = getMissionMachineAddedBy(machine);
+        return {
+          label: machine.label,
+          target: promptTarget(machine.target),
+          description: machine.description,
+          ...(addedBy && { addedBy }),
+        };
+      }),
+      defaultMachineLabel: identity.defaultMachineLabel,
+      // The target, and an environment's size, tell a cancelled or
+      // superseded removal apart.
+      removedMachines: (identity.removedMachines ?? []).map(
+        ({ label, mode, deadline, target }) => ({
+          label,
+          mode,
+          deadline,
+          target: promptTarget(target),
+        })
+      ),
+      compactionSummaryId: recapture?.compactionSummaryId,
+      capturedAt: Date.now(),
+    };
+    return this.sessionSettings.missionMachinesPromptBaseline;
   }
 
   /**
-   * Ledger never turns off. A client that rebuilds the tags from a copy taken
-   * before Ledger was turned on elsewhere would otherwise drop it.
+   * The machines this lead's Machines prompt section shows, or undefined
+   * outside a lead. Render that section and diff machine
+   * notices against this, not the live tag, which machine edits change.
+   *
+   * Not a pure read: the first call for a session with no stored baseline
+   * captures one from the current tag and persists it synchronously, to cloud
+   * sync too when it is on, so a restart renders the same section. A failed
+   * write is logged and this process keeps the capture.
    */
-  private keepMissionV2LedgerOn(
+  public getMissionMachinesPromptBaseline():
+    | MissionMachinesPromptBaseline
+    | undefined {
+    const previous = this.sessionSettings.missionMachinesPromptBaseline;
+    const baseline = this.captureMissionMachinesPromptBaseline();
+    if (!previous && baseline) {
+      // Persisted before first use so a restart renders the same Machines
+      // section; a failed write is logged and this process keeps the capture.
+      this.saveSessionSettings({ async: false, shouldSyncToCloud: true });
+    }
+    return baseline
+      ? this.sessionSettings.missionMachinesPromptBaseline
+      : undefined;
+  }
+
+  /** The stored Machines prompt baseline, without capturing one. */
+  public peekMissionMachinesPromptBaseline():
+    | MissionMachinesPromptBaseline
+    | undefined {
+    return this.sessionSettings.missionMachinesPromptBaseline;
+  }
+
+  /**
+   * Captures an orchestrator's Machines prompt baseline again from the
+   * current tag when `compactionSummaryId` is a summary it was not captured
+   * at. The summary drops the machines notices sent before it, so from there
+   * the section itself shows the machines in effect. Persisted like a first
+   * capture. `sessionId` is the session the summary belongs to; once
+   * another session is current, the summary is not this one's and nothing is
+   * captured.
+   */
+  public syncMissionMachinesPromptBaseline(
+    compactionSummaryId: string | undefined,
+    sessionId: string
+  ): void {
+    if (
+      compactionSummaryId === undefined ||
+      this.currentSessionId !== sessionId ||
+      this.sessionSettings.missionMachinesPromptBaseline
+        ?.compactionSummaryId === compactionSummaryId
+    ) {
+      return;
+    }
+    if (this.captureMissionMachinesPromptBaseline({ compactionSummaryId })) {
+      this.saveSessionSettings({ async: false, shouldSyncToCloud: true });
+    }
+  }
+
+  /**
+   * Captures the Machines prompt baseline of a lead loaded from before
+   * baselines existed, keyed to its latest compaction summary, so the next
+   * request keeps the machines it was prompted with instead of taking that
+   * summary for a new one. Call before a machine edit: the edit is then
+   * announced. Does nothing once a baseline exists; a summary that can't be
+   * read leaves the capture to `setTags`.
+   */
+  public async captureLegacyMissionMachinesPromptBaseline(): Promise<void> {
+    if (this.sessionSettings.missionMachinesPromptBaseline) return;
+    const identity = getMissionV2SessionTagMetadata(this.sessionSettings.tags);
+    if (identity?.kind !== MissionV2SessionKind.Orchestrator) return;
+    const sessionId = this.currentSessionId;
+    let latest: CompactionStateEvent | null;
+    try {
+      latest = await this.loadLatestCompactionSummary();
+    } catch (error) {
+      logWarn('[SessionService] Could not read the latest compaction summary', {
+        sessionId: sessionId ?? undefined,
+        errorName: error instanceof Error ? error.name : 'UnknownError',
+      });
+      return;
+    }
+    // Another session loaded during the read has a summary of its own, and
+    // a request or another edit may have captured one meanwhile.
+    if (
+      this.currentSessionId !== sessionId ||
+      this.sessionSettings.missionMachinesPromptBaseline
+    ) {
+      return;
+    }
+    if (latest) {
+      if (sessionId)
+        this.syncMissionMachinesPromptBaseline(latest.id, sessionId);
+    } else {
+      this.getMissionMachinesPromptBaseline();
+    }
+  }
+
+  /**
+   * A lead whose tool settings leave out MessageUser cannot post, so it
+   * falls back to plain chat for good: without the stamp its prompt and
+   * reminders stop asking for MessageUser and every client shows its prose.
+   */
+  private withMissionV2ToolMessagingIfUsable(
+    tags: SessionTag[] | undefined,
+    {
+      disabledToolIds = [],
+      restrictToolIds = [],
+    }: { disabledToolIds?: string[]; restrictToolIds?: string[] }
+  ): SessionTag[] | undefined {
+    if (!isMissionV2ToolMessagingOn(getMissionV2SessionTagMetadata(tags))) {
+      return tags;
+    }
+    const tools = [messageUserTool];
+    const identifierMap = buildIdentifierMap(tools);
+    const namesMessageUser = (raw: string) =>
+      resolveToolsByIdentifier(raw, identifierMap, tools).length > 0;
+    const removed =
+      disabledToolIds.some(namesMessageUser) ||
+      (restrictToolIds.length > 0 && !restrictToolIds.some(namesMessageUser));
+    return removed ? withoutMissionV2UserMessaging(tags) : tags;
+  }
+
+  public patchTags(patch: SessionTagPatch): void {
+    this.setTags(applySessionTagPatch(this.sessionSettings.tags, patch));
+  }
+
+  /**
+   * How a lead reaches the human is decided once, when its session is
+   * created (see withMissionV2Identity), so a settings update of the same
+   * workstream keeps it, or keeps it absent.
+   */
+  private keepMissionV2UserMessaging(
     tags: SessionTag[] | undefined
   ): SessionTag[] | undefined {
     const previous = getMissionV2SessionTagMetadata(this.sessionSettings.tags);
     const next = getMissionV2SessionTagMetadata(tags);
-    if (
-      !isMissionV2LedgerOn(previous) ||
-      isMissionV2LedgerOn(next) ||
-      next?.missionId !== previous?.missionId
-    ) {
+    if (next?.kind !== MissionV2SessionKind.Orchestrator) return tags;
+    const kept =
+      previous?.kind === MissionV2SessionKind.Orchestrator &&
+      previous.missionId === next.missionId
+        ? previous.userMessaging
+        : undefined;
+    if (next.userMessaging === kept) return tags;
+    return applySessionTagPatch(tags, {
+      [MISSION_V2_SESSION_TAG]: { userMessaging: kept ?? null },
+    });
+  }
+
+  /**
+   * Ledger, CVE remediation and outcome evidence never turn off. A whole tag
+   * list built from a copy taken before one was turned on elsewhere, or a
+   * patch that clears it, keeps it on.
+   */
+  private keepMissionV2FlagsOn(
+    tags: SessionTag[] | undefined
+  ): SessionTag[] | undefined {
+    const previous = getMissionV2SessionTagMetadata(this.sessionSettings.tags);
+    const next = getMissionV2SessionTagMetadata(tags);
+    if (next?.missionId !== previous?.missionId) {
       return tags;
     }
-    return enableMissionV2Ledger(tags);
+    let kept = tags;
+    if (isMissionV2LedgerOn(previous) && !isMissionV2LedgerOn(next)) {
+      const ledgerPatch = missionV2LedgerPatch(kept);
+      if (ledgerPatch) kept = applySessionTagPatch(kept, ledgerPatch);
+    }
+    if (
+      isMissionV2CveRemediationOn(previous) &&
+      !isMissionV2CveRemediationOn(next)
+    ) {
+      const cveRemediationPatch = missionV2CveRemediationPatch(kept);
+      if (cveRemediationPatch) {
+        kept = applySessionTagPatch(kept, cveRemediationPatch);
+      }
+    }
+    if (isMissionV2EvidenceOn(previous) && !isMissionV2EvidenceOn(next)) {
+      const evidencePatch = missionV2EvidencePatch(kept);
+      if (evidencePatch) kept = applySessionTagPatch(kept, evidencePatch);
+    }
+    return kept;
   }
 
   /**
    * Marks the current session for a skill whose runs are attributed to it:
-   * the first builtin review skill adds the `code-review` tag. A session
-   * droid-action started already carries the tag with the pass it runs,
-   * which is kept. Best effort: the skill runs whether or not its session
-   * could be marked.
+   * the first builtin review skill adds the `code-review` tag, and a CVE
+   * remediation skill turns CVE remediation on in an orchestrator. A session
+   * droid-action started already carries the review tag with the pass it
+   * runs, which is kept. Best effort: the skill runs whether or not its
+   * session could be marked.
    */
   public tagSkillInvocation(
     skillName: string,
     location: SkillLocation | undefined
   ): void {
+    if (CVE_REMEDIATION_SKILL_NAMES.has(skillName)) {
+      this.turnOnMissionV2CveRemediation();
+      return;
+    }
     if (
       location !== SkillLocation.Builtin ||
       !REVIEW_SKILL_NAMES.has(skillName)
@@ -2215,21 +3366,47 @@ export class SessionService implements SessionLike {
       return;
     }
     if (!this.currentSessionId || this.isViewingRemoteSession()) return;
-    const tags = this.sessionSettings.tags ?? [];
-    if (tags.some((tag) => tag.name === SESSION_TAG_CODE_REVIEW)) return;
+    if (
+      this.sessionSettings.tags?.some(
+        (tag) => tag.name === SESSION_TAG_CODE_REVIEW
+      )
+    ) {
+      return;
+    }
     try {
-      this.setTags([
-        ...tags,
-        {
-          name: SESSION_TAG_CODE_REVIEW,
-          metadata: {
-            source: CODE_REVIEW_SOURCE_BUILTIN_SKILL,
-            skill: skillName,
-          },
+      this.patchTags({
+        [SESSION_TAG_CODE_REVIEW]: {
+          source: CODE_REVIEW_SOURCE_BUILTIN_SKILL,
+          skill: skillName,
         },
-      ]);
+      });
     } catch (error) {
       logWarn('[SessionService] Failed to tag the review skill invocation', {
+        cause: error,
+        sessionId: this.currentSessionId,
+      });
+    }
+  }
+
+  /**
+   * Plugin skills load from any location, so a CVE remediation skill is known
+   * by name alone. Only an orchestrator changes: the flag offers the mission's
+   * Tasks tab, which shows the orchestrator's board.
+   */
+  private turnOnMissionV2CveRemediation(): void {
+    if (!this.currentSessionId || this.isViewingRemoteSession()) return;
+    const tags = this.sessionSettings.tags;
+    const cveRemediationPatch = missionV2CveRemediationPatch(tags);
+    if (
+      !cveRemediationPatch ||
+      isMissionV2CveRemediationOn(getMissionV2SessionTagMetadata(tags))
+    ) {
+      return;
+    }
+    try {
+      this.patchTags(cveRemediationPatch);
+    } catch (error) {
+      logWarn('[SessionService] Failed to turn on CVE remediation', {
         cause: error,
         sessionId: this.currentSessionId,
       });
@@ -2270,7 +3447,7 @@ export class SessionService implements SessionLike {
       if (
         this.missionAgentChildStatus.ownTurnEnded({
           sessionId,
-          activity: this.readBackgroundChildActivity(sessionId),
+          activity: this.readChildLifecycle(sessionId),
           now: Date.now(),
         }) === MissionAgentChildStatusAction.PublishRunning
       ) {
@@ -2433,6 +3610,22 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * The host of this agent's turns registers how to tell whether a session
+   * is owed background work it started itself; the returned function
+   * unregisters it.
+   */
+  public registerOwnBackgroundWorkSource(
+    source: (sessionId: string) => boolean
+  ): () => void {
+    this.ownBackgroundWorkSource = source;
+    return () => {
+      if (this.ownBackgroundWorkSource === source) {
+        this.ownBackgroundWorkSource = undefined;
+      }
+    };
+  }
+
+  /**
    * Whether this process reports its direct Task children's work as its own
    * status: a Missions 2.0 agent does for the orchestrator's roster, and an
    * automation run does because the backend finalizes the run, and starts
@@ -2489,16 +3682,29 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * The protocol adapter registers its reconcile of the Idle the daemon was
+   * told; the returned function unregisters it.
+   */
+  public registerIdleReconciler(reconcile: () => void): () => void {
+    this.idleReconciler = reconcile;
+    return () => {
+      if (this.idleReconciler === reconcile) {
+        this.idleReconciler = undefined;
+      }
+    };
+  }
+
+  /**
    * The children the session reports to the daemon as its own work: none for
    * a session other than the current one, or where no protocol adapter
    * publishes on its behalf.
    */
-  private daemonChildActivity(sessionId: string): BackgroundChildActivity {
+  private daemonChildActivity(sessionId: string): ChildLifecycle {
     return sessionId === this.currentSessionId &&
       this.daemonWorkingStatePublisher !== undefined &&
       this.reportsChildrenToDaemon()
-      ? this.readBackgroundChildActivity(sessionId)
-      : NO_BACKGROUND_CHILD_ACTIVITY;
+      ? this.readChildLifecycle(sessionId)
+      : NO_CHILD_LIFECYCLE;
   }
 
   /**
@@ -2602,51 +3808,73 @@ export class SessionService implements SessionLike {
     }
   }
 
-  private readBackgroundChildActivity(
-    sessionId: string
-  ): BackgroundChildActivity {
-    if (
-      !this.backgroundChildActivitySource ||
-      !(this.publishesChildKeptStatus() || this.reportsChildrenToDaemon())
-    ) {
-      return NO_BACKGROUND_CHILD_ACTIVITY;
+  /**
+   * What the session's children hold its published status for. `running`
+   * lasts until they owe it no turn: a mission agent must not read idle on
+   * the roster before a finished child's completion turn starts, and a run's
+   * Idle is terminal, so it also waits for that turn and for the result of a
+   * background Script that called Task, which would otherwise start after the
+   * run was closed.
+   */
+  private readChildLifecycle(sessionId: string): ChildLifecycle {
+    if (!(this.publishesChildKeptStatus() || this.reportsChildrenToDaemon())) {
+      return NO_CHILD_LIFECYCLE;
     }
-    const activity = this.backgroundChildActivitySource(sessionId);
+    const activity = this.backgroundChildActivitySource?.(sessionId);
+    const owesWork = activity !== undefined && owesChildWork(activity);
+    const waitingForPermission = activity?.waitingForPermission === true;
     if (!isAutomationRunSession(this.sessionSettings.tags)) {
-      return activity;
+      return {
+        // A mission agent also works while its own background commands and
+        // Script runs are owed, since their results wake it. An automation
+        // run, on either lane, follows its turn and children only.
+        running: owesWork || this.ownBackgroundWorkSource?.(sessionId) === true,
+        waitingForPermission,
+      };
     }
     return {
-      // A run's Idle is terminal, so it also waits for a finished child's
-      // completion turn, and for the result of a background Script that
-      // called Task, which would otherwise start after the run was closed.
-      running:
-        activity.running || activity.completionOwed || activity.scriptOwed,
+      running: owesWork,
       // Attention belongs to a mission orchestrator's roster; a run that is
       // not a mission agent has none, so a child's permission wait is only
       // work to it.
       waitingForPermission:
-        activity.waitingForPermission && this.publishesMissionAgentStatus(),
-      completionOwed: activity.completionOwed,
-      scriptOwed: activity.scriptOwed,
+        waitingForPermission && this.publishesMissionAgentStatus(),
     };
   }
 
   /**
-   * A mission agent's direct Task children may have changed; reads their
-   * activity and publishes whatever that changes about the agent's status.
-   * Their tracker keeps no record of what was reported, so repeats are normal.
+   * The session's direct Task children or own background work may have
+   * changed; reads their activity and publishes whatever that changes about
+   * the session's status: the working state the daemon is told, then its
+   * Idle, then a mission agent's hosted status. An Idle the reconciler tells
+   * runs the hosted step first, so one pass can run that step twice; the
+   * trackers keep no record of what was reported, so repeats are normal.
    */
   public syncBackgroundChildActivity(parentSessionId: string): void {
     if (parentSessionId !== this.currentSessionId) {
       return;
     }
     this.syncDaemonWorkingState(parentSessionId);
+    // The daemon lane goes first: an automation run's Idle ends the run on
+    // the daemon, so a re-told Idle must not precede the ExecutingTool that
+    // holds it.
+    this.idleReconciler?.();
+    this.syncHostedChildStatus(parentSessionId);
+  }
+
+  /**
+   * The hosted lane of {@link syncBackgroundChildActivity}: a mission
+   * agent's status follows its children and its own background work. The
+   * protocol adapter runs it alone when that work changes the Idle it tells
+   * with no child signal.
+   */
+  public syncHostedChildStatus(parentSessionId: string): void {
     if (!this.publishesChildKeptStatus()) {
       return;
     }
     const action = this.missionAgentChildStatus.childrenChanged({
       sessionId: parentSessionId,
-      activity: this.readBackgroundChildActivity(parentSessionId),
+      activity: this.readChildLifecycle(parentSessionId),
       now: Date.now(),
     });
     switch (action) {
@@ -2840,37 +4068,45 @@ export class SessionService implements SessionLike {
       lane = { inFlight: 0, tail: Promise.resolve(), registered: false };
       this.droidStatusLanes.set(sessionId, lane);
     }
-    const post = async (): Promise<boolean> => {
+    // Wrapped so entering does not wait on the answer it hands back.
+    const admitted = (accepted: Promise<boolean>) => ({ accepted });
+    const enter = async (): Promise<ReturnType<typeof admitted>> => {
       if (afterRegisteredPost && !lane.registered) {
-        return false;
+        return admitted(Promise.resolve(false));
       }
-      try {
-        if (needsRegistration) {
-          await this.registerMissionV2SessionMetadata();
-        }
-        lane.registered = true;
-        return await getCloudSyncService().syncDroidStatus({
+      if (needsRegistration) {
+        await this.registerMissionV2SessionMetadata();
+      }
+      lane.registered = true;
+      return admitted(
+        getCloudSyncService().syncDroidStatus({
           sessionId,
           status,
           processId: pid,
           attention,
-        });
-      } catch (error) {
+        })
+      );
+    };
+    lane.inFlight += 1;
+    // An idle lane posts at once; a post behind another enters after it.
+    const entered = lane.inFlight === 1 ? enter() : lane.tail.then(enter);
+    lane.tail = entered.then(
+      () => undefined,
+      () => undefined
+    );
+    const run = entered
+      .then(({ accepted }) => accepted)
+      .catch((error: unknown) => {
         logWarn('Failed to publish session status', {
           sessionId,
           errorName: error instanceof Error ? error.name : 'UnknownError',
         });
         return false;
-      }
-    };
-    lane.inFlight += 1;
-    // An idle lane posts at once; only a post behind another one waits.
-    const run = lane.inFlight === 1 ? post() : lane.tail.then(post);
-    const settle = () => {
+      });
+    void run.then(() => {
       lane.inFlight -= 1;
       this.pruneDroidStatusLane(sessionId);
-    };
-    lane.tail = run.then(settle, settle);
+    });
     return run;
   }
 
@@ -2999,6 +4235,11 @@ export class SessionService implements SessionLike {
       void cloudSync.syncMessages(sessionId, toCloudReplayMessages(events), {
         consent: this.getCloudSyncConsent(),
       });
+      // Reaction changes made while sync was off reached only the transcript.
+      this.queueStoredMessageReactions(
+        sessionId,
+        this.getSessionMessagesPath(sessionId, this.currentSessionStorageDir)
+      );
       this.sessionSettings.cloudSyncBackfillPending = undefined;
       this.saveSessionSettings({ async: true, shouldSyncToCloud: false });
     } finally {
@@ -3007,14 +4248,16 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Starts a loaded session's consent from its own tag before anything
-   * uploads: an agent follows the orchestrator Cloud Sync that spawn copied,
-   * or that it last read, until its next request reads the orchestrator's
-   * record. No other session follows another's.
+   * Whether a session's own tag allows Cloud Sync. A session starts its
+   * consent from this before anything uploads: an agent follows the
+   * orchestrator Cloud Sync that spawn copied, or that it last read, until its
+   * next request reads the orchestrator's record. No other session follows
+   * another's.
    */
-  private followTaggedMissionCloudSync(): void {
-    const tags = this.sessionSettings.tags;
-    getSettingsService().setMissionCloudSyncAllowed(
+  private static isTaggedMissionCloudSyncAllowed(
+    tags: SessionTag[] | undefined
+  ): boolean {
+    return (
       getMissionV2SessionTagMetadata(tags)?.kind !==
         MissionV2SessionKind.Agent || getMissionV2CloudSync(tags) !== false
     );
@@ -3138,12 +4381,7 @@ export class SessionService implements SessionLike {
           paused ? TranscriptSyncState.Paused : TranscriptSyncState.Resumed,
           TranscriptSyncReason.CloudSyncOff
         );
-        withFileLockSync(`${sessionPath}.events.lock`, () => {
-          fs.appendFileSync(
-            sessionPath,
-            `${escapeJsonLineSeparators(record)}\n`
-          );
-        });
+        appendTranscriptMetadataRecordSync(sessionPath, record);
       } catch (error) {
         logException(error, 'Failed to mark the transcript sync change');
         return;
@@ -3290,11 +4528,9 @@ export class SessionService implements SessionLike {
   ): void {
     if (isSessionCloudSyncExcluded(params.tags)) return;
     const send = (computerId = params.computerId, currentTitle = title) => {
-      // Prem stores registrations in PostgreSQL, which rejects NUL, so the
-      // record would fail on every retry.
       const metadataTitle =
         currentTitle && getSettingsService().isSessionTitleInMetadataAllowed()
-          ? sanitizeSessionTitle(currentTitle).replaceAll('\u0000', '')
+          ? sanitizeSessionTitle(currentTitle)
           : '';
       const now = Date.now();
       void getCloudSyncService().registerSessionMetadata({
@@ -3378,7 +4614,7 @@ export class SessionService implements SessionLike {
    * session, the stored settings for another. `undefined` when the session
    * has no stored settings.
    */
-  private currentSessionTags(sessionId: string): SessionTag[] | undefined {
+  public getSessionTags(sessionId: string): SessionTag[] | undefined {
     if (sessionId === this.currentSessionId) return this.sessionSettings.tags;
     const settingsPath = this.findSessionSettingsPath(sessionId, true);
     return settingsPath ? readSessionSettings(settingsPath)?.tags : undefined;
@@ -3409,8 +4645,7 @@ export class SessionService implements SessionLike {
               registration.title
             ),
             tags:
-              this.currentSessionTags(registration.sessionId) ??
-              registration.tags,
+              this.getSessionTags(registration.sessionId) ?? registration.tags,
           });
         }
       });
@@ -3424,10 +4659,15 @@ export class SessionService implements SessionLike {
    * left out keep what the creation registration stored, and the backend
    * applies privacy only to a record it creates. A session other than the
    * current one is described by its own stored settings, never the current
-   * session's.
+   * session's. A title a person set, here or by another process such as the
+   * daemon, carries the time it was set, so the backend keeps whichever
+   * rename is newest.
    */
-  private refreshSessionMetadata(sessionId: string): void {
-    const tags = this.currentSessionTags(sessionId);
+  private refreshSessionMetadata(
+    sessionId: string,
+    { expedite = false } = {}
+  ): void {
+    const tags = this.getSessionTags(sessionId);
     // A synced session's content writes keep its activity time, unless its
     // organization refuses them.
     if (
@@ -3452,6 +4692,10 @@ export class SessionService implements SessionLike {
       {
         sessionId,
         title: syncOffMetadataTitle(summary),
+        ...(summary.isSessionTitleManuallySet === true && {
+          titleManuallySet: true,
+          titleUpdatedAt: summary.sessionTitleUpdatedAt,
+        }),
         organizationId: summary.organizationId,
         hostId: summary.hostId,
         parentSessionId: summary.parent || undefined,
@@ -3462,21 +4706,65 @@ export class SessionService implements SessionLike {
           privacyLevel: SessionPrivacyLevel.Organization,
         }),
         ...(createdAt > 0 && { createdAt }),
+        ...(expedite && { expedite }),
       },
       { fillMissionComputerId: false }
     );
   }
 
-  // For Auto Model sessions, returns the cached candidate's effort so the
-  // engine sees a coherent model and reasoning pair instead of mixing the
-  // cached model with the [None] UI effort.
+  /**
+   * The level the next turn runs the main slot at, after organization policy
+   * steps a disabled level down. Only for what a turn sends or reports:
+   * copying, comparing or saving it would persist the step, so use
+   * {@link getRequestedReasoningEffort} for that. For Auto Model sessions,
+   * returns the cached candidate's effort so the engine sees a coherent model
+   * and reasoning pair instead of mixing the cached model with the [None] UI
+   * effort.
+   */
   public getReasoningEffort(): ReasoningEffort {
+    return this.resolveMainReasoningEffort().used;
+  }
+
+  /**
+   * {@link getReasoningEffort} before organization policy steps it: the level
+   * to copy into another session, compare against a saved level, or save.
+   */
+  public getRequestedReasoningEffort(): ReasoningEffort {
+    return this.resolveMainReasoningEffort().requested;
+  }
+
+  /**
+   * The main slot's saved level and the level a turn runs it at. Saved
+   * levels are never rewritten for organization policy, so lifting a rule
+   * restores the saved level on the next read.
+   */
+  private resolveMainReasoningEffort(): ResolvedReasoningEffort {
     const configured = this.sessionSettings.model;
     if (configured !== undefined && isRouterModel(configured)) {
       const cached = this.sessionSettings.effectiveFactoryRouterModel;
-      if (cached) return cached.reasoningEffort;
+      if (cached) {
+        // Policy is the dispatched model's: a BYOK mapping is not bound by
+        // the Factory candidate's restrictions.
+        return resolveReasoningEffortForTurn(
+          resolveFactoryRouterGenerationModel(cached.modelId),
+          cached.reasoningEffort
+        );
+      }
     }
-    return this.getDisplayReasoningEffort();
+    return resolveReasoningEffortForTurn(
+      this.getDisplayModel(),
+      this.getDisplayReasoningEffort()
+    );
+  }
+
+  /**
+   * The active slot's saved reasoning level and the level its turn runs at,
+   * named for the model the turn is sent to.
+   */
+  public getActiveResolvedReasoningEffort(): ResolvedReasoningEffort {
+    return this.getActiveModelSlot() === 'specModeModel'
+      ? this.resolveSpecModeReasoningEffort()
+      : this.resolveMainReasoningEffort();
   }
 
   /** Display companion to {@link getReasoningEffort}; skips the Auto Model → cache translation. */
@@ -3498,8 +4786,10 @@ export class SessionService implements SessionLike {
     return {
       model: this.sessionSettings.model ?? getSettingsService().getModel(),
       reasoningEffort: this.getDisplayReasoningEffort(),
-      interactionMode: this.getInteractionMode(),
-      autonomyLevel: this.getAutonomyLevel(),
+      // Saved autonomy only: a run's or the bypass's elevation ends with the
+      // run and must not become the successor's saved level.
+      interactionMode: this.getSavedInteractionMode(),
+      autonomyLevel: this.getSavedAutonomyLevel(),
       specModeModel: this.sessionSettings.specModeModel ?? undefined,
       specModeReasoningEffort:
         this.sessionSettings.specModeReasoningEffort ?? undefined,
@@ -3542,6 +4832,7 @@ export class SessionService implements SessionLike {
       ...(this.sessionSettings.workstreamProfile !== undefined && {
         workstreamProfile: this.sessionSettings.workstreamProfile,
       }),
+      ...(this.sessionSettings.fusion === true && { fusion: true }),
     };
   }
 
@@ -3565,6 +4856,7 @@ export class SessionService implements SessionLike {
         origin: this.currentSessionOrigin,
         isChildSession: false,
         isMissionWorker: false,
+        isFusionWorker: false,
       })
     ) {
       return missionSettings;
@@ -3637,9 +4929,9 @@ export class SessionService implements SessionLike {
       settings.autonomyLevel !== undefined
     ) {
       const interactionMode =
-        settings.interactionMode ?? this.getInteractionMode();
+        settings.interactionMode ?? this.getSavedInteractionMode();
       const autonomyLevel = applyMaxAutonomyLevel(
-        settings.autonomyLevel ?? this.getAutonomyLevel()
+        settings.autonomyLevel ?? this.getSavedAutonomyLevel()
       );
       this.sessionSettings.interactionMode = interactionMode;
       this.sessionSettings.autonomyLevel = autonomyLevel;
@@ -3713,6 +5005,7 @@ export class SessionService implements SessionLike {
     sessionId: string,
     snapshot: LoadSessionResult
   ): DroidSession {
+    assertMayStart('adoptRemoteSession');
     const { settings } = snapshot;
     const tokenUsage = snapshot.tokenUsage
       ? normalizeTokenUsage(snapshot.tokenUsage)
@@ -3732,9 +5025,11 @@ export class SessionService implements SessionLike {
       tokenUsage: { ...tokenUsage },
     };
     this.sessionTokenUsage = tokenUsage;
+    this.hasManagedCounts = mayHoldManagedTokenCounts(tokenUsage);
     this.lastCallTokenUsage = normalizeLastCallTokenUsage(
       snapshot.lastCallTokenUsage
     );
+    this.withheldLastCallContextTokens = undefined;
     this.setActiveSession({
       sessionId,
       cwd: snapshot.cwd,
@@ -3761,7 +5056,6 @@ export class SessionService implements SessionLike {
       tokenUsage: snapshot.tokenUsage,
       decompSessionType: this.currentDecompSessionType,
       decompMissionId: this.currentDecompMissionId,
-      wasTruncatedAtCompaction: snapshot.hasOlderMessages,
     };
     this.emitSessionSettingsChanged();
     return this.remoteSessionView;
@@ -3775,26 +5069,76 @@ export class SessionService implements SessionLike {
     );
   }
 
-  public async updateMissionSettings(
-    missionSessionId: string | undefined,
-    missionOverrides: MissionModelSettings
-  ): Promise<void> {
-    const settingsService = getSettingsService();
-    const globalMissionSettings = settingsService.getMissionModelSettings();
+  /**
+   * What a mission's settings are resolved against and stored beside: the
+   * saved defaults, the mission's own settings, and its files when its
+   * directory exists.
+   */
+  private async readMissionSettingsBase(
+    missionSessionId: string | undefined
+  ): Promise<MissionSettingsBase> {
+    const globalMissionSettings =
+      getSettingsService().getMissionModelSettings();
     const missionFileService = missionSessionId
       ? getMissionFileService(missionSessionId)
       : null;
-    const exists = missionFileService
-      ? await missionFileService.missionExists()
-      : false;
+    const missionFiles =
+      missionFileService && (await missionFileService.missionExists())
+        ? missionFileService
+        : null;
     const cachedMissionSettings =
       missionSessionId &&
       this.currentMissionSettingsMissionId === missionSessionId
         ? this.currentMissionSettings
         : undefined;
-    const currentSettings = exists
-      ? await missionFileService!.readEffectiveModelSettings()
+    const currentSettings = missionFiles
+      ? await missionFiles.readEffectiveModelSettings()
       : (cachedMissionSettings ?? globalMissionSettings);
+    return { globalMissionSettings, currentSettings, missionFiles };
+  }
+
+  public async updateMissionSettings(
+    missionSessionId: string | undefined,
+    missionOverrides: MissionModelSettings
+  ): Promise<void> {
+    const base = await this.readMissionSettingsBase(missionSessionId);
+    await this.storeResolvedMissionSettings(
+      missionSessionId,
+      await this.resolveMissionOverrides(missionOverrides, base),
+      base
+    );
+  }
+
+  /**
+   * {@link updateMissionSettings} in two steps, for a caller that must not
+   * wait on the network once it has started writing. This step pins aliases
+   * and checks each model against organization policy, either of which can
+   * wait on an organization refresh, and rejects a model the policy does not
+   * allow. It stores nothing. The function it returns stores what was
+   * resolved, in the mission's files when its directory exists by then and in
+   * this session, and reads and writes local state only.
+   */
+  public async prepareMissionSettings(
+    missionSessionId: string | undefined,
+    missionSettings: Required<MissionModelSettings>
+  ): Promise<() => Promise<void>> {
+    const resolvedSettings = await this.resolveMissionOverrides(
+      missionSettings,
+      await this.readMissionSettingsBase(missionSessionId)
+    );
+    return async () =>
+      await this.storeResolvedMissionSettings(
+        missionSessionId,
+        resolvedSettings,
+        await this.readMissionSettingsBase(missionSessionId)
+      );
+  }
+
+  private async resolveMissionOverrides(
+    missionOverrides: MissionModelSettings,
+    { globalMissionSettings, currentSettings }: MissionSettingsBase
+  ): Promise<MissionModelSettings> {
+    const settingsService = getSettingsService();
     const normalizedOverrides: MissionModelSettings = {
       ...missionOverrides,
     };
@@ -3900,21 +5244,32 @@ export class SessionService implements SessionLike {
         );
     }
 
-    if (exists) {
-      await missionFileService!.writeModelSettings(normalizedOverrides);
+    return normalizedOverrides;
+  }
+
+  private async storeResolvedMissionSettings(
+    missionSessionId: string | undefined,
+    resolvedSettings: MissionModelSettings,
+    {
+      globalMissionSettings,
+      currentSettings,
+      missionFiles,
+    }: MissionSettingsBase
+  ): Promise<void> {
+    if (missionFiles) {
+      await missionFiles.writeModelSettings(resolvedSettings);
       const releasedSlots = (
         [
-          ['worker', normalizedOverrides.workerModel],
-          ['validator', normalizedOverrides.validationWorkerModel],
+          ['worker', resolvedSettings.workerModel],
+          ['validator', resolvedSettings.validationWorkerModel],
         ] as const
       ).flatMap(([slot, modelId]) =>
         modelId !== undefined && !isDroidCoreModel(modelId) ? [slot] : []
       );
       if (releasedSlots.length > 0) {
-        await missionFileService!.releaseStandardModelsToRestore(releasedSlots);
+        await missionFiles.releaseStandardModelsToRestore(releasedSlots);
         this.setMissionStandardRestorePending(
-          (await missionFileService!.readStandardModelsToRestore()) !==
-            undefined
+          (await missionFiles.readStandardModelsToRestore()) !== undefined
         );
       }
     }
@@ -3923,7 +5278,7 @@ export class SessionService implements SessionLike {
       {
         ...globalMissionSettings,
         ...currentSettings,
-        ...normalizedOverrides,
+        ...resolvedSettings,
       },
       missionSessionId
     );
@@ -3950,27 +5305,96 @@ export class SessionService implements SessionLike {
   public setAutonomyMode(mode: AutonomyMode): void {
     const { mode: newInteractionMode, level: newAutonomyLevel } =
       parseAutonomyMode(mode);
-    const cappedLevel = applyMaxAutonomyLevel(newAutonomyLevel);
-    const effectiveMode = deriveAutonomyMode(newInteractionMode, cappedLevel);
-
-    this.sessionSettings.autonomyLevel = cappedLevel;
-    this.sessionSettings.autonomyMode = effectiveMode;
-    this.sessionSettings.interactionMode = newInteractionMode;
-    if (this.currentSessionId) {
-      this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
-    }
-
-    this.emitSessionSettingsChanged();
+    this.runAutonomy = undefined;
+    this.saveAutonomy(
+      newInteractionMode,
+      applyMaxAutonomyLevel(newAutonomyLevel)
+    );
   }
 
   /**
    * Set the interaction mode (Auto, Spec, or Mission).
    * When no explicit spec model is configured, reasoning effort is
-   * carried between Auto and Spec modes automatically.
+   * carried between Auto and Spec modes automatically. A caller whose
+   * session entered Spec without that carry passes
+   * `carryReasoningEffort: false`, so leaving Spec changes the mode only.
    */
-  public setInteractionMode(mode: DroidInteractionMode): void {
+  public setInteractionMode(
+    mode: DroidInteractionMode,
+    { carryReasoningEffort = true }: { carryReasoningEffort?: boolean } = {}
+  ): void {
     const previousMode = this.getInteractionMode();
+    const effectiveMode = this.runAutonomy
+      ? this.resolveRunInteractionMode(mode)
+      : mode;
+    this.owePendingSpecModeReminders(previousMode, effectiveMode);
 
+    // Sync reasoning effort between Auto and Spec when no explicit spec model
+    if (carryReasoningEffort && !this.hasSpecModeModel()) {
+      if (
+        previousMode === DroidInteractionMode.Auto &&
+        mode === DroidInteractionMode.Spec
+      ) {
+        this.sessionSettings.specModeReasoningEffort =
+          this.resolveMainReasoningEffort().requested;
+      } else if (
+        previousMode === DroidInteractionMode.Spec &&
+        mode === DroidInteractionMode.Auto
+      ) {
+        this.sessionSettings.reasoningEffort =
+          this.resolveSpecModeReasoningEffort().requested;
+      }
+    }
+
+    if (this.runAutonomy) {
+      this.runAutonomy = {
+        ...this.runAutonomy,
+        interactionMode: effectiveMode,
+      };
+    }
+    this.saveAutonomy(mode, this.getSavedAutonomyLevel());
+  }
+
+  /**
+   * Set the autonomy level (Off, Low, Medium, High).
+   */
+  public setAutonomyLevel(level: AutonomyLevel): void {
+    this.runAutonomy = undefined;
+    this.saveAutonomy(
+      this.getSavedInteractionMode(),
+      applyMaxAutonomyLevel(level)
+    );
+  }
+
+  /** The one writer of saved autonomy: never given effective (run or bypass) values. */
+  private saveAutonomy(
+    interactionMode: DroidInteractionMode,
+    autonomyLevel: AutonomyLevel
+  ): void {
+    this.sessionSettings.interactionMode = interactionMode;
+    this.sessionSettings.autonomyLevel = autonomyLevel;
+    this.sessionSettings.autonomyMode = deriveAutonomyMode(
+      interactionMode,
+      autonomyLevel
+    );
+    if (this.currentSessionId) {
+      this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
+    }
+    this.emitSessionSettingsChanged();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Autonomy / interaction mode — getters & derived helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Owe the model the spec-mode reminder for a change of interaction mode, so
+   * its latest mode instruction matches the mode in force.
+   */
+  private owePendingSpecModeReminders(
+    previousMode: DroidInteractionMode,
+    mode: DroidInteractionMode
+  ): void {
     if (
       previousMode !== DroidInteractionMode.Spec &&
       mode === DroidInteractionMode.Spec
@@ -3990,65 +5414,115 @@ export class SessionService implements SessionLike {
         this.specModeBeforePendingReminder = undefined;
       }
     }
-
-    // Sync reasoning effort between Auto and Spec when no explicit spec model
-    if (!this.hasSpecModeModel()) {
-      if (
-        previousMode === DroidInteractionMode.Auto &&
-        mode === DroidInteractionMode.Spec
-      ) {
-        this.sessionSettings.specModeReasoningEffort =
-          this.getReasoningEffort();
-      } else if (
-        previousMode === DroidInteractionMode.Spec &&
-        mode === DroidInteractionMode.Auto
-      ) {
-        this.sessionSettings.reasoningEffort =
-          this.getSpecModeReasoningEffort();
-      }
-    }
-
-    const currentLevel = this.getAutonomyLevel();
-    const derivedMode = deriveAutonomyMode(mode, currentLevel);
-
-    this.sessionSettings.interactionMode = mode;
-    this.sessionSettings.autonomyLevel = currentLevel;
-    this.sessionSettings.autonomyMode = derivedMode;
-
-    if (this.currentSessionId) {
-      this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
-    }
-
-    this.emitSessionSettingsChanged();
   }
 
   /**
-   * Set the autonomy level (Off, Low, Medium, High).
+   * Apply a run's autonomy to the current session without saving it. A
+   * Missions 1.0 or 2.0 orchestrator keeps Mission mode; only the run's
+   * level applies to it, and a Missions 1.0 orchestrator keeps its High base
+   * level regardless (`getAutonomyLevel`).
    */
-  public setAutonomyLevel(level: AutonomyLevel): void {
-    const cappedLevel = applyMaxAutonomyLevel(level);
-    const currentMode = this.getInteractionMode();
-    const derivedMode = deriveAutonomyMode(currentMode, cappedLevel);
-
-    this.sessionSettings.autonomyLevel = cappedLevel;
-    this.sessionSettings.interactionMode = currentMode;
-    this.sessionSettings.autonomyMode = derivedMode;
-    if (this.currentSessionId) {
-      this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
+  public setRunAutonomy(autonomy: Readonly<SessionAutonomy>): void {
+    if (!this.currentSessionId) {
+      this.runAutonomy = undefined;
+      return;
     }
-
-    this.emitSessionSettingsChanged();
+    const previousMode = this.getInteractionMode();
+    const interactionMode = this.resolveRunInteractionMode(
+      autonomy.interactionMode
+    );
+    this.runAutonomy = {
+      interactionMode,
+      autonomyLevel: applyMaxAutonomyLevel(autonomy.autonomyLevel),
+    };
+    this.owePendingSpecModeReminders(previousMode, interactionMode);
   }
 
-  // ---------------------------------------------------------------------------
-  // Autonomy / interaction mode — getters & derived helpers
-  // ---------------------------------------------------------------------------
+  /**
+   * The mode a run override takes for a requested mode. It keys on
+   * orchestrator identity, decomp metadata (Missions 1.0) or the mission-v2
+   * tag (2.0), because an explicit mode change rewrites the saved mode mid-run.
+   */
+  private resolveRunInteractionMode(
+    requested: DroidInteractionMode
+  ): DroidInteractionMode {
+    const orchestrator =
+      this.getDecompSessionType() === DecompSessionType.Orchestrator ||
+      getMissionV2SessionKind(this.sessionSettings.tags) ===
+        MissionV2SessionKind.Orchestrator;
+    return orchestrator ? DroidInteractionMode.Mission : requested;
+  }
 
+  /** The mode in force: a run override, else the saved mode. */
   public getInteractionMode(): DroidInteractionMode {
+    return this.runAutonomy?.interactionMode ?? this.getSavedInteractionMode();
+  }
+
+  /**
+   * The saved mode. Settings that clients edit and write back, and settings
+   * carried into a new session, project this rather than the mode in force.
+   */
+  public getSavedInteractionMode(): DroidInteractionMode {
     return this.sessionSettings.interactionMode ?? DroidInteractionMode.Auto;
   }
 
+  /**
+   * The level confirmations actually run at: the session's own level through
+   * `resolveAutonomyLevelInForce`, with the host's bypass and the
+   * organization's maximum as they are now. Neither the bypass's elevation
+   * nor a Missions 1.0 orchestrator's (`getSessionAutonomyLevel`) is ever
+   * saved. The maximum can tighten between the turn-boundary revalidations
+   * that persist a clamp, so the stored levels are bounded again on read.
+   */
   public getAutonomyLevel(): AutonomyLevel {
+    return resolveAutonomyLevelInForce(this.getSessionAutonomyLevel(), {
+      bypassesConfirmations: getExecRuntimeConfig().getSkipAllConfirmations(),
+      maxAutonomyLevel: getManagedMaxAutonomyLevel(),
+    });
+  }
+
+  /**
+   * `getAutonomyLevel` without the host's confirmation bypass: the level
+   * that is the session's own. A program captures this at launch; the bypass
+   * belongs to the host and is read when each call is confirmed
+   * (`resolveConfirmationSessionPolicy`), so turning it off also ends it
+   * for a program that is still running.
+   */
+  public getSessionAutonomyLevel(): AutonomyLevel {
+    return this.isLegacyMissionMode()
+      ? clampToManagedMaxAutonomyLevel(AutonomyLevel.High)
+      : this.getRequestedAutonomyLevel();
+  }
+
+  /**
+   * The level this run asks for: the run level when one is set, else the
+   * saved level, within the organization's current maximum. It leaves out
+   * the elevations `getAutonomyLevel` applies, so a Task child inherits it as
+   * its own level and gets the bypass only through its own
+   * `skipPermissionsUnsafe`.
+   */
+  public getRequestedAutonomyLevel(): AutonomyLevel {
+    return clampToManagedMaxAutonomyLevel(
+      this.runAutonomy?.autonomyLevel ?? this.getSavedAutonomyLevel()
+    );
+  }
+
+  /**
+   * Whether confirmations are skipped: the host asked to bypass them and the
+   * organization's current maximum allows the High level that bypass runs
+   * at (`getAutonomyLevel`). Under a lower maximum the request is refused
+   * and confirmations run at the maximum. Every admission decision reads
+   * this, never the host's request alone.
+   */
+  public skipsConfirmations(): boolean {
+    return (
+      getExecRuntimeConfig().getSkipAllConfirmations() &&
+      clampToManagedMaxAutonomyLevel(AutonomyLevel.High) === AutonomyLevel.High
+    );
+  }
+
+  /** The saved level; see `getSavedInteractionMode`. */
+  public getSavedAutonomyLevel(): AutonomyLevel {
     if (this.sessionSettings.autonomyLevel !== undefined) {
       return this.sessionSettings.autonomyLevel;
     }
@@ -4065,6 +5539,19 @@ export class SessionService implements SessionLike {
     );
   }
 
+  /**
+   * `getCurrentAutonomyMode` without the host's confirmation bypass, for a
+   * mode that is kept and reported later (a program's launch context, a
+   * Task's parent snapshot): `convertAutonomyModeToPermissionMode` applies
+   * the bypass when the mode is reported. See `getSessionAutonomyLevel`.
+   */
+  public getSessionAutonomyMode(): AutonomyMode {
+    return deriveAutonomyMode(
+      this.getInteractionMode(),
+      this.getSessionAutonomyLevel()
+    );
+  }
+
   public isSpecMode(): boolean {
     return this.getInteractionMode() === DroidInteractionMode.Spec;
   }
@@ -4074,8 +5561,10 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Missions 1.0 orchestrators approve every tool as if at High regardless of
-   * the stored level; Missions 2.0 orchestrators follow the stored level.
+   * Missions 1.0 orchestrators take a High base level regardless of the run
+   * or saved level; Missions 2.0 orchestrators use the run level when one is
+   * set, else the saved level. The organization's current maximum bounds
+   * both (see `getAutonomyLevel`).
    */
   public isLegacyMissionMode(): boolean {
     return (
@@ -4093,17 +5582,7 @@ export class SessionService implements SessionLike {
   }
 
   public shouldAutoApproveFileEdits(): boolean {
-    if (this.isLegacyMissionMode()) {
-      return true;
-    }
     return this.isAutoRunMode();
-  }
-
-  public getEffectiveAutonomyModeForPermissions(): AutonomyMode {
-    if (this.isLegacyMissionMode()) {
-      return AutonomyMode.AutoHigh;
-    }
-    return this.getCurrentAutonomyMode();
   }
 
   public ensureOrchestratorModeInvariant(
@@ -4139,43 +5618,6 @@ export class SessionService implements SessionLike {
     return newMode;
   }
 
-  public getNextAutonomyLevel(): AutonomyLevel {
-    const cycleLevels = getAutonomyCycleLevels();
-    const currentLevel = applyMaxAutonomyLevel(this.getAutonomyLevel());
-    const currentIndex = cycleLevels.indexOf(currentLevel);
-    if (currentIndex === -1 || cycleLevels.length === 0) {
-      return AutonomyLevel.Off;
-    }
-    return cycleLevels[(currentIndex + 1) % cycleLevels.length];
-  }
-
-  public cycleAutonomyLevel(): AutonomyLevel {
-    const newLevel = this.getNextAutonomyLevel();
-    this.setAutonomyLevel(newLevel);
-    return newLevel;
-  }
-
-  /**
-   * @deprecated Use getNextInteractionMode() or getNextAutonomyLevel() instead
-   */
-  public getNextAutonomyMode(): AutonomyMode {
-    const currentMode = this.getCurrentAutonomyMode();
-    switch (currentMode) {
-      case AutonomyMode.Normal:
-        return AutonomyMode.Spec;
-      case AutonomyMode.Spec:
-        return AutonomyMode.AutoLow;
-      case AutonomyMode.AutoLow:
-        return AutonomyMode.AutoMedium;
-      case AutonomyMode.AutoMedium:
-        return AutonomyMode.AutoHigh;
-      case AutonomyMode.AutoHigh:
-        return AutonomyMode.Normal;
-      default:
-        return AutonomyMode.Normal;
-    }
-  }
-
   public setSpecModeModel(
     model: string,
     reasoningEffort?: ReasoningEffort
@@ -4197,12 +5639,11 @@ export class SessionService implements SessionLike {
       );
     }
     this.sessionSettings.specModeModel = effectiveModel;
-    this.sessionSettings.refusalPin = undefined;
-    this.releaseStandardModelToRestoreUnlessDroidCore('spec', effectiveModel);
-    this.invalidateFactoryRouterPickOnModelChange({
+    this.settleModelSlotChoice({
+      slot: 'spec',
+      previousModel,
       previousConfigured: previousModel,
-      nextConfigured: effectiveModel,
-      otherSlotConfigured: this.sessionSettings.model,
+      nextModel: effectiveModel,
     });
     if (reasoningEffort) {
       this.sessionSettings.specModeReasoningEffort =
@@ -4216,37 +5657,51 @@ export class SessionService implements SessionLike {
     }
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
-      if (this.isProviderChangingModelSwitch(previousModel, effectiveModel)) {
-        this.markSystemInfoRefreshNeeded();
-      }
     }
-    cancelAllPromptCachePromotions();
     this.emitSessionSettingsChanged();
   }
 
+  /** See {@link setReasoningEffort}; same configured-slot clamp. */
   public setSpecModeReasoningEffort(effort: ReasoningEffort): void {
-    const model = this.getSpecModeModel();
     this.sessionSettings.specModeReasoningEffort = clampReasoningEffortForModel(
-      model,
+      this.getDisplaySpecModeModel(),
       effort
     );
     if (this.currentSessionId) {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
     }
-    cancelAllPromptCachePromotions();
+    releaseAllIdlePromptCachePrefixes();
     this.emitSessionSettingsChanged();
   }
 
-  // See `getReasoningEffort`; same Auto Model → cache translation.
+  /** The spec slot's {@link getReasoningEffort}: never copy or save it. */
   public getSpecModeReasoningEffort(): ReasoningEffort {
+    return this.resolveSpecModeReasoningEffort().used;
+  }
+
+  /** The spec slot's {@link getRequestedReasoningEffort}. */
+  public getRequestedSpecModeReasoningEffort(): ReasoningEffort {
+    return this.resolveSpecModeReasoningEffort().requested;
+  }
+
+  /** See {@link resolveMainReasoningEffort}. */
+  private resolveSpecModeReasoningEffort(): ResolvedReasoningEffort {
     const configuredSpecModel =
       this.sessionSettings.specModeModel ??
       getSettingsService().getSpecModeModel();
     if (isRouterModel(configuredSpecModel)) {
       const cached = this.sessionSettings.effectiveFactoryRouterModel;
-      if (cached) return cached.reasoningEffort;
+      if (cached) {
+        return resolveReasoningEffortForTurn(
+          resolveFactoryRouterGenerationModel(cached.modelId),
+          cached.reasoningEffort
+        );
+      }
     }
-    return this.getDisplaySpecModeReasoningEffort();
+    return resolveReasoningEffortForTurn(
+      this.hasSpecModeModel() ? configuredSpecModel : this.getDisplayModel(),
+      this.getDisplaySpecModeReasoningEffort()
+    );
   }
 
   /** Display companion to {@link getSpecModeReasoningEffort}; skips the Auto Model → cache translation. */
@@ -4276,14 +5731,14 @@ export class SessionService implements SessionLike {
         this.markSystemInfoRefreshNeeded();
       }
     }
-    cancelAllPromptCachePromotions();
+    releaseAllIdlePromptCachePrefixes();
     this.emitSessionSettingsChanged();
   }
 
   /**
    * Engine-dispatchable model id for the engine to run.
    * For Auto Model sessions: cached pick from `primeForMessage`, with a
-   * default fallback + telemetry warn if the engine hits this
+   * default fallback if the engine hits this
    * unprimed. UI / status-line / picker / protocol-forwarder callers
    * should use {@link getDisplayModel} instead, which preserves
    * `auto` so clients render "Auto Model".
@@ -4293,27 +5748,16 @@ export class SessionService implements SessionLike {
       this.sessionSettings.model ?? getSettingsService().getModel();
     if (!isRouterModel(configured)) return configured;
     const resolved = this.resolveRouterDispatchModel();
-    if (resolved.unprimedTelemetrySource !== undefined) {
-      logWarn(
-        '[Session] getModel() on Auto Model session before priming; falling back to default',
-        {
-          sessionId: this.currentSessionId ?? undefined,
-          fallbackModelId: resolved.unprimedTelemetrySource,
-        }
-      );
-    }
     return resolved.modelId;
   }
 
   /**
    * Router cache → concrete dispatch id (BYOK-swapped), or the unprimed
-   * fallback. `unprimedTelemetrySource` is set on the fallback branch so
-   * engine callers can warn; display callers must not.
+   * fallback.
    */
   private resolveRouterDispatchModel(): {
     modelId: string;
     reasoningEffort?: ReasoningEffort;
-    unprimedTelemetrySource?: string;
   } {
     const cached = this.sessionSettings.effectiveFactoryRouterModel;
     if (cached) {
@@ -4328,7 +5772,6 @@ export class SessionService implements SessionLike {
       ...(fallback.reasoningEffort !== undefined && {
         reasoningEffort: fallback.reasoningEffort,
       }),
-      unprimedTelemetrySource: fallback.telemetrySource,
     };
   }
 
@@ -4342,12 +5785,18 @@ export class SessionService implements SessionLike {
     return this.sessionSettings.model ?? getSettingsService().getModel();
   }
 
+  /** The slot turns are sent from: spec while Spec mode runs one, else main. */
+  private getActiveModelSlot(): ModelSlotLabel {
+    return this.isSpecMode() && this.hasSpecModeModel()
+      ? 'specModeModel'
+      : 'model';
+  }
+
   /** Spec model when spec mode is active+explicit, else main. */
   public getDisplayActiveModel(): string {
-    if (this.isSpecMode() && this.hasSpecModeModel()) {
-      return this.getDisplaySpecModeModel();
-    }
-    return this.getDisplayModel();
+    return this.getActiveModelSlot() === 'specModeModel'
+      ? this.getDisplaySpecModeModel()
+      : this.getDisplayModel();
   }
 
   /**
@@ -4359,15 +5808,15 @@ export class SessionService implements SessionLike {
    * the request targets, not the idle main model.
    */
   public getActiveModel(): string {
-    return this.isSpecMode() && this.hasSpecModeModel()
+    return this.getActiveModelSlot() === 'specModeModel'
       ? this.getSpecModeModel()
       : this.getModel();
   }
 
   /**
    * Concrete pick behind a router-configured session, for display surfaces:
-   * what a send would use right now, minus {@link getModel}'s unprimed
-   * telemetry warn. `undefined` when the active slot is not a router. This is
+   * what a send would use right now, as {@link getModel} resolves it.
+   * `undefined` when the active slot is not a router. This is
    * session state only: whether a surface shows it is a display preference
    * (`showRoutedModel`, see {@link isRoutedModelVisibilityEnabled})
    * decided by the presenter, so a preference change never has to travel the
@@ -4376,16 +5825,15 @@ export class SessionService implements SessionLike {
   public getRoutedModelSelection():
     | { modelId: string; reasoningEffort?: ReasoningEffort }
     | undefined {
-    const spec = this.isSpecMode() && this.hasSpecModeModel();
-    const configured = spec
-      ? this.getDisplaySpecModeModel()
-      : this.getDisplayModel();
-    if (!isRouterModel(configured)) return undefined;
+    if (!isRouterModel(this.getDisplayActiveModel())) return undefined;
     const resolved = this.resolveRouterDispatchModel();
     return {
       modelId: resolved.modelId,
       ...(resolved.reasoningEffort !== undefined && {
-        reasoningEffort: resolved.reasoningEffort,
+        reasoningEffort: resolveReasoningEffortForTurn(
+          resolved.modelId,
+          resolved.reasoningEffort
+        ).used,
       }),
     };
   }
@@ -4394,7 +5842,7 @@ export class SessionService implements SessionLike {
     modelId: string;
     reasoningEffort: ReasoningEffort;
   } {
-    if (this.isSpecMode() && this.hasSpecModeModel()) {
+    if (this.getActiveModelSlot() === 'specModeModel') {
       return {
         modelId: this.getDisplaySpecModeModel(),
         reasoningEffort: this.getDisplaySpecModeReasoningEffort(),
@@ -4498,15 +5946,12 @@ export class SessionService implements SessionLike {
    * Drops one slot from the Droid Core restore record, removing the record
    * once no slot is left to restore.
    */
-  public releaseStandardModelToRestore(slot: 'main' | 'spec'): void {
+  public releaseStandardModelToRestore(slot: 'main' | 'spec' | 'agent'): void {
     const record =
       this.sessionSettings.standardModelsToRestoreWhenUsageIsAvailable;
     if (!record) return;
     this.setStandardModelsToRestore(
-      withoutStandardRestoreSlots(record, {
-        main: slot === 'main',
-        spec: slot === 'spec',
-      })
+      withoutStandardRestoreSlots(record, { [slot]: true })
     );
   }
 
@@ -4516,26 +5961,50 @@ export class SessionService implements SessionLike {
    * keeps it, so the slot still returns to Standard once usage is available.
    * The swap itself only sets Droid Core models, so it releases nothing
    * here; the restore releases each slot once its Standard model is set.
+   * Clearing the Workstreams agent model counts as a pick: agents then
+   * follow the orchestrator's model.
    */
   private releaseStandardModelToRestoreUnlessDroidCore(
-    slot: 'main' | 'spec',
-    modelId: string
+    slot: 'main' | 'spec' | 'agent',
+    modelId: string | undefined
   ): void {
-    if (isDroidCoreModel(modelId)) return;
+    if (modelId !== undefined && isDroidCoreModel(modelId)) return;
     this.releaseStandardModelToRestore(slot);
   }
 
-  public getStuckNudgeSeedMessageId(): string | undefined {
-    return this.sessionSettings.stuckNudgeSeedMessageId;
+  /** Records `folders` as announced to the user; returns those not announced before. */
+  public takeUnnotifiedUntrustedFolders(folders: readonly string[]): string[] {
+    // Resume loads settings unparsed; a malformed ledger reads as empty.
+    const notified = new Set(
+      SessionSettingsSchema.shape.notifiedUntrustedFolders.parse(
+        this.sessionSettings.notifiedUntrustedFolders
+      )
+    );
+    const fresh = folders.filter((folder) => !notified.has(folder));
+    if (fresh.length === 0) return [];
+    this.sessionSettings.notifiedUntrustedFolders = [...notified, ...fresh];
+    if (this.currentSessionId) {
+      this.saveSessionSettings({ async: true, shouldSyncToCloud: false });
+    }
+    return fresh;
   }
 
-  public setStuckNudgeSeedMessageId(messageId: string): void {
-    if (this.sessionSettings.stuckNudgeSeedMessageId === messageId) return;
-    this.sessionSettings.stuckNudgeSeedMessageId = messageId;
+  public hasShownByokUnmappedNotice(modelId: string): boolean {
+    return (
+      this.sessionSettings.byokUnmappedNoticeModelIds?.includes(modelId) ??
+      false
+    );
+  }
+
+  public markByokUnmappedNoticeShown(modelId: string): void {
+    if (this.hasShownByokUnmappedNotice(modelId)) return;
+    this.sessionSettings.byokUnmappedNoticeModelIds = [
+      ...(this.sessionSettings.byokUnmappedNoticeModelIds ?? []),
+      modelId,
+    ];
     if (this.currentSessionId) {
-      this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
+      this.saveSessionSettings({ async: true, shouldSyncToCloud: false });
     }
-    this.emitSessionSettingsChanged();
   }
 
   /** Clear the cached effective model (e.g. when the user switches off auto). */
@@ -4644,15 +6113,6 @@ export class SessionService implements SessionLike {
       getSettingsService().getSpecModeModel();
     if (!isRouterModel(configured)) return configured;
     const resolved = this.resolveRouterDispatchModel();
-    if (resolved.unprimedTelemetrySource !== undefined) {
-      logWarn(
-        '[Session] getSpecModeModel() on Auto Model session before priming; falling back to default',
-        {
-          sessionId: this.currentSessionId ?? undefined,
-          fallbackModelId: resolved.unprimedTelemetrySource,
-        }
-      );
-    }
     return resolved.modelId;
   }
 
@@ -4671,17 +6131,6 @@ export class SessionService implements SessionLike {
    */
   public hasSpecModeModel(): boolean {
     return this.sessionSettings.specModeModel !== undefined;
-  }
-
-  private async appendUserOnlySystemMessageIfNotLast(
-    text: string,
-    messages: FactoryDroidMessage[]
-  ): Promise<FactoryDroidMessage | undefined> {
-    if (isLastMessageText(messages, text)) {
-      return undefined;
-    }
-
-    return this.appendUserOnlySystemMessage(text, { messages });
   }
 
   /**
@@ -4729,33 +6178,51 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Update enabled/disabled/restrict tool overrides for the current session in a single write.
+   * `sessionId`'s restricting tool lists, in the shape session creation
+   * accepts. Opt-ins (`enabledToolIds`) are excluded until session switching
+   * is atomic (CLI-4898). The live slots hold only the current session's
+   * lists, so any other session reads none.
    */
-  public setToolSelectionOverrides(params: {
-    enabledToolIds?: string[];
-    disabledToolIds?: string[];
-    restrictToolIds?: string[];
-  }): void {
-    let changed = false;
+  public getToolRestrictions(sessionId: string): ToolRestrictions {
+    if (sessionId !== this.currentSessionId) return {};
+    const { disabledToolIds, restrictToolIds } = this.getSuccessorToolLists();
+    return {
+      ...(disabledToolIds !== undefined && { disabledToolIds }),
+      ...(restrictToolIds !== undefined && { restrictToolIds }),
+    };
+  }
 
-    if (params.enabledToolIds !== undefined) {
-      this.sessionSettings.enabledToolIds = params.enabledToolIds;
-      changed = true;
+  /**
+   * Sets the enabled/disabled/restrict tool overrides the caller names for
+   * the current session, in one write. The settings file is the lists' one
+   * holder: the session's next worker reads them there. So they are saved
+   * before this returns and held only once saved: a save that fails throws
+   * and changes nothing, and whatever answers the caller, in the same turn,
+   * reads the lists it named.
+   */
+  public setToolSelectionOverrides(lists: SessionToolLists): void {
+    const named: SessionToolLists = {};
+    for (const key of [
+      'enabledToolIds',
+      'disabledToolIds',
+      'restrictToolIds',
+    ] as const) {
+      if (lists[key] !== undefined) named[key] = lists[key];
     }
-
-    if (params.disabledToolIds !== undefined) {
-      this.sessionSettings.disabledToolIds = params.disabledToolIds;
-      changed = true;
+    if (Object.keys(named).length > 0) {
+      this.saveSessionSettings({
+        async: false,
+        shouldSyncToCloud: false,
+        throwOnSyncError: true,
+        toolLists: named,
+      });
+      Object.assign(this.sessionSettings, named);
     }
-
-    if (params.restrictToolIds !== undefined) {
-      this.sessionSettings.restrictToolIds = params.restrictToolIds;
-      changed = true;
-    }
-
-    if (changed && this.currentSessionId) {
-      this.saveSessionSettings({ async: true, shouldSyncToCloud: false });
-    }
+    const tags = this.withMissionV2ToolMessagingIfUsable(
+      this.sessionSettings.tags,
+      this.sessionSettings
+    );
+    if (tags !== this.sessionSettings.tags) this.writeTags(tags);
   }
 
   public getToolExecutionMode(): ToolExecutionMode {
@@ -4853,6 +6320,33 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * Whether the active model, or the explicit mode (Daemon: set mid-session
+   * through `setToolExecutionModeOverride`), changed since the mode was last
+   * resolved.
+   */
+  private isToolExecutionModeStale(): boolean {
+    const { toolExecutionModeModelId, toolExecutionModeRefreshPending } =
+      this.sessionSettings;
+    return (
+      toolExecutionModeRefreshPending === true ||
+      toolExecutionModeModelId === undefined ||
+      this.getToolExecutionModeModelId() !== toolExecutionModeModelId
+    );
+  }
+
+  /**
+   * The mode the next turn will run with, without applying it: after a model
+   * switch, the one the active model resolves to.
+   */
+  public getToolExecutionModeForNextTurn(): ToolExecutionMode {
+    return this.isToolExecutionModeStale()
+      ? this.resolveToolExecutionModeForModel(
+          this.getToolExecutionModeModelId()
+        )
+      : this.getToolExecutionMode();
+  }
+
+  /**
    * Re-resolve the tool execution mode when the active model or the explicit
    * mode changed since the last resolution. Call only at a turn boundary: the
    * mode must stay fixed while a turn's requests and Script runs are in
@@ -4861,14 +6355,7 @@ export class SessionService implements SessionLike {
   public refreshToolExecutionModeForActiveModel():
     | { previous: ToolExecutionMode; next: ToolExecutionMode }
     | undefined {
-    if (!this.currentSessionId) return undefined;
-    const { toolExecutionModeModelId, toolExecutionModeRefreshPending } =
-      this.sessionSettings;
-    if (
-      !toolExecutionModeRefreshPending &&
-      toolExecutionModeModelId !== undefined &&
-      this.getToolExecutionModeModelId() === toolExecutionModeModelId
-    ) {
+    if (!this.currentSessionId || !this.isToolExecutionModeStale()) {
       return undefined;
     }
     const previous = this.getToolExecutionMode();
@@ -4880,11 +6367,77 @@ export class SessionService implements SessionLike {
       shouldSyncToCloud: next !== previous,
     });
     if (next === previous) return undefined;
-    if (next !== ToolExecutionMode.DirectOnly) {
-      void prewarmReplWorker({ cwd: getAgentWorkingDirectory() });
-    }
+    this.prewarmScriptWorker();
     this.emitSessionSettingsChanged();
     return { previous, next };
+  }
+
+  /**
+   * Adopt the Script worker start record. Call when a turn's loop starts, a
+   * resumed turn included, and never between its requests: a start that
+   * succeeds mid-turn must not switch that turn's tools to Script. Direct
+   * tools stand in for Script only until a start succeeds, so a failed start
+   * is retried here; the warmup owns the backoff.
+   */
+  public adoptReplWorkerStart(): void {
+    if (!this.currentSessionId) return;
+    this.scriptWorkerStart = getReplWorkerStartRecord(
+      this.currentSessionId,
+      getAgentWorkingDirectory()
+    );
+    if (
+      !this.scriptWorkerStart.available &&
+      this.getToolExecutionModeForNextTurn() !== ToolExecutionMode.DirectOnly
+    ) {
+      this.warmScriptWorker();
+    }
+  }
+
+  /**
+   * Adopt the turn's worker starts that failed since the record was last
+   * adopted. Call at the start of each request assembly, so everything in
+   * the request reads one mode. `sessionId` is the turn's own: a session
+   * made current mid-turn keeps its own record. A start that succeeded
+   * since is not adopted here.
+   */
+  public adoptReplWorkerFailures(sessionId: string): void {
+    const { lastFailure } = getReplWorkerStartRecord(
+      sessionId,
+      getAgentWorkingDirectory()
+    );
+    if (lastFailure > this.scriptWorkerStart.lastFailure) {
+      this.scriptWorkerStart = { available: false, lastFailure };
+    }
+  }
+
+  /** Whether Script is offered, from the start record last adopted. */
+  public isScriptWorkerAvailable(): boolean {
+    return this.scriptWorkerStart.available;
+  }
+
+  /**
+   * Warm a worker for this session's next Script. Call once the session's
+   * cwd, sandbox policy, and environment are settled: a worker serves only
+   * the identity it was started under, so one warmed earlier is never taken.
+   */
+  private prewarmScriptWorker(): void {
+    if (this.getToolExecutionMode() === ToolExecutionMode.DirectOnly) return;
+    this.warmScriptWorker();
+  }
+
+  /**
+   * A worker is started for one session, so none is warmed before one
+   * exists, and only where its turns run, which in a process hosting the
+   * TUI is its agent scope.
+   */
+  private warmScriptWorker(): void {
+    if (!this.currentSessionId || !getDroidRuntimeService().isAgentProcess())
+      return;
+    void warmReplWorker({
+      sessionId: this.currentSessionId,
+      cwd: getAgentWorkingDirectory(),
+      source: 'prewarm',
+    });
   }
 
   public getAllowSubagentsInScripts(): boolean {
@@ -4896,6 +6449,27 @@ export class SessionService implements SessionLike {
 
   public getCompactionThresholdCheckEnabled(): boolean {
     return this.sessionSettings.compactionThresholdCheckEnabled ?? true;
+  }
+
+  /**
+   * Whether the user selected Fusion for this session. Whether it applies is
+   * decided by `isFusionActive`.
+   */
+  public getFusion(): boolean {
+    return this.sessionSettings.fusion === true;
+  }
+
+  public setFusion(enabled: boolean): void {
+    if (this.getFusion() === enabled) return;
+    if (enabled) {
+      this.sessionSettings.fusion = true;
+    } else {
+      delete this.sessionSettings.fusion;
+    }
+    if (this.currentSessionId) {
+      this.saveSessionSettings({ async: true, shouldSyncToCloud: false });
+    }
+    this.emitSessionSettingsChanged();
   }
 
   public setCompactionThresholdCheckEnabled(enabled: boolean): void {
@@ -4961,7 +6535,7 @@ export class SessionService implements SessionLike {
 
     for (const incoming of files) {
       // Only this method may set a PDF's path; a client-supplied one would
-      // make populatePdfDataFromDisk read an arbitrary local file.
+      // make populateMessagesWithPdfContent read an arbitrary local file.
       const file = withoutClientPath(incoming);
       if (!file.data) {
         processedFiles.push(file);
@@ -5074,18 +6648,25 @@ export class SessionService implements SessionLike {
    *
    * @param params.sessionId - The session ID to find
    * @param params.searchAllProjects - Whether to search all project directories if not found in current project or global
+   * @param params.cwd - The folder whose project directory is tried first (default: the agent's working directory)
    */
   private findSessionFile(params: {
     sessionId: string;
     searchAllProjects?: boolean;
+    cwd?: string;
   }): string | null {
     const { sessionId, searchAllProjects = false } = params;
-    const currentCwd = getAgentWorkingDirectory();
+    // An id names one file; one with separators would resolve outside the
+    // session stores.
+    if (path.basename(sessionId) !== sessionId) {
+      return null;
+    }
+    const cwd = params.cwd ?? getAgentWorkingDirectory();
 
     // 1. Try current working directory first
     const projectPath = this.getSessionMessagesPath(
       sessionId,
-      this.getSessionsDirectory(currentCwd)
+      this.getSessionsDirectory(cwd)
     );
     if (fs.existsSync(projectPath)) {
       return projectPath;
@@ -5175,6 +6756,7 @@ export class SessionService implements SessionLike {
       sessionId,
       firstUserMessage: params?.firstUserMessage,
       parentSessionId: params?.parentSessionId,
+      startCause: params?.startCause,
       callingSessionId: params?.callingSessionId,
       callingToolUseId: params?.callingToolUseId,
       cwd: params?.cwd,
@@ -5185,8 +6767,12 @@ export class SessionService implements SessionLike {
       disabledToolIds: params?.disabledToolIds,
       restrictToolIds: params?.restrictToolIds,
       initialSettings: params?.initialSettings,
+      runAutonomy: params?.runAutonomy,
+      skipPermissionsUnsafe: params?.skipPermissionsUnsafe,
       autoRejectPermissionRequests: params?.autoRejectPermissionRequests,
       disableBuiltinSkills: params?.disableBuiltinSkills,
+      onStartRow: params?.onStartRow,
+      onCurrent: params?.onCurrent,
     });
   }
 
@@ -5218,7 +6804,7 @@ export class SessionService implements SessionLike {
    * network. On timeout or failure the snapshot falls back to the cached
    * values exactly like every other flag consumer.
    */
-  private async ensureFeatureFlagsSettled(): Promise<void> {
+  public async ensureFeatureFlagsSettled(): Promise<void> {
     let budgetTimer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
@@ -5254,8 +6840,8 @@ export class SessionService implements SessionLike {
    * @returns The session ID
    * @throws {MetaError} If a transcript for this ID is stored elsewhere with
    *   a saved folder other than `cwd`. An existing transcript is loaded
-   *   instead; only one at this creation's own path is replaced when it
-   *   fails to load.
+   *   instead and never replaced, so its load error fails the create, and so
+   *   does a transcript another creator writes while this create is waiting.
    */
   public async createSessionWithId(
     params: CreateSessionWithIdParams
@@ -5288,10 +6874,229 @@ export class SessionService implements SessionLike {
     }
   }
 
+  private findCustomModelFallback(
+    modelId: string,
+    settingsView?: ModelResolutionSettingsView
+  ):
+    | {
+        reason: 'missing' | 'policy_denied';
+        tier: string;
+        fallbackModelId?: string;
+      }
+    | undefined {
+    if (!isCustomModelID(modelId)) return undefined;
+    const view = settingsView ?? getSettingsService();
+    const customModels = view.getCustomModels();
+    const isConfigured = findCustomModel(modelId, customModels) !== null;
+    if (isConfigured && view.validateModelAccess(modelId).allowed) {
+      return undefined;
+    }
+    const isAllowed = (id: string) =>
+      id !== modelId &&
+      (isRouterModel(id)
+        ? isFactoryRouterSelectable(id)
+        : isCustomModelID(id) || !getTuiModelConfig(id).isUnknownFallback) &&
+      view.validateModelAccess(id).allowed;
+    const provider = getCustomModelProviderId(modelId);
+    const sameProvider =
+      provider &&
+      customModels.find(
+        ({ id }) => getCustomModelProviderId(id) === provider && isAllowed(id)
+      )?.id;
+    const firstAllowed = sameProvider
+      ? undefined
+      : (view.getFirstAllowedModel(isAllowed) ?? undefined);
+    // An org default may be a latest-model alias; pin it the way default
+    // resolution does, since this runs after the slot's canonicalization.
+    const fallbackModelId =
+      sameProvider ||
+      (firstAllowed &&
+        (view.pinLatestModelAlias(firstAllowed) ?? firstAllowed));
+    return {
+      reason: isConfigured ? 'policy_denied' : 'missing',
+      tier: !fallbackModelId
+        ? 'refused'
+        : sameProvider
+          ? 'same-provider'
+          : firstAllowed ===
+              view.getOrgSettings().general?.sessionDefaultSettings?.model
+            ? 'org-default'
+            : fallbackModelId === getDefaultModelId()
+              ? 'factory-default'
+              : 'other-allowed',
+      fallbackModelId,
+    };
+  }
+
+  private logCustomModelFallback(
+    fallback: NonNullable<
+      ReturnType<SessionService['findCustomModelFallback']>
+    >,
+    source: string,
+    slot: string,
+    surface: string = this.currentSessionOrigin ?? 'none'
+  ): void {
+    logWarn('[Session] Custom model fallback', {
+      reason: fallback.reason,
+      source,
+      slot,
+      surface,
+      tier: fallback.tier,
+      isEnabled: getFlag(FactoryFeatureFlags.UnifiedModelFallbacks),
+    });
+  }
+
+  private toAppliedCustomModelFallback(
+    modelId: string,
+    {
+      reason,
+      fallbackModelId,
+    }: NonNullable<ReturnType<SessionService['findCustomModelFallback']>>
+  ): AppliedModelFallback | undefined {
+    if (!fallbackModelId) return undefined;
+    return {
+      previousModelId: modelId,
+      fallbackModelId,
+      message: getI18n().t(
+        reason === 'missing'
+          ? 'common:appMessages.modelUnavailableFallback'
+          : 'common:appMessages.modelBlockedByOrgPolicyFallback',
+        {
+          model: formatMissingModelLabel(modelId),
+          fallbackModel: fallbackModelId,
+        }
+      ),
+    };
+  }
+
+  public resolveGatedCustomModelFallback(
+    modelId: string,
+    slot: string,
+    options?: {
+      surface?: string;
+      deferAppliedLog?: boolean;
+      onAppliedLog?: (logApplied: () => void) => void;
+      settingsView?: ModelResolutionSettingsView;
+    }
+  ): AppliedModelFallback | undefined {
+    const fallback = this.findCustomModelFallback(
+      modelId,
+      options?.settingsView
+    );
+    if (!fallback) return undefined;
+    const applied = getFlag(FactoryFeatureFlags.UnifiedModelFallbacks)
+      ? this.toAppliedCustomModelFallback(modelId, fallback)
+      : undefined;
+    const log = (): void => {
+      this.logCustomModelFallback(fallback, 'explicit', slot, options?.surface);
+    };
+    if (!applied) {
+      log();
+    } else if (!options?.deferAppliedLog) {
+      if (options?.onAppliedLog) {
+        options.onAppliedLog(log);
+      } else {
+        log();
+      }
+    }
+    return applied;
+  }
+
+  public getCreateModelFallbackNotices(): FactoryDroidMessage[] {
+    return this.createModelFallbackNotice
+      ? [this.createModelFallbackNotice]
+      : [];
+  }
+
+  /**
+   * Publishes a new session's transcript. Another creator can write the file
+   * after this one looked for it, and that transcript is never replaced.
+   */
+  private static writeNewTranscript(
+    sessionId: string,
+    sessionPath: string,
+    content: string
+  ): void {
+    try {
+      fs.writeFileSync(sessionPath, content, { flag: 'wx' });
+    } catch (error) {
+      if (getErrorCode(error) !== 'EEXIST') throw error;
+      throw new MetaError('Session already exists locally', {
+        sessionId,
+        cause: error,
+      });
+    }
+    setSecureFilePermissionsSync(sessionPath);
+  }
+
+  /**
+   * Whether a create of `sessionId` in `cwd` may run: the transcript it
+   * opens instead of writing one, null when it writes one, or the refusal it
+   * fails with. The lookup starts from `searchFrom`, the folder the agent is
+   * in when the create runs.
+   */
+  public async findTranscriptToAdopt({
+    sessionId,
+    cwd,
+    searchFrom,
+    importsHistory,
+  }: {
+    sessionId: string;
+    cwd: string;
+    searchFrom: string;
+    importsHistory: boolean;
+  }): Promise<string | null> {
+    const sessionPath = this.getSessionMessagesPath(
+      sessionId,
+      this.getSessionsDirectory(cwd)
+    );
+
+    // A transcript stored under another key is opened, never shadowed by a
+    // second file here, but only when its saved folder is the one entered:
+    // a TUI resume enters that folder and then initializes its daemon session
+    // with the same id. Any other folder (or a relative one saved before
+    // request folders were resolved) would run it somewhere it never ran.
+    const existingSessionPath = this.findSessionFile({
+      sessionId,
+      searchAllProjects: true,
+      cwd: searchFrom,
+    });
+    const storedElsewhere =
+      existingSessionPath !== null && existingSessionPath !== sessionPath;
+    if (storedElsewhere) {
+      const { sessionMetadata } = await readSessionStart(existingSessionPath);
+      const savedCwd = getSessionSummaryRuntimeCwd(sessionMetadata);
+      const savedFolder = savedCwd === undefined ? '' : expandTilde(savedCwd);
+      let entersSavedFolder = false;
+      if (path.isAbsolute(savedFolder)) {
+        try {
+          entersSavedFolder =
+            fs.realpathSync(savedFolder) === fs.realpathSync(cwd);
+        } catch {
+          // A saved folder that no longer exists is not the one entered.
+        }
+      }
+      if (!entersSavedFolder) {
+        throw new MetaError(
+          'Session already exists in another folder; use load_session',
+          { sessionId }
+        );
+      }
+    }
+    if (existingSessionPath && importsHistory) {
+      throw new MetaError(
+        'Session already exists; imported history cannot replace it',
+        { sessionId }
+      );
+    }
+    return existingSessionPath;
+  }
+
   private async createSessionWithIdInternal(
     params: CreateSessionWithIdParams,
     { record, captureReadiness }: SessionSelectionRecorder
   ): Promise<string> {
+    this.createModelFallbackNotice = undefined;
     await this.ensureFeatureFlagsSettled();
     const {
       sessionId,
@@ -5300,7 +7105,7 @@ export class SessionService implements SessionLike {
       callingSessionId,
       callingToolUseId,
       skipRemoteCreation = false,
-      source = 'startup',
+      startCause,
       cwd = getAgentWorkingDirectory(),
       hostId: requestedHostId,
       computerId,
@@ -5320,22 +7125,23 @@ export class SessionService implements SessionLike {
       disabledToolIds,
       restrictToolIds,
       initialSettings,
+      runAutonomy,
+      skipPermissionsUnsafe,
       autoRejectPermissionRequests = false,
       disableBuiltinSkills = false,
+      importedHistory,
+      onAdopt,
+      onStartRow,
+      onCurrent,
     } = params;
-    this.currentSessionAutoRejectPermissionRequests =
-      autoRejectPermissionRequests;
-    this.currentSessionDisableBuiltinSkills = disableBuiltinSkills;
-    // Set before the existing-file early-return so the loadSession delegation
-    // still inherits source/location.
-    this.currentSessionSource = sessionSource;
-    this.currentSessionLocation = sessionLocation;
+    const namesToolLists = [
+      enabledToolIds,
+      disabledToolIds,
+      restrictToolIds,
+    ].some((list) => list !== undefined);
     const effectiveCwd = cwd || getAgentWorkingDirectory();
     const resolvedMachineConnectionType =
       machineConnectionType ?? MachineConnectionType.TUI;
-    const hostId =
-      requestedHostId ??
-      (await getHostIdentityService().getHostIdentity()).hostId;
 
     const missionTagMetadata = getMissionSessionTagMetadata(requestedTags);
     const resolvedDecompSessionType =
@@ -5359,11 +7165,15 @@ export class SessionService implements SessionLike {
             missionId: resolvedDecompMissionId,
           }
         : undefined;
-    const tags = this.withMissionV2Identity(
-      resolvedMissionTagMetadata
-        ? upsertMissionSessionTag(requestedTags, resolvedMissionTagMetadata)
-        : requestedTags,
-      sessionId
+    const tags = this.withMissionV2ToolMessagingIfUsable(
+      this.withMissionV2Identity(
+        resolvedMissionTagMetadata
+          ? upsertMissionSessionTag(requestedTags, resolvedMissionTagMetadata)
+          : requestedTags,
+        sessionId,
+        { creating: true }
+      ),
+      { disabledToolIds, restrictToolIds }
     );
 
     // A mission's members link to it through callingSessionId: that is how the
@@ -5380,73 +7190,199 @@ export class SessionService implements SessionLike {
           ? missionV2Pointer.missionId
           : undefined);
 
-    // Ensure project directory exists if cwd provided
-    this.ensureProjectSessionsDirectory(effectiveCwd);
-
     const sessionPath = this.getSessionMessagesPath(
       sessionId,
       this.getSessionsDirectory(effectiveCwd)
     );
-
-    // A transcript stored under another key is opened, never shadowed by a
-    // second file here, but only when its saved folder is the one entered:
-    // a TUI resume enters that folder and then initializes its daemon session
-    // with the same id. Any other folder (or a relative one saved before
-    // request folders were resolved) would run it somewhere it never ran.
-    const existingSessionPath = this.findSessionFile({
+    const existingSessionPath = await this.findTranscriptToAdopt({
       sessionId,
-      searchAllProjects: true,
+      cwd: effectiveCwd,
+      searchFrom: getAgentWorkingDirectory(),
+      importsHistory: Boolean(importedHistory),
     });
-    const storedElsewhere =
-      existingSessionPath !== null && existingSessionPath !== sessionPath;
-    if (storedElsewhere) {
-      const savedCwd = await this.getSessionWorkingDirectory(sessionId);
-      const savedFolder = savedCwd === undefined ? '' : expandTilde(savedCwd);
-      let entersSavedFolder = false;
-      if (path.isAbsolute(savedFolder)) {
-        try {
-          entersSavedFolder =
-            fs.realpathSync(savedFolder) === fs.realpathSync(effectiveCwd);
-        } catch {
-          // A saved folder that no longer exists is not the one entered.
-        }
-      }
-      if (!entersSavedFolder) {
-        throw new MetaError(
-          'Session already exists in another folder; use load_session',
-          { sessionId }
-        );
-      }
-    }
+    // Orchestrator sessions must use Mission mode so the mission UI (green border)
+    // renders correctly. Without this, /new in mission mode would reset the
+    // interactionMode to the global default (Auto) and the green box would vanish.
+    const explicitInteractionMode =
+      resolvedDecompSessionType === DecompSessionType.Orchestrator
+        ? DroidInteractionMode.Mission
+        : initialSettings?.interactionMode;
+
+    let adopted: Awaited<ReturnType<SessionService['loadSession']>> | undefined;
     if (existingSessionPath) {
-      try {
-        logInfo('[Session] Session already exists locally, loading instead', {
-          sessionId,
-        });
-        await this.loadSession(sessionId, {
-          sessionStartSource: source,
-          autoRejectPermissionRequests,
-          disableBuiltinSkills,
-          sessionSource,
-          sessionLocation,
-        });
-        return sessionId;
-      } catch (error) {
-        if (error instanceof SessionNotFoundError || storedElsewhere) {
-          throw error;
-        }
-        // Session file exists but is corrupted - delete and recreate
-        logException(
-          error,
-          '[Session] Failed to load existing session, recreating file',
-          {
-            sessionId,
-          }
-        );
-        fs.rmSync(sessionPath, { force: true });
-        // Continue to create new session with same ID
-      }
+      logInfo('[Session] Session already exists locally, loading instead', {
+        sessionId,
+      });
+      // The transcript exists, so its load error fails the create: the id is
+      // taken, and a transcript already written is never replaced. The start
+      // cause describes a session this create makes, so the existing one
+      // starts as any adopted session does.
+      adopted = await this.loadSession(sessionId, {
+        sessionStartSource: 'startup',
+        autoRejectPermissionRequests,
+        disableBuiltinSkills,
+        sessionSource,
+        sessionLocation,
+        deferModelFallbackNotice: true,
+        // The saved transcript came with the lists its last worker saved, or
+        // none. The lists this create names replace them.
+        ...(namesToolLists && {
+          toolLists: { enabledToolIds, disabledToolIds, restrictToolIds },
+        }),
+      });
     }
+    if (adopted) {
+      // The saved sidecar predates the caller's request, so every explicit
+      // choice is applied over it. Mode goes first because switching it
+      // copies effort between the Auto and Spec slots. A run's autonomy
+      // applies without saving, so the saved mode and level stay the
+      // session's own.
+      if (skipPermissionsUnsafe !== undefined) {
+        getExecRuntimeConfig().setSkipAllConfirmations(skipPermissionsUnsafe);
+      }
+      if (runAutonomy) {
+        this.setRunAutonomy(runAutonomy);
+      } else {
+        if (explicitInteractionMode !== undefined) {
+          this.setInteractionMode(explicitInteractionMode);
+        }
+        if (initialSettings?.autonomyLevel !== undefined) {
+          this.setAutonomyLevel(initialSettings.autonomyLevel);
+        }
+      }
+      if (initialSettings?.specModeModel === null) {
+        this.clearSpecModeModel();
+      }
+      // Requested models are staged and migrated as on creation: one the org
+      // blocks moves to an allowed model, and the request fails only when
+      // none is usable. The chosen model then settles its slot as a pick
+      // would, against what the saved session ran.
+      const requireAllowedInitialModels = {
+        model: initialSettings?.model !== undefined,
+        specModeModel: typeof initialSettings?.specModeModel === 'string',
+      };
+      const savedMainModel = this.getModel();
+      const savedMainConfigured = this.sessionSettings.model;
+      const savedSpecModel =
+        this.sessionSettings.specModeModel ??
+        getSettingsService().getSpecModeModel();
+      if (initialSettings?.model !== undefined) {
+        this.sessionSettings.model = initialSettings.model;
+      }
+      if (typeof initialSettings?.specModeModel === 'string') {
+        this.sessionSettings.specModeModel = initialSettings.specModeModel;
+      }
+      let modelFallback: SlotModelFallback | undefined;
+      if (
+        requireAllowedInitialModels.model ||
+        requireAllowedInitialModels.specModeModel
+      ) {
+        this.refreshProviderRouting({ refreshRouting: true });
+        modelFallback = this.migrateSessionModels({
+          enforceProviderLock: false,
+          record,
+          source: requireAllowedInitialModels.model ? 'explicit' : 'resumed',
+          specSource: requireAllowedInitialModels.specModeModel
+            ? 'explicit'
+            : 'resumed',
+          requireAllowedInitialModels,
+        });
+      }
+      if (requireAllowedInitialModels.model && this.sessionSettings.model) {
+        this.settleModelSlotChoice({
+          slot: 'main',
+          previousModel: savedMainModel,
+          previousConfigured: savedMainConfigured,
+          nextModel: this.sessionSettings.model,
+        });
+      }
+      if (
+        requireAllowedInitialModels.specModeModel &&
+        this.sessionSettings.specModeModel
+      ) {
+        this.settleModelSlotChoice({
+          slot: 'spec',
+          previousModel: savedSpecModel,
+          previousConfigured: savedSpecModel,
+          nextModel: this.sessionSettings.specModeModel,
+        });
+      }
+      // Setting an effort clamps it to its slot's model, so a saved effort is
+      // re-applied when only the model was requested.
+      const reasoningEffort =
+        initialSettings?.reasoningEffort ??
+        (requireAllowedInitialModels.model
+          ? this.sessionSettings.reasoningEffort
+          : undefined);
+      if (reasoningEffort !== undefined) {
+        this.setReasoningEffort(reasoningEffort);
+      }
+      const specModeReasoningEffort =
+        initialSettings?.specModeReasoningEffort ??
+        (requireAllowedInitialModels.specModeModel
+          ? this.sessionSettings.specModeReasoningEffort
+          : undefined);
+      if (specModeReasoningEffort) {
+        this.setSpecModeReasoningEffort(specModeReasoningEffort);
+      }
+      if (initialSettings?.compactionThresholdCheckEnabled !== undefined) {
+        this.setCompactionThresholdCheckEnabled(
+          initialSettings.compactionThresholdCheckEnabled
+        );
+      }
+      if (initialSettings?.toolExecutionMode !== undefined) {
+        this.sessionSettings.toolExecutionModeOverride =
+          initialSettings.toolExecutionMode;
+      }
+      if (initialSettings?.allowSubagentsInScripts !== undefined) {
+        this.sessionSettings.allowSubagentsInScripts =
+          initialSettings.allowSubagentsInScripts;
+      }
+      if (initialSettings?.systemPrompt !== undefined) {
+        this.sessionSettings.systemPrompt = initialSettings.systemPrompt;
+      }
+      if (initialSettings?.standardModelsToRestoreWhenUsageIsAvailable) {
+        this.sessionSettings.standardModelsToRestoreWhenUsageIsAvailable =
+          initialSettings.standardModelsToRestoreWhenUsageIsAvailable;
+      }
+      if (
+        requireAllowedInitialModels.model ||
+        requireAllowedInitialModels.specModeModel ||
+        initialSettings?.toolExecutionMode !== undefined
+      ) {
+        this.resolveToolExecutionModeForActiveModel();
+      }
+      this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
+      this.emitSessionSettingsChanged();
+      // Load moved the saved model before the request applied, so its notice
+      // stands only while the request left that slot's model alone. Policy
+      // revalidation scheduled by load can move it again before load returns;
+      // the poster writes only while the slot is active and runs the fallback.
+      const loadFallback = adopted.modelFallback;
+      const modelFallbackNotice = this.postModelFallbackNotice(
+        sessionId,
+        modelFallback ??
+          (loadFallback && initialSettings?.[loadFallback.slot] === undefined
+            ? loadFallback
+            : undefined),
+        adopted.messages
+      );
+      if (modelFallbackNotice) {
+        adopted.messages.push(modelFallbackNotice);
+        onStartRow?.(modelFallbackNotice);
+      }
+      await this.executeSessionStartHooks(adopted.sessionStart, onStartRow);
+      onAdopt?.(adopted);
+      return sessionId;
+    }
+
+    // Adopting a saved session above was a load. A new transcript starts
+    // here, so everything that writes for one comes after this.
+    await getDiskAdmission().assertCanStartWork(effectiveCwd);
+    this.ensureProjectSessionsDirectory(effectiveCwd);
+    const hostId =
+      requestedHostId ??
+      (await getHostIdentityService().getHostIdentity()).hostId;
 
     // Resolve source/location for a genuinely new session with the same
     // precedence used on load: an explicit source (e.g. a delegated session)
@@ -5456,8 +7392,6 @@ export class SessionService implements SessionLike {
     // resolving to Unknown on a later load.
     const resolvedSessionSource =
       sessionSource ?? this.surfaceSessionSource(sessionId);
-    this.currentSessionSource = resolvedSessionSource;
-    this.currentSessionLocation = sessionLocation;
 
     const title = explicitSessionTitle
       ? sanitizeSessionTitle(explicitSessionTitle)
@@ -5467,15 +7401,19 @@ export class SessionService implements SessionLike {
       requestedOrganizationId ??
       (await getActiveOrganizationId(getRuntimeAuthConfig())) ??
       undefined;
+    assertMayStart('createSession');
+    const parent = parentSessionId ?? importedHistory?.sourceSessionId;
 
     const sessionSummary: SessionSummaryEvent = {
       type: 'session_start',
       id: sessionId,
       title,
-      ...(explicitSessionTitle ? { isSessionTitleManuallySet: true } : {}),
+      ...(explicitSessionTitle
+        ? { isSessionTitleManuallySet: true, sessionTitleUpdatedAt: Date.now() }
+        : {}),
       owner,
       ...(organizationId ? { organizationId } : {}),
-      ...(parentSessionId ? { parent: parentSessionId } : {}),
+      ...(parent ? { parent } : {}),
       ...(resolvedCallingSessionId
         ? { callingSessionId: resolvedCallingSessionId }
         : {}),
@@ -5488,29 +7426,79 @@ export class SessionService implements SessionLike {
         : {}),
     };
 
-    fs.writeFileSync(
-      sessionPath,
-      `${escapeJsonLineSeparators(JSON.stringify(sessionSummary))}\n`
+    const importedEvents = importedHistory
+      ? withoutImportedDocumentPaths(importedHistory.events)
+      : '';
+    const importedLines = importedEvents ? importedEvents.split('\n') : [];
+    const importedMessageEvents = parseCopiedMessageEvents(importedLines);
+    // A transfer ends the history it copied here with its marker. A client's
+    // own import does not, and that client may still append what followed.
+    const interrupted = interruptedScriptCallResults(
+      importedMessageEvents,
+      endsWithHistoryMarker(importedLines)
+        ? openScriptCallIds(importedMessageEvents)
+        : []
     );
-    setSecureFilePermissionsSync(sessionPath);
-
-    // Counted here rather than in createNewSession so caller-supplied ids
-    // (SessionController) count too, and only after the summary write so a
-    // failed creation cannot count. Clean resumes hit the load-existing early
-    // return above; a corrupt or missing file falls through, recreates, and
-    // counts as a creation. Deliberately NOT counted: compaction successors
-    // (createInactiveSessionWithId) and /fork copies, which are bookkeeping
-    // copies of work already counted once — the metric means sessions a user
-    // or automation started. Identity and session stamping happen at export
-    // time, so the counter carries no attributes of its own.
-    CustomerMetrics.addToCounter(MetricName.SESSION_COUNT, 1);
+    importedMessageEvents.push(...interrupted);
 
     // Capture any pending settings that were set before the session existed
     // (e.g., user pressed Ctrl+N before the async session creation completed).
     const pendingSettings = !this.currentSessionId
       ? { ...this.sessionSettings }
       : {};
+    const toolLists: SessionToolLists = {
+      enabledToolIds: enabledToolIds ?? pendingSettings.enabledToolIds,
+      disabledToolIds: disabledToolIds ?? pendingSettings.disabledToolIds,
+      restrictToolIds: restrictToolIds ?? pendingSettings.restrictToolIds,
+    };
+    const birthSettingsPath = this.getSessionSettingsPath(
+      sessionId,
+      path.dirname(sessionPath)
+    );
+    // The session's birth. Its settings file is the one holder of its tool
+    // lists, and its transcript is what makes the id a session for every
+    // reader. So the file is first made to hold this creation's lists and
+    // none an earlier session left under the id, and the transcript is
+    // published last: a creation that cannot save them throws here with no
+    // session under the id, and the previous one and its lists as they were.
+    // The lock makes the two writes one step among creators of the id: the
+    // second finds the first's transcript before it writes, so it changes
+    // none of the first's lists.
+    withFileLockSync(`${sessionPath}.lock`, () => {
+      if (fs.existsSync(sessionPath)) {
+        throw new MetaError('Session already exists locally', { sessionId });
+      }
+      commitBirthToolLists(birthSettingsPath, toolLists);
+      // Imported events keep their seq; later appends stamp past the largest.
+      SessionService.writeNewTranscript(
+        sessionId,
+        sessionPath,
+        `${escapeJsonLineSeparators(JSON.stringify(sessionSummary))}\n${importedEvents}${interrupted
+          .map(
+            (event) => `${escapeJsonLineSeparators(JSON.stringify(event))}\n`
+          )
+          .join('')}`
+      );
+    });
+    const recordedDeferredTools = readLoadedDeferredToolsSync(sessionPath);
 
+    // Counted here rather than in createNewSession so caller-supplied ids
+    // (SessionController) count too, and only after the writes above so a
+    // failed creation cannot count. Adopting an existing transcript returns
+    // above and does not count. Deliberately NOT counted: compaction successors
+    // (createInactiveSessionWithId) and /fork copies, which are bookkeeping
+    // copies of work already counted once — the metric means sessions a user
+    // or automation started. Identity and session stamping happen at export
+    // time, so the counter carries no attributes of its own.
+    CustomerMetrics.addToCounter(MetricName.SESSION_COUNT, 1);
+
+    this.sessionSettings = { ...this.sessionSettings, ...toolLists };
+
+    this.currentSessionSource = resolvedSessionSource;
+    this.currentSessionLocation = sessionLocation;
+    this.currentSessionAutoRejectPermissionRequests =
+      autoRejectPermissionRequests;
+    this.currentSessionDisableBuiltinSkills = disableBuiltinSkills;
     this.setActiveSession({
       sessionId,
       cwd: effectiveCwd,
@@ -5518,6 +7506,8 @@ export class SessionService implements SessionLike {
       title,
       historyTruncatedAtCompaction: false,
     });
+    onCurrent?.();
+    this.restoreDeferredTools(sessionId, recordedDeferredTools, tags);
     void prewarmConnectorToolsCache().catch((error) => {
       logWarn('[Session] Failed to prewarm new session connector tools', {
         cause: error,
@@ -5530,13 +7520,22 @@ export class SessionService implements SessionLike {
     await this.refreshMissionStateId();
     this.currentMissionSettings = undefined;
     this.currentMissionSettingsMissionId = undefined;
-    this.lastMessageId = null;
-    this.persistedMessageIds = new Set();
+    this.lastMessageId =
+      importedMessageEvents.findLast(
+        (event) => !isForkSidebandMessage(event.message)
+      )?.id ?? null;
+    this.persistedMessageSeqs = new Map(
+      importedMessageEvents.map((event) => [event.id, event.seq])
+    );
     this.activeUserMessageSource = undefined;
     this.onboardingTurn = undefined;
     this.wasSessionResumed = false; // New session, not resumed
+    // Imported history describes another machine's environment and AGENTS.md;
+    // the first turn here must snapshot this one's.
+    if (importedHistory) {
+      this.markSystemInfoRefreshNeeded();
+    }
     this.sessionEndHooksExecuted = false;
-    this.sessionEndListenersNotified = false;
     this.promptCacheKeyLease = undefined;
     this.resetSessionTokenUsageEmitter();
 
@@ -5546,22 +7545,6 @@ export class SessionService implements SessionLike {
 
     const hasGlobalSpecModel = settingsService.hasSpecModeModel();
 
-    const resolvedDefaults = resolveInteractionSettingsWithLegacyFallback({
-      interactionMode: settingsService.getInteractionMode(),
-      autonomyLevel: settingsService.getAutonomyLevel(),
-      autonomyMode: settingsService.getAutonomyMode(),
-    });
-    const defaultInteractionMode =
-      resolvedDefaults.interactionMode ?? DroidInteractionMode.Auto;
-    const defaultAutonomyLevel =
-      resolvedDefaults.autonomyLevel ?? AutonomyLevel.Off;
-
-    const isSoftwareFactory = tags?.some((tag) =>
-      tag.name.startsWith('software-factory-')
-    );
-    if (isSoftwareFactory) {
-      await getRegion(getRuntimeAuthConfig());
-    }
     // initialSettings (from caller) take priority over pendingSettings (from
     // pre-session UI interactions) which take priority over global defaults.
     captureReadiness(settingsService.getModelPreferenceReadiness());
@@ -5578,14 +7561,27 @@ export class SessionService implements SessionLike {
         intent: SettingsProvenanceIntent.NamedModel,
       })
     );
+    // The normal settings view drops or replaces an unusable custom default;
+    // start from it instead so the slot pipeline falls back from it visibly.
+    const callerModel = initialSettings?.model ?? pendingSettings.model;
+    const authoredModel =
+      callerModel === undefined
+        ? settingsService.getAuthoredMainModelDefault()
+        : undefined;
+    const authoredFallback =
+      authoredModel && this.findCustomModelFallback(authoredModel);
+    const unusableAuthoredModel =
+      authoredFallback && getFlag(FactoryFeatureFlags.UnifiedModelFallbacks)
+        ? authoredModel
+        : undefined;
+    if (authoredFallback && !unusableAuthoredModel) {
+      this.logCustomModelFallback(authoredFallback, 'authored', 'model');
+    }
     const requestedSessionDefaults = {
       model:
-        initialSettings?.model ??
-        pendingSettings.model ??
-        settingsService.getModel(
-          isSoftwareFactory ? SOFTWARE_FACTORY_MODEL : undefined,
-          record
-        ),
+        callerModel ??
+        unusableAuthoredModel ??
+        settingsService.getModel(undefined, record),
       reasoningEffort:
         initialSettings?.reasoningEffort ??
         pendingSettings.reasoningEffort ??
@@ -5626,10 +7622,17 @@ export class SessionService implements SessionLike {
     const callerPickedSpecModel =
       initialSettings?.specModeModel !== undefined ||
       pendingSettings.specModeModel !== undefined;
+    // Same check as isFusionHelperSystemPrompt, whose module imports this one.
+    const childSystemPrompt =
+      initialSettings?.systemPrompt ?? pendingSettings.systemPrompt;
     const keepPickedLegacyModels = !upgradesPickedLegacyModels({
       origin: this.currentSessionOrigin,
       isChildSession: Boolean(resolvedCallingSessionId),
       isMissionWorker: resolvedDecompSessionType === DecompSessionType.Worker,
+      isFusionWorker:
+        Boolean(resolvedCallingSessionId) &&
+        typeof childSystemPrompt === 'string' &&
+        childSystemPrompt.includes(FUSION_WORKER_RULES_HEADING),
     });
     // New sessions start on the current model line unless the user kept the
     // legacy model, the enterprise does not allow its replacement, or a
@@ -5677,21 +7680,35 @@ export class SessionService implements SessionLike {
       requestedSessionDefaults.reasoningEffort;
     const sessionSpecModel = upgradedSessionDefaults.specModeModel;
     const sessionSpecEffort = upgradedSessionDefaults.specModeReasoningEffort;
-    // Orchestrator sessions must use Mission mode so the mission UI (green border)
-    // renders correctly. Without this, /new in mission mode would reset the
-    // interactionMode to the global default (Auto) and the green box would vanish.
+    // Creation owns default derivation, including hosted agents that never
+    // run a process bootstrap. Pending choices were captured above. Deriving
+    // after the last await before the assignment below leaves the live trio
+    // unchanged until that assignment replaces it. A pending trio still on the
+    // startup snapshot is a default, not a choice.
+    const pendingAutonomy = this.isOnAutonomyDefaults(pendingSettings)
+      ? {}
+      : pendingSettings;
+    this.initializeAutonomyFromGlobalDefaults();
+    // The saved trio: the level in force also carries a confirmation bypass,
+    // which is never the session's own.
+    const defaultInteractionMode = this.getSavedInteractionMode();
+    const defaultAutonomyLevel = this.getSavedAutonomyLevel();
+    if (
+      explicitInteractionMode !== undefined ||
+      initialSettings?.autonomyLevel !== undefined
+    ) {
+      this.autonomyDefaultsSnapshot = null;
+    }
     const sessionInteractionMode =
-      resolvedDecompSessionType === DecompSessionType.Orchestrator
-        ? DroidInteractionMode.Mission
-        : (initialSettings?.interactionMode ??
-          pendingSettings.interactionMode ??
-          defaultInteractionMode);
+      explicitInteractionMode ??
+      pendingAutonomy.interactionMode ??
+      defaultInteractionMode;
     // Callers (mission workers, daemon dispatchers, backend delegation) can
     // request High directly, so clamp to the managed org maximum here rather
     // than trusting the requested level.
     const sessionAutonomyLevel = applyMaxAutonomyLevel(
       initialSettings?.autonomyLevel ??
-        pendingSettings.autonomyLevel ??
+        pendingAutonomy.autonomyLevel ??
         defaultAutonomyLevel
     );
     const sessionAutonomyMode = deriveAutonomyMode(
@@ -5712,6 +7729,17 @@ export class SessionService implements SessionLike {
       DEFAULT_ALLOW_SUBAGENTS_IN_SCRIPTS;
     const sessionSystemPrompt =
       initialSettings?.systemPrompt ?? pendingSettings.systemPrompt;
+    // A saved Fusion default applies only to a top-level TUI session with no
+    // model named: other clients choose Fusion per launch, and a session that
+    // cannot use it keeps it dormant.
+    const sessionFusion =
+      initialSettings?.fusion ??
+      pendingSettings.fusion ??
+      (this.currentSessionOrigin === SessionOrigin.CliTui &&
+        !callerPickedModel &&
+        !resolvedCallingSessionId &&
+        sessionModel === FUSION_PRESET.lead.modelId &&
+        settingsService.getDefaultFusion());
 
     // A worktree this process created for this run (`droid --worktree` /
     // `droid exec --worktree`). Recording a freshly created checkout as
@@ -5739,6 +7767,7 @@ export class SessionService implements SessionLike {
 
     this.sessionSettings = {
       assistantActiveTimeMs: 0,
+      ...getNewSessionPromptSettings(),
       model: sessionModel,
       reasoningEffort: clampReasoningEffortForModel(
         sessionModel,
@@ -5795,22 +7824,17 @@ export class SessionService implements SessionLike {
       ...(initialSettings?.workstreamProfile !== undefined && {
         workstreamProfile: initialSettings.workstreamProfile,
       }),
+      ...(sessionFusion === true && { fusion: true }),
       ...(tags ? { tags } : {}),
-      // Preserve enabledToolIds from params or pending settings (set before session created)
-      ...((enabledToolIds?.length ||
-        pendingSettings.enabledToolIds?.length) && {
-        enabledToolIds: enabledToolIds ?? pendingSettings.enabledToolIds,
-      }),
-      ...((disabledToolIds?.length ||
-        pendingSettings.disabledToolIds?.length) && {
-        disabledToolIds: disabledToolIds ?? pendingSettings.disabledToolIds,
-      }),
-      ...((restrictToolIds?.length ||
-        pendingSettings.restrictToolIds?.length) && {
-        restrictToolIds: restrictToolIds ?? pendingSettings.restrictToolIds,
-      }),
+      // The lists saved at its birth, or named since.
+      enabledToolIds: this.sessionSettings.enabledToolIds,
+      disabledToolIds: this.sessionSettings.disabledToolIds,
+      restrictToolIds: this.sessionSettings.restrictToolIds,
     };
-    this.followTaggedMissionCloudSync();
+    this.captureMissionMachinesPromptBaseline();
+    getSettingsService().setMissionCloudSyncAllowed(
+      SessionService.isTaggedMissionCloudSyncAllowed(this.sessionSettings.tags)
+    );
     record(
       ...effortChanges(
         {
@@ -5824,6 +7848,18 @@ export class SessionService implements SessionLike {
     const modelFallback = this.migrateSessionModels({
       enforceProviderLock: false,
       record,
+      source:
+        initialSettings?.model !== undefined
+          ? 'explicit'
+          : pendingSettings.model !== undefined
+            ? 'pending'
+            : 'authored',
+      specSource:
+        initialSettings?.specModeModel !== undefined
+          ? 'explicit'
+          : pendingSettings.specModeModel !== undefined
+            ? 'pending'
+            : 'authored',
       // Preserve the strict setter semantics removed from SessionController:
       // an explicitly requested model may migrate to an allowed fallback,
       // but creation still fails if policy leaves no usable model.
@@ -5835,17 +7871,17 @@ export class SessionService implements SessionLike {
     // Resolve after model migration so the mode matches the model this
     // session will actually send to.
     this.resolveToolExecutionModeForActiveModel();
-    if (this.getToolExecutionMode() !== ToolExecutionMode.DirectOnly) {
-      void prewarmReplWorker({ cwd: effectiveCwd });
-    }
     // A session precreated from bounded/provisional org state pins model and
     // autonomy before hydration lands; re-clamp once policy arrives.
     this.scheduleOrgPolicyRevalidation();
-    this.syncAutomationSkillSource();
+    this.syncAutomationSkillSource(
+      SessionService.getAutomationRunId(this.sessionSettings.tags)
+    );
 
     // Inherit token usage from parent session (e.g., during compaction) or reset to zero
     if (inheritTokenUsage) {
       this.sessionTokenUsage = normalizeTokenUsage(inheritTokenUsage);
+      this.hasManagedCounts = mayHoldManagedTokenCounts(this.sessionTokenUsage);
       this.sessionSettings.tokenUsage = { ...this.sessionTokenUsage };
       logInfo('[Session] Inheriting token usage from parent session', {
         sessionId,
@@ -5859,11 +7895,9 @@ export class SessionService implements SessionLike {
       this.resetTokenUsage();
     }
     this.recomputeInclusiveTokenUsage();
-    // Inform telemetry client of the new active session
-    const runtimeScope = getAgentRuntimeScope();
-    if (runtimeScope) {
-      runtimeScope.setSessionId(sessionId);
-    } else {
+    // A scoped agent already carries the id from setActiveSession; only the
+    // process-wide telemetry client still has to learn the new active session.
+    if (!getAgentRuntimeScope()) {
       CliTelemetryClient.getInstance().setSessionId(sessionId);
     }
 
@@ -5915,6 +7949,13 @@ export class SessionService implements SessionLike {
           }),
           registration
         );
+        if (importedMessageEvents.length > 0) {
+          void getCloudSyncService().syncMessages(
+            sessionId,
+            toCloudReplayMessages(importedMessageEvents),
+            { consent: this.getCloudSyncConsent() }
+          );
+        }
       } else {
         this.registerSessionMetadata({
           ...registration,
@@ -5936,6 +7977,37 @@ export class SessionService implements SessionLike {
     }
 
     this.saveSessionSettings({ async: false, shouldSyncToCloud: true });
+    if (startCause && !getDroidRuntimeService().isAgentProcess()) {
+      // No hooks run in this process, and the session's worker would start
+      // it as a resume: this start waits for the worker's first run of its
+      // hooks, beside the transcript written above. The session that is
+      // current by now can be another one.
+      try {
+        setPendingSessionStart(
+          this.getSessionSettingsPath(sessionId, path.dirname(sessionPath)),
+          startCause.source === 'clear'
+            ? {
+                pendingSessionStartSource: 'clear',
+                pendingSessionStartPreviousSessionId:
+                  startCause.previousSessionId,
+              }
+            : startCause.source === 'startup'
+              ? { pendingSessionStartSource: 'startup' }
+              : assertNever(startCause)
+        );
+      } catch (error) {
+        logException(
+          error,
+          '[Session] Failed to save the pending session start'
+        );
+      }
+    }
+    if (skipPermissionsUnsafe !== undefined) {
+      getExecRuntimeConfig().setSkipAllConfirmations(skipPermissionsUnsafe);
+    }
+    if (runAutonomy) {
+      this.setRunAutonomy(runAutonomy);
+    }
     reportMissionV2Started({
       identity: this.getMissionV2Identity(),
       surface: resolvedSessionSource?.platform,
@@ -5945,21 +8017,12 @@ export class SessionService implements SessionLike {
     // Notify UI hooks that session settings have been initialized
     this.emitSessionSettingsChanged();
 
-    // The requested model came from the client (or persisted defaults); if
-    // the pipeline moved the session elsewhere, say so in the transcript so
-    // the user is not surprised by the model they end up talking to. The
-    // notice is informational and must never fail the create.
-    if (modelFallback) {
-      try {
-        await this.appendUserOnlySystemMessage(modelFallback.message);
-      } catch (error) {
-        logException(
-          error,
-          '[Session] Failed to post model fallback notice on session create',
-          { sessionId }
-        );
-      }
-    }
+    const modelFallbackNotice = this.postModelFallbackNotice(
+      sessionId,
+      modelFallback
+    );
+    this.createModelFallbackNotice = modelFallbackNotice;
+    if (modelFallbackNotice) onStartRow?.(modelFallbackNotice);
 
     // No notice: on the origins that would be told, a model the caller names
     // is kept, so every create-time upgrade there is of a saved default, and
@@ -5975,11 +8038,26 @@ export class SessionService implements SessionLike {
       });
     }
 
+    // A side chat sources no session environment.
+    if (!this.isCurrentSessionBtwFork && sourcesSessionEnv()) {
+      this.inheritSessionEnvAtCreation(
+        sessionId,
+        await this.visibleSessionId(parentSessionId ?? resolvedCallingSessionId)
+      );
+    }
+
     // Execute SessionStart hooks for new session
     await this.executeSessionStartHooks(
-      source,
-      parentSessionId,
-      resolvedCallingSessionId
+      {
+        sessionId,
+        source: startCause?.source ?? 'startup',
+        previousSessionId:
+          startCause?.source === 'clear'
+            ? startCause.previousSessionId
+            : parentSessionId,
+        callingSessionId: resolvedCallingSessionId,
+      },
+      onStartRow
     );
 
     // Run after the settings write above, so the SQLite row sees the session's
@@ -5993,7 +8071,7 @@ export class SessionService implements SessionLike {
       sessionId,
       sessionPath,
       sessionSummary,
-      messageCount: this.persistedMessageIds.size,
+      messageCount: this.persistedMessageSeqs.size,
     });
 
     void restartSystemInfoPrefetch().catch((err) => {
@@ -6006,12 +8084,84 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * The settings a successor of `sourceSessionId` starts from: its settings
+   * file's, with this process's own copy when the source is current, or that
+   * copy alone when the file cannot be read. The tool lists are the file's
+   * whenever it can be read, since the file is their one holder.
+   */
+  private readSuccessorSourceSettings(
+    sourceSessionId: string,
+    sourceSettingsPath: string
+  ): SessionSettings | null {
+    const held =
+      sourceSessionId === this.currentSessionId ? this.sessionSettings : null;
+    let persistedSettings: SessionSettings | undefined;
+    if (fs.existsSync(sourceSettingsPath)) {
+      try {
+        persistedSettings = ForkSourceSessionSettingsSchema.parse(
+          JSON.parse(fs.readFileSync(sourceSettingsPath, 'utf-8'))
+        );
+      } catch (error) {
+        logWarn(
+          '[Session] Failed to read source session settings during fork',
+          {
+            sessionId: sourceSessionId,
+            errorName: getErrorKind(error),
+          }
+        );
+      }
+    }
+    if (!persistedSettings) {
+      return held;
+    }
+    // The start pending for the source is not its successor's.
+    return held === null
+      ? withoutPendingStart(persistedSettings)
+      : {
+          ...held,
+          apiProviderLock: persistedSettings.apiProviderLock,
+          // The source's agent process may have taken over a key after this
+          // process loaded the source.
+          promptCacheKey: persistedSettings.promptCacheKey,
+          // The source's worker can have saved a list after this copy was
+          // loaded.
+          ...sessionToolLists(persistedSettings),
+          // The source's agent process (or an older CLI for
+          // claudeAskUserQuestions) can set these after this copy was
+          // loaded, at an older session's next user turn.
+          thinkingDisplay:
+            held.thinkingDisplay ?? persistedSettings.thinkingDisplay,
+          claudeAskUserQuestions:
+            held.claudeAskUserQuestions ??
+            persistedSettings.claudeAskUserQuestions,
+        };
+  }
+
+  /**
+   * The current session's tool lists as a successor takes them, from the
+   * same read a fork makes: a list the source names, `[]` included, stays
+   * named, and one it does not name stays unnamed.
+   */
+  public getSuccessorToolLists(): SessionToolLists {
+    const sessionId = this.currentSessionId;
+    return sessionToolLists(
+      (sessionId &&
+        this.readSuccessorSourceSettings(
+          sessionId,
+          this.getSessionSettingsPath(sessionId, this.currentSessionStorageDir)
+        )) ||
+        this.sessionSettings
+    );
+  }
+
+  /**
    * Persists a successor session without changing this process's active
    * session. The successor becomes active only after a later loadSession call.
    */
   public async createInactiveSessionWithId(
     params: CreateInactiveSessionWithIdParams
   ): Promise<string> {
+    await getDiskAdmission().assertCanStartWork(params.cwd);
     const {
       sessionId,
       parentSessionId,
@@ -6020,6 +8170,11 @@ export class SessionService implements SessionLike {
       inheritTokenUsage,
       initialSettings,
       tags,
+      enabledToolIds,
+      disabledToolIds,
+      restrictToolIds,
+      title: explicitTitle,
+      beforePersist,
     } = params;
     const effectiveCwd = cwd || getAgentWorkingDirectory();
     this.ensureProjectSessionsDirectory(effectiveCwd);
@@ -6033,13 +8188,24 @@ export class SessionService implements SessionLike {
     }
 
     const hostId = (await getHostIdentityService().getHostIdentity()).hostId;
-    const title = SessionService.generateTitle();
+    const title = explicitTitle
+      ? sanitizeSessionTitle(explicitTitle)
+      : SessionService.generateTitle();
     const organizationId =
       (await getActiveOrganizationId(getRuntimeAuthConfig())) ?? undefined;
+    const continuedSessionId = sourcesSessionEnv()
+      ? await this.visibleSessionId(parentSessionId)
+      : undefined;
+    assertMayStart('createInactiveSession');
+    beforePersist?.();
+    this.inheritSessionEnvAtCreation(sessionId, continuedSessionId);
     const sessionSummary: SessionSummaryEvent = {
       type: 'session_start',
       id: sessionId,
       title,
+      ...(explicitTitle
+        ? { isSessionTitleManuallySet: true, sessionTitleUpdatedAt: Date.now() }
+        : {}),
       owner: SessionService.getCurrentUser(),
       ...(organizationId ? { organizationId } : {}),
       ...(parentSessionId ? { parent: parentSessionId } : {}),
@@ -6047,11 +8213,11 @@ export class SessionService implements SessionLike {
       cwd: effectiveCwd,
       ...(hostId ? { hostId } : {}),
     };
-    fs.writeFileSync(
+    SessionService.writeNewTranscript(
+      sessionId,
       sessionPath,
       `${escapeJsonLineSeparators(JSON.stringify(sessionSummary))}\n`
     );
-    setSecureFilePermissionsSync(sessionPath);
 
     const settingsService = getSettingsService();
     const model = initialSettings?.model ?? settingsService.getModel();
@@ -6059,11 +8225,14 @@ export class SessionService implements SessionLike {
       model,
       initialSettings?.reasoningEffort ?? settingsService.getReasoningEffort()
     );
-    const resolvedDefaults = resolveInteractionSettingsWithLegacyFallback({
-      interactionMode: settingsService.getInteractionMode(),
-      autonomyLevel: settingsService.getAutonomyLevel(),
-      autonomyMode: settingsService.getAutonomyMode(),
-    });
+    const resolvedDefaults = resolveInteractionSettingsWithLegacyFallback(
+      {
+        interactionMode: settingsService.getInteractionMode(),
+        autonomyLevel: settingsService.getAutonomyLevel(),
+        autonomyMode: settingsService.getAutonomyMode(),
+      },
+      getManagedMaxAutonomyLevel()
+    );
     const interactionMode =
       initialSettings?.interactionMode ??
       resolvedDefaults.interactionMode ??
@@ -6079,6 +8248,7 @@ export class SessionService implements SessionLike {
     const toolExecutionModeOverride = initialSettings?.toolExecutionMode;
     const sessionSettings: SessionSettings = {
       assistantActiveTimeMs: 0,
+      ...getNewSessionPromptSettings(),
       model,
       reasoningEffort,
       interactionMode,
@@ -6114,7 +8284,9 @@ export class SessionService implements SessionLike {
         standardModelsToRestoreWhenUsageIsAvailable:
           initialSettings.standardModelsToRestoreWhenUsageIsAvailable,
       }),
+      ...(initialSettings?.fusion === true && { fusion: true }),
       ...(tags !== undefined && { tags }),
+      ...sessionToolLists({ enabledToolIds, disabledToolIds, restrictToolIds }),
       tokenUsage,
       inclusiveTokenUsage: computeSessionInclusiveTokenUsage({ tokenUsage }),
     };
@@ -6126,11 +8298,14 @@ export class SessionService implements SessionLike {
       sessionId,
       this.getSessionsDirectory(effectiveCwd)
     );
-    fs.writeFileSync(
-      settingsPath,
-      JSON.stringify(persistedSessionSettings, null, 2)
-    );
-    setSecureFilePermissionsSync(settingsPath);
+    // Renamed into place: a write cut short in place would leave settings no
+    // reader can parse, for a session whose transcript already exists.
+    writeFilesTogetherSync([
+      {
+        filePath: settingsPath,
+        content: JSON.stringify(persistedSessionSettings, null, 2),
+      },
+    ]);
 
     const createParams: SyncSessionCreateParams = {
       sessionId,
@@ -6144,7 +8319,7 @@ export class SessionService implements SessionLike {
     };
     const registration: SessionMetadataRegistration = {
       sessionId,
-      title: null,
+      title: explicitTitle ? title : null,
       organizationId,
       machineConnectionType: MachineConnectionType.TUI,
       parentSessionId,
@@ -6252,18 +8427,6 @@ export class SessionService implements SessionLike {
     const metricsLabels = source ? { source } : {};
     Metrics.addToCounter(Metric.SESSION_FORK_COUNT, 1, metricsLabels);
 
-    // The `beforeMessage` and `throughTurn` cutoffs are applied while reading
-    // (stop copying at the cut); `lastCompletedTurn` and `lastSettledPoint`
-    // trim the copied tail afterward. Derive the read-loop targets once here so
-    // the loop stays boundary-agnostic.
-    const targetMessageId =
-      copyBoundary.kind === 'beforeMessage' ? copyBoundary.messageId : null;
-    const turnMessageId =
-      copyBoundary.kind === 'throughTurn' ? copyBoundary.messageId : null;
-    let foundTurnMessage = false;
-    let stoppedAtNextTurn = false;
-    let invalidForkTargetReason: string | null = null;
-
     // Find the source session file
     const sourceSessionPath = this.findSessionFile({
       sessionId: sourceSessionId,
@@ -6275,303 +8438,202 @@ export class SessionService implements SessionLike {
     }
 
     const newSessionId = generateUUID();
-    let cwd: string | undefined;
-    let newSessionPath: string | undefined;
 
     logInfo('[Session] Forking session', {
       sessionId: newSessionId,
     });
 
-    const sourceSettingsPath = path.join(
-      path.dirname(sourceSessionPath),
-      `${sourceSessionId}.settings.json`
+    const sourceSessionSettings = this.readSuccessorSourceSettings(
+      sourceSessionId,
+      path.join(
+        path.dirname(sourceSessionPath),
+        `${sourceSessionId}.settings.json`
+      )
     );
-    let sourceSessionSettings: SessionSettings | null =
-      sourceSessionId === this.currentSessionId ? this.sessionSettings : null;
-    let persistedSettings: SessionSettings | undefined;
-    if (fs.existsSync(sourceSettingsPath)) {
-      try {
-        persistedSettings = ForkSourceSessionSettingsSchema.parse(
-          JSON.parse(fs.readFileSync(sourceSettingsPath, 'utf-8'))
-        );
-      } catch (error) {
-        logWarn(
-          '[Session] Failed to read source session settings during fork',
-          {
-            sessionId: sourceSessionId,
-            errorName: getErrorKind(error),
-          }
-        );
-      }
-    }
-    if (persistedSettings) {
-      sourceSessionSettings =
-        sourceSessionSettings === null
-          ? persistedSettings
-          : {
-              ...sourceSessionSettings,
-              apiProviderLock: persistedSettings.apiProviderLock,
-            };
-    }
     const sourceTags: SessionTag[] | undefined = sourceSessionSettings?.tags;
     let forkedMissionTagMetadata = getMissionSessionTagMetadata(sourceTags);
 
-    // Read source session line by line and copy events up to target message
+    const targetHookContextIds =
+      copyBoundary.kind === 'beforeMessage'
+        ? hookContextMessageIds(copyBoundary.messageId)
+        : [];
+    // Read the source and copy events up to the boundary.
     const fileStream = fs.createReadStream(sourceSessionPath);
-
-    const eventsToWrite: string[] = [];
-    // Collected while copying so the clean-boundary trim and last-message
-    // lookup below don't re-parse the copied lines.
-    const copiedMessages: ForkCopiedMessage[] = [];
-    const copiedMessageIds = new Set<string>();
-    const copiedTurnCompletions: ForkCopiedTurnCompletion[] = [];
-    let foundTargetMessage = false;
-    let isFirstLine = true;
-
+    let transcript: ForkTranscript;
     try {
-      for await (const line of readLfDelimitedLines(fileStream)) {
-        if (!line.trim()) continue;
-
-        try {
-          const event: DroidSessionEvent = JSON.parse(line);
-
-          // Handle first line (session summary)
-          if (isFirstLine) {
-            isFirstLine = false;
-            if (event.type === 'session_start') {
-              const summaryEvent = event as SessionSummaryEvent;
-              const orgVisibility = await resolveActiveOrgVisibility(
-                getRuntimeAuthConfig()
-              );
-              if (
-                !isSessionVisibleForActiveOrg({
-                  sessionOrganizationId: summaryEvent.organizationId,
-                  activeOrganizationId: orgVisibility.activeOrganizationId,
-                  additionalOrganizationIds:
-                    orgVisibility.additionalOrganizationIds,
-                  airgapEnabled: orgVisibility.airgapEnabled,
-                })
-              ) {
-                throw new SessionNotFoundError({
-                  sessionId: sourceSessionId,
-                });
-              }
-              const effectiveSourceCwd =
-                options?.cwdOverride ??
-                summaryEvent.lastCwd ??
-                summaryEvent.cwd ??
-                this.currentSessionCwd ??
-                getAgentWorkingDirectory();
-              cwd = effectiveSourceCwd;
-              if (options?.useBtwDirectory) {
-                this.ensureBtwSessionsDirectory();
-                newSessionPath = path.join(
-                  this.getBtwSessionsDirectory(),
-                  `${newSessionId}.jsonl`
-                );
-              } else {
-                this.ensureProjectSessionsDirectory(cwd);
-                newSessionPath = this.getSessionMessagesPath(
-                  newSessionId,
-                  this.getSessionsDirectory(cwd)
-                );
-              }
-              if (fs.existsSync(newSessionPath)) {
-                Metrics.addToCounter(
-                  Metric.SESSION_FORK_FAILURE_COUNT,
-                  1,
-                  metricsLabels
-                );
-                throw new MetaError('New session ID already exists', {
-                  newSessionId,
-                });
-              }
-              const summaryMissionId =
-                summaryEvent.decompSessionType ===
-                DecompSessionType.Orchestrator
-                  ? (summaryEvent.decompMissionId ?? sourceSessionId)
-                  : summaryEvent.decompMissionId;
-              const summaryMissionTagMetadata =
-                summaryEvent.decompSessionType && summaryMissionId
-                  ? {
-                      role: summaryEvent.decompSessionType,
-                      missionId: summaryMissionId,
-                    }
-                  : null;
-              const sourceMissionTagMetadata =
-                forkedMissionTagMetadata ?? summaryMissionTagMetadata;
-              forkedMissionTagMetadata = sourceMissionTagMetadata;
-              const summaryBase = {
-                ...summaryEvent,
-                cwd: effectiveSourceCwd,
-              };
-              const hostId =
-                summaryEvent.hostId ??
-                (await getHostIdentityService().getHostIdentity()).hostId;
-              delete summaryBase.decompSessionType;
-              delete summaryBase.decompMissionId;
-              delete summaryBase.lastCwd;
-              delete (
-                summaryBase as SessionSummaryEvent & { sessionTitle?: unknown }
-              ).sessionTitle;
-
-              // Update session metadata for the fork
-              const newSummaryEvent: SessionSummaryEvent = {
-                ...summaryBase,
-                id: newSessionId,
-                title: newTitle,
-                isSessionTitleManuallySet: options?.isTitleManuallySet === true,
-                sessionTitleAutoStage: undefined,
-                parent: parentSessionId || summaryEvent.parent,
-                // Propagate callingSessionId only for btw forks so the
-                // daemon registry can link them back to their parent
-                // (used by restoreEntries). Regular /fork sessions should
-                // appear as top-level entries in the sidebar.
-                callingSessionId: options?.useBtwDirectory
-                  ? parentSessionId || summaryEvent.callingSessionId
-                  : summaryEvent.callingSessionId,
-                hostId,
-              };
-              eventsToWrite.push(JSON.stringify(newSummaryEvent));
-              continue;
-            } else {
-              throw new MetaError(
-                'Invalid session file: first line is not session_start event'
-              );
-            }
-          }
-
-          if (turnMessageId !== null && event.type === 'message') {
-            if (foundTurnMessage && startsForkTurn(event.message)) {
-              stoppedAtNextTurn = true;
-              break;
-            }
-            if (event.id === turnMessageId) foundTurnMessage = true;
-          }
-
-          // Check if this is the target message (only if targetMessageId is specified)
-          if (
-            targetMessageId !== null &&
-            event.type === 'message' &&
-            event.id === targetMessageId
-          ) {
-            const isSideband = isForkSidebandMessage(event.message);
-            if (isSideband) {
-              foundTargetMessage = true;
-              invalidForkTargetReason =
-                'Cannot fork before a transcript-only message';
-              break;
-            }
-            foundTargetMessage = true;
-            break; // Stop copying at this message
-          }
-
-          // Copy all events before the target message (or all events if targetMessageId is null)
-          // This includes:
-          // - message events (user, assistant, tool messages)
-          // - compaction_state events (conversation summaries)
-          // - todo_state events (pinned todos)
-          if (event.type === 'message') {
-            const isSideband = isForkSidebandMessage(event.message);
-            copiedMessages.push({
-              index: eventsToWrite.length,
-              id: event.id,
-              role: event.message.role,
-              isSideband,
-              awaitingToolResult: assistantMessageAwaitsToolResult(
-                event.message
-              ),
-              ...getForkToolIds(event.message),
-            });
-            copiedMessageIds.add(event.id);
-          } else if (event.type === 'agent_turn_outcome') {
-            copiedTurnCompletions.push({
-              index: eventsToWrite.length,
-              turnId: event.turnId,
-            });
-          }
-          eventsToWrite.push(line);
-        } catch (parseError) {
-          if (parseError instanceof SessionNotFoundError) {
-            throw parseError;
-          }
-          logWarn('[Session] Skipping malformed line during fork', {
-            error: parseError,
-          });
-          continue;
+      transcript = await readForkTranscriptEvents(
+        readLfDelimitedLines(fileStream),
+        copyBoundary,
+        {
+          // Hook context rows belong to the prompt they preceded; a fork
+          // before that prompt leaves them behind with it.
+          ownedByTarget: (row) => isPromptOwnedRow(row, targetHookContextIds),
+          // Context and hook context rows, and the SessionStart context a
+          // compaction saved before the prompt, were model input of the
+          // prompt's request, so a fork during that request keeps them as
+          // its prefix.
+          sentAheadOfPrompt: (row) =>
+            isPromptContextRow(row) ||
+            isHookContextRow(row) ||
+            isCompactionContextRow(row),
         }
-      }
+      );
     } finally {
       fileStream.destroy();
     }
-
-    // Only check for target message if one was specified
-    if (invalidForkTargetReason) {
-      Metrics.addToCounter(Metric.SESSION_FORK_FAILURE_COUNT, 1, metricsLabels);
-      throw new MetaError(invalidForkTargetReason);
-    }
-    if (
-      (targetMessageId !== null && !foundTargetMessage) ||
-      (turnMessageId !== null && !foundTurnMessage)
-    ) {
-      Metrics.addToCounter(Metric.SESSION_FORK_FAILURE_COUNT, 1, metricsLabels);
-      throw new MetaError('Target message not found in source session');
-    }
-
-    if (!newSessionPath) {
+    const { lastMessageId: lastMsgId } = transcript;
+    // A doc request asks the source's human, so the fork starts with none.
+    const forkedEvents = transcript.events.filter(
+      (line) => !isAttentionRequestLine(line)
+    );
+    const sourceHeader = SessionSummaryEventSchema.safeParse(
+      forkedEvents[0] === undefined ? undefined : JSON.parse(forkedEvents[0])
+    );
+    if (!sourceHeader.success) {
       Metrics.addToCounter(Metric.SESSION_FORK_FAILURE_COUNT, 1, metricsLabels);
       throw new MetaError(
         'Invalid session file: first line is not session_start event'
       );
     }
-
-    // Apply the copy boundary (for /btw, trim the tail to the last settled
-    // tool round).
-    // Extracted into a pure helper so the index-aligned tail trim can be
-    // unit-tested in isolation, leaving forkSession on I/O and orchestration.
-    const { events: forkedEvents, lastMessageId: lastMsgId } =
-      computeForkedTranscript({
-        events: eventsToWrite,
-        messages: copiedMessages,
-        copiedMessageIds,
-        turnCompletions: copiedTurnCompletions,
-        // With no later prompt, the copied turn can still be in flight.
-        boundary:
-          copyBoundary.kind === 'throughTurn' && !stoppedAtNextTurn
-            ? { kind: 'lastSettledPoint' }
-            : copyBoundary,
-      });
-
-    const forkSummary: SessionSummaryEvent = JSON.parse(forkedEvents[0]);
-    forkSummary.forkedAtMessageId = lastMsgId;
-    forkedEvents[0] = JSON.stringify(forkSummary);
-
-    // Write all events to the new session file. Its message rows are an
-    // unchanged prefix of the source's, so stamped rows keep the source's seq
-    // order and never repeat an id; the desktop optimistic read
-    // (apps/desktop/src/main/readSessionFile.ts) depends on that, and later
-    // rows go through appendMessageEventToTranscriptSync.
-    const newSessionContent = `${forkedEvents.map(escapeJsonLineSeparators).join('\n')}\n`;
-    fs.writeFileSync(newSessionPath, newSessionContent);
-    setSecureFilePermissionsSync(newSessionPath);
-
-    Metrics.addToCounter(Metric.SESSION_FORK_SUCCESS_COUNT, 1, metricsLabels);
-    Metrics.recordHistogram(
-      Metric.SESSION_FORK_LATENCY,
-      (Date.now() - forkStartTime) / 1000,
-      metricsLabels
+    const summaryEvent = sourceHeader.data;
+    const orgVisibility = await resolveActiveOrgVisibility(
+      getRuntimeAuthConfig()
     );
+    if (
+      !isSessionVisibleForActiveOrg({
+        sessionOrganizationId: summaryEvent.organizationId,
+        activeOrganizationId: orgVisibility.activeOrganizationId,
+        additionalOrganizationIds: orgVisibility.additionalOrganizationIds,
+        airgapEnabled: orgVisibility.airgapEnabled,
+      })
+    ) {
+      throw new SessionNotFoundError({ sessionId: sourceSessionId });
+    }
+    const effectiveSourceCwd =
+      options?.cwdOverride ??
+      summaryEvent.lastCwd ??
+      summaryEvent.cwd ??
+      this.currentSessionCwd ??
+      getAgentWorkingDirectory();
+    const cwd = effectiveSourceCwd;
+    await getDiskAdmission().assertCanStartWork(cwd);
+    let newSessionPath: string;
+    if (options?.useBtwDirectory) {
+      this.ensureBtwSessionsDirectory();
+      newSessionPath = path.join(
+        this.getBtwSessionsDirectory(),
+        `${newSessionId}.jsonl`
+      );
+    } else {
+      this.ensureProjectSessionsDirectory(cwd);
+      newSessionPath = this.getSessionMessagesPath(
+        newSessionId,
+        this.getSessionsDirectory(cwd)
+      );
+    }
+    const summaryMissionId =
+      summaryEvent.decompSessionType === DecompSessionType.Orchestrator
+        ? (summaryEvent.decompMissionId ?? sourceSessionId)
+        : summaryEvent.decompMissionId;
+    const summaryMissionTagMetadata =
+      summaryEvent.decompSessionType && summaryMissionId
+        ? { role: summaryEvent.decompSessionType, missionId: summaryMissionId }
+        : null;
+    forkedMissionTagMetadata =
+      forkedMissionTagMetadata ?? summaryMissionTagMetadata;
+    const summaryBase = { ...summaryEvent, cwd: effectiveSourceCwd };
+    const hostId =
+      summaryEvent.hostId ??
+      (await getHostIdentityService().getHostIdentity()).hostId;
+    delete summaryBase.decompSessionType;
+    delete summaryBase.decompMissionId;
+    delete summaryBase.lastCwd;
+
+    if (transcript.invalidTarget !== undefined) {
+      Metrics.addToCounter(Metric.SESSION_FORK_FAILURE_COUNT, 1, metricsLabels);
+      throw new MetaError(
+        transcript.invalidTarget === 'sideband'
+          ? 'Cannot fork before a transcript-only message'
+          : 'Target message not found in source session'
+      );
+    }
+
+    // A fork of a Task child is not that Task's child, so it names neither the
+    // Task's parent nor the Task's tool call as its caller.
+    const isTaskChildSource = hasTaskSubagentSessionTag(sourceTags);
+    const forkSummary: SessionSummaryEvent = {
+      ...summaryBase,
+      id: newSessionId,
+      title: newTitle,
+      isSessionTitleManuallySet: options?.isTitleManuallySet === true,
+      sessionTitleUpdatedAt:
+        options?.isTitleManuallySet === true ? Date.now() : undefined,
+      sessionTitleAutoStage: undefined,
+      // A fork keeps its source's title verbatim, even one that equals the
+      // first message, so loading it must not retry an LLM title.
+      isSessionTitleLoadRetryDisabled: true,
+      parent: parentSessionId || summaryEvent.parent,
+      // Propagate callingSessionId only for btw forks so the daemon registry
+      // can link them back to their parent (used by restoreEntries). Regular
+      // /fork sessions should appear as top-level entries in the sidebar.
+      callingSessionId: options?.useBtwDirectory
+        ? parentSessionId || summaryEvent.callingSessionId
+        : isTaskChildSource
+          ? undefined
+          : summaryEvent.callingSessionId,
+      callingToolUseId: isTaskChildSource
+        ? undefined
+        : summaryEvent.callingToolUseId,
+      hostId,
+      forkedAtMessageId: lastMsgId,
+    };
+    forkedEvents[0] = JSON.stringify(forkSummary);
+    // Reactions follow their message, so a copied message also carries the
+    // reactions people made on the source after the cut.
+    const forkReactions = getForkMessageReactionChanges({
+      forkedLines: forkedEvents,
+      sourceReactions: (await readMessageReactions(sourceSessionPath)) ?? [],
+    });
+    const forkReactionTimestamp = new Date().toISOString();
+    for (const change of forkReactions.changes) {
+      forkedEvents.push(
+        JSON.stringify({
+          type: 'message_reaction',
+          id: generateUUID(),
+          timestamp: forkReactionTimestamp,
+          ...change,
+        } satisfies MessageReactionEvent)
+      );
+    }
 
     // Compute the merged settings for the new fork (preserving source model,
-    // reasoning effort, etc. and adding any extra tags).
+    // reasoning effort, etc. and adding any extra tags). A fork is an
+    // independent session under the user's control, so it does not keep
+    // working for the automation run that spawned its source, nor is it a
+    // run itself when its source was one: with the marker or the run tag,
+    // its memory edits would be attributed to that run and win over the
+    // user's own, and the file-write guard would refuse its direct memory
+    // writes. The run tag is dropped rather than retyped: the other tag
+    // types name the setup and Improve sessions, which a fork is not. The
+    // user started the fork, not a top-level session, so the started-by
+    // marker stays on the source only.
     const inheritableSourceTags = sourceTags?.filter(
-      (tag) => tag.name !== SESSION_TAG_REWIND
+      (tag) =>
+        tag.name !== SESSION_TAG_REWIND &&
+        tag.name !== SESSION_TAG_STARTED_BY_TOP_LEVEL &&
+        tag.name !== SESSION_TAG_AUTOMATION_RUN_CONTEXT &&
+        !(
+          tag.name === SESSION_TAG_AUTOMATION &&
+          getAutomationSessionInfo([tag])?.type === 'run'
+        )
     );
     const baseTags = forkedMissionTagMetadata
       ? upsertMissionSessionTag(inheritableSourceTags, forkedMissionTagMetadata)
       : inheritableSourceTags;
     const extraTags = options?.extraTags ?? [];
-    const mergedTags =
+    // No fork is a Task child, whether it would inherit a Task-child tag or
+    // be asked for one: its new id has no Task invocation behind it.
+    const combinedTags = (
       extraTags.length === 0
         ? baseTags
         : [
@@ -6579,11 +8641,21 @@ export class SessionService implements SessionLike {
             ...extraTags.filter(
               (tag) => !(baseTags ?? []).some((t) => t.name === tag.name)
             ),
-          ];
+          ]
+    )?.filter((tag) => !hasTaskSubagentSessionTag([tag]));
+    // Every /btw fork, whichever client created it, runs under the read-only
+    // permission policy until it is promoted (which clears both tags).
+    const mergedTags =
+      combinedTags &&
+      hasBtwForkSessionTag(combinedTags) &&
+      !combinedTags.some((tag) => tag.name === SESSION_TAG_READ_ONLY)
+        ? [...combinedTags, { name: SESSION_TAG_READ_ONLY }]
+        : combinedTags;
     // A fork is a new session, so it gets the same automatic legacy-model
     // upgrade as one created from scratch, including keeping a model a
     // programmatic caller names as an override; the source session keeps its
-    // models.
+    // models. A /btw side chat is the exception: it must run the parent's
+    // exact model to reuse the parent's prompt cache.
     const forkReadiness = getSettingsService().getModelPreferenceReadiness();
     const sourceModelSettings = resolveForkModelSettings(
       sourceSessionSettings,
@@ -6595,20 +8667,23 @@ export class SessionService implements SessionLike {
       origin: forkSessionOrigin,
       isChildSession: Boolean(forkSummary.callingSessionId),
       isMissionWorker: false,
+      isFusionWorker: false,
     });
-    const forkLegacyModelUpgrades = await this.resolveLegacyModelUpgrades({
-      sessionDefaultSettings: {
-        ...sourceModelSettings,
-        ...(keepPickedForkLegacyModels &&
-        options?.modelOverrides?.model !== undefined
-          ? { model: undefined }
-          : {}),
-        ...(keepPickedForkLegacyModels &&
-        options?.modelOverrides?.specModeModel !== undefined
-          ? { specModeModel: undefined }
-          : {}),
-      },
-    });
+    const forkLegacyModelUpgrades = hasBtwForkSessionTag(mergedTags)
+      ? []
+      : await this.resolveLegacyModelUpgrades({
+          sessionDefaultSettings: {
+            ...sourceModelSettings,
+            ...(keepPickedForkLegacyModels &&
+            options?.modelOverrides?.model !== undefined
+              ? { model: undefined }
+              : {}),
+            ...(keepPickedForkLegacyModels &&
+            options?.modelOverrides?.specModeModel !== undefined
+              ? { specModeModel: undefined }
+              : {}),
+          },
+        });
     reportLegacyModelUpgrades({
       upgrades: forkLegacyModelUpgrades,
       phase: LegacyModelUpgradePhase.Fork,
@@ -6617,15 +8692,11 @@ export class SessionService implements SessionLike {
         (forkSummary.callingSessionId ? 'child' : 'unattributed'),
     });
     // A fork that continues its source's conversation shares the source's
-    // key, so its first request reads the history the source cached. The
-    // settings file wins because the source's agent process may have taken
-    // over a key after this process loaded the source.
+    // key, so its first request reads the history the source cached.
     const forkPromptCacheKey: SessionSettings['promptCacheKey'] =
       options?.keepPromptCacheKey
         ? {
-            key:
-              (persistedSettings ?? sourceSessionSettings)?.promptCacheKey
-                ?.key ?? sourceSessionId,
+            key: sourceSessionSettings?.promptCacheKey?.key ?? sourceSessionId,
             source: 'fork',
           }
         : undefined;
@@ -6640,8 +8711,16 @@ export class SessionService implements SessionLike {
         : {}),
       assistantActiveTimeMs: 0,
       tokenUsage: undefined,
+      inclusiveTokenUsage: undefined,
+      childInclusiveTokenUsageBySessionId: undefined,
+      lastCallTokenUsage: undefined,
       archivedAt: undefined,
       tags: mergedTags,
+      // Older CLIs pin task tools to a saved value; a fork carries none.
+      workstreamTasks: undefined,
+      // A /fork of a root session is itself a root session, so a copied
+      // selection would make it a Fusion session the user never chose.
+      fusion: undefined,
       // Other forks start their own key.
       promptCacheKey: forkPromptCacheKey,
       standardModelsToRestoreWhenUsageIsAvailable:
@@ -6649,7 +8728,59 @@ export class SessionService implements SessionLike {
           sourceSessionSettings?.standardModelsToRestoreWhenUsageIsAvailable,
           options?.modelOverrides
         ),
+      btwSource: hasBtwForkSessionTag(mergedTags)
+        ? this.captureBtwSource(
+            sourceSessionId,
+            sourceSessionSettings,
+            transcript.trimmedEvents ?? []
+          )
+        : undefined,
     };
+
+    const interrupted = transcript.openScriptCallIds
+      ? interruptedScriptCallResults(
+          parseCopiedMessageEvents(forkedEvents),
+          transcript.openScriptCallIds
+        )
+      : [];
+    forkedEvents.push(...interrupted.map((event) => JSON.stringify(event)));
+    // The fork point stays the last source message; the fork's own history
+    // continues from its last row.
+    const forkTailId = interrupted.at(-1)?.id ?? lastMsgId;
+    // Its message rows are an unchanged prefix of the source's, then the
+    // interrupted results stamped past them, so stamped rows keep the
+    // source's seq order and never repeat an id; the desktop
+    // optimistic read (apps/desktop/src/main/readSessionFile.ts) depends on
+    // that, and later rows go through appendMessageEventToTranscriptSync.
+    const newSessionContent = `${forkedEvents.map(escapeJsonLineSeparators).join('\n')}\n`;
+    assertMayStart('forkSession');
+    // The fork continues its source, found visible above. A side chat
+    // sources no session environment.
+    if (!hasBtwForkSessionTag(mergedTags)) {
+      this.inheritSessionEnvAtCreation(newSessionId, sourceSessionId);
+    }
+    // The fork's settings carry its permissions, such as its tool lists and
+    // a side chat's read-only tags, and no later save writes a list the file
+    // lacks. Both files land together or neither does, so no fork exists
+    // without its settings or with a partial transcript.
+    writeFilesTogetherSync([
+      {
+        filePath: this.getSessionSettingsPath(
+          newSessionId,
+          path.dirname(newSessionPath)
+        ),
+        content: JSON.stringify(forkedSessionSettings, null, 2),
+      },
+      { filePath: newSessionPath, content: newSessionContent },
+    ]);
+
+    Metrics.addToCounter(Metric.SESSION_FORK_SUCCESS_COUNT, 1, metricsLabels);
+    Metrics.recordHistogram(
+      Metric.SESSION_FORK_LATENCY,
+      (Date.now() - forkStartTime) / 1000,
+      metricsLabels
+    );
+
     logInfo('[Session] Session forked successfully', {
       sessionId: newSessionId,
       baseSessionId: sourceSessionId,
@@ -6718,23 +8849,28 @@ export class SessionService implements SessionLike {
       // CloudSyncService queues them behind /api/sessions/create; it records
       // the create promise synchronously, so nothing may be awaited in between.
       const forkCreateSent = cloudSyncService.syncSessionCreate(
-        {
-          ...forkCreateParams,
-          title: sanitizeSessionTitle(forkSummary.title),
-        },
+        forkCreateParams,
         { consent: forkCloudSyncConsent }
       );
       if (!options?.useBtwDirectory) {
         this.registerIfContentRefused(forkCreateSent, forkRegistration);
       }
 
-      const forkedMessageEvents = forkedEvents.flatMap((forkedEventLine) => {
-        const { event } = parseSessionJsonlLine(forkedEventLine);
-        return event?.type === 'message' ? [event] : [];
-      });
       void cloudSyncService.syncMessages(
         newSessionId,
-        toCloudReplayMessages(forkedMessageEvents),
+        toCloudReplayMessages(parseCopiedMessageEvents(forkedEvents)),
+        { consent: forkCloudSyncConsent }
+      );
+      if (forkReactions.reactions.length > 0) {
+        void cloudSyncService.syncMessageReactions(
+          newSessionId,
+          forkReactions.reactions,
+          { consent: forkCloudSyncConsent }
+        );
+      }
+      void cloudSyncService.syncSessionSettings(
+        newSessionId,
+        forkedSessionSettings,
         { consent: forkCloudSyncConsent }
       );
     } else if (!options?.skipRemoteCreation && !options?.useBtwDirectory) {
@@ -6745,53 +8881,18 @@ export class SessionService implements SessionLike {
     }
 
     if (options?.preserveCurrentSession) {
-      // Write the fork's settings file directly without mutating any
-      // SessionService state — the main session must stay current.
-      const forkSettingsPath = options.useBtwDirectory
-        ? path.join(
-            this.getBtwSessionsDirectory(),
-            `${newSessionId}.settings.json`
-          )
-        : this.getSessionSettingsPath(
-            newSessionId,
-            this.getSessionsDirectory(cwd)
-          );
-      try {
-        fs.writeFileSync(
-          forkSettingsPath,
-          JSON.stringify(forkedSessionSettings, null, 2)
-        );
-        setSecureFilePermissionsSync(forkSettingsPath);
-      } catch (err) {
-        logError(
-          '[Session] Failed to write fork settings (preserveCurrentSession)',
-          {
-            error: err instanceof Error ? err.message : String(err),
-          }
-        );
-      }
-      if (shouldSyncForkToCloud) {
-        void getCloudSyncService().syncSessionSettings(
-          newSessionId,
-          forkedSessionSettings,
-          { consent: forkCloudSyncConsent }
-        );
-      }
-
       // Update the session index so the next listing immediately knows about
       // this fork (including isBtwFork from the settings tags).
-      if (newSessionPath) {
-        this.sessionDiscoveryIndex.noteSessionMutation({
-          sessionId: newSessionId,
-          sessionPath: newSessionPath,
-          sessionSummary: forkSummary,
-          messageCount: Math.max(forkedEvents.length - 1, 0),
-        });
-        this.sessionDiscoveryIndex.noteSessionSettingsMutation({
-          sessionId: newSessionId,
-          sessionPath: newSessionPath,
-        });
-      }
+      this.sessionDiscoveryIndex.noteSessionMutation({
+        sessionId: newSessionId,
+        sessionPath: newSessionPath,
+        sessionSummary: forkSummary,
+        messageCount: Math.max(forkedEvents.length - 1, 0),
+      });
+      this.sessionDiscoveryIndex.noteSessionSettingsMutation({
+        sessionId: newSessionId,
+        sessionPath: newSessionPath,
+      });
 
       await this.postForkLegacyModelUpgradeNotices({
         sessionId: newSessionId,
@@ -6803,8 +8904,26 @@ export class SessionService implements SessionLike {
         isDelegated: forkSessionSource !== undefined,
         syncToCloud: shouldSyncForkToCloud,
         cloudSyncConsent: forkCloudSyncConsent,
-        parentId: lastMsgId ?? undefined,
+        parentId: forkTailId ?? undefined,
       });
+      if (
+        hasBtwForkSessionTag(mergedTags) &&
+        sourceSessionId === this.currentSessionId
+      ) {
+        // A client that keeps a side chat's forks until the user closes it
+        // names the side chat in the tag; the TUI deletes its fork after
+        // every answer.
+        const keptUntilClosed =
+          mergedTags?.find((tag) => tag.name === SESSION_TAG_BTW_FORK)
+            ?.metadata?.[BTW_FORK_SIDE_CHAT_ID_METADATA_KEY] !== undefined;
+        notePromptCacheSideChatActivity(sourceSessionId, {
+          contextTokens:
+            this.lastCallTokenUsage.inputTokens +
+            this.lastCallTokenUsage.cacheReadTokens,
+          forkSessionId: newSessionId,
+          ...(keptUntilClosed && { sideChatFile: newSessionPath }),
+        });
+      }
       return newSessionId;
     }
 
@@ -6818,16 +8937,12 @@ export class SessionService implements SessionLike {
       title: newTitle,
       historyTruncatedAtCompaction: false,
     });
-    this.lastMessageId = lastMsgId;
-    this.persistedMessageIds = new Set(
-      forkedEvents.flatMap((line) => {
-        try {
-          const event = JSON.parse(line) as DroidSessionEvent;
-          return event.type === 'message' ? [event.id] : [];
-        } catch {
-          return [];
-        }
-      })
+    this.lastMessageId = forkTailId;
+    this.persistedMessageSeqs = new Map(
+      parseCopiedMessageEvents(forkedEvents).map((event) => [
+        event.id,
+        event.seq,
+      ])
     );
     this.activeUserMessageSource = undefined;
     this.onboardingTurn = undefined;
@@ -6841,18 +8956,13 @@ export class SessionService implements SessionLike {
     this.autonomyDefaultsSnapshot = null;
     this.sessionSettings = forkedSessionSettings;
     this.sessionTokenUsage = createEmptyTokenUsage();
+    this.hasManagedCounts = false;
     this.lastCallTokenUsage = createEmptyLastCallTokenUsage();
-    delete this.sessionSettings.tokenUsage;
-    delete this.sessionSettings.inclusiveTokenUsage;
-    delete this.sessionSettings.childInclusiveTokenUsageBySessionId;
-    delete this.sessionSettings.lastCallTokenUsage;
+    this.withheldLastCallContextTokens = undefined;
     this.refreshProviderRouting({ refreshRouting: true });
-    this.syncAutomationSkillSource();
-
-    this.saveSessionSettings({
-      async: false,
-      shouldSyncToCloud: !options?.skipRemoteCreation,
-    });
+    this.syncAutomationSkillSource(
+      SessionService.getAutomationRunId(this.sessionSettings.tags)
+    );
 
     await this.postForkLegacyModelUpgradeNotices({
       sessionId: newSessionId,
@@ -6899,7 +9009,7 @@ export class SessionService implements SessionLike {
     isDelegated: boolean;
     syncToCloud: boolean;
     cloudSyncConsent: CloudSyncConsent;
-    /** Last copied message, for a fork that is not the current session. */
+    /** The fork's last message, for a fork that is not the current session. */
     parentId?: string;
   }): Promise<void> {
     if (
@@ -6917,6 +9027,7 @@ export class SessionService implements SessionLike {
           {
             id,
             role: MessageRole.System,
+            ...systemNoticeMarker(MessageVisibility.UserOnly),
             content: [
               {
                 type: MessageContentBlockType.Text,
@@ -6999,6 +9110,51 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * Provider a lock would record for `modelId`, or undefined when that says
+   * nothing about the history: Auto Model, whose pick can change with every
+   * message, and an unknown id, which resolves to the default model's config.
+   */
+  private getLockProviderForModel(modelId: string): ModelProvider | undefined {
+    if (isRouterModel(modelId)) return undefined;
+    const config = getTuiModelConfig(modelId);
+    return config.isUnknownFallback ? undefined : config.modelProvider;
+  }
+
+  /**
+   * Moves an existing provider lock along with a change from `fromModelId`
+   * to `toModelId`. A lock left on the previous provider makes the next
+   * load, and every fork, serialize history the live session sends as-is.
+   *
+   * The lock moves when the change serialized the history, or a summary
+   * already covered it. A change that kept the history moves it only from
+   * `fromModelId`'s provider to a model with the same wire format (Droid
+   * Core and a custom chat-completions model); across wire formats the lock
+   * stays, so the next load or fork still serializes that history.
+   */
+  public syncLockedModelProvider({
+    fromModelId,
+    toModelId,
+    historySerialized,
+  }: {
+    fromModelId: string;
+    toModelId: string;
+    historySerialized: boolean;
+  }): void {
+    const lock = this.sessionSettings.providerLock;
+    if (!lock || this.isViewingRemoteSession()) return;
+    const provider = this.getLockProviderForModel(toModelId);
+    if (provider === undefined || provider === lock) return;
+    if (
+      !historySerialized &&
+      (this.getLockProviderForModel(fromModelId) !== lock ||
+        predictModelSwitchEffects(fromModelId, toModelId).requiresCompaction)
+    ) {
+      return;
+    }
+    this.updateLockedModelProvider(provider);
+  }
+
+  /**
    * Latch that the current session surfaced a Factory-displayable
    * credit/usage-limit 402. The limit is re-checked live on every request,
    * so a later successful turn should clear this and post a recovery note.
@@ -7046,19 +9202,14 @@ export class SessionService implements SessionLike {
    * than throw the session away — the user can still switch via the model
    * picker before sending a message.
    */
-  private async migrateSessionModelsOnLoad(
-    messages: FactoryDroidMessage[],
+  private migrateSessionModelsOnLoad(
     record: (fact: SettingsProvenanceFact) => void
-  ): Promise<void> {
-    const fallback = this.migrateSessionModels({
+  ): SlotModelFallback | undefined {
+    return this.migrateSessionModels({
       enforceProviderLock: true,
       record,
+      source: 'resumed',
     });
-    if (fallback)
-      await this.appendUserOnlySystemMessageIfNotLast(
-        fallback.message,
-        messages
-      );
   }
 
   /**
@@ -7106,8 +9257,11 @@ export class SessionService implements SessionLike {
     enforceProviderLock: boolean;
     requireAllowedInitialModels?: Partial<Record<ModelSlotLabel, boolean>>;
     record: (fact: SettingsProvenanceFact) => void;
-  }): AppliedModelFallback | undefined {
-    const specSlotIsActive = this.isSpecMode() && this.hasSpecModeModel();
+    source: string;
+    specSource?: string;
+  }): SlotModelFallback | undefined {
+    const slot = this.getActiveModelSlot();
+    const specSlotIsActive = slot === 'specModeModel';
 
     // setModel re-clamps reasoningEffort against the new model when no
     // explicit effort is passed, so the session lands on a valid effort
@@ -7115,6 +9269,7 @@ export class SessionService implements SessionLike {
     const mainFallback = this.migrateSessionModelSlot({
       label: 'model',
       record: options.record,
+      source: options.source,
       get: () => this.sessionSettings.model,
       set: (next) => this.setModel(next),
       // While the spec slot routes turns, the lock usually comes from the spec
@@ -7127,6 +9282,7 @@ export class SessionService implements SessionLike {
     const specModeFallback = this.migrateSessionModelSlot({
       label: 'specModeModel',
       record: options.record,
+      source: options.specSource ?? options.source,
       get: () => this.sessionSettings.specModeModel,
       set: (next) => this.setSpecModeModel(next),
       // Provider lock applies to the active turn's provider routing; the
@@ -7136,7 +9292,8 @@ export class SessionService implements SessionLike {
         options.requireAllowedInitialModels?.specModeModel ?? false,
     });
 
-    return specSlotIsActive ? specModeFallback : mainFallback;
+    const fallback = specSlotIsActive ? specModeFallback : mainFallback;
+    return fallback && { ...fallback, slot };
   }
 
   /**
@@ -7167,10 +9324,18 @@ export class SessionService implements SessionLike {
       get: () => this.sessionSettings.specModeModel,
       set: (next) => this.setSpecModeModel(next),
     });
-    const currentLevel = this.getAutonomyLevel();
-    if (applyMaxAutonomyLevel(currentLevel) !== currentLevel) {
-      // setAutonomyLevel re-clamps to the org maximum and persists/emits.
-      this.setAutonomyLevel(currentLevel);
+    // Saved and run levels are clamped apart: the run's elevation must not
+    // be saved, and the saved level must not lose the run.
+    if (this.runAutonomy) {
+      this.runAutonomy = {
+        ...this.runAutonomy,
+        autonomyLevel: applyMaxAutonomyLevel(this.runAutonomy.autonomyLevel),
+      };
+    }
+    const savedLevel = this.getSavedAutonomyLevel();
+    const cappedSavedLevel = applyMaxAutonomyLevel(savedLevel);
+    if (cappedSavedLevel !== savedLevel) {
+      this.saveAutonomy(this.getSavedInteractionMode(), cappedSavedLevel);
     }
   }
 
@@ -7201,6 +9366,7 @@ export class SessionService implements SessionLike {
         enforceProviderLock: false,
         requireAllowedModel: false,
         record: () => {},
+        source: 'turn',
       });
       return;
     }
@@ -7242,8 +9408,9 @@ export class SessionService implements SessionLike {
    * logging; unlike auto-update authorization, user turns must remain
    * available offline.
    *
-   * Awaited only by one-shot turn owners (exec runners, ACP adapter) whose
-   * single turn is their sole enforcement opportunity. The interactive TUI
+   * Awaited by the turn owners before each external turn they serve (exec
+   * runners, the JSON-RPC worker per user message and pending-tools resume),
+   * where that turn is the enforcement opportunity. The interactive TUI
    * send path must NOT await this — serializing the first send behind org
    * hydration recreates the swallowed-Esc regression class the send-path
    * readiness join removal fixed; the TUI gets
@@ -7252,11 +9419,16 @@ export class SessionService implements SessionLike {
    * Resolves with how the join settled so the turn owner can attribute the
    * wait: `TimedOut` when the cloud session-defaults pull outlived its
    * startup budget, `Degraded` when the org load was not authoritative or
-   * the pull failed, `Released` otherwise.
+   * the pull failed, `Released` otherwise. `turnId` keys the nested
+   * cloud-defaults sample; undefined for a turn without one (a pending-tools
+   * resume).
    */
-  public async joinOrgPolicyBeforeTurn(): Promise<PreTurnStepOutcome> {
+  public async joinOrgPolicyBeforeTurn(
+    turnId: string | undefined
+  ): Promise<PreTurnStepOutcome> {
     const settingsService = getSettingsService();
     const authoritative = await settingsService.waitForOrgSettingsApplied();
+    await settingsService.joinOrgSettingsRefreshInflight();
     if (!authoritative) {
       logWarn(
         '[SessionService] First turn proceeding with degraded org policy'
@@ -7267,40 +9439,62 @@ export class SessionService implements SessionLike {
     // defaults instead of racing their arrival. Model/reasoning defaults are
     // read lazily from settings, so only still-default autonomy needs an
     // explicit re-derive.
-    const settlement =
-      await settingsService.waitForCloudSessionDefaultsSettled();
+    const cloudDefaults = await recordPreTurnStep({
+      step: PreTurnStep.CloudDefaults,
+      run: async () => {
+        const settlement =
+          await settingsService.waitForCloudSessionDefaultsSettled();
+        switch (settlement) {
+          case CloudSessionDefaultsSettlement.Settled:
+            return PreTurnStepOutcome.Released;
+          case CloudSessionDefaultsSettlement.TimedOut:
+            return PreTurnStepOutcome.TimedOut;
+          case CloudSessionDefaultsSettlement.Failed:
+            return PreTurnStepOutcome.Degraded;
+          default:
+            return assertNever(settlement);
+        }
+      },
+      labelsOf: (outcome) => ({
+        sessionId: this.getCurrentSessionId() ?? undefined,
+        turnId,
+        outcome,
+      }),
+    });
     this.reapplyGlobalAutonomyDefaultsIfUntouched();
     this.revalidateSessionAgainstOrgPolicy();
     // The budget explains the join's duration better than a degraded load.
-    switch (settlement) {
-      case CloudSessionDefaultsSettlement.TimedOut:
-        return PreTurnStepOutcome.TimedOut;
-      case CloudSessionDefaultsSettlement.Settled:
-        return authoritative
-          ? PreTurnStepOutcome.Released
-          : PreTurnStepOutcome.Degraded;
-      case CloudSessionDefaultsSettlement.Failed:
-        return PreTurnStepOutcome.Degraded;
-      default:
-        return assertNever(settlement);
-    }
+    if (cloudDefaults !== PreTurnStepOutcome.Released) return cloudDefaults;
+    return authoritative
+      ? PreTurnStepOutcome.Released
+      : PreTurnStepOutcome.Degraded;
   }
 
   /**
    * Detached org-policy revalidation for a just-created or just-loaded
-   * session: once hydrated policy and cloud session defaults land, re-derive
-   * still-default autonomy and re-clamp the session's pinned model and
-   * autonomy. Deliberately fire-and-forget so no turn ever serializes behind
-   * org hydration; the residual window before policy lands is covered by the
+   * session: once hydrated policy lands, re-clamp the session's pinned model
+   * and autonomy; once cloud session defaults land, however long after the
+   * startup budget, re-derive still-default autonomy and re-clamp again.
+   * Deliberately fire-and-forget so no turn ever serializes behind org
+   * hydration; the residual window before policy lands is covered by the
    * daemon-spawned worker's own pre-turn join — every external turn ingress
    * awaits `joinOrgPolicyBeforeTurn` in the process that serves the turn.
+   * No turn waits here, so it never takes the turn's bounded join.
    *
    * Scope: internal continuation turns (mission handoff nudges, spec-handoff
    * recursion, queued/stop-hook continuations) run on the policy their flow's
    * head turn joined; they never re-join mid-flow.
    */
   private scheduleOrgPolicyRevalidation(): void {
-    void this.joinOrgPolicyBeforeTurn().catch((error: unknown) => {
+    const settingsService = getSettingsService();
+    void (async () => {
+      await settingsService.waitForOrgSettingsApplied();
+      this.revalidateSessionAgainstOrgPolicy();
+      if (!(await settingsService.waitForCloudSessionDefaultsWithoutDeadline()))
+        return;
+      this.reapplyGlobalAutonomyDefaultsIfUntouched();
+      this.revalidateSessionAgainstOrgPolicy();
+    })().catch((error: unknown) => {
       logException(
         error,
         '[SessionService] Detached org-policy revalidation failed'
@@ -7308,27 +9502,104 @@ export class SessionService implements SessionLike {
     });
   }
 
+  /**
+   * Tells the user in the transcript that a migration moved the model the
+   * session runs, so they are not surprised by the model they end up talking
+   * to. Decides and writes with no await, so nothing can move the session
+   * in between: the notice is written only to `sessionId` while it
+   * is current and its `fallback.slot` is active and still runs the
+   * fallback, and not when the caller's loaded messages already end with it
+   * as a notice. Returns the notice as written, or nothing. Informational:
+   * never throws.
+   */
+  private postModelFallbackNotice(
+    sessionId: string,
+    fallback: SlotModelFallback | undefined,
+    loadedMessages: readonly FactoryDroidMessage[] = []
+  ): FactoryDroidMessage | undefined {
+    const last = loadedMessages.at(-1);
+    if (
+      !fallback ||
+      sessionId !== this.currentSessionId ||
+      this.getActiveModelSlot() !== fallback.slot ||
+      this.getDisplayActiveModel() !== fallback.fallbackModelId ||
+      (last?.visibility === MessageVisibility.UserOnly &&
+        isMessageText(last, fallback.message))
+    ) {
+      return undefined;
+    }
+    try {
+      const notice = userOnlySystemMessage(fallback.message);
+      const result = this.appendMessageToSessionUnlocked(notice, {
+        sessionId,
+        sessionPath: this.getSessionMessagesPath(
+          sessionId,
+          this.currentSessionStorageDir
+        ),
+        id: this.unpersistedMessageId(notice.id),
+      });
+      return result.appended ? result.committedMessage : undefined;
+    } catch (error) {
+      logException(error, '[Session] Failed to post model fallback notice', {
+        sessionId,
+      });
+      return undefined;
+    }
+  }
+
+  /**
+   * Appends a user-only system notice to the current session, or to
+   * `sessionId` when the notice belongs to another one (a hook batch that
+   * outlived a session switch): that session's transcript takes it as
+   * {@link appendHookExecution} takes its row. Writes now, with no await:
+   * `onAppended` is called with the notice as written, in the synchronous
+   * block that publishes it as MessageCreated. Returns the append's own
+   * result: only an appended notice was written and published. A dropped one
+   * names why nothing was written.
+   */
   public async appendUserOnlySystemMessage(
     text: string,
-    options?: { messages?: FactoryDroidMessage[] }
-  ): Promise<FactoryDroidMessage> {
-    const now = Date.now();
-    const message: FactoryDroidMessage = {
-      id: generateUUID(),
-      role: MessageRole.System,
-      content: [
-        {
-          type: MessageContentBlockType.Text,
-          text,
-        },
-      ],
-      visibility: MessageVisibility.UserOnly,
-      createdAt: now,
-      updatedAt: now,
+    options?: {
+      sessionId?: string;
+      /** The notice's own id, for a row readers find by id; a new one otherwise. */
+      id?: string;
+      onAppended?: (row: FactoryDroidMessage) => void;
+      /** The hook row whose error this notice repeats. */
+      hookRowId?: string;
+      /** Lets clients that drop system notices show this one. */
+      noticeKind?: SystemNoticeKind;
+      /** On a reasoning-level notice: the step-down it reports. */
+      reasoningEffortStepDown?: FactoryDroidMessage['reasoningEffortStepDown'];
+    }
+  ): Promise<AppendMessageToSessionResult> {
+    const message = {
+      ...userOnlySystemMessage(
+        text,
+        options?.hookRowId,
+        options?.noticeKind,
+        options?.reasoningEffortStepDown
+      ),
+      ...(options?.id !== undefined && { id: options.id }),
     };
-    options?.messages?.push(message);
-    await this.appendMessage(message);
-    return message;
+    const sessionId = options?.sessionId ?? this.currentSessionId ?? undefined;
+    const sessionPath = sessionId && this.resolveSessionEventPath(sessionId);
+    if (!sessionId || !sessionPath) {
+      logWarn('[Session] Dropped a notice: its session has no transcript', {
+        sessionId,
+      });
+      return {
+        id: message.id,
+        appended: false,
+        reason: SessionAppendDropReason.NoTranscript,
+      };
+    }
+    const result = this.appendMessageToSessionUnlocked(message, {
+      sessionId,
+      sessionPath,
+      id: message.id,
+    });
+    if (result.appended) options?.onAppended?.(result.committedMessage);
+    return result;
   }
 
   private migrateByokOnlySessionModelSlot(
@@ -7378,6 +9649,7 @@ export class SessionService implements SessionLike {
     enforceProviderLock: boolean;
     requireAllowedModel: boolean;
     record: (fact: SettingsProvenanceFact) => void;
+    source: string;
   }): AppliedModelFallback | undefined {
     const initial = slot.get();
     if (!initial) return undefined;
@@ -7481,6 +9753,34 @@ export class SessionService implements SessionLike {
           ),
         };
         migrate(fallback, Reason.RouterUnavailable);
+      }
+    }
+
+    // A custom model that is gone or denied moves to an allowed model instead
+    // of failing on the first message; only no allowed model at all refuses.
+    const customFallback = this.findCustomModelFallback(resolved);
+    if (customFallback) {
+      this.logCustomModelFallback(customFallback, slot.source, slot.label);
+    }
+    if (customFallback && getFlag(FactoryFeatureFlags.UnifiedModelFallbacks)) {
+      const applied = this.toAppliedCustomModelFallback(
+        resolved,
+        customFallback
+      );
+      if (applied) {
+        appliedFallback = applied;
+        migrate(
+          applied.fallbackModelId,
+          customFallback.reason === 'missing'
+            ? Reason.UnknownModel
+            : Reason.PolicyDenied
+        );
+      } else if (slot.requireAllowedModel) {
+        throw new MetaError('No models allowed by organization policy', {
+          sessionId: this.currentSessionId ?? undefined,
+          value: slot.label,
+          modelId: loggableModelRef(resolved),
+        });
       }
     }
 
@@ -7720,7 +10020,8 @@ export class SessionService implements SessionLike {
     const pinned = this.sessionSettings.promptCacheKey;
     // Switching keys once the session has sent anything would lose what is
     // cached under its current key. Recorded usage covers requests whose
-    // history no longer shows an assistant reply, such as after compaction.
+    // history no longer shows an assistant reply, such as after compaction;
+    // a call whose counts the proxy withheld records only credits.
     const usage = this.sessionTokenUsage;
     const claim =
       turn.isFirstTurn &&
@@ -7729,7 +10030,8 @@ export class SessionService implements SessionLike {
         usage.cacheReadTokens +
         usage.cacheCreationTokens +
         usage.outputTokens ===
-        0;
+        0 &&
+      (usage.factoryCredits ?? 0) === 0;
     const claimed = await takePromptCacheKey({
       key: pinned?.key ?? sessionId,
       owner,
@@ -7887,6 +10189,54 @@ export class SessionService implements SessionLike {
     });
   }
 
+  public getThinkingDisplay(): ThinkingDisplay | undefined {
+    return this.sessionSettings.thinkingDisplay;
+  }
+
+  public getClaudeProgressUpdateCadence(): boolean {
+    return this.sessionSettings.claudeProgressUpdateCadence === true;
+  }
+
+  /**
+   * Follows the live flag, so every workstream gains the task tools as soon as
+   * the flag turns on. A `workstreamTasks` value older CLIs saved in session
+   * settings is ignored.
+   */
+  public getWorkstreamTasks(): boolean {
+    return isWorkstreamTasksEnabled();
+  }
+
+  /**
+   * Gives a session created before these settings existed, or forked from one,
+   * the prompt settings a new session gets now. A setting the session already
+   * has is kept, so only the first user turn after the flags turn on changes
+   * the request prefix. Task subagents keep the settings they were created with.
+   */
+  public applyNewSessionPromptSettings(): void {
+    const sessionId = this.currentSessionId;
+    if (!sessionId || this.isViewingRemoteSession()) return;
+    if (hasTaskSubagentSessionTag(this.sessionSettings.tags)) return;
+    const defaults = getNewSessionPromptSettings();
+    const keys: string[] = [];
+    if (
+      this.sessionSettings.thinkingDisplay === undefined &&
+      defaults.thinkingDisplay !== undefined
+    ) {
+      this.sessionSettings.thinkingDisplay = defaults.thinkingDisplay;
+      keys.push('thinkingDisplay');
+    }
+    if (keys.length === 0) return;
+    this.saveSessionSettings({ async: false, shouldSyncToCloud: true });
+    logInfo(
+      '[Session] Applied new-session prompt settings to an existing session',
+      {
+        sessionId,
+        keys,
+      }
+    );
+    this.emitSessionSettingsChanged();
+  }
+
   public getAssistantActiveTime(): number {
     return this.sessionSettings.assistantActiveTimeMs ?? 0;
   }
@@ -7911,7 +10261,6 @@ export class SessionService implements SessionLike {
   ): void {
     if (!this.currentSessionId) return;
 
-    // Track the latest usage components checked by threshold compaction.
     if (usage.inputTokens !== undefined) {
       // The snapshot sizes the context window and has no cache-write field;
       // prompt tokens written to the cache still occupy the context.
@@ -7924,8 +10273,22 @@ export class SessionService implements SessionLike {
     if (usage.cacheReadTokens !== undefined) {
       this.lastCallTokenUsage.cacheReadTokens = usage.cacheReadTokens;
     }
+    if (computeLastCallCompactionTokens(this.lastCallTokenUsage) > 0) {
+      this.withheldLastCallContextTokens = undefined;
+    }
 
     this.scheduleSessionTokenUsageEmit({ isTokenStreaming });
+  }
+
+  /**
+   * Records the agent loop's context size for a call whose token counts the
+   * Factory proxy withheld. Surfaces get it only as a context share, so
+   * nothing is persisted.
+   */
+  public setWithheldLastCallContextTokens(tokens: number): void {
+    if (!this.currentSessionId) return;
+    this.withheldLastCallContextTokens = tokens;
+    this.scheduleSessionTokenUsageEmit({ isTokenStreaming: false });
   }
 
   /**
@@ -7934,10 +10297,25 @@ export class SessionService implements SessionLike {
    * are billed by the proxy, so they count toward `/cost` totals too.
    */
   public commitTurnTokenUsage(
-    usage: Partial<TokenUsage>,
-    requestModelId: string
+    usage: RecordedTokenUsage,
+    requestModelId: string,
+    { viaFactoryProxy }: { viaFactoryProxy: boolean }
   ): void {
     if (!this.currentSessionId) return;
+
+    // A withheld call carries the credits the proxy adds in place of counts.
+    if (
+      viaFactoryProxy &&
+      usage.factoryCredits === undefined &&
+      mayHoldManagedTokenCounts(usage)
+    ) {
+      this.hasManagedCounts = true;
+    }
+    if (this.hasManagedCounts) {
+      delete this.sessionTokenUsage.tokenCountsScope;
+    } else {
+      this.sessionTokenUsage.tokenCountsScope = TokenCountsScope.ByokOnly;
+    }
 
     const factoryCredits =
       usage.factoryCredits ??
@@ -7996,7 +10374,7 @@ export class SessionService implements SessionLike {
   }
 
   private calculateFactoryCreditsForUsage(
-    usage: Partial<TokenUsage>,
+    usage: RecordedTokenUsage,
     requestModelId: string
   ): number | null {
     const modelId = resolveModelId(requestModelId);
@@ -8009,6 +10387,9 @@ export class SessionService implements SessionLike {
         model: modelId,
         inputTokens: usage.inputTokens ?? 0,
         cacheCreationInputTokens: usage.cacheCreationTokens ?? 0,
+        cacheCreationTtlBreakdown: {
+          oneHourInputTokens: usage.cacheCreationOneHourTokens,
+        },
         cacheReadInputTokens: usage.cacheReadTokens ?? 0,
         outputTokens: usage.outputTokens ?? 0,
       });
@@ -8063,21 +10444,6 @@ export class SessionService implements SessionLike {
     this.applyChildInclusiveTokenUsage(childSessionId, childUsage);
   }
 
-  /**
-   * Record the cumulative usage a remote-computer child session reported in
-   * its AGENT_TURN_COMPLETED notification, so parent aggregation can read it
-   * where a local session-settings file will never exist.
-   */
-  public recordRemoteChildInclusiveTokenUsage(
-    childSessionId: string,
-    usage: Partial<TokenUsage>
-  ): void {
-    this.remoteChildInclusiveTokenUsage.set(
-      childSessionId,
-      normalizeTokenUsage(usage)
-    );
-  }
-
   /** A session's tags as this machine saved them; undefined when it has none here. */
   public readSavedSessionTagsById(sessionId: string): SessionTag[] | undefined {
     const settingsPath = this.findSessionSettingsPath(sessionId, true);
@@ -8087,7 +10453,7 @@ export class SessionService implements SessionLike {
   public readSessionInclusiveTokenUsage(sessionId: string): TokenUsage | null {
     const settingsPath = this.findSessionSettingsPath(sessionId, true);
     if (!settingsPath || !fs.existsSync(settingsPath)) {
-      return this.remoteChildInclusiveTokenUsage.get(sessionId) ?? null;
+      return null;
     }
 
     try {
@@ -8181,10 +10547,12 @@ export class SessionService implements SessionLike {
     const tokenUsage = this.getTokenUsage();
     const inclusiveTokenUsage = this.recomputeInclusiveTokenUsage();
     const lastCallTokenUsage = { ...this.lastCallTokenUsage };
+    const contextUsageRatio = this.getContextUsageRatio();
     const tokenUsageJson = JSON.stringify({
       tokenUsage,
       inclusiveTokenUsage,
       lastCallTokenUsage,
+      contextUsageRatio,
     });
     if (tokenUsageJson !== this.lastSessionTokenUsageJson) {
       this.lastSessionTokenUsageJson = tokenUsageJson;
@@ -8195,6 +10563,7 @@ export class SessionService implements SessionLike {
           tokenUsage,
           inclusiveTokenUsage,
           lastCallTokenUsage,
+          ...(contextUsageRatio !== undefined && { contextUsageRatio }),
         },
       });
     }
@@ -8225,6 +10594,34 @@ export class SessionService implements SessionLike {
       childInclusiveTokenUsageBySessionId:
         this.sessionSettings.childInclusiveTokenUsageBySessionId,
     });
+  }
+
+  /**
+   * One session's cumulative usage with its subagents' included, and the
+   * subagents' share alone. The current session reports its live counters.
+   * Another session reports its stored settings once the writes it still owed
+   * when the process left it have landed: usage is saved asynchronously, so
+   * its last commits can still be waiting on the settings lock.
+   */
+  public async getSessionUsageTotals(sessionId: string): Promise<{
+    inclusive: TokenUsage;
+    child: TokenUsage;
+  }> {
+    if (sessionId !== this.currentSessionId) {
+      await this.waitForPendingSessionSettingsWrites(sessionId);
+    }
+    if (sessionId === this.currentSessionId) {
+      return {
+        inclusive: this.getInclusiveTokenUsage(),
+        child: this.getChildTokenUsage(),
+      };
+    }
+    const settingsPath = this.findSessionSettingsPath(sessionId, true);
+    const stored = (settingsPath && readSessionSettings(settingsPath)) || {};
+    return {
+      inclusive: computeSessionInclusiveTokenUsage(stored),
+      child: computeSessionChildTokenUsage(stored),
+    };
   }
 
   public refreshChildInclusiveTokenUsageFromDisk(): boolean {
@@ -8258,14 +10655,40 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Returns the latest provider-reported components used by threshold
-   * compaction without accumulating usage from prior model calls.
+   * Returns the latest main-conversation call's usage, without accumulating
+   * usage from prior model calls.
    */
   public getLastCallTokenUsage(): Pick<
     TokenUsage,
     'inputTokens' | 'outputTokens' | 'cacheReadTokens'
   > {
     return { ...this.lastCallTokenUsage };
+  }
+
+  /**
+   * The latest call's context size as threshold compaction counts it: the
+   * reported counts, or the estimate for a call whose counts were withheld.
+   */
+  public getLastCallContextTokens(): number {
+    return (
+      this.withheldLastCallContextTokens ??
+      computeLastCallCompactionTokens(this.lastCallTokenUsage)
+    );
+  }
+
+  /**
+   * Share of the session model's compaction limit the latest call filled,
+   * matching the TUI footer's meter. Undefined before any call reports usage.
+   */
+  public getContextUsageRatio(): number | undefined {
+    const contextTokens = this.getLastCallContextTokens();
+    // Resolving the limit before any call has reported usage would warn on
+    // an unprimed Auto Model session.
+    if (contextTokens <= 0) return undefined;
+    return computeContextUsageRatio(
+      contextTokens,
+      getSettingsService().getCompactionTokenLimitForModel(this.getModel())
+    );
   }
 
   /**
@@ -8276,7 +10699,9 @@ export class SessionService implements SessionLike {
     this.sessionSettings.tokenUsage = { ...this.sessionTokenUsage };
     this.sessionSettings.childInclusiveTokenUsageBySessionId = {};
     this.recomputeInclusiveTokenUsage();
+    this.hasManagedCounts = false;
     this.lastCallTokenUsage = createEmptyLastCallTokenUsage();
+    this.withheldLastCallContextTokens = undefined;
     delete this.sessionSettings.lastCallTokenUsage;
     this.ttftSumMs = 0;
     this.ttftCount = 0;
@@ -8298,6 +10723,9 @@ export class SessionService implements SessionLike {
   /** Retire notifications without discarding usage persisted by late requests. */
   async dispose(): Promise<void> {
     this.disposed = true;
+    // Also ends a handshake still in progress, which would otherwise open a
+    // socket no turn can reach.
+    this.closeResponsesWsSession();
     this.transcriptSyncSubscription?.unsubscribe();
     this.transcriptSyncSubscription = undefined;
     for (const [sessionId, source] of this.heldCreateSources) {
@@ -8307,7 +10735,8 @@ export class SessionService implements SessionLike {
     // Clear before awaiting: a pending emit that fires while hooks settle
     // would resolve the owning agent scope after it began disposing.
     this.resetSessionTokenUsageEmitter();
-    await this.cancelSessionStartHookExecutions();
+    await this.endSessionStartHooks();
+    await this.settleSessionSettingsWrites();
     if (this.currentSessionId) {
       getMissionExecutionWakeLockService().release({
         sessionId: this.currentSessionId,
@@ -8328,21 +10757,278 @@ export class SessionService implements SessionLike {
     this.transcriptFrozen = true;
   }
 
+  public isTranscriptFrozen(): boolean {
+    return this.transcriptFrozen;
+  }
+
+  /**
+   * Ends every disk wait until the next turn: an append that hits a full
+   * disk, or one already waiting for space, rejects at once. Stop gives no
+   * reason and the append rejects as aborted, so the turn ends cancelled. A
+   * turn refused on a full disk gives its refusal, and the append rejects
+   * with its own disk-full error. Whichever closes the waits first decides
+   * for the rest of the turn.
+   */
+  public abortMessageWrites(refusal?: Error): void {
+    this.messageWriteStop.abort(refusal);
+  }
+
+  /** The next turn: appends wait for disk space again, to a new deadline. */
+  public beginMessageWrites(): void {
+    if (this.messageWriteStop.signal.aborted) {
+      this.messageWriteStop = new AbortController();
+    }
+    this.messageWriteDeadline = undefined;
+  }
+
+  /**
+   * The worker's exit or its session's close, for good: an append that hits
+   * a full disk, or one already waiting for space, rejects with its own
+   * disk-full error unless Stop has closed the turn's latch, and no later
+   * turn waits again.
+   */
+  public endDiskWaits(): void {
+    this.diskWaitsEnded.abort();
+  }
+
+  /**
+   * Runs `write` in this step, or behind the session's appends that a full
+   * disk holds, in the step the last one ahead of it settles.
+   */
+  private writeMessageInOrder<T>(
+    sessionId: string,
+    write: () => T | Promise<T>
+  ): T | Promise<T> {
+    const held = this.heldMessageWrites.get(sessionId);
+    if (!held) return write();
+    return new Promise<T>((resolve) => {
+      held.behind.push(() => {
+        let settled = true;
+        // Async, so that a throw from `write` rejects this append and not
+        // the one whose settling released it.
+        resolve(
+          (async () => {
+            const written = write();
+            settled = !(written instanceof Promise);
+            return written;
+          })()
+        );
+        return settled;
+      });
+    });
+  }
+
+  /**
+   * Called in the step the append at the disk settles: the ones behind it
+   * write now, in order, until one waits at the disk in its turn. With none
+   * left the session's appends write in their callers' steps again.
+   */
+  private releaseHeldMessageWrites(
+    sessionId: string,
+    held: HeldMessageWrites
+  ): void {
+    for (let next = held.behind.shift(); next; next = held.behind.shift()) {
+      if (!next()) return;
+    }
+    this.heldMessageWrites.delete(sessionId);
+    // The episode is over; one that ended before its deadline leaves the
+    // next full disk a whole one.
+    if (
+      this.heldMessageWrites.size === 0 &&
+      !this.messageWriteDeadline?.aborted
+    ) {
+      this.messageWriteDeadline = undefined;
+    }
+    held.drained.resolve();
+  }
+
+  /**
+   * Writes and commits in this step, so nothing runs between a record and
+   * its commit, or waits out the full disk `write` says refused the record.
+   * Every other end goes to `fail`.
+   */
+  private writeOrWaitOutFullDisk<W, T>(
+    sessionId: string,
+    sessionPath: string,
+    write: () => { written: W } | { diskFull: unknown },
+    commit: (written: W) => T,
+    fail: (error: unknown) => never
+  ): T | Promise<T> {
+    const attempt = (): MessageWriteAttempt<T> => {
+      let outcome: ReturnType<typeof write>;
+      try {
+        outcome = write();
+      } catch (error) {
+        return fail(error);
+      }
+      return 'diskFull' in outcome
+        ? outcome
+        : { committed: commit(outcome.written) };
+    };
+    const first = attempt();
+    return 'committed' in first
+      ? first.committed
+      : this.retryOnFullDisk(
+          sessionId,
+          sessionPath,
+          first.diskFull,
+          attempt,
+          fail
+        );
+  }
+
+  /**
+   * After the full disk refused a write with `diskFull`: holds the session's
+   * later appends behind this one, from this step, and attempts again each
+   * time a fresh disk sample leaves Full. Stop ends the wait with its abort
+   * reason, so the turn ends cancelled. The episode's deadline, a turn
+   * refused on the full disk, or the worker's exit ends it with the write's
+   * disk-full error.
+   */
+  private async retryOnFullDisk<T>(
+    sessionId: string,
+    sessionPath: string,
+    diskFull: unknown,
+    attempt: () => MessageWriteAttempt<T>,
+    fail: (error: unknown) => never
+  ): Promise<T> {
+    const held = this.heldMessageWrites.get(sessionId) ?? {
+      behind: [],
+      drained: Promise.withResolvers<void>(),
+      // The timer outlives an agent that ends before it fires, so it is not
+      // started in the scope of the agent whose append began the wait.
+      cap: (this.messageWriteDeadline ??= runOutsideAgentRuntimeScope(() =>
+        AbortSignal.timeout(TRANSCRIPT_DISK_WAIT_LIMIT_MS)
+      )),
+    };
+    this.heldMessageWrites.set(sessionId, held);
+    const stop = this.messageWriteStop;
+    const signal = AbortSignal.any([
+      stop.signal,
+      this.diskWaitsEnded.signal,
+      held.cap,
+    ]);
+    let refusal = diskFull;
+    try {
+      while (true) {
+        try {
+          await this.waitForDiskToLeaveFull(path.dirname(sessionPath), signal);
+        } catch (waitError) {
+          if (!signal.aborted) return fail(waitError);
+          return fail(
+            isAbortError(stop.signal.reason) ? stop.signal.reason : refusal
+          );
+        }
+        const retried = attempt();
+        if ('committed' in retried) return retried.committed;
+        refusal = retried.diskFull;
+      }
+    } finally {
+      this.releaseHeldMessageWrites(sessionId, held);
+    }
+  }
+
+  private async waitForDiskToLeaveFull(
+    directoryPath: string,
+    signal: AbortSignal
+  ): Promise<void> {
+    signal.throwIfAborted();
+    for (let samples = 0; ; samples++) {
+      await delay(
+        nextRetryDelay(TRANSCRIPT_DISK_SAMPLE_SCHEDULE, undefined, samples) ??
+          TRANSCRIPT_DISK_SAMPLE_SCHEDULE.maxDelay,
+        undefined,
+        { signal }
+      );
+      try {
+        const sample = await raceWithAbort(
+          sampleDirectory(directoryPath),
+          signal
+        );
+        // The failed write already established Full, so recovery must clear
+        // its hysteresis rather than use the threshold for entering Full.
+        if (diskBand(sample, DiskBand.Full) !== DiskBand.Full) return;
+      } catch (error) {
+        signal.throwIfAborted();
+        // An unknown disk state is not evidence that writing is safe.
+        logWarn(
+          '[Session] Failed to sample disk while waiting for transcript space',
+          { cause: error }
+        );
+      }
+    }
+  }
+
+  /** Writes the message to the transcript now, with no await. */
   private appendMessageToSessionUnlocked(
     message: FactoryDroidMessage,
+    options: AppendMessageToSessionOptions
+  ): AppendMessageToSessionResult {
+    return this.prepareMessageAppend(message, options).write();
+  }
+
+  /**
+   * Claims the session for the active organization before writing a user
+   * message that names one; a claim the full disk refuses is left to a write
+   * that waits. What the message is (its provenance and source) is read when
+   * the call starts.
+   */
+  private async appendMessageToSessionClaimingOrganization(
+    message: FactoryDroidMessage,
     options: AppendMessageToSessionOptions,
-    recoverClaim = false
-  ): AppendMessageToSessionResult | Promise<AppendMessageToSessionResult> {
+    onFullDisk: 'wait' | 'fail'
+  ): Promise<AppendMessageToSessionResult> {
+    const append = this.prepareMessageAppend(message, options);
+    if (
+      !this.transcriptFrozen &&
+      message.role === MessageRole.User &&
+      options.organizationIdToClaim !== undefined
+    ) {
+      try {
+        await claimSessionOrganization({
+          sessionPath: options.sessionPath,
+          organizationId: options.organizationIdToClaim,
+          additionalOrganizationIds: options.additionalOrganizationIds,
+          airgapEnabled: options.airgapEnabled,
+          canWrite: () => !this.transcriptFrozen,
+        });
+      } catch (error) {
+        // A write that waits makes the claim itself on each attempt, so a
+        // full disk here is its to wait out; an untagged session's summary
+        // is then rewritten without this claim's rename retries. A caller
+        // that fails on a full disk keeps this claim's error.
+        if (onFullDisk === 'fail' || !findErrorCause(error, isDiskFullErrno)) {
+          return append.fail(error);
+        }
+      }
+    }
+    // The synchronous append rechecks ownership under the same lock, and
+    // computes its parent after the wait so competing appends remain ordered.
+    return onFullDisk === 'wait'
+      ? this.writeMessageInOrder(options.sessionId, append.writeWhenDiskAllows)
+      : append.write();
+  }
+
+  private prepareMessageAppend(
+    message: FactoryDroidMessage,
+    options: AppendMessageToSessionOptions
+  ): PreparedMessageAppend {
     if (!options.id.trim()) {
       throw new MetaError('Session message id is required');
     }
+    const frozen = (): AppendMessageToSessionResult => ({
+      id: options.id,
+      appended: false,
+      reason: SessionAppendDropReason.TranscriptFrozen,
+    });
     if (this.transcriptFrozen) {
-      const result: AppendMessageToSessionResult = {
-        id: options.id,
-        appended: false,
-        reason: SessionAppendDropReason.TranscriptFrozen,
+      return {
+        write: frozen,
+        writeWhenDiskAllows: frozen,
+        fail: (error) => {
+          throw error;
+        },
       };
-      return recoverClaim ? Promise.resolve(result) : result;
     }
 
     const isCurrentSession = options.sessionId === this.currentSessionId;
@@ -8369,20 +11055,24 @@ export class SessionService implements SessionLike {
             ),
           })
         : undefined;
-    const append = () =>
-      appendMessageEventToTranscriptSync({
+    // Fixed by the first attempt, so a retry after a full disk writes
+    // the same record.
+    let timestamp = options.timestamp;
+    const append = (onWritten?: (event: DroidMessageEvent) => void) => {
+      timestamp ??= new Date().toISOString();
+      return appendMessageEventToTranscriptSync({
         sessionPath: options.sessionPath,
         event: {
           type: 'message',
           id: options.id,
-          timestamp: options.timestamp ?? new Date().toISOString(),
+          timestamp,
           message: convertFactoryDroidMessageToLocallyPersistedMessage({
             ...message,
             userMessageSource: effectiveUserMessageSource,
           }),
           ...(isCurrentSession &&
           options.sessionId === this.currentSessionId &&
-          !this.persistedMessageIds.has(options.id)
+          !this.persistedMessageSeqs.has(options.id)
             ? { parentId: this.lastMessageId ?? undefined }
             : options.parentId !== undefined
               ? { parentId: options.parentId }
@@ -8402,7 +11092,9 @@ export class SessionService implements SessionLike {
           ? undefined
           : options.additionalOrganizationIds,
         airgapEnabled: options.airgapEnabled,
+        onWritten,
       });
+    };
     const fail = (error: unknown): never => {
       if (provenance !== undefined) {
         Metrics.addToCounter(
@@ -8428,7 +11120,7 @@ export class SessionService implements SessionLike {
       const isStillCurrentSession =
         isCurrentSession && options.sessionId === this.currentSessionId;
       if (isStillCurrentSession) {
-        this.persistedMessageIds.add(options.id);
+        this.persistedMessageSeqs.set(options.id, result.event.seq);
       }
       if (!result.appended) {
         return {
@@ -8453,12 +11145,7 @@ export class SessionService implements SessionLike {
 
       // Hook receipts are sideband records, not links in the conversation chain.
       if (isStillCurrentSession && !isSidebandMessage) {
-        // LLM-only reminders are injected mid-turn and carry no source; they
-        // must not erase the source of the message that started the turn.
-        if (
-          message.role === MessageRole.User &&
-          message.visibility !== MessageVisibility.LLMOnly
-        ) {
+        if (startsUserTurn(message)) {
           this.activeUserMessageSource = message.userMessageSource;
         }
         this.lastMessageId = options.id;
@@ -8474,7 +11161,12 @@ export class SessionService implements SessionLike {
           : {}),
       };
       if (options.publish === false) {
-        return { id: options.id, appended: true, committedMessage };
+        return {
+          id: options.id,
+          appended: true,
+          committedMessage,
+          sessionId: options.sessionId,
+        };
       }
       if (isStillCurrentSession && !isSidebandMessage) {
         // Only a prompt a person submitted and typed counts as a mention;
@@ -8537,11 +11229,15 @@ export class SessionService implements SessionLike {
         ) ||
         path.dirname(path.resolve(options.sessionPath)) ===
           path.resolve(this.getBtwSessionsDirectory());
-      if (this.cloudSessionSync && !isCloudSyncExcluded) {
+      const cloudSyncConsent =
+        this.cloudSessionSync && !isCloudSyncExcluded
+          ? this.getCloudSyncConsent()
+          : undefined;
+      if (cloudSyncConsent) {
         void getCloudSyncService().syncMessage(
           options.sessionId,
           committedMessage,
-          { consent: this.getCloudSyncConsent() }
+          { consent: cloudSyncConsent }
         );
       }
 
@@ -8575,54 +11271,62 @@ export class SessionService implements SessionLike {
         id: options.id,
         appended: true,
         committedMessage,
+        sessionId: options.sessionId,
+        ...(cloudSyncConsent ? { cloudSyncConsent } : {}),
       };
     };
 
-    if (recoverClaim) {
-      return (async () => {
+    return {
+      write: () => {
+        if (this.transcriptFrozen) return frozen();
         let result: ReturnType<typeof appendMessageEventToTranscriptSync>;
         try {
-          if (
-            message.role === MessageRole.User &&
-            options.organizationIdToClaim !== undefined
-          ) {
-            await claimSessionOrganization({
-              sessionPath: options.sessionPath,
-              organizationId: options.organizationIdToClaim,
-              additionalOrganizationIds: options.additionalOrganizationIds,
-              airgapEnabled: options.airgapEnabled,
-              canWrite: () => !this.transcriptFrozen,
-            });
-          }
-          if (this.transcriptFrozen) {
-            return {
-              id: options.id,
-              appended: false,
-              reason: SessionAppendDropReason.TranscriptFrozen,
-            };
-          }
-          // The synchronous append rechecks ownership under the same lock.
-          // Compute its parent after the wait so competing appends remain ordered.
           result = append();
         } catch (error) {
           return fail(error);
         }
         return complete(result);
-      })();
-    }
-    let result: ReturnType<typeof appendMessageEventToTranscriptSync>;
-    try {
-      result = append();
-    } catch (error) {
-      return fail(error);
-    }
-    return complete(result);
+      },
+      writeWhenDiskAllows: () =>
+        this.writeOrWaitOutFullDisk(
+          options.sessionId,
+          options.sessionPath,
+          () => {
+            if (this.transcriptFrozen) return { written: null };
+            let landed = undefined as DroidMessageEvent | undefined;
+            try {
+              return {
+                written: append((event) => {
+                  landed = event;
+                }),
+              };
+            } catch (error) {
+              if (!findErrorCause(error, isDiskFullErrno)) throw error;
+              // A record that reached the file before the disk filled is
+              // written: it commits now, in its place, and waits for nothing.
+              if (landed) return { written: { event: landed, appended: true } };
+              // One the file holds although its attempt failed, as when only
+              // close reports the full disk, fails like any write: a second
+              // attempt would find the record instead of writing it.
+              if (hasTranscriptMessageSync(options.sessionPath, options.id)) {
+                throw error;
+              }
+              return { diskFull: error };
+            }
+          },
+          (written) => (written ? complete(written) : frozen()),
+          fail
+        ),
+      fail,
+    };
   }
 
   /**
    * Idempotently appends a caller-addressed message to an existing transcript.
    * The supplied id is never regenerated: a matching persisted message is a
    * no-op, while reusing the id for different persisted content is an error.
+   * Unlike {@link appendMessage}, it never waits for disk space: a full disk
+   * fails it at once, and recovering the write is the caller's.
    */
   public async appendMessageToSession(
     message: FactoryDroidMessage,
@@ -8633,21 +11337,49 @@ export class SessionService implements SessionLike {
       fsync?: boolean;
       publish?: boolean;
       parentId?: string;
-      meta?: { compactionSummaryId?: string };
+      meta?: { compactionSummaryId?: string; requestId?: string };
     }
   ): Promise<AppendMessageToSessionResult> {
-    return this.appendMessageToSessionUnlocked(
+    return this.appendMessageToSessionClaimingOrganization(
       message,
-      {
-        ...options,
-        ...(await this.getMessageOrganizationClaim(message)),
-      },
-      true
+      { ...options, ...(await this.getMessageOrganizationClaim(message)) },
+      'fail'
+    );
+  }
+
+  /**
+   * Whether the current session's transcript would refuse to save `message`
+   * now because the session belongs to an organization the active one may
+   * not see: the claim {@link appendMessage} hands the transcript, decided by
+   * the rule the transcript applies to it, without writing. A message the
+   * session already holds is not saved again, so it is not refused. The
+   * transcript still decides every save.
+   */
+  public async refusesMessageForActiveOrganization(
+    message: Pick<FactoryDroidMessage, 'id' | 'role'>
+  ): Promise<boolean> {
+    const { organizationIdToClaim, additionalOrganizationIds, airgapEnabled } =
+      await this.getMessageOrganizationClaim(message);
+    if (
+      organizationIdToClaim === undefined ||
+      this.hasPersistedMessage(message.id)
+    ) {
+      return false;
+    }
+    const summary = this.getSessionSummary();
+    return (
+      summary !== null &&
+      !isSessionVisibleForActiveOrg({
+        sessionOrganizationId: summary.organizationId,
+        activeOrganizationId: organizationIdToClaim,
+        additionalOrganizationIds,
+        airgapEnabled,
+      })
     );
   }
 
   private async getMessageOrganizationClaim(
-    message: FactoryDroidMessage
+    message: Pick<FactoryDroidMessage, 'role'>
   ): Promise<
     Pick<
       AppendMessageToSessionOptions,
@@ -8668,21 +11400,74 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Whether the current session's transcript holds this message id. A load
-   * cut at a compaction anchor knows only the ids after it, so past that cut
-   * the transcript's own message index answers.
+   * Whether the session's transcript, the current session's by default,
+   * holds this message id. A load cut at a compaction anchor knows only the
+   * ids after it, so past that cut, and for any other session, the
+   * transcript's own message index answers.
    */
-  public hasPersistedMessage(messageId: string): boolean {
-    if (this.persistedMessageIds.has(messageId)) return true;
-    const sessionPath = this.historyTruncatedAtCompaction
-      ? this.resolveSessionEventPath()
-      : null;
+  public hasPersistedMessage(
+    messageId: string,
+    sessionId = this.currentSessionId
+  ): boolean {
+    const current = sessionId === this.currentSessionId;
+    if (current && this.persistedMessageSeqs.has(messageId)) return true;
+    const sessionPath =
+      !current || this.historyTruncatedAtCompaction
+        ? this.resolveSessionEventPath(sessionId ?? undefined)
+        : null;
     return (
       sessionPath !== null && hasTranscriptMessageSync(sessionPath, messageId)
     );
   }
 
-  /** Appends a message to the current session with optional metadata. */
+  /**
+   * The level `sessionId`'s transcript last told the user runs on `modelId`
+   * in place of a disabled `requested`, unless the model has answered at
+   * `requested` since. As for {@link hasPersistedMessage}, the transcript's
+   * own message index answers: a load cut at a compaction anchor may not
+   * hold the notice.
+   */
+  public getNotifiedReasoningEffortStepDown(
+    sessionId: string,
+    modelId: string,
+    requested: ReasoningEffort
+  ): ReasoningEffort | undefined {
+    const sessionPath = this.resolveSessionEventPath(sessionId);
+    return sessionPath === null
+      ? undefined
+      : readNotifiedReasoningEffortStepDownSync(
+          sessionPath,
+          modelId,
+          requested
+        );
+  }
+
+  /**
+   * The seq of the current session's transcript record for this message id,
+   * when this process saw the record persisted or loaded with one.
+   */
+  public getPersistedMessageSeq(messageId: string): number | undefined {
+    return this.persistedMessageSeqs.get(messageId);
+  }
+
+  /**
+   * The id a message is written under in the current session: its own,
+   * unless the session already holds that id, where a second record would
+   * clobber the original and cycle the parent chain. A frozen transcript
+   * drops the write, so its id is never a collision.
+   */
+  private unpersistedMessageId(id: string): string {
+    if (this.transcriptFrozen || !this.persistedMessageSeqs.has(id)) return id;
+    logWarn('[Session] Message id is already persisted; regenerating id', {
+      messageId: id,
+    });
+    return generateUUID();
+  }
+
+  /**
+   * Appends a message to the current session with optional metadata, and
+   * reports whether the transcript committed it.
+   */
   public async appendMessage(
     message: FactoryDroidMessage,
     meta?: {
@@ -8693,41 +11478,25 @@ export class SessionService implements SessionLike {
       /** True only for the submitted user-message path, not transcript imports. */
       isUserSubmission?: boolean;
     }
-  ): Promise<string> {
+  ): Promise<AppendMessageToSessionResult> {
     if (!this.currentSessionId) {
       throw new MetaError('Session must exist before calling appendMessage');
     }
 
-    let id = message.id || generateUUID();
-    // A frozen transcript drops the write below, so its id is never a
-    // collision.
-    if (!this.transcriptFrozen && this.persistedMessageIds.has(id)) {
-      // A duplicate record would clobber the original and cycle the
-      // parent chain.
-      logWarn(
-        '[Session] appendMessage received an already-persisted message id; regenerating id',
-        { messageId: id }
-      );
-      id = generateUUID();
-    }
-
+    let id = this.unpersistedMessageId(message.id || generateUUID());
     const sessionId = this.currentSessionId;
     const sessionPath = this.getSessionMessagesPath(
       sessionId,
       this.currentSessionStorageDir
     );
     const organizationClaim = await this.getMessageOrganizationClaim(message);
-    let result = await this.appendMessageToSessionUnlocked(
-      message,
-      {
-        sessionId,
-        sessionPath,
-        id,
-        ...organizationClaim,
-        meta,
-      },
-      true
-    );
+    const appendUnder = (messageId: string) =>
+      this.appendMessageToSessionClaimingOrganization(
+        message,
+        { sessionId, sessionPath, id: messageId, ...organizationClaim, meta },
+        'wait'
+      );
+    let result = await appendUnder(id);
     if (
       !result.appended &&
       result.reason === SessionAppendDropReason.AlreadyPersisted
@@ -8737,19 +11506,9 @@ export class SessionService implements SessionLike {
         { messageId: id }
       );
       id = generateUUID();
-      result = await this.appendMessageToSessionUnlocked(
-        message,
-        {
-          sessionId,
-          sessionPath,
-          id,
-          ...organizationClaim,
-          meta,
-        },
-        true
-      );
+      result = await appendUnder(id);
     }
-    return result.id;
+    return result;
   }
 
   /**
@@ -8763,15 +11522,19 @@ export class SessionService implements SessionLike {
   ): Promise<string[]> {
     const ids: string[] = [];
     for (const message of messages) {
-      if (this.persistedMessageIds.has(message.id)) {
+      if (this.persistedMessageSeqs.has(message.id)) {
         ids.push(message.id);
         continue;
       }
-      ids.push(await this.appendMessage(message, meta));
+      ids.push((await this.appendMessage(message, meta)).id);
     }
     return ids;
   }
 
+  /**
+   * Saves a hook batch's row to its session and returns it as written, or
+   * nothing.
+   */
   public appendHookExecution(args: {
     id: string;
     sessionId?: string;
@@ -8779,12 +11542,7 @@ export class SessionService implements SessionLike {
     hookMatcher?: string;
     hookCommands: Array<{ command: string; timeout?: number }>;
     hookStatus: HookExecutionStatus;
-    hookResults?: Array<{
-      exitCode: number;
-      stdout: string;
-      stderr: string;
-      suppressOutput?: boolean;
-    }>;
+    hookResults?: FactoryDroidMessage['hookResults'];
     hookToolCallId?: string;
     hookParentId?: string;
     hookOrder?: number;
@@ -8794,15 +11552,18 @@ export class SessionService implements SessionLike {
     parallelGroupId?: string;
     startTime?: number;
     endTime?: number;
-  }): void {
+  }): FactoryDroidMessage | undefined {
     const sessionId = args.sessionId ?? this.currentSessionId;
-    if (!sessionId) return;
+    if (!sessionId) return undefined;
 
-    const isCurrentSession = sessionId === this.currentSessionId;
-    const sessionPath = isCurrentSession
-      ? this.getSessionMessagesPath(sessionId, this.currentSessionStorageDir)
-      : this.resolveSessionEventPath(sessionId);
-    if (!sessionPath) return;
+    const sessionPath = this.resolveSessionEventPath(sessionId);
+    if (!sessionPath) {
+      logWarn('[Session] Dropped a hook row: its session has no transcript', {
+        sessionId,
+        value: String(args.hookEventName),
+      });
+      return undefined;
+    }
 
     const timestampMs = args.endTime ?? Date.now();
     const hookMessage: FactoryDroidMessage = {
@@ -8829,78 +11590,39 @@ export class SessionService implements SessionLike {
     };
 
     try {
-      void this.appendMessageToSessionUnlocked(hookMessage, {
+      const result = this.appendMessageToSessionUnlocked(hookMessage, {
         sessionId,
         sessionPath,
         id: args.id,
         timestamp: new Date(timestampMs).toISOString(),
         publish: false,
       });
+      return result.appended ? result.committedMessage : undefined;
     } catch (error) {
       logException(error, 'Failed to persist hook execution');
+      return undefined;
     }
   }
 
   /**
-   * Persists a compaction summary event to the requested session.
-   * Returns the generated compactionSummaryId and the frozen environment
-   * text, so in-process summary metas carry the exact persisted bytes
-   * instead of re-rendering live values on every later send.
+   * Persists a compaction summary event to the requested session and returns
+   * it, so in-process summary metas carry the exact persisted bytes instead
+   * of re-rendering live values on every later send. The writer of an LLM
+   * summary then runs {@link executeCompactionSessionStartHooks}.
    */
-  public saveCompactionSummary(args: {
-    sessionId?: string;
-    cwd?: string;
-    summaryText: string;
-    summaryTokens: number;
-    summaryKind?: CompactionSummaryKind;
-    anchorMessage?: { id?: string; index?: number };
-    removedCount: number;
-    timestamp?: string;
-    systemInfo?: SystemInfo;
-    loadedDeferredToolNames?: string[];
-    retainedLists?: RetainedLists;
-  }): { id: string; systemInfoText?: string } {
+  public saveCompactionSummary(
+    args: CompactionSummaryArgs & { cwd?: string }
+  ): CompactionStateEvent {
     const targetSessionId = args.sessionId ?? this.currentSessionId;
     if (!targetSessionId) {
       throw new MetaError(
         'Session must exist before calling saveCompactionSummary'
       );
     }
-    const id = generateUUID();
-    // Frozen here, at the single point every producer funnels through:
-    // rendering reads live tags/origin/date and becomes message 0 of every
-    // later request, so re-rendering per send would rewrite a cached prefix.
-    const systemInfoText = args.systemInfo
-      ? formatSystemReminder(args.systemInfo, {
-          sessionTags: this.getCurrentSessionTags(),
-          sessionOrigin: this.getCurrentSessionOrigin(),
-        })
-      : undefined;
-    const loadedDeferredToolNames = args.loadedDeferredToolNames ?? [
-      ...getDeferredToolsService().getLoaded(targetSessionId),
-    ];
-    const event: CompactionStateEvent = {
-      type: 'compaction_state',
-      id,
-      timestamp: args.timestamp ?? new Date().toISOString(),
-      summaryText: args.summaryText,
-      summaryTokens: args.summaryTokens,
-      summaryKind: args.summaryKind,
-
-      ...(args.anchorMessage ? { anchorMessage: args.anchorMessage } : {}),
-      removedCount: args.removedCount,
-      systemInfo: args.systemInfo,
-      ...(loadedDeferredToolNames.length ? { loadedDeferredToolNames } : {}),
-      ...(systemInfoText !== undefined ? { systemInfoText } : {}),
-      ...(args.retainedLists
-        ? {
-            retainedSkills: args.retainedLists.retainedSkills ?? [],
-            retainedImages: args.retainedLists.retainedImages ?? [],
-          }
-        : {}),
-    };
+    const event = this.buildCompactionStateEvent(args);
+    const { id } = event;
     if (this.transcriptFrozen) {
-      return { id, systemInfoText };
+      return event;
     }
     const sessionPath =
       args.cwd !== undefined
@@ -8912,12 +11634,10 @@ export class SessionService implements SessionLike {
     if (!sessionPath) {
       throw new SessionNotFoundError({ sessionId: targetSessionId });
     }
-    withFileLockSync(`${sessionPath}.events.lock`, () => {
-      fs.appendFileSync(
-        sessionPath,
-        `${escapeJsonLineSeparators(JSON.stringify(event))}\n`
-      );
-    });
+    appendTranscriptMetadataRecordSync(sessionPath, JSON.stringify(event));
+    // Every later request of this session is built from the summary, so it
+    // rewrites the prompt on purpose and must not be reported as a break.
+    promptCacheBreakMonitor.resetPrefix(targetSessionId);
     const logPayload: Record<string, unknown> = {
       summaryMessageId: id,
       tokens: args.summaryTokens,
@@ -8935,7 +11655,58 @@ export class SessionService implements SessionLike {
     }
     logInfo('[Session] Compaction summary saved', logPayload);
     // Note: No remote persistence for compaction events at this time
-    return { id, systemInfoText };
+    return event;
+  }
+
+  /**
+   * The compaction summary event {@link saveCompactionSummary} writes for
+   * `args`, without writing it.
+   */
+  public buildCompactionStateEvent(
+    args: CompactionSummaryArgs
+  ): CompactionStateEvent {
+    const targetSessionId = args.sessionId ?? this.currentSessionId;
+    if (!targetSessionId) {
+      throw new MetaError(
+        'Session must exist before calling buildCompactionStateEvent'
+      );
+    }
+    const id = generateUUID();
+    // Frozen here, at the single point every producer funnels through:
+    // rendering reads live tags/origin/date and becomes message 0 of every
+    // later request, so re-rendering per send would rewrite a cached prefix.
+    const systemInfoText = args.systemInfo
+      ? formatSystemReminder(args.systemInfo, {
+          sessionTags: this.getCurrentSessionTags(),
+          sessionOrigin: this.getCurrentSessionOrigin(),
+        })
+      : undefined;
+    return {
+      type: 'compaction_state',
+      id,
+      timestamp: args.timestamp ?? new Date().toISOString(),
+      summaryText: args.summaryText,
+      summaryTokens: args.summaryTokens,
+      summaryKind: args.summaryKind,
+
+      ...(args.anchorMessage ? { anchorMessage: args.anchorMessage } : {}),
+      removedCount: args.removedCount,
+      systemInfo: args.systemInfo,
+      ...(systemInfoText !== undefined ? { systemInfoText } : {}),
+      ...(args.skillsListingText !== undefined
+        ? { skillsListingText: args.skillsListingText }
+        : {}),
+      ...(args.messageReactionsToldThrough !== undefined && {
+        messageReactionsToldThrough: args.messageReactionsToldThrough,
+      }),
+      ...(args.retainedLists
+        ? {
+            retainedSkills: args.retainedLists.retainedSkills ?? [],
+            retainedImages: args.retainedLists.retainedImages ?? [],
+            retainedSpec: args.retainedLists.retainedSpec ?? null,
+          }
+        : {}),
+    };
   }
 
   /**
@@ -8945,34 +11716,7 @@ export class SessionService implements SessionLike {
   public async loadLatestCompactionSummary(
     sessionId?: string
   ): Promise<CompactionStateEvent | null> {
-    const id = sessionId ?? this.currentSessionId;
-    if (!id) return null;
-
-    // Find the session file if sessionId is provided, otherwise use current session path
-    const sessionPath = sessionId
-      ? this.findSessionFile({ sessionId, searchAllProjects: true })
-      : this.getSessionMessagesPath(
-          this.currentSessionId!,
-          this.currentSessionStorageDir
-        );
-    if (!sessionPath || !fs.existsSync(sessionPath)) return null;
-
-    const record = await readLastTranscriptRecord({
-      sessionPath,
-      recordType: 'compaction_state',
-      schema: PersistedCliCompactionStateEventSchema,
-    });
-    if (!record) return null;
-    const latest = await normalizeCompactionStateEvent({
-      persisted: record,
-      sessionId: id,
-    });
-
-    logInfo('[Session] Loaded latest compaction summary', {
-      sessionId: id,
-      found: true,
-    });
-    return latest;
+    return this.loadCompactionSummary({ sessionId, label: 'latest' });
   }
 
   /**
@@ -8985,37 +11729,95 @@ export class SessionService implements SessionLike {
   public async loadLatestLlmCompactionSummary(
     sessionId?: string
   ): Promise<CompactionStateEvent | null> {
-    const id = sessionId ?? this.currentSessionId;
-    if (!id) return null;
-
-    const sessionPath = sessionId
-      ? this.findSessionFile({ sessionId, searchAllProjects: true })
-      : this.getSessionMessagesPath(
-          this.currentSessionId!,
-          this.currentSessionStorageDir
-        );
-    if (!sessionPath || !fs.existsSync(sessionPath)) return null;
-
-    const record = await readLastTranscriptRecord({
-      sessionPath,
-      recordType: 'compaction_state',
-      schema: PersistedCliCompactionStateEventSchema,
+    return this.loadCompactionSummary({
+      sessionId,
+      label: 'latest LLM',
       accept: (candidate) =>
         (candidate.summaryKind ?? CompactionSummaryKind.LlmSummary) ===
         CompactionSummaryKind.LlmSummary,
       memoKey: CompactionSummaryKind.LlmSummary,
     });
+  }
+
+  /**
+   * The current session's transcript as compaction `latest` found it: its
+   * messages and the compaction before it, read in one scan so both come
+   * from the same file. Rejects when there is no session or its file does
+   * not hold the compaction: the window is unavailable then, not empty.
+   */
+  public async loadTranscriptAtCompaction(latest: {
+    id: string;
+    anchorId?: string;
+  }): Promise<TranscriptAtCompaction> {
+    const sessionId = this.currentSessionId;
+    const sessionPath = this.resolveSessionEventPath();
+    if (!sessionId || !sessionPath) {
+      throw new MetaError('No session to read the compaction from');
+    }
+    const { messages, previous } = await readTranscriptAtCompaction(
+      sessionPath,
+      { recordId: latest.id, anchorId: latest.anchorId }
+    );
+    return {
+      messages,
+      previous:
+        previous &&
+        (await normalizeCompactionStateEvent({
+          persisted: PersistedCliCompactionStateEventSchema.parse(previous),
+          sessionId,
+        })),
+    };
+  }
+
+  private async loadCompactionSummary({
+    sessionId,
+    label,
+    accept,
+    memoKey,
+  }: {
+    sessionId?: string;
+    label: string;
+    accept?: (candidate: PersistedCliCompactionStateEvent) => boolean;
+    memoKey?: string;
+  }): Promise<CompactionStateEvent | null> {
+    const id = sessionId ?? this.currentSessionId;
+    if (!id) return null;
+
+    const sessionPath = this.findMessageEventsPath(sessionId);
+    if (!sessionPath) return null;
+
+    const record = await readLastTranscriptRecord({
+      sessionPath,
+      recordType: 'compaction_state',
+      schema: PersistedCliCompactionStateEventSchema,
+      accept,
+      memoKey,
+    });
     if (!record) return null;
-    const latest = await normalizeCompactionStateEvent({
+    const summary = await normalizeCompactionStateEvent({
       persisted: record,
       sessionId: id,
     });
 
-    logInfo('[Session] Loaded latest LLM compaction summary', {
+    logInfo('[Session] Loaded compaction summary', {
       sessionId: id,
+      type: label,
       found: true,
     });
-    return latest;
+    return summary;
+  }
+
+  /**
+   * The transcript of one session: the current session's own file, otherwise
+   * the given session found across all projects. Null when there is no
+   * session or the file does not exist. Every reader of a session's records
+   * resolves it here, so a summary and a message can never come from two
+   * different transcripts.
+   */
+  private findMessageEventsPath(sessionId?: string): string | null {
+    const sessionPath = this.resolveSessionEventPath(sessionId);
+    if (!sessionPath || !fs.existsSync(sessionPath)) return null;
+    return sessionPath;
   }
 
   /**
@@ -9027,14 +11829,8 @@ export class SessionService implements SessionLike {
     const id = sessionId ?? this.currentSessionId;
     if (!id) return [];
 
-    // Find the session file if sessionId is provided, otherwise use current session path
-    const sessionPath = sessionId
-      ? this.findSessionFile({ sessionId, searchAllProjects: true })
-      : this.getSessionMessagesPath(
-          this.currentSessionId!,
-          this.currentSessionStorageDir
-        );
-    if (!sessionPath || !fs.existsSync(sessionPath)) return [];
+    const sessionPath = this.findMessageEventsPath(sessionId);
+    if (!sessionPath) return [];
 
     const events: DroidMessageEvent[] = [];
     const fileStream = fs.createReadStream(sessionPath);
@@ -9063,7 +11859,66 @@ export class SessionService implements SessionLike {
     return events;
   }
 
-  /** Find one delivered user event without loading the rest of the transcript. */
+  /**
+   * The last element {@link getAllMessageEvents} would return, read from the
+   * end of the file so the history before it is never parsed. It opens and
+   * parses the file the same way (following symlinks, unlike the canonical
+   * transcript readers), so the two read and fail alike on a file no one is
+   * writing; it reads up to the size the file has when the scan starts.
+   */
+  public async getLastMessageEvent(
+    sessionId?: string
+  ): Promise<DroidMessageEvent | null> {
+    const sessionPath = this.findMessageEventsPath(sessionId);
+    if (!sessionPath) return null;
+
+    let last: DroidMessageEvent | null = null;
+    const handle = await fs.promises.open(sessionPath, 'r');
+    try {
+      const stat = await handle.stat();
+      // A directory can report a size of 0 (procfs, for one), so the reverse
+      // scan below would read nothing and never reach the read that raises
+      // EISDIR. Delegate to the full read, whose last element this method
+      // returns, so a directory fails here exactly as it does there.
+      if (stat.isDirectory()) {
+        return (await this.getAllMessageEvents(sessionId)).at(-1) ?? null;
+      }
+      await visitTranscriptRecordBuffersReverseFromHandle(
+        handle,
+        (record) => {
+          // A record parses to type "message" only if it spells the word
+          // literally or escapes one of its letters (\u006x/\u007x); the
+          // control-character escapes JSON.stringify emits never match.
+          if (
+            !MESSAGE_RECORD_NEEDLES.some((needle) => record.includes(needle))
+          ) {
+            return;
+          }
+          try {
+            const event: DroidSessionEvent = JSON.parse(
+              record.toString('utf8')
+            );
+            if (event.type === 'message') {
+              last = event as DroidMessageEvent;
+              return false;
+            }
+          } catch {
+            // ignore malformed lines
+          }
+        },
+        { endByte: stat.size }
+      );
+    } finally {
+      await handle.close();
+    }
+    return last;
+  }
+
+  /**
+   * Find one delivered user message without loading the rest of the
+   * transcript. Answers and tool results never match: a tool result is
+   * stored as a User row but reads back as a Tool message.
+   */
   public async getUserMessageEventById(
     sessionId: string,
     messageId: string
@@ -9080,7 +11935,8 @@ export class SessionService implements SessionLike {
           if (
             event.type === 'message' &&
             event.id === messageId &&
-            event.message.role === MessageRole.User
+            convertMessageEventToFactoryDroidMessage(event).role ===
+              MessageRole.User
           ) {
             return event;
           }
@@ -9127,17 +11983,156 @@ export class SessionService implements SessionLike {
         this.currentSessionId,
         this.currentSessionStorageDir
       );
-      withFileLockSync(`${sessionPath}.events.lock`, () => {
-        fs.appendFileSync(
-          sessionPath,
-          `${escapeJsonLineSeparators(JSON.stringify(todoEvent))}\n`
-        );
-      });
+      appendTranscriptMetadataRecordSync(
+        sessionPath,
+        JSON.stringify(todoEvent)
+      );
       // At the moment we only persist to local JSONL. Remote DB persistence
       // can be added later if needed.
     } catch (error) {
       logException(error, 'Failed to persist TODO state');
     }
+  }
+
+  /**
+   * Check one person's reaction change against the current session's
+   * transcript and record it there when it changes something.
+   */
+  public appendMessageReaction(
+    change: MessageReactionChange
+  ): MessageReactionAppendOutcome {
+    if (!this.currentSessionId || this.transcriptFrozen) {
+      throw new MetaError('No session transcript to record the reaction in');
+    }
+    const sessionId = this.currentSessionId;
+    const sessionPath = this.getSessionMessagesPath(
+      sessionId,
+      this.currentSessionStorageDir
+    );
+    const outcome = appendMessageReactionToTranscriptSync({
+      sessionPath,
+      event: {
+        type: 'message_reaction',
+        id: generateUUID(),
+        timestamp: new Date().toISOString(),
+        ...change,
+      },
+    });
+    if (outcome.kind === 'changed' || outcome.kind === 'unchanged') {
+      this.messageReactionsRead = {
+        sessionPath,
+        events: Promise.resolve(outcome.events),
+      };
+    }
+    if (outcome.kind === 'changed') {
+      this.messageReactionChanges += 1;
+      if (this.isCurrentSessionCloudSyncEligible) {
+        void getCloudSyncService().syncMessageReactions(
+          sessionId,
+          outcome.reactions,
+          { consent: this.getCloudSyncConsent() }
+        );
+      } else {
+        // The cloud copy missed this change, so the next load resends.
+        this.resyncedReactionSessionIds.delete(sessionId);
+      }
+    }
+    return outcome;
+  }
+
+  /** Every reaction change recorded on the current session's messages, in order. */
+  public async getMessageReactionEvents(): Promise<
+    readonly MessageReactionEvent[]
+  > {
+    if (!this.currentSessionId) return [];
+    return await this.readStoredMessageReactionEvents(
+      this.getSessionMessagesPath(
+        this.currentSessionId,
+        this.currentSessionStorageDir
+      )
+    );
+  }
+
+  /** Every reaction on the current session's messages. */
+  public async getMessageReactions(): Promise<MessageReaction[]> {
+    return foldMessageReactionChanges(await this.getMessageReactionEvents());
+  }
+
+  private readStoredMessageReactionEvents(
+    sessionPath: string
+  ): Promise<MessageReactionEvent[]> {
+    if (this.messageReactionsRead?.sessionPath === sessionPath) {
+      return this.messageReactionsRead.events;
+    }
+    const read = {
+      sessionPath,
+      events: readMessageReactionEvents(sessionPath),
+    };
+    this.messageReactionsRead = read;
+    read.events.catch(() => {
+      if (this.messageReactionsRead === read) {
+        this.messageReactionsRead = undefined;
+      }
+    });
+    return read.events;
+  }
+
+  /**
+   * Queues the full reaction list of the session just loaded, once per
+   * session in this process. An exit handoff cannot hold the batch-only
+   * reaction write, so a list an earlier process sent without hearing back
+   * reaches the cloud copy here rather than waiting for the next reaction
+   * change. The transcript is read in the background; a reaction change that
+   * lands meanwhile queued a newer list itself, so the one read is dropped.
+   */
+  private resyncMessageReactions(sessionId: string, sessionPath: string): void {
+    if (
+      !this.isCurrentSessionCloudSyncEligible ||
+      this.resyncedReactionSessionIds.has(sessionId)
+    ) {
+      return;
+    }
+    this.resyncedReactionSessionIds.add(sessionId);
+    this.queueStoredMessageReactions(sessionId, sessionPath);
+  }
+
+  /**
+   * Queues the session's stored reaction list for Cloud Sync once it is read,
+   * unless the transcript never had reactions or a reaction change landed
+   * meanwhile, which queued a newer list itself.
+   */
+  private queueStoredMessageReactions(
+    sessionId: string,
+    sessionPath: string
+  ): void {
+    const changesBefore = this.messageReactionChanges;
+    void this.readStoredMessageReactionEvents(sessionPath).then(
+      (events) => {
+        if (this.currentSessionId !== sessionId) {
+          this.resyncedReactionSessionIds.delete(sessionId);
+          return;
+        }
+        if (
+          events.length === 0 ||
+          this.messageReactionChanges !== changesBefore ||
+          !this.isCurrentSessionCloudSyncEligible
+        ) {
+          return;
+        }
+        void getCloudSyncService().syncMessageReactions(
+          sessionId,
+          foldMessageReactionChanges(events),
+          { consent: this.getCloudSyncConsent() }
+        );
+      },
+      (error: unknown) => {
+        this.resyncedReactionSessionIds.delete(sessionId);
+        logWarn('[Session] Failed to read reactions to resync', {
+          sessionId,
+          cause: error,
+        });
+      }
+    );
   }
 
   /**
@@ -9193,32 +12188,31 @@ export class SessionService implements SessionLike {
       /** The daemon worker still owns execution, migrations and hooks. */
       displayOnly?: boolean;
       loadAllMessages?: boolean;
-      sessionStartSource?: SessionStartSource;
+      /**
+       * `startup` when a create adopts the session's existing transcript;
+       * absent means `resume`.
+       */
+      sessionStartSource?: 'startup';
       autoRejectPermissionRequests?: boolean;
       disableBuiltinSkills?: boolean;
       sessionSource?: SessionSource;
       sessionLocation?: SessionLocation;
+      /** The caller posts the returned `modelFallback` notice itself. */
+      deferModelFallbackNotice?: boolean;
+      /** The tool lists a create that adopts the session names for it. */
+      toolLists?: SessionToolLists;
     } = {}
-  ): Promise<DroidSession> {
+  ): Promise<
+    DroidSession & {
+      sessionStart: SessionStartHookParams;
+      modelFallback?: SlotModelFallback;
+    }
+  > {
     await this.ensureFeatureFlagsSettled();
-    let pendingSessionStartSource: SessionStartSource | undefined;
-    // autoRejectPermissionRequests is a one-way latch for a given session: once
-    // a session auto-rejects (no approver), a later reload that omits the flag
-    // (or passes false) must not silently re-enable permission forwarding. Only
-    // a load of a different session establishes a fresh value.
-    const requestedAutoReject = options.autoRejectPermissionRequests ?? false;
-    this.currentSessionAutoRejectPermissionRequests =
-      this.currentSessionId === sessionId
-        ? this.currentSessionAutoRejectPermissionRequests || requestedAutoReject
-        : requestedAutoReject;
-    // Internal reloads must not reintroduce Factory skills after the client
-    // disabled them for the active session.
-    const requestedDisableBuiltinSkills = options.disableBuiltinSkills ?? false;
-    this.currentSessionDisableBuiltinSkills =
-      this.currentSessionId === sessionId
-        ? this.currentSessionDisableBuiltinSkills ||
-          requestedDisableBuiltinSkills
-        : requestedDisableBuiltinSkills;
+    // An executing load must read the appends issued before it; a display-only
+    // one reads the durable prefix and must not hang on a disk wait.
+    const held = !options.displayOnly && this.heldMessageWrites.get(sessionId);
+    if (held) await held.drained.promise;
 
     // Find the session file across all directories (including other projects)
     const sessionMessagesPath = this.findSessionFile({
@@ -9239,8 +12233,34 @@ export class SessionService implements SessionLike {
       });
     }
 
-    const messages: FactoryDroidMessage[] = [];
-    let sessionMetadata: SessionSummaryEvent | null = null;
+    // The first synchronous reader of a transcript this process has not
+    // indexed scans all of it in one step, and so does the first read of its
+    // latest todo state. An executing load runs one scan for both here
+    // instead, in steps. It comes before the conversation read so that an
+    // append issued during the scan is still in what the load reads. The
+    // scan collects the transcript's load records too. A load for display
+    // runs no loop, so it takes none of this.
+    if (!options.displayOnly) {
+      await loadTranscriptReaderCaches({
+        sessionPath: sessionMessagesPath,
+        recordType: 'todo_state',
+      });
+    }
+
+    // A load reads everything it can fail on into locals first (the
+    // transcript, the organization check, the sidecar, the settings service)
+    // and only then changes service state; see the note before the latches.
+    const {
+      sessionMetadata,
+      messages,
+      wasTruncated: wasTruncatedAtCompaction,
+      uiRenderCutoffMessageId,
+      orgVisibility,
+    } = await this.readAdmittedConversation(sessionId, sessionMessagesPath, {
+      allMessages: options.loadAllMessages,
+    });
+
+    const runtimeCwd = getSessionSummaryRuntimeCwd(sessionMetadata);
 
     // Determine the directory where the session file was found
     const sessionDir = path.dirname(sessionMessagesPath);
@@ -9252,15 +12272,20 @@ export class SessionService implements SessionLike {
       // The directory name is just for organization
     }
 
-    // A loaded session's autonomy is persisted session state, not a startup
-    // default: disarm the cloud-defaults re-derive so it is never overwritten.
-    this.autonomyDefaultsSnapshot = null;
+    // A runtime-scoped settings service is created per cwd on first access
+    // and resolves no custom models until initialized; the backfill and the
+    // reasoning-effort clamp below must not read it before then. Awaited
+    // here, ahead of the settings file, so that nothing yields between
+    // reading the file and holding what it says: a tool list saved in
+    // between would be replaced in this service by the older read.
+    await getSettingsService().initialize();
 
     // Read session settings from settings file (in same directory as session file)
     const sessionSettingsPath = path.join(
       sessionDir,
       `${sessionId}.settings.json`
     );
+    let settings: SessionSettings = {};
     let resumeFacts: SettingsProvenanceFact[] | undefined;
     const record = (fact: SettingsProvenanceFact) => resumeFacts?.push(fact);
     let resumeReadiness: object | undefined;
@@ -9275,17 +12300,22 @@ export class SessionService implements SessionLike {
         const loadedSettings = JSON.parse(
           settingsContent
         ) as SessionSettingsWithPendingStart;
-        if (isSessionStartSource(loadedSettings.pendingSessionStartSource)) {
-          pendingSessionStartSource = loadedSettings.pendingSessionStartSource;
-        }
+        // Not settings: the session's first SessionStart run takes the
+        // pending start from the file itself.
         delete loadedSettings.pendingSessionStartSource;
-        this.sessionSettings = loadedSettings;
-        resumeFacts = modelFacts(this.sessionSettings, {
+        delete loadedSettings.pendingSessionStartPreviousSessionId;
+        loadedSettings.missionMachinesPromptBaseline =
+          readMissionMachinesPromptBaseline(
+            loadedSettings.missionMachinesPromptBaseline,
+            sessionId
+          );
+        settings = loadedSettings;
+        resumeFacts = modelFacts(settings, {
           source: SettingsProvenanceSource.SavedSession,
         });
       } catch (error) {
         // If settings file is invalid, start with empty settings
-        this.sessionSettings = {};
+        settings = {};
         logInfo('[Session] Invalid settings file, using empty settings', {
           sessionId,
           error: error instanceof Error ? error.message : 'Unknown error',
@@ -9293,7 +12323,6 @@ export class SessionService implements SessionLike {
       }
     } else {
       // No settings file exists
-      this.sessionSettings = {};
       logInfo(
         '[Session] No settings file found, using empty session settings',
         {
@@ -9301,115 +12330,103 @@ export class SessionService implements SessionLike {
         }
       );
     }
-    this.followTaggedMissionCloudSync();
-    const sessionStartSource =
-      options.sessionStartSource ?? pendingSessionStartSource ?? 'resume';
-    this.syncAutomationSkillSource();
-
-    // Resolve source/location in memory only (never persisted to disk) with
-    // precedence: explicit options (a resuming client re-indicating them) >
-    // the resuming client's surface (TUI/desktop/ACP) > unknown sentinel. The
-    // resolved value lives on the instance for the lifetime of the load so it
-    // can be propagated to subagent spawns, but a later resume re-derives it
-    // from the surface instead of reviving a stale persisted value.
-    this.currentSessionSource = options.sessionSource ??
-      this.surfaceSessionSource(sessionId) ?? {
-        platform: SessionPlatform.Unknown,
-      };
-    this.currentSessionLocation =
-      options.sessionLocation ?? SessionLocation.Unknown;
+    // Read back as raw JSON: validate before a turn replays the prefix.
+    settings.btwSource = SessionSettingsSchema.shape.btwSource.parse(
+      settings.btwSource
+    );
+    const missionCloudSyncAllowed =
+      SessionService.isTaggedMissionCloudSyncAllowed(settings.tags);
+    const automationRunId = SessionService.getAutomationRunId(settings.tags);
+    const sessionStartSource = options.sessionStartSource ?? 'resume';
 
     // Backfill any missing settings from global defaults (for older sessions
     // that were created before session-scoped settings existed).
-    if (this.sessionSettings.assistantActiveTimeMs === undefined) {
-      this.sessionSettings.assistantActiveTimeMs = 0;
+    if (settings.assistantActiveTimeMs === undefined) {
+      settings.assistantActiveTimeMs = 0;
     }
     {
       const settingsService = getSettingsService();
-      // A runtime-scoped settings service is created per cwd on first access
-      // and resolves no custom models until initialized; the backfill and the
-      // reasoning-effort clamp below must not read it before then.
-      await settingsService.initialize();
       resumeReadiness = settingsService.getModelPreferenceReadiness();
-      if (this.sessionSettings.model === undefined) {
-        this.sessionSettings.model = settingsService.getModel(
-          undefined,
-          record
-        );
+      if (settings.model === undefined) {
+        settings.model = settingsService.getModel(undefined, record);
       }
-      if (this.sessionSettings.reasoningEffort === undefined) {
-        this.sessionSettings.reasoningEffort =
-          settingsService.getReasoningEffort(record);
+      if (settings.reasoningEffort === undefined) {
+        settings.reasoningEffort = settingsService.getReasoningEffort(record);
       }
       if (
-        this.sessionSettings.interactionMode === undefined ||
-        this.sessionSettings.autonomyMode === undefined
+        settings.interactionMode === undefined ||
+        settings.autonomyMode === undefined
       ) {
         // First try to derive from the session's own autonomyMode (older
         // sessions stored autonomyMode but not the decoupled fields).
         // Fall back to global settings only if the session has nothing.
-        const sessionAutonomyMode = this.sessionSettings.autonomyMode;
+        const sessionAutonomyMode = settings.autonomyMode;
+        // The session's own level stays uncapped here: org policy
+        // revalidation caps it through setAutonomyLevel, which also
+        // re-derives the autonomyMode kept below. A global default is capped
+        // as it resolves.
         const resolvedBackfill = sessionAutonomyMode
-          ? resolveInteractionSettingsWithLegacyFallback({
-              interactionMode: undefined,
-              autonomyLevel: undefined,
-              autonomyMode: sessionAutonomyMode,
-            })
-          : resolveInteractionSettingsWithLegacyFallback({
-              interactionMode: settingsService.getInteractionMode(),
-              autonomyLevel: settingsService.getAutonomyLevel(),
-              autonomyMode: settingsService.getAutonomyMode(),
-            });
-        if (this.sessionSettings.interactionMode === undefined) {
-          this.sessionSettings.interactionMode =
+          ? resolveInteractionSettingsWithLegacyFallback(
+              {
+                interactionMode: undefined,
+                autonomyLevel: undefined,
+                autonomyMode: sessionAutonomyMode,
+              },
+              undefined
+            )
+          : resolveInteractionSettingsWithLegacyFallback(
+              {
+                interactionMode: settingsService.getInteractionMode(),
+                autonomyLevel: settingsService.getAutonomyLevel(),
+                autonomyMode: settingsService.getAutonomyMode(),
+              },
+              getManagedMaxAutonomyLevel()
+            );
+        if (settings.interactionMode === undefined) {
+          settings.interactionMode =
             resolvedBackfill.interactionMode ?? DroidInteractionMode.Auto;
         }
-        if (this.sessionSettings.autonomyLevel === undefined) {
-          this.sessionSettings.autonomyLevel =
+        if (settings.autonomyLevel === undefined) {
+          settings.autonomyLevel =
             resolvedBackfill.autonomyLevel ?? AutonomyLevel.Off;
         }
-        if (this.sessionSettings.autonomyMode === undefined) {
-          this.sessionSettings.autonomyMode = deriveAutonomyMode(
-            this.sessionSettings.interactionMode,
-            this.sessionSettings.autonomyLevel
+        if (settings.autonomyMode === undefined) {
+          settings.autonomyMode = deriveAutonomyMode(
+            settings.interactionMode,
+            settings.autonomyLevel
           );
         }
       }
       if (
-        this.sessionSettings.specModeModel === undefined &&
+        settings.specModeModel === undefined &&
         settingsService.hasSpecModeModel()
       ) {
-        this.sessionSettings.specModeModel =
-          settingsService.getSpecModeModel(record);
-        this.sessionSettings.specModeReasoningEffort =
+        settings.specModeModel = settingsService.getSpecModeModel(record);
+        settings.specModeReasoningEffort =
           settingsService.getSpecModeReasoningEffort(record);
       }
     }
 
     const hadStaleCompactionModelSnapshot =
-      this.sessionSettings.compactionModel !== undefined;
-    delete this.sessionSettings.compactionModel;
+      settings.compactionModel !== undefined;
+    delete settings.compactionModel;
 
-    const effortBeforeClamp = this.sessionSettings.reasoningEffort;
-    const specEffortBeforeClamp = this.sessionSettings.specModeReasoningEffort;
+    const effortBeforeClamp = settings.reasoningEffort;
+    const specEffortBeforeClamp = settings.specModeReasoningEffort;
     // Clamp reasoning efforts to supported values for the model.
     // Persisted settings may contain efforts that are no longer valid
     // (e.g., user had Anthropic model with "Max", then switched to OpenAI).
-    if (this.sessionSettings.model && this.sessionSettings.reasoningEffort) {
-      this.sessionSettings.reasoningEffort = clampReasoningEffortForModel(
-        this.sessionSettings.model,
-        this.sessionSettings.reasoningEffort
+    if (settings.model && settings.reasoningEffort) {
+      settings.reasoningEffort = clampReasoningEffortForModel(
+        settings.model,
+        settings.reasoningEffort
       );
     }
-    if (
-      this.sessionSettings.specModeModel &&
-      this.sessionSettings.specModeReasoningEffort
-    ) {
-      this.sessionSettings.specModeReasoningEffort =
-        clampReasoningEffortForModel(
-          this.sessionSettings.specModeModel,
-          this.sessionSettings.specModeReasoningEffort
-        );
+    if (settings.specModeModel && settings.specModeReasoningEffort) {
+      settings.specModeReasoningEffort = clampReasoningEffortForModel(
+        settings.specModeModel,
+        settings.specModeReasoningEffort
+      );
     }
 
     resumeFacts?.push(
@@ -9418,24 +12435,97 @@ export class SessionService implements SessionLike {
           reasoningEffort: effortBeforeClamp,
           specModeReasoningEffort: specEffortBeforeClamp,
         },
-        this.sessionSettings
+        settings
       )
     );
 
+    const restoredTokenUsage = settings.tokenUsage
+      ? normalizeTokenUsage(settings.tokenUsage)
+      : undefined;
+    // The last-call snapshot lets the context meter show the pre-resume state
+    // before the first new turn (CLI-1143). Normalized even when absent:
+    // SessionService is a singleton, so a legacy session with no persisted
+    // snapshot must clear any value left by a previously resumed session
+    // rather than inherit its stale context meter.
+    const restoredLastCallTokenUsage = normalizeLastCallTokenUsage(
+      settings.lastCallTokenUsage
+    );
+    if (restoredTokenUsage) {
+      settings.tokenUsage = { ...restoredTokenUsage };
+      settings.inclusiveTokenUsage = computeSessionInclusiveTokenUsage({
+        tokenUsage: settings.tokenUsage,
+        childInclusiveTokenUsageBySessionId:
+          settings.childInclusiveTokenUsageBySessionId,
+      });
+    }
+    // Resolve source/location in memory only (never persisted to disk) with
+    // precedence: explicit options (a resuming client re-indicating them) >
+    // the resuming client's surface (TUI/desktop/ACP) > unknown sentinel. The
+    // resolved value lives on the instance for the lifetime of the load so it
+    // can be propagated to subagent spawns, but a later resume re-derives it
+    // from the surface instead of reviving a stale persisted value.
+    const resolvedSessionSource = options.sessionSource ??
+      this.surfaceSessionSource(sessionId) ?? {
+        platform: SessionPlatform.Unknown,
+      };
+
+    // Read last: nothing is awaited between here and the install below, so
+    // the set installed is the file's at that moment, with any load this
+    // process recorded while the load was reading. A load for display
+    // installs none.
+    const recordedDeferredTools = options.displayOnly
+      ? undefined
+      : readLoadedDeferredToolsSync(sessionMessagesPath);
+
+    // Service state changes from here on. Nothing between here and
+    // setActiveSession reads saved data or awaits, so a load that failed above
+    // left the active session, and the settings the next new session starts
+    // from, as they were.
+    assertMayStart('loadSession');
+
+    // autoRejectPermissionRequests is a one-way latch for a given session: once
+    // a session auto-rejects (no approver), a later reload that omits the flag
+    // (or passes false) must not silently re-enable permission forwarding. Only
+    // a load of a different session establishes a fresh value.
+    const requestedAutoReject = options.autoRejectPermissionRequests ?? false;
+    this.currentSessionAutoRejectPermissionRequests =
+      this.currentSessionId === sessionId
+        ? this.currentSessionAutoRejectPermissionRequests || requestedAutoReject
+        : requestedAutoReject;
+    // Internal reloads must not reintroduce Factory skills after the client
+    // disabled them for the active session.
+    const requestedDisableBuiltinSkills = options.disableBuiltinSkills ?? false;
+    this.currentSessionDisableBuiltinSkills =
+      this.currentSessionId === sessionId
+        ? this.currentSessionDisableBuiltinSkills ||
+          requestedDisableBuiltinSkills
+        : requestedDisableBuiltinSkills;
+    if (settings.btwSource?.disableBuiltinSkills) {
+      this.currentSessionDisableBuiltinSkills = true;
+    }
+    // A loaded session's autonomy is persisted session state, not a startup
+    // default: disarm the cloud-defaults re-derive so it is never overwritten.
+    this.autonomyDefaultsSnapshot = null;
+    this.sessionSettings = settings;
+    getSettingsService().setMissionCloudSyncAllowed(missionCloudSyncAllowed);
+    this.syncAutomationSkillSource(automationRunId);
+    this.currentSessionSource = resolvedSessionSource;
+    this.currentSessionLocation =
+      options.sessionLocation ?? SessionLocation.Unknown;
+
     // Restore token usage from settings or initialize to zero
-    if (this.sessionSettings.tokenUsage) {
-      this.sessionTokenUsage = normalizeTokenUsage(
-        this.sessionSettings.tokenUsage
-      );
-      this.sessionSettings.tokenUsage = { ...this.sessionTokenUsage };
+    if (restoredTokenUsage) {
+      this.sessionTokenUsage = restoredTokenUsage;
+      this.hasManagedCounts = mayHoldManagedTokenCounts(this.sessionTokenUsage);
+      this.lastCallTokenUsage = restoredLastCallTokenUsage;
+      this.withheldLastCallContextTokens = undefined;
       logInfo('[Session] Token usage restored from settings', {
         sessionId,
-        inputTokens: this.sessionSettings.tokenUsage?.inputTokens,
-        outputTokens: this.sessionSettings.tokenUsage?.outputTokens,
-        cachedTokensWritten:
-          this.sessionSettings.tokenUsage?.cacheCreationTokens,
-        cachedTokensRead: this.sessionSettings.tokenUsage?.cacheReadTokens,
-        reasoningTokens: this.sessionSettings.tokenUsage?.thinkingTokens,
+        inputTokens: settings.tokenUsage?.inputTokens,
+        outputTokens: settings.tokenUsage?.outputTokens,
+        cachedTokensWritten: settings.tokenUsage?.cacheCreationTokens,
+        cachedTokensRead: settings.tokenUsage?.cacheReadTokens,
+        reasoningTokens: settings.tokenUsage?.thinkingTokens,
       });
     } else {
       this.resetTokenUsage();
@@ -9447,86 +12537,6 @@ export class SessionService implements SessionLike {
         ),
       });
     }
-    // Restore the last-call usage snapshot so the context meter reflects the
-    // pre-resume state before the first new turn (CLI-1143). Normalize
-    // unconditionally: SessionService is a singleton, so a legacy session with
-    // no persisted snapshot must clear any value left by a previously resumed
-    // session rather than inherit its stale context meter.
-    this.lastCallTokenUsage = normalizeLastCallTokenUsage(
-      this.sessionSettings.lastCallTokenUsage
-    );
-    this.recomputeInclusiveTokenUsage();
-
-    // A session created with a bare mission tag before this CLI knew the
-    // identity shape gains it on load, the same way a new session does.
-    const missionV2Tags = this.withMissionV2Identity(
-      this.sessionSettings.tags,
-      sessionId
-    );
-    if (!options.displayOnly && missionV2Tags !== this.sessionSettings.tags) {
-      this.sessionSettings.tags = missionV2Tags;
-      this.setCurrentSessionId(sessionId);
-      this.saveSessionSettings({ async: false, shouldSyncToCloud: true });
-      this.setCurrentSessionId(null);
-    }
-
-    let wasTruncatedAtCompaction = false;
-    let uiRenderCutoffMessageId: string | null = null;
-    let latestCompaction: CompactionStateEvent | null = null;
-    if (options.loadAllMessages) {
-      const {
-        sessionMetadata: parsedMetadata,
-        messages: parsedMessages,
-        latestCompaction: parsedLatestCompaction,
-      } = await readSessionSummaryAndMessagesFromJsonl({
-        sessionPath: sessionMessagesPath,
-      });
-
-      sessionMetadata = parsedMetadata;
-      messages.push(...parsedMessages);
-      latestCompaction = parsedLatestCompaction;
-    } else {
-      const {
-        sessionMetadata: parsedMetadata,
-        messages: parsedMessages,
-        latestCompaction: parsedLatestCompaction,
-        retainedFromAnchorId,
-        wasTruncated,
-      } = await readSessionWithCompactionTruncation({
-        sessionPath: sessionMessagesPath,
-      });
-
-      sessionMetadata = parsedMetadata;
-      messages.push(...parsedMessages);
-      wasTruncatedAtCompaction = wasTruncated;
-      latestCompaction = parsedLatestCompaction;
-      // The display boundary is derived from the anchor the reader cut at,
-      // exactly as the live path derives it after a compaction; compaction
-      // records carry no separate UI state.
-      uiRenderCutoffMessageId =
-        deriveUiRenderCutoffMessageId(parsedMessages, {
-          anchorMessageId: retainedFromAnchorId,
-        }) ?? null;
-    }
-
-    if (!sessionMetadata) {
-      throw new MetaError('Invalid session file: missing session_start event');
-    }
-    const orgVisibility = await resolveActiveOrgVisibility(
-      getRuntimeAuthConfig()
-    );
-    if (
-      !isSessionVisibleForActiveOrg({
-        sessionOrganizationId: sessionMetadata.organizationId,
-        activeOrganizationId: orgVisibility.activeOrganizationId,
-        additionalOrganizationIds: orgVisibility.additionalOrganizationIds,
-        airgapEnabled: orgVisibility.airgapEnabled,
-      })
-    ) {
-      throw new SessionNotFoundError({ sessionId });
-    }
-
-    const runtimeCwd = getSessionSummaryRuntimeCwd(sessionMetadata);
 
     // If the session file lives in the btw directory, mark it so writes
     // continue going to the btw dir instead of a project-dir path.
@@ -9546,6 +12556,16 @@ export class SessionService implements SessionLike {
       title: sessionMetadata.title,
       historyTruncatedAtCompaction: wasTruncatedAtCompaction,
     });
+    // A session created with a bare mission tag before this CLI knew the
+    // identity shape gains it on load, the same way a new session does.
+    const missionV2Tags = this.withMissionV2Identity(
+      this.sessionSettings.tags,
+      sessionId
+    );
+    if (!options.displayOnly && missionV2Tags !== this.sessionSettings.tags) {
+      this.sessionSettings.tags = missionV2Tags;
+      this.saveSessionSettings({ async: false, shouldSyncToCloud: true });
+    }
     if (wasTruncatedAtCompaction) {
       // The reader's own log fires before the session becomes active and so
       // carries no session id; this is the per-session record of the cut.
@@ -9554,35 +12574,23 @@ export class SessionService implements SessionLike {
         count: messages.length,
       });
     }
-    if (latestCompaction?.loadedDeferredToolNames?.length) {
-      getDeferredToolsService().markLoadedBatch(
+    if (recordedDeferredTools) {
+      this.restoreDeferredTools(
         sessionId,
-        latestCompaction.loadedDeferredToolNames
+        recordedDeferredTools,
+        this.sessionSettings.tags
       );
     }
     this.refreshProviderRouting({ refreshRouting: true });
-    if (
-      !options.displayOnly &&
-      options.sessionStartSource === undefined &&
-      pendingSessionStartSource !== undefined
-    ) {
-      // Consume the persisted source before running hooks so retries cannot
-      // execute one-time creation hooks twice.
-      this.saveSessionSettings({ async: false, shouldSyncToCloud: false });
-    }
     this.lastMessageId =
       messages.findLast((message) => !isPersistedHookMessage(message))?.id ??
       null;
-    this.persistedMessageIds = new Set(messages.map((message) => message.id));
-    this.activeUserMessageSource = undefined;
+    this.persistedMessageSeqs = new Map(
+      messages.map((message) => [message.id, message.seq])
+    );
+    this.activeUserMessageSource =
+      messages.findLast(startsUserTurn)?.userMessageSource;
     this.onboardingTurn = undefined;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const userMessageSource = messages[i]?.userMessageSource;
-      if (userMessageSource) {
-        this.activeUserMessageSource = userMessageSource;
-        break;
-      }
-    }
     this.resetSessionTokenUsageEmitter();
     // CLI-1143: the restored last-call usage reaches the client via the load
     // response (SessionController -> DaemonSessionController), mirroring how
@@ -9592,9 +12600,9 @@ export class SessionService implements SessionLike {
       tokenUsage: this.getTokenUsage(),
       inclusiveTokenUsage: this.recomputeInclusiveTokenUsage(),
       lastCallTokenUsage: { ...this.lastCallTokenUsage },
+      contextUsageRatio: this.getContextUsageRatio(),
     });
     this.sessionEndHooksExecuted = false;
-    this.sessionEndListenersNotified = false;
     // Compaction reloads the session it runs in; that session keeps its key.
     if (this.promptCacheKeyLease?.sessionId !== sessionId) {
       this.promptCacheKeyLease = undefined;
@@ -9615,6 +12623,17 @@ export class SessionService implements SessionLike {
         sessionSource: this.currentSessionSource,
         tags: this.sessionSettings.tags,
       });
+      // Another process may have changed the reactions since the last read.
+      this.messageReactionsRead = undefined;
+      if (
+        isSessionVisibleForActiveOrg({
+          sessionOrganizationId: sessionMetadata.organizationId,
+          activeOrganizationId: orgVisibility.activeOrganizationId,
+          airgapEnabled: orgVisibility.airgapEnabled,
+        })
+      ) {
+        this.resyncMessageReactions(sessionId, sessionMessagesPath);
+      }
     }
     const missionTagMetadata = getMissionSessionTagMetadata(
       this.sessionSettings.tags
@@ -9637,9 +12656,13 @@ export class SessionService implements SessionLike {
     // that funnels previously-separate concerns: known-id check
     // (FAC-19594 / FAC-16834 Pattern A), hard deprecation, org model policy,
     // and provider lock.
-    if (!options.displayOnly) {
-      await this.migrateSessionModelsOnLoad(messages, record);
-    }
+    const modelFallback = options.displayOnly
+      ? undefined
+      : this.migrateSessionModelsOnLoad(record);
+    const modelFallbackNotice = options.deferModelFallbackNotice
+      ? undefined
+      : this.postModelFallbackNotice(sessionId, modelFallback, messages);
+    if (modelFallbackNotice) messages.push(modelFallbackNotice);
     if (resumeFacts) {
       logInfo('[Session] Settings loaded from file', {
         sessionId,
@@ -9669,26 +12692,18 @@ export class SessionService implements SessionLike {
       this.saveSessionSettings({ async: true, shouldSyncToCloud: true });
     }
 
-    // Inform telemetry client of the loaded active session
-    const runtimeScope = getAgentRuntimeScope();
-    if (runtimeScope) {
-      runtimeScope.setSessionId(sessionId);
-    } else {
+    // A scoped agent already carries the id from setActiveSession; only the
+    // process-wide telemetry client still has to learn the loaded session.
+    if (!getAgentRuntimeScope()) {
       CliTelemetryClient.getInstance().setSessionId(sessionId);
     }
 
+    // Set in the turn this session became current, ahead of the waits
+    // below: by the time the load returns, another session can be.
+    if (options.toolLists) this.setToolSelectionOverrides(options.toolLists);
+
     // Notify UI hooks that session settings have been restored
     this.emitSessionSettingsChanged();
-
-    // Execute SessionStart hooks for resumed session. A droid opened from
-    // the Droids view already ran them in its daemon worker.
-    if (!options.displayOnly) {
-      await this.executeSessionStartHooks(
-        sessionStartSource,
-        sessionMetadata.parent || undefined,
-        sessionMetadata.callingSessionId || undefined
-      );
-    }
 
     // Populate PDF content from disk for frontend display
     const messagesWithPdfContent =
@@ -9697,10 +12712,6 @@ export class SessionService implements SessionLike {
     // Mark true only for real resumes so startup pre-created sessions do not
     // inherit resume-only first-turn behavior.
     this.wasSessionResumed = sessionStartSource === 'resume';
-
-    if (this.getToolExecutionMode() !== ToolExecutionMode.DirectOnly) {
-      void prewarmReplWorker({ cwd: runtimeCwd ?? getAgentWorkingDirectory() });
-    }
 
     // Warm the connector tools cache now so the fetch races session setup
     // rather than the first turn's request build, letting that turn route
@@ -9731,8 +12742,14 @@ export class SessionService implements SessionLike {
       decompMissionId:
         missionTagMetadata?.missionId ?? sessionMetadata.decompMissionId,
       tokenUsage: this.getTokenUsage(),
-      wasTruncatedAtCompaction,
       uiRenderCutoffMessageId,
+      ...(modelFallback ? { modelFallback } : {}),
+      sessionStart: {
+        sessionId,
+        source: sessionStartSource,
+        previousSessionId: sessionMetadata.parent || undefined,
+        callingSessionId: sessionMetadata.callingSessionId || undefined,
+      },
     };
   }
 
@@ -9836,15 +12853,26 @@ export class SessionService implements SessionLike {
       return nonEmpty;
     }
 
-    const currentProjectSessions = nonEmpty.filter((s) => s.isCurrentProject);
-    const otherSessions = nonEmpty
-      .filter((s) => !s.isCurrentProject)
-      .sort((a, b) => b.modifiedTime.getTime() - a.modifiedTime.getTime())
-      .slice(0, maxOtherSessions);
-
-    return [...currentProjectSessions, ...otherSessions].sort(
-      (a, b) => b.modifiedTime.getTime() - a.modifiedTime.getTime()
+    // The cap counts runs: sessions the user started, each with the Task
+    // subagents under it. A run is kept or dropped whole, by its own folder
+    // and recency, so the picker never holds part of a branch it archives
+    // whole. A subagent with no run is in no picker tab, so none is kept.
+    const runs = sessionRuns(nonEmpty);
+    const keptOtherRuns = new Set(
+      nonEmpty
+        .filter((s) => runs.get(s.id) === s && !s.isCurrentProject)
+        .sort(byRecency)
+        .slice(0, maxOtherSessions)
     );
+
+    return nonEmpty
+      .filter((s) => {
+        const run = runs.get(s.id);
+        return (
+          run !== undefined && (run.isCurrentProject || keptOtherRuns.has(run))
+        );
+      })
+      .sort(byRecency);
   }
 
   public async getSessionListPage(options?: {
@@ -9925,6 +12953,48 @@ export class SessionService implements SessionLike {
     return this.currentSessionId;
   }
 
+  public getCurrentSessionGeneration(): number {
+    return this.currentSessionGeneration;
+  }
+
+  /**
+   * Tracks a request that will make `sessionId` current (a new session when
+   * undefined) from its arrival until it settles; the caller runs the returned
+   * function after the request's response, success or error, is written. A
+   * request for the session already current is not a switch.
+   */
+  public beginSessionSwitch(sessionId: string | undefined): () => void {
+    if (!this.isSessionSwitch(sessionId)) return () => {};
+    this.pendingSessionSwitches += 1;
+    let settled = false;
+    return () => {
+      // A second settle would hide another request's pending switch.
+      if (settled) return;
+      settled = true;
+      this.pendingSessionSwitches -= 1;
+    };
+  }
+
+  public isSessionSwitchPending(): boolean {
+    return this.pendingSessionSwitches > 0;
+  }
+
+  /** Whether a load has replaced, or is replacing, `sessionId` as current at `generation`. */
+  public isSessionGone({
+    sessionId,
+    generation,
+  }: Readonly<{ sessionId: string; generation: number }>): boolean {
+    return (
+      this.isSessionSwitchPending() ||
+      this.currentSessionGeneration !== generation ||
+      this.currentSessionId !== sessionId
+    );
+  }
+
+  private isSessionSwitch(sessionId: string | null | undefined): boolean {
+    return sessionId !== this.currentSessionId;
+  }
+
   public closeResponsesWsSession(): void {
     this.responsesWsGeneration += 1;
     this.responsesWs?.transport.close();
@@ -9988,19 +13058,18 @@ export class SessionService implements SessionLike {
       request.apiProvider,
       ...authScope,
     ]);
+    const matches = this.responsesWs?.scope === scope;
     if (generation !== this.responsesWsGeneration) {
-      return this.responsesWs?.scope === scope
-        ? this.responsesWs.transport
-        : undefined;
+      return matches ? this.responsesWs?.transport : undefined;
     }
-    if (this.responsesWs?.scope !== scope) {
+    if (!matches) {
       this.closeResponsesWsSession();
       this.responsesWs = {
         scope,
         transport: new OpenAIResponsesWsSession({ ...request, webSocketUrl }),
       };
     }
-    return this.responsesWs.transport;
+    return this.responsesWs?.transport;
   }
 
   /**
@@ -10179,6 +13248,46 @@ export class SessionService implements SessionLike {
       autoRejectPermissionRequests;
   }
 
+  /**
+   * Runs in the main session's process at fork time, the only place its
+   * last request prefix and load options are known.
+   */
+  private captureBtwSource(
+    sourceSessionId: string,
+    sourceSettings: SessionSettings | null,
+    trimmedEvents: readonly string[]
+  ): SessionSettings['btwSource'] {
+    const snapshot =
+      getHeldPromptCacheSnapshot(sourceSessionId) ??
+      getFreshChatPrefixSnapshot(sourceSessionId, Number.MAX_SAFE_INTEGER);
+    const sideChatFields = snapshot
+      ? SideChatPrefixFieldsSchema.safeParse(snapshot)
+      : undefined;
+    const { hasOutputFormat, toolExecutionMode, reattachedReminders } =
+      sideChatFields?.success ? sideChatFields.data : {};
+    const inFlightTail = describeInFlightTail(trimmedEvents);
+    return {
+      ...(inFlightTail ? { inFlightTail } : {}),
+      sessionId: sourceSessionId,
+      disableBuiltinSkills:
+        sourceSessionId === this.currentSessionId
+          ? this.areBuiltinSkillsDisabled()
+          : sourceSettings?.btwSource?.disableBuiltinSkills,
+      ...(snapshot && toolExecutionMode && !hasOutputFormat
+        ? {
+            prefix: {
+              modelId: snapshot.modelId,
+              toolExecutionMode,
+              systemMessage: snapshot.systemMessage,
+              tools: snapshot.tools,
+              ...(reattachedReminders ? { reattachedReminders } : {}),
+              capturedAt: snapshot.capturedAt,
+            },
+          }
+        : {}),
+    };
+  }
+
   public areBuiltinSkillsDisabled(): boolean {
     return (
       this.processDisableBuiltinSkills ||
@@ -10238,6 +13347,10 @@ export class SessionService implements SessionLike {
   /** Daemon (Hackbot HQ): this session's workstream profile, if any. */
   public getWorkstreamProfile(): 'hackbot-hq' | undefined {
     return this.sessionSettings.workstreamProfile;
+  }
+
+  public areProcessBuiltinSkillsDisabled(): boolean {
+    return this.processDisableBuiltinSkills;
   }
 
   public setDisableBuiltinSkills(disableBuiltinSkills: boolean): void {
@@ -10483,17 +13596,40 @@ export class SessionService implements SessionLike {
 
   /**
    * Writes the identity a bare `mission-v2` tag stands for into the tag.
-   * Agents arrive with their full identity and pass through.
+   * Agents arrive with their full identity and pass through. A top-level
+   * session an older CLI rewrote as an orchestrator gets its kind back first,
+   * and one without the top-level marker gains it, so a later rewrite can be
+   * undone too. A lead being created takes how it reaches the human from this
+   * droid, replacing whatever its client sent: only this droid knows whether
+   * it has MessageUser. It also turns outcome evidence on, which this droid's
+   * prompt follows. One loaded keeps what it started with.
    */
   private withMissionV2Identity(
-    tags: SessionTag[] | undefined,
-    sessionId: string
+    persistedTags: SessionTag[] | undefined,
+    sessionId: string,
+    { creating = false }: { creating?: boolean } = {}
   ): SessionTag[] | undefined {
+    const tags = restoreTopLevelMissionV2Kind(
+      creating ? withoutMissionV2UserMessaging(persistedTags) : persistedTags
+    );
     const identity = resolveMissionV2Identity(tags, sessionId);
-    if (!identity || getMissionV2SessionTagMetadata(tags) !== undefined) {
-      return tags;
-    }
-    return upsertMissionV2SessionTag(tags, { metadata: identity });
+    if (!identity) return tags;
+    const lead =
+      creating && identity.kind === MissionV2SessionKind.Orchestrator;
+    const messaging = lead ? getNewMissionLeadMessaging() : {};
+    const identified =
+      messaging.userMessaging === undefined &&
+      getMissionV2SessionTagMetadata(tags) !== undefined &&
+      (identity.kind !== MissionV2SessionKind.TopLevel ||
+        hasTopLevelMissionV2Marker(tags))
+        ? tags
+        : upsertMissionV2SessionTag(tags, {
+            metadata: { ...identity, ...messaging },
+          });
+    const evidencePatch = lead ? missionV2EvidencePatch(identified) : undefined;
+    return evidencePatch
+      ? applySessionTagPatch(identified, evidencePatch)
+      : identified;
   }
 
   /** Records the Missions 2.0 session's shared context space in its tag. */
@@ -10592,6 +13728,206 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * The current session's conversation as a load reads it from the
+   * transcript, for a session that starts with history it did not live
+   * through. Applies the load's compaction cut to this session's state.
+   */
+  public async readCurrentSessionConversation(): Promise<{
+    messages: FactoryDroidMessage[];
+    uiRenderCutoffMessageId: string | null;
+  }> {
+    const sessionId = this.currentSessionId;
+    if (!sessionId) {
+      throw new MetaError('No current session to read');
+    }
+    const { messages, wasTruncated, uiRenderCutoffMessageId } =
+      await SessionService.readConversationFromCompaction(
+        this.getSessionMessagesPath(sessionId, this.currentSessionStorageDir)
+      );
+    this.historyTruncatedAtCompaction = wasTruncated;
+    return { messages, uiRenderCutoffMessageId };
+  }
+
+  /**
+   * The messages `loadSession` returns for `sessionId`, read from its
+   * transcript without resuming it, so no settings, hooks or other session
+   * state change.
+   */
+  public async readSessionMessages(
+    sessionId: string
+  ): Promise<FactoryDroidMessage[]> {
+    const sessionPath = this.findSessionFile({
+      sessionId,
+      searchAllProjects: true,
+    });
+    if (!sessionPath) {
+      throw new SessionNotFoundError({ sessionId });
+    }
+    const { messages } = await this.readAdmittedConversation(
+      sessionId,
+      sessionPath
+    );
+    return populateMessagesWithPdfContent(messages);
+  }
+
+  /**
+   * The conversation a load reads from `sessionId`'s transcript at
+   * `sessionPath`: from its latest compaction anchor on, or whole with
+   * `allMessages`. The reader rejects a transcript without a `session_start`
+   * header, and a transcript of an organization the active one cannot see is
+   * not found, as the session list hides it. Returns the visibility it
+   * checked against with the conversation.
+   */
+  private async readAdmittedConversation(
+    sessionId: string,
+    sessionPath: string,
+    { allMessages = false }: { allMessages?: boolean } = {}
+  ) {
+    const conversation = allMessages
+      ? {
+          ...(await readSessionSummaryAndMessagesFromJsonl({ sessionPath })),
+          wasTruncated: false,
+          uiRenderCutoffMessageId: null,
+        }
+      : await SessionService.readConversationFromCompaction(sessionPath);
+    const orgVisibility = await resolveActiveOrgVisibility(
+      getRuntimeAuthConfig()
+    );
+    if (
+      !isSessionVisibleForActiveOrg({
+        sessionOrganizationId: conversation.sessionMetadata.organizationId,
+        activeOrganizationId: orgVisibility.activeOrganizationId,
+        additionalOrganizationIds: orgVisibility.additionalOrganizationIds,
+        airgapEnabled: orgVisibility.airgapEnabled,
+      })
+    ) {
+      throw new SessionNotFoundError({ sessionId });
+    }
+    return { ...conversation, orgVisibility };
+  }
+
+  /**
+   * A transcript's conversation from its latest compaction anchor on, with
+   * the display boundary derived from that anchor exactly as the live path
+   * derives it after a compaction; compaction records carry no separate UI
+   * state.
+   */
+  private static async readConversationFromCompaction(sessionPath: string) {
+    const { sessionMetadata, messages, retainedFromAnchorId, wasTruncated } =
+      await readSessionWithCompactionTruncation({ sessionPath });
+    return {
+      sessionMetadata,
+      messages,
+      wasTruncated,
+      uiRenderCutoffMessageId: deriveUiRenderCutoffMessageId(
+        messages,
+        retainedFromAnchorId
+      ),
+    };
+  }
+
+  /**
+   * What a session opened to run a loop starts with: the tools its file
+   * records as loaded, then the file tools of an automation run, which the
+   * run reminder tells it to change `memory/` and `skills/` through, so it
+   * must not have to find them through ToolSearch first. In that order, so a
+   * tool the file already records is not recorded again.
+   */
+  private restoreDeferredTools(
+    sessionId: string,
+    recorded: readonly string[],
+    tags: SessionTag[] | undefined
+  ): void {
+    getDeferredToolsService().restore(sessionId, recorded);
+    if (isAutomationRunSession(tags) && areAutomationMemoryToolsEnabled()) {
+      this.preloadDeferredTools(
+        sessionId,
+        AUTOMATION_FILE_CLI_TOOLS.map(exactSelector)
+      );
+    }
+  }
+
+  /**
+   * A load the host makes on its own initiative: for a prompt it is about to
+   * send, an automation run's start, a call already dispatched. None of
+   * those may fail for want of the record, so an append that throws is
+   * logged and the tool stays deferred in this runtime, for the model to
+   * find through ToolSearch.
+   */
+  public preloadDeferredTools(
+    sessionId: string | null | undefined,
+    selectors: readonly string[]
+  ): void {
+    try {
+      this.loadDeferredTools(sessionId, selectors);
+    } catch (error) {
+      logException(error, 'Failed to record a preloaded deferred tool');
+    }
+  }
+
+  /**
+   * A hand-off: the child starts with the loads its parent's file records,
+   * whichever process made them, as one load record of its own. A host load
+   * like the ones above, so a parent that cannot be read leaves the child to
+   * find its tools through ToolSearch.
+   */
+  public copyDeferredToolLoads(
+    fromSessionId: string,
+    toSessionId: string
+  ): void {
+    try {
+      const fromPath = this.resolveSessionEventPath(fromSessionId);
+      if (!fromPath) return;
+      this.loadDeferredTools(
+        toSessionId,
+        readLoadedDeferredToolsSync(fromPath)
+      );
+    } catch (error) {
+      logException(error, 'Failed to copy the deferred tools of a hand-off');
+    }
+  }
+
+  /**
+   * The one way a deferred tool becomes loaded. Appends one transcript record
+   * naming the selectors not yet loaded, in the order given, then adds them
+   * to the session's loaded set, and returns them. The record comes first: an
+   * append that throws adds nothing. After a write error on the transcript
+   * the set and the file can differ by this one load, either way, until the
+   * session is next opened to run; a session with no transcript here (none
+   * yet, another machine's, or a frozen one) is loaded in memory only until
+   * then. A search lets the throw fail it, because there the load is the
+   * answer; a load the host makes on its own catches it.
+   */
+  public loadDeferredTools(
+    sessionId: string | null | undefined,
+    selectors: readonly string[]
+  ): string[] {
+    const deferredTools = getDeferredToolsService();
+    const loaded = deferredTools.getLoaded(sessionId);
+    const tools = [...new Set(selectors)].filter(
+      (selector) => !loaded.has(selector)
+    );
+    if (tools.length === 0) {
+      return tools;
+    }
+    const sessionPath =
+      !sessionId ||
+      this.transcriptFrozen ||
+      (sessionId === this.currentSessionId && this.isViewingRemoteSession())
+        ? null
+        : this.resolveSessionEventPath(sessionId);
+    if (sessionPath) {
+      const record: DeferredToolsLoadedEvent = {
+        type: 'deferred_tools_loaded',
+        tools,
+      };
+      appendTranscriptMetadataRecordSync(sessionPath, JSON.stringify(record));
+    }
+    deferredTools.add(sessionId, tools);
+    return tools;
+  }
+
+  /**
    * Check if the current session was resumed (loaded from disk) and clear the flag.
    * Used by useAgent to determine if fresh system info should be injected on the first message.
    * The flag is automatically cleared after being checked to ensure it only triggers once.
@@ -10663,14 +13999,47 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Consume the pending SessionStart hook context.
+   * Consume the current session's pending SessionStart hook context.
    * Returns the context string and clears it so it's only injected once.
    * Used by AgentLoop when preparing the next user-submitted LLM turn.
    */
   public consumePendingSessionStartContext(): string | null {
-    const context = this.pendingSessionStartContext;
-    this.pendingSessionStartContext = null;
+    const context =
+      this.pendingSessionStartContext.get(this.currentSessionId) ?? null;
+    this.pendingSessionStartContext.delete(this.currentSessionId);
     return context;
+  }
+
+  /**
+   * Consume the reason of the stop the current session's entry SessionStart
+   * hooks asked for, so it refuses one prompt: the session's next.
+   */
+  public hasPendingSessionStartStop(): boolean {
+    return this.pendingSessionStartStop.has(this.currentSessionId);
+  }
+
+  public consumePendingSessionStartStop(): string | undefined {
+    const reason = this.pendingSessionStartStop.get(this.currentSessionId);
+    this.pendingSessionStartStop.delete(this.currentSessionId);
+    return reason;
+  }
+
+  /**
+   * Offers consumed SessionStart hook context to the next prompt of the
+   * session it was consumed from again, ahead of any context collected since.
+   * A prompt consumes it for the row that carries it; when the transcript
+   * refuses that row, nothing else holds the context.
+   */
+  public restorePendingSessionStartContext(
+    sessionId: string | null,
+    context: string
+  ): void {
+    this.pendingSessionStartContext.set(
+      sessionId,
+      [context, this.pendingSessionStartContext.get(sessionId)]
+        .filter((entry) => entry !== undefined)
+        .join('\n\n')
+    );
   }
 
   /**
@@ -10694,13 +14063,16 @@ export class SessionService implements SessionLike {
     );
   }
 
-  /** Atomically append idempotent terminal outcomes for exact turns. */
+  /**
+   * Atomically append idempotent terminal outcomes for exact turns. Resolves
+   * with whether they were stored: a frozen transcript takes none.
+   */
   public async appendAgentTurnOutcomes(params: {
     outcomes: Iterable<AgentTurnOutcomeEvent>;
     sessionId?: string;
-  }): Promise<void> {
+  }): Promise<boolean> {
     if (this.transcriptFrozen) {
-      return;
+      return false;
     }
     const sessionPath = this.resolveSessionEventPath(params.sessionId);
     if (!sessionPath) {
@@ -10714,13 +14086,13 @@ export class SessionService implements SessionLike {
       outcomes,
     });
     if (!turn || turn !== this.onboardingTurn || turn.sessionId !== sessionId)
-      return;
+      return true;
     const completion = outcomes.find(
       (outcome) => outcome.turnId === turn.messageId
     );
-    if (!completion) return;
+    if (!completion) return true;
     this.onboardingTurn = undefined;
-    if (turn.responseRecorded) return;
+    if (turn.responseRecorded) return true;
     // Only an explicit durable completion closes a missing-text turn.
     // Unobserved process loss and resume-only output remain unknown.
     Metrics.addToCounter(
@@ -10736,6 +14108,7 @@ export class SessionService implements SessionLike {
       },
       { skipDiskLogging: true }
     );
+    return true;
   }
 
   /** Read the exact durable terminal outcome for one agent turn. */
@@ -10766,18 +14139,30 @@ export class SessionService implements SessionLike {
       : false;
   }
 
-  /** {@link hasAgentTurnOutcome} without yielding to the event loop. */
-  public hasAgentTurnOutcomeSync(params: {
-    turnId: string;
+  /**
+   * Which of these turns the session transcript durably records as
+   * completed, read in one pass without yielding to the event loop. A
+   * transcript that cannot be found or read answers for none of them: a
+   * caller acts on an outcome only once it is on record.
+   */
+  public readAgentTurnOutcomeTurnIdsSync(params: {
+    turnIds: ReadonlySet<string>;
     sessionId?: string;
-  }): boolean {
-    const sessionPath = this.resolveSessionEventPath(params.sessionId);
-    return sessionPath
-      ? hasAgentTurnOutcomeInTranscriptSync({
-          sessionPath,
-          turnId: params.turnId,
-        })
-      : false;
+  }): Set<string> {
+    try {
+      const sessionPath = this.resolveSessionEventPath(params.sessionId);
+      if (!sessionPath) return new Set();
+      return readAgentTurnOutcomeTurnIdsFromTranscriptSync({
+        sessionPath,
+        turnIds: params.turnIds,
+      });
+    } catch (error) {
+      logWarn('[SessionService] Failed to read turn outcomes', {
+        cause: error,
+        sessionId: params.sessionId ?? this.currentSessionId ?? undefined,
+      });
+      return new Set();
+    }
   }
 
   /**
@@ -10792,6 +14177,52 @@ export class SessionService implements SessionLike {
       this.currentSessionId,
       this.currentSessionStorageDir
     );
+  }
+
+  /**
+   * Another session's transcript, found the way
+   * {@link getSessionTranscriptPath} finds it, and the settings path beside
+   * it. Null when no transcript is found, its first record is not a readable
+   * session_start, or it belongs to an organization the active one cannot
+   * see. The settings file may not exist.
+   * The current session's files come from {@link getSessionTranscriptPath}
+   * and {@link getCurrentSessionSettingsPath} instead, which follow its active
+   * storage directory.
+   */
+  public async getVisibleSessionFiles(sessionId: string): Promise<{
+    sessionFilePath: string;
+    sessionSettingsPath: string;
+  } | null> {
+    const sessionFilePath = this.findSessionFile({
+      sessionId,
+      searchAllProjects: true,
+    });
+    const summary = sessionFilePath
+      ? readSessionSummaryAt(sessionFilePath)
+      : null;
+    if (!sessionFilePath || !summary) {
+      return null;
+    }
+    const orgVisibility = await resolveActiveOrgVisibility(
+      getRuntimeAuthConfig()
+    );
+    if (
+      !isSessionVisibleForActiveOrg({
+        sessionOrganizationId: summary.organizationId,
+        activeOrganizationId: orgVisibility.activeOrganizationId,
+        additionalOrganizationIds: orgVisibility.additionalOrganizationIds,
+        airgapEnabled: orgVisibility.airgapEnabled,
+      })
+    ) {
+      return null;
+    }
+    return {
+      sessionFilePath,
+      sessionSettingsPath: path.join(
+        path.dirname(sessionFilePath),
+        `${sessionId}.settings.json`
+      ),
+    };
   }
 
   /**
@@ -10817,12 +14248,8 @@ export class SessionService implements SessionLike {
    * Used to determine if resume command should be shown on exit.
    */
   public sessionHasMessages(sessionId: string): boolean {
-    // Try to find the session across all directories (including other projects)
-    const sessionPath = this.findSessionFile({
-      sessionId,
-      searchAllProjects: true,
-    });
-    if (!sessionPath || !fs.existsSync(sessionPath)) {
+    const sessionPath = this.findMessageEventsPath(sessionId);
+    if (!sessionPath) {
       return false;
     }
 
@@ -10840,16 +14267,12 @@ export class SessionService implements SessionLike {
    * Returns the parent session id for the given session (or current session), if present.
    */
   public getParentSessionId(sessionId?: string): string | null {
-    const id = sessionId ?? this.currentSessionId;
-    if (!id) return null;
-
-    // Find the session file if sessionId is provided, otherwise use current session path
-    const sessionPath = sessionId
-      ? this.findSessionFile({ sessionId })
-      : this.getSessionMessagesPath(
-          this.currentSessionId!,
-          this.currentSessionStorageDir
-        );
+    // The current session reads from its own file; another session keeps its
+    // narrower lookup, which does not scan the project directories.
+    const sessionPath =
+      sessionId === undefined || sessionId === this.currentSessionId
+        ? this.resolveSessionEventPath()
+        : this.findSessionFile({ sessionId });
     if (!sessionPath || !fs.existsSync(sessionPath)) return null;
     try {
       const firstLine = readFirstTranscriptRecordSync(sessionPath);
@@ -10892,15 +14315,7 @@ export class SessionService implements SessionLike {
   }
 
   private getSessionSummary(sessionId?: string): SessionSummaryEvent | null {
-    const id = sessionId ?? this.currentSessionId;
-    if (!id) return null;
-
-    const sessionPath = sessionId
-      ? this.findSessionFile({ sessionId, searchAllProjects: true })
-      : this.getSessionMessagesPath(
-          this.currentSessionId!,
-          this.currentSessionStorageDir
-        );
+    const sessionPath = this.findMessageEventsPath(sessionId);
     return sessionPath ? readSessionSummaryAt(sessionPath) : null;
   }
 
@@ -10955,6 +14370,21 @@ export class SessionService implements SessionLike {
     }
   }
 
+  private sessionSummaryWriteOptions(params: {
+    sessionPath: string;
+    preserveFileTimes?: boolean;
+  }) {
+    return {
+      readStats: (sessionPath: string) => this.getSessionFileStats(sessionPath),
+      afterWrite: (_summary: unknown, originalStats: fs.Stats | undefined) => {
+        setSecureFilePermissionsSync(params.sessionPath);
+        if (params.preserveFileTimes) {
+          this.restoreSessionFileTimes(params.sessionPath, originalStats);
+        }
+      },
+    };
+  }
+
   /**
    * CLI metadata policy for the shared locked summary writer.
    */
@@ -10963,15 +14393,23 @@ export class SessionService implements SessionLike {
     mutate: Parameters<typeof rewriteSessionSummaryLine>[1];
     preserveFileTimes?: boolean;
   }): ReturnType<typeof rewriteSessionSummaryLine> {
-    return rewriteSessionSummaryLine(params.sessionPath, params.mutate, {
-      readStats: (sessionPath) => this.getSessionFileStats(sessionPath),
-      afterWrite: (_summary, originalStats) => {
-        setSecureFilePermissionsSync(params.sessionPath);
-        if (params.preserveFileTimes) {
-          this.restoreSessionFileTimes(params.sessionPath, originalStats);
-        }
-      },
-    });
+    return rewriteSessionSummaryLine(
+      params.sessionPath,
+      params.mutate,
+      this.sessionSummaryWriteOptions(params)
+    );
+  }
+
+  private writeSessionSummaryLineAsync(params: {
+    sessionPath: string;
+    mutate: Parameters<typeof rewriteSessionSummaryLineAsync>[1];
+    preserveFileTimes?: boolean;
+  }): ReturnType<typeof rewriteSessionSummaryLineAsync> {
+    return rewriteSessionSummaryLineAsync(
+      params.sessionPath,
+      params.mutate,
+      this.sessionSummaryWriteOptions(params)
+    );
   }
 
   private getSessionFileStats(sessionPath: string): fs.Stats | undefined {
@@ -11010,14 +14448,75 @@ export class SessionService implements SessionLike {
   }
 
   /**
+   * Forks keep their source's title. Ones written before forkSession recorded
+   * the disabled retry are known only by their fork point.
+   */
+  public isSessionTitleLoadRetryDisabled(sessionId: string): boolean {
+    const summary = this.getSessionSummary(sessionId);
+    return (
+      summary?.isSessionTitleLoadRetryDisabled === true ||
+      summary?.forkedAtMessageId !== undefined
+    );
+  }
+
+  /**
+   * Stops later loads from retrying the session's first-message title.
+   * Returns whether this call disabled it: the summary lock lets exactly one
+   * of several concurrent loads, in any process, win. False when the retry was
+   * already disabled or the transcript is missing.
+   */
+  public disableSessionTitleLoadRetry(sessionId: string): boolean {
+    const sessionPath = this.resolveSessionEventPath(sessionId);
+    if (!sessionPath || !fs.existsSync(sessionPath)) {
+      return false;
+    }
+
+    try {
+      const rewritten = this.writeSessionSummaryLine({
+        sessionPath,
+        mutate: (summary) => {
+          if (summary.isSessionTitleLoadRetryDisabled === true) {
+            return undefined;
+          }
+          summary.isSessionTitleLoadRetryDisabled = true;
+          return summary;
+        },
+        preserveFileTimes: true,
+      });
+      if (!rewritten) return false;
+      const { summary, stats: sessionStats, messageCount } = rewritten;
+      this.sessionDiscoveryIndex.noteSessionMutation({
+        sessionId,
+        sessionPath,
+        sessionSummary: summary,
+        messageCount,
+        sessionStats,
+      });
+      return true;
+    } catch (error) {
+      logException(error, '[Session] Failed to disable session title retry', {
+        sessionId,
+      });
+      return false;
+    }
+  }
+
+  /**
    * Writes a session title. Returns whether the title was actually written:
    * automatic writes yield to a manual rename and to an already-completed
    * automatic stage, so callers must not report a title this method declined.
+   * A manual rename keeps the transcript's file times, and so does an
+   * automatic write passing `preserveFileTimes`, so the session keeps its place
+   * in the session list.
    */
   public async updateSessionTitle(
     sessionId: string,
     title: string,
-    options?: { manual?: boolean; stage?: SessionTitleAutoStage }
+    options?: {
+      manual?: boolean;
+      stage?: SessionTitleAutoStage;
+      preserveFileTimes?: boolean;
+    }
   ): Promise<boolean> {
     const isManual = options?.manual === true;
     const stage = options?.stage;
@@ -11035,9 +14534,9 @@ export class SessionService implements SessionLike {
         return false;
       }
 
-      const rewritten = this.writeSessionSummaryLine({
+      const rewritten = await this.writeSessionSummaryLineAsync({
         sessionPath,
-        preserveFileTimes: isManual,
+        preserveFileTimes: isManual || options?.preserveFileTimes === true,
         mutate: (sessionSummary) => {
           if (!isManual && sessionSummary.isSessionTitleManuallySet === true) {
             return undefined;
@@ -11078,6 +14577,9 @@ export class SessionService implements SessionLike {
             sessionSummary as SessionSummaryEvent & { sessionTitle?: unknown }
           ).sessionTitle;
           sessionSummary.isSessionTitleManuallySet = isManual;
+          sessionSummary.sessionTitleUpdatedAt = isManual
+            ? Date.now()
+            : undefined;
           if (stage) {
             sessionSummary.sessionTitleAutoStage = stage;
           }
@@ -11128,7 +14630,7 @@ export class SessionService implements SessionLike {
           !this.isViewingRemoteSession()) &&
         getSettingsService().isSessionTitleInMetadataAllowed()
       ) {
-        this.refreshSessionMetadata(sessionId);
+        this.refreshSessionMetadata(sessionId, { expedite: isManual });
       }
       return true;
     } catch (error) {
@@ -11232,7 +14734,7 @@ export class SessionService implements SessionLike {
       isManuallySet: true,
     });
     if (sessionId !== this.currentSessionId || !this.isViewingRemoteSession()) {
-      this.refreshSessionMetadata(sessionId);
+      this.refreshSessionMetadata(sessionId, { expedite: true });
     }
   }
 
@@ -11251,14 +14753,10 @@ export class SessionService implements SessionLike {
       return Promise.resolve();
     }
 
-    return getCloudSyncService().syncSessionTitle(
-      sessionId,
-      sanitizeSessionTitle(title),
-      {
-        consent: this.getCloudSyncConsent(),
-        ...(isManuallySet ? { isManuallySet: true } : {}),
-      }
-    );
+    return getCloudSyncService().syncSessionTitle(sessionId, title, {
+      consent: this.getCloudSyncConsent(),
+      ...(isManuallySet ? { isManuallySet: true } : {}),
+    });
   }
 
   /**
@@ -11364,12 +14862,8 @@ export class SessionService implements SessionLike {
         ...(this.sessionSettings.autonomyMode !== undefined && {
           autonomyMode: this.sessionSettings.autonomyMode,
         }),
-        ...(this.sessionSettings.interactionMode !== undefined && {
-          interactionMode: this.sessionSettings.interactionMode,
-        }),
-        ...(this.sessionSettings.autonomyLevel !== undefined && {
-          autonomyLevel: this.sessionSettings.autonomyLevel,
-        }),
+        interactionMode: this.getSavedInteractionMode(),
+        autonomyLevel: this.getSavedAutonomyLevel(),
         ...(this.sessionSettings.specModeModel !== undefined && {
           specModeModelId: this.sessionSettings.specModeModel,
         }),
@@ -11406,11 +14900,17 @@ export class SessionService implements SessionLike {
     this.saveSessionSettings({ async: false, shouldSyncToCloud: false });
   }
 
-  private saveSessionSettings(params: {
-    async: boolean;
-    shouldSyncToCloud: boolean;
-    throwOnSyncError?: boolean;
-  }): void {
+  private saveSessionSettings(
+    params:
+      | { async: true; shouldSyncToCloud: boolean }
+      | {
+          async: false;
+          shouldSyncToCloud: boolean;
+          throwOnSyncError?: boolean;
+          /** The tool lists this save sets. Every other is written as the file has it. */
+          toolLists?: SessionToolLists;
+        }
+  ): void {
     const sessionId = this.currentSessionId;
     if (!sessionId || this.isViewingRemoteSession()) {
       return;
@@ -11420,10 +14920,6 @@ export class SessionService implements SessionLike {
       sessionId,
       this.currentSessionStorageDir
     );
-    const onDiskSettings = readSessionSettings(sessionSettingsPath);
-    if (onDiskSettings) {
-      this.applyPersistedSessionSettings(sessionId, onDiskSettings);
-    }
     const inMemorySettings: SessionSettings = {
       ...this.sessionSettings,
       childInclusiveTokenUsageBySessionId: this.sessionSettings
@@ -11431,45 +14927,73 @@ export class SessionService implements SessionLike {
         ? { ...this.sessionSettings.childInclusiveTokenUsageBySessionId }
         : undefined,
     };
-    const reconcile = (latestOnDiskSettings: SessionSettings) =>
-      reconcileSessionSettingsForSave(
+    const reconcile = (latestOnDiskSettings: SessionSettings) => {
+      const held =
         this.currentSessionId === sessionId
           ? this.sessionSettings
-          : inMemorySettings,
-        latestOnDiskSettings
-      );
-    const shouldSyncToCloud =
-      this.isCurrentSessionCloudSyncEligible && params.shouldSyncToCloud;
-    // Read before any await: by the time an async write lands, the current
-    // session (and with it the consent source) may be a different one.
-    const consent = this.getCloudSyncConsent();
+          : inMemorySettings;
+      return {
+        ...reconcileSessionSettingsForSave(held, latestOnDiskSettings),
+        // The file's tool lists, then the ones this save sets. Decided here,
+        // where the file is written, and not in the reconcile above, because
+        // that is also how a landed save is folded back into this service: a
+        // queued save is folded back in a later tick than it lands, and a
+        // list set in between would be replaced, in the worker serving the
+        // session, by the older one the queued save wrote back.
+        ...sessionToolLists(latestOnDiskSettings),
+        ...(!params.async && params.toolLists),
+      };
+    };
+    // The session's own facts are fixed now, and so is the consent that covers
+    // them: read before any await, since by the time an async write lands the
+    // current session (and with it the consent source) may be a different
+    // one. The consent is live and the exclusion tags are read from what the
+    // landed write persists, so a toggle or a tag applied during the lock
+    // wait decides the sync.
+    const consent = params.shouldSyncToCloud
+      ? this.getCloudSyncConsent()
+      : undefined;
+    const cloudSyncConsentFor = (settings: SessionSettings) =>
+      consent?.enabled && !isSessionCloudSyncExcluded(settings.tags)
+        ? consent
+        : undefined;
+    // Submitted where the write lands and as what it wrote, so the payload
+    // holds the fields another process wrote to disk (archivedAt, tags,
+    // worktree, child usage, tool lists) and none this service holds that
+    // the file does not, and so submissions leave in the order the writes
+    // landed: a queued save can land inside this call, and a synchronous
+    // save after it, before anything the queued one awaits resumes.
+    // update-settings replaces the whole value, so the last one submitted
+    // is the one kept. The sync tracks itself for the exit flush as soon as
+    // it starts, so a drain that joins a queued write also covers it.
+    const submit = (persistedSettings: SessionSettings) => {
+      const landedConsent = cloudSyncConsentFor(persistedSettings);
+      if (landedConsent) {
+        void getCloudSyncService().syncSessionSettings(
+          sessionId,
+          persistedSettings,
+          { consent: landedConsent }
+        );
+      }
+    };
 
     if (params.async) {
+      // The cloud sync service registers its exit flush when it is first
+      // resolved, and a shutdown that starts during the lock wait snapshots
+      // its hooks before the session-end drain releases this write; a write
+      // eligible as queued resolves the service now so the flush exists by
+      // then. Nothing is uploaded here: the payload is the landed write's.
+      if (cloudSyncConsentFor(inMemorySettings)) getCloudSyncService();
       const previousWrite = this.pendingSessionSettingsWrites.get(sessionId);
       const persist = () =>
         mutateSessionSettingsAtomic(sessionSettingsPath, reconcile, {
-          replaceUnreadable: true,
+          replaceDamaged: true,
+          onLanded: submit,
         });
       const write = (previousWrite ? previousWrite.then(persist) : persist())
-        .then((persistedSettings) => {
-          const previousUsage = getInclusiveTokenUsageState(
-            this.sessionSettings
-          );
-          const settings = this.applyPersistedSessionSettings(
-            sessionId,
-            persistedSettings
-          );
-          if (
-            shouldSyncToCloud &&
-            previousUsage !== getInclusiveTokenUsageState(settings)
-          ) {
-            void getCloudSyncService().syncSessionSettings(
-              sessionId,
-              settings,
-              { consent }
-            );
-          }
-        })
+        .then((persistedSettings) =>
+          this.applyPersistedSessionSettings(sessionId, persistedSettings)
+        )
         .catch((err: unknown) => {
           logError('[Session] Failed to save session settings (async write)', {
             error: err instanceof Error ? err.message : String(err),
@@ -11481,31 +15005,16 @@ export class SessionService implements SessionLike {
           this.pendingSessionSettingsWrites.delete(sessionId);
         }
       });
-      if (shouldSyncToCloud) {
-        void getCloudSyncService().syncSessionSettings(
-          sessionId,
-          this.sessionSettings,
-          { consent }
-        );
-      }
       return;
     }
 
     try {
-      const persistedSettings = mutateSessionSettingsAtomicSync(
+      const { settings: persistedSettings } = mutateSessionSettingsAtomicSync(
         sessionSettingsPath,
         reconcile,
-        { replaceUnreadable: true }
+        { replaceDamaged: true, onLanded: submit }
       );
-      const settings = this.applyPersistedSessionSettings(
-        sessionId,
-        persistedSettings
-      );
-      if (shouldSyncToCloud) {
-        void getCloudSyncService().syncSessionSettings(sessionId, settings, {
-          consent,
-        });
-      }
+      this.applyPersistedSessionSettings(sessionId, persistedSettings);
     } catch (err) {
       logError('[Session] Failed to save session settings (sync write)', {
         error: err instanceof Error ? err.message : String(err),
@@ -11513,6 +15022,19 @@ export class SessionService implements SessionLike {
       if (params.throwOnSyncError) {
         throw err;
       }
+    }
+  }
+
+  /**
+   * Joins every session's queued settings writes, not only the current
+   * session's: a write queued before a session switch is still pending under
+   * the session that queued it. Session end and agent disposal drain through
+   * here before the cloud sync flush runs, so the sync a write starts when it
+   * lands is in flight by the time the flush snapshots what it waits for.
+   */
+  public async settleSessionSettingsWrites(): Promise<void> {
+    while (this.pendingSessionSettingsWrites.size > 0) {
+      await Promise.allSettled(this.pendingSessionSettingsWrites.values());
     }
   }
 
@@ -11531,9 +15053,9 @@ export class SessionService implements SessionLike {
   private applyPersistedSessionSettings(
     sessionId: string,
     persistedSettings: SessionSettings
-  ): SessionSettings {
+  ): void {
     if (this.currentSessionId !== sessionId) {
-      return persistedSettings;
+      return;
     }
 
     const previousUsage = getInclusiveTokenUsageState(this.sessionSettings);
@@ -11544,40 +15066,6 @@ export class SessionService implements SessionLike {
     if (previousUsage !== getInclusiveTokenUsageState(this.sessionSettings)) {
       this.scheduleSessionTokenUsageEmit({ isTokenStreaming: false });
     }
-    return this.sessionSettings;
-  }
-
-  /**
-   * Registers a callback run once per session as it ends, alongside and
-   * regardless of user SessionEnd hooks. Lets features that SessionService
-   * cannot import (they depend on it) react to session end. Session end waits
-   * for listeners so their work finishes before the process exits or the agent
-   * scope is disposed (except when a client clears its session and keeps
-   * running), so each listener must settle within
-   * {@link SESSION_END_LISTENER_TIMEOUT_MS}.
-   */
-  public addSessionEndListener(listener: SessionEndListener): void {
-    this.sessionEndListeners.add(listener);
-  }
-
-  private async notifySessionEndListeners(): Promise<void> {
-    if (this.sessionEndListenersNotified) return;
-    const sessionId = this.currentSessionId;
-    if (!sessionId) return;
-    this.sessionEndListenersNotified = true;
-    const transcriptPath = this.getSessionMessagesPath(
-      sessionId,
-      this.currentSessionStorageDir
-    );
-    await Promise.all(
-      Array.from(this.sessionEndListeners, async (listener) => {
-        try {
-          await listener({ sessionId, transcriptPath });
-        } catch (error) {
-          logException(error, '[Session] SessionEnd listener failed');
-        }
-      })
-    );
   }
 
   async executeSessionEndHooks(params: {
@@ -11590,42 +15078,56 @@ export class SessionService implements SessionLike {
       return;
     }
     this.closeResponsesWsSession();
-    // All three start together so their waits overlap, and so the hooks hold
-    // the exit from the moment it starts rather than after a lease round trip.
-    const listenersSettled = this.notifySessionEndListeners();
-    const hooksRun = this.runSessionEndHooks(params.reason);
-    // A client clearing its session (/new) keeps running, so listener work can
-    // finish in the background instead of delaying the next session.
-    const processOutlivesSession =
-      params.owner === 'client' && params.reason === 'clear';
-    try {
-      await Promise.all([this.releasePromptCacheKeyLease(), hooksRun]);
-    } finally {
-      if (!processOutlivesSession) await listenersSettled;
-    }
+    // Both start together so their waits overlap, and so the hooks hold the
+    // exit from the moment it starts rather than after a lease round trip.
+    await Promise.all([
+      this.releasePromptCacheKeyLease(),
+      this.runSessionEndHooks(params.reason),
+    ]);
   }
 
-  private async runSessionEndHooks(reason: SessionEndReason): Promise<void> {
-    if (this.sessionEndHooksExecuted) {
+  /**
+   * The SessionEnd hooks alone, for an agent whose host ends it with no
+   * close. A close also posts the Idle owed for the agent's children and
+   * hands on its prompt-cache key; an ending joins neither, so an agent with
+   * no matching hook ends without waiting. Nobody asked for this ending, so
+   * hook commands still running after `deadlineMs` are stopped.
+   */
+  runSessionEndHooksWithoutClose(deadlineMs: number): Promise<void> {
+    return this.runSessionEndHooks('other', deadlineMs);
+  }
+
+  private async runSessionEndHooks(
+    reason: SessionEndReason,
+    deadlineMs?: number
+  ): Promise<void> {
+    // A side chat ends outside any turn, so the turn's flag cannot fence it.
+    if (this.sessionEndHooksExecuted || this.isCurrentSessionBtwFork) {
       return;
     }
     if (
       !getHookService().hasMatchingHooks({
-        eventName: HookEventName.SessionEnd,
+        hook_event_name: HookEventName.SessionEnd,
+        reason,
       })
     ) {
       return;
     }
     this.sessionEndHooksExecuted = true;
     // The user asked for these to run when the session ends, so even an exit
-    // on schedule waits for them; each hook command bounds itself.
-    const run = this.runSessionEndHookCommands(reason);
+    // on schedule waits for them; each hook command bounds itself, and the
+    // deadline of an ending nobody asked for bounds them all.
+    const run = this.runSessionEndHookCommands(
+      reason,
+      deadlineMs === undefined ? undefined : AbortSignal.timeout(deadlineMs)
+    );
     getShutdownCoordinator().deferExit(run);
     await run;
   }
 
   private async runSessionEndHookCommands(
-    reason: SessionEndReason
+    reason: SessionEndReason,
+    abortSignal: AbortSignal | undefined
   ): Promise<void> {
     try {
       const sessionId = this.currentSessionId;
@@ -11667,7 +15169,7 @@ export class SessionService implements SessionLike {
         );
       }
 
-      const hookResults = await executeHooksWithDisplay(
+      const outcome = await executeHooksWithDisplay(
         HookEventName.SessionEnd,
         {
           ...this.buildSessionHookInput({
@@ -11678,18 +15180,13 @@ export class SessionService implements SessionLike {
           session_duration_ms: sessionDurationMs,
           message_count: messageCount,
         },
-        undefined,
-        { sessionId }
+        { sessionId, abortSignal }
       );
 
-      // Log any hook failures
-      for (const result of hookResults) {
-        if (result.exitCode !== 0) {
-          logWarn('[Session] SessionEnd hook failed', {
-            exitCode: result.exitCode,
-            stderr: result.stderr,
-          });
-        }
+      if (outcome.errors.length > 0) {
+        logWarn('[Session] SessionEnd hook failed', {
+          count: outcome.errors.length,
+        });
       }
     } catch (error) {
       // Log but don't fail - hooks should never break session termination
@@ -11724,177 +15221,498 @@ export class SessionService implements SessionLike {
   }
 
   /**
-   * Execute SessionStart hooks with environment variable support
+   * Execute a session entry's SessionStart hooks, whose context waits for the
+   * next user-submitted turn, then warm the session's first Script worker
+   * under the environment the hooks export. The entry's
+   * initialize_session/load_session response waits on the run at most the
+   * wait budget; a prompt admitted while the run is still in flight waits for
+   * it ({@link joinEntrySessionStartRuns}), and the warm follows its settle.
+   * `onStartRow` is called with each transcript row the run writes, as it is
+   * written, within the budget or after it.
+   * `loadSession` leaves a loaded session's hooks to its caller, which first
+   * enters the run's cwd and autonomy so these hooks report what the session's
+   * later hooks do. A start the creation of `sessionId` left pending replaces
+   * `source` and `previousSessionId` in the first run that starts while that
+   * session is current.
    */
-  private async executeSessionStartHooks(
-    source: SessionStartSource,
-    previousSessionId?: string,
-    callingSessionId?: string
+  async executeSessionStartHooks(
+    {
+      sessionId,
+      source,
+      previousSessionId,
+      callingSessionId,
+    }: SessionStartHookParams,
+    onStartRow?: (row: FactoryDroidMessage) => void
   ): Promise<void> {
-    if (!getDroidRuntimeService().isAgentProcess()) {
+    const run = await this.startSessionStartHooks(
+      source,
+      { kind: 'entry', sessionId },
+      { previousSessionId, callingSessionId, onStartRow }
+    );
+    void Promise.resolve(run?.settled).then(() => {
+      if (this.currentSessionId === sessionId) this.prewarmScriptWorker();
+    });
+    if (!run) return;
+    const waitBudgetMs = getSessionStartHooksWaitBudgetMs();
+    await withTimeout(run.settled, waitBudgetMs).catch(() =>
+      logWarn(
+        '[Session] SessionStart hooks outlasted the wait budget; the session answers, and a prompt waits for them',
+        { budget: waitBudgetMs }
+      )
+    );
+  }
+
+  /**
+   * Runs SessionStart with source `compact` after an LLM summary was saved to
+   * `sessionId` and waits for that run to settle, as PreCompact waits for its
+   * hooks: each command's timeout bounds it and `signal` cancels it.
+   * Resolves the context the hooks returned, for the caller to deliver after
+   * the summary; no run starts once another session is current or into a
+   * frozen transcript. Callers capture `sessionId` before their first await,
+   * because a session entered while they summarize is current by the time
+   * they ask.
+   */
+  async executeCompactionSessionStartHooks({
+    sessionId,
+    signal,
+  }: {
+    sessionId: string;
+    signal?: AbortSignal;
+  }): Promise<string | undefined> {
+    const run = await this.startSessionStartHooks(
+      'compact',
+      { kind: 'compaction', sessionId },
+      { callingSessionId: this.getCallingSessionId(), signal }
+    );
+    return run?.settled;
+  }
+
+  /**
+   * Whether this process runs inside a whole-process sandbox, where the
+   * session environment's roots are read-only to it.
+   */
+  private isSealedInSandbox(): boolean {
+    const sandbox = getSandboxService();
+    return (
+      sandbox.isEnabled() && sandbox.getMode() === SandboxMode.WholeProcess
+    );
+  }
+
+  /**
+   * `sessionId` when the active organization can see that session, as a
+   * load of it requires.
+   */
+  private async visibleSessionId(
+    sessionId: string | undefined
+  ): Promise<string | undefined> {
+    return sessionId && (await this.getVisibleSessionFiles(sessionId))
+      ? sessionId
+      : undefined;
+  }
+
+  /**
+   * Starts a session that is being created from the saved environment of
+   * the session it continues, which the call creating it names. Entering an
+   * existing session copies nothing: the lineage its transcript records is
+   * under `sessions`, which a sandboxed command may write. Nothing is
+   * copied inside a whole-process sandbox, or on Windows.
+   */
+  private inheritSessionEnvAtCreation(
+    sessionId: string,
+    continuedSessionId: string | undefined
+  ): void {
+    if (
+      !continuedSessionId ||
+      !sourcesSessionEnv() ||
+      this.isSealedInSandbox()
+    ) {
       return;
     }
-    await this.cancelSessionStartHookExecutions();
-    const sessionIdAtLaunch = this.currentSessionId;
+    try {
+      inheritSessionEnv(sessionId, continuedSessionId);
+    } catch (error) {
+      logException(error, '[Session] Failed to inherit session environment');
+    }
+  }
+
+  /**
+   * Start SessionStart hooks with environment variable support once the
+   * earlier runs of the same kind still in flight are cancelled; undefined
+   * when no run starts. A compaction's run returns its context to the
+   * compaction and a session entry's run files it for its session's next
+   * prompt, so neither kind supersedes the other. The run's `settled` resolves
+   * once it has applied its results, with the context the hooks returned:
+   * undefined when they returned none, or the run failed, was cancelled, or
+   * outlived its session. A launch whose session is not current, or that comes
+   * after a host's stop, cancels nothing and starts nothing. Any other launch
+   * is registered before it joins the earlier runs, so a host's stop or a newer
+   * launch of its kind during that wait cancels it like a run in flight. A run
+   * starts only if, once the earlier runs are joined, nothing cancelled it, its
+   * session is still current, and for a compaction the transcript unfrozen: an
+   * entry overtaken by another session's starts nothing. Inside a whole-process
+   * sandbox every child runs under the one policy, so nothing there can
+   * vouch for who wrote a file: the commands get no CLAUDE_ENV_FILE, nothing
+   * is saved, and the session sources the parts it already has. On Windows
+   * no command sources a part: the commands share one CLAUDE_ENV_FILE, whose
+   * `export` lines droid installs in its own environment when they settle,
+   * and tells the user which it left out. Elsewhere a run that settles
+   * installs there what the session's parts export
+   * ({@link setAgentSessionExports}). Aborting
+   * `signal` cancels the run as {@link cancelSessionStartHookExecutions}
+   * does. `onStartRow` is called with each transcript row the run writes,
+   * as it is written.
+   */
+  private async startSessionStartHooks(
+    source: SessionStartSource,
+    launch: SessionStartLaunch,
+    ids: {
+      previousSessionId?: string;
+      callingSessionId?: string;
+      signal?: AbortSignal;
+      onStartRow?: (row: FactoryDroidMessage) => void;
+    }
+  ): Promise<{ settled: Promise<string | undefined> } | undefined> {
+    if (
+      this.sessionStartHooksStopped ||
+      !getDroidRuntimeService().isAgentProcess() ||
+      launch.sessionId !== this.currentSessionId
+    ) {
+      return undefined;
+    }
+    const abortController = new AbortController();
+    // Aborts the earlier runs now; this launch is not among them yet.
+    const run = this.cancelSessionStartHookExecutions(launch.kind).then(() =>
+      this.runSessionStartHooks(source, launch, ids, abortController)
+    );
+    const execution = {
+      ...launch,
+      abortController,
+      settled: run.then((started) => started?.settled).catch(() => undefined),
+    };
+    this.sessionStartHookExecutions.add(execution);
+    void execution.settled.then(() => {
+      this.sessionStartHookExecutions.delete(execution);
+    });
+    return run;
+  }
+
+  /** A launch's run, once the earlier runs of its kind are joined. */
+  private runSessionStartHooks(
+    source: SessionStartSource,
+    launch: SessionStartLaunch,
+    {
+      previousSessionId,
+      callingSessionId,
+      signal,
+      onStartRow,
+    }: {
+      previousSessionId?: string;
+      callingSessionId?: string;
+      signal?: AbortSignal;
+      onStartRow?: (row: FactoryDroidMessage) => void;
+    },
+    abortController: AbortController
+  ): { settled: Promise<string | undefined> } | undefined {
+    const abortSignal = signal
+      ? AbortSignal.any([abortController.signal, signal])
+      : abortController.signal;
+    if (
+      abortSignal.aborted ||
+      launch.sessionId !== this.currentSessionId ||
+      (launch.kind === 'compaction' && this.transcriptFrozen)
+    ) {
+      return undefined;
+    }
+    // A side chat loads outside any turn, so the turn's flag cannot fence it.
+    if (this.isCurrentSessionBtwFork) {
+      return undefined;
+    }
+    const { sessionId } = launch;
     const isCurrentDirectory =
       getAgentRuntimeScope()?.captureWorkingDirectoryGeneration();
 
     try {
-      // Create temporary file for environment variables
-      const tempDir = path.join(
-        getFactoryHome(),
-        getFactoryDirName(),
-        'temp',
-        'env'
-      );
-      if (!fs.existsSync(tempDir)) {
-        fs.mkdirSync(tempDir, { recursive: true });
+      let envFilePath: string | undefined;
+      let sessionEnv: SessionStartEnvRun | undefined;
+      if (!sourcesSessionEnv()) {
+        // Create temporary file for environment variables
+        const tempDir = path.join(
+          getFactoryHome(),
+          getFactoryDirName(),
+          'temp',
+          'env'
+        );
+        if (!fs.existsSync(tempDir)) {
+          fs.mkdirSync(tempDir, { recursive: true });
+        }
+        envFilePath = path.join(
+          tempDir,
+          `droid-env-${sessionId}-${randomUUID()}.sh`
+        );
+      } else if (!this.isSealedInSandbox()) {
+        ensureSessionEnvRoots();
+        sessionEnv = {
+          sessionId,
+          run: startSessionEnvRun(),
+          stages: {
+            [HookSide.Member]: createSessionEnvStage(HookSide.Member),
+            [HookSide.Org]: createSessionEnvStage(HookSide.Org),
+          },
+        };
       }
-      const envFilePath = path.join(
-        tempDir,
-        `droid-env-${this.currentSessionId}-${randomUUID()}.sh`
-      );
 
-      const sessionId = this.currentSessionId ?? 'unknown';
-      const abortController = new AbortController();
-      const execution = {
-        abortController,
-        settled: Promise.resolve(),
-      };
       const isCurrent = () =>
-        !abortController.signal.aborted &&
+        !abortSignal.aborted &&
         !this.disposed &&
-        this.currentSessionId === sessionIdAtLaunch &&
+        this.currentSessionId === sessionId &&
         (isCurrentDirectory?.() ?? true);
+      const sessionInput = this.buildSessionHookInput({
+        eventName: HookEventName.SessionStart,
+        sessionId,
+      });
+      // The last synchronous step before the hooks are launched. A start is
+      // taken at most once: the hook commands start after awaited
+      // preparation, and a run cancelled before they do has consumed it.
+      let pendingStart: PendingSessionStart | undefined;
+      if (launch.kind === 'entry') {
+        try {
+          pendingStart = takePendingSessionStart(
+            this.getSessionSettingsPath(
+              launch.sessionId,
+              this.currentSessionStorageDir
+            )
+          );
+        } catch (error) {
+          // This run reports what it was handed.
+          logException(
+            error,
+            '[Session] Failed to take the pending session start'
+          );
+        }
+      }
+      if (pendingStart) {
+        this.wasSessionResumed = false;
+      }
+      const startSource = pendingStart?.pendingSessionStartSource ?? source;
       const hooksPromise = executeHooksWithDisplay(
         HookEventName.SessionStart,
         {
-          ...this.buildSessionHookInput({
-            eventName: HookEventName.SessionStart,
-            sessionId: this.currentSessionId ?? undefined,
-          }),
-          source,
-          previous_session_id: previousSessionId,
+          ...sessionInput,
+          source: startSource,
+          previous_session_id:
+            pendingStart?.pendingSessionStartPreviousSessionId ??
+            previousSessionId,
           calling_session_id: callingSessionId,
           message_id:
-            source === 'startup'
+            startSource === 'startup'
               ? undefined
               : (this.lastMessageId ?? undefined),
-          CLAUDE_ENV_FILE: envFilePath,
+          ...(envFilePath && { CLAUDE_ENV_FILE: envFilePath }),
         },
-        source,
-        { sessionId, abortSignal: abortController.signal }
+        { sessionId, abortSignal, onHookRow: onStartRow },
+        undefined,
+        sessionEnv?.stages
       );
-      execution.settled = hooksPromise.then(
-        () => undefined,
-        () => undefined
-      );
-      this.sessionStartHookExecutions.add(execution);
-      void execution.settled.then(() => {
-        this.sessionStartHookExecutions.delete(execution);
-      });
-
-      let budgetTimer: NodeJS.Timeout | undefined;
-      let hookResults: HookExecutionResult[] | undefined;
-      try {
-        hookResults = await Promise.race([
-          hooksPromise,
-          new Promise<undefined>((resolve) => {
-            budgetTimer = setTimeout(
-              () => resolve(undefined),
-              sessionStartHooksWaitBudgetMs
-            );
-          }),
-        ]);
-      } finally {
-        if (budgetTimer) {
-          clearTimeout(budgetTimer);
-        }
-      }
-
-      if (hookResults === undefined) {
-        logWarn(
-          '[Session] SessionStart hooks exceeded wait budget; continuing session start without them',
-          { budget: sessionStartHooksWaitBudgetMs }
-        );
-        void hooksPromise
-          .then((lateResults) =>
-            this.applySessionStartHookResults(
-              lateResults,
+      return {
+        // One chain whether or not a caller stops waiting, so the stages go
+        // when the hooks settle: applied, retired or rejected.
+        settled: hooksPromise
+          .then((outcome) =>
+            this.applySessionStartHookOutcome(
+              outcome,
               envFilePath,
-              isCurrent
+              sessionEnv,
+              launch.kind,
+              isCurrent,
+              abortSignal,
+              onStartRow
             )
           )
-          .catch((error) =>
+          .catch((error) => {
             logException(
               error,
-              '[Session] Error applying late SessionStart hook results'
-            )
-          );
-        return;
-      }
-
-      this.applySessionStartHookResults(hookResults, envFilePath, isCurrent);
+              '[Session] Failed to run SessionStart hooks or apply their results'
+            );
+            return undefined;
+          })
+          .finally(() => {
+            try {
+              for (const stage of Object.values(sessionEnv?.stages ?? {})) {
+                fs.rmSync(stage, { recursive: true, force: true });
+              }
+            } catch (error) {
+              logException(
+                error,
+                '[Session] Failed to remove SessionStart hook environment files'
+              );
+            }
+          }),
+      };
     } catch (error) {
       // Log but don't fail - hooks should never break session creation
       logException(error, '[Session] Error executing SessionStart hooks');
+      return undefined;
     }
   }
 
-  /** Join active SessionStart commands before an agent host waits for exit. */
-  async cancelSessionStartHookExecutions(): Promise<void> {
-    const executions = Array.from(this.sessionStartHookExecutions);
+  /**
+   * A host's stop, called before the host waits for exit: aborts and joins
+   * every SessionStart run in flight, and no launch of either kind starts
+   * one in this service afterwards.
+   */
+  endSessionStartHooks(): Promise<void> {
+    // Set before the runs are joined: a launch that comes during that wait
+    // finds the stop.
+    this.sessionStartHooksStopped = true;
+    return this.abortSessionStartHookExecutions(
+      Array.from(this.sessionStartHookExecutions)
+    );
+  }
+
+  /**
+   * Joins the entry runs of `sessionId` in flight, and any that starts while
+   * it waits, without cancelling them, so a prompt admitted after it reads
+   * the context and the stop they file, and its turn runs under the
+   * environment they export. A run settles once its commands have ended and
+   * what they returned is applied. Undefined when none is in flight, so a
+   * prompt with nothing to wait for reads them at once. Ends when `signal`
+   * aborts, and the runs go on.
+   */
+  joinEntrySessionStartRuns(
+    sessionId: string,
+    signal?: AbortSignal
+  ): Promise<void> | undefined {
+    const runs = Array.from(this.sessionStartHookExecutions).filter(
+      (execution) =>
+        execution.kind === 'entry' && execution.sessionId === sessionId
+    );
+    if (runs.length === 0) return undefined;
+    return raceWithAbort(
+      Promise.all(runs.map((run) => run.settled)),
+      signal
+    ).then(
+      // The joined runs have left the registry by now: each one's removal
+      // was chained on its settle when it was added, before this join.
+      () => this.joinEntrySessionStartRuns(sessionId, signal),
+      // Only the signal rejects: a run's settle always resolves.
+      () => undefined
+    );
+  }
+
+  /**
+   * Abort and join the SessionStart runs of `kind` in flight, as a newer
+   * launch of that kind does before it starts.
+   */
+  private cancelSessionStartHookExecutions(
+    kind: SessionStartLaunch['kind']
+  ): Promise<void> {
+    return this.abortSessionStartHookExecutions(
+      Array.from(this.sessionStartHookExecutions).filter(
+        (execution) => execution.kind === kind
+      )
+    );
+  }
+
+  private async abortSessionStartHookExecutions(
+    executions: readonly SessionStartHookExecution[]
+  ): Promise<void> {
     for (const execution of executions) {
       execution.abortController.abort();
     }
     await Promise.all(executions.map((execution) => execution.settled));
   }
 
-  private applySessionStartHookResults(
-    hookResults: HookExecutionResult[],
-    envFilePath: string,
-    isCurrent: () => boolean = () => !this.disposed
+  /**
+   * Records how many SessionStart exports droid installed in its own
+   * environment, and tells the user which it left out.
+   */
+  private reportSessionStartExports(
+    count: number,
+    rejected: ReadonlyMap<string, AgentEnvironmentRejection>,
+    onStartRow?: (row: FactoryDroidMessage) => void
   ): void {
+    logInfo('[Session] Applied environment variables from hook', {
+      count: count - rejected.size,
+    });
+    for (const reason of new Set(rejected.values())) {
+      logWarn('[Session] Rejected environment variables from hook', {
+        reason,
+        count: [...rejected.values()].filter((r) => r === reason).length,
+      });
+    }
+    if (rejected.size > 0) {
+      void this.appendSkippedExportsNotice(
+        rejected,
+        this.currentSessionId ?? undefined,
+        onStartRow
+      ).catch((error) =>
+        logException(error, '[Session] Skipped-export notice failed')
+      );
+    }
+  }
+
+  /**
+   * `sessionId` is the session whose run left the exports out, taken before
+   * the locale loads: by then droid may have switched to another session.
+   */
+  private async appendSkippedExportsNotice(
+    rejected: ReadonlyMap<string, AgentEnvironmentRejection>,
+    sessionId: string | undefined,
+    onStartRow?: (row: FactoryDroidMessage) => void
+  ): Promise<void> {
+    const lng = await loadUserLocale(
+      getSettingsService().getSettings().general?.locale
+    );
+    // The user's own transcript, not telemetry: names say which hook.
+    await this.appendUserOnlySystemMessage(
+      getI18n().t('common:appMessages.sessionStartExportsSkipped', {
+        lng,
+        count: rejected.size,
+        exports: [...rejected]
+          .map(([name, reason]) => `${name} (${reason})`)
+          .join(', '),
+      }),
+      { sessionId, onAppended: onStartRow }
+    );
+  }
+
+  /**
+   * `envFilePath` is the file a Windows run's commands share, read here;
+   * `sessionEnv` holds the stages of a run anywhere else.
+   */
+  private async applySessionStartHookOutcome(
+    outcome: HookOutcome,
+    envFilePath: string | undefined,
+    sessionEnv: SessionStartEnvRun | undefined,
+    kind: SessionStartLaunch['kind'],
+    isCurrent: () => boolean,
+    abortSignal: AbortSignal,
+    onStartRow?: (row: FactoryDroidMessage) => void
+  ): Promise<string | undefined> {
     if (!isCurrent()) {
       try {
-        if (fs.existsSync(envFilePath)) fs.unlinkSync(envFilePath);
+        if (envFilePath && fs.existsSync(envFilePath)) {
+          fs.unlinkSync(envFilePath);
+        }
       } catch (error) {
         logException(
           error,
           '[Session] Failed to remove retired hook environment file'
         );
       }
-      return;
+      return undefined;
     }
     // Process hook results and apply environment variables if file was created
-    if (fs.existsSync(envFilePath)) {
+    if (envFilePath && fs.existsSync(envFilePath)) {
       try {
-        const envContent = fs.readFileSync(envFilePath, 'utf-8');
-        // Parse and apply environment variables
-        const lines = envContent.split('\n');
-        for (const line of lines) {
-          const trimmed = line.trim();
-          if (trimmed && trimmed.startsWith('export ')) {
-            // Extract variable assignment from export statement
-            const assignment = trimmed.substring(7).trim();
-            const eqIndex = assignment.indexOf('=');
-            if (eqIndex > 0) {
-              const key = assignment.substring(0, eqIndex);
-              let value = assignment.substring(eqIndex + 1);
-              // Remove quotes if present
-              if (
-                (value.startsWith('"') && value.endsWith('"')) ||
-                (value.startsWith("'") && value.endsWith("'"))
-              ) {
-                value = value.substring(1, value.length - 1);
-              }
-              setAgentEnvironmentVariable(key, value);
-              logInfo('[Session] Applied environment variable from hook', {
-                key,
-              });
-            }
-          }
-        }
+        const exports = parseSessionStartExports(
+          fs.readFileSync(envFilePath, 'utf-8')
+        );
+        this.reportSessionStartExports(
+          exports.size,
+          setAgentEnvironmentVariables(exports),
+          onStartRow
+        );
       } catch (error) {
         logException(
           error,
@@ -11909,33 +15727,113 @@ export class SessionService implements SessionLike {
         }
       }
     }
+    let savedParts = 0;
+    if (sessionEnv) {
+      try {
+        savedParts = saveSessionEnvParts(
+          sessionEnv.sessionId,
+          sessionEnv.run,
+          outcome.envFiles
+        );
+      } catch (error) {
+        logException(
+          error,
+          '[Session] Failed to save SessionStart environment'
+        );
+      }
+    }
 
-    // Collect all successful hook contexts in execution order for injection
-    // into the next user-submitted turn.
-    const additionalContext = hookResults
-      .map(getHookAdditionalContext)
-      .filter((context) => context !== undefined)
-      .join('\n\n');
+    // Collect all successful hook contexts in execution order.
+    const additionalContext = outcome.contexts.join('\n\n');
+    // `isCurrent` held above, so the current session launched these hooks. A
+    // session entry's verdict and context wait for the session's next user
+    // request: this run's stop, or none, replaces an earlier run's that no
+    // prompt consumed, and its context joins what is already waiting.
+    if (kind === 'entry') {
+      if (outcome.kind === 'stop') {
+        this.pendingSessionStartStop.set(this.currentSessionId, outcome.reason);
+      } else {
+        this.pendingSessionStartStop.delete(this.currentSessionId);
+      }
+      if (additionalContext) {
+        const pending = [
+          this.pendingSessionStartContext.get(this.currentSessionId),
+          additionalContext,
+        ]
+          .filter((context) => context !== undefined)
+          .join('\n\n');
+        this.pendingSessionStartContext.set(this.currentSessionId, pending);
+      }
+    }
     if (additionalContext) {
-      this.pendingSessionStartContext = [
-        this.pendingSessionStartContext,
-        additionalContext,
-      ]
-        .filter((context) => context !== null)
-        .join('\n\n');
       logInfo('[Session] Collected context from SessionStart hooks', {
-        length: this.pendingSessionStartContext.length,
+        length: additionalContext.length,
       });
     }
 
-    // Log any hook failures
-    for (const result of hookResults) {
-      if (result.exitCode !== 0) {
-        logWarn('[Session] SessionStart hook failed', {
-          exitCode: result.exitCode,
-          stderr: result.stderr,
-        });
+    if (outcome.errors.length > 0) {
+      logWarn('[Session] SessionStart hook failed', {
+        count: outcome.errors.length,
+      });
+    }
+    if (sessionEnv) {
+      await this.installSessionExports(
+        sessionEnv.sessionId,
+        savedParts > 0,
+        isCurrent,
+        abortSignal,
+        onStartRow
+      );
+    }
+    return additionalContext || undefined;
+  }
+
+  /**
+   * Droid's own environment holds what the session's parts export, so later
+   * hooks, apiKeyHelper, MCP servers and droid itself read a SessionStart
+   * hook's exports where a command gets them from the parts. Whatever the run
+   * saved: a session entered with parts, inherited or from an earlier
+   * process, has exports for droid too. Only the newest read installs, and
+   * only while the run's session is current; a read that did not finish
+   * leaves the session's installed exports as they are (a switch to another
+   * session takes them back). The user hears about exports
+   * left out only from a run that saved parts, so a resume or `/compact`
+   * does not repeat the notice.
+   */
+  private async installSessionExports(
+    sessionId: string,
+    savedParts: boolean,
+    isCurrent: () => boolean,
+    abortSignal: AbortSignal,
+    onStartRow?: (row: FactoryDroidMessage) => void
+  ): Promise<void> {
+    const read = ++this.sessionExportsReads;
+    try {
+      const exports = await getHookService().readSessionExports(
+        sessionId,
+        buildSessionCommandEnv({
+          sessionId,
+          sessionTags: this.getCurrentSessionTags(),
+          workingDirectoryFullPath: getAgentWorkingDirectory(),
+        }),
+        abortSignal
+      );
+      if (
+        exports === undefined ||
+        read !== this.sessionExportsReads ||
+        !isCurrent()
+      ) {
+        return;
       }
+      const rejected = setAgentSessionExports(exports);
+      if (savedParts && exports.size > 0) {
+        this.reportSessionStartExports(exports.size, rejected, onStartRow);
+      }
+    } catch (error) {
+      logException(
+        error,
+        '[Session] Failed to install the session parts exports'
+      );
     }
   }
 
@@ -11948,7 +15846,8 @@ export class SessionService implements SessionLike {
     return path.join(this.sessionsDir, '.favorites');
   }
 
-  private loadFavoriteSessions(): Set<string> {
+  /** The pinned sessions' ids, as the last pinned sync cached them. */
+  public loadFavoriteSessions(): Set<string> {
     return readFavoriteSessionIds(this.sessionsDir);
   }
 
@@ -12258,9 +16157,15 @@ function registerSessionEndHook(sessionService: SessionService): void {
 
     try {
       getMissionExecutionWakeLockService().release({ force: true });
-      // The hooks hold the exit only once they start, so they must not wait
-      // behind a network post that can outlast a scheduled exit.
+      // A scheduled exit stops waiting for this hook at its deadline but
+      // holds for deferred work, and a landed write enqueues its cloud sync
+      // before the courier snapshots what to send. The hooks hold the exit
+      // only once they start, so they must not wait behind a network post
+      // that can outlast a scheduled exit.
+      const settingsWrites = sessionService.settleSessionSettingsWrites();
+      getShutdownCoordinator().deferExit(settingsWrites);
       await Promise.all([
+        settingsWrites,
         sessionService.releaseBackgroundChildStatus(),
         sessionService.executeSessionEndHooks({
           reason,
@@ -12309,18 +16214,40 @@ export function getSessionService(): SessionService {
   return sessionServiceInstance;
 }
 
+setCurrentSessionTagsSource(() => getSessionService().getCurrentSessionTags());
+
 /** Read the host TUI's session service for teardown without creating a session. */
 export function getExistingSessionService(): SessionService | undefined {
   return sessionServiceInstance ?? undefined;
 }
 
+/**
+ * Runs the SessionEnd hooks of the agent whose scope the caller is in, as its
+ * host ends it. An agent that never made a session service, such as a host
+ * built ahead of its session and never claimed, has none made for it here. A
+ * session the process's own service is on is left to the process, which runs
+ * its hooks when the person clears it, starts a new one, logs out or switches
+ * deployment, and when it exits.
+ */
+export async function runSessionEndHooksAtAgentEnd(
+  deadlineMs: number
+): Promise<void> {
+  const agent = getAgentRuntimeScope()?.findService(sessionServiceDescriptor);
+  const sessionId = agent?.getCurrentSessionId();
+  if (
+    sessionId &&
+    sessionId !== sessionServiceInstance?.getCurrentSessionId()
+  ) {
+    await agent?.runSessionEndHooksWithoutClose(deadlineMs);
+  }
+}
+
 export const __testing = Object.freeze({
-  computeForkedTranscript,
   setSessionStartHooksWaitBudgetMs(value: number): void {
-    sessionStartHooksWaitBudgetMs = value;
+    sessionStartHooksWaitBudgetOverrideMs = value;
   },
   resetSessionStartHooksWaitBudgetMs(): void {
-    sessionStartHooksWaitBudgetMs = DEFAULT_SESSION_START_HOOKS_WAIT_BUDGET_MS;
+    sessionStartHooksWaitBudgetOverrideMs = undefined;
   },
   setPinnedSyncBudgetMs(value: number): void {
     pinnedSyncBudgetMs = value;
@@ -12329,23 +16256,3 @@ export const __testing = Object.freeze({
     pinnedSyncBudgetMs = DEFAULT_PINNED_SYNC_BUDGET_MS;
   },
 });
-
-/**
- * Map AutonomyMode to PermissionMode string for hooks.
- */
-export function getPermissionModeString(mode: AutonomyMode): PermissionMode {
-  switch (mode) {
-    case AutonomyMode.Normal:
-      return PermissionMode.Off;
-    case AutonomyMode.Spec:
-      return PermissionMode.Spec;
-    case AutonomyMode.AutoLow:
-      return PermissionMode.AutoLow;
-    case AutonomyMode.AutoMedium:
-      return PermissionMode.AutoMedium;
-    case AutonomyMode.AutoHigh:
-      return PermissionMode.AutoHigh;
-    default:
-      return PermissionMode.Off;
-  }
-}

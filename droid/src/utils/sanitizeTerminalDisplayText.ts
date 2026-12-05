@@ -7,7 +7,7 @@ import { sanitizeTerminalText } from '@factory/utils/text';
  */
 export function sanitizeTerminalDisplayText(
   text: string,
-  options: { stripSgr?: boolean } = {}
+  options: { stripSgr?: boolean; preserveTabs?: boolean } = {}
 ): string {
   if (typeof text !== 'string') {
     logError('Expected string input for sanitizeTerminalDisplayText', {

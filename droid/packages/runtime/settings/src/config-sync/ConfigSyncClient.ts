@@ -47,9 +47,25 @@ export class ConfigSyncClient {
 
   private readonly signal?: AbortSignal;
 
-  constructor(config?: FactoryApiConfig, signal?: AbortSignal) {
+  private readonly onAccessDenied?: (statusCode: number) => void;
+
+  constructor(
+    config?: FactoryApiConfig,
+    signal?: AbortSignal,
+    onAccessDenied?: (statusCode: number) => void
+  ) {
     this.config = config;
     this.signal = signal;
+    this.onAccessDenied = onAccessDenied;
+  }
+
+  /** Preserve the bound transport and parent cancellation while shortening a request's lifetime. */
+  withSignal(signal: AbortSignal): ConfigSyncClient {
+    return new ConfigSyncClient(
+      this.config,
+      AbortSignal.any([signal, ...(this.signal ? [this.signal] : [])]),
+      this.onAccessDenied
+    );
   }
 
   private async request<TSchema extends z.ZodTypeAny>(
@@ -71,6 +87,8 @@ export class ConfigSyncClient {
     } catch (cause) {
       if (cause instanceof ConfigSyncApiError) throw cause;
       if (cause instanceof FetchError) {
+        if (cause.response.status === 401 || cause.response.status === 403)
+          this.onAccessDenied?.(cause.response.status);
         // Batch endpoints return missing items inside a successful response.
         // A route-level refusal means batches are unavailable, either because
         // this Prem predates the endpoints or feature admission is disabled.

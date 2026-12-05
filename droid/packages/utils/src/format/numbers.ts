@@ -52,20 +52,6 @@ export function formatCompactNumber(
 }
 
 /**
- * Formats `tokens / total` as a percentage string (`"42.0%"`).
- *
- * - Returns `"0.0%"` when `total` is non-positive.
- * - Returns `"<0.1%"` when the percentage rounds to zero but `tokens > 0`,
- *   so a non-empty share is never shown as `0.0%`.
- */
-export function formatPercent(tokens: number, total: number): string {
-  if (total <= 0) return '0.0%';
-  const pct = (tokens / total) * 100;
-  if (pct < 0.1 && tokens > 0) return '<0.1%';
-  return `${pct.toFixed(1)}%`;
-}
-
-/**
  * Formats a number with `locale`'s grouping and decimal separators
  * (`en`: "1,234.5"). `null`, `undefined`, and `NaN` render as `"-"`.
  */
@@ -76,6 +62,42 @@ export function formatNumber(
 ): string {
   if (isMissingNumber(value)) return MISSING_NUMBER_PLACEHOLDER;
   return getNumberFormat(locale, options).format(value);
+}
+
+/** A compaction notice's compacted count as its transcript line shows it, e.g. "120K". */
+export function formatCompactedTokens(
+  compactedTokens: number,
+  locale: string
+): string {
+  return formatNumber(compactedTokens, locale, {
+    notation: 'compact',
+    maximumFractionDigits: 0,
+  });
+}
+
+const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'] as const;
+
+/**
+ * Formats a byte count in the largest binary unit that keeps it at or above one
+ * (1 KB = 1024 B), with at most one decimal in `locale`'s format: `1.5 GB`,
+ * `480 MB`, `512 B`. Negative counts read as `0 B`; `null`, `undefined`, and
+ * `NaN` as `"-"`.
+ */
+export function formatBytes(
+  value: number | null | undefined,
+  locale: string
+): string {
+  if (isMissingNumber(value)) return MISSING_NUMBER_PLACEHOLDER;
+  const magnitude = Math.max(0, value);
+  const exponent = Math.min(
+    BYTE_UNITS.length - 1,
+    magnitude < 1024 ? 0 : Math.floor(Math.log2(magnitude) / 10)
+  );
+  const number = getNumberFormat(locale, {
+    maximumFractionDigits: exponent === 0 ? 0 : 1,
+    useGrouping: false,
+  }).format(magnitude / 1024 ** exponent);
+  return `${number} ${BYTE_UNITS[exponent]}`;
 }
 
 /** Formats safe integers in millions without rounding away their last units. */

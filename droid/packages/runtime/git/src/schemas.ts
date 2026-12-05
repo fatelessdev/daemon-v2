@@ -57,4 +57,18 @@ export const WorktreeSetupOptionsSchema = z.object({
    * Remote-tracking ref to cut a new branch copy from.
    */
   newBranchStartRef: z.string().optional(),
+  /**
+   * Another machine's workspace, checked out over a newly created checkout
+   * before its gitignored files are seeded. The checkout must be cut at the
+   * snapshot's HEAD, and the repository must already hold its commits.
+   */
+  workspaceSnapshot: z
+    .object({
+      workingTreeSha: z.string(),
+      /** The index to restore. */
+      indexTreeSha: z.string(),
+      /** The directory the snapshot was taken in, created if missing. */
+      relativeCwd: z.string(),
+    })
+    .optional(),
 });

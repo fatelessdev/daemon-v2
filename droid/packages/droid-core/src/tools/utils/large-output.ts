@@ -13,6 +13,7 @@ import { stripBOM } from './file-encoding';
 
 import type { FactoryTool } from '../types';
 import type { BoundedOutput } from './types';
+import type { ToolResultBlock } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 const OUTPUT_SUBDIR = 'tool-outputs';
 
@@ -35,6 +36,24 @@ export function codePointStart(encoded: Buffer, limit: number): number {
   let start = Math.max(0, limit);
   while (isUtf8Continuation(encoded, start)) start += 1;
   return start;
+}
+
+/**
+ * `text` whole when it fits `maxBytes` of UTF-8, else its longest prefix
+ * within them that ends on a code point boundary, marked `truncated`. For
+ * a value the model edits by its exact text, where `boundText`'s cut out
+ * of the middle would not do.
+ */
+export function prefixWithinBytes(
+  text: string,
+  maxBytes: number
+): { text: string; truncated: boolean } {
+  const encoded = Buffer.from(text, 'utf8');
+  if (encoded.byteLength <= maxBytes) return { text, truncated: false };
+  return {
+    text: encoded.subarray(0, codePointEnd(encoded, maxBytes)).toString('utf8'),
+    truncated: true,
+  };
 }
 
 /** The one notice every cut carries. */
@@ -485,11 +504,13 @@ export function modelResultBudget(
  * The seam every direct model result crosses: a result within the tool's
  * budget passes through unchanged; an over-budget one keeps its head and tail
  * around one notice naming where the whole output lives. `whole` is the
- * tool's own pointer (a Read with offset/limit, a terminal log); without one,
- * the whole is written as an artifact and the notice names it. An over-budget
- * result is scrubbed once, so the model's copy and the artifact agree.
- * `reservedBytes` is what the caller wraps around the result after the seam
- * (an error envelope); it comes out of the budget so the stored text fits.
+ * tool's own pointer (a Read with offset/limit, a terminal log), or a lookup
+ * asked only for an over-budget result, which names a copy that already
+ * exists (a Script's log section); without either, the whole is written as
+ * an artifact and the notice names it. An over-budget result is scrubbed
+ * once, so the model's copy and the artifact agree. `reservedBytes` is what
+ * the caller wraps around the result after the seam (an error envelope); it
+ * comes out of the budget so the stored text fits.
  */
 export async function boundModelResult(
   value: string,
@@ -497,13 +518,42 @@ export async function boundModelResult(
     toolId: string;
     toolCallId: string;
     tool?: Pick<FactoryTool, 'modelResultBudgetBytes'>;
-    whole?: string;
+    whole?: string | (() => Promise<string | undefined>);
     reservedBytes?: number;
   }
 ): Promise<string> {
   const budget = modelResultBudget(ctx.tool) - (ctx.reservedBytes ?? 0);
   if (Buffer.byteLength(value) <= budget) return value;
   const scrubbed = scrubSecrets(value);
-  const whole = ctx.whole ?? (await keepWhole(scrubbed, ctx));
+  const named = typeof ctx.whole === 'function' ? await ctx.whole() : ctx.whole;
+  const whole = named ?? (await keepWhole(scrubbed, ctx));
   return boundText(scrubbed, budget, whole).text;
+}
+
+/**
+ * The seam for a result of any shape: a string crosses `boundModelResult`;
+ * content blocks cross it through the text they carry, joined as
+ * `formatMcpResult` joins text parts and bounded with the tool's budget.
+ * Within budget the blocks pass through as they are. Over it, one text block
+ * holds the bounded text where the first text block stood, the media blocks
+ * stay in order, and the other text blocks go: their text is in the whole the
+ * notice names.
+ */
+export async function boundResultContent(
+  content: NonNullable<ToolResultBlock['content']>,
+  ctx: Parameters<typeof boundModelResult>[1]
+): Promise<NonNullable<ToolResultBlock['content']>> {
+  if (typeof content === 'string') return boundModelResult(content, ctx);
+  const joined = content
+    .flatMap((block) => (block.type === 'text' ? [block.text] : []))
+    .join('\n');
+  const bounded = await boundModelResult(joined, ctx);
+  if (bounded === joined) return content;
+  let placed = false;
+  return content.flatMap((block): typeof content => {
+    if (block.type !== 'text') return [block];
+    if (placed) return [];
+    placed = true;
+    return [{ ...block, text: bounded }];
+  });
 }

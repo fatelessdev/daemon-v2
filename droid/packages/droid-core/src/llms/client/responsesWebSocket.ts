@@ -29,9 +29,11 @@ import {
   ApiProvider,
   ModelProvider,
 } from '@factory/droid-sdk-core/protocol/llm';
+import { toolCallId } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { findUnresolvedCustomModelCredential } from '@factory/runtime/settings';
+import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 import {
   PROVIDER_PUBLIC_BASE_URLS,
   shouldFallbackProviderResponsesWebSocketToHttp,
@@ -51,6 +53,7 @@ import type {
   ResponsesWsSessionDeps,
   RunResponsesWsTurnOptions,
 } from './types';
+import type { OpenAIResponsesWsFactoryExtension } from '@factory/common/api/llm-proxy';
 import type { CustomModel } from '@factory/common/settings';
 
 type ResponseStreamEvent = OpenAI.Responses.ResponseStreamEvent;
@@ -61,7 +64,16 @@ function isResponseStreamEvent(value: unknown): value is ResponseStreamEvent {
   return OpenAIResponsesWsServerEventSchema.safeParse(value).success;
 }
 
+/**
+ * One deadline per connection attempt, covering credentials, authorization
+ * and the upgrade, so an attempt that cannot finish fails and counts.
+ */
 const CONNECT_TIMEOUT_MS = 15_000;
+/**
+ * How long a turn waits for a handshake already in progress before it sends
+ * over HTTP. The handshake keeps going, so a later turn can still use it.
+ */
+const TURN_CONNECT_WAIT_MS = 1_500;
 /**
  * Close an idle socket shortly after a turn finishes so a dormant session
  * neither holds the Node event loop open nor pins a stale connection-local
@@ -152,6 +164,43 @@ interface SocketConnection {
   socket: WebSocket;
   modelId: string;
   telemetry: SocketTelemetry;
+}
+
+interface ConnectionAttempt {
+  modelId: string;
+  connectionId: string;
+  /** Aborted only by `teardownSocket`, never by a caller that stops waiting. */
+  controller: AbortController;
+  startedAt: number;
+  /** How far the attempt got, for telemetry. */
+  phase: 'credentials' | 'authorization' | 'upgrade';
+  /** Rejects when `CONNECT_TIMEOUT_MS` passes before the attempt settles. */
+  deadline: Promise<never>;
+  /**
+   * A turn gave up waiting and sent over HTTP. Later turns skip the wait
+   * until the attempt settles.
+   */
+  turnStoppedWaiting: boolean;
+}
+
+interface PendingConnection extends ConnectionAttempt {
+  promise: Promise<SocketConnection>;
+}
+
+function connectPendingError(): ResponsesWsTransportError {
+  return new ResponsesWsTransportError({
+    transportReason: 'connect_pending',
+    internalMessage:
+      'The responses WebSocket handshake did not finish within the turn wait limit',
+  });
+}
+
+/** Not counted: an attempt skips the failure of a controller it aborted. */
+function handshakeCancelledError(): ResponsesWsTransportError {
+  return new ResponsesWsTransportError({
+    transportReason: 'connect_failed',
+    internalMessage: 'The responses WebSocket handshake was cancelled',
+  });
 }
 
 function abortError(signal: AbortSignal): Error {
@@ -258,6 +307,23 @@ function computeChainableDelta(
   return input.slice(contextItems.length);
 }
 
+/**
+ * `item` with its `call_id` mapped by `callIds`. Calls carry their own ids
+ * (`toolCallId`) in droid's history, while OpenAI holds the ids it sent for
+ * the response output it chains from; only this chain needs the latter.
+ */
+function withCallId(
+  item: unknown,
+  callIds: ReadonlyMap<string, string>
+): unknown {
+  if (item === null || typeof item !== 'object' || !('call_id' in item)) {
+    return item;
+  }
+  const callId =
+    typeof item.call_id === 'string' ? callIds.get(item.call_id) : undefined;
+  return callId === undefined ? item : { ...item, call_id: callId };
+}
+
 interface AsyncEventQueue<T> {
   push(value: T): void;
   fail(error: unknown): void;
@@ -322,7 +388,10 @@ function createAsyncEventQueue<T>(): AsyncEventQueue<T> {
 
 interface ChainState {
   previousResponseId: string;
+  /** Items as droid sends them: calls under their `toolCallId`. */
   contextItems: unknown[];
+  /** OpenAI's `call_id` for each call of the chain's response outputs. */
+  providerCallIds: ReadonlyMap<string, string>;
   modelId: string;
 }
 
@@ -363,19 +432,51 @@ interface OpenedTurn {
   onIdleTimeout: () => Error;
   fullInput: unknown[] | null;
   sentContext: unknown[];
+  providerCallIds: ReadonlyMap<string, string>;
+  assistantMessageId: string;
   modelId: string;
   connectionId: string;
 }
 
-function getErrorEventMessage(event: ResponseStreamEvent): string | undefined {
-  const error = 'error' in event ? event.error : undefined;
-  const nestedMessage =
-    typeof error === 'object' && error !== null && 'message' in error
-      ? error.message
-      : undefined;
-  const message =
-    nestedMessage ?? ('message' in event ? event.message : undefined);
-  return typeof message === 'string' ? message : undefined;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function getStringField(
+  record: Record<string, unknown>,
+  key: string
+): string | undefined {
+  const value = record[key];
+  return typeof value === 'string' ? value : undefined;
+}
+
+interface ParsedErrorEvent {
+  status: unknown;
+  code: string | undefined;
+  errorType: string | undefined;
+  param: string | undefined;
+  message: string | undefined;
+  nestedError: unknown;
+}
+
+function parseErrorEvent(event: unknown): ParsedErrorEvent {
+  const top = isRecord(event) ? event : undefined;
+  const nestedError = top?.error;
+  const nested = isRecord(nestedError) ? nestedError : undefined;
+  return {
+    status: top?.status,
+    code:
+      (nested ? getStringField(nested, 'code') : undefined) ??
+      (top ? getStringField(top, 'code') : undefined),
+    errorType: nested ? getStringField(nested, 'type') : undefined,
+    param:
+      (nested ? getStringField(nested, 'param') : undefined) ??
+      (top ? getStringField(top, 'param') : undefined),
+    message:
+      (nested ? getStringField(nested, 'message') : undefined) ??
+      (top ? getStringField(top, 'message') : undefined),
+    nestedError,
+  };
 }
 
 /**
@@ -383,63 +484,82 @@ function getErrorEventMessage(event: ResponseStreamEvent): string | undefined {
  * transport produces for a rejected request. Status-less frames use the
  * existing semantic mapper: the SDK would mistake them for connection failures.
  */
-function toTurnRejectionError(event: ResponseStreamEvent): Error {
-  const errorEvent = event as {
-    status?: number;
-    error?: unknown;
-  };
-  const message = getErrorEventMessage(event);
+function toTurnRejectionError(
+  event: ResponseStreamEvent,
+  parsed: ParsedErrorEvent
+): Error {
   const requestId =
     extractUpstreamRequestIdFromError(event) ??
-    extractUpstreamRequestIdFromError(errorEvent.error);
-  if (typeof errorEvent.status !== 'number') {
+    extractUpstreamRequestIdFromError(parsed.nestedError);
+  if (typeof parsed.status !== 'number') {
     const error = mapOpenAIResponsesErrorEventToLLMError(event);
-    return message !== undefined
-      ? error.withLocalDiagnosticMessage(message)
+    return parsed.message !== undefined
+      ? error.withLocalDiagnosticMessage(parsed.message)
       : error;
   }
   const headers = new Headers({ [RESPONSES_WS_REJECTION_HEADER]: '1' });
   if (requestId) headers.set('x-request-id', requestId);
   return APIError.generate(
-    errorEvent.status,
-    { error: errorEvent.error ?? event },
-    message,
+    parsed.status,
+    { error: parsed.nestedError ?? event },
+    parsed.message,
     headers
   );
 }
 
 /**
- * Rejections that only invalidate connection-local state: the chained
- * response is gone from the connection cache, or OpenAI's 60-minute
- * connection limit was reached. The turn never started, so it is safe to
- * resend it with full input (on a fresh connection for the limit).
+ * OpenAI's direct Responses WebSocket pins file-input support on a socket's
+ * first `response.create` turn, rejecting later turns carrying `input_file`
+ * with this 400 when Turn 1 had none. Matched reactively on any non-initial
+ * turn by exact status/code/param/message across all providers this session
+ * serves, without inspecting outgoing request bodies.
  */
-const RESENDABLE_REJECTION_CODES = new Set([
-  'previous_response_not_found',
-  'websocket_connection_limit_reached',
-]);
+const PINNED_CONNECTION_FILE_FORMAT_MESSAGE =
+  'This file format is not supported for this request.';
 
-function getErrorEventCode(event: ResponseStreamEvent): string | undefined {
-  const errorEvent = event as { code?: unknown; error?: { code?: unknown } };
-  const code = errorEvent.error?.code ?? errorEvent.code;
-  return typeof code === 'string' ? code : undefined;
+interface ResendableRejection {
+  reason: string;
+  teardownReason?: string;
 }
 
-function isProxyAuthorizationRejection(event: ResponseStreamEvent): boolean {
-  if (
-    event.type !== 'error' ||
-    !('status' in event) ||
-    event.status !== 401 ||
-    !('error' in event)
-  ) {
-    return false;
+/**
+ * Classifies first-event rejections that only invalidate connection-local
+ * state, so the turn never started and is safe to resend once with full input
+ * (and on a fresh socket when `teardownReason` is set).
+ */
+function classifyResendableRejection(
+  parsed: ParsedErrorEvent,
+  turnCount: number
+): ResendableRejection | undefined {
+  if (parsed.code === 'previous_response_not_found') {
+    return { reason: parsed.code };
   }
-  const error = event.error;
+  if (parsed.code === 'websocket_connection_limit_reached') {
+    return {
+      reason: parsed.code,
+      teardownReason: 'connection limit reached',
+    };
+  }
+  if (
+    turnCount > 1 &&
+    (parsed.status === 400 || parsed.status === undefined) &&
+    parsed.code === 'unsupported_parameter' &&
+    parsed.param === 'input' &&
+    parsed.message === PINNED_CONNECTION_FILE_FORMAT_MESSAGE
+  ) {
+    return {
+      reason: 'pinned_file_format_rejection',
+      teardownReason: 'file format reconnect',
+    };
+  }
+  return undefined;
+}
+
+function isProxyAuthorizationRejection(parsed: ParsedErrorEvent): boolean {
   return (
-    typeof error === 'object' &&
-    error !== null &&
-    'code' in error &&
-    error.code === 'unauthorized'
+    parsed.status === 401 &&
+    isRecord(parsed.nestedError) &&
+    parsed.nestedError.code === 'unauthorized'
   );
 }
 
@@ -459,19 +579,11 @@ export class OpenAIResponsesWsSession {
 
   private transportFailures = 0;
 
-  private readonly recordedFailures = new WeakSet<ResponsesWsTransportError>();
-
   private disabled = false;
 
   private idleCloseTimer: NodeJS.Timeout | null = null;
 
-  private connecting:
-    | {
-        modelId: string;
-        controller: AbortController;
-        promise: Promise<SocketConnection>;
-      }
-    | undefined;
+  private connecting: PendingConnection | undefined;
 
   constructor(deps: ResponsesWsSessionDeps) {
     this.deps = deps;
@@ -492,27 +604,15 @@ export class OpenAIResponsesWsSession {
     this.teardownSocket(1000, 'session closed');
   }
 
-  /** Opens only the transport, without issuing an inference request. */
-  async prewarm(modelId: string, signal?: AbortSignal): Promise<void> {
+  /**
+   * Opens only the transport, without issuing an inference request. Settles
+   * with the handshake, which only `close` or a reconnect cancels.
+   */
+  async prewarm(modelId: string): Promise<void> {
     if (!this.isUsable() || this.turnActive) return;
     this.clearIdleCloseTimer();
-    try {
-      await this.ensureSocket(modelId, signal);
-      if (!this.turnActive) this.scheduleIdleClose();
-    } catch (error) {
-      if (
-        signal?.reason instanceof Error &&
-        signal.reason.name === 'TimeoutError'
-      ) {
-        // A stalled speculative handshake must not make the foreground retry
-        // another full connect timeout before it can use HTTP.
-        this.disableTransport({ reason: 'prewarm_timeout' });
-      }
-      if (error instanceof ResponsesWsTransportError) {
-        if (!signal?.aborted) this.noteTransportFailure(error);
-      }
-      throw error;
-    }
+    await this.ensureSocket(modelId);
+    if (!this.turnActive) this.scheduleIdleClose();
   }
 
   private wsUrl(): URL {
@@ -563,9 +663,6 @@ export class OpenAIResponsesWsSession {
   }
 
   private noteTransportFailure(error: ResponsesWsTransportError): void {
-    // Prewarming and a waiting turn can observe the same handshake failure.
-    if (this.recordedFailures.has(error)) return;
-    this.recordedFailures.add(error);
     this.transportFailures += 1;
     if (
       error.closeCode === MESSAGE_TOO_BIG_CLOSE_CODE ||
@@ -592,13 +689,23 @@ export class OpenAIResponsesWsSession {
     );
   }
 
-  private async ensureSocket(
-    modelId: string,
-    prewarmSignal?: AbortSignal
-  ): Promise<SocketConnection> {
-    if (prewarmSignal?.aborted) throw abortError(prewarmSignal);
+  /**
+   * The open socket for `modelId`, or the attempt opening it. Prewarms and
+   * turns share one attempt, which records its own outcome, so a failure
+   * counts once however many callers waited for it, including none.
+   */
+  private ensureSocket(modelId: string): Promise<SocketConnection> {
+    if (this.disabled) {
+      return Promise.reject(
+        new ResponsesWsTransportError({
+          transportReason: 'protocol',
+          internalMessage:
+            'The responses WebSocket transport is disabled for this session',
+        })
+      );
+    }
     if (this.connecting?.modelId === modelId) {
-      return await this.connecting.promise;
+      return this.connecting.promise;
     }
     const existing = this.connection;
     if (
@@ -606,50 +713,138 @@ export class OpenAIResponsesWsSession {
       existing.socket.readyState === WebSocket.OPEN &&
       existing.modelId === modelId
     ) {
-      return existing;
+      return Promise.resolve(existing);
     }
     this.teardownSocket(1000, 'reconnect');
 
-    const controller = new AbortController();
-    const pending = {
+    // A timeout is a failure the attempt counts, so it rejects the attempt
+    // instead of aborting its controller, which marks a deliberate teardown.
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_resolve, reject) => {
+      deadlineTimer = setTimeout(() => {
+        reject(
+          new ResponsesWsTransportError({
+            transportReason: 'connect_failed',
+            internalMessage:
+              'Timed out establishing the responses WebSocket connection',
+          })
+        );
+      }, CONNECT_TIMEOUT_MS);
+    });
+    // Each step races the deadline; this only keeps an unraced expiry quiet.
+    deadline.catch(() => {});
+    const attempt: ConnectionAttempt = {
       modelId,
-      controller,
-      promise: this.connectSocket(
-        modelId,
-        controller.signal,
-        prewarmSignal !== undefined
-      ),
+      connectionId: randomUUID(),
+      controller: new AbortController(),
+      startedAt: Date.now(),
+      phase: 'credentials',
+      deadline,
+      turnStoppedWaiting: false,
     };
+    const pending: PendingConnection = Object.assign(attempt, {
+      promise: this.connectSocket(attempt),
+    });
     this.connecting = pending;
-    const onAbort = () => controller.abort(prewarmSignal?.reason);
-    prewarmSignal?.addEventListener('abort', onAbort, { once: true });
-    if (prewarmSignal?.aborted) onAbort();
-    try {
-      return await pending.promise;
-    } finally {
-      prewarmSignal?.removeEventListener('abort', onAbort);
+    // Runs before any waiter resumes, so waiters see the outcome recorded.
+    const release = () => {
+      clearTimeout(deadlineTimer);
       if (this.connecting === pending) this.connecting = undefined;
+    };
+    void pending.promise.then(release, (error: unknown) => {
+      release();
+      this.recordAttemptFailure(attempt, error);
+    });
+    return pending.promise;
+  }
+
+  private recordAttemptFailure(
+    attempt: ConnectionAttempt,
+    error: unknown
+  ): void {
+    // A torn-down attempt was cancelled on purpose rather than failing.
+    if (attempt.controller.signal.aborted) return;
+    logWarn('[LLM] Responses WebSocket connection attempt failed', {
+      connectionId: attempt.connectionId,
+      phase: attempt.phase,
+      durationMs: Date.now() - attempt.startedAt,
+      state: this.attemptWaitState(attempt),
+      cause: error,
+    });
+    if (error instanceof ResponsesWsTransportError) {
+      this.noteTransportFailure(error);
+    }
+  }
+
+  /** Any turn active during a connection attempt is waiting for it. */
+  private attemptWaitState(
+    attempt: ConnectionAttempt
+  ): 'turn_waiting' | 'turn_stopped_waiting' | 'no_turn' {
+    if (this.turnActive) return 'turn_waiting';
+    return attempt.turnStoppedWaiting ? 'turn_stopped_waiting' : 'no_turn';
+  }
+
+  /**
+   * The socket for a turn. The first turn waits at most
+   * `TURN_CONNECT_WAIT_MS` for a handshake in progress, then sends over HTTP
+   * while the handshake continues; later turns send over HTTP at once until
+   * it settles. Giving up is neither a failure nor a cancellation.
+   */
+  private async awaitSocketForTurn(modelId: string): Promise<SocketConnection> {
+    const socket = this.ensureSocket(modelId);
+    const attempt = this.connecting;
+    if (attempt?.promise !== socket) return await socket;
+    if (attempt.turnStoppedWaiting) throw connectPendingError();
+    try {
+      return await withTimeout(socket, TURN_CONNECT_WAIT_MS);
+    } catch (error) {
+      if (!isTimeoutError(error)) throw error;
+      attempt.turnStoppedWaiting = true;
+      throw connectPendingError();
     }
   }
 
   private async connectSocket(
-    modelId: string,
-    signal: AbortSignal,
-    abortHandshake: boolean
+    attempt: ConnectionAttempt
   ): Promise<SocketConnection> {
-    let headers = await this.deps.createConnectionHeaders(modelId);
-    // A model/session change can supersede an asynchronous auth lookup.
-    if (signal.aborted) throw abortError(signal);
+    const { modelId, deadline } = attempt;
+    const { signal } = attempt.controller;
+    // A model or session change can supersede a setup step that is still
+    // pending; settling at once clears the deadline and frees a waiting turn.
+    const cancelled = new Promise<never>((_resolve, reject) => {
+      signal.addEventListener(
+        'abort',
+        () => reject(handshakeCancelledError()),
+        { once: true }
+      );
+    });
+    cancelled.catch(() => {});
+    let headers = await Promise.race([
+      this.deps.createConnectionHeaders(modelId),
+      deadline,
+      cancelled,
+    ]);
+    // A step that had already finished wins the race even when the attempt
+    // was torn down before this continuation ran.
+    if (signal.aborted) throw handshakeCancelledError();
     const url = this.wsUrl();
     if (this.deps.authorizeConnection) {
-      headers = await this.deps.authorizeConnection(url, headers);
-      if (signal.aborted) throw abortError(signal);
+      attempt.phase = 'authorization';
+      headers = await Promise.race([
+        this.deps.authorizeConnection(url, headers),
+        deadline,
+        cancelled,
+      ]);
+      if (signal.aborted) throw handshakeCancelledError();
     }
+    attempt.phase = 'upgrade';
     const proxy = resolveWebSocketProxy(url, this.deps.getProcessEnvironment());
+    const ca = this.deps.getTrustedCertificates?.();
     const socketOptions: BunProxyClientOptions = {
       headers,
       ...(this.deps.authorizeConnection ? { followRedirects: false } : {}),
       ...(proxy ? { proxy } : {}),
+      ...(ca ? { ca } : {}),
     };
     let socket: WebSocket;
     try {
@@ -663,7 +858,7 @@ export class OpenAIResponsesWsSession {
       });
     }
     const telemetry: SocketTelemetry = {
-      connectionId: randomUUID(),
+      connectionId: attempt.connectionId,
       openedAt: Date.now(),
       turnCount: 0,
       proxied: proxy !== undefined,
@@ -692,50 +887,34 @@ export class OpenAIResponsesWsSession {
         settled = true;
         outcome();
       };
-      const timer = setTimeout(() => {
+      deadline.catch((error: unknown) => {
         settle(() => {
           socket.terminate();
-          reject(
-            new ResponsesWsTransportError({
-              transportReason: 'connect_failed',
-              internalMessage:
-                'Timed out establishing the responses WebSocket connection',
-            })
-          );
+          reject(error);
         });
-      }, CONNECT_TIMEOUT_MS);
+      });
+      // Rejects as a handshake failure so a waiting turn sends over HTTP
+      // at once; the attempt does not count its own cancellation.
       const onAbort = () => {
-        clearTimeout(timer);
         settle(() => {
           socket.terminate();
-          reject(
-            abortHandshake
-              ? new ResponsesWsTransportError({
-                  transportReason: 'connect_failed',
-                  internalMessage:
-                    'Responses WebSocket prewarm handshake was cancelled',
-                })
-              : abortError(signal)
-          );
+          reject(handshakeCancelledError());
         });
       };
-      if (abortHandshake) {
-        signal.addEventListener('abort', onAbort, { once: true });
-        if (signal.aborted) onAbort();
-      }
+      signal.addEventListener('abort', onAbort, { once: true });
       socket.once('open', () => {
-        clearTimeout(timer);
         signal.removeEventListener('abort', onAbort);
         settle(() => {
           logInfo('[LLM] Responses WebSocket connection opened', {
             connectionId: telemetry.connectionId,
             lifetimeMs: Date.now() - telemetry.openedAt,
+            durationMs: Date.now() - attempt.startedAt,
+            state: this.attemptWaitState(attempt),
           });
           resolve();
         });
       });
       socket.once('error', (error: Error) => {
-        clearTimeout(timer);
         signal.removeEventListener('abort', onAbort);
         settle(() => {
           socket.terminate();
@@ -750,7 +929,6 @@ export class OpenAIResponsesWsSession {
         });
       });
       socket.once('close', () => {
-        clearTimeout(timer);
         signal.removeEventListener('abort', onAbort);
         settle(() =>
           reject(
@@ -764,7 +942,7 @@ export class OpenAIResponsesWsSession {
       });
     });
 
-    if (signal.aborted) throw abortError(signal);
+    if (signal.aborted) throw handshakeCancelledError();
     // Bun's `ws` shim delivers each close event twice to listeners added
     // after any earlier close listener was registered, even one since removed
     // with `off`, so the handshake listeners above cannot prevent it.
@@ -801,8 +979,10 @@ export class OpenAIResponsesWsSession {
    * The returned promise resolves after the turn's first stream event
    * arrives, so turn rejections (proxy validation failures, other upstream
    * `error` events) throw here as `APIError`s - at request time, matching the
-   * HTTP transport's behavior. A `previous_response_not_found` or
-   * connection-limit rejection is resent once with full input instead. The resolved generator yields the stream; terminal events
+   * HTTP transport's behavior. A `previous_response_not_found`,
+   * connection-limit, or connection-pinned file-format rejection is resent
+   * once with full input instead. The resolved generator yields the stream;
+   * terminal events
    * (`response.completed` / `response.incomplete` / `response.failed`) end
    * the iteration, while socket drops, aborts, and idle timeouts throw
    * retryable transport errors.
@@ -838,7 +1018,13 @@ export class OpenAIResponsesWsSession {
       opened = await this.openTurn(params, options);
     } catch (error) {
       this.releaseTurnSlot();
-      if (error instanceof ResponsesWsTransportError) {
+      // Connection attempts count their own handshake failures, and a turn
+      // that stops waiting for a handshake leaves it running.
+      if (
+        error instanceof ResponsesWsTransportError &&
+        error.transportReason !== 'connect_failed' &&
+        error.transportReason !== 'connect_pending'
+      ) {
         this.noteTransportFailure(error);
       }
       throw error;
@@ -861,7 +1047,9 @@ export class OpenAIResponsesWsSession {
     options: RunResponsesWsTurnOptions,
     allowResend = true
   ): Promise<OpenedTurn> {
-    const { socket, telemetry } = await this.ensureSocket(params.model ?? '');
+    const { socket, telemetry } = await this.awaitSocketForTurn(
+      params.model ?? ''
+    );
     if (options.signal.aborted) {
       this.teardownSocket(1000, 'aborted');
       throw abortError(options.signal);
@@ -891,13 +1079,21 @@ export class OpenAIResponsesWsSession {
       chainedTurn ? 'ws_chained' : 'ws_full',
       telemetry.connectionId
     );
+    const providerCallIds = chainedTurn
+      ? (chain?.providerCallIds ?? new Map<string, string>())
+      : new Map<string, string>();
     const outboundInput = chainedTurn
-      ? chainedTurn.delta
+      ? chainedTurn.delta.map((item) => withCallId(item, providerCallIds))
       : (fullInput ?? input);
     const sentContext = chainedTurn
       ? [...(chain?.contextItems ?? []), ...chainedTurn.delta]
       : [...(fullInput ?? [])];
 
+    const extension: OpenAIResponsesWsFactoryExtension = {
+      assistantMessageId: options.assistantMessageId,
+      traceContext: options.traceContext,
+      usageAttribution: options.usageAttribution,
+    };
     const frame: Record<string, unknown> = {
       type: 'response.create',
       ...requestParams,
@@ -905,10 +1101,7 @@ export class OpenAIResponsesWsSession {
       ...(chainedTurn
         ? { previous_response_id: chainedTurn.previousResponseId }
         : {}),
-      [FACTORY_WS_EXTENSION_KEY]: {
-        assistantMessageId: options.assistantMessageId,
-        traceContext: options.traceContext,
-      },
+      [FACTORY_WS_EXTENSION_KEY]: extension,
     };
     if (this.deps.directOpenAI) delete frame[FACTORY_WS_EXTENSION_KEY];
 
@@ -1014,11 +1207,15 @@ export class OpenAIResponsesWsSession {
       }, RESPONSES_WS_PING_INTERVAL_MS);
       telemetry.turnCount += 1;
       firstEvent = await queue.next(idleTimeoutMs, onIdleTimeout);
+      if (options.signal.aborted) {
+        throw abortError(options.signal);
+      }
       if (firstEvent.type === 'error') {
         this.chain = null;
+        const parsedError = parseErrorEvent(firstEvent);
         if (
           !this.deps.directOpenAI &&
-          isProxyAuthorizationRejection(firstEvent)
+          isProxyAuthorizationRejection(parsedError)
         ) {
           // The proxy revalidates the handshake credential before every
           // frame. A long-lived socket can therefore outlive its JWT even
@@ -1032,30 +1229,35 @@ export class OpenAIResponsesWsSession {
               'The responses WebSocket connection authorization expired',
           });
         }
-        const code = getErrorEventCode(firstEvent);
-        if (allowResend && code && RESENDABLE_REJECTION_CODES.has(code)) {
+        const { code } = parsedError;
+        const resendable =
+          !this.disabled && allowResend
+            ? classifyResendableRejection(parsedError, telemetry.turnCount)
+            : undefined;
+        if (resendable) {
           logInfo(
             '[LLM] Responses WebSocket resending turn with full input after connection-state rejection',
             {
               modelId: params.model,
               connectionId: telemetry.connectionId,
               code,
+              reason: resendable.reason,
             }
           );
           detach();
-          if (code === 'websocket_connection_limit_reached') {
-            this.teardownSocket(1000, 'connection limit reached');
+          if (resendable.teardownReason) {
+            this.teardownSocket(1000, resendable.teardownReason);
           }
           return await this.openTurn(params, options, false);
         }
-        const rejection = toTurnRejectionError(firstEvent);
+        const rejection = toTurnRejectionError(firstEvent, parsedError);
         if (
           !this.deps.directOpenAI &&
           shouldFallbackProviderResponsesWebSocketToHttp({
             apiProvider: this.deps.apiProvider,
-            status: 'status' in firstEvent ? firstEvent.status : undefined,
+            status: parsedError.status,
             code,
-            message: getErrorEventMessage(firstEvent),
+            message: parsedError.message,
           })
         ) {
           throw new ResponsesWsHttpFallbackError(rejection);
@@ -1075,8 +1277,35 @@ export class OpenAIResponsesWsSession {
       onIdleTimeout,
       fullInput,
       sentContext,
+      providerCallIds,
+      assistantMessageId: options.assistantMessageId,
       modelId: params.model ?? '',
       connectionId: telemetry.connectionId,
+    };
+  }
+
+  /**
+   * The chain a completed response opens. Chunk processing gives the call at
+   * output index `n` the id `toolCallId(assistantMessageId, n)`; the chain
+   * holds the output under those ids so the next full input matches it, and
+   * remembers OpenAI's ids for the results it sends back.
+   */
+  private chainFrom(
+    opened: OpenedTurn,
+    response: OpenAI.Responses.Response
+  ): ChainState {
+    const providerCallIds = new Map(opened.providerCallIds);
+    const output = response.output.map((item, outputIndex) => {
+      if (!('call_id' in item) || typeof item.call_id !== 'string') return item;
+      const callId = toolCallId(opened.assistantMessageId, outputIndex);
+      providerCallIds.set(callId, item.call_id);
+      return { ...item, call_id: callId };
+    });
+    return {
+      previousResponseId: response.id,
+      contextItems: [...opened.sentContext, ...output],
+      providerCallIds,
+      modelId: opened.modelId,
     };
   }
 
@@ -1098,11 +1327,14 @@ export class OpenAIResponsesWsSession {
           this.chain = null;
           teardown = [1011, 'mid-stream error'];
           const error = mapOpenAIResponsesErrorEventToLLMError(event);
+          const parsedError = parseErrorEvent(event);
           logWarn(
             '[LLM] Responses WebSocket upstream error event interrupted active turn',
             {
               connectionId: opened.connectionId,
               errorName: error.name,
+              code: parsedError.code,
+              type: parsedError.errorType,
               upstreamRequestId: extractUpstreamRequestIdFromError(error),
             }
           );
@@ -1125,14 +1357,7 @@ export class OpenAIResponsesWsSession {
             event.type !== 'response.failed' &&
             opened.fullInput !== null &&
             Array.isArray(event.response.output)
-              ? {
-                  previousResponseId: event.response.id,
-                  contextItems: [
-                    ...opened.sentContext,
-                    ...event.response.output,
-                  ],
-                  modelId: opened.modelId,
-                }
+              ? this.chainFrom(opened, event.response)
               : null;
           this.transportFailures = 0;
           teardown = null;

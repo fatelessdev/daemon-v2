@@ -12,6 +12,7 @@ import {
   buildSessionToolProgressUpdates,
   formatToolProgressDetails,
   isBackgroundTaskLaunchResult,
+  newestFirstMessages,
   summarizeSessionToolUsage,
   summarizeSubagentToolUsage,
 } from '@factory/utils/session';
@@ -38,10 +39,12 @@ import {
   getTaskInvocation,
   getTaskInvocationByChildSessionId,
 } from '@/services/task-invocations/taskInvocationStore';
+import { displayWidth } from '@/utils/displayWidth';
 import {
   isCancelLikeToolResult,
   isUserCancellationMessage,
 } from '@/utils/error-messages';
+import { truncateLongLine } from '@/utils/truncate';
 
 import type { ToolStreamingUpdate } from '@factory/droid-sdk-core/protocol/droid';
 
@@ -50,6 +53,8 @@ const MAX_DETAILED_VIEW_LINES = 200;
 // is derived separately (directly from the SSM transcript), so this only bounds
 // the visible window and never the reported total.
 const MAX_SUBAGENT_PROGRESS_ROWS = 10;
+const PROGRESS_LABEL_PREFIX = '↳ ';
+const MAX_PROGRESS_LABEL_WIDTH = 80;
 
 function getProgressToolName(update: ToolStreamingUpdate): string {
   const toolName = update.toolName ?? '';
@@ -184,7 +189,7 @@ function useTaskSessionProgress({
   // undercounts.
   const sessionUpdates = useMemo(
     () =>
-      buildSessionToolProgressUpdates(messages, {
+      buildSessionToolProgressUpdates(newestFirstMessages(messages), {
         maxUpdates: MAX_SUBAGENT_PROGRESS_ROWS,
         includeResultParameters: true,
         includeResultFullOutput: true,
@@ -232,6 +237,7 @@ function useTaskSessionProgress({
 function renderTaskCompactResult({
   result,
   isError,
+  contentWidth,
   progressUpdates,
   liveSummary,
   invocationSummary,
@@ -344,11 +350,20 @@ function renderTaskCompactResult({
       formatToolProgressDetails(lastUpdate.details) ||
       getI18n().t('common:toolDisplay.task.statusUpdate');
   }
-  if (label.length > 80) {
-    label = `${label.slice(0, 77)}...`;
-  }
 
-  return <Text color={COLORS.text.muted}>↳ {label}</Text>;
+  return (
+    <Text color={COLORS.text.muted}>
+      {PROGRESS_LABEL_PREFIX}
+      {truncateLongLine(
+        // A subagent's command or message can hold line breaks.
+        label.replace(/\s+/g, ' ').trim(),
+        Math.min(
+          MAX_PROGRESS_LABEL_WIDTH,
+          contentWidth - displayWidth(PROGRESS_LABEL_PREFIX)
+        )
+      )}
+    </Text>
+  );
 }
 
 function TaskCompactResult(props: ToolComponentProps) {
@@ -362,7 +377,6 @@ function TaskCompactResult(props: ToolComponentProps) {
   });
 }
 
-// eslint-disable-next-line factory/constants-file-organization
 export const TaskTool: ToolComponent = {
   getHeaderBadge(input: Record<string, unknown>): ToolHeaderBadge | undefined {
     const subagentType = input.subagent_type as string | undefined;
@@ -419,6 +433,7 @@ export const TaskTool: ToolComponent = {
     input,
     result,
     isError,
+    contentWidth,
     progressUpdates,
   }: ToolComponentProps) {
     return (
@@ -427,6 +442,7 @@ export const TaskTool: ToolComponent = {
         input={input}
         result={result}
         isError={isError}
+        contentWidth={contentWidth}
         progressUpdates={progressUpdates}
       />
     );

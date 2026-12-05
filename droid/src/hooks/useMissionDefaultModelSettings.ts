@@ -1,6 +1,9 @@
 import { useMemo, useSyncExternalStore } from 'react';
 
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToEffectiveSettings,
+} from '@/services/SettingsService';
 
 import type { MissionModelSettings } from '@factory/common/settings';
 
@@ -8,30 +11,31 @@ interface MissionDefaultSettings extends Required<MissionModelSettings> {
   orchestrator: string;
 }
 
-const subscribe = (onStoreChange: () => void): (() => void) =>
-  getSettingsService().subscribeToEffectiveSettings(onStoreChange);
-
 export function useMissionDefaultModelSettings(): MissionDefaultSettings {
-  const orchestrator = useSyncExternalStore(subscribe, () =>
+  const orchestrator = useSyncExternalStore(subscribeToEffectiveSettings, () =>
     getSettingsService().getMissionOrchestratorModel()
   );
-  const workerModel = useSyncExternalStore(subscribe, () =>
+  const workerModel = useSyncExternalStore(subscribeToEffectiveSettings, () =>
     getSettingsService().getMissionWorkerModel()
   );
-  const workerReasoningEffort = useSyncExternalStore(subscribe, () =>
-    getSettingsService().getMissionWorkerReasoningEffort()
+  const workerReasoningEffort = useSyncExternalStore(
+    subscribeToEffectiveSettings,
+    () => getSettingsService().getMissionWorkerReasoningEffort()
   );
-  const validationWorkerModel = useSyncExternalStore(subscribe, () =>
-    getSettingsService().getMissionValidationWorkerModel()
+  const validationWorkerModel = useSyncExternalStore(
+    subscribeToEffectiveSettings,
+    () => getSettingsService().getMissionValidationWorkerModel()
   );
-  const validationWorkerReasoningEffort = useSyncExternalStore(subscribe, () =>
-    getSettingsService().getMissionValidationWorkerReasoningEffort()
+  const validationWorkerReasoningEffort = useSyncExternalStore(
+    subscribeToEffectiveSettings,
+    () => getSettingsService().getMissionValidationWorkerReasoningEffort()
   );
-  const skipScrutiny = useSyncExternalStore(subscribe, () =>
+  const skipScrutiny = useSyncExternalStore(subscribeToEffectiveSettings, () =>
     getSettingsService().getMissionSkipScrutiny()
   );
-  const skipUserTesting = useSyncExternalStore(subscribe, () =>
-    getSettingsService().getMissionSkipUserTesting()
+  const skipUserTesting = useSyncExternalStore(
+    subscribeToEffectiveSettings,
+    () => getSettingsService().getMissionSkipUserTesting()
   );
 
   return useMemo(

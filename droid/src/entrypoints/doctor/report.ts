@@ -23,7 +23,10 @@ import {
 import { truncateString } from '@factory/utils/text';
 
 import { SPINNER_FRAMES } from '@/constants/constants';
-import { CATEGORY_DEFINITIONS } from '@/entrypoints/doctor/constants';
+import {
+  CATEGORY_DEFINITIONS,
+  MAX_REPORT_DETAIL_LENGTH,
+} from '@/entrypoints/doctor/constants';
 import { DoctorCategory } from '@/entrypoints/doctor/enums';
 import { monotonicMillis } from '@/entrypoints/doctor/probe';
 import type {
@@ -63,6 +66,19 @@ function formatDataValue(value: DiagnosticDataValue): string {
   return String(value);
 }
 
+/** The detail, cut to `limit`, followed by the full reason for the verdict. */
+function describeResult(
+  result: DiagnosticResult,
+  limit = Number.POSITIVE_INFINITY
+): string {
+  const detail = result.detail ? sanitizeReportField(result.detail) : '';
+  const shown =
+    detail.length > limit ? `${truncateString(detail, limit - 1)}…` : detail;
+  if (!result.reason) return shown;
+  const reason = sanitizeReportField(result.reason);
+  return shown ? `${shown}${/[.…]$/.test(shown) ? '' : '.'} ${reason}` : reason;
+}
+
 /** One concise, indented line per sub-check, in report order. */
 function compactCategoryResults(
   category: DoctorCategory,
@@ -93,13 +109,13 @@ function compactCategoryResults(
     const showDetail =
       result.status !== DiagnosticStatus.Pass ||
       category === DoctorCategory.Environment ||
-      category === DoctorCategory.Updates;
-    const fullDetail =
-      showDetail && result.detail ? sanitizeReportField(result.detail) : '';
-    const detail =
-      fullDetail.length > 100
-        ? `${truncateString(fullDetail, 99)}…`
-        : fullDetail;
+      category === DoctorCategory.Binaries ||
+      category === DoctorCategory.Updates ||
+      category === DoctorCategory.Filesystem ||
+      category === DoctorCategory.Git;
+    const detail = showDetail
+      ? describeResult(result, MAX_REPORT_DETAIL_LENGTH)
+      : '';
     const duration =
       result.durationMs !== undefined
         ? chalk.gray(` (${result.durationMs}ms)`)
@@ -120,9 +136,8 @@ function formatFlatResults({
   if (!verbose) return compactCategoryResults(category, results);
   const lines: string[] = [];
   for (const result of results) {
-    const detail = result.detail
-      ? chalk.dim(` \u2014 ${sanitizeReportField(result.detail)}`)
-      : '';
+    const description = describeResult(result);
+    const detail = description ? chalk.dim(` \u2014 ${description}`) : '';
     const duration =
       verbose && result.durationMs !== undefined
         ? chalk.gray(` (${result.durationMs}ms)`)

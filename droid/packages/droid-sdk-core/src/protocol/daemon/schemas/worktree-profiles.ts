@@ -1,12 +1,12 @@
 import { z } from 'zod';
 
-import { DaemonDroidMethod } from './enums';
 import {
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseSuccessSchema,
   JsonRpcBaseResponseFailureSchema,
 } from '../../shared';
 import { filterInvalidArrayEntries } from '../../shared/schemas';
+import { DaemonDroidMethod } from './enums';
 
 // ============================================================
 // Worktree Setup Profiles

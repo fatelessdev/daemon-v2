@@ -2,20 +2,23 @@ import * as fs from 'fs';
 import path from 'path';
 
 import { DEFAULT_REMOTE_USER } from '@factory/common/api/v0/computers';
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { ClientType } from '@factory/common/shared';
 import {
   connectWithRetry,
   TunnelConnection,
   createWebSocketDaemonClient,
 } from '@factory/daemon-sdk';
-import { trustedIdentityFromComputerResponse } from '@factory/daemon-sdk/session';
+import { resolveTrustedIdentityFromComputerResponse } from '@factory/daemon-sdk/session';
 import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
+import { RelayCloseCode } from '@factory/droid-sdk-core/protocol/shared';
 import { FactoryEnv } from '@factory/environment';
 import { logException } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { ClientUiSurface } from '@factory/logging/tracing';
+import { ClientUiSurface, SpanAttribute } from '@factory/logging/tracing';
 import { getAuthTokenOrThrow } from '@factory/runtime/auth';
 import { getFactoryHome, resolveDroidCommand } from '@factory/runtime/cli';
+import { getFlag } from '@factory/runtime/feature-flags';
 import { isByomProvider } from '@factory/utils/computers';
 import {
   getFactoryDirName,
@@ -25,7 +28,6 @@ import {
 import { getComputerById } from '@/api/computer';
 import '@/api/init';
 import {
-  deriveRelayBaseUrl,
   formatComputerCommandError,
   getRelayActiveOrganizationId,
   resolveComputerByName,
@@ -36,6 +38,7 @@ import { getI18n } from '@/i18n';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import { ensureComputerRunning } from '@/services/computer/ensureComputerRunning';
 import { exitWithCode } from '@/utils/exitWithCode';
+import { quoteWindowsArg } from '@/utils/windowsShell';
 
 import type { DroidCommand } from '@factory/runtime/cli';
 
@@ -115,13 +118,18 @@ async function runProxyMode(
   const computer = await resolveConnectableComputer(computerName);
 
   log(`Computer: ${computer.name} (${computer.relayClientUrl})`);
-  status(t('commands:ssh.connectingTo', { name: computer.name }));
 
   const publicKey = getOrCreateFactorySshKey();
 
   const isManaged = computer.isManaged;
-  const trustedIdentity = trustedIdentityFromComputerResponse(computer, () =>
-    getComputerById(computer.id)
+  const resolvedIdentity = resolveTrustedIdentityFromComputerResponse(
+    computer,
+    () => getComputerById(computer.id),
+    {
+      encryptedRelayTransportEnabled: getFlag(
+        FactoryFeatureFlags.EncryptedRelayTransport
+      ),
+    }
   );
   const client = createWebSocketDaemonClient({
     clientSurface: ClientUiSurface.CliExec,
@@ -130,24 +138,34 @@ async function runProxyMode(
     getAccessToken: () => getAuthTokenOrThrow(getRuntimeAuthConfig()),
     getActiveOrganizationId: getRelayActiveOrganizationId,
     computerId: computer.id,
-    trustedIdentity: trustedIdentity ?? undefined,
+    trustedIdentity: resolvedIdentity.trustedIdentity ?? undefined,
+    plaintextTransportReason: resolvedIdentity.plaintextTransportReason,
   });
 
   // connectWithRetry wakes the sandbox (ensureRunning) and retries
   // connect+authenticate until the daemon is ready after cold start.
   const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
+  if (!isManaged) {
+    status(t('commands:ssh.connectingToDaemon', { name: computer.name }));
+  }
   await connectWithRetry({
     client,
     url: computer.relayClientUrl,
     authParams: { token, caller: ClientType.CLI },
     providerType: computer.providerType,
+    ensureRunningAttributes: {
+      [SpanAttribute.FACTORY_COMPUTER_ID]: computer.id,
+    },
     ensureRunning: isManaged
       ? async () => {
+          status(t('commands:ssh.wakingComputer', { name: computer.name }));
           await ensureComputerRunning(computer.id);
+          status(t('commands:ssh.connectingToDaemon', { name: computer.name }));
         }
       : undefined,
   });
   try {
+    status(t('commands:ssh.installingSshKey'));
     const installResult = await client.installSshKey(publicKey);
     if (!installResult.installed) {
       throw new MetaError('Remote daemon rejected SSH key installation');
@@ -156,17 +174,18 @@ async function runProxyMode(
     client.disconnect();
   }
 
-  const relayUrl = deriveRelayBaseUrl(computer.relayClientUrl);
   const tunnel = new TunnelConnection({
-    relayUrl,
+    // The tunnel URL builder keeps a path prefix and replaces the route.
+    relayUrl: computer.relayClientUrl,
     computerId: computer.id,
     port,
     getAccessToken: () => getAuthTokenOrThrow(getRuntimeAuthConfig()),
     getActiveOrganizationId: getRelayActiveOrganizationId,
   });
 
+  status(t('commands:ssh.openingTunnel'));
   await tunnel.connect();
-  status(t('commands:ssh.connected'));
+  status(t('commands:ssh.waitingForSshHandshake'));
   log('Starting proxy mode (stdin/stdout <-> tunnel)');
 
   tunnel.on('data', (data: ArrayBuffer) => {
@@ -194,7 +213,9 @@ async function runProxyMode(
 
   process.stdin.on('end', () => {
     log('stdin closed');
-    tunnel.close();
+    // ssh closed the pipe because the session ended, so the client's stream is
+    // complete and the target may be finished cleanly.
+    tunnel.close(RelayCloseCode.TunnelStreamEnded);
   });
 
   return new Promise(() => {});
@@ -212,10 +233,6 @@ function prependWindowsPath(env: NodeJS.ProcessEnv, directory: string): void {
     Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
   const currentPath = env[pathKey];
   env[pathKey] = currentPath ? `${directory};${currentPath}` : directory;
-}
-
-function quoteWindowsArg(arg: string): string {
-  return /\s/.test(arg) ? `"${arg}"` : arg;
 }
 
 interface BuildProxyCommandOptions {
@@ -249,7 +266,8 @@ function runShellMode(
   port: number,
   debug: boolean,
   remoteUser: string,
-  hostKeyAlias: string
+  hostKeyAlias: string,
+  command: string[]
 ): Promise<number> {
   // Ensure SSH key exists before spawning ssh
   getOrCreateFactorySshKey();
@@ -300,6 +318,7 @@ function runShellMode(
     '-o',
     'LogLevel=ERROR',
     `${remoteUser}@localhost`,
+    ...command,
   ];
 
   if (debug) {
@@ -322,7 +341,8 @@ function runShellMode(
 
 export async function runSshAction(
   computerName: string,
-  options: SSHOptions
+  options: SSHOptions,
+  command: string[] = []
 ): Promise<void> {
   try {
     const debug = options.debug ?? false;
@@ -359,7 +379,8 @@ export async function runSshAction(
       port,
       debug,
       remoteUser,
-      `${hostPrefix}${computer.name}`
+      `${hostPrefix}${computer.name}`,
+      command
     );
     await exitWithCode(exitCode);
   } catch (error) {

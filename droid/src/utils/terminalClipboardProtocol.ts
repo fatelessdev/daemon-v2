@@ -284,13 +284,14 @@ function registerRequest(
 
 /**
  * Ask the terminal for the list of MIME types currently available on the
- * clipboard. Resolves with `[]` when the terminal does not support the
- * protocol (request times out) so callers treat the fallback as "no data".
+ * clipboard. Resolves with `null` when the terminal did not answer (it does
+ * not support the protocol, the user denied the read, or it timed out), so
+ * callers can tell an empty clipboard from a terminal that cannot share one.
  */
-export async function requestTerminalClipboardMimeList(
+export async function queryTerminalClipboardMimeTypes(
   options: TerminalClipboardRequestOptions = {}
-): Promise<string[]> {
-  if (!process.stdout.isTTY) return [];
+): Promise<string[] | null> {
+  if (!process.stdout.isTTY) return null;
   const promise = registerRequest(
     'mime-list',
     undefined,
@@ -308,8 +309,18 @@ export async function requestTerminalClipboardMimeList(
       .map((line) => line.trim())
       .filter(Boolean);
   } catch {
-    return [];
+    return null;
   }
+}
+
+/**
+ * {@link queryTerminalClipboardMimeTypes}, resolving with `[]` when the
+ * terminal did not answer so callers treat the fallback as "no data".
+ */
+export async function requestTerminalClipboardMimeList(
+  options: TerminalClipboardRequestOptions = {}
+): Promise<string[]> {
+  return (await queryTerminalClipboardMimeTypes(options)) ?? [];
 }
 
 /**

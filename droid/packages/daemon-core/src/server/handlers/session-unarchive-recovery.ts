@@ -10,7 +10,7 @@ import {
   findSessionFilePath,
   SessionPathReadError,
 } from '@factory/runtime/session-paths';
-import { rewriteSessionSummaryLine } from '@factory/runtime/session-paths/summary';
+import { rewriteSessionSummaryLineAsync } from '@factory/runtime/session-paths/summary';
 import { getFactoryDirName } from '@factory/utils/environment';
 
 import { sessionIndexCache } from './session-index-cache';
@@ -21,6 +21,7 @@ import type { DroidRegistry } from '../../droid/droid-registry';
 type SessionUnarchiveRegistry = Pick<
   DroidRegistry,
   | 'broadcastSessionArchiveStateChanged'
+  | 'endSessionLifetime'
   | 'moveSessionToRepoRoot'
   | 'setSessionArchivedAt'
   | 'unregisterDroidClient'
@@ -61,7 +62,10 @@ function getMissingWorktree(
     : undefined;
 }
 
-function moveSessionCwdToRepoRoot(sessionId: string, repoRoot: string): string {
+async function moveSessionCwdToRepoRoot(
+  sessionId: string,
+  repoRoot: string
+): Promise<string> {
   const sessionPath = findSessionFilePath({
     factoryHome: getFactoryHome(),
     factoryDirName: getFactoryDirName(),
@@ -73,7 +77,7 @@ function moveSessionCwdToRepoRoot(sessionId: string, repoRoot: string): string {
 
   let title: string | undefined;
   try {
-    rewriteSessionSummaryLine(
+    await rewriteSessionSummaryLineAsync(
       sessionPath,
       (sessionSummary) => {
         title = sessionSummary.title;
@@ -129,23 +133,31 @@ export async function unarchiveSessionWithRecovery({
   const missingWorktree = getMissingWorktree(existingSettings);
   let recoveredTitle: string | undefined;
   if (missingWorktree) {
-    recoveredTitle = moveSessionCwdToRepoRoot(
+    // A child loaded before the session was archived still serves its cwd
+    // from memory, and the close that retires it can delete an empty draft.
+    // Remove it while the archived setting continues to block new loads,
+    // and only then look the transcript up: a deleted draft ends the restore
+    // there, before the transcript or the settings are written.
+    const removedClient = await deps.registry.unregisterDroidClient(sessionId);
+    recoveredTitle = await moveSessionCwdToRepoRoot(
       sessionId,
       missingWorktree.repoRoot
     );
-
-    // A child loaded before the session was archived still serves its cwd
-    // from memory. Remove it while the archived setting continues to block
-    // new loads, then expose the recovered transcript and settings.
-    const removedClient = await deps.registry.unregisterDroidClient(sessionId);
     if (!removedClient) {
       deps.registry.moveSessionToRepoRoot(sessionId, missingWorktree.repoRoot);
     }
   }
 
+  // With the worker kept (no missing worktree), nothing has awaited since the
+  // caller stopped waiting for an unload ask, and nothing awaits before
+  // `setSessionArchivedAt` below re-arms the session as restored. An await on
+  // this path would let the archive's timer send an ask the restore no longer
+  // waits for.
+  const restore = { removedArchive: false };
   const nextSettings = deps.mutateSessionSettings(
     settingsPath,
-    ({ archivedAt: _removedArchivedAt, ...settingsWithoutArchivedAt }) => {
+    ({ archivedAt: removedArchivedAt, ...settingsWithoutArchivedAt }) => {
+      restore.removedArchive = removedArchivedAt !== undefined;
       if (!missingWorktree) {
         return settingsWithoutArchivedAt;
       }
@@ -160,6 +172,10 @@ export async function unarchiveSessionWithRecovery({
   );
   void sessionIndexCache.invalidate(sessionId);
 
+  // A restored session starts unrestricted, and only a restore whose locked
+  // write removed an archive the file still held restores it: the unlocked
+  // read above, which a concurrent restore can leave stale, decides nothing.
+  if (restore.removedArchive) deps.registry.endSessionLifetime(sessionId);
   deps.registry.setSessionArchivedAt(sessionId, null);
   deps.registry.broadcastSessionArchiveStateChanged({
     sessionId,

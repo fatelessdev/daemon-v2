@@ -2,6 +2,7 @@ import {
   splitSystemReminders,
   stripSystemReminders,
 } from '@factory/utils/messages';
+import { isSessionTurnUserMessage } from '@factory/utils/session';
 
 import { RECENT_MESSAGE_COUNT } from './constants';
 
@@ -62,7 +63,8 @@ export function buildClassifierSignalsFromHistory(
     }
   }
 
-  // Pass 2: walk forward — first user message + initial system info.
+  // Pass 2: walk forward — first user message + initial system info. A
+  // reminder row can carry system info but is never the person's message.
   let systemInfo: string | undefined;
   let firstUserMessage: string | undefined;
   for (const message of conversationHistory) {
@@ -75,7 +77,7 @@ export function buildClassifierSignalsFromHistory(
       }
     }
     const userText = text.trim();
-    if (userText) {
+    if (userText && isSessionTurnUserMessage(message)) {
       firstUserMessage = userText;
       break;
     }
@@ -86,7 +88,7 @@ export function buildClassifierSignalsFromHistory(
   let currentUserMessage = '';
   for (let i = conversationHistory.length - 1; i >= 0; i -= 1) {
     const message = conversationHistory[i]!;
-    if (message.role !== 'user') continue;
+    if (!isSessionTurnUserMessage(message)) continue;
     const userText = stripSystemReminders(extractMessageText(message));
     if (userText) {
       currentUserMessage = userText;
@@ -104,21 +106,15 @@ export function buildClassifierSignalsFromHistory(
     i -= 1
   ) {
     const message = conversationHistory[i]!;
-    if (message.role !== 'user' && message.role !== 'assistant') continue;
+    const isUserTurn = isSessionTurnUserMessage(message);
+    if (!isUserTurn && message.role !== 'assistant') continue;
     const text = stripSystemReminders(extractMessageText(message));
     if (!text) continue;
-    if (
-      !skippedCurrent &&
-      message.role === 'user' &&
-      text === currentUserMessage
-    ) {
+    if (!skippedCurrent && isUserTurn && text === currentUserMessage) {
       skippedCurrent = true;
       continue;
     }
-    recentMessages.unshift({
-      role: message.role as 'user' | 'assistant',
-      text,
-    });
+    recentMessages.unshift({ role: isUserTurn ? 'user' : 'assistant', text });
   }
 
   return {

@@ -4,6 +4,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/settings';
 import { MetaError } from '@factory/logging/errors';
 import { assertNever } from '@factory/utils/errors';
+import { validateSkillDefinition } from '@factory/utils/frontmatter';
 
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import {
@@ -60,7 +61,15 @@ function classifyRemoteSkill(skill: SkillInfo): {
 }
 
 function toResolvedSkillRecord(skill: SkillInfo): ResolvedSkillRecord {
-  const disabled = skill.enabled === false;
+  // SkillInfo carries no validation result, so the listed name, body and
+  // frontmatter issues (absent from older daemons) are held to the local rules.
+  const validationResult = validateSkillDefinition({
+    metadata: skill,
+    systemPrompt: skill.content ?? '',
+    frontmatterIssues: skill.frontmatterIssues,
+  });
+  const invalid = !validationResult.valid;
+  const disabled = !invalid && skill.enabled === false;
   return {
     skill: {
       metadata: {
@@ -74,14 +83,16 @@ function toResolvedSkillRecord(skill: SkillInfo): ResolvedSkillRecord {
       location: skill.location,
       filePath: skill.filePath,
       lastModified: 0,
-      // SkillInfo carries no validation result, so remote skills that fail
-      // validation are listed as enabled rather than invalid.
-      validationResult: { valid: true, errors: [], warnings: [] },
+      validationResult,
       pluginId: skill.pluginId,
       pluginScope: skill.pluginScope,
     },
     ...classifyRemoteSkill(skill),
-    status: disabled ? SkillStatus.Disabled : SkillStatus.Enabled,
+    status: invalid
+      ? SkillStatus.Invalid
+      : disabled
+        ? SkillStatus.Disabled
+        : SkillStatus.Enabled,
     ...(disabled && { disabledBy: skill.disabledBy }),
   };
 }

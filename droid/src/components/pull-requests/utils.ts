@@ -1,4 +1,5 @@
 import {
+  type PullRequestChecksFields,
   PullRequestCheckStatus,
   PullRequestState,
 } from '@factory/common/api/pull-requests';
@@ -14,6 +15,7 @@ import {
 import { COLORS } from '@/components/chat/themedColors';
 import { formatElapsed, safeDroidText } from '@/components/droids-view/utils';
 import {
+  PULL_REQUEST_CHECKS_BAR_WIDTH,
   PULL_REQUEST_LIST_COLUMN_GAP,
   PULL_REQUEST_LIST_MAX_OWNER_WIDTH,
   PULL_REQUEST_LIST_MAX_REPOSITORY_WIDTH,
@@ -57,14 +59,16 @@ function qualifySameNamedRepositories(
 /**
  * The pull requests that are open as far as a list of them knows, read or
  * not. Merged and closed ones leave, whether the provider or a session said
- * so.
+ * so, unless `includeSettled` keeps them for a list that groups every state.
  */
 export function buildPullRequestRows({
   pullRequests,
   status,
+  includeSettled = false,
 }: {
   pullRequests: readonly SessionPullRequest[];
   status: PullRequestStatus;
+  includeSettled?: boolean;
 }): PullRequestRow[] {
   const t = getI18n().t;
   const rows = pullRequests.flatMap(({ pullRequest, session }) => {
@@ -74,7 +78,12 @@ export function buildPullRequestRows({
       pullRequest,
     });
     const reference = parseSupportedPullRequest(pullRequest.url);
-    if (placement.status !== PullRequestState.Open || !reference) return [];
+    if (
+      !reference ||
+      (!includeSettled && placement.status !== PullRequestState.Open)
+    ) {
+      return [];
+    }
     const referenceLabel = formatPullRequestReference(reference);
     const repository =
       reference.repositoryPath.split('/').at(-1) ?? reference.repositoryPath;
@@ -104,9 +113,12 @@ export function buildPullRequestRows({
             ? PullRequestRead.Unknown
             : PullRequestRead.Pending,
         checkStatus: metadata?.checkStatus,
+        checkCounts: metadata?.checkCounts,
         // The desktop's row counts review threads as comments too.
         commentCount:
           (metadata?.commentCount ?? 0) + (metadata?.reviewThreadCount ?? 0),
+        additions: metadata?.additions,
+        deletions: metadata?.deletions,
       },
     ];
   });
@@ -114,14 +126,24 @@ export function buildPullRequestRows({
 }
 
 /**
- * The rows a list shows: those a read has reached. A row no read has
+ * The rows a list shows: those a read has reached. An open row no read has
  * reached waits, so a request merged since its session last touched it
- * never shows as open.
+ * never shows as open. One a session merged or closed shows as recorded,
+ * since nothing reads it.
  */
 function getShownPullRequestRows(
   rows: readonly PullRequestRow[]
 ): PullRequestRow[] {
-  return rows.filter((row) => row.read !== PullRequestRead.Pending);
+  return rows.filter(
+    (row) =>
+      row.read !== PullRequestRead.Pending ||
+      row.status !== PullRequestState.Open
+  );
+}
+
+/** The shown rows grouped as the desktop's PRs pane groups them, newest change first. */
+export function groupShownPullRequestRows(rows: readonly PullRequestRow[]) {
+  return groupMissionV2PullRequests(getShownPullRequestRows(rows));
 }
 
 /** How many rows a list shows, or undefined while every open one awaits its first read. */
@@ -132,26 +154,21 @@ export function countShownPullRequests(
   return shown === 0 && rows.length > 0 ? undefined : shown;
 }
 
-/**
- * The shown rows under Open and Draft headings as the desktop's PRs pane
- * groups them, newest change first.
- */
+/** The shown rows under Open and Draft headings, as {@link groupShownPullRequestRows} groups them. */
 export function buildPullRequestLines(
   rows: readonly PullRequestRow[]
 ): PullRequestLine[] {
-  return groupMissionV2PullRequests(getShownPullRequestRows(rows)).flatMap(
-    (group) => [
-      {
-        kind: PullRequestLineKind.Heading,
-        groupKind: group.kind,
-        count: group.pullRequests.length,
-      },
-      ...group.pullRequests.map((row) => ({
-        kind: PullRequestLineKind.Row as const,
-        row,
-      })),
-    ]
-  );
+  return groupShownPullRequestRows(rows).flatMap((group) => [
+    {
+      kind: PullRequestLineKind.Heading,
+      groupKind: group.kind,
+      count: group.pullRequests.length,
+    },
+    ...group.pullRequests.map((row) => ({
+      kind: PullRequestLineKind.Row as const,
+      row,
+    })),
+  ]);
 }
 
 /**
@@ -215,6 +232,53 @@ export function getPullRequestCheck(
   return row.checkStatus === undefined
     ? undefined
     : PULL_REQUEST_CHECKS[row.checkStatus];
+}
+
+const SETTLED_CHECKS = {
+  [PullRequestState.Merged]: {
+    glyph: '✓',
+    get color() {
+      return COLORS.success;
+    },
+  },
+  [PullRequestState.Closed]: {
+    glyph: '·',
+    get color() {
+      return COLORS.text.muted;
+    },
+  },
+};
+
+/**
+ * A pull request's state at a glance: its checks' glyph while open, as
+ * {@link getPullRequestCheck} reads them, and `✓` merged or `·` closed.
+ */
+export function getPullRequestStateCheck(
+  row: Pick<PullRequestRow, 'read' | 'checkStatus' | 'status'>
+): { glyph: string; color: string } | undefined {
+  return row.status === PullRequestState.Open
+    ? getPullRequestCheck(row)
+    : SETTLED_CHECKS[row.status];
+}
+
+/**
+ * A pull request's checks as a bar {@link PULL_REQUEST_CHECKS_BAR_WIDTH}
+ * cells wide, filled for each finished check, and `finished/total`;
+ * undefined without checks.
+ */
+export function formatPullRequestChecksBar(
+  counts: PullRequestChecksFields | undefined
+): { filled: string; empty: string; count: string } | undefined {
+  if (!counts || counts.total <= 0) return undefined;
+  const finished = Math.max(0, counts.total - counts.pending);
+  const cells = Math.round(
+    (finished / counts.total) * PULL_REQUEST_CHECKS_BAR_WIDTH
+  );
+  return {
+    filled: '█'.repeat(cells),
+    empty: '░'.repeat(PULL_REQUEST_CHECKS_BAR_WIDTH - cells),
+    count: `${finished}/${counts.total}`,
+  };
 }
 
 /** A pull request's Comments cell: its count, or nothing without any. */

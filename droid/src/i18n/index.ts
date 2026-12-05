@@ -10,6 +10,7 @@ import { initReactI18next } from 'react-i18next';
 
 import {
   DEFAULT_LOCALE,
+  resolveLocale,
   SUPPORTED_LOCALES,
   SupportedLocale,
 } from '@factory/i18n';
@@ -134,6 +135,20 @@ export function getI18n(): I18nInstance {
     );
   }
   return i18nInstance;
+}
+
+/**
+ * `saved`, the user's language, else the one this instance runs in, loaded
+ * and ready to pass as `lng`. The daemon's instance starts in English and
+ * never follows the user's choice, so a string it renders for the user names
+ * the language itself.
+ */
+export async function loadUserLocale(
+  saved: string | undefined
+): Promise<SupportedLocale> {
+  const locale = resolveLocale({ saved, candidates: [getI18n().language] });
+  await loadLocale(locale);
+  return locale;
 }
 
 export function getWorktreeDirDeprecationMessage(): string {

@@ -1,10 +1,5 @@
 import { OutputStyle } from '@factory/common/cli';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import {
-  SESSION_TAG_MISSION_ORCHESTRATOR,
-  SESSION_TAG_MISSION_WORKER,
-} from '@factory/common/session';
-import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
 import { logWarnOnce } from '@factory/logging';
 import { getFlag } from '@factory/runtime/feature-flags';
 import {
@@ -12,17 +7,11 @@ import {
   outputStyleOriginRequiresFolderTrust,
   SettingsOrigin,
 } from '@factory/runtime/settings';
-import {
-  hasAutomationSessionTag,
-  hasExecSessionTag,
-  hasMissionV2SessionTag,
-  hasSubagentSessionTag,
-} from '@factory/utils/session';
 
 import { OutputStyleSourceKind } from '@/hooks/enums';
 import type { OutputStyleOption, OutputStyleSelection } from '@/hooks/types';
 import { getFolderTrustService } from '@/services/FolderTrustService';
-import { getDecompSessionTypeFromTags } from '@/services/mission/sessionTags';
+import { isAgentDrivenSession } from '@/services/mission/sessionTags';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 
@@ -170,42 +159,28 @@ export function resolveOutputStylePrompt(
   return undefined;
 }
 
-function isOutputStyleEligibleForCurrentSession(): boolean {
-  const sessionService = getSessionService();
-  if (sessionService.getCurrentSessionOrigin() !== SessionOrigin.CliTui) {
-    return false;
-  }
-  const tags = sessionService.getCurrentSessionTags();
-  const hasMissionNameTag = (tags ?? []).some(
-    (tag) =>
-      tag.name === SESSION_TAG_MISSION_ORCHESTRATOR ||
-      tag.name === SESSION_TAG_MISSION_WORKER
-  );
-  return !(
-    sessionService.isSubAgentSession() ||
-    hasSubagentSessionTag(tags) ||
-    hasExecSessionTag(tags) ||
-    hasAutomationSessionTag(tags) ||
-    hasMissionNameTag ||
-    hasMissionV2SessionTag(tags) ||
-    getDecompSessionTypeFromTags(tags) !== undefined
-  );
-}
-
 function resolveCurrentOutputStylePrompt(freeze: boolean): string | undefined {
   if (!getFlag(FactoryFeatureFlags.OutputStyleSetting)) return undefined;
-  if (!isOutputStyleEligibleForCurrentSession()) return undefined;
 
+  // A style shapes prose a person reads, so sessions another agent drives
+  // stay unstyled.
   const sessionService = getSessionService();
+  if (isAgentDrivenSession(sessionService.getCurrentSessionTags())) {
+    return undefined;
+  }
+
   const sessionId = sessionService.getCurrentSessionId();
   if (!sessionId) return undefined;
 
   const selectedId = getSettingsService().getOutputStyle();
-  const trustRoot = getFolderTrustService().getTrustRoot();
+  const folderTrustService = getFolderTrustService();
+  const trustRoot = folderTrustService.getTrustRoot();
+  const folderTrusted = folderTrustService.isCurrentFolderTrusted();
   const snapshot = sessionService.getOutputStyleSessionSnapshot();
   if (
     snapshot?.sessionId === sessionId &&
     snapshot.trustRoot === trustRoot &&
+    snapshot.folderTrusted === folderTrusted &&
     snapshot.selectedId === selectedId
   ) {
     return snapshot.promptSection;
@@ -216,6 +191,7 @@ function resolveCurrentOutputStylePrompt(freeze: boolean): string | undefined {
     sessionService.setOutputStyleSessionSnapshot({
       sessionId,
       trustRoot,
+      folderTrusted,
       selectedId,
       promptSection,
     });

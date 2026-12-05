@@ -2,26 +2,123 @@ import { z } from 'zod';
 
 import { ApiProvider } from '@factory/droid-sdk-core/protocol/llm';
 
-import {
-  FreeComputePolicySchema,
-  ProviderRoutingOrderingSchema,
-} from './schema';
+import { DecisionModelId } from '../api/decision-models/enums';
 import { SUB_ORGANIZATION_MAX_COUNT } from '../api/organization/sub-organizations/constants';
+import { ORG_KEY_ROLE_FLAGS } from '../factoryApiKeys/constants';
 import { IntegrationType } from '../integrations/enums';
-import { FactoryTier } from '../organization/enums';
 import { ManagedSettingsSchema } from '../settings/schema';
 import { FactoryRegion } from '../shared/enums';
+import { AmbientMode, AmbientSurface } from './enums';
+import {
+  FreeComputePolicySchema,
+  OpenAiPspTermsConfigSchema,
+  ProviderRoutingOrderingSchema,
+} from './schema';
 
 import type { FactoryExperiment, FactoryFeatureFlag } from './types';
 
 export const FEATURE_FLAG_ENABLED_EXPLANATION =
   'Determines whether the feature flag is enabled for your user. When not overriden, this value is determined by statsig.';
+/** Confidential hosted-writer configuration; never expose raw definitions. */
+export const MODEL_REGISTRY_EXTENSIONS = 'model_registry_extensions';
 export const FEATURE_FLAG_OVERRIDE_EXPLANATION =
   'Determines whether to override the feature flag value returned by statsig. This will only affect your user on this browser/device combo.';
 
 const FACTORY_FEATURE_FLAG_DEFINITIONS = {
+  OrganizationBrainHome: {
+    displayName: 'Organization Brain Home',
+    statsigName: 'organization_brain_home',
+    defaultValue: false,
+  },
+  E2bBuildProxy: {
+    displayName: 'Managed E2B Build Egress Proxy',
+    statsigName: 'e2b_build_proxy',
+    defaultValue: false,
+  },
+  E2bEgressProxy: {
+    displayName: 'Managed E2B Egress Proxy',
+    statsigName: 'e2b_egress_proxy',
+    defaultValue: false,
+  },
+  // Organization policy for S3-backed Computer transfers. Missing policy fails closed.
+  ComputerFileTransfer: {
+    displayName: 'Computer File Transfer',
+    statsigName: 'computer_file_transfer',
+    defaultValue: false,
+  },
+  ComplianceSessionExport: ORG_KEY_ROLE_FLAGS.ComplianceExport,
+  SessionMetadataApiKeys: ORG_KEY_ROLE_FLAGS.SessionMetadata,
+  // One gate for every MCP Cloud feature. Targeted by organization only:
+  // Global evaluates it for `/api/internal/prem/me` and sends it to Prem as
+  // `orgMcpServersEnabled`, `mcpOAuthVaultEnabled` and
+  // `userMcpServersEnabled` in the managed settings context. While it is
+  // off, the organization MCP server editor is hidden, members receive no
+  // organization servers, the vault and user servers (cloud) routes answer
+  // 404, so the CLI uses local sign-in, and the catalog route answers 404, so
+  // clients use the catalog compiled into them. Turning it off does not
+  // delete stored servers, entries or grants.
+  McpCloud: {
+    displayName: 'MCP Cloud',
+    statsigName: 'mcp_cloud',
+    defaultValue: false,
+  },
+  /**
+   * @deprecated New code reads `McpCloud`. Older desktop and web builds read
+   * this gate for the organization MCP server editor and delivery, so
+   * `/api/feature-flags` keeps serving it with its own Statsig targeting
+   * until those builds age out.
+   */
+  OrgMcpServers: {
+    displayName: 'Organization MCP Servers',
+    statsigName: 'mcp_org_servers',
+    defaultValue: false,
+  },
+  AgentHubApiKeys: ORG_KEY_ROLE_FLAGS.AgentHub,
+  AgentHubApproveApiKeys: ORG_KEY_ROLE_FLAGS.AgentHubApprove,
+  /**
+   * @deprecated New code reads `McpCloud`. Older desktop and web builds read
+   * this gate for MCP OAuth vault sign-in, so `/api/feature-flags` keeps
+   * serving it with its own Statsig targeting until those builds age out.
+   */
+  McpOAuthVault: {
+    displayName: 'MCP OAuth Vault',
+    statsigName: 'mcp_oauth_vault',
+    defaultValue: false,
+  },
+  UnifiedModelFallbacks: {
+    displayName: 'Custom Model Launch Refusal',
+    statsigName: 'unified_model_fallbacks',
+    defaultValue: false,
+  },
+  AnthropicLinkedBilling: {
+    displayName: 'Anthropic Linked Billing',
+    statsigName: 'anthropic_linked_billing',
+    defaultValue: false,
+  },
+  // Refuses a self-serve org a card another org already uses. While off, the
+  // backend still logs each card it would refuse.
+  BlockSharedSelfServeCards: {
+    displayName: 'Block Shared Self-Serve Cards',
+    statsigName: 'block_shared_self_serve_cards',
+    defaultValue: false,
+  },
+  ClaudeFable52: {
+    displayName: 'Fable 5.2',
+    statsigName: 'claude_fable_5_2',
+    defaultValue: false,
+  },
+  EnterpriseServiceAccountSeatMetering: {
+    displayName: 'Enterprise Service Account Seat Metering',
+    statsigName: 'enterprise_service_account_seat_metering',
+    defaultValue: false,
+  },
+  RepositoryCheckoutCollisionHandling: {
+    displayName: 'Repository Checkout Collision Handling',
+    statsigName: 'repository_checkout_collision_handling',
+    defaultValue: false,
+  },
   DaemonCgroupIsolation: {
-    displayName: 'Managed E2B Daemon Cgroup Isolation',
+    displayName: 'Managed Computer Tools Isolation',
     statsigName: 'daemon_cgroup_isolation',
     defaultValue: false,
   },
@@ -48,14 +145,24 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'azure_devops_integration',
     defaultValue: false,
   },
+  ServiceAccountGithubToken: {
+    displayName: 'Service Account GitHub Token',
+    statsigName: 'service_account_github_token',
+    defaultValue: false,
+  },
+  /**
+   * Lists each attached GitHub App installation in the GitHub dialog, and lets
+   * Managers remove one or restrict which GitHub accounts may attach new ones.
+   * Customer-hosted Prem has no Statsig and follows `defaultValue`.
+   */
+  GithubInstallationsManagement: {
+    displayName: 'GitHub Installations Management',
+    statsigName: 'github_installations_management',
+    defaultValue: false,
+  },
   DisableV0IpAllowlist: {
     displayName: 'Disable Org IP Allowlist on v0 API Routes',
     statsigName: 'disable_v0_ip_allowlist',
-    defaultValue: false,
-  },
-  WorkspacesEnabled: {
-    displayName: 'Cloud Workspaces (Sandboxes)',
-    statsigName: 'workspaces_enabled',
     defaultValue: false,
   },
   DroidShield20: {
@@ -78,43 +185,37 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'desktop_menu_bar',
     defaultValue: false,
   },
-  AnalyticsDashboards: {
-    displayName: 'Analytics Dashboards',
-    statsigName: 'analytics_dashboards',
-    defaultValue: false,
-  },
-  AgentEffectivenessReport: {
-    displayName: 'Agent Effectiveness Report',
-    statsigName: 'agent_effectiveness_report',
-    defaultValue: false,
-  },
   AdvancedAnalytics: {
     displayName: 'Advanced Analytics',
     statsigName: 'advanced_analytics',
     defaultValue: false,
   },
-  // Preview of the Analytics API exports: GET /api/v1/analytics/session-attribution
-  // (the list route only; its /projects, /intents, /spend and /me siblings serve the
-  // product UI and do not check this gate), GET /api/v1/analytics/prs,
-  // GET /api/v1/analytics/projects and GET /api/v1/analytics/tickets. Off → the gated
-  // routes answer 404 so the preview is invisible to every org not allowlisted in
-  // Statsig. Requires AdvancedAnalytics to be on as well.
+  // Private Preview allowlist for the Analytics API exports built on session
+  // attribution: GET /api/v1/analytics/sessions (the list route only; its
+  // /projects, /intents, /spend and /me siblings serve the product UI and do
+  // not check this gate), GET /api/v1/analytics/prs,
+  // GET /api/v1/analytics/projects and GET /api/v1/analytics/tickets. Off →
+  // API-key callers of these routes answer 403 "The Analytics API is not
+  // enabled for this organization.". The product UI (access tokens) skips this
+  // allowlist and is admitted on the customer's Advanced Analytics consent. API
+  // keys need that consent too, except on /sessions, which exports existing
+  // billing data without opting into classification and nulls its Local
+  // Signals fields (intent, issues, PRs) unless the org has consent.
+  // Independent of the AdvancedAnalytics product flag.
   AdvancedAnalyticsApi: {
     displayName: 'Advanced Analytics API',
     statsigName: 'advanced_analytics_api',
     defaultValue: false,
   },
-  // Preview of GET /api/v1/analytics/cost/by-user-trigger, which splits each
-  // billed user's spend by the person who triggered it. Off → the route answers
-  // 404, so it stays invisible to every org not allowlisted in Statsig.
-  DelegationUserTriggerAnalytics: {
-    displayName: 'Delegation User Trigger Analytics',
-    statsigName: 'delegation_user_trigger_analytics',
-    defaultValue: false,
-  },
-  AgentEffectivenessWorkRoleFilter: {
-    displayName: 'Agent Effectiveness Work Role Filter',
-    statsigName: 'agent_effectiveness_work_role_filter',
+  // Pilot API-key access to GET /api/v1/analytics/tool-usage/users and
+  // GET /api/v1/analytics/tool-usage/users/items, which otherwise serve only the
+  // product UI. Off → API keys get the product-only 404 body (service-account
+  // keys included), so the routes stay hidden from every org not allowlisted
+  // in Statsig. Access tokens never check this gate. Not part of the public
+  // Analytics API.
+  ToolUsageAnalyticsApi: {
+    displayName: 'Tool Usage Analytics API',
+    statsigName: 'tool_usage_analytics_api',
     defaultValue: false,
   },
   SignalsAsync: {
@@ -122,10 +223,12 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'signals_async',
     defaultValue: false,
   },
-  SignalsAsyncPrem: {
-    displayName: 'Signals Async Prem Inputs',
-    statsigName: 'signals_async_prem',
-    defaultValue: false,
+  // Agent Effectiveness historical-backfill banner. On by default; a per-org
+  // fail rule hides it for orgs whose sweep never settles.
+  AgentEffectivenessBackfillBanner: {
+    displayName: 'Agent Effectiveness Backfill Banner',
+    statsigName: 'aef_backfill_banner',
+    defaultValue: true,
   },
   SignalsAsyncReclassification: {
     displayName: 'Signals Async Reclassification',
@@ -154,6 +257,22 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'cloud_sync_batch_transport_disabled',
     defaultValue: false,
   },
+  // One-release kill switch: on lets Script programs run without the contract
+  // preflight. Inverse so a missing or unreachable gate keeps the check on.
+  ScriptContractPreflightDisabled: {
+    displayName: 'Script Contract Preflight Disabled',
+    statsigName: 'script_contract_preflight_disabled',
+    defaultValue: false,
+  },
+  // Opt-in: on makes the CLI check the metadata `issuer` and the RFC 9207
+  // `iss` parameter of MCP OAuth authorization responses. Missing or off
+  // keeps the behavior from before the check, because web and desktop
+  // builds that do not forward the redirect's `iss` are still out.
+  McpOAuthIssValidationEnabled: {
+    displayName: 'MCP OAuth Iss Validation Enabled',
+    statsigName: 'mcp_oauth_iss_validation_enabled',
+    defaultValue: false,
+  },
   LocalSignalsIssueTrackerContext: {
     displayName: 'Local Signals Issue Tracker Context',
     statsigName: 'local_signals_issue_tracker_context',
@@ -169,6 +288,30 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   LocalSignalsExpertise: {
     displayName: 'Local Signals Expertise',
     statsigName: 'local_signals_expertise',
+    defaultValue: false,
+  },
+  // Per-organization cutover of the live Local Signals writer from Firestore
+  // to Prem; off keeps the direct Firestore write.
+  LocalSignalsPremWrite: {
+    displayName: 'Local Signals Prem Write',
+    statsigName: 'local_signals_prem_write',
+    defaultValue: false,
+  },
+  // Per-organization cutover of the live client's Local Signals coverage read
+  // to Prem, turned on only after the organization's historical import; off
+  // keeps the read on Global's Firestore copy. Never effective without the
+  // write gate.
+  LocalSignalsPremRead: {
+    displayName: 'Local Signals Prem Read',
+    statsigName: 'local_signals_prem_read',
+    defaultValue: false,
+  },
+  // Per-organization host of the Signals Async workflow: on, together with
+  // `local_signals_prem_read`, places the loop on the org's Factory-hosted
+  // Prem and hands Global's loop off; off keeps it on Global.
+  SignalsAsyncPremHost: {
+    displayName: 'Signals Async Prem Host',
+    statsigName: 'signals_async_prem_host',
     defaultValue: false,
   },
   BugAttributionAnalytics: {
@@ -241,6 +384,21 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'garnet_0715',
     defaultValue: false,
   },
+  Gemini4Neon: {
+    displayName: 'Gemini 4 Neon',
+    statsigName: 'gemini_4_neon',
+    defaultValue: false,
+  },
+  Gemini4Hydrogen: {
+    displayName: 'Gemini 4 Hydrogen',
+    statsigName: 'gemini_4_hydrogen',
+    defaultValue: false,
+  },
+  Gemini4Carbon: {
+    displayName: 'Gemini 4 Carbon',
+    statsigName: 'gemini_4_carbon',
+    defaultValue: false,
+  },
   Gemini4Argon: {
     displayName: 'Gemini 4 Argon',
     statsigName: 'gemini_4_argon',
@@ -249,11 +407,6 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   Nemotron35Super: {
     displayName: 'Nemotron 3.5 Super (Droid Core)',
     statsigName: 'nemotron_3_5_super',
-    defaultValue: false,
-  },
-  MuseSpark13: {
-    displayName: 'Muse Spark 1.3',
-    statsigName: 'muse_spark_1_3',
     defaultValue: false,
   },
   MuseSparkOpen: {
@@ -266,6 +419,11 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'beam_1_0',
     defaultValue: false,
   },
+  AmazonErgo10: {
+    displayName: 'Amazon Ergo 1.0',
+    statsigName: 'amazon_ergo_1_0',
+    defaultValue: false,
+  },
   MinimaxM31Flash: {
     displayName: 'MiniMax M3.1 Flash (Droid Core)',
     statsigName: 'minimax_m3_1_flash',
@@ -276,9 +434,29 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'glm_5_2_fast',
     defaultValue: false,
   },
+  KimiK31Pro: {
+    displayName: 'Kimi K3.1 Pro (Droid Core)',
+    statsigName: 'kimi_k3_1_pro',
+    defaultValue: false,
+  },
   DeepSeekV41Flash1017: {
     displayName: 'DeepSeek V4.1 Flash 1017 (Droid Core)',
     statsigName: 'deepseek_v4_1_flash_1017',
+    defaultValue: false,
+  },
+  DeprecateClaudeOpus48Fast: {
+    displayName: 'Deprecate Opus 4.8 Fast Mode',
+    statsigName: 'deprecate_claude_opus_4_8_fast',
+    defaultValue: false,
+  },
+  DeprecateClaudeSonnet45: {
+    displayName: 'Deprecate Sonnet 4.5',
+    statsigName: 'deprecate_claude_sonnet_4_5',
+    defaultValue: false,
+  },
+  DeprecateGemini36Flash: {
+    displayName: 'Deprecate Gemini 3.6 Flash',
+    statsigName: 'deprecate_gemini_3_6_flash',
     defaultValue: false,
   },
   DeprecateDeepSeekV4Flash0731: {
@@ -298,6 +476,16 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'dummy_frontend_feature_flag',
     defaultValue: false,
   },
+  ClaudeProgressUpdates: {
+    displayName: 'Claude Progress Updates',
+    statsigName: 'claude_progress_updates',
+    defaultValue: false,
+  },
+  ClaudeProgressUpdateCadence: {
+    displayName: 'Claude Progress Update Cadence',
+    statsigName: 'claude_progress_update_cadence',
+    defaultValue: false,
+  },
   UseParallelSearchApi: {
     displayName: 'Use Parallel Search API',
     statsigName: 'use_parallel_search_api',
@@ -308,9 +496,9 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'use_you_knowledge_search',
     defaultValue: false,
   },
-  LogFailedLLMRequestsToS3: {
-    displayName: 'Log Failed LLM Requests to S3',
-    statsigName: 'log_failed_llm_requests_to_s3',
+  ReportByokInferenceFee: {
+    displayName: 'Report BYOK Inference Fee',
+    statsigName: 'report_byok_inference_fee',
     defaultValue: false,
   },
   ReportBYOKUsageToOrb: {
@@ -328,11 +516,6 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'byok_only_inference_enforcement',
     defaultValue: false,
   },
-  UltraPlan: {
-    displayName: 'Ultra Plan',
-    statsigName: 'ultra_plan',
-    defaultValue: false,
-  },
   TeamsPlan: {
     displayName: 'Teams Plan',
     statsigName: 'teams_plan',
@@ -341,6 +524,21 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   HideBillableTokens: {
     displayName: 'Hide Billable Tokens',
     statsigName: 'hide_billable_tokens',
+    defaultValue: false,
+  },
+  AnalyticsShowRawTokenCounts: {
+    displayName: 'Analytics Show Raw Token Counts',
+    statsigName: 'analytics_show_raw_token_counts',
+    defaultValue: false,
+  },
+  TokenAnalyticsPresentation: {
+    displayName: 'Token Analytics Presentation',
+    statsigName: 'token_analytics_presentation',
+    defaultValue: false,
+  },
+  TokenAnalyticsCanonicalSource: {
+    displayName: 'Token Analytics Canonical Source',
+    statsigName: 'token_analytics_canonical_source',
     defaultValue: false,
   },
   AnalyticsApiCacheTokens: {
@@ -358,9 +556,29 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'compliance_restrictions_view',
     defaultValue: false,
   },
+  OpenAiPspConsent: {
+    displayName: 'OpenAI PSP Consent',
+    statsigName: 'openai_psp_consent',
+    defaultValue: false,
+  },
   SelfServeExplicitOptInDefaultAllow: {
     displayName: 'Self-Serve Explicit Opt-In Default Allow',
     statsigName: 'self_serve_explicit_opt_in_default_allow',
+    defaultValue: false,
+  },
+  SelfServeNoMonthlyLimit: {
+    displayName: 'Self-Serve No Monthly Limit',
+    statsigName: 'self_serve_no_monthly_limit',
+    defaultValue: false,
+  },
+  /**
+   * Per-model reasoning level restrictions set by an org admin: the
+   * Enterprise Controls section, the client step-down, and the LLM proxy
+   * rejection of a disabled level.
+   */
+  OrgReasoningEffortPolicy: {
+    displayName: 'Org Reasoning Effort Policy',
+    statsigName: 'org_reasoning_effort_policy',
     defaultValue: false,
   },
   HideOrgDisabledModels: {
@@ -376,6 +594,11 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   UsageCapAlertEmails: {
     displayName: 'Usage Cap Alert Emails',
     statsigName: 'usage_cap_alert_emails',
+    defaultValue: false,
+  },
+  UsageLongerRangePrompt: {
+    displayName: 'Usage: longer-range export prompt',
+    statsigName: 'usage_longer_range_prompt',
     defaultValue: false,
   },
   OrganizationMonthlyUsageAlerts: {
@@ -413,9 +636,69 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'opencompute_beta',
     defaultValue: false,
   },
+  /**
+   * Makes Prem Postgres the authority for an organization's OpenCompute
+   * deployments, including their enrollment and registration state: Global
+   * forwards the organization's deployment requests to its Factory-hosted
+   * Prem and keeps Firestore current from Prem's replicated snapshots. CMEK
+   * organizations stay on Firestore regardless. An unevaluated gate reads as
+   * off only for an organization never routed to Prem; once routed, its
+   * deployment requests are refused rather than fall back to Firestore.
+   */
+  OpenComputePremAuthority: {
+    displayName: 'OpenCompute Prem Authority',
+    statsigName: 'opencompute_prem_authority',
+    defaultValue: false,
+  },
   OpenComputeBuildWarmingPublisher: {
     displayName: 'OpenCompute Build Warming Publisher',
     statsigName: 'opencompute_build_warming_publisher',
+    defaultValue: false,
+  },
+  /** Lets an organization launch Factory-managed (E2B) computers at sizes other than medium. */
+  ConfigurableManagedComputerSizes: {
+    displayName: 'Configurable managed computer sizes',
+    statsigName: 'configurable_managed_computer_sizes',
+    defaultValue: false,
+  },
+  /** Lets an organization ask its OpenCompute driver for a computer size. */
+  ConfigurableOpenComputeComputerSizes: {
+    displayName: 'Configurable OpenCompute computer sizes',
+    statsigName: 'configurable_opencompute_computer_sizes',
+    defaultValue: false,
+  },
+  /**
+   * Desktop-first onboarding for the Free plan: the web plan screen leads with
+   * Factory Free and a desktop download, and model setup moves to the desktop
+   * app. Linux browsers are offered the desktop app on release channels that
+   * publish one, and keep the web app and the CLI. Off keeps the current web
+   * onboarding.
+   */
+  OnboardingRevamp: {
+    displayName: 'Onboarding Revamp',
+    statsigName: 'onboarding_revamp',
+    defaultValue: false,
+  },
+  /**
+   * Kill switch for the onboarding email sequence, on top of
+   * `OnboardingRevamp`. The backend enrolls and sends only while both are on,
+   * and checks again before each send, so turning this off skips every email
+   * not yet sent.
+   */
+  OnboardingRevampEmails: {
+    displayName: 'Onboarding Revamp Emails',
+    statsigName: 'onboarding_revamp_emails',
+    defaultValue: false,
+  },
+  /**
+   * Finish setup after onboarding: the sidebar's Finish setup card, the
+   * GitHub prompt and dialog that create a first environment, and that
+   * environment's build status under the new session composer. Shows only
+   * with `OnboardingRevamp` on as well.
+   */
+  OnboardingFinishSetup: {
+    displayName: 'Onboarding Finish Setup',
+    statsigName: 'onboarding_finish_setup',
     defaultValue: false,
   },
   /**
@@ -436,10 +719,46 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'openrouter_account_linking',
     defaultValue: false,
   },
+  /**
+   * Lets each member of an organization connect their own GitHub account and
+   * run sessions on its GitHub Copilot plan.
+   */
+  GitHubCopilotAccountLinking: {
+    displayName: 'GitHub Copilot Account Linking',
+    statsigName: 'github_copilot_account_linking',
+    defaultValue: false,
+  },
+  /**
+   * Lets each member of an organization connect their own Vercel account and
+   * bill their sessions to its AI Gateway credits.
+   */
+  VercelAiGatewayAccountLinking: {
+    displayName: 'Vercel AI Gateway Account Linking',
+    statsigName: 'vercel_ai_gateway_account_linking',
+    defaultValue: false,
+  },
+  /**
+   * Kill switch for model provider connections. On refuses every model
+   * provider sign-in, connection check, listing, and credential lease with a
+   * 403, whatever the per-provider rollout gates say.
+   */
+  ModelProviderConnectionsBlocked: {
+    displayName: 'Model Provider Connections Blocked',
+    statsigName: 'model_provider_connections_blocked',
+    defaultValue: false,
+  },
   /** Moves managed-settings checks to capable Prem deployments with an authoritative source. */
   PremLocalManagedSettingsPolicy: {
     displayName: 'Prem Local Managed Settings Policy',
     statsigName: 'prem_local_managed_settings_policy',
+    defaultValue: false,
+  },
+  // Per-organization cutover of the routes that serve managed settings (`whoami`
+  // and `GET /api/organization/managed-settings`) from the Firestore replica
+  // to Prem reads. Off, unset or unreachable keeps the replica.
+  ManagedSettingsPremReads: {
+    displayName: 'Managed Settings Prem Reads',
+    statsigName: 'managed_settings_prem_reads',
     defaultValue: false,
   },
   ConfigItemSync: {
@@ -468,11 +787,6 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'prem_data_dual_write',
     defaultValue: false,
   },
-  DisablePremSessionFirestoreMirroring: {
-    displayName: 'Disable Prem Session Firestore Mirroring',
-    statsigName: 'disable_prem_session_firestore_mirroring',
-    defaultValue: false,
-  },
   /**
    * Moves Factory-managed enterprise HTTP and decision-model admission from
    * global's check-usage counters to Prem's local usage ledger. Enterprise
@@ -485,12 +799,79 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   },
   /**
    * Per-organization kill switch for extended LLM stream deadlines and their
-   * progress watchdogs (`stream-deadline.ts`); off keeps every stream at 600s.
+   * progress watchdogs (`stream-deadline/`); off keeps every stream at 600s.
    * Prem reads the backend's value from its managed inference context.
    */
   LlmProxyExtendedStreamDeadline: {
     displayName: 'LLM Proxy Extended Stream Deadline',
     statsigName: 'llm_proxy_extended_stream_deadline',
+    defaultValue: false,
+  },
+  /**
+   * Per-organization rollout of LLM proxy usage redaction: for organizations
+   * that cannot view managed-inference token counts (enterprise), proxy
+   * responses carry zeroed provider usage plus `factory_credits` and
+   * `factory_context_percent`. Enable only after the org's MIN_CLI_VERSION
+   * floor is at a CLI release that reads those fields. Prem reads the
+   * backend's value from its managed inference context.
+   */
+  HideProxyTokenUsage: {
+    displayName: 'Hide Proxy Token Usage',
+    statsigName: 'hide_proxy_token_usage',
+    defaultValue: false,
+  },
+  /**
+   * Per-organization: rejects self-serve LLM proxy requests that declare a
+   * tool listed in the `proxy_banned_tool_names` config, with the
+   * content-policy 403. Off, listed names are only logged (shadow mode), so
+   * turning it off is the kill switch. Prem reads the backend's value from its
+   * managed inference context.
+   */
+  ProxyBannedToolNamesEnforce: {
+    displayName: 'Proxy Banned Tool Names (Enforce)',
+    statsigName: 'proxy_banned_tool_names_enforce',
+    defaultValue: false,
+  },
+  /**
+   * Per-organization: matches the `banned_substrings` config's `substrings`
+   * only in the system slot of self-serve LLM proxy requests (system blocks,
+   * system and developer messages, instructions, and a first user message
+   * that opens with the Droid identity), so conversation text, tool results
+   * and file content cannot trigger them. Its `bodySubstrings` stay matched
+   * anywhere. Off, both lists are matched anywhere in the body, as before.
+   * Prem reads the split from its managed inference context's
+   * `bannedSubstringScopes`; a Prem without it keeps matching every entry
+   * body-wide. The key, name and Statsig gate are deliberately opaque because
+   * this module ships in clients.
+   */
+  ProxyTuningP1: {
+    displayName: 'Proxy Tuning P1',
+    statsigName: 'proxy_tuning_p1',
+    defaultValue: false,
+  },
+  /**
+   * Per-organization: rejects self-serve LLM proxy requests that pass the
+   * Droid system-prompt check but carry a line listed in the
+   * PROXY_SYSTEM_SLOT_IDENTITY_LINES config at the start of a line of their
+   * system slot, with the content-policy 403. Off, matches are only logged
+   * (shadow mode), so turning it off is the kill switch. Prem reads the
+   * backend's value from its managed inference context. The key, name and
+   * Statsig gate are deliberately opaque because this module ships in clients.
+   */
+  ProxyTuningP2: {
+    displayName: 'Proxy Tuning P2',
+    statsigName: 'proxy_tuning_p2',
+    defaultValue: false,
+  },
+  /**
+   * Per-organization kill switch: on stops the LLM proxies from labeling
+   * managed Vertex Gemini requests with the organization's `safety_identifier`.
+   * Inverse so a missing or unreachable gate keeps the label on. Prem reads
+   * the backend's value from its managed inference context.
+   */
+  VertexGeminiSafetyIdentifierDisabled: {
+    displayName: 'Vertex Gemini Safety Identifier Disabled',
+    statsigName: 'vertex_gemini_safety_identifier_disabled',
     defaultValue: false,
   },
   /**
@@ -517,6 +898,12 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'prem_usage_limit_caps',
     defaultValue: false,
   },
+  /** Root-scoped rollout for Prem-owned shared caps. */
+  SharedOrganizationUsageLimits: {
+    displayName: 'Shared Organization Usage Limits',
+    statsigName: 'shared_organization_usage_limits',
+    defaultValue: false,
+  },
   /**
    * Moves an organization's usage-limit writes from Firestore to Prem
    * Postgres. Firestore keeps serving every read: Prem replicates each
@@ -539,6 +926,89 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   GroupUserLimits: {
     displayName: 'Group User Limits',
     statsigName: 'group_user_limits',
+    defaultValue: false,
+  },
+  /**
+   * Gates custom agent profiles: creating, editing, and deleting profiles
+   * other than the built-in ones, and restricting them to directory groups.
+   * Off hides custom profiles from every list and rejects their writes;
+   * built-in profiles are unaffected.
+   */
+  AgentProfileUserGroups: {
+    displayName: 'Agent Profile User Groups',
+    statsigName: 'agent_profile_user_groups',
+    defaultValue: false,
+  },
+  /**
+   * Moves Agent Profiles out of the Delegations settings page into the
+   * Identity settings page at `/settings/identity#agent-profile`. Off keeps
+   * it as a section of Delegations. Independent of `AgentProfileUserGroups`.
+   */
+  AgentProfilesSettingsPage: {
+    displayName: 'Agent Profiles Settings Page',
+    statsigName: 'agent_profiles_settings_page',
+    defaultValue: false,
+  },
+  /**
+   * Lets Managers name owners on service accounts and custom agent profiles.
+   * Owners who are not Managers may view, edit, and delete what they own,
+   * change its owners, and create its service account keys; an agent
+   * profile's owners also own its service account. Off, only Managers manage
+   * either, as before.
+   */
+  ServiceAccountOwners: {
+    displayName: 'Service Account Owners',
+    statsigName: 'service_account_owners',
+    defaultValue: false,
+  },
+  /**
+   * Makes the service account the place access is set and checked: Managers
+   * and owners can restrict who may run as or act as a standalone account,
+   * and a custom agent profile's access is read from its account once the
+   * `copy-agent-profile-access-to-service-accounts` org migration has copied
+   * it. Off, access on standalone accounts is neither editable nor enforced
+   * and profiles keep reading their own copy. Turn it on per organization
+   * only after that migration ran clean.
+   */
+  ServiceAccountAccess: {
+    displayName: 'Service Account Access',
+    statsigName: 'service_account_access',
+    defaultValue: false,
+  },
+  /**
+   * Lets a Jira comment that starts a delegation pick an agent profile:
+   * `@Factory !profile <handle> <task>`. The handle is the profile's name in
+   * lowercase with dashes, shown in the Jira command on the profile's
+   * Delegations tab, and profile writes refuse a name whose handle another
+   * profile already has.
+   * Off, `!profile` is ordinary task text and names are not checked. Takes
+   * effect only where `AgentProfileUserGroups` is on. Targeted by org id.
+   */
+  CustomJiraAgentProfiles: {
+    displayName: 'Custom Jira Agent Profiles',
+    statsigName: 'custom_jira_agent_profiles',
+    defaultValue: false,
+  } /**
+   * Gives Org Default's editor a Delegations tab that points to the
+   * Delegations settings page, where the organization's delegation apps are
+   * set up either way, and, with `SlackProfileApps`, shows each custom
+   * profile's own Slack app on its Delegations tab. Takes effect only where
+   * `AgentProfilesSettingsPage` is on.
+   */,
+  DelegationsInAgentProfiles: {
+    displayName: 'Delegations in Agent Profiles',
+    statsigName: 'delegations_in_agent_profiles',
+    defaultValue: false,
+  },
+  /**
+   * Gives each custom agent profile its own Slack app, so the organization's
+   * Slack app serves Org Default only: its mentions and DMs no longer walk
+   * the profiles assigned to Slack. Off, Slack resolves profiles as before.
+   * Targeted by org id.
+   */
+  SlackProfileApps: {
+    displayName: 'Slack Profile Apps',
+    statsigName: 'slack_profile_apps',
     defaultValue: false,
   },
   /**
@@ -582,6 +1052,12 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'audit_prem_dual_write',
     defaultValue: false,
   },
+  /** Readiness capture requires its own approved scope and the shared outbox gate. */
+  AgentReadinessPremDualWrite: {
+    displayName: 'Agent Readiness Prem Dual Write',
+    statsigName: 'agent_readiness_prem_dual_write',
+    defaultValue: false,
+  },
   /**
    * Forwards an organization's App Permissions (`disabledUserIntegrations`)
    * as whole-organization snapshots through the `prem_data_dual_write`
@@ -592,6 +1068,21 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   AppPermissionsPremDualWrite: {
     displayName: 'App Permissions Prem Dual Write',
     statsigName: 'app_permissions_prem_dual_write',
+    defaultValue: false,
+  },
+  /**
+   * Makes Prem Postgres the authority for an organization's App Permissions.
+   * While it is on, Global forwards hosted availability writes to Factory Prem,
+   * Factory Prem accepts them, and Global projects Prem's per-app snapshots
+   * into the organization's `disabledUserIntegrations`, which Global readers
+   * keep using. While it is off, Firestore is the authority: Global writes it
+   * directly, Factory Prem refuses writes, and snapshots are refused as
+   * retryable. An unevaluated gate refuses writes and snapshots alike. CMEK
+   * and customer-hosted organizations stay on their current store.
+   */
+  AppPermissionsPremAuthority: {
+    displayName: 'App Permissions Prem Authority',
+    statsigName: 'app_permissions_prem_authority',
     defaultValue: false,
   },
   /**
@@ -627,6 +1118,124 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'bitbucket_prem_dual_write',
     defaultValue: false,
   },
+  /**
+   * SCM_MIGRATION_TEMP(github): see
+   * `apps/backend/src/features/prem-dual-write/scm-capture.ts`.
+   *
+   * Forwards an organization's Firestore GitHub App installations, GitHub
+   * Enterprise Server connection, their repositories, and personal GitHub
+   * grants, credentials included, through the `prem_data_dual_write` outbox.
+   * Both must be on. Additive like `bitbucket_prem_dual_write`: Firestore
+   * stays authoritative and nothing is deleted from it. Pre-existing
+   * connections need the SCM backfill.
+   */
+  GithubPremDualWrite: {
+    displayName: 'GitHub Prem Dual Write',
+    statsigName: 'github_prem_dual_write',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(gitlab): see
+   * `apps/backend/src/features/prem-dual-write/scm-capture.ts`.
+   *
+   * Forwards an organization's Firestore GitLab and GitLab Self-Managed
+   * connections, their repositories, and personal GitLab grants, credentials
+   * included, through the `prem_data_dual_write` outbox. Both must be on.
+   * Additive like `bitbucket_prem_dual_write`.
+   */
+  GitlabPremDualWrite: {
+    displayName: 'GitLab Prem Dual Write',
+    statsigName: 'gitlab_prem_dual_write',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(azure-devops): see
+   * `apps/backend/src/features/prem-dual-write/scm-capture.ts`.
+   *
+   * Forwards an organization's Firestore Azure DevOps Services and Server
+   * connections, their repositories, and personal Azure DevOps grants,
+   * credentials included, through the `prem_data_dual_write` outbox. Both
+   * must be on. Additive like `bitbucket_prem_dual_write`.
+   */
+  AzureDevopsPremDualWrite: {
+    displayName: 'Azure DevOps Prem Dual Write',
+    statsigName: 'azure_devops_prem_dual_write',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(github): see
+   * `apps/backend/src/services/integrations/scm/prem-reads.ts`.
+   *
+   * Serves an organization's stored GitHub and GitHub Enterprise Server
+   * repository rows from Factory-hosted Prem in the repository picker list.
+   * Takes effect only while `github_prem_dual_write` and
+   * `prem_data_dual_write` are on too, since Prem holds nothing else for
+   * the organization. Global still applies repository access, review state
+   * and every provider-calling read; Firestore stays authoritative for writes.
+   */
+  GithubPremReads: {
+    displayName: 'GitHub Prem Reads',
+    statsigName: 'github_prem_reads',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(gitlab): like `github_prem_reads`, for GitLab and
+   * GitLab Self-Managed repository rows. Requires `gitlab_prem_dual_write`
+   * and `prem_data_dual_write`.
+   */
+  GitlabPremReads: {
+    displayName: 'GitLab Prem Reads',
+    statsigName: 'gitlab_prem_reads',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(azure-devops): like `github_prem_reads`, for Azure
+   * DevOps Services and Server repository rows. Requires
+   * `azure_devops_prem_dual_write` and `prem_data_dual_write`.
+   */
+  AzureDevopsPremReads: {
+    displayName: 'Azure DevOps Prem Reads',
+    statsigName: 'azure_devops_prem_reads',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(bitbucket): like `github_prem_reads`, for Bitbucket
+   * Cloud and Data Center repository rows. Requires
+   * `bitbucket_prem_dual_write` and `prem_data_dual_write`.
+   */
+  BitbucketPremReads: {
+    displayName: 'Bitbucket Prem Reads',
+    statsigName: 'bitbucket_prem_reads',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(shared): the freeze around an organization's SCM owner
+   * cutover; see `apps/backend/src/features/prem-dual-write/scm-authority.ts`.
+   *
+   * Whichever side owns the organization starts no new SCM token refresh and
+   * refuses user-initiated SCM writes (connect, disconnect, configuration)
+   * with a retryable 503, while refreshes already started finish and webhooks
+   * keep applying so they drain to Prem through the outbox. Evaluated with
+   * the organization ID as the Statsig user ID.
+   */
+  ScmPremRefreshPause: {
+    displayName: 'SCM Prem Refresh Pause',
+    statsigName: 'scm_prem_refresh_pause',
+    defaultValue: false,
+  },
+  /**
+   * SCM_MIGRATION_TEMP(shared): the owner of an organization's SCM writes and
+   * token refresh. Factory-hosted Prem owns them while this gate and
+   * `prem_data_dual_write` are on, Backend otherwise; nothing else records
+   * the owner. Flip it only while `scm_prem_refresh_pause` has been on long
+   * enough to reach every server (see the cutover runbook in
+   * `apps/prem/SETUP.md`), then lift the pause.
+   */
+  ScmPremAuthority: {
+    displayName: 'SCM Prem Authority',
+    statsigName: 'scm_prem_authority',
+    defaultValue: false,
+  },
   FreeComputeAllowance: {
     displayName: 'Free Compute Allowance',
     statsigName: 'free_compute_allowance',
@@ -647,12 +1256,6 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'automations',
     defaultValue: false,
   },
-  // Delegation app setup and credentials only; OAuth integrations are independent.
-  JiraForgeSystemTokens: {
-    displayName: 'Jira Forge System Tokens',
-    statsigName: 'jira_forge_system_tokens',
-    defaultValue: false,
-  },
   MicrosoftTeamsDelegation: {
     displayName: 'Microsoft Teams Delegation',
     statsigName: 'microsoft_teams_delegation',
@@ -663,23 +1266,64 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'google_chat_delegation',
     defaultValue: false,
   },
+  TextDelegation: {
+    displayName: 'Text Delegation',
+    statsigName: 'text_delegation',
+    defaultValue: false,
+  },
   DelegationSharedSessions: {
     displayName: 'Delegation Shared Sessions',
     statsigName: 'delegation_shared_sessions',
     defaultValue: false,
   },
-  // Routes persistent remote delegation pools through the Prem capacity queue
-  // instead of the Firestore slot ledger; targeted by org id.
-  DelegationCapacityQueue: {
-    displayName: 'Delegation Capacity Queue',
-    statsigName: 'delegation_capacity_queue',
+  // Lets an org give shared session members roles other than collaborator:
+  // inviting as a viewer or owner, changing a member's role, and setting what
+  // a session's link gives. Org-targeted. Roles already stored are enforced
+  // whether this is on or off; it only takes effect where
+  // DelegationSharedSessions is also on. Except for one part, which applies
+  // with or without it: web and desktop stop offering a personal session's
+  // view-only link. Share explains why where no shared copy can be created,
+  // and the session menu has no view-only link item, even for a link that is
+  // already on.
+  SharedSessionRoles: {
+    displayName: 'Shared Session Roles',
+    statsigName: 'shared_session_roles',
     defaultValue: false,
   },
-  // Makes Prem the authority for an org's agent profiles instead of the
-  // Firestore remoteDelegationConfigs documents; targeted by org id.
-  AgentProfilesPremAuthority: {
-    displayName: 'Agent Profiles Prem Authority',
-    statsigName: 'agent_profiles_prem_authority',
+  // Keeps a chat-bound session and its thread in sync both ways, so turns
+  // started in the app also post to the thread. Separate from
+  // DelegationSharedSessions so turning it on never changes existing threads.
+  SurfaceSync: {
+    displayName: 'Surface Sync',
+    statsigName: 'surface_sync',
+    defaultValue: false,
+  },
+  // Only the posting half of SurfaceSync, for Slack: work done in the app on a
+  // Slack-started session posts to its thread. SurfaceSync also turns it on.
+  BidirectionalSlackSync: {
+    displayName: 'Bidirectional Slack Sync',
+    statsigName: 'bidirectional_slack_sync',
+    defaultValue: false,
+  },
+  // Lets a Manager move their own workstream onto an agent profile in place.
+  WorkstreamMoveToAgentProfile: {
+    displayName: 'Workstream Move To Agent Profile',
+    statsigName: 'workstream_move_to_agent_profile',
+    defaultValue: false,
+  },
+  // Offers a shared copy of a personal session from its Share dialog. Only
+  // takes effect where DelegationSharedSessions is also on.
+  DelegationSharedSessionCopies: {
+    displayName: 'Delegation Shared Session Copies',
+    statsigName: 'delegation_shared_session_copies',
+    defaultValue: false,
+  },
+  // Makes Prem the authority for an org's delegation states instead of the
+  // Firestore delegationStates documents, which become a mirror; targeted by
+  // org id.
+  DelegationStatesPremAuthority: {
+    displayName: 'Delegation States Prem Authority',
+    statsigName: 'delegation_states_prem_authority',
     defaultValue: false,
   },
   AutomationRunOutcomeRule: {
@@ -701,6 +1345,18 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   SlackAutomationsMigration: {
     displayName: 'Slack Automations Migration',
     statsigName: 'slack_automations_migration',
+    defaultValue: false,
+  },
+  /**
+   * Lets Slack automations start on emoji reactions: the Trigger on field
+   * offers them, the automations API lets a trigger add them, and the Slack
+   * webhook runs them. Off, reactions start nothing and message triggers run
+   * as they did before reaction triggers. Needs `SlackAutomationsMigration`.
+   * Targeted by org id.
+   */
+  SlackReactionTriggers: {
+    displayName: 'Slack Reaction Triggers',
+    statsigName: 'slack_reaction_triggers',
     defaultValue: false,
   },
   /**
@@ -729,6 +1385,51 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'slack_automation_delegation_resolver',
     defaultValue: false,
   },
+  /**
+   * Renders `<json-render>` cards in Slack delegation final replies as
+   * Block Kit (tables, fields, headers) with a plain-text fallback, and
+   * teaches the cards in the Slack delegation prompt. Evaluated per
+   * organization. Off posts and prompts exactly as before.
+   */
+  SlackRichCards: {
+    displayName: 'Slack Rich Cards',
+    statsigName: 'slack_rich_cards',
+    defaultValue: false,
+  },
+  /**
+   * Slack PR follow-through: a Slack thread remembers the pull requests its
+   * session created (from the session's created-PR artifacts, not only reply
+   * text) and follows them. Evaluated per organization. Off keeps the
+   * thread's PR memory to the PRs its replies link.
+   */
+  SlackPullRequestFollow: {
+    displayName: 'Slack Pull Request Follow',
+    statsigName: 'slack_pull_request_follow',
+    defaultValue: false,
+  },
+  /**
+   * PR auto-fix for Slack delegations: a pull request a Slack-delegated
+   * session opens is subscribed to PR auto-fix unless the person who
+   * delegated opted out, the woken turns reply in the thread, and the Slack
+   * prompt says Droid keeps watching the PR. Evaluated per organization and
+   * the delegating person's email. Off subscribes nothing and prompts
+   * exactly as before. Independent of `pr_autofix`, which gates mission
+   * agents.
+   */
+  SlackDelegationPrAutofix: {
+    displayName: 'Slack Delegation PR Auto-fix',
+    statsigName: 'slack_delegation_pr_autofix',
+    defaultValue: false,
+  },
+  /**
+   * Global forwards an EU-region org's integration webhooks to the EU
+   * backend. Evaluated per organization. Off keeps the region refusal.
+   */
+  EuDelegations: {
+    displayName: 'EU Delegations',
+    statsigName: 'eu_delegations',
+    defaultValue: false,
+  },
   WebhookAutomations: {
     displayName: 'Webhook Automations',
     statsigName: 'webhook_automations',
@@ -746,13 +1447,29 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     defaultValue: false,
   },
   /**
-   * Lets an automation deliver every run into one existing session
-   * (`targetSessionId`) instead of starting a new session per run. While
-   * off, create and edit reject the field.
+   * GitHub triggers on automations. The GitHub App webhook receiver evaluates
+   * it for the default Statsig user (`DEFAULT_STATSIG_USER_ID`), since it
+   * learns which organizations a delivery concerns only once automations
+   * match it, and hands deliveries to automations only while that evaluation
+   * is on. Organization rules alone keep the receiver closed.
    */
-  AutomationSharedSessionDelivery: {
-    displayName: 'Automation Shared Session Delivery',
-    statsigName: 'automation_shared_session_delivery',
+  GithubTriggers: {
+    displayName: 'GitHub Triggers',
+    statsigName: 'github_triggers',
+    defaultValue: false,
+  },
+  /**
+   * The Droid tools that read and edit an automation's `memory/` and
+   * `skills/` files and change a finished run's outcome
+   * (ReadAutomationFiles, EditAutomationFiles, SetAutomationRunOutcome),
+   * plus the automation-memory skill that guides their use, the run guard
+   * that routes a run's writes under both directories through them, and the
+   * run prompt's file tool rule. Off leaves them unregistered in every
+   * session.
+   */
+  AutomationMemoryTools: {
+    displayName: 'Automation Memory Tools',
+    statsigName: 'automation_memory_tools',
     defaultValue: false,
   },
   /**
@@ -778,35 +1495,41 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     defaultValue: false,
   },
   /**
-   * Opens links to a session, automation, Software Factory change or
-   * workstream, or wiki run in the desktop app: a browser tab hands them off
-   * while the user's "Open links in the desktop app" preference is on, and
-   * the desktop app opens them in place instead of in the browser.
+   * Moved-code hints on the review page: on, Files changed and Walkthrough
+   * find the code a pull request moves and mark both ends. Off, missing, or
+   * not yet loaded, the page never runs that detection.
+   */
+  PullRequestMovedCodeHints: {
+    displayName: 'Pull Request Moved Code Hints',
+    statsigName: 'pull_request_moved_code_hints',
+    defaultValue: false,
+  },
+  /**
+   * Emoji reactions on a shared session's messages in web and desktop: the
+   * react button, its picker, and the reactions already left. Off, missing,
+   * or not yet loaded, the transcript shows none of them; reactions stay
+   * stored, so turning it back on shows them again. Until the Statsig gate
+   * exists, reactions are off for everyone.
+   */
+  MessageReactions: {
+    displayName: 'Message Reactions',
+    statsigName: 'message_reactions',
+    defaultValue: false,
+  },
+  /**
+   * Opens links to a session, automation, or wiki run in the desktop app: a
+   * browser tab hands them off while the user's "Open links in the desktop
+   * app" preference is on, and the desktop app opens them in place instead of
+   * in the browser.
    */
   OpenSharedLinksInDesktop: {
     displayName: 'Open Shared Links in Desktop',
     statsigName: 'open_shared_links_in_desktop',
     defaultValue: false,
   },
-  /** Sidebar "Customize" page that groups skills, connectors, and plugins. */
-  CustomizePage: {
-    displayName: 'Customize Page',
-    statsigName: 'customize_page',
-    defaultValue: false,
-  },
   SoftwareFactory: {
     displayName: 'Software Factory',
     statsigName: 'software_factory',
-    defaultValue: false,
-  },
-  SoftwareFactoryV2: {
-    displayName: 'Software Factory V2',
-    statsigName: 'software_factory_v2',
-    defaultValue: false,
-  },
-  SoftwareFactoryV2Backend: {
-    displayName: 'Software Factory V2 Backend',
-    statsigName: 'software_factory_v2_backend',
     defaultValue: false,
   },
   /** Desktop right-pane tab that streams a remote computer's desktop over VNC. */
@@ -820,24 +1543,24 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'global_inbox',
     defaultValue: false,
   },
-  SoftwareFactoryExecutionApi: {
-    displayName: 'Software Factory Execution API',
-    statsigName: 'software_factory_execution_api',
+  /**
+   * Makes the Global Inbox a notification center: a bell beside the sidebar
+   * toggle lists what is waiting, in place of the sidebar's Inbox entry, and
+   * a row or a link to an inbox item (an email, a desktop notification) goes
+   * to the item's source, the session or Mission, instead of the inbox page.
+   * An agent's message, which is read in the inbox itself, opens in a dialog
+   * from the bell and still lands on the page from a link. Has no effect
+   * without `GlobalInbox`.
+   */
+  InboxV2: {
+    displayName: 'Inbox V2',
+    statsigName: 'inbox_v2',
     defaultValue: false,
   },
-  ExperimentLedger: {
-    displayName: 'Experiment Ledger',
-    statsigName: 'experiment_ledger',
-    defaultValue: false,
-  },
-  SlackPullRequestCiMonitoringPrompt: {
-    displayName: 'Slack Pull Request CI Monitoring Prompt',
-    statsigName: 'slack_pull_request_ci_monitoring_prompt',
-    defaultValue: false,
-  },
-  CommunicationPromptV2: {
-    displayName: 'Communication Prompt V2',
-    statsigName: 'communication_prompt_v2',
+  /** Shows the Keyboard navigation setting, which turns on navigation mode (Cmd+; on macOS, Ctrl+; elsewhere) in web and desktop. */
+  KeyboardNavigation: {
+    displayName: 'Keyboard Navigation',
+    statsigName: 'keyboard_navigation',
     defaultValue: false,
   },
   AdaptiveCompactionPrompt: {
@@ -850,19 +1573,39 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'output_style_setting',
     defaultValue: false,
   },
-  SubagentsRemoteExecution: {
-    displayName: 'Subagents Remote Execution',
-    statsigName: 'subagents_remote_execution',
-    defaultValue: false,
-  },
-  NestedTaskDelegation: {
-    displayName: 'Nested Task Delegation',
-    statsigName: 'nested_task_delegation',
-    defaultValue: false,
-  },
   CliIncrementalRendering: {
     displayName: 'CLI Incremental Rendering',
     statsigName: 'cli_incremental_rendering',
+    defaultValue: false,
+  },
+  CliInlineImages: {
+    displayName: 'CLI Inline Images',
+    statsigName: 'cli_inline_images',
+    defaultValue: false,
+  },
+  /**
+   * Lets the TUI use the Concise and Minimal tool output modes and the
+   * two-level Ctrl+O view. Off: stored Concise/Minimal values render as
+   * Compact (without being rewritten) and Ctrl+O keeps its single level.
+   */
+  TuiConciseToolOutput: {
+    displayName: 'TUI Concise Tool Output',
+    statsigName: 'tui_concise_tool_output',
+    defaultValue: false,
+  },
+  TuiFullscreen: {
+    displayName: 'TUI Fullscreen',
+    statsigName: 'tui_fullscreen',
+    defaultValue: false,
+  },
+  /**
+   * Execute's risk rubric rates a plain git push and gh pr create Medium
+   * (force pushes stay High), and its Git rule no longer waits for the user
+   * to ask before pushing.
+   */
+  ExecutePushMediumRisk: {
+    displayName: 'Execute Push Medium Risk',
+    statsigName: 'execute_push_medium_risk',
     defaultValue: false,
   },
   ExecuteBackgroundCompletionWake: {
@@ -881,6 +1624,59 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     defaultValue: false,
   },
   /**
+   * One proactive check-in for a workstream orchestrator, sent by its daemon
+   * 24 hours after the orchestrator's first clean end-turn following a human
+   * message. Read when the timer is armed and again when it fires.
+   */
+  WorkstreamCheckIn: {
+    displayName: 'Workstream Check-In',
+    statsigName: 'workstream_check_in',
+    defaultValue: false,
+  },
+  /**
+   * "Continue as workstream" on a Missions 1.0 mission's page in the web and
+   * desktop apps: starts a workstream on the mission's machine and folder
+   * that carries the mission on. Also needs `missions_v2` and workstream
+   * access.
+   */
+  MissionToWorkstream: {
+    displayName: 'Mission to Workstream',
+    statsigName: 'mission_to_workstream',
+    defaultValue: false,
+  },
+  /**
+   * New workstreams whose orchestrator reaches the human only through
+   * MessageUser, with threaded replies. Read when a workstream starts and
+   * stamped on its tag, so turning it off leaves running workstreams as they
+   * started.
+   */
+  MissionsV2MessageUser: {
+    displayName: 'Missions 2.0 MessageUser',
+    statsigName: 'missions_v2_message_user',
+    defaultValue: false,
+  },
+  /**
+   * Lets Factory-hosted Prem start storing an organization's context session
+   * transcripts as records, when PREM_CONTEXT_SESSION_RECORDS_ENABLED is also
+   * on. Global evaluates it per organization for Prem `/me`; customer-hosted
+   * Prem ignores it.
+   */
+  ContextSessionRecords: {
+    displayName: 'Context Session Records',
+    statsigName: 'context_session_records',
+    defaultValue: false,
+  },
+  /**
+   * Sets up a new workstream in its own thread instead of the New Workstream
+   * dialog: the orchestrator's machine and a starter for the user's role come
+   * first, then follow-up questions, then a suggested name and Start.
+   */
+  WorkstreamSetupInThread: {
+    displayName: 'Workstream setup in thread',
+    statsigName: 'workstream_setup_in_thread',
+    defaultValue: false,
+  },
+  /**
    * Missions 2.0 entry points in the CLI TUI, so it can roll out separately
    * from desktop and web, which stay on `missions_v2`. Mission turns, tools,
    * and shared folders, which the daemon runs for every client, need either
@@ -892,21 +1688,22 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     defaultValue: false,
   },
   /**
-   * Lets a Missions 2.0 orchestrator turn Ledger on with /migrate and shows
-   * the /migrate hint in the mission intro. A mission that already runs with
-   * Ledger keeps it, and shows it, either way.
+   * `droid exec --workstream`, targeted by organization. Off, missing or
+   * unavailable, exec refuses the flag exactly as it refuses an unknown
+   * option, so it stays invisible to organizations the gate does not target.
+   * Workstreams access still applies. Eval trials run on a key minted for the
+   * organization that submits the run, so that organization must be targeted.
    */
-  MissionLedger: {
-    displayName: 'Mission Ledger',
-    statsigName: 'mission_ledger',
+  ExecWorkstream: {
+    displayName: 'Exec Workstream',
+    statsigName: 'exec_workstream',
     defaultValue: false,
   },
   /**
-   * Removes Missions (1.0 and 2.0) from the CLI TUI and hides Mission Control
-   * and every Missions entry point in the web and desktop apps. Off, missing,
-   * or unavailable = Missions shown. Overrides `missions_v2` while on. Hides
-   * client entry points only; existing mission sessions stay openable and
-   * running missions are not stopped.
+   * Hides Missions 1.0 entry points and Mission Control. Workstreams
+   * (Missions 2.0) use `missions_v2` and `missions_v2_tui` independently.
+   * Off, missing, or unavailable = Missions 1.0 shown. Existing sessions
+   * stay openable and running missions are not stopped.
    */
   HideMissions: {
     displayName: 'Hide Missions',
@@ -920,18 +1717,168 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     defaultValue: false,
   },
   /**
-   * Listeners: long-running agents inside Missions 2.0 that poll sources and
-   * spawn an agent per item, tracked by `listenerId` on mission session tags.
-   * Replaces the Software Factory workstream entry points while on.
+   * Draws the desktop session browser from one window-level layer placed
+   * over its tools pane, instead of inside the pane, for single-session
+   * layouts outside missions. Read once per window when its first browser
+   * mounts. Off = the browser renders inside the tools pane.
    */
-  Listeners: {
-    displayName: 'Listeners',
-    statsigName: 'workstreams_v2',
+  BrowserWindowPageHost: {
+    displayName: 'Browser Window Page Host',
+    statsigName: 'browser_window_page_host',
+    defaultValue: false,
+  },
+  /**
+   * Gives each session its own browser tabs, kept in memory for the window's
+   * life. Takes effect only where BrowserWindowPageHost hosts the browser,
+   * and is read once per window when its first browser mounts. Off = one
+   * browser URL per session layout.
+   *
+   * On desktop it also lets browser panel pages sign in with passkeys, with or
+   * without BrowserWindowPageHost: the account chooser for a sign-in that
+   * finds several passkeys, and the Touch ID authenticator on production
+   * macOS builds signed with the WebAuthn provisioning profile. Off =
+   * Electron's default, where such a sign-in fails and Touch ID is
+   * unavailable. Touch ID turns on as soon as the flag does; turning the flag
+   * off reaches Touch ID only at the next launch.
+   */
+  BrowserTabs: {
+    displayName: 'Browser Tabs',
+    statsigName: 'browser_tabs',
+    defaultValue: false,
+  },
+  /**
+   * Desktop: a session on a computer loads `localhost` in the browser panel
+   * at its real URL, from a browser partition whose loopback traffic goes to
+   * that computer through the relay. Off = localhost links in those sessions
+   * are rewritten to the `/browser-proxy/...` preview URL.
+   */
+  ComputerLocalhostTunnel: {
+    displayName: 'Computer Localhost Tunnel',
+    statsigName: 'computer_localhost_tunnel',
+    defaultValue: false,
+  },
+  /**
+   * Desktop on macOS, with BrowserTabs: wraps navigator.credentials.get() and
+   * create() in browser panel pages to see how their passkey requests go, and
+   * shows a hint when one finds no passkey made in Factory. Read as each page
+   * loads. Off = pages load with the browser's own methods and no hint shows.
+   */
+  BrowserPasskeyHint: {
+    displayName: 'Browser Passkey Hint',
+    statsigName: 'browser_passkey_hint',
+    defaultValue: false,
+  },
+  /**
+   * Workstream tasks: `tasks/<id>/task.json` records in a Missions 2.0
+   * shared space, managed by the CreateTask, ReadTask, UpdateTask and
+   * DeleteTask tools. `cve_remediation_skill` turns them on too.
+   */
+  WorkstreamTasks: {
+    displayName: 'Workstream Tasks',
+    statsigName: 'workstream_tasks',
+    defaultValue: false,
+  },
+  /**
+   * Workstream Insights: a third layout in a workstream's Tasks tab, beside
+   * List and Board, that counts and charts its tasks. Shown only where the
+   * Tasks tab itself shows.
+   */
+  WorkstreamInsights: {
+    displayName: 'Workstream Insights',
+    statsigName: 'workstream_insights',
+    defaultValue: false,
+  },
+  /**
+   * Autoresearch in workstreams: the autoresearch built-in skill and
+   * experiment links on CreateTask and UpdateTask, offered only where
+   * workstream tasks are on.
+   */
+  WorkstreamsAutoresearch: {
+    displayName: 'Workstreams Autoresearch',
+    statsigName: 'workstreams_autoresearch',
+    defaultValue: false,
+  },
+  /**
+   * SpawnAgent requires the `taskId` of an existing workstream task, except
+   * for an unattended agent, where workstream tasks are on and the workstream
+   * can hold tasks (`getSpawnAgentTaskIdMode` in the CLI). On: the SpawnAgent
+   * description and the orchestrator's task reminder say so, the executor
+   * refuses a call without a `taskId`, an unknown `taskId` gets an error
+   * that says to create the task, and a done or canceled task adds a note.
+   * Both refusals count on the spawn metrics as `task_required` and
+   * `task_not_found`. Off or missing: unchanged.
+   */
+  WorkstreamSpawnRequiresTask: {
+    displayName: 'Workstream SpawnAgent Requires Task',
+    statsigName: 'workstream_spawn_requires_task',
+    defaultValue: false,
+  },
+  /**
+   * Workstream doc collaboration M2: the RequestAttention tool and the
+   * steering that names it. Needs `missions_v2` too.
+   */
+  WorkstreamDocCollabM2: {
+    displayName: 'Workstream doc collaboration M2',
+    statsigName: 'workstream_doc_collab_m2',
+    defaultValue: false,
+  },
+  /**
+   * Workstream doc review: who has commented on a shared doc, and where
+   * each person stands, in the doc's toolbar. Shown only on multiplayer
+   * workstreams.
+   */
+  WorkstreamDocReview: {
+    displayName: 'Workstream doc review',
+    statsigName: 'workstream_doc_review',
+    defaultValue: false,
+  },
+  /**
+   * Top-Level Droid: a `mission-v2` session of the top-level kind that sits
+   * above all of a user's sessions and workstreams. Needs `missions_v2` too.
+   */
+  TopLevelDroid: {
+    displayName: 'Top-Level Droid',
+    statsigName: 'top_level_droid',
     defaultValue: false,
   },
   OneHourAnthropicCaching: {
     displayName: '1hr Anthropic Caching',
     statsigName: 'one_hour_anthropic_caching',
+    defaultValue: false,
+  },
+  AnthropicUserProfileAttribution: {
+    displayName: 'Anthropic User Profile Attribution',
+    statsigName: 'anthropic_user_profile_attribution',
+    defaultValue: false,
+  },
+  /**
+   * Gives a Workstreams orchestrator's conversation cache breakpoints
+   * Anthropic's one-hour TTL instead of five minutes, so its prefix survives
+   * the idle gaps between agent hand-offs. Anthropic models only, managed or
+   * custom; off = every request keeps five-minute breakpoints.
+   */
+  OrchestratorOneHourCache: {
+    displayName: 'Orchestrator 1hr Cache',
+    statsigName: 'orchestrator_one_hour_cache',
+    defaultValue: false,
+  },
+  /**
+   * `OrchestratorOneHourCache` for Workstreams agents, as a separate
+   * experiment: fewer agent sessions idle past five minutes, so the one-hour
+   * write premium may cost more than the rewrites it saves.
+   */
+  WorkstreamAgentOneHourCache: {
+    displayName: 'Workstream Agent 1hr Cache',
+    statsigName: 'workstream_agent_one_hour_cache',
+    defaultValue: false,
+  },
+  /**
+   * While the user asks /btw side questions, replays the idle main session's
+   * last Anthropic request prefix so its five-minute cache entry stays warm.
+   */
+  PromptCacheKeepWarm: {
+    displayName: 'Prompt Cache Keep-Warm',
+    statsigName: 'prompt_cache_keep_warm',
     defaultValue: false,
   },
   /**
@@ -956,6 +1903,17 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'prompt_cache_key_handoff',
     defaultValue: false,
   },
+  /**
+   * Honors the `azure` block on custom models (Azure AI Foundry endpoints,
+   * API key or Entra ID through the Azure CLI). Off = such models are dropped
+   * from the resolved model list; Azure endpoints configured as plain
+   * `anthropic` / `openai` models are unaffected either way.
+   */
+  AzureFoundryByok: {
+    displayName: 'Azure AI Foundry BYOK',
+    statsigName: 'azure_foundry_byok',
+    defaultValue: false,
+  },
   BedrockByok: {
     displayName: 'Bedrock BYOK Custom Models',
     statsigName: 'bedrock_byok',
@@ -964,16 +1922,48 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   /**
    * Bedrock BYOK clients authenticate only with the resolved config, ignoring
    * auth variables in process.env. Off = the SDKs may still apply them, and
-   * the first such request per client logs a warning.
+   * the first such request per client logs a warning. On by default: it is a
+   * safeguard, so a missing or unreachable gate must not weaken it. Turning
+   * the gate off remains the kill switch.
    */
   BedrockPinConfiguredAuth: {
     displayName: 'Bedrock Pin Configured Auth',
     statsigName: 'bedrock_pin_configured_auth',
-    defaultValue: false,
+    defaultValue: true,
   },
   BuildIosAppsSkill: {
     displayName: 'Build iOS Apps Skill',
     statsigName: 'build_ios_apps_skill',
+    defaultValue: false,
+  },
+  /**
+   * A BYOK Chat Completions stream that ends with neither `finish_reason` nor
+   * `data: [DONE]` is retried as cut. On by default, so a missing gate keeps
+   * the guard; turning it off is the kill switch for endpoints that stream
+   * complete replies without either marker.
+   */
+  ByokChatCompletionsTerminalEvent: {
+    displayName: 'BYOK Chat Completions Terminal Event',
+    statsigName: 'byok_chat_completions_terminal_event',
+    defaultValue: true,
+  },
+  /**
+   * Gates the `cve-remediation` builtin skill (the /cve-remediation command),
+   * which also needs MissionsV2. Off in code so a Statsig outage
+   * does not offer it.
+   */
+  CveRemediationSkill: {
+    displayName: 'CVE Remediation Skill',
+    statsigName: 'cve_remediation_skill',
+    defaultValue: false,
+  },
+  /**
+   * Gates the `fault-line` builtin skill (the /fault-line command). Off in
+   * code so a Statsig outage does not offer it.
+   */
+  FaultLine: {
+    displayName: 'Fault Line',
+    statsigName: 'fault_line',
     defaultValue: false,
   },
   /**
@@ -1000,6 +1990,12 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'enforce_custom_model_env_base_url_allowlist',
     defaultValue: false,
   },
+  /** Refuses untrusted Bedrock destinations at initialization; off warns only. */
+  EnforceBedrockEndpointForUntrustedOrigins: {
+    displayName: 'Enforce Bedrock Endpoint For Untrusted Origins',
+    statsigName: 'enforce_bedrock_endpoint_for_untrusted_origins',
+    defaultValue: false,
+  },
   /**
    * Off = a custom-model request that its endpoint redirects to another origin
    * still follows the redirect exactly as before, and a bounded warning plus a
@@ -1014,9 +2010,17 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'block_custom_model_cross_origin_redirect_credentials',
     defaultValue: false,
   },
-  DisableSlackAutoRunRetryBudget: {
-    displayName: 'Disable Slack Auto-Run Retry Budget',
-    statsigName: 'disable_slack_auto_run_retry_budget',
+  /**
+   * On = the CLI gzips the request body of every Factory-hosted managed LLM
+   * proxy request (Anthropic Messages, OpenAI Responses and Chat Completions,
+   * Gemini, decision models) and sends `content-encoding: gzip`. Off = bodies
+   * go out uncompressed. Customer deployments are never compressed, because
+   * their Prem upgrades on its own schedule, and neither is BYOK, whose
+   * endpoint need not decode gzip.
+   */
+  GzipLlmProxyRequests: {
+    displayName: 'Gzip LLM Proxy Requests',
+    statsigName: 'gzip_llm_proxy_requests',
     defaultValue: false,
   },
   FactoryRouterFast: {
@@ -1037,15 +2041,18 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
    * Auto Model ranks the candidates that clear the quality bar by their cost
    * per task (`ROUTER_RELATIVE_TASK_COST`). Off = by the registry's input
    * token multiplier, with an organization custom model at a neutral 1.
+   * Defaults on so airgapped clients, which never read Statsig, use cost per
+   * task.
    */
   FactoryRouterTaskCostWeights: {
     displayName: 'Auto Model Task Cost Weights',
     statsigName: 'alloy_task_cost_weights',
-    defaultValue: false,
+    defaultValue: true,
   },
-  ChatComposerV3: {
-    displayName: 'Chat Composer V3',
-    statsigName: 'chat_composer_v3',
+  /** Styles markdown (code blocks, inline code, emphasis) in the composer as it is typed. */
+  ComposerMarkdownPreview: {
+    displayName: 'Composer Markdown Preview',
+    statsigName: 'composer_markdown_preview',
     defaultValue: false,
   },
   ConnectorsOrgToolPackSuperset: {
@@ -1073,9 +2080,12 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'mid_conversation_tool_changes',
     defaultValue: false,
   },
-  AdvancedPermissionsUi: {
-    displayName: 'Advanced Permissions UI',
-    statsigName: 'advanced_permissions_ui',
+  // Read when a reminder row is written, never when a request is built: rows
+  // already written keep their role, so switching it never changes a cached
+  // prefix.
+  HarnessAuthoredSystemReminders: {
+    displayName: 'Harness-Authored System Reminders',
+    statsigName: 'harness_authored_system_reminders',
     defaultValue: false,
   },
   SensitiveCustomerOtel: {
@@ -1109,7 +2119,7 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   },
   // Gates both the decision-model API routes and the client DecisionModel tool.
   DecisionModels: {
-    displayName: 'Decision Models (Jev)',
+    displayName: 'Decision Models',
     statsigName: 'decision_models',
     defaultValue: false,
   },
@@ -1120,6 +2130,13 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   MarketplaceProvenanceEnforcement: {
     displayName: 'Marketplace Provenance Enforcement',
     statsigName: 'marketplace_provenance_enforcement',
+    defaultValue: false,
+  },
+  // `archive` plugin sources install only while this passes. Off, an archive
+  // entry is an unknown source type everywhere, as on clients that predate it.
+  ArchivePluginSource: {
+    displayName: 'Archive Plugin Source',
+    statsigName: 'archive_plugin_source',
     defaultValue: false,
   },
   // Kill switch for strict `enabledPlugins` enforcement. Defaults on: the
@@ -1168,11 +2185,11 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'show_cross_org_sessions',
     defaultValue: false,
   },
-  // Kill switch of the PR risk assessment workflow, evaluated by
-  // `GET /api/internal/pr-risk/judge`. Off means no judge runs and no comment
-  // or review is touched. Off in code so a Statsig outage assesses nothing
-  // rather than everything. Also gates the `pr-risk-assessment` builtin skill
-  // in the CLI.
+  // Kill switch of PR risk assessment, evaluated by
+  // `POST /api/internal/pr-risk/begin` and `/settle`. Off means no judge
+  // runs and no comment or review is touched. Off in code so a Statsig
+  // outage assesses nothing rather than everything. Also gates the
+  // `pr-risk-assessment` builtin skill in the CLI.
   RiskAssessment: {
     displayName: 'PR Risk Assessment',
     statsigName: 'risk_assessment',
@@ -1186,6 +2203,18 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   RiskAssessmentAutoApprove: {
     displayName: 'PR Risk Assessment Auto-Approve',
     statsigName: 'risk_assessment_auto_approve',
+    defaultValue: false,
+  },
+  // Which of the two PR risk decisions stands, evaluated like the
+  // auto-approve gate with the PR's `author` and `repo`. Off: the judge's
+  // verdict decides and the level-based decision (`rule.approveUpTo`) is
+  // recorded beside it as a shadow. On: the level-based decision stands and
+  // the verdict's is the shadow. Off in code so a Statsig outage keeps the
+  // decision the pipeline has always made. A level-only judge config
+  // (`verdictField: "omitted"`) is decided by level whatever this says.
+  RiskAssessmentLevelApproval: {
+    displayName: 'PR Risk Assessment Level-Based Approval',
+    statsigName: 'risk_assessment_level_approval',
     defaultValue: false,
   },
   RiskAssessmentSlackMessage: {
@@ -1242,7 +2271,8 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   },
   // Off hides the sidebar's visible-fields menu, renders rows without their
   // optional metadata even when fields were saved, and asks daemons for no
-  // branch or pull request status. It also keeps the sidebar's default
+  // branch or pull request status, except while the one-list sidebar is on
+  // (SessionSidebarSettled). It also keeps the sidebar's default
   // section order and navigation buttons, ignores any saved layout and custom
   // sections, and hides the sidebar's Edit mode, the row menu's Move to
   // Section and Remove from Section, and the + on custom section headers.
@@ -1251,10 +2281,40 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'session_sidebar_fields',
     defaultValue: false,
   },
+  // On gives the sidebar the session-first layout: the organization and New
+  // session at the top, search, the pages, then the list led by Workstreams,
+  // with Analytics, Settings, and the user menu pinned at the bottom.
+  SessionSidebarSessionFirst: {
+    displayName: 'Session Sidebar Session-First',
+    statsigName: 'session_sidebar_session_first',
+    defaultValue: false,
+  },
+  // Off hides the sidebar's one-list toggle and shows the sectioned sidebar
+  // even for a user who turned one list on. On, the toggle lists every session
+  // in one list with a Settled shelf under it; while one list is on, the
+  // sidebar reads branches and pull request status for its rows even with
+  // SessionSidebarFields off.
+  SessionSidebarSettled: {
+    displayName: 'Session Sidebar Settled',
+    statsigName: 'session_sidebar_settled',
+    defaultValue: false,
+  },
+  // Off gives every user the standard sidebar default, including users this
+  // device already remembered as new, and keeps the sidebar from asking
+  // whether Droid has answered the user. On, a user Droid has not answered yet
+  // starts with their sessions grouped by updated time, with branch, pull
+  // request, and updated time on each row.
+  SessionSidebarNewUserDefault: {
+    displayName: 'Session Sidebar New-User Default',
+    statsigName: 'session_sidebar_new_user_default',
+    defaultValue: false,
+  },
   // Off leaves the Mentioned and Outputs sections out of the session
   // environment panel, keeps the Environment header a static label, and stops
   // recorded artifacts from making the panel available outside a repository.
-  // In the CLI, off stops recording links the user typed.
+  // In the CLI, off stops recording links the user typed, web pages the
+  // session fetched, the documents and images it wrote, and records in
+  // connected apps outside GitHub, GitLab, Linear, Jira, and Notion.
   OutputsPanel: {
     displayName: 'Outputs Panel',
     statsigName: 'outputs_panel',
@@ -1266,6 +2326,62 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
   WebLinksBrowserPanel: {
     displayName: 'Web Links Browser Panel',
     statsigName: 'web_links_browser_panel',
+    defaultValue: false,
+  },
+  EnvironmentAutoSetup: {
+    displayName: 'Environment Auto Setup',
+    statsigName: 'environment_auto_setup',
+    defaultValue: false,
+  },
+  // Off omits resource.sandboxEnvironment.update from the chat settings
+  // catalog, which also suppresses the CLI setup-update reminder.
+  EnvironmentAutoFix: {
+    displayName: 'Environment Auto Fix',
+    statsigName: 'environment_auto_fix',
+    defaultValue: false,
+  },
+  // Off leaves the subagents row out of the session environment panel and
+  // skips counting a session's subagents for it.
+  EnvironmentPanelSubagents: {
+    displayName: 'Environment Panel Subagents',
+    statsigName: 'environment_panel_subagents',
+    defaultValue: false,
+  },
+  // Off keeps the session pane's empty state to its list of tools; on shows
+  // the launcher with the tools and the session's recent artifacts.
+  ToolPanelV3: {
+    displayName: 'Tool Panel V3',
+    statsigName: 'tool_panel_v3',
+    defaultValue: false,
+  },
+  Gpt62Astra: {
+    displayName: 'GPT-6.2 Astra',
+    statsigName: 'gpt_6_2_astra',
+    defaultValue: false,
+  },
+  Gpt62AstraFast: {
+    displayName: 'GPT-6.2 Astra Fast Mode',
+    statsigName: 'gpt_6_2_astra_fast',
+    defaultValue: false,
+  },
+  Gpt62AstraUltrafast: {
+    displayName: 'GPT-6.2 Astra Ultra Fast',
+    statsigName: 'gpt_6_2_astra_ultrafast',
+    defaultValue: false,
+  },
+  Gpt62Sol: {
+    displayName: 'GPT-6.2 Sol',
+    statsigName: 'gpt_6_2_sol',
+    defaultValue: false,
+  },
+  Gpt62SolFast: {
+    displayName: 'GPT-6.2 Sol Fast Mode',
+    statsigName: 'gpt_6_2_sol_fast',
+    defaultValue: false,
+  },
+  Gpt62SolUltrafast: {
+    displayName: 'GPT-6.2 Sol Ultra Fast',
+    statsigName: 'gpt_6_2_sol_ultrafast',
     defaultValue: false,
   },
   Gpt6AstraUltrafast: {
@@ -1302,13 +2418,48 @@ const FACTORY_FEATURE_FLAG_DEFINITIONS = {
     statsigName: 'archive_sessions_missing_from_local_daemon',
     defaultValue: false,
   },
-  // Per-org rollout of the empty new-session setup: the web environment setup
-  // card, desktop repo picker, SCM connect card, role starter suggestions, and
-  // the setup welcome message. Off, the new-session screen matches the
-  // pre-setup layout; the first-run role pick still applies.
-  OnboardingEnvironmentSetup: {
-    displayName: 'Onboarding Environment Setup',
-    statsigName: 'onboarding_environment_setup',
+  // On, AskUser offers queued (non-blocking) questions in JSON-RPC sessions
+  // that have /migrate active or are Missions 2.0 sessions. Off, no session
+  // offers them.
+  QueuedAskUser: {
+    displayName: 'Queued AskUser',
+    statsigName: 'queued_ask_user',
+    defaultValue: false,
+  },
+  // The admin onboarding flow for Owners of enterprise organizations: the
+  // full-page setup steps, their automatic first open and the Settings entry.
+  // Read only by the web and desktop app; no server route checks it.
+  AdminOnboarding: {
+    displayName: 'Admin Onboarding',
+    statsigName: 'admin_onboarding',
+    defaultValue: false,
+  },
+  // Lets an organization's members into the native iOS app; without it they
+  // see "not available yet". The app reads it from /api/app/auth/me and treats
+  // a missing value as off, so it must stay registered while the app ships.
+  MobileAppAccess: {
+    displayName: 'Mobile App Access (iOS)',
+    statsigName: 'mobile_app_access',
+    defaultValue: false,
+  },
+  /**
+   * Kill switch for API-key `lastAuthenticatedAt` output. On, every personal,
+   * organization, and service-account key list response on Global and Prem
+   * omits the timestamp entirely (absent, never `null`). Off, missing, or
+   * unreachable keeps the current responses. Auth-timestamp tracking still
+   * records while the output is hidden, and the `createdWithAuthTracking`
+   * marker is unchanged. Customer-hosted Prem has no Statsig and follows
+   * `defaultValue`.
+   */
+  HideApiKeyLastUsed: {
+    displayName: 'Hide API Key Last Used',
+    statsigName: 'hide_api_key_last_used',
+    defaultValue: false,
+  },
+  /** Offers Opus 5.5 Fusion in the model pickers and exec; never activates Fusion by itself. */
+  SubagentOpus55Fusion: {
+    displayName: 'Subagent Opus 5.5 Fusion',
+    statsigName: 'subagent_opus_5_5_fusion',
     defaultValue: false,
   },
 } satisfies Record<string, FactoryFeatureFlag>;
@@ -1333,6 +2484,30 @@ export const FactoryExperiments = {
     variantParam: 'judgeConfig',
     defaultVariant: '',
   },
+  // Keyed on the org. Wording and placement of the free cloud hours upsell;
+  // the defaults are the control group, served when the experiment isn't
+  // running.
+  ComputeUpsell: {
+    displayName: 'Compute Upsell',
+    statsigName: 'compute_upsell',
+    variantParam: 'copyVariant',
+    defaultVariant: 'control',
+    extraParams: {
+      ctaLabel: 'upgrade_to_pro',
+      showSessionNotice80: 'true',
+    },
+  },
+  // Keyed on the org. How often the new session page invites someone to
+  // connect a tool when it does not always invite them: each group's
+  // `showPercent` is the chance, from 0 to 100, that a new session shows the
+  // invitation. Statsig must hold it as a string. The default never shows
+  // it, and is served when the experiment isn't running.
+  ConnectorsPrompt: {
+    displayName: 'Connectors Prompt',
+    statsigName: 'connectors_prompt',
+    variantParam: 'showPercent',
+    defaultVariant: '0',
+  },
 } as const satisfies Record<string, FactoryExperiment>;
 
 /**
@@ -1347,6 +2522,80 @@ export const FactoryExperiments = {
  * entry can be deleted from this map outright.
  */
 export const DEPRECATED_FEATURE_FLAGS = {
+  // Prem is the only hosted audit read authority. Keep the old wire key static;
+  // server admission no longer evaluates the tier-wide rollout gate.
+  AuditPremAuthority: {
+    displayName: 'Audit Prem Authority',
+    statsigName: 'audit_prem_authority',
+    defaultValue: true,
+  },
+  // Public-on in production (unrestricted 100% public rule, last modified
+  // 2026-10-29). Shared-session delivery is always available; older CLI and
+  // desktop clients still read this key with a false default.
+  AutomationSharedSessionDelivery: {
+    displayName: 'Automation Shared Session Delivery',
+    statsigName: 'automation_shared_session_delivery',
+    defaultValue: true,
+  },
+  // Launched. Organization build secrets always reach E2B and OpenCompute
+  // setup scripts; older desktop clients still read this key to offer the
+  // Build usage, so they receive the launched value.
+  SandboxEnvironmentBuildSecrets: {
+    displayName: 'Environment Build Secrets',
+    statsigName: 'sandbox_environment_build_secrets',
+    defaultValue: true,
+  },
+  // GA; introduced by PR #19337. Jira delegation and the analytics sync now
+  // always use the Forge app's system token and the Jira app links sites
+  // itself, so the install walkthrough is gone. Retained so older clients
+  // receive the launched value.
+  JiraForgeSystemTokens: {
+    displayName: 'Jira Forge System Tokens',
+    statsigName: 'jira_forge_system_tokens',
+    defaultValue: true,
+  },
+  // Launched in production; static true first introduced by this cleanup
+  // (2026-10-30, CLI source v1.0.0; main v0.244.0). Setup and replay no
+  // longer consult the rollout gate; retain its key for older clients.
+  OnboardingEnvironmentSetup: {
+    displayName: 'Onboarding Environment Setup',
+    statsigName: 'onboarding_environment_setup',
+    defaultValue: true,
+  },
+  // Introduced by PR #28525 (CLI v1.6.0 source). A Missions 2.0 orchestrator
+  // always offers /migrate to turn on Ledger and shows the /migrate hint;
+  // static true keeps older CLI, desktop and web clients on the same behavior.
+  MissionLedger: {
+    displayName: 'Mission Ledger',
+    statsigName: 'mission_ledger',
+    defaultValue: true,
+  },
+  // Introduced by PR #30935 (CLI v1.20.0 source). The Files tab always shows
+  // a Markdown doc's comment threads and `droid space` always has `comment`;
+  // older CLI, desktop and web clients still read this key with a false
+  // default, so they receive the launched value.
+  WorkstreamDocComments: {
+    displayName: 'Workstream Doc Comments',
+    statsigName: 'workstream_doc_comments',
+    defaultValue: true,
+  },
+  // GA; introduced by PR #28701. Web and desktop always render the V3 chat
+  // composer and new session layout; older desktop clients still read this
+  // key with a false default, so they receive the launched value.
+  ChatComposerV3: {
+    displayName: 'Chat Composer V3',
+    statsigName: 'chat_composer_v3',
+    defaultValue: true,
+  },
+  // Launched in production; static true first introduced by this cleanup
+  // (2026-10-30, CLI source v1.0.0; main v0.244.0). The model registry gate
+  // is gone; keep serving the launched value to older clients.
+  MuseSpark13: {
+    displayName: 'Muse Spark 1.3',
+    statsigName: 'muse_spark_1_3',
+    defaultValue: true,
+  },
+
   // Introduced by PR #25858. Sessions now always use the tabbed right pane;
   // static true keeps older web and desktop clients on the same pane.
   SessionRightPaneTabs: {
@@ -1629,15 +2878,6 @@ export const DEPRECATED_FEATURE_FLAGS = {
     statsigName: 'enable_baseten',
     defaultValue: true,
   },
-  // Launched in production; authentication, computer access, region, path,
-  // size, and overwrite protections remain enforced. Static true first ships
-  // in #19342 (2026-08-27), alongside Desktop v0.162.1; older clients keep the
-  // launched compatibility value.
-  ComputerFileTransfer: {
-    displayName: 'Computer File Transfer',
-    statsigName: 'computer_file_transfer',
-    defaultValue: true,
-  },
   // Launched in production; Model Router analytics remain restricted to
   // enterprise Managers. Static true first ships in #19342 (2026-08-27),
   // alongside Desktop v0.162.1; older clients keep the launched compatibility
@@ -1690,17 +2930,6 @@ export const DEPRECATED_FEATURE_FLAGS = {
   ServiceAccounts: {
     displayName: 'Service Accounts',
     statsigName: 'service_accounts',
-    defaultValue: true,
-  },
-  // Conjure is the only dashboard transport now that the Lakebed capsule is
-  // retired, so the gate is gone from the code. Clients shipped while it was
-  // live still ask for it, and Droid computers pin their binary rather than
-  // auto-updating, so a missing answer would leave them reading the compiled
-  // `false` and silently skipping `dashboard-publish`. Drop this entry once
-  // no released client references the flag.
-  SoftwareFactoryConjureDashboard: {
-    displayName: 'Software Factory Conjure Dashboard',
-    statsigName: 'software_factory_conjure_dashboard',
     defaultValue: true,
   },
   // Launched in production; Academy entry points and certification progress
@@ -1965,6 +3194,13 @@ export const DEPRECATED_FEATURE_FLAGS = {
   AnalyticsApi: {
     displayName: 'Analytics API',
     statsigName: 'analytics_api',
+    defaultValue: true,
+  },
+  // Launched in production; no runtime consumers remain. Retained so older
+  // clients continue to receive the post-launch default.
+  AnalyticsDashboards: {
+    displayName: 'Analytics Dashboards',
+    statsigName: 'analytics_dashboards',
     defaultValue: true,
   },
   // Launched in production; no runtime consumers remain. Retained so older
@@ -2555,7 +3791,20 @@ export const IMAGE_GENERATION_COMPAT_FLAGS: readonly FactoryFeatureFlag[] = [
   DEPRECATED_FEATURE_FLAGS.GptImage2,
 ];
 
+/**
+ * Workstream tasks are on when any of these flags is on. CVE remediation runs
+ * on workstream tasks, so `cve_remediation_skill` turns them on alongside
+ * `workstream_tasks`. Each surface still applies its own Missions 2.0 gate.
+ */
+export const WORKSTREAM_TASKS_FLAGS: readonly FactoryFeatureFlag[] = [
+  FactoryFeatureFlags.WorkstreamTasks,
+  FactoryFeatureFlags.CveRemediationSkill,
+];
+
 // Dynamic Config
+/** Server-only legal copy. Missing configuration never publishes a disclosure. */
+export const OPENAI_PSP_TERMS_CONFIG = 'openai_psp_terms' as const;
+
 const AllowedDroidModeToolsSchema = z.object({
   enableAll: z.boolean().default(false),
   enabledTools: z.array(z.string()).default([]),
@@ -2591,6 +3840,14 @@ const LargeAppAnnouncementSchema = z.object({
   linkText: z.string().default('Learn more'),
 });
 
+// Replaces the "What should we work on?" prompt on an empty new session, e.g.
+// for a launch. Blank keeps the localized default. Length is left uncapped
+// because released clients parse this schema too, and the header wraps long
+// text.
+const NewSessionGreetingSchema = z.object({
+  text: z.string().trim().default('').catch(''),
+});
+
 const ModelDeprecationSchema = z.object({
   deprecatedModelId: z.string(),
   deprecationDate: z.string().default(''),
@@ -2610,45 +3867,66 @@ const DefaultModelOverrideSchema = z.object({
 
 const BannedSubstringsSchema = z.object({
   substrings: z.array(z.string()).default([]),
+  // Stay matched anywhere in the body while FactoryFeatureFlags.ProxyTuningP1
+  // scopes `substrings` to the system slot.
+  bodySubstrings: z.array(z.string()).default([]),
+});
+
+const ProxyBannedToolNamesSchema = z.object({
+  toolNames: z.array(z.string()).default([]),
+});
+
+const ProxySystemSlotIdentityLinesSchema = z.object({
+  entries: z.array(z.string()).default([]),
 });
 
 const MinIdeExtensionVersionSchema = z.object({
   version: z.string().default('0.2.0'),
 });
 
-const SIXTY_DAYS_MS = 60 * 24 * 60 * 60 * 1000;
-
-const WorkspaceRebuildCutoffSchema = z.object({
-  // Unix timestamp in milliseconds - workspaces built before this need rebuild
-  // Default: 60 days ago
-  cutoffMilliseconds: z.number().default(Date.now() - SIXTY_DAYS_MS),
-});
-
-const PerUserSandboxLimitsSchema = z.record(
-  z.nativeEnum(FactoryTier),
-  z.number().int().positive().default(20)
-);
-
 const ALLOWED_DROID_MODE_TOOLS = 'allowed_droid_mode_tools' as const;
 export const FACTORY_PSA_BANNER = 'factory_psa_banner' as const;
 export const SMALL_APP_ANNOUNCEMENT = 'small_app_announcement' as const;
 export const LARGE_APP_ANNOUNCEMENT = 'large_app_announcement' as const;
+export const NEW_SESSION_GREETING = 'new_session_greeting' as const;
 export const MODEL_DEPRECATIONS = 'model_deprecations' as const;
 const DEFAULT_MODEL_OVERRIDE = 'default_model_override' as const;
 export const BANNED_SUBSTRINGS = 'banned_substrings' as const;
+/**
+ * Tool names the LLM proxies watch for self-serve orgs: exact names, or
+ * prefixes ending in `*`. A match is only logged unless
+ * FactoryFeatureFlags.ProxyBannedToolNamesEnforce is on for the org, which
+ * rejects it.
+ */
+export const PROXY_BANNED_TOOL_NAMES = 'proxy_banned_tool_names' as const;
+/**
+ * Other harnesses' identity lines ("You are Codex") the LLM proxies watch for
+ * at the start of a system-slot line of self-serve requests, in `entries`. A
+ * match is only logged unless FactoryFeatureFlags.ProxyTuningP2 is on for the
+ * org, which rejects it. The Statsig key is deliberately opaque because this
+ * module ships in clients.
+ */
+export const PROXY_SYSTEM_SLOT_IDENTITY_LINES = 'proxy_tuning_p3' as const;
 export const MIN_IDE_EXTENSION_VERSION = 'min_ide_extension_version' as const;
-export const WORKSPACE_REBUILD_CUTOFF_UTC_MILLISECONDS =
-  'workspace_rebuild_cutoff_utc_milliseconds' as const;
-export const PER_USER_SANDBOX_LIMITS =
-  'per_user_sandbox_limits_by_tier' as const;
 export const MAX_STANDARD_OVERAGE_LIMIT_OVERRIDE =
   'max_standard_overage_limit_override' as const;
 export const DESKTOP_VERSION_REQUIREMENTS =
   'desktop_version_requirements' as const;
+export const IOS_VERSION_REQUIREMENTS = 'ios_version_requirements' as const;
 export const CLI_DEFAULT_SETTINGS = 'cli_default_settings' as const;
 export const FACTORY_CLI_BANNER = 'factory_cli_banner' as const;
 const DesktopVersionRequirementsSchema = z.object({
   minimumVersion: z.string().default('0.0.0'),
+});
+
+// Unlike desktop, the value must be an App Store marketing version (1 to 3
+// dot-separated integers). Anything else fails the config, which then serves
+// the default, so a typo in Statsig never blocks an iOS build.
+const IosVersionRequirementsSchema = z.object({
+  minimumVersion: z
+    .string()
+    .regex(/^\d+(\.\d+){0,2}$/)
+    .default('0.0.0'),
 });
 
 const FactoryCliBannerSchema = z.object({
@@ -2764,14 +4042,14 @@ export const LOCAL_SIGNALS_CONFIG = 'local_signals_config_v0' as const;
  * `enabled` with the full Advanced Analytics entitlement decision before
  * serving this config to clients. The CLI's `resolveClassifierModel` decides
  * when an unusable `model` falls back to a compiled-in classifier; see
- * docs/feature-flags.md. An empty `rubric` selects the default rubric set.
- * `triggers` maps a rubric id (e.g. `intent_completeness`) to the triggers it
- * runs on: a listed rubric runs on exactly the listed triggers, including ones
- * outside its compiled-in defaults (e.g. `session_end`), a rubric absent from
- * the map keeps its compiled-in triggers, and `[]` turns it off. Trigger names
- * are plain strings so a map naming a trigger this client does not know yet
- * still parses (an unknown name never fires), and a malformed map degrades to
- * the compiled-in triggers rather than invalidating the whole config. `toolPayloads`
+ * docs/feature-flags.md. `triggers` maps a rubric id (e.g.
+ * `intent_completeness`) to the triggers it runs on: a listed rubric runs on
+ * exactly the listed triggers, including ones outside its compiled-in
+ * defaults, a rubric absent from the map keeps its compiled-in triggers, and
+ * `[]` turns it off. Trigger names are plain strings so a map naming a trigger
+ * this client does not know yet still parses (an unknown name never fires),
+ * and a malformed map degrades to the compiled-in triggers rather than
+ * invalidating the whole config. `toolPayloads`
  * maps a rubric id to whether its classifier window shows artifact-bearing
  * tool payloads; a rubric absent from the map keeps its compiled-in setting,
  * and a malformed map degrades the same way. `multipleArtifacts` maps a
@@ -2790,18 +4068,21 @@ export const LOCAL_SIGNALS_CONFIG = 'local_signals_config_v0' as const;
  * malformed) means every compiled-in backfill rubric, and `[]` means none.
  * `asyncClassifierModels` is the ordered classifier ladder signals-async runs
  * when `asyncNonFlexEnabled` is `"true"`; ids outside the server's
- * signals-async allowlist (Flex and standard-tier OpenAI, Anthropic Haiku,
- * GLM Flash) are dropped, and an absent, malformed, or empty list (or the
- * switch off) keeps the built-in Flex-only ladder.
+ * signals-async allowlist (the built-in Flex and standard-tier OpenAI
+ * ladder) are dropped, and an absent, malformed, or empty list (or the
+ * switch off) keeps the built-in ladder.
  * `asyncTailEnabled` (default `"false"`) opts an org into the continuous
- * tail: once its history sweeps complete, the signals-async engine follows
- * new sessions only when this is the String `"true"`; any other value (or
- * the default) keeps the org sweeps-only. `asyncFlexRetryBudgetMs` and
+ * tail: the signals-async engine follows new sessions, while and after its
+ * history sweeps run, only when this is the String `"true"`; any other value (or
+ * the default) keeps the org sweeps-only. `asyncTailSessionConcurrency` is
+ * the tail's sessions per wave, parsed like `backfillSessionConcurrency`,
+ * which bounds the sweeps separately. `asyncFlexRetryBudgetMs` and
  * `asyncFlexRetryBaseDelayMs` are positive integer strings that set how long
  * into a classifier call a Flex-tier model's retry may still be sent and the
  * base of its backoff rungs; empty or malformed values keep the server's
- * defaults, and standard-tier models never read them.
- * `serviceTier` is deprecated and no longer read.
+ * defaults, and standard-tier models never read them. `backfillFromDate`
+ * is an ISO 8601 date string: the `updatedAt` floor the org's signals-async
+ * sweeps cover down to; empty or malformed means all history.
  */
 const LocalSignalsConfigSchema = z.object({
   enabled: z.boolean().default(false),
@@ -2812,14 +4093,9 @@ const LocalSignalsConfigSchema = z.object({
     .catch(undefined),
   model: z.string().default(''),
   reasoningEffort: z.string().default(''),
-  rubric: z.string().default(''),
   triggers: z.record(z.string(), z.array(z.string())).catch({}),
-  // Server-derived: the trigger reasons this backend's persist route accepts,
-  // never trusted from Statsig config. Older backends omit it.
-  supportedTriggers: z.array(z.string()).catch([]),
   toolPayloads: z.record(z.string(), z.boolean()).catch({}),
   multipleArtifacts: z.record(z.string(), z.boolean()).catch({}),
-  serviceTier: z.string().default(''),
   backfillModel: z.string().default(''),
   backfillReasoningEffort: z.string().default(''),
   backfillRubrics: z.array(z.string()).optional().catch(undefined),
@@ -2828,8 +4104,10 @@ const LocalSignalsConfigSchema = z.object({
   backfillSessionConcurrency: z.string().default(''),
   backfillSweepCleanupEnabled: z.string().default(''),
   asyncTailEnabled: z.string().default('false'),
+  asyncTailSessionConcurrency: z.string().default(''),
   asyncFlexRetryBudgetMs: z.string().default(''),
   asyncFlexRetryBaseDelayMs: z.string().default(''),
+  backfillFromDate: z.string().default(''),
 });
 
 /**
@@ -2898,16 +4176,21 @@ const OpenComputeTemplateSchema = z.object({
   templateId: z.string().uuid().optional(),
 });
 
+/**
+ * Retired with the `nested_task_delegation` gate: only clients from before the
+ * daemon session pool read it, for the Task caps that gate turns on. Delete
+ * the two together; see "Retired Gates Still Served" in docs/feature-flags.md.
+ */
 export const NESTED_TASK_DELEGATION_LIMITS =
   'nested_task_delegation_limits' as const;
 
-export const NESTED_TASK_DELEGATION_DEFAULT_LIMITS = {
+const NESTED_TASK_DELEGATION_DEFAULT_LIMITS = {
   max_depth: 1,
   max_active_descendants_per_root: 5,
   max_active_task_subagents_per_daemon: 10,
 } as const;
 
-export const NESTED_TASK_DELEGATION_ABSOLUTE_LIMITS = {
+const NESTED_TASK_DELEGATION_ABSOLUTE_LIMITS = {
   // Keep one root-to-child edge until nested capacity reservation and fair
   // queueing exist. If this ceiling is raised, snapshot max_depth per root so
   // a live config change cannot alter an existing delegation tree.
@@ -2948,14 +4231,202 @@ const NestedTaskDelegationLimitsSchema = z.object({
   }),
 });
 
+export const MAX_DAEMON_SESSIONS = 'max_daemon_sessions' as const;
+
+export const DEFAULT_MAX_DAEMON_SESSIONS = 50;
+
+/**
+ * Ceiling on live sessions (root sessions and Task subagents together) one
+ * daemon hosts. A user's `maxDaemonSessions` setting can lower it, never raise
+ * it.
+ */
+const MaxDaemonSessionsSchema = z.object({
+  max_sessions: z
+    .number()
+    .int()
+    .positive()
+    .default(DEFAULT_MAX_DAEMON_SESSIONS),
+});
+
 /**
  * Dynamic config with the free compute settings. Evaluated by the backend
  * per organization only; never sent to clients.
  */
 export const FREE_COMPUTE_POLICY = 'free_compute_policy' as const;
 
+export const MULTIPLAYER_AMBIENT_MODE = 'multiplayer_ambient_mode' as const;
+
+/**
+ * Thumbs up and down Droid adds to its own proactive answer, and how long
+ * after posting it reads the votes back. Off by default; an org turns it on
+ * with `enabled: true`.
+ */
+const AmbientProactiveFeedbackConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  readAfterMs: z
+    .number()
+    .int()
+    .positive()
+    .max(7 * 24 * 60 * 60_000)
+    .default(24 * 60 * 60_000),
+});
+
+const AMBIENT_PROACTIVE_FEEDBACK_OFF = {
+  ...AmbientProactiveFeedbackConfigSchema.parse({}),
+  enabled: false,
+};
+
+/**
+ * Droid answering top-level channel messages nobody tagged it in. Off by
+ * default; watch-only (`shadow`) runs and logs the decision but never posts.
+ */
+const AmbientProactiveConfigSchema = z.object({
+  mode: z.nativeEnum(AmbientMode).default(AmbientMode.Off),
+  /** Lowest model confidence on both proactive questions that counts as yes. */
+  threshold: z.number().min(0).max(1).default(0.6),
+  /** Earlier channel messages the model reads before the newest one. */
+  contextMessages: z.number().int().min(0).max(20).default(5),
+  timeoutMs: z.number().int().positive().default(10_000),
+  /** Older events are late deliveries, such as Slack's retries, and are skipped. */
+  maxEventAgeMs: z
+    .number()
+    .int()
+    .positive()
+    .default(2 * 60_000),
+  /**
+   * Its own fallback keeps a bad value from failing proactive replies: it
+   * turns off only the feedback.
+   */
+  feedback: AmbientProactiveFeedbackConfigSchema.default({}).catch(
+    AMBIENT_PROACTIVE_FEEDBACK_OFF
+  ),
+});
+
+const AMBIENT_PROACTIVE_OFF = AmbientProactiveConfigSchema.parse({});
+
+const AmbientSurfaceConfigSchema = z.object({
+  mode: z.nativeEnum(AmbientMode).default(AmbientMode.Off),
+  /** Lowest model confidence that the message is for Droid that counts as yes. */
+  threshold: z.number().min(0).max(1).default(0.5),
+  timeoutMs: z.number().int().positive().default(10_000),
+  /** Earlier messages the model reads before the newest one. */
+  contextMessages: z.number().int().min(5).max(10).default(8),
+  /** Idle time after which Droid needs an @mention again in a conversation. */
+  idleTtlMs: z
+    .number()
+    .int()
+    .positive()
+    .default(24 * 60 * 60_000),
+  /**
+   * Read by Slack and Teams. Its own fallback keeps a bad value from
+   * failing the whole config: it turns off proactive replies, not thread
+   * replies.
+   */
+  proactive: AmbientProactiveConfigSchema.default({}).catch(
+    AMBIENT_PROACTIVE_OFF
+  ),
+});
+
+/** Multiplayer sessions in the Factory app. */
+const AppSurfaceConfigSchema = AmbientSurfaceConfigSchema.extend({
+  threshold: AmbientSurfaceConfigSchema.shape.threshold
+    .removeDefault()
+    .default(0.3),
+  /**
+   * Whether a message ambient mode holds gets the notice clients draw the
+   * eye under it from. On unless the org turns it off: the session worker
+   * then never stores the notice, so no app version shows it; Droid still
+   * reads the held message as not meant for it, and an @mention still gets
+   * a reply.
+   */
+  showNotices: z.boolean().default(true),
+});
+
+/**
+ * The Workstreams orchestrator's surface. Unsure answers wake it, so its
+ * threshold is low; its timeout is short because a wake waits on it. An
+ * agent's message it defers waits at most `maxDeferralMs`, and at most
+ * `maxDeferred` wait at once.
+ */
+const WorkstreamSurfaceConfigSchema = AmbientSurfaceConfigSchema.omit({
+  idleTtlMs: true,
+  proactive: true,
+}).extend({
+  threshold: AmbientSurfaceConfigSchema.shape.threshold
+    .removeDefault()
+    .default(0.3),
+  timeoutMs: AmbientSurfaceConfigSchema.shape.timeoutMs
+    .removeDefault()
+    .default(3_000),
+  contextMessages: AmbientSurfaceConfigSchema.shape.contextMessages
+    .removeDefault()
+    .default(6),
+  maxDeferred: z.number().int().positive().default(3),
+  /** At most the longest delay a timer accepts; a longer one fires at once. */
+  maxDeferralMs: z
+    .number()
+    .int()
+    .positive()
+    .max(2_147_483_647)
+    .default(15 * 60_000),
+});
+
+/**
+ * Ambient mode lets Droid decide whether a group-conversation message is meant
+ * for it without an @mention. Resolved per organization on the server and
+ * served to the CLI through /api/feature-flags, which gates app sessions in
+ * the session worker. Any invalid field outside `proactive` fails the whole
+ * parse, so a misconfigured value turns ambient mode off on every surface
+ * rather than running with a partial config.
+ */
+const MultiplayerAmbientModeSchema = z.object({
+  model: z.nativeEnum(DecisionModelId).default(DecisionModelId.Gpt6Luna),
+  surfaces: z
+    .object({
+      [AmbientSurface.Slack]: AmbientSurfaceConfigSchema.default({}),
+      [AmbientSurface.Teams]: AmbientSurfaceConfigSchema.default({}),
+      [AmbientSurface.GoogleChat]: AmbientSurfaceConfigSchema.default({}),
+      [AmbientSurface.App]: AppSurfaceConfigSchema.default({}),
+      [AmbientSurface.Workstream]: WorkstreamSurfaceConfigSchema.default({}),
+    })
+    .default({}),
+});
+
+/**
+ * Backend-only switch for the connector read cache: `ttlMs` is how long a
+ * read-only connector tool result is reused and identical in-flight calls are
+ * shared. 0, the default when the config is missing or Statsig is
+ * unavailable, turns the cache off.
+ */
+export const CONNECTOR_READ_CACHE_CONFIG =
+  'connector_read_cache_config' as const;
+/** Keeps a misconfigured TTL from serving minutes-old third-party reads. */
+export const CONNECTOR_READ_CACHE_MAX_TTL_MS = 60_000;
+const ConnectorReadCacheConfigSchema = z.object({
+  ttlMs: z
+    .number()
+    .finite()
+    .transform((value) =>
+      Math.min(CONNECTOR_READ_CACHE_MAX_TTL_MS, Math.max(0, Math.trunc(value)))
+    )
+    .default(0),
+});
+
+/**
+ * Backend-only billing tuning value; see `getNewOrgFiveHourLimitMultiplier`.
+ * The Statsig key is deliberately opaque because this module ships in clients.
+ * The multiplier must be at least 0.01 so a misconfigured value cannot floor a
+ * token limit to zero; anything else falls back to the default of 1.
+ */
+export const NEW_ORG_FIVE_HOUR_LIMIT_MULTIPLIER = 'billing_tuning_b2' as const;
+const NewOrgFiveHourLimitMultiplierSchema = z.object({
+  multiplier: z.number().finite().min(0.01).default(1),
+});
+
 export const DYNAMIC_CONFIG_SCHEMAS = {
+  [OPENAI_PSP_TERMS_CONFIG]: OpenAiPspTermsConfigSchema,
   [NESTED_TASK_DELEGATION_LIMITS]: NestedTaskDelegationLimitsSchema,
+  [MAX_DAEMON_SESSIONS]: MaxDaemonSessionsSchema,
   [OPENCOMPUTE_TEMPLATE]: OpenComputeTemplateSchema,
   [SUB_ORGANIZATION_LIMITS]: SubOrganizationLimitsSchema,
   [FACTORY_ROUTER_CANDIDATES]: FactoryRouterCandidatesSchema,
@@ -2967,14 +4438,16 @@ export const DYNAMIC_CONFIG_SCHEMAS = {
   [FACTORY_PSA_BANNER]: FactoryPsaBannerSchema,
   [SMALL_APP_ANNOUNCEMENT]: SmallAppAnnouncementSchema,
   [LARGE_APP_ANNOUNCEMENT]: LargeAppAnnouncementSchema,
+  [NEW_SESSION_GREETING]: NewSessionGreetingSchema,
   [MODEL_DEPRECATIONS]: ModelDeprecationsSchema,
   [DEFAULT_MODEL_OVERRIDE]: DefaultModelOverrideSchema,
   [BANNED_SUBSTRINGS]: BannedSubstringsSchema,
+  [PROXY_BANNED_TOOL_NAMES]: ProxyBannedToolNamesSchema,
+  [PROXY_SYSTEM_SLOT_IDENTITY_LINES]: ProxySystemSlotIdentityLinesSchema,
   [MIN_IDE_EXTENSION_VERSION]: MinIdeExtensionVersionSchema,
-  [WORKSPACE_REBUILD_CUTOFF_UTC_MILLISECONDS]: WorkspaceRebuildCutoffSchema,
-  [PER_USER_SANDBOX_LIMITS]: PerUserSandboxLimitsSchema,
   [MAX_STANDARD_OVERAGE_LIMIT_OVERRIDE]: MaxStandardOverageLimitOverrideSchema,
   [DESKTOP_VERSION_REQUIREMENTS]: DesktopVersionRequirementsSchema,
+  [IOS_VERSION_REQUIREMENTS]: IosVersionRequirementsSchema,
   [CLI_DEFAULT_SETTINGS]: ManagedSettingsSchema,
   [FACTORY_CLI_BANNER]: FactoryCliBannerSchema,
   [MIN_CLI_VERSION]: MinCliVersionSchema,
@@ -2986,4 +4459,7 @@ export const DYNAMIC_CONFIG_SCHEMAS = {
   [MULTI_IP_OWNERSHIP]: MultiIpOwnershipSchema,
   [BACKEND_EGRESS_IPS]: BackendEgressIpsSchema,
   [FREE_COMPUTE_POLICY]: FreeComputePolicySchema,
+  [MULTIPLAYER_AMBIENT_MODE]: MultiplayerAmbientModeSchema,
+  [CONNECTOR_READ_CACHE_CONFIG]: ConnectorReadCacheConfigSchema,
+  [NEW_ORG_FIVE_HOUR_LIMIT_MULTIPLIER]: NewOrgFiveHourLimitMultiplierSchema,
 } as const;

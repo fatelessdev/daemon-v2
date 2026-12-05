@@ -11,6 +11,12 @@ export enum AutomationTriggerType {
    * chain target cannot exist.
    */
   Automation = 'automation',
+  /**
+   * Started by GitHub App events on the repositories in
+   * `triggerConfig.github`, with no workflow file in the repository (a
+   * workflow file is `CI`).
+   */
+  Github = 'github',
 }
 
 /** Status of an automation */
@@ -37,8 +43,16 @@ export enum AutomationPausedReason {
    * or BYOM automations.
    */
   ComputerOverCapacity = 'computer_over_capacity',
-  /** Too many consecutive scheduled run failures. */
+  /** Too many consecutive run failures, whatever started the runs. */
   ConsecutiveFailures = 'consecutive_failures',
+  /**
+   * The webhook automation's stored `payloadRegex` no longer compiles (a
+   * filter saved before matching moved to RE2, using a construct RE2 cannot
+   * express). No delivery can ever match it, so it is paused on the first
+   * failed delivery rather than left to fail every one; editing the filter
+   * is the fix, and resuming is on the owner.
+   */
+  InvalidPayloadRegex = 'invalid_payload_regex',
   /**
    * Managed (cloud) computers are switched off for the automation's org or
    * its computer owner (admin toggle, plan tier, subscription state, region),
@@ -46,10 +60,11 @@ export enum AutomationPausedReason {
    */
   ManagedComputersDisabled = 'managed_computers_disabled',
   /**
-   * The human who owns the automation's computer is no longer an active
-   * member of the org (removed, deactivated, or never activated), so the
-   * computer cannot run as them until an admin restores the member or the
-   * automation moves to another computer.
+   * The human who owns the automation, or the one who owns its computer, is
+   * no longer an active member of the org (removed, deactivated, or never
+   * activated). Removing a member pauses every automation they own; the
+   * automation stays paused until an admin restores the member and it is
+   * resumed, or it is forked or recreated.
    */
   OwnerInactive = 'owner_inactive',
   /**
@@ -77,13 +92,26 @@ export enum AutomationPausedReason {
    * because a missed run is not a failed run: nothing was ever dispatched.
    */
   MissedRuns = 'missed_runs',
-  /**
-   * The Software Factory workstream this automation is linked to was paused,
-   * archived, or deleted. Applied only to remote (backend-scheduled) linked
-   * automations, regardless of who owns them; activating a paused workstream
-   * again resumes them.
-   */
+  /** The automation is linked to a Software Factory workstream. */
   WorkstreamInactive = 'workstream_inactive',
+  /**
+   * The workstream (Missions 2.0 mission) whose agent created this automation
+   * was archived: its orchestrator session is archived, so nothing is left to
+   * receive what the automation's runs report. Applied when the workstream
+   * is archived (and, as a fallback, when a run is dispatched), only while
+   * the automation's owner owns the orchestrator. Unarchiving the workstream
+   * resumes it. Resuming it while the workstream stays archived keeps it
+   * running until the workstream is next archived.
+   */
+  WorkstreamArchived = 'workstream_archived',
+  /**
+   * A shared-session run found its target session gone, no longer
+   * reachable, or no longer on the automation's computer. Every later run
+   * would fail the same way, so it is paused on the first such run rather
+   * than after a streak; choosing another target session is the fix, and
+   * resuming is on the owner.
+   */
+  TargetSessionUnavailable = 'target_session_unavailable',
 }
 
 /**
@@ -103,7 +131,8 @@ export enum AutomationEventType {
   /**
    * A missed-run outage: an interval of scheduled slots that silently never
    * ran (machine asleep/dead/uninstalled), detected by the backend watchdog.
-   * One doc per outage, keyed `${automationId}_${firstMissedSlot}`, written
+   * One doc per outage, keyed by its automation and `firstMissedSlot`
+   * (`missedRunsOutageEventId` in `@factory/server/prem`), written
    * open (no `recoveredAt`) and overwritten in place when the outage closes.
    */
   MissedRuns = 'missed_runs',
@@ -127,6 +156,13 @@ export enum AutomationDegradedReason {
 export enum AutomationSkippedReason {
   /** No authenticated connection was available to dispatch the due run. */
   DispatchSkipped = 'dispatch_skipped',
+  /**
+   * The run's self-hosted (BYOM) computer was offline or unreachable over the
+   * relay, so the run did not start: Factory cannot wake a user machine.
+   * Recorded for a run from any trigger and never as a failed run; a chained
+   * start also carries `sourceAutomationId` / `sourceRunId`.
+   */
+  ComputerOffline = 'computer_offline',
   // Chain dispatch skips (`nextAutomationIds`). Recorded on the *target*
   // automation, once per (source run, target), when the chain dispatcher
   // decided not to start it. None of these is a failed run of the target and
@@ -142,7 +178,19 @@ export enum AutomationSkippedReason {
    * to run.
    */
   ChainTargetSetupIncomplete = 'target_setup_incomplete',
-  /** The target already has a run in progress (also on its daemon). */
+  /**
+   * The target belongs to a workstream that was archived, or is linked to a
+   * Software Factory workstream. The dispatch is skipped, and the target
+   * may also have been paused.
+   */
+  ChainTargetWorkstreamInactive = 'target_workstream_inactive',
+  /**
+   * The start was skipped for a run already in progress: the target's
+   * self-hosted (BYOM) daemon predates concurrent runs and refused it, or
+   * this (source run, target) start was already admitted. Also on events
+   * stored before concurrent runs, when a chained start during a live run
+   * was skipped.
+   */
   ChainRunInProgress = 'run_in_progress',
   /**
    * The target can no longer be chain-started: it is no longer chain-triggered
@@ -156,11 +204,6 @@ export enum AutomationSkippedReason {
   /** Template-backed target but SF template execution is disabled. */
   ChainTemplateExecutionDisabled = 'sf_template_execution_disabled',
   /**
-   * The target runs on a self-hosted (BYOM) machine that was offline or
-   * unreachable over the relay; Factory cannot wake a user machine.
-   */
-  ChainComputerOffline = 'computer_offline',
-  /**
    * The target's self-hosted (BYOM) daemon predates chain dispatch: it would
    * drop the chain fields and run the target as a manual run with no lineage,
    * so it is not asked to start it.
@@ -172,6 +215,15 @@ export enum AutomationSkippedReason {
    * machine, or the config's service account or environment is unavailable.
    */
   ChainOrgDefaultUnavailable = 'org_default_unavailable',
+  /**
+   * The target is a Slack automation that runs as a service account of its
+   * own, which could not take the run: the account is inactive or lost its
+   * entitlement, its computer or environment is unavailable or busy, or it
+   * lacks access to a repository in that environment. Also recorded where
+   * Slack automations must run as a service account and the target still
+   * runs as the member who created it (`sa_required`).
+   */
+  ChainServiceAccountUnavailable = 'service_account_unavailable',
 }
 
 /**
@@ -286,6 +338,29 @@ export enum CIWorkflowModeId {
   Qa = 'qa',
   SecurityAudit = 'security-audit',
   CodeWalkthrough = 'code-walkthrough',
+}
+
+/** GitHub event family that triggers a CI workflow. */
+export enum GithubTriggerEventId {
+  PrOpened = 'pr-opened',
+  PullRequest = 'pull-request',
+  CommentAdded = 'comment-added',
+  Push = 'push',
+  LabelChange = 'label-change',
+  ChecksCompleted = 'checks-completed',
+}
+
+/** How deeply the Code Review workflow reviews a pull request. */
+export enum CIReviewDepth {
+  Deep = 'deep',
+  Shallow = 'shallow',
+}
+
+/** What the QA workflow does with what it learns from a new failure. */
+export enum CIQaFailureLearning {
+  SuggestInReport = 'suggest_in_report',
+  AutoCommit = 'auto_commit',
+  OpenPr = 'open_pr',
 }
 
 /** How often the Code Review workflow refreshes its learned review guidelines. */

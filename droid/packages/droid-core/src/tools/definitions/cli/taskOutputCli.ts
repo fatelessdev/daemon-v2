@@ -1,7 +1,10 @@
 import { z } from 'zod';
 
 import { ToolProgressUpdateSchema } from '@factory/droid-sdk-core/protocol/droid';
-import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  DROID_TOOL_NAMES,
+  ToolExecutionLocation,
+} from '@factory/droid-sdk-core/protocol/tools';
 
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
@@ -27,7 +30,7 @@ export type TaskOutputParams = z.input<typeof taskOutputSchema>;
 
 export const taskOutputCliTool = createTool({
   id: 'task-output-cli',
-  llmId: 'TaskOutput',
+  llmId: DROID_TOOL_NAMES.TaskOutput,
   uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
   displayName: 'Result',
   description: `Retrieves output from a running or completed background task.

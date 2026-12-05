@@ -4,13 +4,11 @@ import {
   connectorSlugFromAuthResult,
   extractConnectorMagicLinkUrls,
 } from '@factory/utils/connectors';
-import { toolResultDisplayText, toolResultText } from '@factory/utils/messages';
+import { toolResultDisplayText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
-import {
-  DefaultTool,
-  renderToolResultText,
-} from '@/components/tools/implementations/DefaultTool';
+import { getConnectLinkNotice } from '@/components/tools/implementations/ConnectAppTool';
+import { DefaultTool } from '@/components/tools/implementations/DefaultTool';
 import {
   ToolComponent,
   ToolComponentProps,
@@ -21,7 +19,6 @@ import {
   connectorOf,
   friendlyToolName,
 } from '@/tools/executors/client/connectors/connector-name';
-import { formatJsonResultAsMarkdown } from '@/utils/tool-result-helpers';
 
 const AUTH_REQUIRED_PREFIX = 'Authentication required';
 const NOT_FOUND_PREFIX = 'No connector tool named';
@@ -125,21 +122,23 @@ function renderBody(
     );
   }
 
-  if (isAuthRequired(resultText)) {
+  // The detailed transcript shows the recorded result as is.
+  if (!detailed && isAuthRequired(resultText)) {
     const connector = connectorFromAuthResult(
       resultText,
       getInputToolName(input)
     );
-    const link = extractConnectorMagicLinkUrls(resultText)[0];
+    const { label, connectLink } = getConnectLinkNotice({
+      connector,
+      connectLink: extractConnectorMagicLinkUrls(resultText)[0],
+    });
     return (
       <Box flexDirection="column">
-        <Text color={COLORS.warning}>
-          ↳ {t('common:toolDisplay.connectors.authConnect', { connector })}
-        </Text>
-        {link && (
+        <Text color={COLORS.warning}>↳ {label}</Text>
+        {connectLink && (
           <Text color={COLORS.text.secondary}>
             {'  '}
-            {link}
+            {connectLink}
           </Text>
         )}
       </Box>
@@ -152,20 +151,6 @@ function renderBody(
         ↳ {t('common:toolDisplay.connectors.noOutput')}
       </Text>
     );
-  }
-
-  // Render call_tool JSON output as a markdown list (matching MCP tools) so the
-  // raw JSON payload is legible in the chat view. The JSON is parsed as
-  // written, and the formatted text is rendered as is.
-  // Plain-text or non-JSON output takes the default prose path.
-  const markdownResult = formatJsonResultAsMarkdown(toolResultText(result));
-  if (markdownResult !== undefined) {
-    return renderToolResultText({
-      text: markdownResult,
-      isError,
-      contentWidth,
-      mode: detailed ? 'detailed' : 'preview',
-    });
   }
 
   const props = { input, result, isError, contentWidth };

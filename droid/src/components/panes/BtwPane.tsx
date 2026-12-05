@@ -1,7 +1,6 @@
-import { Box } from 'ink';
 import { useContext } from 'react';
 
-import { BtwScrollView } from '@/components/btw/BtwScrollView';
+import { BtwSideChat } from '@/components/btw/BtwSideChat';
 import { BtwPaneContext } from '@/components/panes/PickerPanesContext';
 import { PaneKind } from '@/panes/enums';
 import type { PaneComponentProps } from '@/panes/types';
@@ -9,27 +8,25 @@ import type { PaneComponentProps } from '@/panes/types';
 import type { ReactElement } from 'react';
 
 /**
- * The `/btw` side-question scroll view as a bottom pane (architecture §4, idle).
- * Its entries update live while open, so wiring comes from `BtwPaneContext`
- * rather than a payload snapshot. Esc is owned by the app-level /btw close
- * handler (BtwScrollView does not consume it), which closes this pane.
+ * The side chat as a bottom pane. Its state lives on the session's
+ * BtwManager, so closing the pane (Esc and Ctrl+Y are the app's) keeps the
+ * thread, the draft and the scroll position. Without a session there is
+ * nothing to show.
  */
 export function BtwPane({
   width,
   height,
-}: PaneComponentProps<PaneKind.Btw>): ReactElement {
+}: PaneComponentProps<PaneKind.Btw>): ReactElement | null {
   const wiring = useContext(BtwPaneContext);
-  if (!wiring) {
-    return <Box />;
+  if (!wiring?.manager) {
+    return null;
   }
   return (
-    <BtwScrollView
-      entries={wiring.entries}
+    <BtwSideChat
+      manager={wiring.manager}
       width={width}
       height={height}
-      onDismiss={wiring.onDismiss}
-      onRemoveEntry={wiring.onRemoveEntry}
-      onSubmitQuestion={wiring.onSubmitQuestion}
+      onClear={wiring.onClear}
     />
   );
 }

@@ -36,29 +36,52 @@ export function shouldIncludeMissionSession(
  * Builds the authoritative local mission listing by merging persisted mission
  * artifacts with orchestrator-tagged session summaries. Artifact-only missions
  * remain visible for legacy sessions, while a known non-mission tag state
- * suppresses stale artifacts after a session exits mission mode.
+ * suppresses stale artifacts after a session exits mission mode. A mission
+ * whose session the caller filtered out (archived, another organization)
+ * stays hidden with it rather than being listed as artifact-only.
  */
-export function listLocalMissionSessionsPage({
+export async function listLocalMissionSessionsPage({
   missionsDir,
   sessionsById,
+  emptySessionsById,
+  hiddenSessionIds,
   readMissionMetadata,
   missionStateFilter,
+  includeSession,
   endBefore,
   limit,
 }: {
   missionsDir: string;
   sessionsById: ReadonlyMap<string, SessionIndexEntry>;
+  /**
+   * Sessions with no messages yet. One is listed only when it has a mission
+   * folder, which then carries the session's archive state and tags.
+   */
+  emptySessionsById: ReadonlyMap<string, SessionIndexEntry>;
+  /** Sessions that exist on disk but that the caller filtered out. */
+  hiddenSessionIds: ReadonlySet<string>;
   readMissionMetadata: (
     sessionId: string
   ) => FactoryMissionArtifactMetadata | undefined;
   missionStateFilter: ReadonlySet<FactoryMissionArtifactMetadata['state']>;
+  /** The request's filters other than the mission ones. */
+  includeSession: (session: SessionIndexEntry) => Promise<boolean>;
   endBefore?: number;
   limit: number;
-}): LocalMissionSessionsPage {
+}): Promise<LocalMissionSessionsPage> {
+  const artifactSessionIds = listMissionArtifactSessionIds(missionsDir).filter(
+    (sessionId) => !hiddenSessionIds.has(sessionId)
+  );
   const missionEntries: MissionSessionIndexEntry[] = mergeLocalMissionEntries({
-    artifactSessionIds: listMissionArtifactSessionIds(missionsDir),
+    artifactSessionIds,
     readMissionMetadata,
-    sessions: Array.from(sessionsById.values()).map((session) => ({
+    sessions: [
+      ...sessionsById.values(),
+      ...artifactSessionIds.flatMap((sessionId) => {
+        const session = emptySessionsById.get(sessionId);
+        return session ? [session] : [];
+      }),
+    ].map((session) => ({
       ...session,
       role:
         session.tags !== undefined
@@ -82,23 +105,20 @@ export function listLocalMissionSessionsPage({
       ? sortedEntries
       : sortedEntries.filter((entry) => entry.mtime < endBefore * 1000);
 
-  const boundaryEntry = paginatedEntries[limit - 1];
-  let pageSize = Math.min(limit, paginatedEntries.length);
-  if (boundaryEntry) {
-    const boundarySecond = Math.floor(boundaryEntry.mtime / 1000);
-    for (let index = pageSize; index < paginatedEntries.length; index++) {
-      const entry = paginatedEntries[index];
-      if (entry === undefined) break;
-      if (Math.floor(entry.mtime / 1000) !== boundarySecond) break;
-      pageSize += 1;
+  // The page runs through every entry in the second of its last one, plus
+  // one more so the caller can detect another page.
+  const entries: MissionSessionIndexEntry[] = [];
+  let boundarySecond: number | undefined;
+  for (const entry of paginatedEntries) {
+    if (!(await includeSession(entry))) continue;
+    entries.push(entry);
+    const second = Math.floor(entry.mtime / 1000);
+    if (boundarySecond !== undefined && second !== boundarySecond) {
+      return { entries, pageSize: entries.length - 1 };
     }
+    if (entries.length === limit) boundarySecond = second;
   }
-
-  return {
-    // Include one extra entry so the caller can detect another page.
-    entries: paginatedEntries.slice(0, pageSize + 1),
-    pageSize,
-  };
+  return { entries, pageSize: entries.length };
 }
 
 /**

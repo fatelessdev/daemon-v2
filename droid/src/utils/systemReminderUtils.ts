@@ -10,11 +10,14 @@ import {
   MessageVisibility,
   type FactoryDroidMessage,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { isStandaloneSystemReminderText } from '@factory/utils/session';
+import {
+  isStandaloneSystemReminderText,
+  SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
+} from '@factory/utils/session';
 
-import { SYSTEM_REMINDER_MESSAGE_ID_PREFIX } from '@/constants/constants';
-import { IdeContextState } from '@/hooks/types';
+import { IdeContextState, type IdeFileInfo } from '@/hooks/types';
 import { getFileTimestampTracker } from '@/services/FileTimestampTracker';
+import { OpenFileReminderSource } from '@/utils/enums';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 import type {
   AnnouncedSetSentinels,
@@ -30,6 +33,32 @@ import type { WorktreeSessionInfo } from '@factory/runtime/git';
  */
 export function wrapInSystemReminder(text: string): string {
   return `${SYSTEM_REMINDER_START}${text}${SYSTEM_REMINDER_END}`;
+}
+
+/**
+ * The last notice among `history`'s messages whose id starts with `prefix`,
+ * and the key it told. A notice id is the prefix, its state's key, a colon
+ * and a unique suffix; the key may itself contain colons. With `isKey`, an
+ * id without a suffix or whose key it rejects is skipped, so a malformed
+ * later id doesn't hide an earlier notice.
+ */
+export function findLatestNotice<T extends { id: string }>(
+  history: readonly T[],
+  prefix: string,
+  isKey?: (key: string) => boolean
+): { key: string; message: T } | undefined {
+  for (let index = history.length - 1; index >= 0; index--) {
+    const message = history[index];
+    if (!message?.id.startsWith(prefix)) continue;
+    const rest = message.id.slice(prefix.length);
+    const colon = rest.lastIndexOf(':');
+    const key = rest.slice(0, colon);
+    if (!isKey) return { key, message };
+    if (colon >= 0 && colon < rest.length - 1 && isKey(key)) {
+      return { key, message };
+    }
+  }
+  return undefined;
 }
 
 /**
@@ -161,11 +190,11 @@ export function planAnnouncedSetReminder({
 }
 
 /**
- * Whether a message is a surface the CLI ever authors system reminders on
- * (user-role context messages; system role included defensively). Every
- * reminder fold, prune, dedupe, and collapse scan restricts itself to these:
- * assistant/tool text byte-shaped like a reminder is model output and must
- * not pose as, suppress, or delete a real one.
+ * Whether a message has a role the CLI ever authors system reminders on
+ * (user, plus system defensively). Role only: a visible user message that
+ * quotes a reminder passes too. Assistant/tool text byte-shaped like a
+ * reminder is model output and never passes. To act on a reminder or to
+ * recognize one as the CLI's own, use {@link isTrustedReminderMessage}.
  */
 export function isReminderScopedMessage(
   message: Pick<FactoryDroidMessage, 'role'>
@@ -176,11 +205,14 @@ export function isReminderScopedMessage(
 }
 
 /**
- * Whether the CLI authored this message as a reminder carrier: an LLM-only
+ * Whether this message's metadata marks it as a reminder row: an LLM-only
  * user/system row, or a system row persisted under
- * {@link SYSTEM_REMINDER_MESSAGE_ID_PREFIX}. Scans that act on a reminder's
- * text (rewrite, dedupe, collapse) restrict themselves to these: a visible
- * user message can quote a reminder byte for byte and must stay verbatim.
+ * {@link SYSTEM_REMINDER_MESSAGE_ID_PREFIX}. This is metadata, not
+ * provenance: a client can add an LLM-only user message too. Use it for any
+ * scan that removes, rewrites, re-sends, dedupes or collapses reminder text,
+ * or that reads a reminder as announced state: a visible user message can
+ * quote a reminder byte for byte, and it must stay verbatim and never count
+ * as announced.
  */
 export function isTrustedReminderMessage(
   message: Pick<FactoryDroidMessage, 'id' | 'role' | 'visibility'>
@@ -194,26 +226,35 @@ export function isTrustedReminderMessage(
 }
 
 /**
- * Every text block in `messages` matched by `matches`, in transcript order.
- * Only user/system messages are considered ({@link isReminderScopedMessage}):
- * model/tool text must not pose as announced reminder state. Used by
- * planners that fold announced state across all retained blocks.
+ * Every text block in `messages` matched by `matches`, in transcript order,
+ * with the id of the row that holds it, from rows whose metadata marks them
+ * as reminders ({@link isTrustedReminderMessage}): a visible prompt that
+ * quotes a reminder, or model or tool text shaped like one, is not announced
+ * state.
  */
+export function reminderBlocksMatching(
+  messages: readonly FactoryDroidMessage[],
+  matches: (text: string) => boolean
+): Array<{ text: string; messageId: string }> {
+  const blocks: Array<{ text: string; messageId: string }> = [];
+  for (const message of messages) {
+    if (!isTrustedReminderMessage(message)) continue;
+    if (!Array.isArray(message.content)) continue;
+    for (const block of message.content) {
+      if (block.type === MessageContentBlockType.Text && matches(block.text)) {
+        blocks.push({ text: block.text, messageId: message.id });
+      }
+    }
+  }
+  return blocks;
+}
+
+/** The texts of {@link reminderBlocksMatching}. */
 export function reminderTextsMatching(
   messages: readonly FactoryDroidMessage[],
   matches: (text: string) => boolean
 ): string[] {
-  const texts: string[] = [];
-  for (const message of messages) {
-    if (!isReminderScopedMessage(message)) continue;
-    if (!Array.isArray(message.content)) continue;
-    for (const block of message.content) {
-      if (block.type === MessageContentBlockType.Text && matches(block.text)) {
-        texts.push(block.text);
-      }
-    }
-  }
-  return texts;
+  return reminderBlocksMatching(messages, matches).map(({ text }) => text);
 }
 
 /**
@@ -261,7 +302,9 @@ export function isCurrentDateReminderText(text: string): boolean {
     text.startsWith(`${SYSTEM_REMINDER_START}Current date: `) ||
     // Legacy format, kept so sessions resumed across the format change
     // still classify their pre-upgrade block as volatile.
-    text.includes('IMPORTANT - Current date for web search relevance:')
+    text.startsWith(
+      `${SYSTEM_REMINDER_START}IMPORTANT - Current date for web search relevance:`
+    )
   );
 }
 
@@ -269,6 +312,7 @@ export function isCurrentDateReminderForDate(
   text: string,
   date = new Date()
 ): boolean {
+  if (!isCurrentDateReminderText(text)) return false;
   const localDate = getLocalDateString(date);
   // Recognize both the current `Current date:` format and the legacy
   // `Today's date is ...` format (which used a UTC date string). A session
@@ -287,23 +331,49 @@ export function isCurrentDateReminderForDate(
 }
 
 /**
- * Formats IDE context information into a system reminder message
- * @param activeFile - The currently active file in the IDE
- * @param selection - Optional selection information for the active file
- * @returns Formatted system reminder message, or empty string if no active file
+ * A path as reminder text. A line break in it, including U+2028 and U+2029,
+ * would start text that reads as part of the reminder, so a path holding a
+ * control character is shown as a JSON string (JSON.stringify leaves DEL, C1
+ * controls, U+2028 and U+2029 raw). A plain path that starts with a quote is
+ * quoted too, so no two paths render alike, and ordinary Windows paths keep
+ * single backslashes. Reminder tags in it are the caller's to escape.
+ */
+export function formatReminderPath(path: string): string {
+  return /^"|[\p{Cc}\u2028\u2029]/u.test(path)
+    ? JSON.stringify(path).replace(
+        /[\p{Cc}\u2028\u2029]/gu,
+        (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, '0')}`
+      )
+    : path;
+}
+
+const OPEN_FILE_SOURCE_LABEL: Record<OpenFileReminderSource, string> = {
+  [OpenFileReminderSource.Ide]: 'the IDE',
+  [OpenFileReminderSource.App]: 'the Factory app',
+};
+
+/**
+ * Formats the file the user has open (in an IDE or the Factory app) into the
+ * body of an open-file system reminder.
+ * @param activeFile - The file the user has open
+ * @param selection - Optional selection in that file (IDE only)
+ * @param source - Where the file is open
+ * @returns Reminder body, or empty string if no active file
  *
- * The path and selection are IDE-supplied bytes and the caller wraps the
+ * The path and selection are client-supplied bytes and the caller wraps the
  * returned body in reminder tags, so a literal delimiter inside them would
  * open or close that reminder early. Escaping runs after truncation so the
  * character budget still measures the raw selection.
  */
 export function formatIdeContextMessage(
-  activeFile: IdeContextState['activeFile'],
-  selection?: IdeContextState['activeFileSelection']
+  activeFile: Pick<IdeFileInfo, 'path'> | null,
+  selection?: IdeContextState['activeFileSelection'],
+  source: OpenFileReminderSource = OpenFileReminderSource.Ide
 ): string {
   if (!activeFile) return '';
 
-  let message = `The user opened the file ${activeFile.path} in the IDE.`;
+  // Embedded tags are escaped with the rest of the body below.
+  let message = `The user opened the file ${formatReminderPath(activeFile.path)} in ${OPEN_FILE_SOURCE_LABEL[source]}.`;
 
   // Add selection context if available
   if (selection && selection.selectedText) {
@@ -331,37 +401,85 @@ export function formatIdeContextMessage(
 }
 
 /**
- * Shape-only match for an IDE opened-file reminder block, whatever file or
- * selection it carries. This remains for histories persisted before IDE
- * reminders moved from context messages onto their associated user turns, so
- * cache-pin re-derivation can classify the legacy block without exact bytes.
+ * Shape-only match for an open-file reminder block, whatever file, source
+ * (IDE or Factory app) or selection it carries. Used to find the latest
+ * announced open file, and by cache-pin re-derivation to classify legacy
+ * blocks persisted in context messages before these reminders moved out of
+ * them.
  */
 export function isIdeContextReminderText(text: string): boolean {
   return text.startsWith(`${SYSTEM_REMINDER_START}\nThe user opened the file `);
 }
 
+type FileChangeReminder = { text: string; accessSeq: number };
+
+/** Whether `text` is a whole open-file reminder, tags included. */
+export function isOpenFileReminderText(text: string): boolean {
+  return isIdeContextReminderText(text) && isStandaloneSystemReminder(text);
+}
+
+const HOOK_STOP_REMINDER_OPENING = `${SYSTEM_REMINDER_START}A hook ended the previous turn: `;
+
+/** The reminder telling the model that a hook ended its turn, and why. */
+export function formatHookStopReminder(reason: string): string {
+  return `${HOOK_STOP_REMINDER_OPENING}${reason}${SYSTEM_REMINDER_END}`;
+}
+
+/** The stop reason a whole {@link formatHookStopReminder} text carries. */
+export function hookStopReminderReason(text: string): string | undefined {
+  return text.startsWith(HOOK_STOP_REMINDER_OPENING) &&
+    isStandaloneSystemReminder(text)
+    ? text.slice(HOOK_STOP_REMINDER_OPENING.length, -SYSTEM_REMINDER_END.length)
+    : undefined;
+}
+
 /**
- * Generates a system reminder for files that have been changed externally
- * @returns Formatted system reminder about external file changes, or empty string if no changes
+ * The open-file reminder a CLI-authored reminder row carries, or null.
+ * Requiring the trusted row keeps reminder-shaped text the user typed or
+ * quoted from counting as an announcement.
  */
-export async function formatFileChangeReminder(): Promise<string> {
+export function getOpenFileReminderRowText(
+  message: Pick<FactoryDroidMessage, 'id' | 'role' | 'visibility' | 'content'>
+): string | null {
+  if (!isTrustedReminderMessage(message) || !Array.isArray(message.content)) {
+    return null;
+  }
+  const [block] = message.content;
+  return message.content.length === 1 &&
+    block?.type === MessageContentBlockType.Text &&
+    isOpenFileReminderText(block.text)
+    ? block.text
+    : null;
+}
+
+/**
+ * Plans the reminder for files changed externally since their last tracked
+ * access, or undefined if none did. It names paths only, so one text can
+ * report a later change; `accessSeq`, the newest of those accesses, tells
+ * repeats apart.
+ */
+export async function planFileChangeReminder(): Promise<
+  FileChangeReminder | undefined
+> {
   const tracker = getFileTimestampTracker();
   const changedFiles = await tracker.getRecentlyChangedFiles();
 
   if (changedFiles.length === 0) {
-    return '';
+    return undefined;
   }
 
-  if (changedFiles.length === 1) {
-    return escapeUserMessageSystemTags(
-      `IMPORTANT: The file ${changedFiles[0]} has been modified externally since you last accessed it. It's strongly advised to use the Read tool to review the latest version before making any edits.`
-    );
-  }
-
-  const fileList = changedFiles.map((f) => `  - ${f}`).join('\n');
-  return escapeUserMessageSystemTags(
-    `IMPORTANT: The following files have been modified externally since you last accessed them:\n${fileList}\nIt's strongly advised to use the Read tool to review the latest versions before making any edits.`
-  );
+  const text =
+    changedFiles.length === 1
+      ? `IMPORTANT: The file ${changedFiles[0]} has been modified externally since you last accessed it. It's strongly advised to use the Read tool to review the latest version before making any edits.`
+      : `IMPORTANT: The following files have been modified externally since you last accessed them:\n${changedFiles.map((f) => `  - ${f}`).join('\n')}\nIt's strongly advised to use the Read tool to review the latest versions before making any edits.`;
+  return {
+    text: escapeUserMessageSystemTags(text),
+    accessSeq: Math.max(
+      ...changedFiles.map(
+        (file) => tracker.getTrackedTimestamp(file)?.accessSeq ?? 0
+      )
+    ),
+  };
 }
 
 /**
@@ -400,6 +518,15 @@ export function formatSecretRedactionReminder(): string {
     'Do not infer or rewrite redacted content.',
     'To preserve a redaction when editing this content, copy the `*` run verbatim into `old_str` — edit tools match against the redacted view and write the original bytes to disk.',
   ].join(' ');
+}
+
+/**
+ * Body of the model-only reminder Edit attaches beside its result
+ * (`llmReminders`) when it applied an edit to a file whose modification time
+ * changed after it was last read.
+ */
+export function formatEditChangedSinceReadReminder(): string {
+  return "This file's modification time changed after you last read it, so its contents may differ from that Read. old_str still matched exactly once in the current contents, so the edit was applied there. Read the file again before an edit that depends on its other contents.";
 }
 
 /**

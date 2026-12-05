@@ -1,5 +1,6 @@
 /**
- * Hook for managing bash mode in the chat interface
+ * Hook for running bash mode commands in the chat interface. Whether the
+ * composer is in bash mode is a field of its draft.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react';
@@ -13,6 +14,7 @@ import {
   UseBashModeResult,
 } from '@/hooks/types';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { sourceSessionEnv } from '@/services/sessionEnv';
 import { getSessionService } from '@/services/SessionService';
 import { getTerminalService } from '@/services/TerminalService';
 import {
@@ -34,7 +36,6 @@ const BASH_FAILURE_EXIT_CODE = 1;
  */
 export function useBashMode(): UseBashModeResult {
   const [bashMode, setBashMode] = useState<BashModeState>({
-    isActive: false,
     isExecuting: false,
   });
   const activeTerminalIdRef = useRef<string | null>(null);
@@ -51,18 +52,6 @@ export function useBashMode(): UseBashModeResult {
     },
     []
   );
-
-  const activateBashMode = useCallback(() => {
-    updateBashMode((prev) => ({ ...prev, isActive: true }));
-  }, [updateBashMode]);
-
-  const deactivateBashMode = useCallback(() => {
-    updateBashMode((prev) => ({ ...prev, isActive: false }));
-  }, [updateBashMode]);
-
-  const toggleBashMode = useCallback(() => {
-    updateBashMode((prev) => ({ ...prev, isActive: !prev.isActive }));
-  }, [updateBashMode]);
 
   const cancelBashCommand = useCallback(async (): Promise<void> => {
     const terminalId = activeTerminalIdRef.current;
@@ -138,14 +127,18 @@ export function useBashMode(): UseBashModeResult {
       let keepOutputFile = false;
 
       try {
+        const sessionService = getSessionService();
         const cwd =
-          getSessionService().getCurrentSessionCwd() ??
-          getAgentWorkingDirectory();
+          sessionService.getCurrentSessionCwd() ?? getAgentWorkingDirectory();
+        const agentSessionId =
+          sessionService.getCurrentSessionId() ?? undefined;
+        // A `!` command is a shell command of the session, like Execute,
+        // though it is given no variables of its own.
         const createdTerminal = await terminalService.create({
-          command: trimmedCommand,
+          command: sourceSessionEnv(trimmedCommand, agentSessionId, []),
+          commandAsWritten: trimmedCommand,
           cwd,
-          agentSessionId:
-            getSessionService().getCurrentSessionId() ?? undefined,
+          agentSessionId,
         });
         terminalId = createdTerminal.terminalId;
         activeTerminalIdRef.current = terminalId;
@@ -253,9 +246,6 @@ export function useBashMode(): UseBashModeResult {
 
   return {
     bashMode,
-    activateBashMode,
-    deactivateBashMode,
-    toggleBashMode,
     cancelBashCommand,
     executeBashCommand,
   };

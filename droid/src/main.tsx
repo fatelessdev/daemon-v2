@@ -7,8 +7,10 @@ import {
   type RenderOptions,
 } from 'ink';
 
+import { TuiDisplay } from '@factory/common/cli';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { DroidMode } from '@factory/common/shared';
+import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException, logInfo, logWarn, Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import { StartupPhase } from '@factory/logging/tracing/startup';
@@ -19,6 +21,7 @@ import {
   primeSlashCommandCatalogFromDisk,
 } from '@/commands/commandCatalog';
 import { isCliHostedActionAvailable } from '@/commands/deploymentAvailability';
+import { TuiDisplayFallback } from '@/commands/enums';
 import type { AppStartup } from '@/components/types';
 import {
   KeypressProvider,
@@ -26,6 +29,7 @@ import {
 } from '@/contexts/KeypressProvider';
 import type { TuiMainOptions } from '@/entrypoints/tui/types';
 import { getEnv, getRuntimeAuthConfig } from '@/environment';
+import { isTuiFullscreenAvailable } from '@/feature-flags/service';
 import {
   getCliProfilerService,
   shouldEnableCliProfilerFromEnv,
@@ -34,13 +38,26 @@ import { ProfilerMode } from '@/profiling/enums';
 import { ProfiledRegion } from '@/profiling/ProfiledRegion';
 import { startReactDevToolsIfEnabled } from '@/profiling/reactDevtools';
 import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToSettingsAndFlags,
+} from '@/services/SettingsService';
 import {
   setAwaitingInputSoundPlayer,
   setCompletionSoundPlayer,
 } from '@/services/soundCallbacks';
+import { TuiDisplayLimit, TuiDisplaySource } from '@/telemetry/enums';
+import {
+  recordTuiDisplayExit,
+  recordTuiDisplayLimit,
+  recordTuiDisplayStartup,
+} from '@/telemetry/tuiDisplayMetrics';
 import { getThemeEngine } from '@/theme/ThemeEngine';
-import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
+import { isBrowserVscode } from '@/utils/clipboard';
+import {
+  CliTelemetryClient,
+  setToolOutputDisplayTag,
+} from '@/utils/cliTelemetryClient';
 import {
   ClientMode,
   ExitStage,
@@ -111,6 +128,7 @@ export async function main({
   originalCwd,
   initialFolderTrustRequired,
   showSessionPickerOnStartup,
+  tuiDisplay,
   terminalNudgeTextReady,
   startup,
 }: TuiMainOptions) {
@@ -123,19 +141,6 @@ export async function main({
   // Set Sentry tag and telemetry to indicate the droid mode
   CliTelemetryClient.getInstance().setDroidMode(DroidMode.TerminalUI);
   CliTelemetryClient.getInstance().setClientMode(ClientMode.TUI);
-
-  // The TUI ends sessions from this client process (/new, /quit, logout),
-  // where no AgentLoop is constructed to register this listener.
-  void Promise.all([
-    import('@/services/SessionService'),
-    import('@/services/LocalSignalsService'),
-  ])
-    .then(([{ getSessionService }, { dispatchLocalSignalsSessionEnd }]) => {
-      getSessionService().addSessionEndListener(dispatchLocalSignalsSessionEnd);
-    })
-    .catch((error: unknown) => {
-      logException(error, '[Main] Failed to register session-end listener');
-    });
 
   const profiler = getCliProfilerService();
   profiler.registerInkCacheStatsProvider({
@@ -178,6 +183,9 @@ export async function main({
   }
 
   const idleRssTimer = setTimeout(() => {
+    // By now remote flags and every settings level have loaded.
+    settingsService.recordToolOutputDisplayState();
+    settingsService.logRoutedModelVisibilityState();
     Metrics.addToCounter(
       Metric.CLI_STARTUP_IDLE_RSS_MB,
       getAgentProcessHost().memoryUsage().rss / 1024 / 1024,
@@ -288,13 +296,59 @@ export async function main({
     featureFlagEnabled: getFlag(FactoryFeatureFlags.CliIncrementalRendering),
   });
 
+  // A flag commit can change the mode without a settings change.
+  const tagToolOutputDisplay = () =>
+    setToolOutputDisplayTag(settingsService.getToolOutputDisplay());
+  tagToolOutputDisplay();
+  subscribeToSettingsAndFlags(tagToolOutputDisplay);
+
+  const fullscreenAvailable = isTuiFullscreenAvailable();
+  // Loaded with App, which imports it, after the cold graphs above.
+  const { resolveTuiDisplay } = await import('@/commands/tui');
+  // A refused fullscreen leaves the saved setting as it is.
+  const resolved = resolveTuiDisplay(
+    fullscreenAvailable
+      ? (tuiDisplay ?? settingsService.getTuiDisplay())
+      : TuiDisplay.Scrollback
+  );
+  const initialTuiDisplay = resolved.display;
+  let fullscreenFallback = resolved.fallback;
+  if (!fullscreenAvailable && tuiDisplay === TuiDisplay.Fullscreen) {
+    fullscreenFallback = TuiDisplayFallback.Unavailable;
+  }
+  if (fullscreenAvailable) {
+    recordTuiDisplayStartup(
+      initialTuiDisplay,
+      tuiDisplay
+        ? TuiDisplaySource.Flag
+        : settingsService.hasUserTuiDisplay()
+          ? SettingsLevel.User
+          : SettingsLevel.BuiltIn
+    );
+    // After the launch display, so the limit carries its tag.
+    if (fullscreenFallback === TuiDisplayFallback.NoMouse) {
+      recordTuiDisplayLimit(TuiDisplayLimit.NoMouse);
+    }
+    if (initialTuiDisplay === TuiDisplay.Fullscreen && isBrowserVscode()) {
+      recordTuiDisplayLimit(TuiDisplayLimit.BrowserVscode);
+    }
+    // A hook, since an exit owner can start shutdown before Ink unmounts.
+    getShutdownCoordinator().registerHook('tui-display-time', async () => {
+      recordTuiDisplayExit();
+    });
+  }
+
   recordStartupBoundary('discovery_complete');
 
   // `render_called` also projects the total pre-render startup latency metric.
   recordStartupMilestone('render_called');
   const appStartup: AppStartup =
     startup.kind === 'early-shell'
-      ? { kind: 'early-shell', handoff: startup.shell.handoff }
+      ? {
+          kind: 'early-shell',
+          handoff: startup.shell.handoff,
+          appFrameVisible: startup.shell.appFrameVisible,
+        }
       : { kind: 'standard', initialPrompt };
   const renderOptions: RenderOptions = {
     concurrent: earlyShell !== undefined,
@@ -334,6 +388,8 @@ export async function main({
               originalCwd={originalCwd}
               daemonStartupFailed={false}
               incrementalRenderingEnabled={incrementalRendering.enabled}
+              initialTuiDisplay={initialTuiDisplay}
+              fullscreenFallback={fullscreenFallback}
               initialFolderTrustRequired={initialFolderTrustRequired}
               showSessionPickerOnStartup={showSessionPickerOnStartup}
             />
@@ -348,6 +404,21 @@ export async function main({
     }
   );
   beginStartupPhaseUntilInputMounted(StartupPhase.ReactMount);
+
+  let exitNoticeShown = false;
+  const showExitNotice = () => {
+    if (exitNoticeShown) return;
+    exitNoticeShown = true;
+    displayResumeCommandIfNeeded();
+  };
+  // Runs before every handed-off terminal restore. A signal or the exit
+  // deadline skips the quit path below, so Ink stops drawing here; its own
+  // unmount at process exit would paint a frame on the restored main screen.
+  getShutdownCoordinator().useUiExit(() => {
+    if (exitNoticeShown || isProcessHandoffInProgress()) return;
+    app.unmount();
+    showExitNotice();
+  });
 
   let disconnectCleanup: (() => void) | null = null;
   let forceExitTimer: ReturnType<typeof setTimeout> | null = null;
@@ -457,7 +528,7 @@ export async function main({
   // input quarantine above stops owning them.
 
   // Display resume message after Ink has stopped rendering
-  displayResumeCommandIfNeeded();
+  showExitNotice();
   shutdownCoordinator.endExitPhase(ShutdownPhase.TuiTeardown);
 
   // Exit process after flushing logs

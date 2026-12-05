@@ -1,12 +1,12 @@
 import { logWarnOnce } from '@factory/logging';
 
+import { isProcessAlive } from '../../file-lock/src';
 import {
   DELIBERATE_BUSY_TIMEOUT_MS,
   REFRESH_LEASE_KEY,
   REFRESH_LEASE_MS,
 } from './constants';
 import { bestEffort } from './driver';
-import { isProcessAlive } from '../../auth/src';
 
 import type { RefreshLease, SqlRow, SqliteDriver } from './types';
 
@@ -14,7 +14,7 @@ import type { RefreshLease, SqlRow, SqliteDriver } from './types';
  * The refresh lease: one refresh at a time per index file.
  *
  * Held in the database itself, as a `meta` row, rather than through the
- * repository's file lock (`acquireFileLock` in `@factory/runtime/auth`), for
+ * repository's file lock (`acquireFileLock` in `@factory/runtime/file-lock`), for
  * reasons that follow from what is being locked. The lease travels with the
  * file: when the file is quarantined the lease goes with it and the fresh
  * file starts unclaimed, where a lock file beside the database would outlive

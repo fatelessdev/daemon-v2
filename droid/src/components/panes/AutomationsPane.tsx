@@ -28,6 +28,8 @@ export function AutomationsPane({
     <AutomationsModal
       width={width}
       automations={wiring.automations}
+      sessionTimers={wiring.scheduledTasks}
+      onTimersChanged={wiring.onLoopChanged}
       isLoading={wiring.automationsLoading}
       paneHeight={height}
       onCancel={wiring.onAutomationsCancel}

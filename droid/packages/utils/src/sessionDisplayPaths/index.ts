@@ -2,9 +2,9 @@ import { SessionProjectKind } from '@factory/common/sessionV2';
 import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
 import { WorktreeLifecycle } from '@factory/droid-sdk-core/protocol/droid';
 
-import type { ProjectIdentitySession, SessionProjectIdentity } from './types';
+import { getShortestUniquePathSuffixes } from '../paths';
 
-export type { SessionProjectIdentity } from './types';
+import type { ProjectIdentitySession, SessionProjectIdentity } from './types';
 
 export function normalizeSessionPath(
   path: string | undefined
@@ -23,6 +23,29 @@ export function getSessionPathBasename(
   return normalized.split(/[\\/]/).pop() || normalized;
 }
 
+/**
+ * Shortest trailing run of segments that tells each path apart from the rest
+ * of the list: the basename alone, with parent directories added only where
+ * another path ends the same way (`web`, `api/client`, `admin/client`).
+ * A label in `reservedLabels` is already taken by an item that is not a path
+ * (such as a renamed project), so a path that would read the same widens too.
+ */
+export function getShortestUniquePathLabels(
+  paths: readonly string[],
+  { reservedLabels }: { reservedLabels?: ReadonlySet<string> } = {}
+): Map<string, string> {
+  return getShortestUniquePathSuffixes(paths, {
+    getSegments: (path) =>
+      (normalizeSessionPath(path) ?? path).split(/[\\/]/).filter(Boolean),
+    getSeparator: (path) => {
+      const normalized = normalizeSessionPath(path) ?? path;
+      return normalized.includes('\\') && !normalized.includes('/')
+        ? '\\'
+        : '/';
+    },
+    reservedLabels,
+  });
+}
 function getPathDisplayName(path: string | undefined): string {
   return getSessionPathBasename(path) ?? 'project';
 }

@@ -1,12 +1,17 @@
 import { z } from 'zod';
 
-import { FILE_TRANSFER_URL_EXPIRY_SECONDS } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  DAEMON_DISK_RECLAIM_TIMEOUT_MS,
+  DAEMON_TEST_CUSTOM_MODEL_DEFAULT_TIMEOUT_MS,
+  DaemonWaitForConfigPullRequestSchema,
+  DaemonWaitForConfigPullResultSchema,
+  FILE_TRANSFER_URL_EXPIRY_SECONDS,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   DaemonConnectionMethod,
   DaemonDroidMethod,
   DaemonManagementMethod,
   DaemonSettingsMethod,
-  DaemonSoftwareFactoryMethod,
   DaemonTerminalMethod,
   DaemonAuthenticateRequestSchema,
   DaemonAuthenticateResultSchema,
@@ -18,8 +23,13 @@ import {
   DaemonLoadSessionResultSchema,
   DaemonAddUserMessageRequestSchema,
   DaemonAddUserMessageResultSchema,
+  type DaemonAdmitSessionEventRequestParams,
+  DaemonAdmitSessionEventRequestSchema,
+  DaemonAdmitSessionEventResultSchema,
   DaemonResolveQueuedUserMessageRequestSchema,
   DaemonResolveQueuedUserMessageResultSchema,
+  DaemonAnswerElicitationRequestSchema,
+  DaemonAnswerElicitationResultSchema,
   DaemonInterruptSessionRequestSchema,
   DaemonInterruptSessionResultSchema,
   DaemonCloseSessionRequestSchema,
@@ -34,6 +44,10 @@ import {
   DaemonListModelsResultSchema,
   DaemonGetSessionMessagesRequestSchema,
   DaemonGetSessionMessagesResultSchema,
+  DaemonGetMessageBlocksRequestSchema,
+  DaemonGetMessageBlocksResultSchema,
+  DAEMON_AUTHENTICATE_PIPELINE_METHODS,
+  DEFLATE_RAW_ENCODING,
   DaemonGetSessionTurnOutcomeRequestSchema,
   DaemonGetSessionTurnOutcomeResultSchema,
   DaemonUpdateSessionSettingsRequestSchema,
@@ -43,6 +57,7 @@ import {
   DaemonGetDefaultSettingsRequestSchema,
   DaemonConfigItemsRequestSchema,
   type DaemonConfigItemsRequestParams,
+  type DaemonMessageReactionRequestParams,
   DaemonConfigItemsResultSchema,
   DaemonGetDefaultSettingsResultSchema,
   DaemonUpdateSessionDefaultsRequestSchema,
@@ -71,6 +86,8 @@ import {
   DaemonUpsertCustomModelResultSchema,
   DaemonDeleteCustomModelRequestSchema,
   DaemonDeleteCustomModelResultSchema,
+  DaemonTestCustomModelRequestSchema,
+  DaemonTestCustomModelResultSchema,
   DaemonValidateWorkingDirectoryRequestSchema,
   DaemonValidateWorkingDirectoryResultSchema,
   DaemonCheckFolderTrustRequestSchema,
@@ -112,6 +129,8 @@ import {
   DaemonListFilesResultSchema,
   DaemonSearchFilesRequestSchema,
   DaemonSearchFilesResultSchema,
+  DaemonResolveFileLinksRequestSchema,
+  DaemonResolveFileLinksResultSchema,
   DaemonSearchSessionsRequestSchema,
   DaemonSearchSessionsResultSchema,
   DaemonCancelSearchSessionsRequestSchema,
@@ -158,9 +177,21 @@ import {
   DaemonCompactSessionResultSchema,
   DaemonForkSessionRequestSchema,
   DaemonForkSessionResultSchema,
+  DaemonCheckSessionCopyRequestSchema,
+  DaemonCheckSessionCopyResultSchema,
+  DaemonSendSessionRequestSchema,
+  DaemonSendSessionResultSchema,
+  DaemonImportSessionRequestSchema,
+  DaemonImportSessionResultSchema,
+  SESSION_CODE_SETUP_TIMEOUT_MS,
   DaemonGetContextBreakdownRequestSchema,
   DaemonGetContextBreakdownResultSchema,
+  DaemonGetContextStatsRequestSchema,
+  DaemonListToolsRequestSchema,
   DaemonKillBackgroundProcessRequestSchema,
+  DaemonClearAttentionRequestRequestSchema,
+  DaemonAddMessageReactionRequestSchema,
+  DaemonRemoveMessageReactionRequestSchema,
   DaemonWarmupCacheRequestSchema,
   DaemonListAutomationsRequestSchema,
   DaemonListAutomationsResultSchema,
@@ -196,34 +227,20 @@ import {
   DaemonApplyAutomationConfigResultSchema,
   DaemonUpdateAutomationRequestSchema,
   DaemonUpdateAutomationResultSchema,
-  DaemonSfListWorkstreamsRequestSchema,
-  DaemonSfListWorkstreamsResultSchema,
-  DaemonSfGetWorkstreamRequestSchema,
-  DaemonSfGetWorkstreamResultSchema,
-  DaemonSfCreateWorkstreamRequestSchema,
-  DaemonSfCreateWorkstreamResultSchema,
-  DaemonSfUpdateWorkstreamRequestSchema,
-  DaemonSfUpdateWorkstreamResultSchema,
-  DaemonSfDeleteWorkstreamRequestSchema,
-  DaemonSfDeleteWorkstreamResultSchema,
-  DaemonSfPublishWorkstreamContentRequestSchema,
-  DaemonSfPublishWorkstreamContentResultSchema,
-  DaemonSfHydrateWorkstreamContentRequestSchema,
-  DaemonSfHydrateWorkstreamContentResultSchema,
-  DaemonSfListSignalsRequestSchema,
-  DaemonSfListSignalsResultSchema,
-  DaemonSfListChangesRequestSchema,
-  DaemonSfListChangesResultSchema,
-  DaemonSfListActivitiesRequestSchema,
-  DaemonSfListActivitiesResultSchema,
-  DaemonSfResolveActivityReviewRequestSchema,
-  DaemonSfResolveActivityReviewResultSchema,
-  DaemonSfListEventsRequestSchema,
-  DaemonSfListEventsResultSchema,
-  DaemonSfMarkEventsReadRequestSchema,
-  DaemonSfMarkEventsReadResultSchema,
-  DaemonSfMarkEventsUnreadRequestSchema,
-  DaemonSfMarkEventsUnreadResultSchema,
+  DaemonAutomationMemoryListRequestSchema,
+  DaemonAutomationMemoryListResultSchema,
+  DaemonAutomationMemoryReadRequestSchema,
+  DaemonAutomationMemoryReadResultSchema,
+  DaemonAutomationMemoryEditRequestSchema,
+  DaemonAutomationMemoryEditResultSchema,
+  DaemonAutomationRunOutcomeSetRequestSchema,
+  DaemonAutomationRunOutcomeSetResultSchema,
+  DaemonAutomationSkillsListRequestSchema,
+  DaemonAutomationSkillsListResultSchema,
+  DaemonAutomationFileReadRequestSchema,
+  DaemonAutomationFileReadResultSchema,
+  DaemonAutomationFileEditRequestSchema,
+  DaemonAutomationFileEditResultSchema,
   DaemonListCronsRequestSchema,
   DaemonListCronsResultSchema,
   DaemonCreateCronRequestSchema,
@@ -232,13 +249,31 @@ import {
   DaemonUpdateCronResultSchema,
   DaemonDeleteCronRequestSchema,
   DaemonDeleteCronResultSchema,
+  type DaemonCreateSessionGoalRequestParams,
+  DaemonCreateSessionGoalRequestSchema,
+  DaemonCreateSessionGoalResultSchema,
+  type DaemonCancelSessionGoalRequestParams,
+  DaemonCancelSessionGoalRequestSchema,
+  DaemonCancelSessionGoalResultSchema,
   DaemonTriggerUpdateRequestSchema,
   DaemonTriggerUpdateResultSchema,
   DaemonInstallSshKeyRequestSchema,
   DaemonInstallSshKeyResultSchema,
+  DaemonDiskPressureRequestSchema,
+  DaemonDiskPressureResultSchema,
+  DaemonReclaimDiskRequestSchema,
+  DaemonReclaimDiskResultSchema,
+  DaemonReverifySharedSessionRequestSchema,
+  DaemonReverifySharedSessionResultSchema,
+  DaemonListListeningPortsRequestSchema,
+  DaemonListListeningPortsResultSchema,
   DaemonListGitBranchesRequestSchema,
   DaemonGetFolderStarterSignalsRequestSchema,
   DaemonGetFolderStarterSignalsResultSchema,
+  DaemonGetMissionAgentRosterRequestSchema,
+  DaemonGetMissionAgentRosterResultSchema,
+  DaemonRecordMissionAgentTitleRequestSchema,
+  DaemonRecordMissionAgentTitleResultSchema,
   DaemonGetCheckoutMetadataRequestSchema,
   DaemonGetCheckoutMetadataResultSchema,
   DaemonListGitBranchesResultSchema,
@@ -271,9 +306,21 @@ import {
   type DaemonGetWorkspaceFileContentRequestParams,
   DaemonGetWorkspaceFileContentRequestSchema,
   DaemonGetWorkspaceFileContentResultSchema,
+  type DaemonGetTranscriptMediaRequestParams,
+  DaemonGetTranscriptMediaRequestSchema,
+  DaemonGetTranscriptMediaResultSchema,
   type DaemonWriteWorkspaceFileContentRequestParams,
   DaemonWriteWorkspaceFileContentRequestSchema,
   DaemonWriteWorkspaceFileContentResultSchema,
+  type DaemonListSharedFolderRequestParams,
+  DaemonListSharedFolderRequestSchema,
+  DaemonListSharedFolderResultSchema,
+  type DaemonWriteSharedFolderFileRequestParams,
+  DaemonWriteSharedFolderFileRequestSchema,
+  DaemonWriteSharedFolderFileResultSchema,
+  type DaemonDeleteSharedFolderEntryRequestParams,
+  DaemonDeleteSharedFolderEntryRequestSchema,
+  DaemonDeleteSharedFolderEntryResultSchema,
   type DaemonGetGitDiffFileContentsRequestParams,
   DaemonGetGitDiffFileContentsRequestSchema,
   DaemonGetGitDiffFileContentsResultSchema,
@@ -312,51 +359,77 @@ import {
   DaemonCleanupWorktreeResultSchema,
   DaemonInspectWorktreeDeletionRequestSchema,
   DaemonInspectWorktreeDeletionResultSchema,
+  DaemonListToolsResultSchema,
+  type DaemonInitializeSessionRequestParams,
+  type DaemonListToolsResult,
+  type DaemonInitializeSessionResult,
+  type DaemonLoadSessionResult,
+  type DaemonReportSessionPresenceNotificationParams,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   FACTORY_PROTOCOL_VERSION,
+  GetContextStatsResultSchema,
   LEGACY_FACTORY_API_VERSION,
   JSONRPC_VERSION,
   KillBackgroundProcessResultSchema,
+  ListToolsResultWithSchemasSchema,
+  MessageReactionResultSchema,
+  ClearAttentionRequestResultSchema,
   RefreshConnectorToolCatalogResultSchema,
   SessionNotificationType,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
-  encodeLegacySandboxEnvironmentTarget,
+  MISSION_MACHINE_SIZE_EDIT_UNSUPPORTED_MESSAGE,
+  MISSION_MACHINE_SIZES_START_UNSUPPORTED_MESSAGE,
+  missionMachinesEditSetsSizes,
+  sessionTagsCarryMachineSizes,
+  sessionTagsUpdateCarriesMachineSizes,
+  sessionTagsUpdateForPeer,
+  unsupportedMissionMachinesEdit,
+} from '@factory/droid-sdk-core/protocol/session';
+import {
   isProtocolVersionAtLeast,
   JsonRpcErrorCode,
+  WebSocketCloseCode,
 } from '@factory/droid-sdk-core/protocol/shared';
+import { encodeLegacyStartupLoadOptions } from '@factory/droid-sdk-core/protocol/shared/schemas';
 
 import {
+  MCP_OAUTH_SKIP_CONSENT_PROMPT_PROTOCOL_VERSION,
   SEARCH_SESSIONS_CANCEL_PROTOCOL_VERSION,
   SESSION_REQUEST_TIMEOUT,
+  SESSION_SEND_REQUEST_TIMEOUT,
 } from './constants';
-import {
-  type Attributes,
-  ClientUiSurface,
-  FactoryDaemonTransport,
-  logInfo,
-  logWarn,
-  OtelTracing,
-  SpanAttribute,
-  SpanName,
-} from './deps';
+import { logInfo, logWarn, OtelTracing } from './deps';
+import { SpanAttribute, SpanName } from './enums';
 import {
   DaemonMethodUnsupportedError,
   JsonRpcRequestError,
   MetaError,
   RequestTimeoutError,
+  WorkstreamMachineSizesUnsupportedError,
 } from './errors';
-import { RequestEngine, type DaemonClientRequest } from './RequestEngine';
+import { RequestEngine } from './RequestEngine';
+import { SharedSessionMethodRefusalDataSchema } from './schemas';
+import { ClientUiSurface, FactoryDaemonTransport } from './telemetry-values';
 import { DaemonClientTransportKind } from './transports/enums';
 
 import type { DaemonClientTransport } from './transports/types';
 import type {
+  AnswerAttribution,
+  Attributes,
   BuildDaemonRequestOptions,
   DaemonClientConfig,
+  DaemonClientRequest,
   DaemonConfigurationControls,
+  DaemonUpdateSessionSettingsParams,
+  DispatchAdmission,
+  IDaemonClient,
+  WatchedPendingRequestSnapshot,
 } from './types';
 import type {
+  ClientRequestAttribution,
+  CommandAck,
   JsonRpcError,
   JsonRpcMessage,
 } from '@factory/droid-sdk-core/protocol/shared';
@@ -364,8 +437,10 @@ import type {
 const DEFAULT_REQUEST_TIMEOUT = 30000;
 const COMPACTION_REQUEST_TIMEOUT = 240000;
 // The daemon answers a dispatch only once the run's session is initialized,
-// and it gives that initialization 180s (cold worker starts on a busy host
-// run 60-120s); the default timeout would give up on runs that then start.
+// or, for an automation that delivers into an existing session, once that
+// delivery settles. It gives a session's initialization 180s (cold worker
+// starts on a busy host run 60-120s); the default timeout would give up on
+// runs that then start.
 const AUTOMATION_DISPATCH_REQUEST_TIMEOUT = 240000;
 // A first message that asks for a pull from origin is answered only after the
 // pull. This must outlast the daemon's fetch and update deadlines
@@ -375,11 +450,16 @@ const ORIGIN_PULL_REQUEST_TIMEOUT = 120000;
 // A worktree deletion is answered once its teardown finishes: the setup
 // profile's cleanup script (bounded by the daemon's CLEANUP_SCRIPT_TIMEOUT_MS),
 // then a wait behind the daemon's other removals (WORKTREE_REMOVAL_MAX_CONCURRENT
-// at a time), then the removal itself. Timing out first reports a failure for
-// a deletion the daemon then completes; a daemon that goes away still fails
-// the request on disconnect.
+// at a time), then the removal itself. The daemon also holds the answer for
+// the checkout's files to be deleted, but only while the request is younger
+// than its WORKTREE_DELETION_ANSWER_WAIT_MS, far inside this limit. Timing out
+// first reports a failure for a deletion the daemon then completes; a daemon
+// that goes away still fails the request on disconnect.
 const WORKTREE_CLEANUP_REQUEST_TIMEOUT = 900000;
 const FILE_TRANSFER_REQUEST_TIMEOUT = FILE_TRANSFER_URL_EXPIRY_SECONDS * 1000;
+// A 15 MB shared folder file can take a while to cross a slow relay link.
+const SHARED_FOLDER_TRANSFER_REQUEST_TIMEOUT = 120000;
+const CUSTOM_MODEL_TEST_RESPONSE_MARGIN_MS = 15000;
 
 /** The parts of a daemon's request-validation `error.data` this client reads. */
 const RequestValidationErrorDataSchema = z.object({
@@ -390,6 +470,14 @@ const RequestValidationErrorDataSchema = z.object({
     })
   ),
 });
+
+/**
+ * A tool catalog whose entries are not read yet, so the ones this client
+ * cannot read can be counted.
+ */
+const UnreadToolCatalogSchema = z
+  .object({ tools: z.array(z.unknown()) })
+  .passthrough();
 
 function getStringAttribute(value: Attributes[string]): string | undefined {
   return typeof value === 'string' ? value : undefined;
@@ -406,13 +494,96 @@ function supportsPendingSessionReady(
   );
 }
 
+const connectionChangeListeners = new WeakMap<
+  object,
+  Set<(currentConnectionId: string | null) => void>
+>();
+
+interface InternalSendOptions {
+  excludeFromStallWatch?: boolean;
+  signal?: AbortSignal;
+}
+
+type DaemonClientProbeRequest =
+  | { kind: 'relay_status'; timeoutMs: number; signal?: AbortSignal }
+  | { kind: 'list_opened_sessions'; timeoutMs: number; signal?: AbortSignal }
+  | {
+      kind: 'session_messages';
+      sessionId: string;
+      timeoutMs: number;
+      signal?: AbortSignal;
+    };
+
+let getDaemonClientEngine!: (
+  client: IDaemonClient
+) => RequestEngine | undefined;
+
+let dispatchDaemonClientProbe!: (
+  client: IDaemonClient,
+  probe: DaemonClientProbeRequest
+) => Promise<unknown>;
+
 export class DaemonClient {
+  static {
+    getDaemonClientEngine = (client) =>
+      client instanceof DaemonClient ? client.engine : undefined;
+    dispatchDaemonClientProbe = (client, probe) => {
+      const internal: InternalSendOptions = {
+        excludeFromStallWatch: true,
+        signal: probe.signal,
+      };
+      switch (probe.kind) {
+        case 'relay_status':
+          return client instanceof DaemonClient
+            ? client.sendRelayStatus({ timeout: probe.timeoutMs }, internal)
+            : client.getRelayStatus({ timeout: probe.timeoutMs });
+        case 'list_opened_sessions':
+          return client instanceof DaemonClient
+            ? client.sendListOpenedSessions(
+                {},
+                { timeout: probe.timeoutMs },
+                internal
+              )
+            : client.listOpenedSessions({}, { timeout: probe.timeoutMs });
+        case 'session_messages':
+          return client instanceof DaemonClient
+            ? client.sendSessionMessages(
+                { sessionId: probe.sessionId, limit: 1, display: true },
+                { timeout: probe.timeoutMs, skipBeforeRequest: true },
+                internal
+              )
+            : client.getSessionMessages(
+                { sessionId: probe.sessionId, limit: 1, display: true },
+                { timeout: probe.timeoutMs, skipBeforeRequest: true }
+              );
+        default: {
+          const exhaustive: never = probe;
+          throw new MetaError('Unexpected daemon probe', { probe: exhaustive });
+        }
+      }
+    };
+  }
+
   private configurationLifetime = new AbortController();
 
   private readonly invalidateConfigurationControls = () => {
     this.configurationLifetime.abort();
     this.configurationLifetime = new AbortController();
   };
+
+  private readonly handleTransportOpen = () => {
+    this.authenticatedMachineSizes = false;
+    this.invalidateConfigurationControls();
+    this.notifyConnectionChange(this.getConnectionId());
+  };
+
+  private readonly handleTransportClose = () => {
+    this.authenticatedMachineSizes = false;
+    this.invalidateConfigurationControls();
+  };
+
+  /** The current connection's authenticate result reported machine size support. */
+  private authenticatedMachineSizes = false;
 
   private transport: DaemonClientTransport;
 
@@ -424,16 +595,22 @@ export class DaemonClient {
   /** factory.* attributes describing the daemon this client talks to. */
   private readonly machineTraceAttributes: Attributes;
 
-  // Auth queue: non-auth requests wait for this to resolve
+  // Requests outside the authenticate pipeline wait for authentication.
   private authPromise: Promise<void> | null = null;
 
-  private authResolve: (() => void) | null = null;
+  private readonly remoteFlow: boolean;
+
+  private readonly foldedRequests: Array<{
+    request: DaemonClientRequest;
+    live: () => boolean;
+    markDispatched: () => void;
+    resolve: (sent: boolean) => void;
+    reject: (error: unknown) => void;
+  }> = [];
 
   /**
-   * Settles once no connection setup is in progress. A relay drops frames
-   * that arrive during its own handshake, and a daemon rejects any sent
-   * before `daemon.authenticate`, so a request racing the setup would be lost
-   * to its timeout or refused outright.
+   * Holds ordinary requests until setup finishes. Eligible remote reads
+   * instead join the authenticate pipeline.
    */
   private connectionSetup: Promise<void> | null = null;
 
@@ -443,6 +620,8 @@ export class DaemonClient {
 
   /** Client surface from config, used in auth metadata (not span attributes). */
   private readonly clientSurface: ClientUiSurface | undefined;
+
+  private readonly getRequestAttribution: DaemonClientConfig['getRequestAttribution'];
 
   /**
    * Async hook invoked from sendRequest before any JSON-RPC request whose
@@ -455,9 +634,11 @@ export class DaemonClient {
 
   constructor(config: DaemonClientConfig) {
     this.transport = config.transport;
-    this.transport.on('open', this.invalidateConfigurationControls);
-    this.transport.on('close', this.invalidateConfigurationControls);
+    this.remoteFlow = config.machineType !== MachineType.Local;
+    this.transport.on('open', this.handleTransportOpen);
+    this.transport.on('close', this.handleTransportClose);
     this.clientSurface = config.clientSurface;
+    this.getRequestAttribution = config.getRequestAttribution;
     this.machineTraceAttributes = DaemonClient.buildMachineTraceAttributes(
       config,
       this.transport
@@ -468,12 +649,9 @@ export class DaemonClient {
       transport: this.transport,
       requestTimeout: this.requestTimeout,
       machineTraceAttributes: this.machineTraceAttributes,
-      // The session-load guard, the connection-setup hold, and the auth queue
-      // are product policy, not request plumbing. Order matters: guard first,
-      // then setup hold, then auth gate. The skip option applies only to the
-      // guard — nothing jumps the setup hold or the auth queue. Returns
-      // undefined when no gate applies, so the send stays in the caller's
-      // microtask.
+      getRequestAttribution: config.getRequestAttribution,
+      admitRequest: config.admitRequest,
+      mapResponseError: config.mapResponseError,
       beforeSend: (request, { sessionId, skipBeforeRequest, timeoutMs }) => {
         const gatesAuth =
           request.method !== DaemonConnectionMethod.AUTHENTICATE;
@@ -496,15 +674,9 @@ export class DaemonClient {
           if (!gatesAuth) {
             return;
           }
-          // Read each gate after the previous wait resolves, not before it: a
-          // setup or authenticate() that starts meanwhile must still hold this
-          // request. Capturing them eagerly would let the frame reach a relay
-          // mid-handshake or a daemon that rejects unauthenticated requests.
           await this.waitForConnectionSetup(request, timeoutMs);
           const authGate = this.authPromise;
-          if (authGate) {
-            await authGate;
-          }
+          if (authGate) await authGate;
         })();
       },
     });
@@ -533,6 +705,7 @@ export class DaemonClient {
     };
     if (config.machineType === MachineType.Computer) {
       attrs[SpanAttribute.FACTORY_MACHINE_PROVIDER] = config.providerType;
+      attrs[SpanAttribute.FACTORY_COMPUTER_PROVIDER] = config.providerType;
     }
     return attrs;
   }
@@ -544,7 +717,30 @@ export class DaemonClient {
   }
 
   /**
-   * Hold every request except `daemon.authenticate` until `setup` settles.
+   * Dials the relay ahead of {@link connect} while the computer wakes, for
+   * `connect(url)` to adopt. A no-op for transports without a relay hop.
+   */
+  preconnect(url: string): void {
+    this.transport.preconnect?.(url);
+  }
+
+  /** Drops a {@link preconnect} dial that {@link connect} has not adopted. */
+  cancelPreconnect(): void {
+    this.transport.cancelPreconnect?.();
+  }
+
+  /** Updates the plaintext selection reason reported on subsequent relay dials. */
+  setPlaintextTransportReason(
+    reason: Parameters<
+      NonNullable<DaemonClientTransport['setPlaintextTransportReason']>
+    >[0]
+  ): void {
+    this.transport.setPlaintextTransportReason?.(reason);
+  }
+
+  /**
+   * Hold requests until `setup` settles, except authentication and remote
+   * reads folded into its pipeline.
    * The owner wraps the whole connect-then-authenticate sequence in it, since
    * the transport reports connected as soon as its socket opens, before any
    * relay handshake or daemon authentication has finished. Held requests are
@@ -563,9 +759,14 @@ export class DaemonClient {
     this.connectionSetupDepth += 1;
     try {
       await setup();
+    } catch (error) {
+      for (const entry of this.foldedRequests.splice(0)) entry.reject(error);
+      throw error;
     } finally {
       this.connectionSetupDepth -= 1;
       if (this.connectionSetupDepth === 0) {
+        // Folded after authenticate took its pipeline: nothing else sends it.
+        for (const entry of this.foldedRequests.splice(0)) entry.resolve(false);
         const release = this.releaseConnectionSetup;
         this.connectionSetup = null;
         this.releaseConnectionSetup = null;
@@ -580,7 +781,7 @@ export class DaemonClient {
    * and some of those steps have no deadline of their own.
    */
   private async waitForConnectionSetup(
-    request: DaemonClientRequest,
+    request: Pick<DaemonClientRequest, 'method' | 'id'>,
     timeoutMs: number
   ): Promise<void> {
     if (!this.connectionSetup) {
@@ -603,7 +804,25 @@ export class DaemonClient {
 
   disconnect(): void {
     this.invalidateConfigurationControls();
-    this.transport.disconnect();
+    this.notifyConnectionChange(null);
+    this.engine.disconnect();
+  }
+
+  /**
+   * Aborts the active transport connection locally so a half-open socket runs
+   * the normal close path synchronously without waiting on a close handshake.
+   */
+  abortConnection(
+    code: number = WebSocketCloseCode.ABNORMAL_CLOSURE,
+    reason = ''
+  ): void {
+    this.invalidateConfigurationControls();
+    this.notifyConnectionChange(null);
+    this.engine.abort(code, reason);
+  }
+
+  getTransportKind(): DaemonClientTransportKind {
+    return this.transport.getTransportKind();
   }
 
   isConnected(): boolean {
@@ -719,29 +938,69 @@ export class DaemonClient {
     return OtelTracing.trace(
       SpanName.WEB_DAEMON_AUTHENTICATE,
       async () => {
-        // Set up auth promise that other requests will await
-        this.authPromise = new Promise((resolve) => {
-          this.authResolve = resolve;
+        const {
+          acceptEncodings: _acceptEncodings,
+          pipeline: _pipeline,
+          ...credentials
+        } = params;
+        const batch = this.foldedRequests.splice(0);
+        this.authenticatedMachineSizes = false;
+        // Promise.withResolvers needs lib es2024; droid-sdk-ext's DTS build targets es2022.
+        let releaseGate!: () => void;
+        const gatePromise = new Promise<void>((resolve) => {
+          releaseGate = resolve;
         });
-
-        const request = DaemonClient.buildDaemonRequest({
-          method: DaemonConnectionMethod.AUTHENTICATE,
-          id: DaemonClient.generateRequestId(),
-          params,
-        });
-        const validated = DaemonAuthenticateRequestSchema.parse(request);
+        this.authPromise = gatePromise;
         try {
+          const request = DaemonClient.buildDaemonRequest({
+            method: DaemonConnectionMethod.AUTHENTICATE,
+            id: DaemonClient.generateRequestId(),
+            params: {
+              ...credentials,
+              ...(this.getRequestAttribution !== undefined && {
+                stampsRequestAttribution: true,
+              }),
+              ...(this.remoteFlow
+                ? { acceptEncodings: [DEFLATE_RAW_ENCODING] }
+                : {}),
+              ...(batch.length > 0 && {
+                pipeline: batch.map((entry) => entry.request),
+              }),
+            },
+          });
+          const validated = DaemonAuthenticateRequestSchema.parse(request);
           const result = await this.sendRequest(
             validated,
-            DaemonAuthenticateResultSchema
+            DaemonAuthenticateResultSchema,
+            undefined,
+            {
+              onDispatch: () => {
+                // Prune the validated pipeline at the auth frame's actual send.
+                const live = validated.params.pipeline?.filter((_, index) => {
+                  const entry = batch[index]!;
+                  if (entry.live()) {
+                    entry.markDispatched();
+                    return true;
+                  }
+                  entry.resolve(false);
+                  return false;
+                });
+                if (live?.length) validated.params.pipeline = live;
+                else delete validated.params.pipeline;
+              },
+            }
           );
-          this.authResolve?.();
+          this.authenticatedMachineSizes =
+            result.supportsWorkstreamMachineSizes === true;
+          for (const entry of batch) entry.resolve(result.pipelined === true);
           return result;
+        } catch (error) {
+          for (const entry of batch) entry.reject(error);
+          throw error;
         } finally {
-          // Always settle the auth gate so queued non-auth requests fail
-          // fast instead of deadlocking when authenticate rejects.
-          this.authResolve?.();
-          this.authPromise = null;
+          // Held requests proceed either way; the daemon rejects them if unauthenticated.
+          releaseGate();
+          if (this.authPromise === gatePromise) this.authPromise = null;
         }
       },
       {
@@ -770,45 +1029,179 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonLogoutResultSchema);
   }
 
+  private requireMcpOAuthSkipConsentPromptSupport(
+    oauthConfigs: ReadonlyArray<
+      false | { skipOfflineAccessConsentPrompt?: boolean } | undefined
+    >
+  ): void {
+    if (
+      !oauthConfigs.some(
+        (oauth) => oauth && oauth.skipOfflineAccessConsentPrompt === true
+      ) ||
+      isProtocolVersionAtLeast(
+        this.peerProtocolVersion,
+        MCP_OAUTH_SKIP_CONSENT_PROMPT_PROTOCOL_VERSION
+      )
+    ) {
+      return;
+    }
+    throw new MetaError(
+      `MCP OAuth skipOfflineAccessConsentPrompt requires daemon protocol ${MCP_OAUTH_SKIP_CONSENT_PROMPT_PROTOCOL_VERSION} or newer. Update the Droid daemon; an older daemon would still force prompt=consent.`,
+      {
+        minimumFactoryProtocolVersion:
+          MCP_OAUTH_SKIP_CONSENT_PROMPT_PROTOCOL_VERSION,
+        peerFactoryProtocolVersion: this.peerProtocolVersion,
+      }
+    );
+  }
+
+  private requireMcpServersOAuthSupport(
+    mcpServers: DaemonInitializeSessionRequestParams['mcpServers']
+  ): void {
+    this.requireMcpOAuthSkipConsentPromptSupport(
+      (mcpServers ?? []).map((server) =>
+        'oauth' in server ? server.oauth : undefined
+      )
+    );
+  }
+
   // Session methods
   initializeSession(
-    params: z.infer<typeof DaemonInitializeSessionRequestSchema>['params'],
-    options?: { timeout?: number }
+    params: DaemonInitializeSessionRequestParams,
+    options?: {
+      timeout?: number;
+      onResponse?: (result: DaemonInitializeSessionResult) => void;
+    }
   ) {
+    this.requireMcpServersOAuthSupport(params.mcpServers);
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.INITIALIZE_SESSION,
       id: DaemonClient.generateRequestId(),
       params,
     });
     const validated = DaemonInitializeSessionRequestSchema.parse(request);
-    return this.sendRequest(
-      validated,
-      DaemonInitializeSessionResultSchema,
-      options?.timeout ?? SESSION_REQUEST_TIMEOUT
+    const timeout = options?.timeout ?? SESSION_REQUEST_TIMEOUT;
+    return this.sessionWriteForPeer({
+      request: validated,
+      timeout,
+      sessionId: params.sessionId,
+      prepare: () => ({
+        sizesRefusal: sessionTagsCarryMachineSizes(validated.params.tags)
+          ? MISSION_MACHINE_SIZES_START_UNSUPPORTED_MESSAGE
+          : undefined,
+        send: (sizesAdmission) =>
+          this.sendRequest(
+            {
+              ...validated,
+              // LEGACY_STARTUP_LOAD_WIRE(SBX-1785): preserve the gate for older daemon request readers.
+              params: encodeLegacyStartupLoadOptions(validated.params),
+            },
+            DaemonInitializeSessionResultSchema,
+            timeout,
+            { ...options, beforeDispatch: sizesAdmission }
+          ),
+      }),
+    });
+  }
+
+  /**
+   * Whether this connection's daemon applies workstream machine computer
+   * sizes. A trusted IPC or in-process connection never authenticates, and
+   * its daemon is this same build, so it always does.
+   */
+  get supportsWorkstreamMachineSizes(): boolean {
+    const kind = this.transport.getTransportKind();
+    return (
+      kind === DaemonClientTransportKind.Ipc ||
+      kind === DaemonClientTransportKind.InProcess ||
+      this.authenticatedMachineSizes
     );
+  }
+
+  /**
+   * Sends a session write once the connection's setup and authentication
+   * have finished, so `prepare` builds the frame for the authenticated peer:
+   * its protocol version decides how tags go on the wire, and its
+   * authenticate result says whether it applies computer sizes. A frame that
+   * carries sizes (`sizesRefusal` set) is refused with
+   * {@link WorkstreamMachineSizesUnsupportedError} when the daemon does not:
+   * an older daemon would acknowledge the write and drop the sizes. `send`
+   * passes `sizesAdmission` as the request's `beforeDispatch`, so the check
+   * runs again after any pre-send wait, against the connection the frame
+   * actually goes out on.
+   */
+  private sessionWriteForPeer<T>({
+    request,
+    timeout,
+    sessionId,
+    prepare,
+  }: {
+    request: Pick<DaemonClientRequest, 'method' | 'id'>;
+    timeout: number;
+    sessionId: string | undefined;
+    prepare: () => {
+      sizesRefusal: string | undefined;
+      send: (sizesAdmission: () => boolean) => Promise<T>;
+    };
+  }): Promise<T> {
+    const admit = async () => {
+      const { sizesRefusal, send } = prepare();
+      // A closed transport fails in the request engine as not connected;
+      // refusing it here would blame the daemon's version for a dropped
+      // connection. The engine asks again once connected, before sending.
+      const sizesAdmission = () => {
+        if (
+          sizesRefusal !== undefined &&
+          this.transport.isConnected() &&
+          !this.supportsWorkstreamMachineSizes
+        ) {
+          throw new WorkstreamMachineSizesUnsupportedError(sizesRefusal, {
+            sessionId,
+          });
+        }
+        return true;
+      };
+      return await send(sizesAdmission);
+    };
+    if (!this.connectionSetup && !this.authPromise) return admit();
+    return (async () => {
+      await this.waitForConnectionSetup(request, timeout);
+      const authGate = this.authPromise;
+      if (authGate) await authGate;
+      return await admit();
+    })();
   }
 
   loadSession(
     params: z.infer<typeof DaemonLoadSessionRequestSchema>['params'],
-    options?: { beforeDispatch?: () => boolean }
+    options?: DispatchAdmission & {
+      onResponse?: (result: DaemonLoadSessionResult) => void;
+    }
   ) {
+    this.requireMcpServersOAuthSupport(params.mcpServers);
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.LOAD_SESSION,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonLoadSessionRequestSchema.parse(request);
-    return this.engine.request(validated, DaemonLoadSessionResultSchema, {
-      timeoutOverride: SESSION_REQUEST_TIMEOUT,
-      ...options,
-    });
+    return this.sendRequest(
+      DaemonLoadSessionRequestSchema.parse(request),
+      DaemonLoadSessionResultSchema,
+      SESSION_REQUEST_TIMEOUT,
+      options
+    );
   }
 
   addUserMessage(
     params: z.infer<typeof DaemonAddUserMessageRequestSchema>['params'],
-    requestId?: string
+    requestId?: string,
+    options?: DispatchAdmission & {
+      timeout?: number;
+      onDispatch?: () => void;
+      onResponse?: () => void;
+    }
   ) {
-    return this.sendAddUserMessageRequest(params, requestId);
+    return this.sendAddUserMessageRequest(params, requestId, options);
   }
 
   addUserMessageWithoutSessionLoadGuard(
@@ -823,7 +1216,12 @@ export class DaemonClient {
   private sendAddUserMessageRequest(
     params: z.infer<typeof DaemonAddUserMessageRequestSchema>['params'],
     requestId?: string,
-    options?: { skipBeforeRequest?: boolean }
+    options?: DispatchAdmission & {
+      skipBeforeRequest?: boolean;
+      timeout?: number;
+      onDispatch?: () => void;
+      onResponse?: () => void;
+    }
   ) {
     const id = requestId ?? DaemonClient.generateRequestId();
     const request = DaemonClient.buildDaemonRequest({
@@ -832,6 +1230,10 @@ export class DaemonClient {
       params: { ...params, messageId: params.messageId ?? id },
     });
     const validated = DaemonAddUserMessageRequestSchema.parse(request);
+    const timeoutOverride =
+      params.pullFromOrigin === true
+        ? ORIGIN_PULL_REQUEST_TIMEOUT
+        : options?.timeout;
     return this.sendAckCompatibleRequest({
       request: validated,
       responseSchema: DaemonAddUserMessageResultSchema,
@@ -839,10 +1241,11 @@ export class DaemonClient {
         notification.type === SessionNotificationType.CREATE_MESSAGE
           ? {}
           : undefined,
+      beforeDispatch: options?.beforeDispatch,
+      onDispatch: options?.onDispatch,
       skipBeforeRequest: options?.skipBeforeRequest,
-      ...(params.pullFromOrigin === true
-        ? { timeoutOverride: ORIGIN_PULL_REQUEST_TIMEOUT }
-        : {}),
+      onResponse: options?.onResponse,
+      ...(timeoutOverride !== undefined && { timeoutOverride }),
     });
   }
 
@@ -868,8 +1271,38 @@ export class DaemonClient {
     });
   }
 
+  /**
+   * Answers a pending permission or ask-user request and learns whether the
+   * answer settled it. For a client that does not listen to the session; a
+   * listener answers with {@link sendPermissionResponse} or
+   * {@link sendAskUserResponse}. A daemon that predates the method fails with
+   * `DaemonMethodUnsupportedError`.
+   */
+  async answerElicitation(
+    params: z.infer<typeof DaemonAnswerElicitationRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.ANSWER_ELICITATION,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonAnswerElicitationRequestSchema.parse(request);
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonAnswerElicitationResultSchema
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.ANSWER_ELICITATION,
+        error
+      );
+    }
+  }
+
   interruptSession(
-    params: z.infer<typeof DaemonInterruptSessionRequestSchema>['params']
+    params: z.infer<typeof DaemonInterruptSessionRequestSchema>['params'],
+    options?: DispatchAdmission
   ) {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.INTERRUPT_SESSION,
@@ -877,7 +1310,12 @@ export class DaemonClient {
       params,
     });
     const validated = DaemonInterruptSessionRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonInterruptSessionResultSchema);
+    return this.sendRequest(
+      validated,
+      DaemonInterruptSessionResultSchema,
+      undefined,
+      options
+    );
   }
 
   closeSession(
@@ -904,9 +1342,21 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonKillWorkerSessionResultSchema);
   }
 
+  /**
+   * A daemon that predates shared-session member side chats refuses this on
+   * a member connection, raised as {@link DaemonMethodUnsupportedError}.
+   */
   listOpenedSessions(
     params?: z.infer<typeof DaemonListOpenedSessionsRequestSchema>['params'],
     options?: { timeout?: number }
+  ) {
+    return this.sendListOpenedSessions(params, options);
+  }
+
+  private async sendListOpenedSessions(
+    params?: z.infer<typeof DaemonListOpenedSessionsRequestSchema>['params'],
+    options?: { timeout?: number },
+    internal?: InternalSendOptions
   ) {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.LIST_OPENED_SESSIONS,
@@ -914,11 +1364,25 @@ export class DaemonClient {
       params: params ?? {},
     });
     const validated = DaemonListOpenedSessionsRequestSchema.parse(request);
-    return this.sendRequest(
-      validated,
-      DaemonListOpenedSessionsResultSchema,
-      options?.timeout
-    );
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonListOpenedSessionsResultSchema,
+        options?.timeout,
+        internal
+      );
+    } catch (error) {
+      // Only the member refusal maps: owners keep the raw JSON-RPC error.
+      throw DaemonClient.isSharedSessionRefusal(
+        DaemonDroidMethod.LIST_OPENED_SESSIONS,
+        error
+      )
+        ? new DaemonMethodUnsupportedError(
+            DaemonDroidMethod.LIST_OPENED_SESSIONS,
+            { cause: error }
+          )
+        : error;
+    }
   }
 
   listAvailableSessions(
@@ -956,19 +1420,44 @@ export class DaemonClient {
     params: z.infer<typeof DaemonGetSessionMessagesRequestSchema>['params'],
     options?: { skipBeforeRequest?: boolean; timeout?: number }
   ) {
+    return this.sendSessionMessages(params, options);
+  }
+
+  private sendSessionMessages(
+    params: z.infer<typeof DaemonGetSessionMessagesRequestSchema>['params'],
+    options?: { skipBeforeRequest?: boolean; timeout?: number },
+    internal?: InternalSendOptions
+  ) {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.GET_SESSION_MESSAGES,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonGetSessionMessagesRequestSchema.parse(request);
-    return this.engine.request(
-      validated,
+    return this.sendRequest(
+      DaemonGetSessionMessagesRequestSchema.parse(request),
       DaemonGetSessionMessagesResultSchema,
+      options?.timeout,
       {
         skipBeforeRequest: options?.skipBeforeRequest,
-        timeoutOverride: options?.timeout,
+        // A folded request never reaches the pre-send hook, which loads the
+        // session for this read unless the caller skips it.
+        foldable: options?.skipBeforeRequest === true,
+        ...internal,
       }
+    );
+  }
+
+  getMessageBlocks(
+    params: z.infer<typeof DaemonGetMessageBlocksRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.GET_MESSAGE_BLOCKS,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    return this.sendRequest(
+      DaemonGetMessageBlocksRequestSchema.parse(request),
+      DaemonGetMessageBlocksResultSchema
     );
   }
 
@@ -1087,27 +1576,93 @@ export class DaemonClient {
     );
   }
 
+  /**
+   * Why the connected daemon cannot apply this unsized machine edit, if it
+   * cannot: an older daemon drops the field and acknowledges the update. A
+   * sized edit is admitted by {@link sessionWriteForPeer} instead.
+   */
+  private unsupportedMissionMachinesEdit({
+    missionMachines,
+  }: DaemonUpdateSessionSettingsParams): string | undefined {
+    return missionMachines === undefined ||
+      missionMachinesEditSetsSizes(missionMachines)
+      ? undefined
+      : unsupportedMissionMachinesEdit(
+          missionMachines,
+          this.peerProtocolVersion
+        );
+  }
+
+  private static sessionSettingsSizesRefusal(
+    frame: ReturnType<
+      typeof sessionTagsUpdateForPeer<DaemonUpdateSessionSettingsParams>
+    >
+  ): string | undefined {
+    return (frame.missionMachines !== undefined &&
+      missionMachinesEditSetsSizes(frame.missionMachines)) ||
+      sessionTagsUpdateCarriesMachineSizes(frame)
+      ? MISSION_MACHINE_SIZE_EDIT_UNSUPPORTED_MESSAGE
+      : undefined;
+  }
+
   updateSessionSettings(
-    params: z.infer<typeof DaemonUpdateSessionSettingsRequestSchema>['params']
+    params: DaemonUpdateSessionSettingsParams,
+    requestId: string = DaemonClient.generateRequestId(),
+    options: { onResponse?: () => void; onError?: () => void } = {}
   ) {
     logInfo('[Daemon] updateSessionSettings called', {
       sessionId: params.sessionId,
-      sessionTags: JSON.stringify(params.tags),
-      hasInteractionMode: params.interactionMode !== undefined,
+      ...(params.missionMachines === undefined
+        ? { hasInteractionMode: params.interactionMode !== undefined }
+        : { reason: 'mission_machine_edit' }),
     });
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonDroidMethod.UPDATE_SESSION_SETTINGS,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated = DaemonUpdateSessionSettingsRequestSchema.parse(request);
-    return this.sendAckCompatibleRequest({
-      request: validated,
-      responseSchema: DaemonUpdateSessionSettingsResultSchema,
-      mapNotification: (notification) =>
-        notification.type === SessionNotificationType.SETTINGS_UPDATED
-          ? {}
-          : undefined,
+    return this.sessionWriteForPeer({
+      request: {
+        method: DaemonDroidMethod.UPDATE_SESSION_SETTINGS,
+        id: requestId,
+      },
+      timeout: this.requestTimeout,
+      sessionId: params.sessionId,
+      prepare: () => {
+        const unsupported = this.unsupportedMissionMachinesEdit(params);
+        if (unsupported !== undefined) {
+          throw new MetaError(unsupported, {
+            sessionId: params.sessionId,
+            reason: 'mission_machine_edit_unsupported',
+          });
+        }
+        const frame = sessionTagsUpdateForPeer(
+          params,
+          this.peerProtocolVersion
+        );
+        const validated = DaemonUpdateSessionSettingsRequestSchema.parse(
+          DaemonClient.buildDaemonRequest({
+            method: DaemonDroidMethod.UPDATE_SESSION_SETTINGS,
+            id: requestId,
+            params: frame,
+          })
+        );
+        return {
+          sizesRefusal: DaemonClient.sessionSettingsSizesRefusal(frame),
+          send: (sizesAdmission) =>
+            this.sendAckCompatibleRequest({
+              request: validated,
+              responseSchema: DaemonUpdateSessionSettingsResultSchema,
+              beforeDispatch: sizesAdmission,
+              // A command ACK is only a receipt; its tagged settings notification
+              // applies the change. A full response has no such notification to wait for.
+              onResponse: (result) => {
+                if (!RequestEngine.isCommandAckResult(result))
+                  options?.onResponse?.();
+              },
+              onError: options?.onError,
+              mapNotification: (notification) =>
+                notification.type === SessionNotificationType.SETTINGS_UPDATED
+                  ? {}
+                  : undefined,
+            }),
+        };
+      },
     });
   }
 
@@ -1263,6 +1818,22 @@ export class DaemonClient {
       DaemonConfigItemsResultSchema,
       { signal }
     );
+  }
+
+  /** Await startup configuration independently of the session initialization request. */
+  waitForConfigPull(timeoutMs: number, signal?: AbortSignal) {
+    const request = DaemonWaitForConfigPullRequestSchema.parse(
+      DaemonClient.buildDaemonRequest({
+        method: DaemonSettingsMethod.WAIT_FOR_CONFIG_PULL,
+        id: DaemonClient.generateRequestId(),
+        params: { timeoutMs },
+      })
+    );
+    return this.engine.request(request, DaemonWaitForConfigPullResultSchema, {
+      signal,
+      timeoutOverride: timeoutMs + 5_000,
+      timeoutCoversPreSend: true,
+    });
   }
 
   /** Explicitly publish the daemon's raw user preferences, never a client payload. */
@@ -1436,6 +2007,46 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonDeleteCustomModelResultSchema);
   }
 
+  /**
+   * Sends one minimal request for a stored custom model through the daemon's
+   * session LLM client. A provider failure resolves with `ok: false` and a
+   * reason; a rejection means the entry could not be tested at all (missing,
+   * changed since `expectedRevision`, or invalid).
+   *
+   * A daemon that predates the method raises
+   * {@link DaemonMethodUnsupportedError}: the model was not tested, which is
+   * not a failed test.
+   */
+  async testCustomModel(
+    params: z.infer<typeof DaemonTestCustomModelRequestSchema>['params']
+  ): Promise<z.infer<typeof DaemonTestCustomModelResultSchema>> {
+    const validated = DaemonTestCustomModelRequestSchema.parse(
+      DaemonClient.buildDaemonRequest({
+        method: DaemonSettingsMethod.TEST_CUSTOM_MODEL,
+        id: DaemonClient.generateRequestId(),
+        params,
+      })
+    );
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonTestCustomModelResultSchema,
+        // The daemon bounds the provider request itself; the margin leaves
+        // room for settings reads and the round trip so its answer arrives first.
+        (params.timeoutMs ?? DAEMON_TEST_CUSTOM_MODEL_DEFAULT_TIMEOUT_MS) +
+          CUSTOM_MODEL_TEST_RESPONSE_MARGIN_MS
+      );
+    } catch (error) {
+      if (DaemonClient.isUnsupportedMethodFailure(error)) {
+        throw new DaemonMethodUnsupportedError(
+          DaemonSettingsMethod.TEST_CUSTOM_MODEL,
+          { cause: error }
+        );
+      }
+      throw error;
+    }
+  }
+
   triggerUpdate() {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonManagementMethod.TRIGGER_UPDATE,
@@ -1454,6 +2065,85 @@ export class DaemonClient {
     });
     const validated = DaemonInstallSshKeyRequestSchema.parse(request);
     return this.sendRequest(validated, DaemonInstallSshKeyResultSchema);
+  }
+
+  getDiskPressure() {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonManagementMethod.DISK_PRESSURE,
+      id: DaemonClient.generateRequestId(),
+      params: {},
+    });
+    const validated = DaemonDiskPressureRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonDiskPressureResultSchema);
+  }
+
+  /**
+   * Ask only a daemon whose connection status has `supportsListeningPorts`:
+   * any other rejects the unknown method and counts the request as someone
+   * using its computer.
+   */
+  async listListeningPorts(): Promise<
+    z.infer<typeof DaemonListListeningPortsResultSchema>
+  > {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonManagementMethod.LIST_LISTENING_PORTS,
+      id: DaemonClient.generateRequestId(),
+      params: {},
+    });
+    const validated = DaemonListListeningPortsRequestSchema.parse(request);
+    return await this.sendRequest(
+      validated,
+      DaemonListListeningPortsResultSchema
+    );
+  }
+
+  reclaimDisk() {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonManagementMethod.RECLAIM_DISK,
+      id: DaemonClient.generateRequestId(),
+      params: {},
+    });
+    const validated = DaemonReclaimDiskRequestSchema.parse(request);
+    // Answered once the pass ends, so the wait is the pass's own bound; a
+    // daemon that goes away still fails the request on disconnect.
+    return this.sendRequest(
+      validated,
+      DaemonReclaimDiskResultSchema,
+      DAEMON_DISK_RECLAIM_TIMEOUT_MS
+    );
+  }
+
+  /**
+   * Asks the daemon to re-verify a shared session's member connections now,
+   * so a role change or removal applies without waiting for the daemon's own
+   * periodic check. The daemon answers only its owner. One that predates the
+   * method raises {@link DaemonMethodUnsupportedError} and applies the change
+   * on its next periodic check.
+   */
+  async reverifySharedSession(
+    sessionId: string
+  ): Promise<z.infer<typeof DaemonReverifySharedSessionResultSchema>> {
+    const validated = DaemonReverifySharedSessionRequestSchema.parse(
+      DaemonClient.buildDaemonRequest({
+        method: DaemonManagementMethod.REVERIFY_SHARED_SESSION,
+        id: DaemonClient.generateRequestId(),
+        params: { sessionId },
+      })
+    );
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonReverifySharedSessionResultSchema
+      );
+    } catch (error) {
+      if (DaemonClient.isUnsupportedMethodFailure(error)) {
+        throw new DaemonMethodUnsupportedError(
+          DaemonManagementMethod.REVERIFY_SHARED_SESSION,
+          { cause: error }
+        );
+      }
+      throw error;
+    }
   }
 
   ensureRemoteDesktop() {
@@ -1501,6 +2191,13 @@ export class DaemonClient {
   }
 
   getRelayStatus(options?: { timeout?: number }) {
+    return this.sendRelayStatus(options);
+  }
+
+  private sendRelayStatus(
+    options?: { timeout?: number },
+    internal?: InternalSendOptions
+  ) {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonRelayMethod.GET_STATUS,
       id: DaemonClient.generateRequestId(),
@@ -1510,7 +2207,8 @@ export class DaemonClient {
     return this.sendRequest(
       validated,
       DaemonRelayGetStatusResultSchema,
-      options?.timeout
+      options?.timeout,
+      internal
     );
   }
 
@@ -1561,7 +2259,11 @@ export class DaemonClient {
     return this.sendRequest(validated, CloseTerminalResultSchema);
   }
 
-  listTerminals(
+  /**
+   * A daemon that predates shared-session member terminals raises
+   * {@link DaemonMethodUnsupportedError} on a member connection.
+   */
+  async listTerminals(
     params: z.infer<typeof DaemonListTerminalsRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
@@ -1570,7 +2272,14 @@ export class DaemonClient {
       params,
     });
     const validated = DaemonListTerminalsRequestSchema.parse(request);
-    return this.sendRequest(validated, ListTerminalsResultSchema);
+    try {
+      return await this.sendRequest(validated, ListTerminalsResultSchema);
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonTerminalMethod.LIST,
+        error
+      );
+    }
   }
 
   // File methods
@@ -1594,6 +2303,32 @@ export class DaemonClient {
     });
     const validated = DaemonSearchFilesRequestSchema.parse(request);
     return this.sendRequest(validated, DaemonSearchFilesResultSchema);
+  }
+
+  /**
+   * Decide which entry each chat file link opens. A peer that predates the
+   * method raises {@link DaemonMethodUnsupportedError}.
+   */
+  async resolveFileLinks(
+    params: z.infer<typeof DaemonResolveFileLinksRequestSchema>['params']
+  ): Promise<z.infer<typeof DaemonResolveFileLinksResultSchema>> {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.RESOLVE_FILE_LINKS,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonResolveFileLinksRequestSchema.parse(request);
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonResolveFileLinksResultSchema
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.RESOLVE_FILE_LINKS,
+        error
+      );
+    }
   }
 
   /**
@@ -1657,7 +2392,7 @@ export class DaemonClient {
     } catch (error) {
       // The search's answer is discarded either way; this only saves the
       // daemon finishing it.
-      logInfo('[Daemon] Could not cancel session search', {
+      logWarn('[Daemon] Could not cancel session search', {
         cause: error,
         requestId,
       });
@@ -1750,6 +2485,7 @@ export class DaemonClient {
   addMcpServer(
     params: z.infer<typeof DaemonAddMcpServerRequestSchema>['params']
   ) {
+    this.requireMcpOAuthSkipConsentPromptSupport([params.oauth]);
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.ADD_MCP_SERVER,
       id: DaemonClient.generateRequestId(),
@@ -1849,7 +2585,8 @@ export class DaemonClient {
 
   // Session archive/unarchive methods
   archiveSession(
-    params: z.infer<typeof DaemonArchiveSessionRequestSchema>['params']
+    params: z.infer<typeof DaemonArchiveSessionRequestSchema>['params'],
+    options?: DispatchAdmission
   ) {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.ARCHIVE_SESSION,
@@ -1857,7 +2594,12 @@ export class DaemonClient {
       params,
     });
     const validated = DaemonArchiveSessionRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonArchiveSessionResultSchema);
+    return this.sendRequest(
+      validated,
+      DaemonArchiveSessionResultSchema,
+      undefined,
+      options
+    );
   }
 
   unarchiveSession(
@@ -1944,7 +2686,11 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonListAvailablePluginsResultSchema);
   }
 
-  listInstalledPlugins(
+  /**
+   * A daemon that predates shared-session plugin listing raises
+   * {@link DaemonMethodUnsupportedError} on a member connection.
+   */
+  async listInstalledPlugins(
     params: z.infer<typeof DaemonListInstalledPluginsRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
@@ -1953,7 +2699,17 @@ export class DaemonClient {
       params,
     });
     const validated = DaemonListInstalledPluginsRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonListInstalledPluginsResultSchema);
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonListInstalledPluginsResultSchema
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.LIST_INSTALLED_PLUGINS,
+        error
+      );
+    }
   }
 
   installPlugin(
@@ -2078,7 +2834,8 @@ export class DaemonClient {
   }
 
   executeRewind(
-    params: z.infer<typeof DaemonExecuteRewindRequestSchema>['params']
+    params: z.infer<typeof DaemonExecuteRewindRequestSchema>['params'],
+    options?: { timeout?: number }
   ) {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.EXECUTE_REWIND,
@@ -2086,7 +2843,11 @@ export class DaemonClient {
       params,
     });
     const validated = DaemonExecuteRewindRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonExecuteRewindResultSchema);
+    return this.sendRequest(
+      validated,
+      DaemonExecuteRewindResultSchema,
+      options?.timeout
+    );
   }
 
   compactSession(
@@ -2117,6 +2878,153 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonForkSessionResultSchema);
   }
 
+  /**
+   * A daemon that predates daemon-to-daemon session transfer raises
+   * {@link DaemonMethodUnsupportedError}. A check reads the session's
+   * repository, which runs several git commands.
+   */
+  async checkSessionCopy(
+    params: z.infer<typeof DaemonCheckSessionCopyRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.CHECK_SESSION_COPY,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonCheckSessionCopyRequestSchema.parse(request);
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonCheckSessionCopyResultSchema,
+        SESSION_SEND_REQUEST_TIMEOUT
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.CHECK_SESSION_COPY,
+        error
+      );
+    }
+  }
+
+  /**
+   * See {@link checkSessionCopy} for a daemon that predates it. A copy
+   * snapshots the session's repository first, which runs several git
+   * commands.
+   */
+  async sendSession(
+    params: z.infer<typeof DaemonSendSessionRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.SEND_SESSION,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonSendSessionRequestSchema.parse(request);
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonSendSessionResultSchema,
+        SESSION_SEND_REQUEST_TIMEOUT
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.SEND_SESSION,
+        error
+      );
+    }
+  }
+
+  /**
+   * See {@link sendSession} for a daemon that predates it. The last piece
+   * answers once the session has started, which can include putting its code
+   * in a new worktree.
+   */
+  async importSession(
+    params: z.infer<typeof DaemonImportSessionRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.IMPORT_SESSION,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonImportSessionRequestSchema.parse(request);
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonImportSessionResultSchema,
+        SESSION_REQUEST_TIMEOUT + SESSION_CODE_SETUP_TIMEOUT_MS
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.IMPORT_SESSION,
+        error
+      );
+    }
+  }
+
+  /**
+   * Asks what a session the daemon hosts holds under an event id the caller
+   * keeps across every call and, with `handOver`, hands the event to the
+   * session's worker when its transcript holds nothing under the id. `taken`
+   * and `unrecorded` are not failures: the transcript has not decided yet.
+   * The caller hands the event over until a call answers `taken` and only
+   * reads after that: a Stop drops an event the worker holds without spending
+   * its id, and a second hand-over would bring it back. A daemon that
+   * predates the method raises {@link DaemonMethodUnsupportedError}, having
+   * admitted nothing.
+   */
+  async admitSessionEvent(
+    params: DaemonAdmitSessionEventRequestParams,
+    { timeoutMs }: { timeoutMs: number }
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.ADMIT_SESSION_EVENT,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonAdmitSessionEventRequestSchema.parse(request);
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonAdmitSessionEventResultSchema,
+        timeoutMs
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.ADMIT_SESSION_EVENT,
+        error
+      );
+    }
+  }
+
+  /**
+   * Over a shared-session connection, a daemon refuses a method missing from
+   * its shared-session allowlist before looking it up, so a daemon from before
+   * a method joined that allowlist answers with that refusal, not
+   * `METHOD_NOT_FOUND`.
+   */
+  private static toUnsupportedMethodFailure(
+    method: DaemonDroidMethod | DaemonTerminalMethod,
+    error: unknown
+  ): unknown {
+    return DaemonClient.isSharedSessionRefusal(method, error) ||
+      DaemonClient.isUnsupportedMethodFailure(error)
+      ? new DaemonMethodUnsupportedError(method, { cause: error })
+      : error;
+  }
+
+  private static isSharedSessionRefusal(
+    method: string,
+    error: unknown
+  ): boolean {
+    return (
+      error instanceof JsonRpcRequestError &&
+      error.error.code === JsonRpcErrorCode.INVALID_REQUEST &&
+      SharedSessionMethodRefusalDataSchema.safeParse(error.error.data).data
+        ?.method === method
+    );
+  }
+
   warmupCache(
     _params: z.infer<typeof DaemonWarmupCacheRequestSchema>['params']
   ) {
@@ -2135,6 +3043,49 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonGetContextBreakdownResultSchema);
   }
 
+  getContextStats(
+    params: z.infer<typeof DaemonGetContextStatsRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.GET_CONTEXT_STATS,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonGetContextStatsRequestSchema.parse(request);
+    return this.sendRequest(validated, GetContextStatsResultSchema);
+  }
+
+  async listTools(
+    params: z.infer<typeof DaemonListToolsRequestSchema>['params']
+  ): Promise<DaemonListToolsResult> {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.LIST_TOOLS,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonListToolsRequestSchema.parse(request);
+    const catalog = await this.sendRequest(validated, UnreadToolCatalogSchema);
+    const result = DaemonListToolsResultSchema.parse(catalog);
+    const skippedCount = catalog.tools.length - result.tools.length;
+    if (skippedCount > 0) {
+      logWarn('[Daemon] Skipped unreadable tools', {
+        sessionId: params.sessionId,
+        skippedCount,
+      });
+    }
+    if (params.includeSchemas !== true) {
+      return result;
+    }
+    const withSchemas = ListToolsResultWithSchemasSchema.safeParse(result);
+    if (!withSchemas.success) {
+      throw new MetaError(
+        'Daemon returned tools without the requested schemas',
+        { sessionId: params.sessionId, cause: withSchemas.error }
+      );
+    }
+    return withSchemas.data;
+  }
+
   killBackgroundProcess(
     params: z.infer<typeof DaemonKillBackgroundProcessRequestSchema>['params']
   ) {
@@ -2145,6 +3096,38 @@ export class DaemonClient {
     });
     const validated = DaemonKillBackgroundProcessRequestSchema.parse(request);
     return this.sendRequest(validated, KillBackgroundProcessResultSchema);
+  }
+
+  clearAttentionRequest(
+    params: z.infer<typeof DaemonClearAttentionRequestRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.CLEAR_ATTENTION_REQUEST,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonClearAttentionRequestRequestSchema.parse(request);
+    return this.sendRequest(validated, ClearAttentionRequestResultSchema);
+  }
+
+  addMessageReaction(params: DaemonMessageReactionRequestParams) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.ADD_MESSAGE_REACTION,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonAddMessageReactionRequestSchema.parse(request);
+    return this.sendRequest(validated, MessageReactionResultSchema);
+  }
+
+  removeMessageReaction(params: DaemonMessageReactionRequestParams) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.REMOVE_MESSAGE_REACTION,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonRemoveMessageReactionRequestSchema.parse(request);
+    return this.sendRequest(validated, MessageReactionResultSchema);
   }
 
   // Worktree setup profile methods
@@ -2276,9 +3259,11 @@ export class DaemonClient {
 
   /**
    * Ask the daemon to start a run of an automation it hosts. The daemon
-   * answers only once the run's session is initialized, so the default
-   * timeout waits out its session-init budget; a caller working under a
-   * tighter deadline of its own passes `timeoutMs` to give up earlier.
+   * answers only once the run's session is initialized, or, for an
+   * automation that delivers into an existing session, once that delivery
+   * settles, so the default timeout waits out its session-init budget; a
+   * caller working under a tighter deadline of its own passes `timeoutMs` to
+   * give up earlier.
    */
   dispatchAutomationRun(
     params: z.infer<typeof DaemonDispatchAutomationRunRequestSchema>['params'],
@@ -2484,195 +3469,142 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonUpdateAutomationResultSchema);
   }
 
-  // Software Factory methods
-  sfListWorkstreams(
-    params: z.infer<typeof DaemonSfListWorkstreamsRequestSchema>['params']
+  /**
+   * List the memory files and sync-limit warnings of an automation hosted
+   * on this daemon. `automationId` is the cloud
+   * record id stamped in the automation's `memory/state.json`, never its
+   * directory slug. A directory whose listing would not fit the daemon's
+   * answer is refused as `too_large`.
+   */
+  automationMemoryList(
+    params: z.infer<typeof DaemonAutomationMemoryListRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.LIST_WORKSTREAMS,
+      method: DaemonDroidMethod.AUTOMATION_MEMORY_LIST,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonSfListWorkstreamsRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfListWorkstreamsResultSchema);
+    const validated = DaemonAutomationMemoryListRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonAutomationMemoryListResultSchema);
   }
 
-  sfGetWorkstream(
-    params: z.infer<typeof DaemonSfGetWorkstreamRequestSchema>['params']
+  /**
+   * Read one memory file of a hosted automation by its path under `memory/`,
+   * whole: a file that would not fit the daemon's answer is refused as
+   * `too_large`; no `file` when none exists at the path. Same
+   * `automationId` rule as {@link automationMemoryList}.
+   */
+  automationMemoryRead(
+    params: z.infer<typeof DaemonAutomationMemoryReadRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.GET_WORKSTREAM,
+      method: DaemonDroidMethod.AUTOMATION_MEMORY_READ,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonSfGetWorkstreamRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfGetWorkstreamResultSchema);
+    const validated = DaemonAutomationMemoryReadRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonAutomationMemoryReadResultSchema);
   }
 
-  sfCreateWorkstream(
-    params: z.infer<typeof DaemonSfCreateWorkstreamRequestSchema>['params']
+  /**
+   * Apply one edit to a memory file of a hosted automation through the
+   * daemon's locked disk store, under the store's rules (a whole-file write
+   * lands only on the sha256 it names). The caller owns version gating and
+   * the uncertain cases: a rejected request, a lost connection, or an answer
+   * the result schema cannot read leaves it unknown whether the edit landed.
+   */
+  automationMemoryEdit(
+    params: z.infer<typeof DaemonAutomationMemoryEditRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.CREATE_WORKSTREAM,
+      method: DaemonDroidMethod.AUTOMATION_MEMORY_EDIT,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonSfCreateWorkstreamRequestSchema.parse(request);
-    return this.sendRequest(
-      {
-        ...validated,
-        // LEGACY_TEMPLATE_WIRE(SBX-1533): preserve the target for older daemon request readers.
-        params: encodeLegacySandboxEnvironmentTarget(validated.params),
-      },
-      DaemonSfCreateWorkstreamResultSchema
-    );
+    const validated = DaemonAutomationMemoryEditRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonAutomationMemoryEditResultSchema);
   }
 
-  sfUpdateWorkstream(
-    params: z.infer<typeof DaemonSfUpdateWorkstreamRequestSchema>['params']
+  /**
+   * Set or clear a user's outcome override on one record of a hosted
+   * automation's `memory/runs.json`. The rewritten record is not returned;
+   * the caller keeps its own record of the run. As with
+   * {@link automationMemoryEdit}, a lost connection or an unreadable answer
+   * leaves it unknown whether the file was rewritten.
+   */
+  automationRunOutcomeSet(
+    params: z.infer<typeof DaemonAutomationRunOutcomeSetRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.UPDATE_WORKSTREAM,
+      method: DaemonDroidMethod.AUTOMATION_RUN_OUTCOME_SET,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonSfUpdateWorkstreamRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfUpdateWorkstreamResultSchema);
-  }
-
-  sfDeleteWorkstream(
-    params: z.infer<typeof DaemonSfDeleteWorkstreamRequestSchema>['params']
-  ) {
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.DELETE_WORKSTREAM,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated = DaemonSfDeleteWorkstreamRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfDeleteWorkstreamResultSchema);
-  }
-
-  sfPublishWorkstreamContent(
-    params: z.infer<
-      typeof DaemonSfPublishWorkstreamContentRequestSchema
-    >['params']
-  ) {
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.PUBLISH_WORKSTREAM_CONTENT,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated =
-      DaemonSfPublishWorkstreamContentRequestSchema.parse(request);
+    const validated = DaemonAutomationRunOutcomeSetRequestSchema.parse(request);
     return this.sendRequest(
       validated,
-      DaemonSfPublishWorkstreamContentResultSchema
+      DaemonAutomationRunOutcomeSetResultSchema
     );
   }
 
-  sfHydrateWorkstreamContent(
-    params: z.infer<
-      typeof DaemonSfHydrateWorkstreamContentRequestSchema
-    >['params']
+  /**
+   * List the skills of an automation hosted on this daemon, each text file
+   * with its sha256 and the skill with its own (the base a move or delete
+   * names), with the sync warnings; a tree whose listing would not fit the
+   * answer is refused as `too_large`. Same `automationId` rule as
+   * {@link automationMemoryList}. A daemon that predates the method answers
+   * METHOD_NOT_FOUND, which the caller reads as a daemon to update.
+   */
+  automationSkillsList(
+    params: z.infer<typeof DaemonAutomationSkillsListRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.HYDRATE_WORKSTREAM_CONTENT,
+      method: DaemonDroidMethod.AUTOMATION_SKILLS_LIST,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated =
-      DaemonSfHydrateWorkstreamContentRequestSchema.parse(request);
-    return this.sendRequest(
-      validated,
-      DaemonSfHydrateWorkstreamContentResultSchema
-    );
+    const validated = DaemonAutomationSkillsListRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonAutomationSkillsListResultSchema);
   }
 
-  sfListSignals(
-    params: z.infer<typeof DaemonSfListSignalsRequestSchema>['params']
+  /**
+   * Read one file of a hosted automation by automation-relative path
+   * (`skills/triage/SKILL.md`, `memory/notes.md`), whole, refused as
+   * {@link automationMemoryRead} refuses a file that would not fit the
+   * answer; a file of a skill directory comes with that directory's digest
+   * as its files stand. No `file` when none exists at the path. Which
+   * section a caller may reach is the caller's rule.
+   */
+  automationFileRead(
+    params: z.infer<typeof DaemonAutomationFileReadRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.LIST_SIGNALS,
+      method: DaemonDroidMethod.AUTOMATION_FILE_READ,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonSfListSignalsRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfListSignalsResultSchema);
+    const validated = DaemonAutomationFileReadRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonAutomationFileReadResultSchema);
   }
 
-  sfListChanges(
-    params: z.infer<typeof DaemonSfListChangesRequestSchema>['params']
+  /**
+   * Apply one operation to an automation-relative path of a hosted
+   * automation through the daemon's locked disk store (a file edit, or a
+   * create, move, or delete of a skill directory whole), under the store's
+   * rules: a whole-file write lands only on the sha256 it names, a move or
+   * delete of a directory only on the directory digest it names. The
+   * uncertain cases are the caller's, as for {@link automationMemoryEdit}.
+   */
+  automationFileEdit(
+    params: z.infer<typeof DaemonAutomationFileEditRequestSchema>['params']
   ) {
     const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.LIST_CHANGES,
+      method: DaemonDroidMethod.AUTOMATION_FILE_EDIT,
       id: DaemonClient.generateRequestId(),
       params,
     });
-    const validated = DaemonSfListChangesRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfListChangesResultSchema);
-  }
-
-  sfListActivities(
-    params: z.infer<typeof DaemonSfListActivitiesRequestSchema>['params']
-  ) {
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.LIST_ACTIVITIES,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated = DaemonSfListActivitiesRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfListActivitiesResultSchema);
-  }
-
-  sfResolveActivityReview(
-    params: z.infer<typeof DaemonSfResolveActivityReviewRequestSchema>['params']
-  ) {
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.RESOLVE_ACTIVITY_REVIEW,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated = DaemonSfResolveActivityReviewRequestSchema.parse(request);
-    return this.sendRequest(
-      validated,
-      DaemonSfResolveActivityReviewResultSchema
-    );
-  }
-
-  sfListEvents(
-    params: z.infer<typeof DaemonSfListEventsRequestSchema>['params']
-  ) {
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.LIST_EVENTS,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated = DaemonSfListEventsRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfListEventsResultSchema);
-  }
-
-  sfMarkEventsRead(
-    params: z.infer<typeof DaemonSfMarkEventsReadRequestSchema>['params']
-  ) {
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.MARK_EVENTS_READ,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated = DaemonSfMarkEventsReadRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfMarkEventsReadResultSchema);
-  }
-
-  sfMarkEventsUnread(
-    params: z.infer<typeof DaemonSfMarkEventsUnreadRequestSchema>['params']
-  ) {
-    const request = DaemonClient.buildDaemonRequest({
-      method: DaemonSoftwareFactoryMethod.MARK_EVENTS_UNREAD,
-      id: DaemonClient.generateRequestId(),
-      params,
-    });
-    const validated = DaemonSfMarkEventsUnreadRequestSchema.parse(request);
-    return this.sendRequest(validated, DaemonSfMarkEventsUnreadResultSchema);
+    const validated = DaemonAutomationFileEditRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonAutomationFileEditResultSchema);
   }
 
   listCrons(params: z.infer<typeof DaemonListCronsRequestSchema>['params']) {
@@ -2731,6 +3663,57 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonDeleteCronResultSchema);
   }
 
+  /**
+   * Sets the session's goal on the daemon that hosts it. A daemon that
+   * predates goals raises {@link DaemonMethodUnsupportedError}, having set
+   * nothing.
+   */
+  async createSessionGoal(params: DaemonCreateSessionGoalRequestParams) {
+    const validated = DaemonCreateSessionGoalRequestSchema.parse(
+      DaemonClient.buildDaemonRequest({
+        method: DaemonDroidMethod.CREATE_SESSION_GOAL,
+        id: DaemonClient.generateRequestId(),
+        params,
+      })
+    );
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonCreateSessionGoalResultSchema
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.CREATE_SESSION_GOAL,
+        error
+      );
+    }
+  }
+
+  /**
+   * Ends the session's goal when `goalId` names it. A daemon that predates
+   * goals raises {@link DaemonMethodUnsupportedError}, having ended nothing.
+   */
+  async cancelSessionGoal(params: DaemonCancelSessionGoalRequestParams) {
+    const validated = DaemonCancelSessionGoalRequestSchema.parse(
+      DaemonClient.buildDaemonRequest({
+        method: DaemonDroidMethod.CANCEL_SESSION_GOAL,
+        id: DaemonClient.generateRequestId(),
+        params,
+      })
+    );
+    try {
+      return await this.sendRequest(
+        validated,
+        DaemonCancelSessionGoalResultSchema
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.CANCEL_SESSION_GOAL,
+        error
+      );
+    }
+  }
+
   getGitDiff(params: z.infer<typeof DaemonGetGitDiffRequestSchema>['params']) {
     const request = DaemonClient.buildDaemonRequest({
       method: DaemonDroidMethod.GET_GIT_DIFF,
@@ -2778,6 +3761,41 @@ export class DaemonClient {
     return this.sendRequest(
       DaemonGetFolderStarterSignalsRequestSchema.parse(request),
       DaemonGetFolderStarterSignalsResultSchema
+    );
+  }
+
+  async getMissionAgentRoster(
+    params: z.infer<typeof DaemonGetMissionAgentRosterRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.GET_MISSION_AGENT_ROSTER,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    try {
+      return await this.sendRequest(
+        DaemonGetMissionAgentRosterRequestSchema.parse(request),
+        DaemonGetMissionAgentRosterResultSchema
+      );
+    } catch (error) {
+      throw DaemonClient.toUnsupportedMethodFailure(
+        DaemonDroidMethod.GET_MISSION_AGENT_ROSTER,
+        error
+      );
+    }
+  }
+
+  recordMissionAgentTitle(
+    params: z.infer<typeof DaemonRecordMissionAgentTitleRequestSchema>['params']
+  ) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.RECORD_MISSION_AGENT_TITLE,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    return this.sendRequest(
+      DaemonRecordMissionAgentTitleRequestSchema.parse(request),
+      DaemonRecordMissionAgentTitleResultSchema
     );
   }
 
@@ -2947,7 +3965,14 @@ export class DaemonClient {
     return this.sendRequest(validated, DaemonGetProxyTokenResultSchema);
   }
 
-  getWorkspaceFileContent(params: DaemonGetWorkspaceFileContentRequestParams) {
+  /**
+   * `timeout` bounds the whole call, including waits for connect and auth
+   * before the request is sent.
+   */
+  getWorkspaceFileContent(
+    params: DaemonGetWorkspaceFileContentRequestParams,
+    options?: { timeout?: number }
+  ) {
     const request = {
       type: 'request',
       jsonrpc: JSONRPC_VERSION,
@@ -2958,10 +3983,32 @@ export class DaemonClient {
       params,
     };
     const validated = DaemonGetWorkspaceFileContentRequestSchema.parse(request);
-    return this.sendRequest(
+    return this.engine.request(
       validated,
-      DaemonGetWorkspaceFileContentResultSchema
+      DaemonGetWorkspaceFileContentResultSchema,
+      {
+        timeoutOverride: options?.timeout,
+        timeoutCoversPreSend: options?.timeout !== undefined,
+      }
     );
+  }
+
+  /**
+   * An image or video an agent message in the session embeds. Refusals carry
+   * a `DaemonTranscriptMediaRefusalReason` as `data.reason`.
+   */
+  getTranscriptMedia(params: DaemonGetTranscriptMediaRequestParams) {
+    const request = {
+      type: 'request',
+      jsonrpc: JSONRPC_VERSION,
+      factoryApiVersion: LEGACY_FACTORY_API_VERSION,
+      factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
+      id: DaemonClient.generateRequestId(),
+      method: DaemonDroidMethod.GET_TRANSCRIPT_MEDIA,
+      params,
+    };
+    const validated = DaemonGetTranscriptMediaRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonGetTranscriptMediaResultSchema);
   }
 
   writeWorkspaceFileContent(
@@ -2981,6 +4028,43 @@ export class DaemonClient {
     return this.sendRequest(
       validated,
       DaemonWriteWorkspaceFileContentResultSchema
+    );
+  }
+
+  listSharedFolder(params: DaemonListSharedFolderRequestParams) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.LIST_SHARED_FOLDER,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonListSharedFolderRequestSchema.parse(request);
+    return this.sendRequest(validated, DaemonListSharedFolderResultSchema);
+  }
+
+  writeSharedFolderFile(params: DaemonWriteSharedFolderFileRequestParams) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.WRITE_SHARED_FOLDER_FILE,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonWriteSharedFolderFileRequestSchema.parse(request);
+    return this.sendRequest(
+      validated,
+      DaemonWriteSharedFolderFileResultSchema,
+      SHARED_FOLDER_TRANSFER_REQUEST_TIMEOUT
+    );
+  }
+
+  deleteSharedFolderEntry(params: DaemonDeleteSharedFolderEntryRequestParams) {
+    const request = DaemonClient.buildDaemonRequest({
+      method: DaemonDroidMethod.DELETE_SHARED_FOLDER_ENTRY,
+      id: DaemonClient.generateRequestId(),
+      params,
+    });
+    const validated = DaemonDeleteSharedFolderEntryRequestSchema.parse(request);
+    return this.sendRequest(
+      validated,
+      DaemonDeleteSharedFolderEntryResultSchema
     );
   }
 
@@ -3045,38 +4129,73 @@ export class DaemonClient {
     return this.pullUrlToCwdFile(params);
   }
 
-  // Permission response (special case - sends a response, not a request)
+  /**
+   * Tells the daemon this client's user is typing in or viewing a session, so
+   * it can tell the session's other clients. Fire and forget; a daemon that
+   * predates it ignores it.
+   */
+  reportSessionPresence(
+    params: Required<DaemonReportSessionPresenceNotificationParams>
+  ): void {
+    this.engine.sendSessionPresenceReport(params);
+  }
+
+  /** The caller this client's supplier names right now; what a buffered answer is stored with. */
+  currentRequestAttribution(): ClientRequestAttribution | undefined {
+    return this.getRequestAttribution?.();
+  }
+
+  // Answers to daemon-initiated requests send a response, not a request. An
+  // `answer` carries the caller captured when the answer was buffered;
+  // without one the engine captures the supplier now.
   sendPermissionResponse(
     requestId: string,
-    result: DaemonRequestPermissionResult
+    result: DaemonRequestPermissionResult,
+    answer?: AnswerAttribution
   ): void {
-    this.engine.sendResponse(requestId, result);
+    this.engine.sendResponse(requestId, result, answer);
   }
 
-  // Ask-user response (special case - sends a response, not a request)
-  sendAskUserResponse(requestId: string, result: DaemonAskUserResult): void {
-    this.engine.sendResponse(requestId, result);
+  sendAskUserResponse(
+    requestId: string,
+    result: DaemonAskUserResult,
+    answer?: AnswerAttribution
+  ): void {
+    this.engine.sendResponse(requestId, result, answer);
   }
 
-  // Picker response (same shape as ask-user: a response, not a request)
   sendPickOptionsResponse(
     requestId: string,
-    result: DaemonPickOptionsResult
+    result: DaemonPickOptionsResult,
+    answer?: AnswerAttribution
   ): void {
-    this.engine.sendResponse(requestId, result);
+    this.engine.sendResponse(requestId, result, answer);
   }
 
   // A picker this client cannot answer, told apart from the user's cancel
-  sendPickOptionsFailure(requestId: string, error: JsonRpcError): void {
-    this.engine.sendErrorResponse(requestId, error);
+  sendPickOptionsFailure(
+    requestId: string,
+    error: JsonRpcError,
+    answer?: AnswerAttribution
+  ): void {
+    this.engine.sendErrorResponse(requestId, error, answer);
   }
 
   // Cleanup
   destroy(): void {
     this.configurationLifetime.abort();
-    this.transport.off('open', this.invalidateConfigurationControls);
+    this.notifyConnectionChange(null);
+    this.transport.off('open', this.handleTransportOpen);
     this.transport.off('close', this.invalidateConfigurationControls);
     this.engine.destroy();
+  }
+
+  private notifyConnectionChange(currentConnectionId: string | null): void {
+    const listeners = connectionChangeListeners.get(this);
+    if (!listeners) return;
+    for (const listener of [...listeners]) {
+      listener(currentConnectionId);
+    }
   }
 
   getPendingCount(): number {
@@ -3105,9 +4224,8 @@ export class DaemonClient {
     request,
     responseSchema,
     mapNotification,
-    timeoutOverride,
-    skipBeforeRequest,
-  }: {
+    ...options
+  }: DispatchAdmission & {
     request: DaemonClientRequest;
     responseSchema: T;
     mapNotification: (
@@ -3115,20 +4233,138 @@ export class DaemonClient {
     ) => z.infer<T> | undefined;
     timeoutOverride?: number;
     skipBeforeRequest?: boolean;
+    onDispatch?: () => void;
+    onResponse?: (result: z.output<T> | CommandAck) => void;
+    onError?: () => void;
   }): Promise<z.infer<T>> {
     return this.engine.ackRequest({
       request,
       responseSchema,
       mapNotification,
-      options: { timeoutOverride, skipBeforeRequest },
+      options,
     });
   }
 
   private sendRequest<T extends z.ZodTypeAny>(
     request: DaemonClientRequest,
     responseSchema: T,
-    timeoutOverride?: number
+    timeoutOverride?: number,
+    options?: DispatchAdmission &
+      InternalSendOptions & {
+        onDispatch?: () => void;
+        onResponse?: (result: z.output<T>) => void;
+        skipBeforeRequest?: boolean;
+        foldable?: boolean;
+      }
   ): Promise<z.infer<T>> {
-    return this.engine.request(request, responseSchema, { timeoutOverride });
+    const excludeFromStallWatch = options?.excludeFromStallWatch === true;
+    const signal = options?.signal;
+    const fold =
+      !excludeFromStallWatch &&
+      this.remoteFlow &&
+      options?.foldable !== false &&
+      DAEMON_AUTHENTICATE_PIPELINE_METHODS.has(request.method) &&
+      !this.authPromise &&
+      this.connectionSetup &&
+      this.foldedRequests.length < 8;
+    return this.engine.request(request, responseSchema, {
+      timeoutOverride,
+      beforeDispatch: options?.beforeDispatch,
+      onDispatch: options?.onDispatch,
+      onResponse: options?.onResponse,
+      skipBeforeRequest: options?.skipBeforeRequest,
+      ...(excludeFromStallWatch && { excludeFromStallWatch: true }),
+      ...(signal && { signal }),
+      ...(fold
+        ? {
+            dispatch: (
+              tracedRequest: DaemonClientRequest,
+              live,
+              markDispatched
+            ) =>
+              new Promise<boolean>((resolve, reject) => {
+                this.foldedRequests.push({
+                  request: tracedRequest,
+                  live,
+                  markDispatched,
+                  resolve,
+                  reject,
+                });
+              }),
+          }
+        : {}),
+    });
   }
+}
+
+/**
+ * Package-internal: notifies when `client` intentionally tears down a
+ * connection (`disconnect` / `destroy`) or a transport `open` arrives, passing
+ * the current connection ID (`null` on teardown, the opened connection's ID on
+ * `open`). Lets an attempt bound to one connection ID ignore delayed `open`
+ * events for itself while reacting at once to teardown or replacement.
+ */
+export function onDaemonClientConnectionChange(
+  client: DaemonClient,
+  listener: (currentConnectionId: string | null) => void
+): () => void {
+  let listeners = connectionChangeListeners.get(client);
+  if (!listeners) {
+    listeners = new Set();
+    connectionChangeListeners.set(client, listeners);
+  }
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      connectionChangeListeners.delete(client);
+    }
+  };
+}
+
+/**
+ * Package-internal: returns true when `client` has at least one dispatched
+ * non-probe request or active post-ACK waiter on the current connection.
+ */
+export function hasDaemonClientWatchedPendingRequests(
+  client: IDaemonClient
+): boolean {
+  return getDaemonClientEngine(client)?.hasWatchedPendingRequests() ?? false;
+}
+
+/**
+ * Package-internal: returns the oldest dispatched non-probe application
+ * request waiting on `client`'s current connection, or undefined when idle.
+ */
+export function getDaemonClientStallWatchSnapshot(
+  client: IDaemonClient
+): WatchedPendingRequestSnapshot | undefined {
+  return getDaemonClientEngine(client)?.getStallWatchSnapshot();
+}
+
+/**
+ * Package-internal: subscribes to watched (non-probe) request dispatch and
+ * settlement transitions on `client`.
+ */
+export function onDaemonClientWatchedRequestChange(
+  client: IDaemonClient,
+  listener: () => void
+): () => void {
+  return (
+    getDaemonClientEngine(client)?.onWatchedRequestChange(listener) ??
+    (() => {})
+  );
+}
+
+/**
+ * Package-internal: dispatches a liveness probe RPC on `client` with
+ * stall-watch exclusion and optional cancellation `signal` passed explicitly
+ * (no ambient override state). Falls back to public methods for non-`DaemonClient`
+ * test implementations of {@link IDaemonClient}.
+ */
+export function sendDaemonClientProbe(
+  client: IDaemonClient,
+  probe: DaemonClientProbeRequest
+): Promise<unknown> {
+  return dispatchDaemonClientProbe(client, probe);
 }

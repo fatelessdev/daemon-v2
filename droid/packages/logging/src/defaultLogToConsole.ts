@@ -33,14 +33,39 @@ function getPinoLogger(): PinoLogger {
 
 function getLoggableRequestContext(
   store: RequestLocalContext
-): Omit<RequestLocalContext, 'requestAttribution' | 'apiKeyId'> {
-  if (store.requestAttribution === undefined && store.apiKeyId === undefined) {
+): Omit<
+  RequestLocalContext,
+  | 'requestAttribution'
+  | 'apiKeyId'
+  | 'requestSurface'
+  | 'execOutputFormat'
+  | 'execInputFormat'
+  | 'turnId'
+  | 'turnTrigger'
+  | 'rootTurnId'
+> {
+  if (
+    store.requestAttribution === undefined &&
+    store.apiKeyId === undefined &&
+    store.requestSurface === undefined &&
+    store.execOutputFormat === undefined &&
+    store.execInputFormat === undefined &&
+    store.turnId === undefined &&
+    store.turnTrigger === undefined &&
+    store.rootTurnId === undefined
+  ) {
     return store;
   }
 
   const {
     requestAttribution: _requestAttribution,
     apiKeyId: _apiKeyId,
+    requestSurface: _requestSurface,
+    execOutputFormat: _execOutputFormat,
+    execInputFormat: _execInputFormat,
+    turnId: _turnId,
+    turnTrigger: _turnTrigger,
+    rootTurnId: _rootTurnId,
     ...loggableContext
   } = store;
   return loggableContext;
@@ -101,19 +126,15 @@ export function defaultLogToConsole(
   }
 
   const store = getRequestStore() || {};
-  const loggingStore = getLoggableRequestContext(store);
   const orgRegion = store.orgRegion ?? getCurrentOrgRegion();
-  const loggingTags = {
-    ...loggingStore,
+  const tags: Record<string, unknown> = {
+    ...(!logOptions.skipRequestContextTags && getLoggableRequestContext(store)),
     ...(cleanedMetadata?.tags || {}),
     // Tag every log with the authoritative region for post-hoc Axiom auditing
     // of residency boundaries. Write it last so caller tags cannot override it.
     ...(orgRegion === undefined ? {} : { orgRegion }),
-  };
-
-  const tags: Record<string, unknown> = {
-    ...loggingTags,
-    ...getTelemetryCorrelationTags(logOptions.traceContext),
+    ...(!logOptions.skipRequestContextTags &&
+      getTelemetryCorrelationTags(logOptions.traceContext)),
   };
   const combinedMetadata = { ...cleanedMetadata, tags };
 

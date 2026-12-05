@@ -3,8 +3,12 @@ import {
   MissionAgentAttentionKind,
 } from '@factory/common/session';
 import { DroidEvent } from '@factory/daemon-sdk';
+import { ActivitySource } from '@factory/daemon-sdk/activity';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
-import { DroidWorkingState } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  DroidWorkingState,
+  toTurnState,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn, Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
@@ -13,7 +17,6 @@ import { isMissionV2OrchestratorSession } from '@factory/utils/session';
 import {
   listBackendSessionMessages,
   listBackendSessionPage,
-  readBackendSession,
 } from '@/api/sessions';
 import type { BackendSessionPage, BackendSessionRow } from '@/api/types';
 import { getRemoteComputerDaemonService } from '@/services/daemon/RemoteComputerDaemonService';
@@ -43,6 +46,8 @@ import {
   getUnreachableMachines,
   isDroidActive,
   isDroidsViewEnabled,
+  matchesDroidSearch,
+  nextHeardActivity,
   ranSince,
   readSessionPreview,
   sameDroid,
@@ -70,8 +75,8 @@ import type {
   DaemonListing,
   Droid,
   DroidPreview,
+  HeardActivity,
   LiveRemoteMachineWatch,
-  LiveRemoteWorkingStateChange,
   RemoteDroidCatalogHost,
   SessionRun,
 } from '@/services/droids-view/types';
@@ -81,6 +86,7 @@ import type { MachineEntry } from '@/services/machines/types';
 import { createRemoteMachineResolver } from '@/services/machines/utils';
 import { createChangeSignal } from '@/utils/changeSignal';
 
+import type { ActivitySnapshot } from '@factory/daemon-sdk/activity';
 import type { DaemonOpenedSessionInfo } from '@factory/droid-sdk-core/protocol/daemon';
 import type { SubagentInvocationSummary } from '@factory/droid-sdk-core/protocol/droid';
 import type {
@@ -100,7 +106,7 @@ interface DraftEntry extends Omit<CatalogEntry, 'pullRequest' | 'mission'> {
   pendingPermissions: number | undefined;
   pendingQuestions: number | undefined;
   artifacts: readonly SessionArtifact[] | undefined;
-  /** An opened session on its daemon reported the working state. */
+  /** Its daemon reports the working state; the backend recorded it otherwise. */
   live: boolean;
 }
 
@@ -200,12 +206,12 @@ function fromBackendRow(row: BackendSessionRow, machineId: string): DraftEntry {
 }
 
 /**
- * Applies what a connected machine's daemon reports about its opened
+ * Applies what a connected machine's daemon listed about its opened
  * sessions, which is fresher than the backend. A connected daemon decides
  * the working state, so a droid it doesn't hold open is idle whatever the
- * backend last recorded. The backend decides which droids are listed: an
- * opened session it doesn't list is left out, unless a droid it lists
- * started it.
+ * backend last recorded; the activity store names the state of those it
+ * holds open. The backend decides which droids are listed: an opened
+ * session it doesn't list is left out, unless a droid it lists started it.
  */
 function applyListing(
   drafts: Map<string, DraftEntry>,
@@ -242,8 +248,6 @@ function applyListing(
     draft.parentSessionId = session.callingSessionId ?? draft.parentSessionId;
     draft.tags = session.tags ?? draft.tags;
     draft.updatedAt = Math.max(draft.updatedAt, secondsToMs(session.updatedAt));
-    draft.workingState = session.workingState;
-    draft.live = true;
     // The daemon counts an opened session's messages only when it opens, so
     // the backend's count may be fresher.
     draft.messagesCount =
@@ -403,21 +407,33 @@ export function mergeCatalogEntries(input: CatalogMergeInput): CatalogMerge {
     applyListing(drafts, machineId, listing);
   }
   for (const draft of drafts.values()) {
-    const live = input.live.get(draft.sessionId);
-    if (live?.machineId === draft.machineId) {
-      if (live.workingState !== undefined) {
-        draft.workingState = live.workingState;
-        draft.live = true;
-        if (live.at !== undefined) {
-          draft.updatedAt = Math.max(draft.updatedAt, live.at);
-        }
-        // The prompt counts come from a listing older than this state, so
-        // they may name a prompt that was answered.
+    const reported = input.activity.get(draft.sessionId, draft.machineId);
+    // A report from before the machine dropped is stale, as its listing is.
+    if (reported?.current) {
+      draft.workingState = reported.state;
+      draft.live = true;
+      // The backend recorded the attention before any daemon reported; a
+      // listed draft carries its listing's counts instead.
+      if (!input.listings.has(draft.machineId)) {
         draft.pendingPermissions = undefined;
         draft.pendingQuestions = undefined;
       }
-      draft.title = live.title ?? draft.title;
+      // Only a turn state other than Idle is activity: a closing worker and
+      // a reconnect also send Idle, which keeps the time the droid had, and
+      // an Idle refined to show waiting still runs no turn.
+      if (reported.source !== ActivitySource.Listing) {
+        const heard = input.heardAt.get(draft.sessionId);
+        draft.updatedAt = Math.max(
+          draft.updatedAt,
+          toTurnState(reported.state) === DroidWorkingState.Idle
+            ? 0
+            : reported.changedAtMs,
+          heard?.machineId === draft.machineId ? heard.at : 0
+        );
+      }
     }
+    const heard = input.titles.get(draft.sessionId);
+    if (heard?.machineId === draft.machineId) draft.title = heard.title;
     if (input.archived.has(draft.sessionId)) draft.archived = true;
     draft.promptKind = getListedPromptKind(draft);
     if (!draft.createdAt) draft.createdAt = draft.updatedAt;
@@ -535,6 +551,20 @@ function toUnlistedDroid(draft: DraftEntry): Droid {
 }
 
 /**
+ * The droid a backend row records on a machine, projected as a listed row
+ * is, however old, with whether the row is archived.
+ */
+export function toRemoteDroid(
+  row: BackendSessionRow,
+  machineId: string
+): Droid & Pick<BackendSessionRow, 'archivedAt'> {
+  return {
+    ...toUnlistedDroid(fromBackendRow(row, machineId)),
+    archivedAt: row.archivedAt,
+  };
+}
+
+/**
  * A search match the list doesn't hold, shown on its own since its parent
  * may not match. Every droid that works or waits is listed, so a working
  * state or prompt here is a backend record from before it went idle.
@@ -647,6 +677,9 @@ export class RemoteDroidCatalog {
   /** Sessions any source listed, or that already caused a backend read. */
   private readonly known = new Set<string>();
 
+  /** See {@link CatalogMergeInput.heardAt}. */
+  private readonly heardAt = new Map<string, HeardActivity>();
+
   /**
    * `question`: the one a droid waiting on a question asks.
    * `readOnConnect`: an empty or failed backend read, which the daemon may
@@ -755,14 +788,17 @@ export class RemoteDroidCatalog {
     this.watchMachines();
     this.unsubscribers.push(
       () => machineWatch.release(),
-      liveSessions.subscribeWorkingStates((change) =>
-        this.handleWorkingState(change)
+      this.host.activity.subscribe((machineId, changed, write) =>
+        this.handleActivity(machineId, changed, write)
       ),
       liveSessions.subscribe(() => this.handleLiveChange()),
       this.host.subscribeToArchiveState(
         (machineId, { sessionId, archivedAt }) => {
-          // This host's droids belong to its own daemon and are never listed.
-          if (machineId === LOCAL_MACHINE_ID) return;
+          // This host's droids belong to its own daemon and are never
+          // listed, though a search can hold them as matches.
+          if (machineId === LOCAL_MACHINE_ID && !this.matches.has(sessionId)) {
+            return;
+          }
           if (archivedAt) {
             this.markArchived(sessionId);
           } else if (this.archived.has(sessionId)) {
@@ -928,23 +964,6 @@ export class RemoteDroidCatalog {
   readonly getArchivedIds = (): ReadonlySet<string> => this.archived;
 
   /**
-   * The droid with this session id on a remote machine, however old, read
-   * from the backend and placed on its machine as a listed row would be.
-   * Null when the backend has no such session, or it runs on this host or
-   * on a machine the inventory doesn't list.
-   */
-  async locate(sessionId: string): Promise<Droid | null> {
-    const [row] = await Promise.all([
-      this.host.readBackendSession(sessionId),
-      this.host.refreshMachines(),
-    ]);
-    if (!row) return null;
-    const machineId = createRemoteMachineResolver(this.host.getMachines())(row);
-    if (!machineId) return null;
-    return toUnlistedDroid(fromBackendRow(row, machineId));
-  }
-
-  /**
    * A page of the remote droids whose title contains `query`, ignoring
    * case, or whose session id starts with it, however old, from the session list and the Missions 2.0 leads,
    * placed on their machines as listed rows are. Pass the previous page's
@@ -978,15 +997,10 @@ export class RemoteDroidCatalog {
       readPage(this.missionLeads, cursors?.missionLeads),
     ]);
     const resolveMachine = createRemoteMachineResolver(this.host.getMachines());
-    // A server that drops the query, or reads % and _ in it as wildcards,
-    // must not list unrelated sessions as matches; an id matches from its
-    // start, as the list filter matches it.
-    const needle = query.toLowerCase();
-    const matches = (row: BackendSessionRow) =>
-      row.id.toLowerCase().startsWith(needle) ||
-      (row.title ?? '').toLowerCase().includes(needle);
     const droids = [...sessions.rows, ...leads.rows].flatMap((row) => {
-      if (!matches(row)) return [];
+      // A server that drops the query, or reads % and _ in it as wildcards,
+      // must not list unrelated sessions as matches.
+      if (!matchesDroidSearch(row, query)) return [];
       const machineId = resolveMachine(row);
       if (!machineId || this.archived.has(row.id)) return [];
       const draft = fromBackendRow(row, machineId);
@@ -1003,6 +1017,15 @@ export class RemoteDroidCatalog {
       cursors:
         next.sessions === null && next.missionLeads === null ? undefined : next,
     };
+  }
+
+  /**
+   * Holds this machine's matches for the first page {@link search} just
+   * read, so a match on screen gets its latest message as a backend match
+   * does, read from this machine's daemon.
+   */
+  addLocalMatches(droids: readonly Droid[]): void {
+    for (const droid of droids) this.matches.set(droid.sessionId, droid);
   }
 
   private get backendLists(): readonly BackendList[] {
@@ -1200,20 +1223,25 @@ export class RemoteDroidCatalog {
   private async loadPreview(sessionId: string): Promise<void> {
     const droid = this.findDroid(sessionId);
     if (!droid) return;
+    const local = droid.machineId === LOCAL_MACHINE_ID;
     const daemon = this.connected.has(droid.machineId)
       ? this.host.getConnectedDaemon(droid.machineId)
       : null;
     const updatedAt = droid.lastActivityAt;
     const { preview, question, readOnConnect } = await readSessionPreview({
       sessionId,
-      readDaemonMessages: daemon
-        ? async (query) => (await daemon.getSessionMessages(query)).messages
-        : null,
-      readBackendMessages: (query) =>
-        this.host.listBackendSessionMessages({
-          ...query,
-          signal: this.abort.signal,
-        }),
+      readDaemonMessages: local
+        ? this.host.readLocalSessionMessages
+        : daemon
+          ? async (query) => (await daemon.getSessionMessages(query)).messages
+          : null,
+      readBackendMessages: local
+        ? null
+        : (query) =>
+            this.host.listBackendSessionMessages({
+              ...query,
+              signal: this.abort.signal,
+            }),
       onError: (error) => {
         logWarn('[DroidsView] Could not read a remote droid preview', {
           sessionId,
@@ -1562,20 +1590,47 @@ export class RemoteDroidCatalog {
   }
 
   /**
-   * A working state is kept for an unknown droid too, so its row is live
-   * once the backend lists it.
+   * Hears the working states remote daemons report and this client's loaded
+   * sessions hold; see {@link CatalogMergeInput.heardAt}. An unknown droid's
+   * state is kept by the store, so its row is live once the backend lists
+   * it. A daemon's repeat only moves the droid's last activity; the live
+   * store's change rebuilds for any other state.
    */
-  private handleWorkingState({
-    sessionId,
-    machineId,
-    storeChanged,
-  }: LiveRemoteWorkingStateChange): void {
-    if (machineId === LOCAL_MACHINE_ID || this.abort.signal.aborted) return;
-    // An unknown droid has no row to update; it loads once listed.
-    if (!this.known.has(sessionId)) this.scheduleUnknownRead(sessionId);
-    // A repeat only moves the droid's last activity; the store's change
-    // rebuilds for any other state.
-    else if (!storeChanged) this.invalidate();
+  private handleActivity(
+    machineId: string,
+    changed: ReadonlyMap<string, ActivitySnapshot | undefined>,
+    write: ActivitySource
+  ): void {
+    if (this.abort.signal.aborted) return;
+    // This host's droids belong to its own daemon and are never listed.
+    if (machineId === LOCAL_MACHINE_ID) return;
+    let repeated = false;
+    for (const [sessionId, previous] of changed) {
+      const next = this.host.activity.get(sessionId, machineId);
+      const heard = nextHeardActivity({
+        heard: this.heardAt.get(sessionId),
+        machineId,
+        next,
+        source: write,
+        now: this.host.now(),
+      });
+      if (heard === undefined) this.heardAt.delete(sessionId);
+      else this.heardAt.set(sessionId, heard);
+      if (!next?.current || next.source !== ActivitySource.Notification) {
+        continue;
+      }
+      if (!this.known.has(sessionId)) {
+        // An unknown droid has no row to update; it loads once listed.
+        this.scheduleUnknownRead(sessionId);
+      } else if (
+        write === ActivitySource.Notification &&
+        toTurnState(next.state) !== DroidWorkingState.Idle &&
+        previous?.state === next.state
+      ) {
+        repeated = true;
+      }
+    }
+    if (repeated) this.invalidate();
   }
 
   /**
@@ -1653,7 +1708,9 @@ export class RemoteDroidCatalog {
       machines: this.host.getMachines(),
       backendRows: this.loadedRows(),
       listings,
-      live: this.host.liveSessions.getHeardStates(),
+      activity: this.host.activity,
+      heardAt: this.heardAt,
+      titles: this.host.liveSessions.getHeardTitles(),
       archived: this.archived,
       windowStart: this.windowStart,
       minListed: DROIDS_VIEW_ELSEWHERE_MIN_LISTED,
@@ -1876,8 +1933,9 @@ const getAdapterCatalog = scopedToOwner(
         listBackendSessionPage({ signal, cursor, query }),
       listBackendMissionPage: (signal, cursor, query) =>
         listBackendSessionPage({ signal, cursor, query, missionV2: true }),
-      readBackendSession,
       listBackendSessionMessages,
+      readLocalSessionMessages: async (query) =>
+        (await adapter.getSessionMessages(query)).messages,
       ownsDroid: (sessionId) => adapter.ownsDroid(sessionId),
       joinDroid: (droid) => adapter.joinDroid(droid),
       forgetJoinedDroid: (sessionId) => adapter.forgetJoinedDroid(sessionId),
@@ -1885,6 +1943,7 @@ const getAdapterCatalog = scopedToOwner(
         adapter
           .getSessionStateManager()
           .getSubagentInvocationSummary(sessionId),
+      activity: adapter.getActivityStore(),
       liveSessions: getLiveRemoteSessionStore(),
       subscribeToArchiveState: (listener) => {
         events.on(DroidEvent.SessionArchiveStateChanged, listener);

@@ -30,17 +30,10 @@ export const forkCommand: SlashCommand = {
       // Forking keeps the current session active: the receipt names the fork's
       // session ID and the `droid --resume` command that opens it elsewhere.
       const newSessionId = await forkSession();
-      // A remote droid's fork lives on its machine, where `droid --resume`
-      // on this one cannot reach it; the Droids view lists it instead.
       addEphemeralSystemMessage(
-        context.remoteDroid
-          ? getI18n().t('commands:slashMessages.remoteSessionForked', {
-              sessionId: newSessionId,
-              machine: context.remoteDroid.machine,
-            })
-          : getI18n().t('commands:slashMessages.sessionForked', {
-              sessionId: newSessionId,
-            }),
+        getI18n().t('commands:slashMessages.sessionForked', {
+          sessionId: newSessionId,
+        }),
         {
           messageType: MessageType.SystemNotification,
           visibility: MessageVisibility.UserOnly,

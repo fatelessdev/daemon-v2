@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-import { WorktreeLifecycle } from '../../droid/enums';
+import { TokenCountsScope, WorktreeLifecycle } from '../../droid/enums';
 
 /**
  * Git worktree metadata persisted for a session, used to restore the sidebar
@@ -78,6 +78,10 @@ export const TokenUsageSchema = z
     cacheReadTokens: z.number(),
     thinkingTokens: z.number(),
     factoryCredits: z.number().optional(),
+    tokenCountsScope: z
+      .nativeEnum(TokenCountsScope)
+      .optional()
+      .catch(undefined),
   })
   .strip();
 

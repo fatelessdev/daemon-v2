@@ -1,34 +1,35 @@
 import { Box, Text } from 'ink';
 
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-
+import { MissionDefaultsAccess } from '@/api/enums';
+import { getMissionDefaultsAccess } from '@/api/missionDefaults';
 import { COLORS } from '@/components/chat/themedColors';
 import { safeDroidText } from '@/components/droids-view/utils';
-import { describeMissionMachines } from '@/components/mission-roster/utils';
-import { useFeatureFlagValue } from '@/feature-flags/hooks';
+import {
+  describeMissionMachines,
+  useMissionAgentMachines,
+} from '@/components/mission-roster/utils';
 import { getI18n } from '@/i18n';
 import {
   formatChordLabelForFooter,
   getKeyboardChords,
 } from '@/keyboard/keyboardChords';
 
-import type { MissionMachine } from '@factory/common/session';
+import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 /** What a new mission's lead is for, shown above the composer. */
 export function MissionIntro({
   title,
-  machines,
-  defaultMachineLabel,
+  leadTags,
 }: {
   title: string | null | undefined;
-  machines: readonly MissionMachine[];
-  /** The machine agents run on when the lead names none, from the lead's tag. */
-  defaultMachineLabel?: string;
+  leadTags: readonly SessionTag[] | undefined;
 }) {
   const t = getI18n().t;
-  const offersMigrate = useFeatureFlagValue(FactoryFeatureFlags.MissionLedger);
+  const { machines, defaultMachineLabel } = useMissionAgentMachines(leadTags);
   const where = describeMissionMachines(machines, defaultMachineLabel);
   const mission = safeDroidText(title ?? '');
+  const defaultsAvailable =
+    getMissionDefaultsAccess() === MissionDefaultsAccess.Available;
   const separator = t('common:missionRoster.introTermSeparator');
   const term = (lead: string, body: string) => (
     <Box marginTop={1}>
@@ -62,24 +63,27 @@ export function MissionIntro({
       {term(
         t('common:missionRoster.introWhereTerm'),
         where.otherMachines === undefined
-          ? t('common:missionRoster.introWhere', {
-              where: where.defaultMachine,
-            })
-          : t('common:missionRoster.introWhereWithOthers', {
-              where: where.defaultMachine,
-              others: where.otherMachines,
-            })
+          ? t(
+              defaultsAvailable
+                ? 'common:missionRoster.introWhere'
+                : 'common:missionRoster.introWhereNoDefaults',
+              { where: where.defaultMachine }
+            )
+          : t(
+              defaultsAvailable
+                ? 'common:missionRoster.introWhereWithOthers'
+                : 'common:missionRoster.introWhereWithOthersNoDefaults',
+              { where: where.defaultMachine, others: where.otherMachines }
+            )
       )}
       {term(
         t('common:missionRoster.introSteerTerm'),
         t('common:missionRoster.introSteer')
       )}
-      {offersMigrate
-        ? term(
-            t('common:missionRoster.introLargeTasksTerm'),
-            t('common:missionRoster.introLargeTasks')
-          )
-        : null}
+      {term(
+        t('common:missionRoster.introLargeTasksTerm'),
+        t('common:missionRoster.introLargeTasks')
+      )}
     </Box>
   );
 }

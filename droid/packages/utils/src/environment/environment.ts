@@ -4,28 +4,6 @@
 
 import { FactoryRegion } from '@factory/common/shared';
 
-/**
- * Get the current Factory environment.
- * Defaults to 'production' if FACTORY_ENV is not set.
- */
-function getFactoryEnv(): string {
-  return process.env.FACTORY_ENV ?? 'production';
-}
-
-/**
- * Check if running in production environment.
- */
-function isProduction(): boolean {
-  return getFactoryEnv() === 'production';
-}
-
-/**
- * Check if running in development environment (non-production).
- */
-export function isDevelopment(): boolean {
-  return !isProduction();
-}
-
 /** Swap only canonical Factory hostnames, preserving deployment prefixes. */
 export function hostnameForRegion(
   hostname: string,

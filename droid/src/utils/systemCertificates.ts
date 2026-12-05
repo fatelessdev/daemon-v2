@@ -1,28 +1,37 @@
-import { exec } from 'child_process';
+import { execFile } from 'child_process';
+import { randomBytes } from 'crypto';
 import fs from 'fs';
 import https from 'https';
 import path from 'path';
 import tls from 'tls';
 import { promisify } from 'util';
 
-import { logException, logInfo, logWarn, Metrics } from '@factory/logging';
+import {
+  logException,
+  logInfo,
+  logWarn,
+  logWarnOnce,
+  Metrics,
+} from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import {
+  combineTrustedCertificates,
+  EXTRA_CA_ENV_VARS,
   getFactoryChildCaBundlePath,
   getLegacyFactoryCaBundlePath,
+  parseCertificates,
+  parseExtraCaCertsValue,
+  readExtraCaCertificates,
   stripFactoryCaBundlesFromEnv,
 } from '@factory/runtime/cli';
 import { isMissingFileError } from '@factory/runtime/json-store';
+import { getErrorKind } from '@factory/utils/errors/errorCode';
 
 import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
 import { getCertificateThumbprint } from '@/utils/certificates/getCertificateThumbprint';
 import { isValidCertificate } from '@/utils/certificates/isValidCertificate';
 import { loadCachedCertificates } from '@/utils/certificates/loadCachedCertificates';
-import { normalizeCertificate } from '@/utils/certificates/normalizeCertificate';
-import {
-  parseCertificates,
-  parseExtraCaCertsValue,
-} from '@/utils/certificates/parseCertificates';
 import { saveCertificateCache } from '@/utils/certificates/saveCertificateCache';
 import {
   getLinuxCertificateStores,
@@ -34,8 +43,7 @@ import {
 } from '@/utils/constants';
 import { withWindowsPowerShellFallback } from '@/utils/windowsShell';
 
-const execAsync = promisify(exec);
-const MAX_CERTIFICATE_COUNT = 4096;
+const execFileAsync = promisify(execFile);
 
 /**
  * Execute PowerShell script using Windows shell fallback resolution.
@@ -46,8 +54,9 @@ async function executePowerShell(
   timeout: number = 30000
 ): Promise<string> {
   const { stdout } = await withWindowsPowerShellFallback((powershellPath) =>
-    execAsync(
-      `${powershellPath} -NoProfile -NonInteractive -EncodedCommand ${scriptBase64}`,
+    execFileAsync(
+      powershellPath,
+      ['-NoProfile', '-NonInteractive', '-EncodedCommand', scriptBase64],
       { timeout, maxBuffer: 10 * 1024 * 1024 }
     )
   );
@@ -63,8 +72,9 @@ async function extractSystemCertificatesForMac(): Promise<string[]> {
   try {
     const keychainPromises = MAC_SYSTEM_KEYCHAINS.map(async (keychain) => {
       try {
-        const { stdout } = await execAsync(
-          `security find-certificate -a -p "${keychain}"`,
+        const { stdout } = await execFileAsync(
+          'security',
+          ['find-certificate', '-a', '-p', keychain],
           { maxBuffer: 10 * 1024 * 1024 }
         );
         return stdout;
@@ -365,17 +375,6 @@ function logLoadedCertificateThumbprints(args: {
   });
 }
 
-function deduplicateCertificates(certificates: string[]): string[] {
-  const uniqueCertificates = new Map<string, string>();
-  for (const certificate of certificates) {
-    const normalized = normalizeCertificate(certificate);
-    if (!uniqueCertificates.has(normalized)) {
-      uniqueCertificates.set(normalized, certificate);
-    }
-  }
-  return [...uniqueCertificates.values()];
-}
-
 function removeLegacyGeneratedCaBundle(): void {
   const originalNodeExtraCaCerts = process.env.NODE_EXTRA_CA_CERTS;
   const sanitizedEnv = stripFactoryCaBundlesFromEnv(process.env);
@@ -427,7 +426,9 @@ function writeFactoryChildCaBundle(certificates: string[]): void {
 
     const bundleDirectory = path.dirname(bundlePath);
     fs.mkdirSync(bundleDirectory, { recursive: true, mode: 0o700 });
-    temporaryPath = `${bundlePath}.${process.pid}.${Date.now()}.tmp`;
+    // Unique per write: worker threads share the pid and can write in the
+    // same millisecond.
+    temporaryPath = `${bundlePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
     fs.writeFileSync(temporaryPath, bundle, {
       mode: 0o600,
       flag: 'wx',
@@ -447,6 +448,200 @@ function writeFactoryChildCaBundle(certificates: string[]): void {
   }
 }
 
+/**
+ * How often, at most, a TLS connection rechecks the extra-CA files. Bounds the
+ * cost to one stat per file per interval while a replaced file still takes
+ * effect within a second.
+ */
+const EXTRA_CA_RECHECK_INTERVAL_MS = 1_000;
+
+interface CertificateTrust {
+  bundledCAs: readonly string[];
+  systemCAs: string[];
+  allCAs: string[];
+  extraCount: number;
+  // Undefined when an input could not be checked, so the next complete check
+  // rebuilds the list.
+  extraSourceSignature: string | undefined;
+}
+
+let currentTrust: CertificateTrust | undefined;
+let lastExtraSourceCheckAt = 0;
+// Every list this module handed out, so a CA list it set on an agent is
+// recognized as its own (and replaced on reload) rather than as a caller's
+// explicit override.
+const issuedTrustLists = new WeakSet<object>();
+// A late session ticket still belongs to the trust used for its handshake,
+// not whichever list happens to be current when the ticket arrives.
+const sessionTrustLists = new WeakMap<Buffer, string[]>();
+
+/**
+ * Identifies the current extra-CA inputs: both variables and, for path
+ * lists, each file's identity, size, and modification and status-change
+ * times. An atomic replacement changes the inode, so a rewrite of the same
+ * size is still seen, and the status-change time catches a chmod or chown
+ * that makes an unreadable file readable. Undefined when a path cannot be
+ * checked (other than not existing), such as a permission error on a parent.
+ */
+function getExtraSourceSignature(): string | undefined {
+  const values = EXTRA_CA_ENV_VARS.map((name) => process.env[name] ?? '');
+  const parts = [...values];
+  for (const value of values) {
+    if (!value) continue;
+    const extra = parseExtraCaCertsValue(value);
+    if (!('paths' in extra)) continue;
+    for (const candidate of extra.paths) {
+      let stats: fs.Stats | undefined;
+      try {
+        stats = fs.statSync(candidate, { throwIfNoEntry: false });
+      } catch (error) {
+        logWarnOnce(
+          'extra-ca-source-check-failed',
+          'Could not check extra CA certificate source',
+          { reason: getErrorKind(error) }
+        );
+        return undefined;
+      }
+      parts.push(
+        stats === undefined
+          ? `${candidate}:missing`
+          : `${candidate}:${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`
+      );
+    }
+  }
+  return parts.join('\0');
+}
+
+function buildCertificateTrust(
+  bundledCAs: readonly string[],
+  systemCAs: string[],
+  extraSourceSignature: string | undefined
+): CertificateTrust {
+  const nodeExtraCAs = readExtraCaCertificates(process.env.NODE_EXTRA_CA_CERTS);
+  const factoryExtraCAs = readExtraCaCertificates(
+    process.env.FACTORY_EXTRA_CA_CERTS
+  );
+  const extraCAs = [...nodeExtraCAs, ...factoryExtraCAs];
+
+  const allCAs = combineTrustedCertificates([
+    ...bundledCAs,
+    ...systemCAs,
+    ...extraCAs,
+  ]);
+  issuedTrustLists.add(allCAs);
+  // A subset of the list above, which already warned if the cap cut it.
+  writeFactoryChildCaBundle(
+    combineTrustedCertificates([...factoryExtraCAs, ...systemCAs], {
+      warnOverLimit: false,
+    })
+  );
+  return {
+    bundledCAs,
+    systemCAs,
+    allCAs,
+    extraCount: extraCAs.length,
+    extraSourceSignature,
+  };
+}
+
+/**
+ * The CA list for a new TLS connection. Rebuilds it when an extra-CA file
+ * changed since the last check, so a long-running daemon trusts a rotated
+ * customer CA on its next connection, such as a Relay reconnect, without a
+ * restart. System and bundled roots are not re-read. While an input cannot be
+ * checked, it keeps the current list and checks again next interval.
+ */
+function getTrustedCertificates(): string[] {
+  const current = currentTrust;
+  if (!current) {
+    throw new MetaError(
+      'Certificate trust was read before loadSystemCertificates set it'
+    );
+  }
+  const now = Date.now();
+  if (now - lastExtraSourceCheckAt < EXTRA_CA_RECHECK_INTERVAL_MS) {
+    return current.allCAs;
+  }
+  lastExtraSourceCheckAt = now;
+  try {
+    const signature = getExtraSourceSignature();
+    if (signature === undefined || signature === current.extraSourceSignature) {
+      return current.allCAs;
+    }
+    const reloaded = buildCertificateTrust(
+      current.bundledCAs,
+      current.systemCAs,
+      signature
+    );
+    currentTrust = reloaded;
+    https.globalAgent.options.ca = reloaded.allCAs;
+    logInfo('Reloaded extra CA certificates', {
+      count: reloaded.extraCount,
+    });
+    return reloaded.allCAs;
+  } catch (error) {
+    logWarn('Failed to reload extra CA certificates', { cause: error });
+    return current.allCAs;
+  }
+}
+
+/**
+ * The current CA list, for callers that must pass it on each connection.
+ * Under Bun, the builtin `ws` package bypasses both the patched
+ * `tls.connect` and the wrapped global `WebSocket`, so neither applies this
+ * trust to it. Undefined before {@link loadSystemCertificates} has run.
+ */
+export function getLoadedTrustedCertificates(): string[] | undefined {
+  return currentTrust ? getTrustedCertificates() : undefined;
+}
+
+function isCallerCaOverride(ca: unknown): boolean {
+  return !(typeof ca === 'object' && ca !== null && issuedTrustLists.has(ca));
+}
+
+/** Bun's WebSocket constructor options; the DOM type only accepts protocols. */
+interface BunWebSocketOptions {
+  protocols?: string | string[];
+  tls?: Record<string, unknown>;
+  [key: string]: unknown;
+}
+
+function withTrustedWebSocketTls(
+  protocolsOrOptions: string | string[] | BunWebSocketOptions | undefined
+): BunWebSocketOptions {
+  const options: BunWebSocketOptions =
+    typeof protocolsOrOptions === 'string' || Array.isArray(protocolsOrOptions)
+      ? { protocols: protocolsOrOptions }
+      : { ...protocolsOrOptions };
+  const tlsOptions = options.tls ?? {};
+  return {
+    ...options,
+    tls: {
+      ...tlsOptions,
+      ca:
+        'ca' in tlsOptions && isCallerCaOverride(tlsOptions.ca)
+          ? tlsOptions.ca
+          : getTrustedCertificates(),
+    },
+  };
+}
+
+/**
+ * Bun's native WebSocket client verifies TLS itself, outside node:tls and
+ * fetch, so it sees these certificates only through its own tls option.
+ */
+function trustingWebSocket(BunWebSocket: typeof WebSocket): typeof WebSocket {
+  return class TrustedWebSocket extends BunWebSocket {
+    constructor(
+      url: string | URL,
+      protocolsOrOptions?: string | string[] | BunWebSocketOptions
+    ) {
+      // @ts-expect-error -- Bun's WebSocket accepts an options object; the DOM type only accepts protocols
+      super(url, withTrustedWebSocketTls(protocolsOrOptions));
+    }
+  };
+}
+
 export async function loadSystemCertificates(): Promise<void> {
   try {
     removeLegacyGeneratedCaBundle();
@@ -454,62 +649,16 @@ export async function loadSystemCertificates(): Promise<void> {
     const bundledCAs = tls.rootCertificates || [];
     const systemCAs = await extractSystemCertificates();
 
-    // Load any user-provided extra CA certs from env vars
-    const loadFromEnvValue = (envVar: string | undefined): string[] => {
-      if (!envVar) return [];
-      try {
-        const extra = parseExtraCaCertsValue(envVar);
-        if ('pem' in extra) return parseCertificates(extra.pem);
-        const certificates: string[] = [];
-        for (const candidate of extra.paths) {
-          try {
-            const content = fs.readFileSync(candidate, 'utf-8');
-            certificates.push(...parseCertificates(content));
-          } catch {
-            // Ignore unreadable paths
-          }
-        }
-        return certificates;
-      } catch {
-        // Ignore invalid env inputs
-        return [];
-      }
-    };
-
-    const nodeExtraCAs = loadFromEnvValue(process.env.NODE_EXTRA_CA_CERTS);
-    const factoryExtraCAs = loadFromEnvValue(
-      process.env.FACTORY_EXTRA_CA_CERTS
+    // Taken before reading, so a file replaced mid-read is reloaded later.
+    const extraSourceSignature = getExtraSourceSignature();
+    const trust = buildCertificateTrust(
+      bundledCAs,
+      systemCAs,
+      extraSourceSignature
     );
-    const extraCAs = [...nodeExtraCAs, ...factoryExtraCAs];
-
-    const baseCAs = deduplicateCertificates([...bundledCAs, ...systemCAs]);
-    const baseCaKeys = new Set(
-      baseCAs.map((certificate) => normalizeCertificate(certificate))
-    );
-    const uniqueExtraCAs = deduplicateCertificates(extraCAs).filter(
-      (certificate) => !baseCaKeys.has(normalizeCertificate(certificate))
-    );
-    const availableExtraSlots = Math.max(
-      MAX_CERTIFICATE_COUNT - baseCAs.length,
-      0
-    );
-    const allCAs = [
-      ...baseCAs.slice(0, MAX_CERTIFICATE_COUNT),
-      ...uniqueExtraCAs.slice(0, availableExtraSlots),
-    ];
-    const candidateCount = baseCAs.length + uniqueExtraCAs.length;
-    if (candidateCount > MAX_CERTIFICATE_COUNT) {
-      logWarn('Certificate bundle exceeds safe entry limit', {
-        count: candidateCount,
-        limit: MAX_CERTIFICATE_COUNT,
-      });
-    }
-    writeFactoryChildCaBundle(
-      deduplicateCertificates([...factoryExtraCAs, ...systemCAs]).slice(
-        0,
-        MAX_CERTIFICATE_COUNT
-      )
-    );
+    currentTrust = trust;
+    lastExtraSourceCheckAt = Date.now();
+    const { allCAs } = trust;
     Metrics.addToCounter(
       Metric.CLI_STARTUP_CERTIFICATE_LOADED_COUNT,
       allCAs.length,
@@ -523,7 +672,7 @@ export async function loadSystemCertificates(): Promise<void> {
         allCAs,
         bundledCount: bundledCAs.length,
         systemCount: systemCAs.length,
-        extraCount: extraCAs.length,
+        extraCount: trust.extraCount,
       });
     }
 
@@ -531,10 +680,60 @@ export async function loadSystemCertificates(): Promise<void> {
     tls.createSecureContext = function (options = {}) {
       return originalCreateSecureContext({
         ...options,
-        ca: 'ca' in options ? options.ca : allCAs,
+        ca:
+          'ca' in options && isCallerCaOverride(options.ca)
+            ? options.ca
+            : getTrustedCertificates(),
       });
     };
     https.globalAgent.options.ca = allCAs;
+
+    const originalConnect = tls.connect;
+    tls.connect = function (
+      ...args: (
+        | Parameters<typeof tls.connect>[0]
+        | number
+        | string
+        | (() => void)
+        | undefined
+      )[]
+    ) {
+      // Normalize the options, port/options, and port/host/options overloads.
+      const options: Parameters<typeof tls.connect>[0] = {
+        ...args.find((arg) => typeof arg === 'object' && arg !== null),
+      };
+      if (typeof args[0] === 'number') options.port = args[0];
+      if (typeof args[0] === 'string') options.path = args[0];
+      if (typeof args[1] === 'string') options.host = args[1];
+      const callback = args.find((arg) => typeof arg === 'function');
+      if (
+        options.secureContext ||
+        ('ca' in options && isCallerCaOverride(options.ca))
+      ) {
+        return originalConnect(options, callback);
+      }
+
+      const certificates = getTrustedCertificates();
+      // HTTPS agents and native fetch/WebSocket cache session tickets before
+      // creating the context. Resumption skips certificate verification, so
+      // only reuse tickets issued under this exact trust list.
+      const socket = originalConnect(
+        {
+          ...options,
+          ca: certificates,
+          session:
+            options.session &&
+            sessionTrustLists.get(options.session) === certificates
+              ? options.session
+              : undefined,
+        },
+        callback
+      );
+      socket.on('session', (session: Buffer) => {
+        sessionTrustLists.set(session, certificates);
+      });
+      return socket;
+    };
 
     // Configure Bun fetch for bundle and development modes.
     if (typeof globalThis.fetch !== 'undefined') {
@@ -561,12 +760,21 @@ export async function loadSystemCertificates(): Promise<void> {
           tls: {
             ...tlsOptions,
             // Only fall back when 'ca' is not present; allow empty arrays/strings as explicit overrides
-            ca: hasCA ? (tlsOptions as { ca?: string | string[] }).ca : allCAs,
+            ca: hasCA
+              ? (tlsOptions as { ca?: string | string[] }).ca
+              : getTrustedCertificates(),
           },
         } satisfies BunRequestInit;
         return originalFetch(input, enhancedInit);
         // eslint-disable-next-line no-restricted-globals -- typeof reference to patch the global fetch with TLS options
       } as typeof fetch;
+    }
+
+    if (
+      typeof Bun !== 'undefined' &&
+      typeof globalThis.WebSocket !== 'undefined'
+    ) {
+      globalThis.WebSocket = trustingWebSocket(globalThis.WebSocket);
     }
   } catch (error) {
     logException(

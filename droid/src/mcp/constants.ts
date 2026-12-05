@@ -4,17 +4,22 @@ import { McpEraNegotiation, McpEraPlanSource } from '@/mcp/enums';
 import type { McpEraPlan } from '@/mcp/types';
 
 export const MCP_CALL_TOOL_TIMEOUT_MS = 3 * 60 * 1000; // SDK default is 1 min
+// A stdio server's family is ended by its own guard process once the owner
+// closes the server's stdin or dies: the server gets this long to exit on
+// EOF, then its process group gets SIGTERM, then SIGKILL after the kill
+// grace. The POSIX guard sleeps whole seconds, so both are multiples of 1000.
+export const MCP_SERVER_EOF_GRACE_MS = 2000;
 export const MCP_SERVER_KILL_GRACE_MS = 3000;
 // The JSON-RPC error a 2026-07-28 server returns when a call's `Mcp-Param-*`
 // headers do not match its arguments (SEP-2243); the SDK's ProtocolErrorCode
 // does not name it.
 export const MCP_HEADER_MISMATCH_ERROR_CODE = -32020;
-// Worst case for stopping one running server before its replacement starts:
-// the SDK stdio transport's close waits 2 s for the process to exit, sends
-// SIGTERM, waits 2 s more and SIGKILLs; the hub then SIGTERMs the process
-// tree, waits MCP_SERVER_KILL_GRACE_MS and SIGKILLs it. Stale servers stop in
-// parallel, so one allowance covers a whole reload.
-export const MCP_SERVER_TEARDOWN_BOUND_MS = 2 * 2000 + MCP_SERVER_KILL_GRACE_MS;
+// How long a stdio transport's close waits for the server's root process to
+// exit, so a replacement never overlaps it: the guard's whole schedule plus
+// slack for the SIGKILL to land. Stale servers stop in parallel, so one
+// allowance covers a whole reload.
+export const MCP_SERVER_TEARDOWN_BOUND_MS =
+  MCP_SERVER_EOF_GRACE_MS + MCP_SERVER_KILL_GRACE_MS + 1000;
 // Default deadline for a server's tools/list, shared across the primary
 // attempt and the lenient re-request so they cannot stack two windows. The
 // SDK default (60s) let a connected-but-wedged server stall every
@@ -27,7 +32,7 @@ export const MCP_LIST_TOOLS_TIMEOUT_MS = 15 * 1000;
 // tools/list_changed, config change) clear the entry immediately.
 export const MCP_TOOLS_LIST_FAILURE_TTL_MS = 60 * 1000;
 export const MCP_SERVER_CONNECT_TIMEOUT_MS = 10 * 1000;
-// How long a session that opted into blockOnMcpLoad may hold a turn, or exec
+// How long a session that opted into blockOnStartupLoad may hold a turn, or exec
 // startup, for the tool catalog (MCP servers and the connector listing) to
 // settle. On timeout the turn proceeds with whatever tools registered so far
 // (the rest arrive on later turns as servers settle), so a hung server can
@@ -48,7 +53,10 @@ export const MCP_STDIO_SERVER_CONNECT_TIMEOUT_MS = 30 * 1000;
 // error instead of an opaque RPC "Request timeout".
 export const MCP_OAUTH_AUTHORIZATION_TIMEOUT_MS = 4 * 60 * 1000;
 // On-disk format of a persisted tool catalog; a file of any other version is
-// ignored and replaced by the next live list.
+// ignored and replaced by the next live list. Fields added after version 1
+// stay optional so other releases keep reading the same files: a bump would
+// drop every user's seeds once and make mixed-version CLIs and daemons
+// overwrite each other's catalogs.
 export const MCP_CATALOG_VERSION = 1;
 // Persisted tool catalogs live under the factory dir's cache, so deleting
 // that one folder resets every local cache.
@@ -83,6 +91,17 @@ export const MCP_PROTOCOL_ERA_RECORD_MAX_BYTES = 1024;
 // Bounds how many `input_required` continuations (MCP 2026-07-28 multi
 // round-trip requests) one request may take before it is abandoned.
 export const MCP_INPUT_REQUIRED_MAX_ROUNDS = 10;
+// The MCP Tasks extension key (2026-07-28), in server capabilities and in a
+// request's client-capabilities opt-in.
+export const MCP_TASKS_EXTENSION = 'io.modelcontextprotocol/tasks';
+// The one 2025 revision whose core protocol defines tasks.
+export const MCP_CORE_TASKS_PROTOCOL_VERSION = '2025-11-25';
+// Both the default interval between task polls and the shortest one a
+// server may ask for: `pollIntervalMs: 0` would otherwise spin.
+export const MCP_TASK_POLL_FLOOR_MS = 500;
+// Leads the selector that names an MCP server, or one of its tools, by
+// identity (`mcp:<server>[/<tool>]`) in tool settings and selection flags.
+export const MCP_SELECTOR_PREFIX = 'mcp:';
 // The statuses the spec has a dual-era client treat as "this endpoint does
 // not speak that revision" for an HTTP handshake: replies a 2025 server
 // gives instead of an answer.

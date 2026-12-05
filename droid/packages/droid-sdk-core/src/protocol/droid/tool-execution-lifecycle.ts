@@ -1,20 +1,18 @@
 import { ToolExecutionLifecyclePhase } from './enums';
 
+const PHASE_RANK: Record<ToolExecutionLifecyclePhase, number> = {
+  [ToolExecutionLifecyclePhase.StreamingInput]: 0,
+  [ToolExecutionLifecyclePhase.Queued]: 1,
+  [ToolExecutionLifecyclePhase.Executing]: 2,
+  [ToolExecutionLifecyclePhase.SettledAfterExecution]: 3,
+  [ToolExecutionLifecyclePhase.SettledWithoutExecution]: 3,
+  [ToolExecutionLifecyclePhase.SettledUnknown]: 3,
+};
+
 export function getToolExecutionLifecyclePhaseRank(
   phase: ToolExecutionLifecyclePhase
 ): number {
-  switch (phase) {
-    case ToolExecutionLifecyclePhase.StreamingInput:
-      return 0;
-    case ToolExecutionLifecyclePhase.Queued:
-      return 1;
-    case ToolExecutionLifecyclePhase.Executing:
-      return 2;
-    case ToolExecutionLifecyclePhase.SettledAfterExecution:
-    case ToolExecutionLifecyclePhase.SettledWithoutExecution:
-    case ToolExecutionLifecyclePhase.SettledUnknown:
-      return 3;
-  }
+  return PHASE_RANK[phase];
 }
 
 export function mergeToolExecutionLifecyclePhase(

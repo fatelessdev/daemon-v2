@@ -2,7 +2,7 @@ import { Box, Text } from 'ink';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { OutputStyle } from '@factory/common/cli';
+import { OutputStyle, type TuiDisplay } from '@factory/common/cli';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
   CURRENT_COMPACTION_MODEL,
@@ -11,6 +11,7 @@ import {
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import {
+  AnthropicConversationCacheMode,
   AutonomyLevel,
   DroidInteractionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
@@ -41,6 +42,7 @@ import {
   MISSION_ROLE_ROWS,
   SPEC_SAME_AS_MAIN_OPTION_ID,
   SUBAGENT_INHERIT_OPTION_ID,
+  SUBAGENT_ORG_DEFAULT_OPTION_ID,
   SUBAGENT_TIER_ROWS,
 } from '@/components/remote-settings/constants';
 import { RemoteSettingUnavailableReason } from '@/components/remote-settings/enums';
@@ -60,7 +62,9 @@ import {
   getRemoteAutonomyLevels,
   getRemoteCompactionLimit,
   getRemoteDefaultEffort,
+  getRemoteEffortFor,
   getRemoteDefaultSpecSaveDir,
+  getRemoteDisabledEfforts,
   getRemoteMissionDefaults,
   getRemoteModelName,
   getRemoteOutputStyleOptions,
@@ -68,9 +72,11 @@ import {
   getRemoteSubagentModel,
   getRemoteSupportedEfforts,
   getSubagentModelParams,
+  getSubagentOptionParams,
   getThisComputerValues,
   nextInCycle,
 } from '@/components/remote-settings/utils';
+import { nextAnthropicConversationCacheMode } from '@/components/SettingsList';
 import { getSpecModeReasoningEfforts } from '@/components/SpecModeModelConfigurator';
 import { SpecSaveDirSelector } from '@/components/SpecSaveDirSelector';
 import type { SettingsListInitialRow } from '@/components/types';
@@ -88,6 +94,7 @@ import {
   SETTINGS_MENU_OUTER_CHROME_ROWS,
   SETTINGS_SECTION_HEADER_ROW_IDS,
 } from '@/panes/constants';
+import { isMissionsV2TuiEnabled } from '@/services/mission/missionV2Access';
 import { getSettingsService } from '@/services/SettingsService';
 import {
   displayWidth as getDisplayWidth,
@@ -128,6 +135,8 @@ interface RemoteSettingsListProps {
   onManageCustomModels?: () => void;
   /** Opens this computer's `/settings` at the same row. */
   onOpenLocalSettings: (row: SettingsListInitialRow) => void;
+  /** The display this terminal is in, where its /settings shows one. */
+  tuiDisplay?: TuiDisplay;
   paneHeight?: number;
   onRowCountChange?: (count: number | undefined) => void;
 }
@@ -142,6 +151,7 @@ export function RemoteSettingsList({
   onClose,
   onManageCustomModels,
   onOpenLocalSettings,
+  tuiDisplay,
   paneHeight,
   onRowCountChange,
 }: RemoteSettingsListProps) {
@@ -156,9 +166,7 @@ export function RemoteSettingsList({
   const routedModelVisibilityFlag = useFeatureFlagValue(
     FactoryFeatureFlags.FactoryRouterPickVisibility
   );
-  const missionsV2Enabled = useFeatureFlagValue(
-    FactoryFeatureFlags.MissionsV2Tui
-  );
+  const missionsV2Enabled = isMissionsV2TuiEnabled();
   const missionV2Defaults = missionsV2Enabled && isMissionDefaultsSupported();
   // This computer's /settings hides the row when its org neither hands the
   // choice to users nor turns it on.
@@ -205,13 +213,14 @@ export function RemoteSettingsList({
     t('common:settings.remote.pickerTitle', { title, machine });
 
   const missionsHidden = areMissionsHidden();
+  const missionsTabHidden = !missionsV2Enabled && missionsHidden;
   const tabs = useMemo(
     () => [
       {
         id: SettingsTab.Session,
         label: t('common:settings.headerSessionDefaults'),
       },
-      ...(missionsHidden
+      ...(missionsTabHidden
         ? []
         : [
             {
@@ -236,13 +245,13 @@ export function RemoteSettingsList({
         label: t('common:settings.tabSubagents'),
       },
     ],
-    [missionsHidden, missionsV2Enabled, t]
+    [missionsTabHidden, missionsV2Enabled, t]
   );
 
   const canManageCustomModels = Boolean(onManageCustomModels);
   const thisComputerValues = useMemo(
-    () => getThisComputerValues(activeOrganization),
-    [activeOrganization]
+    () => getThisComputerValues(activeOrganization, tuiDisplay),
+    [activeOrganization, tuiDisplay]
   );
   const allRows = useMemo(
     () =>
@@ -257,10 +266,14 @@ export function RemoteSettingsList({
               outputStyle,
               routedModelVisibility,
               missionV2Defaults,
+              tuiFullscreen: tuiDisplay !== undefined,
             },
           }).filter(
-            // Mission Defaults rows leave with their tab, search included.
-            (row) => !missionsHidden || row.tab !== SettingsTab.Missions
+            // Hide legacy rows from the tab and search, not Workstream defaults.
+            (row) =>
+              !missionsHidden ||
+              row.tab !== SettingsTab.Missions ||
+              row.id === SettingsRowId.MissionV2Defaults
           )
         : [],
     [
@@ -273,6 +286,7 @@ export function RemoteSettingsList({
       outputStyle,
       routedModelVisibility,
       missionV2Defaults,
+      tuiDisplay,
     ]
   );
 
@@ -390,7 +404,6 @@ export function RemoteSettingsList({
             defaults.interactionMode === DroidInteractionMode.Spec
               ? DroidInteractionMode.Auto
               : DroidInteractionMode.Spec,
-          autonomyLevel: defaults.autonomyLevel ?? AutonomyLevel.Off,
         });
         return;
       case SettingsRowId.AutonomyLevel:
@@ -446,10 +459,12 @@ export function RemoteSettingsList({
       case SettingsRowId.CompactionModel:
         setPicker({ kind: 'compaction-model' });
         return;
-      case SettingsRowId.OneHourAnthropicCaching:
+      case SettingsRowId.AnthropicConversationCacheMode:
         save(row.key, {
-          enableOneHourAnthropicCaching:
-            !defaults.enableOneHourAnthropicCaching,
+          anthropicConversationCacheMode: nextAnthropicConversationCacheMode(
+            defaults.anthropicConversationCacheMode ??
+              AnthropicConversationCacheMode.FiveMinutes
+          ),
         });
         return;
       case SettingsRowId.CloudSessionSync:
@@ -536,10 +551,10 @@ export function RemoteSettingsList({
         specModel: model,
         supportedEfforts: efforts(model),
       });
+    const disabledEfforts = (model: string) =>
+      getRemoteDisabledEfforts(defaults, model);
     const effortFor = (model: string, current?: ReasoningEffort) =>
-      current && efforts(model).includes(current)
-        ? current
-        : getRemoteDefaultEffort(defaults, model);
+      getRemoteEffortFor(defaults, model, current);
     const modelSelectorProps = {
       paneHeight,
       hideTabs: true,
@@ -580,6 +595,7 @@ export function RemoteSettingsList({
             title={pickerTitle(t('common:settings.defaultReasoningLevel'))}
             currentEffort={effortFor(picker.model, defaults.reasoningEffort)}
             supportedEfforts={efforts(picker.model)}
+            disabledEfforts={disabledEfforts(picker.model)}
             onSelect={(effort: ReasoningEffort) =>
               picker.fromModelPicker
                 ? save(SettingsRowId.Model, {
@@ -642,6 +658,7 @@ export function RemoteSettingsList({
               defaults.specModeReasoningEffort
             )}
             supportedEfforts={specEfforts(picker.model)}
+            disabledEfforts={disabledEfforts(picker.model)}
             onSelect={(effort: ReasoningEffort) =>
               save(SettingsRowId.SpecModeModel, {
                 specModeModelId: picker.model,
@@ -664,6 +681,7 @@ export function RemoteSettingsList({
               title={pickerTitle(title)}
               currentEffort={effortFor(picker.model, current.effort)}
               supportedEfforts={efforts(picker.model)}
+              disabledEfforts={disabledEfforts(picker.model)}
               onSelect={(effort: ReasoningEffort) =>
                 apply(picker.model, effort)
               }
@@ -694,6 +712,9 @@ export function RemoteSettingsList({
         const { entry } = picker;
         const { tier, rowId } = entry;
         const current = getRemoteSubagentModel(defaults, tier);
+        const fallback = defaults.subagentModelFallbacks?.[`${tier}Model`];
+        const orgModelName =
+          fallback?.source === SettingsLevel.Org ? fallback.name : undefined;
         const title = t(`common:settings.${tier}TaskModel`);
         const apply = (model: string, effort?: ReasoningEffort) =>
           save(rowId, getSubagentModelParams(tier, model, effort));
@@ -705,6 +726,7 @@ export function RemoteSettingsList({
               )}
               currentEffort={effortFor(picker.model, current.effort)}
               supportedEfforts={efforts(picker.model)}
+              disabledEfforts={disabledEfforts(picker.model)}
               onSelect={(effort: ReasoningEffort) =>
                 apply(picker.model, effort)
               }
@@ -718,7 +740,13 @@ export function RemoteSettingsList({
         return (
           <ModelSelector
             {...modelSelectorProps}
-            currentModel={current.model ?? SUBAGENT_INHERIT_OPTION_ID}
+            currentModel={
+              orgModelName !== undefined &&
+              defaults.management?.subagent?.[`${tier}Model`]?.source ===
+                SettingsLevel.Org
+                ? SUBAGENT_ORG_DEFAULT_OPTION_ID
+                : (current.model ?? SUBAGENT_INHERIT_OPTION_ID)
+            }
             currentReasoningEffort={current.effort}
             title={pickerTitle(title)}
             additionalOptions={[
@@ -726,10 +754,20 @@ export function RemoteSettingsList({
                 id: SUBAGENT_INHERIT_OPTION_ID,
                 label: t('common:settings.subagentTaskInheritOption'),
               },
+              ...(orgModelName === undefined
+                ? []
+                : [
+                    {
+                      id: SUBAGENT_ORG_DEFAULT_OPTION_ID,
+                      label: t('common:settings.subagentTaskOrgDefaultOption', {
+                        name: orgModelName,
+                      }),
+                    },
+                  ]),
             ]}
             onOptionSelect={(optionId: string) => {
-              if (optionId !== SUBAGENT_INHERIT_OPTION_ID) return;
-              save(rowId, { subagentInheritTiers: [tier] });
+              const params = getSubagentOptionParams(tier, optionId);
+              if (params) save(rowId, params);
             }}
             onSelect={(model: string) => {
               if (efforts(model).length > 1 && !reasoningManaged) {

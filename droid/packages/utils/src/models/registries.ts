@@ -31,6 +31,7 @@ import {
 } from '../transcription-models';
 import { TRANSCRIPTION_MODEL_REGISTRY } from '../transcription-models/constants';
 
+import type { IsFeatureFlagEnabled } from '../llm/types';
 import type {
   ModelRegistries,
   NonChatModelConfig,
@@ -38,7 +39,6 @@ import type {
   ProxyModelConfig,
   ProxyModelGateFlags,
 } from './types';
-import type { IsFeatureFlagEnabled } from '../llm/types';
 import type { FactoryFeatureFlag } from '@factory/common/feature-flags';
 import type { ProxyModelId } from '@factory/common/llm';
 import type { InferenceRegion } from '@factory/common/shared';

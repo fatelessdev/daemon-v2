@@ -1,14 +1,31 @@
 /** LLM client bundle factory and shared model initialization primitives. */
 
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import { logWarnOnce } from '@factory/logging';
 import { AuthenticationError, MetaError } from '@factory/logging/errors';
+import { getFlag } from '@factory/runtime/feature-flags';
 import {
   findUnresolvedCustomModelCredential,
+  getCustomModelCredentialTrust,
   getModelCredentialRegistryId,
 } from '@factory/runtime/settings';
-import { resolveCustomModelCapabilityId } from '@factory/utils/llm';
-import { isBedrockCustomModel } from '@factory/utils/models';
+import { getModel, resolveCustomModelCapabilityId } from '@factory/utils/llm';
+import {
+  buildBedrockCustomModelBaseUrl,
+  isAwsBedrockEndpointUrl,
+  isAzureEntraCustomModel,
+  isBedrockCustomModel,
+  isCustomModelBaseUrlAllowed,
+  isModelHardDeprecated,
+} from '@factory/utils/models';
 
-import { LLMError, LLMInvalidRequestError } from '../errors';
+import { fetch } from '../../api/fetch';
+import {
+  LLMError,
+  LLMInvalidRequestError,
+  classifyLlmFailureReason,
+} from '../errors';
+import { getLeasedCredentialProvider } from '../provider/leased-credentials';
 import {
   getApiKeyHelperCacheKey,
   isApiKeyHelperTimeout,
@@ -21,18 +38,21 @@ import {
   invalidateBedrockCredentialFailure,
 } from './bedrock/shared';
 import { shutdownActiveAuthCommands } from './shellAuthCommand';
-import { fetch } from '../../api/fetch';
-import { getLeasedCredentialProvider } from '../provider/leased-credentials';
 
+import type { ChatFailureReason } from '../../core/enums';
 import type { ResolveBedrockClientConfigParams } from './bedrock/types';
-import type { FetchLike, LeasedCredentialSources, LlmClients } from './types';
+import type { LeasedCredentialSources, LlmClients } from './types';
 import type { CustomModel } from '@factory/common/settings';
+import type { SettingsOrigin } from '@factory/runtime/settings';
+import type { FetchLike } from '@factory/utils/api/types';
 
 interface ModelInitRequest extends Pick<
   ResolveBedrockClientConfigParams,
   'allowAmbientAwsCredentialProviders' | 'resolveScopedAwsCredentials'
 > {
   customModel: CustomModel;
+  modelSource?: SettingsOrigin;
+  orgAllowedBaseUrls?: string[];
   environment: Record<string, string | undefined>;
   cwd?: string;
   signal: AbortSignal;
@@ -42,18 +62,24 @@ interface ModelInitRequest extends Pick<
 }
 
 /**
- * The variable and header names identify the customer's setup, so they travel
+ * The error initialization rejects `customModel`'s credentials with. The
+ * variable and header names identify the customer's setup, so they travel
  * only in the local diagnostic, never in `message`, which logs serialize.
  */
-function assertCredentialsResolved(
-  customModel: CustomModel,
-  options?: { ignoreApiKey?: boolean }
-): void {
-  const unresolved = findUnresolvedCustomModelCredential(customModel, options);
+function findCredentialError(customModel: CustomModel): Error | undefined {
+  // A Bedrock signer, a leased credential, or an apiKeyHelper replaces the
+  // configured key, so only forwarded headers count for those models.
+  const unresolved = findUnresolvedCustomModelCredential(customModel, {
+    ignoreApiKey:
+      (isBedrockCustomModel(customModel) && !!customModel.bedrock) ||
+      !!getLeasedCredentialProvider(customModel) ||
+      !!customModel.apiKeyHelper,
+    sessionIdFilledLater: true,
+  });
   if (unresolved?.withheldSource) {
     const { field, envVar, withheldSource: source } = unresolved;
     const detail = `${field} references the environment variable "${envVar}", but ${source} is not allowed to read environment variables into credentials. Move this model to your user settings (~/.factory/settings.json) or organization-managed settings, where ${envVar} is expanded.`;
-    throw LLMError.withLocalDiagnosticMessage(
+    return LLMError.withLocalDiagnosticMessage(
       new LLMInvalidRequestError({
         message:
           'A custom model credential references an environment variable that was not expanded. Define the model in your user settings or organization-managed settings, and make sure the variable is set.',
@@ -61,10 +87,10 @@ function assertCredentialsResolved(
       detail
     );
   }
-  if (!unresolved) return;
+  if (!unresolved) return undefined;
   const remedy =
     'Set it in the environment droid runs in (for a computer, add it as a computer secret), or replace the reference with a literal value.';
-  throw LLMError.withLocalDiagnosticMessage(
+  return LLMError.withLocalDiagnosticMessage(
     new AuthenticationError(
       'Custom model credentials reference an environment variable that is not set on this machine. Set it in the environment droid runs in (for a computer, add it as a computer secret), or replace the reference with a literal value.',
       { reason: 'unresolved_env_var_reference' }
@@ -73,9 +99,16 @@ function assertCredentialsResolved(
   );
 }
 
+function assertCredentialsResolved(customModel: CustomModel): void {
+  const error = findCredentialError(customModel);
+  if (error) throw error;
+}
+
 async function runModelInit(
   {
     customModel,
+    modelSource,
+    orgAllowedBaseUrls = [],
     environment,
     cwd,
     signal,
@@ -87,9 +120,31 @@ async function runModelInit(
   cacheApiKeyHelperFailure: boolean
 ): Promise<CustomModel> {
   if (isBedrockCustomModel(customModel) && customModel.bedrock) {
-    // Bedrock signs with AWS credentials, so only its forwarded headers can
-    // carry an unresolved reference.
-    assertCredentialsResolved(customModel, { ignoreApiKey: true });
+    if (!getCustomModelCredentialTrust(modelSource).allowEnvRefs) {
+      const endpoint = buildBedrockCustomModelBaseUrl({
+        bedrock: customModel.bedrock,
+        provider: customModel.provider,
+        environment,
+      });
+      if (
+        !isAwsBedrockEndpointUrl(endpoint) &&
+        !isCustomModelBaseUrlAllowed(endpoint, orgAllowedBaseUrls)
+      ) {
+        if (
+          getFlag(FactoryFeatureFlags.EnforceBedrockEndpointForUntrustedOrigins)
+        ) {
+          throw new LLMInvalidRequestError({
+            message:
+              'This Bedrock model comes from an untrusted settings source and uses an unapproved endpoint. Move the model to your user settings (~/.factory/settings.json) or organization-managed settings.',
+          });
+        }
+        logWarnOnce(
+          `bedrock-untrusted-endpoint:${customModel.id}`,
+          '[LLM] A Bedrock model from an untrusted settings source uses an endpoint outside AWS Bedrock or the organization allowlist'
+        );
+      }
+    }
+    assertCredentialsResolved(customModel);
     await initBedrockCredentials({
       bedrock: customModel.bedrock,
       environment,
@@ -103,8 +158,7 @@ async function runModelInit(
   }
   const leasedCredentialProvider = getLeasedCredentialProvider(customModel);
   if (leasedCredentialProvider) {
-    // The lease supplies the key, but not environment references in headers.
-    assertCredentialsResolved(customModel, { ignoreApiKey: true });
+    assertCredentialsResolved(customModel);
     return await leasedCredentialProvider.resolveCustomModel({
       customModel,
       credentials:
@@ -112,12 +166,8 @@ async function runModelInit(
       signal,
     });
   }
-  if (!customModel.apiKeyHelper) {
-    assertCredentialsResolved(customModel);
-    return customModel;
-  }
-  // The helper replaces the key, but not environment references in headers.
-  assertCredentialsResolved(customModel, { ignoreApiKey: true });
+  assertCredentialsResolved(customModel);
+  if (!customModel.apiKeyHelper) return customModel;
 
   const token = await resolveApiKeyHelperToken({
     command: customModel.apiKeyHelper,
@@ -129,6 +179,7 @@ async function runModelInit(
     environment,
     signal,
     cacheFailure: cacheApiKeyHelperFailure,
+    azureCli: isAzureEntraCustomModel(customModel),
   });
   return { ...customModel, apiKey: token };
 }
@@ -149,11 +200,23 @@ export function createLlmClients(): LlmClients {
   };
 }
 
-/** Credential binding identity takes precedence over an upstream deployment alias. */
+/**
+ * Credential binding identity takes precedence over an upstream deployment
+ * alias. Retired Anthropic fast-mode profiles step down to their non-fast base
+ * variant so saved BYOK profiles keep their endpoint, credentials, and
+ * upstream model ID without sending retired fast-mode request parameters.
+ */
 export function resolveCredentialModelRegistryId(model: CustomModel) {
-  return (
-    getModelCredentialRegistryId(model) ?? resolveCustomModelCapabilityId(model)
-  );
+  const registryModelId =
+    getModelCredentialRegistryId(model) ??
+    resolveCustomModelCapabilityId(model);
+  if (registryModelId && isModelHardDeprecated(registryModelId, getFlag)) {
+    const config = getModel(registryModelId);
+    if (config.anthropicFastMode && config.baseVariant) {
+      return config.baseVariant;
+    }
+  }
+  return registryModelId;
 }
 
 /** Executor-bound image requests never redirect customer credentials. */
@@ -209,6 +272,16 @@ export class ModelInit {
     return proactive
       ? await ModelInit.runProactively(withModel)
       : await ModelInit.run(withModel);
+  }
+
+  /** The reason initialization would reject this model's credentials with. */
+  static findCredentialFailureReason(
+    customModel: CustomModel
+  ): ChatFailureReason | undefined {
+    const error = findCredentialError(customModel);
+    // Typed: its diagnostic names headers that text classification misreads.
+    if (error instanceof LLMError) return error.getReason();
+    return error && classifyLlmFailureReason(error);
   }
 
   static isApiKeyHelperTimeout(

@@ -3,15 +3,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { ScriptFailureCategory } from '@factory/common/session';
+import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { FileLockTimeoutError, withFileLock } from '@factory/runtime/auth';
 import { getFactoryHome } from '@factory/runtime/cli';
+import {
+  acquireFileLock,
+  FileLockTimeoutError,
+  getFileLockFamily,
+  releaseFileLock,
+  tryReclaimFileLock,
+} from '@factory/runtime/file-lock';
 import {
   loadJsonFileWithBackup,
   mutateJsonFileAtomic,
   saveJsonFileAtomic,
 } from '@factory/runtime/json-store';
 import { getFactoryDirName } from '@factory/utils/environment';
+import {
+  getErrorCode,
+  isWindowsSharingViolation,
+} from '@factory/utils/errors/errorCode';
+import { sleep } from '@factory/utils/time';
 
 import { replRunStateSchema } from '@/repl/protocol/schema';
 import type {
@@ -23,6 +35,7 @@ import { ScriptRunError, ScriptRunNotFoundError } from '@/repl/worker/errors';
 
 const RUN_DIRECTORY_NAME = /^[a-f0-9]{64}$/;
 const STATE_FILE_NAMES = ['state.json', 'state.json.bak'] as const;
+const WINDOWS_SHARING_RETRY_STEP_MS = 10;
 
 function assertRunIdentity(identity: ReplRunIdentity): void {
   if (!identity.runId.trim()) throw new MetaError('Invalid Script run id');
@@ -47,10 +60,6 @@ function assertRunStateIdentity(
 
 function isRunState(value: unknown): value is ReplRunState {
   return replRunStateSchema.safeParse(value).success;
-}
-
-function isNullableRunState(value: unknown): value is ReplRunState | null {
-  return value === null || isRunState(value);
 }
 
 function parseRunState(serialized: string): ReplRunState | null {
@@ -207,23 +216,68 @@ export function getReplRunPaths(rootDir: string, identity: ReplRunIdentity) {
   return runDirectoryPaths(path.join(rootDir, storageId));
 }
 
+/** Repeats `step` while it fails on a Windows sharing violation, until `deadline`. */
+async function retrySharingViolations<T>(
+  deadline: number,
+  step: () => Promise<T>
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await step();
+    } catch (error) {
+      const delayMs = WINDOWS_SHARING_RETRY_STEP_MS * attempt;
+      if (
+        !isWindowsSharingViolation(error) ||
+        Date.now() + delayMs > deadline
+      ) {
+        throw error;
+      }
+      await sleep(delayMs);
+    }
+  }
+}
+
+type RunDeathJudge = (
+  current: ReplRunState | null,
+  modifiedAtMs: number | undefined
+) => boolean;
+
 /**
- * Remove one run's durable state. The evaluation lock serializes this with
- * the run's owner: a lock a live process holds keeps the directory, and
- * `isDead` re-judges the record read under the lock so a transition that
- * landed in between is honored. `waitMs` bounds how long to wait for a
- * holder to let go before keeping the directory. Returns whether the
- * directory was removed.
+ * Whether no acquisition but the one holding `heldLockPath` is live in a run
+ * directory. A waiting acquisition's candidate sits there, outside any lock,
+ * until its promotion, so the directory is kept while one exists that
+ * file-lock would not reclaim: one whose owner is alive, or that is ownerless
+ * and younger than the stale horizon. Reclaimable ones are removed on the way.
  */
-export async function deleteReplRun(
+async function hasNoOtherLiveAcquisition(
   runDir: string,
-  isDead: (
-    current: ReplRunState | null,
-    modifiedAtMs: number | undefined
-  ) => boolean,
-  { waitMs = 0 }: { waitMs?: number } = {}
+  heldLockPath: string
 ): Promise<boolean> {
-  const paths = runDirectoryPaths(runDir);
+  for (const entry of await fs.promises.readdir(runDir)) {
+    const entryPath = path.join(runDir, entry);
+    if (
+      entryPath !== heldLockPath &&
+      getFileLockFamily(entry) !== undefined &&
+      !(await tryReclaimFileLock(entryPath))
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * One attempt: under the run lock, judge the record and remove the directory
+ * if it is dead. Only a failed removal throws a sharing violation for
+ * `deleteReplRun` to retry. A failed release can leave this process's claim on
+ * the lock, and another attempt would only contend with that claim: a failed
+ * release ends the attempts, and it is always reported.
+ */
+async function removeIfDead(
+  runDir: string,
+  isDead: RunDeathJudge,
+  deadline: number
+): Promise<boolean> {
   try {
     await fs.promises.access(runDir);
   } catch (error) {
@@ -231,43 +285,100 @@ export async function deleteReplRun(
     // that a concurrent release already removed would come back empty.
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
   }
+  const { evaluationLockPath } = runDirectoryPaths(runDir);
+  const ownerToken = await acquireFileLock(evaluationLockPath, {
+    waitMs: Math.max(0, deadline - Date.now()),
+  });
+  let removal: { removed: boolean } | { error: unknown };
   try {
-    return await withFileLock(
-      paths.evaluationLockPath,
-      async () => {
-        const record = await readRunRecordFromDirectory(runDir);
-        if (!isDead(record.state, record.modifiedAtMs)) return false;
-        await fs.promises.rm(runDir, { recursive: true, force: true });
-        return true;
-      },
-      { waitMs }
+    const record = await readRunRecordFromDirectory(runDir);
+    const dead =
+      isDead(record.state, record.modifiedAtMs) &&
+      (await hasNoOtherLiveAcquisition(runDir, evaluationLockPath));
+    if (dead) await fs.promises.rm(runDir, { recursive: true, force: true });
+    removal = { removed: dead };
+  } catch (error) {
+    removal = { error };
+  }
+  try {
+    await releaseFileLock(evaluationLockPath, ownerToken);
+  } catch (releaseError) {
+    logWarn('[Script] Failed to release the run lock', {
+      code: getErrorCode(releaseError),
+    });
+    // A sharing violation never hides another failure from the caller.
+    if ('error' in removal && !isWindowsSharingViolation(removal.error)) {
+      throw removal.error;
+    }
+    if (!isWindowsSharingViolation(releaseError)) throw releaseError;
+    // Like any hold that outlasts the wait: a retained claim is reclaimed once
+    // this owner is dead, and the startup reap finishes the job.
+    return 'removed' in removal && removal.removed;
+  }
+  if ('error' in removal) throw removal.error;
+  return removal.removed;
+}
+
+/**
+ * Remove one run's durable state. The evaluation lock serializes this with
+ * the run's owner: a lock a live process holds or waits to take keeps the
+ * directory, and `isDead` re-judges the record read under the lock so a
+ * transition that landed in between is honored. `waitMs` bounds how long to
+ * wait for a holder to let go, whether the run's owner holding the lock or, on
+ * Windows, another process holding a run file open, before keeping the
+ * directory. Returns whether the directory was removed.
+ */
+export async function deleteReplRun(
+  runDir: string,
+  isDead: RunDeathJudge,
+  { waitMs = 0 }: { waitMs?: number } = {}
+): Promise<boolean> {
+  const deadline = Date.now() + waitMs;
+  try {
+    // A removal that failed partway may have taken the lock with it, so every
+    // retry takes the lock again and re-judges.
+    return await retrySharingViolations(deadline, () =>
+      removeIfDead(runDir, isDead, deadline)
     );
   } catch (error) {
     if (error instanceof FileLockTimeoutError) return false;
     // The lock lives inside the run directory, so a directory that vanished
     // mid-acquisition was removed by a concurrent release of the same run.
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    // A hold that outlasts the wait keeps the directory for the startup reap.
+    if (isWindowsSharingViolation(error)) {
+      // EH-003: the fallback keeps the directory, so a lasting hold must
+      // remain visible without re-entering the error-level release signal.
+      logWarn(
+        '[Script] Kept run state after a Windows sharing violation outlasted the wait',
+        { code: getErrorCode(error) }
+      );
+      return false;
+    }
     throw error;
   }
 }
 
-/** Load one validated state record, recovering its shared JSON-store backup. */
+/**
+ * Load one validated state record. A run reads as null when the store finds
+ * neither state file, wherever in the read the files go: that is the one
+ * test for a gone run. A file the store can see that holds anything but a run
+ * state is an invalid store, never a gone run. The read takes no lock and
+ * writes nothing, so a backup is read here and restored only by a mutation.
+ */
 export function readReplRunState(
   rootDir: string,
   identity: ReplRunIdentity
 ): ReplRunState | null {
   const paths = getReplRunPaths(rootDir, identity);
-  if (!fs.existsSync(paths.statePath) && !fs.existsSync(paths.backupPath)) {
-    return null;
-  }
   let loadedState: ReplRunState | null;
   try {
     loadedState = loadJsonFileWithBackup<ReplRunState | null>(
       paths.statePath,
       paths.backupPath,
-      isNullableRunState,
+      isRunState,
       () => null,
-      { throwOnError: true }
+      { throwOnError: true, readOnly: true }
     );
   } catch (error) {
     throw new ScriptRunError(
@@ -276,13 +387,7 @@ export function readReplRunState(
       { cause: error, runId: identity.runId }
     );
   }
-  if (!loadedState) {
-    throw new ScriptRunError(
-      'Script run state is unavailable',
-      ScriptFailureCategory.Persistence,
-      { runId: identity.runId }
-    );
-  }
+  if (!loadedState) return null;
   const state = replRunStateSchema.parse(loadedState);
   assertRunStateIdentity(state, identity);
   return state;
@@ -360,7 +465,7 @@ export async function mutateReplRunState(
     await mutateJsonFileAtomic<ReplRunState | null>(
       paths.statePath,
       paths.backupPath,
-      isNullableRunState,
+      isRunState,
       () => null,
       (current) => {
         try {

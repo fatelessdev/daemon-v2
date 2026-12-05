@@ -11,16 +11,12 @@ import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 
+import { RIPGREP_DEFAULTS } from '@/utils/constants';
 import { RipgrepFailure, RipgrepOutput } from '@/utils/enums';
 import { RipgrepError } from '@/utils/errors';
 import { ensureRipgrepBinary } from '@/utils/ripgrepEmbedded';
 
 import type { Readable } from 'stream';
-
-const RIPGREP_DEFAULTS = {
-  TIMEOUT: 10_000, // 10 seconds
-  MAX_BUFFER: 20 * 1024 * 1024, // 20MB buffer to handle large result sets
-} as const;
 
 const MAX_BUFFER_TRUNCATION_WARNING =
   '\n[Results truncated: output exceeded maximum buffer size. Narrow your search pattern or use glob_pattern/type to filter results.]';
@@ -452,7 +448,7 @@ export async function executeRipgrep(
         maxRecords?: never;
       }
   )
-): Promise<{ stdout: string; stderr: string }> {
+): Promise<{ stdout: string; stderr: string; truncated: boolean }> {
   const {
     timeout = RIPGREP_DEFAULTS.TIMEOUT,
     maxBuffer = RIPGREP_DEFAULTS.MAX_BUFFER,
@@ -552,6 +548,7 @@ export async function executeRipgrep(
         sanitizeRipgrepDiagnostics(result.stderr || ''),
         result.recordsDropped
       ),
+      truncated: false,
     };
   } catch (error: unknown) {
     // Handle different exit codes appropriately
@@ -583,7 +580,11 @@ export async function executeRipgrep(
       // parsers that consume stdout as line-delimited data are not corrupted.
       if (overflowed) {
         if (hasRipgrepResults(stdout, output)) {
-          return { stdout, stderr: stderr + MAX_BUFFER_TRUNCATION_WARNING };
+          return {
+            stdout,
+            stderr: stderr + MAX_BUFFER_TRUNCATION_WARNING,
+            truncated: true,
+          };
         }
         const overflowMessage = 'Search output exceeded the maximum buffer';
         throw new RipgrepError(
@@ -601,7 +602,7 @@ export async function executeRipgrep(
 
       // Exit code 1 means "no matches found" which is OK for file listing
       if (errorWithCode.code === RIPGREP_EXIT_CODES.NO_MATCHES) {
-        return { stdout: '', stderr: '' };
+        return { stdout: '', stderr: '', truncated: false };
       }
 
       // When `timeout` elapses execFile kills the child with a signal and
@@ -649,6 +650,7 @@ export async function executeRipgrep(
               stderr,
               errorWithCode.recordsDropped === true
             ),
+            truncated: false,
           };
         }
         const reportedMessage =

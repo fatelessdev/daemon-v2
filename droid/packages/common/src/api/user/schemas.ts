@@ -1,19 +1,26 @@
 import { z } from 'zod';
 
-import { readableListSchema } from '@factory/droid-sdk-core/protocol/shared';
-
 import {
-  DEFAULT_SESSION_SIDEBAR_HIDDEN_HEADER_ITEMS,
-  MAX_COMPACTION_TOKEN_LIMIT,
-  SESSION_SIDEBAR_LAYOUT_IDS_MAX,
-  SESSION_SIDEBAR_SECTION_NAME_MAX_LENGTH,
-  SESSION_SIDEBAR_VIEW_NAME_MAX_LENGTH,
-  USER_MISSION_MACHINES_MAX,
-} from './constants';
-import { SessionSidebarBuiltInSection } from './enums';
-import { MISSION_MACHINE_DESCRIPTION_MAX_LENGTH } from '../../session/tags/constants';
-import { MissionMachineTargetKind } from '../../session/tags/enums';
-import { MissionRemoteMachineTargetSchema } from '../../session/tags/schema';
+  DAEMON_CHECKOUT_METADATA_PATH_MAX_LENGTH,
+  DaemonCheckoutMetadataSchema,
+} from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  MISSION_MACHINE_DESCRIPTION_MAX_LENGTH,
+  MissionMachineComputerSizeSchema,
+  MissionMachineTargetKind,
+  MissionRemoteMachineTargetSchema,
+  missionMachineListingKey,
+  withMissionMachineSize,
+  missionMachineTargetKey,
+} from '@factory/droid-sdk-core/protocol/session';
+import {
+  readableListSchema,
+  UnknownKindVariantSchema,
+  unknownKindVariant,
+  wireRole,
+  withUnknownVariant,
+} from '@factory/droid-sdk-core/protocol/shared';
+
 import { FactoryDroidSessionListItemSchema } from '../../sessionV2/schema';
 import { SessionDefaultSettingsSchema } from '../../settings/schema';
 import { AGENT_PROFILE_CUSTOM_INSTRUCTIONS_MAX_LENGTH } from '../organization/agent-profiles/constants';
@@ -23,8 +30,22 @@ import {
   SandboxEnvironmentSelectorAliasConstraintSchema,
 } from '../v0/environments/schemas';
 import { ExecutionTemplateIdSchema } from '../v0/templates/schemas';
+import {
+  CODE_REVIEW_VIEW_NAME_MAX_LENGTH,
+  CODE_REVIEW_VIEW_QUERY_MAX_LENGTH,
+  DEFAULT_SESSION_SIDEBAR_HIDDEN_HEADER_ITEMS,
+  MAX_COMPACTION_TOKEN_LIMIT,
+  SESSION_SIDEBAR_CHECKOUT_HEADS_SAVE_MAX,
+  SESSION_SIDEBAR_LAYOUT_IDS_MAX,
+  SESSION_SIDEBAR_SECTION_NAME_MAX_LENGTH,
+  SESSION_SIDEBAR_VIEW_NAME_MAX_LENGTH,
+  USER_MISSION_MACHINES_MAX,
+} from './constants';
+import { SessionSidebarBuiltInSection } from './enums';
 
 const MAX_MODEL_ID_LENGTH = 512;
+const SESSION_SIDEBAR_CHECKOUT_BRANCH_MAX_LENGTH = 1024;
+const SESSION_SIDEBAR_CHECKOUT_MACHINE_ID_MAX_LENGTH = 256;
 const MAX_USER_SESSION_USAGE_SESSIONS = 100;
 
 const CloudModelIdSchema = z.string().min(1).max(MAX_MODEL_ID_LENGTH);
@@ -202,70 +223,357 @@ const UserMissionMachineDescriptionSchema = z
  * One machine a user adds to every mission they start. The tag's `label` is
  * not stored: the wizard derives it from the machine's current name at
  * mission start (`newMissionMachineLabel`), so renames and collisions with
- * the default template resolve themselves.
+ * the default machine resolve themselves.
  */
 export const UserMissionMachineSchema = z
   .object({
+    // Tag readers keep unknown target fields; saved defaults never store them.
     target: MissionRemoteMachineTargetSchema,
     description: UserMissionMachineDescriptionSchema,
   })
   .strict();
 
-/** The template a user's missions delegate to first. */
-export const UserMissionDefaultTemplateSchema = z
+/** A template default under the field released clients read. */
+const UserMissionDefaultTemplateSchema = z
   .object({
     templateId: z.string().trim().min(1),
     description: UserMissionMachineDescriptionSchema,
   })
   .strict();
 
+const [MissionComputerTargetSchema, MissionTemplateTargetSchema] =
+  MissionRemoteMachineTargetSchema.options;
+
+/**
+ * A size as read back in the released view: one this version cannot parse
+ * reads as the size launches get by default.
+ */
+const MissionMachineComputerSizeReadSchema =
+  MissionMachineComputerSizeSchema.optional().catch(undefined);
+
+/**
+ * A size as read back in `current`, which a replace save sends back whole:
+ * read exactly, keeping keys a later version adds, or not at all.
+ */
+const MissionMachineComputerSizeExactReadSchema =
+  MissionMachineComputerSizeSchema.passthrough().optional();
+
+/**
+ * A machine as read back. Clients save the settings whole, so keys a later
+ * version adds are kept for the save to send back.
+ */
+function userMissionMachineReadSchema<Size extends z.ZodTypeAny>(size: Size) {
+  return z
+    .object({
+      target: z.discriminatedUnion('kind', [
+        MissionComputerTargetSchema.passthrough(),
+        MissionTemplateTargetSchema.passthrough(),
+      ]),
+      description: z.string(),
+      /** Served only in `current`, on environment machines. */
+      size,
+    })
+    .passthrough();
+}
+
+const UserMissionMachineReadSchema = userMissionMachineReadSchema(
+  MissionMachineComputerSizeReadSchema
+);
+
+/**
+ * A machine of `current`. A target kind this version doesn't know reads as
+ * such and then fails the machine, so `current` drops out whole rather than
+ * a save sending the list back without it.
+ */
+const UserMissionMachineExactReadSchema = userMissionMachineReadSchema(
+  MissionMachineComputerSizeExactReadSchema
+)
+  .extend({
+    target: withUnknownVariant(
+      UserMissionMachineReadSchema.shape.target,
+      UnknownKindVariantSchema,
+      unknownKindVariant
+    ),
+  })
+  .transform((machine, context) => {
+    if (machine.target.kind === 'unknown') {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['target'],
+        message:
+          'A machine of the current list has a target this version cannot read.',
+      });
+      return z.NEVER;
+    }
+    return { ...machine, target: machine.target };
+  });
+
+/**
+ * A default machine as read back. One whose target this version cannot
+ * read, such as a kind added later, reads as no default rather than failing
+ * the whole settings.
+ */
+const UserMissionDefaultMachineReadSchema = UserMissionMachineReadSchema.extend(
+  {
+    target: withUnknownVariant(
+      UserMissionMachineReadSchema.shape.target,
+      UnknownKindVariantSchema,
+      unknownKindVariant
+    ),
+  }
+)
+  .optional()
+  .transform((machine) =>
+    machine === undefined || machine.target.kind === 'unknown'
+      ? undefined
+      : { ...machine, target: machine.target }
+  );
+
+/**
+ * Folds a template default, served under `defaultTemplate` because released
+ * readers keep it, into `defaultMachine`. Keys a later version adds to
+ * `defaultTemplate` stay on the machine, so a save sends them back.
+ */
+function foldDefaultTemplate<
+  Settings extends {
+    defaultTemplate?: { templateId: string; description: string };
+    defaultMachine?: z.infer<typeof UserMissionMachineSchema>;
+  },
+>({
+  defaultTemplate,
+  defaultMachine,
+  ...settings
+}: Settings): Omit<Settings, 'defaultTemplate' | 'defaultMachine'> & {
+  defaultMachine?: z.infer<typeof UserMissionMachineSchema>;
+} {
+  if (defaultMachine !== undefined) return { ...settings, defaultMachine };
+  if (defaultTemplate === undefined) return settings;
+  const { templateId, description, ...extensions } = defaultTemplate;
+  return {
+    ...settings,
+    defaultMachine: {
+      ...extensions,
+      target: { kind: MissionMachineTargetKind.Template, templateId },
+      description,
+    },
+  };
+}
+
+const ONLY_ENVIRONMENT_SIZES_MESSAGE =
+  'Only environment machines have a computer size.';
+
+/** A machine with its computer size, as the one-list Mission Defaults store it. */
+export const UserMissionMachineWithSizeSchema = UserMissionMachineSchema.extend(
+  {
+    /** Environment machines only; absent: the size launches get by default. */
+    size: MissionMachineComputerSizeSchema.optional(),
+  }
+)
+  .strip()
+  .superRefine(({ target, size }, context) => {
+    if (size && target.kind !== MissionMachineTargetKind.Template) {
+      context.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['size'],
+        message: ONLY_ENVIRONMENT_SIZES_MESSAGE,
+      });
+    }
+  });
+
+/**
+ * A user's Mission Defaults as one list with sizes, stored apart from the
+ * released `missionDefaultSettings`. The default machine is an entry like
+ * the others; an environment may repeat at different sizes.
+ */
+export const UserMissionDefaultSettingsWithSizesSchema = wireRole(
+  z
+    .object({
+      remoteDelegationEnabled: z.boolean(),
+      defaultMachine: UserMissionMachineWithSizeSchema.optional(),
+      orchestratorCompactionTokenLimit:
+        CloudCompactionTokenLimitSchema.optional(),
+      machines: z
+        .array(UserMissionMachineWithSizeSchema)
+        .max(
+          USER_MISSION_MACHINES_MAX,
+          `Mission defaults can list at most ${USER_MISSION_MACHINES_MAX} machines, counting each computer size of an environment.`
+        ),
+    })
+    .superRefine(({ defaultMachine, machines }, ctx) => {
+      const seen = new Set<string>(
+        defaultMachine
+          ? [
+              missionMachineListingKey(
+                withMissionMachineSize(
+                  defaultMachine.target,
+                  defaultMachine.size
+                )
+              ),
+            ]
+          : []
+      );
+      machines.forEach(({ target, size }, index) => {
+        const key = missionMachineListingKey(
+          withMissionMachineSize(target, size)
+        );
+        if (seen.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['machines', index, 'target'],
+            message: size
+              ? 'Each machine can be listed only once at each size.'
+              : 'Each machine can be listed only once.',
+          });
+        }
+        seen.add(key);
+      });
+    }),
+  'write'
+);
+
 /**
  * A user's Missions 2.0 defaults for one org. Shape check only: that each
  * target is one the user may run agents on needs lookups and is the save
  * handler's job. Reads never re-validate stored data.
  */
-export const UserMissionDefaultSettingsSchema = z
-  .object({
-    /** Off means missions start with no machines beyond the orchestrator's. */
-    remoteDelegationEnabled: z.boolean(),
-    /** Absent until the user picks one; missions then start without a default machine. */
-    defaultTemplate: UserMissionDefaultTemplateSchema.optional(),
-    /**
-     * Context tokens an orchestrator may use before compacting, whatever its
-     * model. Running orchestrators read it live rather than from the mission
-     * tag; absent means DEFAULT_MISSION_ORCHESTRATOR_COMPACTION_TOKEN_LIMIT.
-     */
-    orchestratorCompactionTokenLimit:
-      CloudCompactionTokenLimitSchema.optional(),
-    machines: z.array(UserMissionMachineSchema).max(USER_MISSION_MACHINES_MAX),
-  })
-  .strict()
-  .superRefine(({ defaultTemplate, machines }, ctx) => {
-    // The default template is already one of the mission's machines, so an
-    // additional entry for it would show the orchestrator the same machine twice.
-    const seen = new Set<string>(
-      defaultTemplate ? [`template:${defaultTemplate.templateId}`] : []
-    );
-    machines.forEach(({ target }, index) => {
-      const key =
-        target.kind === MissionMachineTargetKind.Computer
-          ? `computer:${target.computerId}`
-          : `template:${target.templateId}`;
-      if (seen.has(key)) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ['machines', index, 'target'],
-          message: 'Each machine can be listed only once.',
-        });
-      }
-      seen.add(key);
-    });
-  });
+export const UserMissionDefaultSettingsSchema = wireRole(
+  z
+    .object({
+      /** Off means missions start with no machines beyond the orchestrator's. */
+      remoteDelegationEnabled: z.boolean(),
+      /**
+       * A template default is saved and served here, not in `defaultMachine`,
+       * so released readers keep it. Reads fold it into `defaultMachine`.
+       */
+      defaultTemplate: UserMissionDefaultTemplateSchema.optional(),
+      /**
+       * The machine a user's missions start their orchestrator on, and that
+       * agents run on when the orchestrator names none. A default released
+       * readers cannot parse, such as a computer, is served only to clients
+       * that ask with `includeDefaultMachine`. Absent until the user picks
+       * one; missions then start without a default machine.
+       */
+      defaultMachine: UserMissionMachineSchema.optional(),
+      /**
+       * Context tokens an orchestrator may use before compacting, whatever its
+       * model. Running orchestrators read it live rather than from the mission
+       * tag; absent means DEFAULT_MISSION_ORCHESTRATOR_COMPACTION_TOKEN_LIMIT.
+       */
+      orchestratorCompactionTokenLimit:
+        CloudCompactionTokenLimitSchema.optional(),
+      machines: z
+        .array(UserMissionMachineSchema)
+        .max(USER_MISSION_MACHINES_MAX),
+    })
+    .strict()
+    .transform(foldDefaultTemplate)
+    .superRefine(({ defaultMachine, machines }, ctx) => {
+      // The default machine is already one of the mission's machines, so an
+      // additional entry for it would show the orchestrator the same machine twice.
+      const seen = new Set<string>(
+        defaultMachine ? [missionMachineTargetKey(defaultMachine.target)] : []
+      );
+      machines.forEach(({ target }, index) => {
+        const key = missionMachineTargetKey(target);
+        if (seen.has(key)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['machines', index, 'target'],
+            message: 'Each machine can be listed only once.',
+          });
+        }
+        seen.add(key);
+      });
+    }),
+  'write'
+);
+
+/**
+ * The settings as clients read them: no limits or duplicate checks, and keys
+ * a later backend adds are kept so a save sends them back. Each part is
+ * `exact` or tolerant: a tolerant read skips a machine, a default or a size
+ * this version cannot read, for display.
+ */
+function userMissionDefaultSettingsReadSchema({ exact }: { exact: boolean }) {
+  const size = exact
+    ? MissionMachineComputerSizeExactReadSchema
+    : MissionMachineComputerSizeReadSchema;
+  return (
+    z
+      .object({
+        remoteDelegationEnabled: z.boolean(),
+        defaultTemplate: z
+          .object({ templateId: z.string(), description: z.string(), size })
+          .passthrough()
+          .optional(),
+        defaultMachine: exact
+          ? UserMissionMachineExactReadSchema.optional()
+          : UserMissionDefaultMachineReadSchema,
+        orchestratorCompactionTokenLimit: z
+          .number()
+          .int()
+          .positive()
+          .optional(),
+        machines: exact
+          ? z.array(UserMissionMachineExactReadSchema)
+          : readableListSchema(UserMissionMachineReadSchema),
+      })
+      .passthrough()
+      // Typed by its known keys, which `Omit` over the passthrough index
+      // signature would drop; the other keys still pass through.
+      .transform(
+        (
+          settings: z.infer<
+            typeof UserMissionDefaultSettingsWithSizesSchema
+          > & {
+            defaultTemplate?: {
+              templateId: string;
+              description: string;
+              size?: z.infer<typeof MissionMachineComputerSizeSchema>;
+            };
+          }
+        ): z.infer<typeof UserMissionDefaultSettingsWithSizesSchema> =>
+          foldDefaultTemplate(settings)
+      )
+  );
+}
+
+const UserMissionDefaultSettingsReadSchema =
+  userMissionDefaultSettingsReadSchema({ exact: false });
+
+/**
+ * The revision of the one list, the basis a `replace` save names, and
+ * the one list itself, each environment machine with its optional `size`
+ * and the default under `defaultMachine`. Null settings: nothing is saved.
+ * Read exactly, since a replace save sends it back whole: a revision kept
+ * beside a partly read list would erase what the read left out.
+ */
+const UserMissionDefaultSettingsCurrentSchema = z.object({
+  revision: z.string(),
+  settings: userMissionDefaultSettingsReadSchema({ exact: true }).nullable(),
+});
 
 export const GetUserMissionDefaultSettingsResponseSchema = z.object({
-  /** Null until the user saves; clients fall back to DEFAULT_USER_MISSION_DEFAULT_SETTINGS. */
-  settings: UserMissionDefaultSettingsSchema.nullable(),
+  /**
+   * The released view: no sizes, each machine once. Null until the user
+   * saves; clients fall back to DEFAULT_USER_MISSION_DEFAULT_SETTINGS.
+   */
+  settings: UserMissionDefaultSettingsReadSchema.nullable(),
   updatedAt: z.number().nullable(),
+  /**
+   * Sent to clients that ask with `includeDefaultMachine` by a backend that
+   * saves a computer as the default machine. A backend without it drops a
+   * computer default from a save, so clients offer one only when this is set.
+   */
+  computerDefaultSupported: z.boolean().optional(),
+  /**
+   * Sent by a backend that stores sizes, unless the stored sizes are
+   * unreadable to it. Clients edit this list and save it whole with
+   * `{ replace: { basis: revision, settings } }`; without it they can save
+   * only the released `{ settings }`, which keeps the sizes they never saw.
+   * One this version cannot read exactly is dropped whole, with its basis.
+   */
+  current: UserMissionDefaultSettingsCurrentSchema.optional().catch(undefined),
 });
 
 /** Body for `PUT /api/user/settings/mission-defaults`; replaces the stored settings wholesale. */
@@ -274,6 +582,8 @@ const UserMissionDefaultEnvironmentRequestSchema = z
     environmentId: UserMissionDefaultTemplateSchema.shape.templateId.optional(),
     templateId: UserMissionDefaultTemplateSchema.shape.templateId.optional(),
     description: UserMissionMachineDescriptionSchema,
+    /** Read only in a `replace` save, as on `defaultMachine`. */
+    size: MissionMachineComputerSizeSchema.strip().optional(),
   })
   .transform(({ templateId, ...target }, context) => {
     const environmentId = resolveUserEnvironmentSelectorAlias(
@@ -292,7 +602,11 @@ const UserMissionDefaultEnvironmentRequestSchema = z
       });
       return z.NEVER;
     }
-    return { environmentId, description: target.description };
+    return {
+      environmentId,
+      description: target.description,
+      ...(target.size && { size: target.size }),
+    };
   });
 
 const UserMissionMachineTargetRequestFieldsSchema = z.discriminatedUnion(
@@ -345,30 +659,40 @@ const UserMissionMachineTargetRequestSchema = z
     return { kind: 'environment' as const, environmentId };
   });
 
-export const UpdateUserMissionDefaultSettingsRequestSchema = z
-  .object({
-    settings: UserMissionDefaultSettingsSchema.innerType()
-      .omit({ defaultTemplate: true, machines: true })
-      .extend({
-        defaultEnvironment:
-          UserMissionDefaultEnvironmentRequestSchema.optional(),
-        /** Released settings input only; stripped from the canonical command. */
-        defaultTemplate: UserMissionDefaultEnvironmentRequestSchema.optional(),
-        machines: z
-          .array(
-            UserMissionMachineSchema.extend({
-              target: UserMissionMachineTargetRequestSchema,
-            }).strip()
-          )
-          .max(USER_MISSION_MACHINES_MAX),
-      })
-      .strip()
-      .transform(({ defaultTemplate, ...settings }, context) => {
+const UserMissionMachineRequestSchema = UserMissionMachineSchema.extend({
+  target: UserMissionMachineTargetRequestSchema,
+  /**
+   * Environment machines only, and read only in a `replace` save;
+   * absent: the size launches get by default.
+   */
+  size: MissionMachineComputerSizeSchema.strip().optional(),
+}).strip();
+
+const UserMissionDefaultSettingsRequestSchema =
+  UserMissionDefaultSettingsSchema.innerType()
+    .innerType()
+    .omit({
+      defaultTemplate: true,
+      defaultMachine: true,
+      machines: true,
+    })
+    .extend({
+      defaultMachine: UserMissionMachineRequestSchema.optional(),
+      /** Released settings input only; read as `defaultMachine`. */
+      defaultEnvironment: UserMissionDefaultEnvironmentRequestSchema.optional(),
+      /** Released settings input only; read as `defaultMachine`. */
+      defaultTemplate: UserMissionDefaultEnvironmentRequestSchema.optional(),
+      machines: z
+        .array(UserMissionMachineRequestSchema)
+        .max(USER_MISSION_MACHINES_MAX),
+    })
+    .strip()
+    .transform(
+      ({ defaultTemplate, defaultEnvironment, ...settings }, context) => {
         if (
           defaultTemplate !== undefined &&
-          settings.defaultEnvironment !== undefined &&
-          JSON.stringify(defaultTemplate) !==
-            JSON.stringify(settings.defaultEnvironment)
+          defaultEnvironment !== undefined &&
+          JSON.stringify(defaultTemplate) !== JSON.stringify(defaultEnvironment)
         ) {
           context.addIssue({
             code: z.ZodIssueCode.custom,
@@ -376,35 +700,83 @@ export const UpdateUserMissionDefaultSettingsRequestSchema = z
             message: 'defaultEnvironment conflicts with defaultTemplate.',
           });
         }
-        const defaultEnvironment =
-          settings.defaultEnvironment ?? defaultTemplate;
+        const released = defaultEnvironment ?? defaultTemplate;
+        if (released === undefined) return settings;
+        if (settings.defaultMachine !== undefined) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['defaultMachine'],
+            message: `Send defaultMachine or ${defaultEnvironment !== undefined ? 'defaultEnvironment' : 'defaultTemplate'}, not both.`,
+          });
+          return settings;
+        }
         return {
           ...settings,
-          ...(defaultEnvironment !== undefined ? { defaultEnvironment } : {}),
+          defaultMachine: {
+            target: {
+              kind: 'environment' as const,
+              environmentId: released.environmentId,
+            },
+            description: released.description,
+            ...(released.size && { size: released.size }),
+          },
         };
+      }
+    );
+
+/**
+ * The released save: the settings without sizes, merged into the stored
+ * one list so the sizes and repeats the client never saw survive.
+ */
+export const UpdateUserMissionDefaultSettingsRequestSchema = z
+  .object({ settings: UserMissionDefaultSettingsRequestSchema })
+  .strip();
+
+/**
+ * A save of the whole one list, sizes included, accepted only while the
+ * stored list still has the revision `basis` (`current.revision` of the
+ * read the client edited); otherwise the save gets a 409 with the current
+ * GET body and writes nothing. A backend that predates it refuses the body
+ * because `settings` is missing, so it never commits part of the save.
+ */
+export const ReplaceUserMissionDefaultSettingsRequestSchema = z
+  .object({
+    replace: z
+      .object({
+        basis: z.string().min(1),
+        settings: UserMissionDefaultSettingsRequestSchema,
       })
-      .superRefine(({ defaultEnvironment, machines }, context) => {
-        const seen = new Set(
-          defaultEnvironment
-            ? [`environment:${defaultEnvironment.environmentId}`]
-            : []
-        );
-        machines.forEach(({ target }, index) => {
-          const key =
-            target.kind === 'environment'
-              ? `environment:${target.environmentId}`
-              : `computer:${target.computerId}`;
-          if (seen.has(key))
-            context.addIssue({
-              code: z.ZodIssueCode.custom,
-              path: ['machines', index, 'target'],
-              message: 'Each machine can be listed only once.',
-            });
-          seen.add(key);
-        });
-      }),
+      .strip(),
   })
   .strip();
+
+/**
+ * Whether Droid decides which untagged messages to answer in multiplayer
+ * sessions and workstreams this user starts. Off means it answers every
+ * message. The org's `multiplayer_ambient_mode` config still has to be on
+ * for ambient mode to run at all.
+ */
+export const UserAmbientDefaultSettingsSchema = z.object({
+  sessions: z.boolean(),
+  workstreams: z.boolean(),
+});
+
+export const GetUserAmbientDefaultSettingsResponseSchema = z.object({
+  /** Null until the user saves; clients fall back to DEFAULT_USER_AMBIENT_DEFAULT_SETTINGS. */
+  settings: UserAmbientDefaultSettingsSchema.nullable(),
+});
+
+/**
+ * Body for `PUT /api/user/settings/ambient-defaults`. Only the scopes sent
+ * change, so saves of different scopes never overwrite each other.
+ */
+export const UpdateUserAmbientDefaultSettingsRequestSchema = z.object({
+  settings: UserAmbientDefaultSettingsSchema.partial().refine(
+    (settings) =>
+      settings.sessions !== undefined || settings.workstreams !== undefined,
+    { message: 'At least one ambient default is required.' }
+  ),
+});
 
 const SessionSidebarViewOptionSchema = z.string().min(1).max(64);
 const SessionSidebarViewOptionsSchema = z
@@ -471,10 +843,10 @@ const SaveSessionSidebarViewSettingsSchema = sessionSidebarViewSettingsSchema(
 );
 
 /** Picked by the client, so it can list and edit a view before its save returns. */
-export const SessionSidebarViewIdSchema = z.string().uuid();
+export const SavedViewIdSchema = z.string().uuid();
 
-export const SessionSidebarViewIdParamsSchema = z.object({
-  viewId: SessionSidebarViewIdSchema,
+export const SavedViewIdParamsSchema = z.object({
+  viewId: SavedViewIdSchema,
 });
 
 /**
@@ -491,7 +863,7 @@ export const UserSessionSidebarViewSchema = z.object({
 
 /** Body for saving a new view, answered with the stored view. */
 export const CreateUserSessionSidebarViewRequestSchema = z.object({
-  id: SessionSidebarViewIdSchema,
+  id: SavedViewIdSchema,
   name: z.string().trim().min(1).max(SESSION_SIDEBAR_VIEW_NAME_MAX_LENGTH),
   icon: SessionSidebarViewOptionSchema,
   settings: SaveSessionSidebarViewSettingsSchema,
@@ -515,10 +887,54 @@ export const GetUserSessionSidebarViewsResponseSchema = z.object({
 export const UpdateUserSessionSidebarViewRequestSchema =
   CreateUserSessionSidebarViewRequestSchema.pick({ name: true, icon: true });
 
-export const DeleteUserSessionSidebarViewResponseSchema = z.object({
+export const DeleteSavedViewResponseSchema = z.object({
   /** False when no view had the id, such as one another device deleted. */
   deleted: z.boolean(),
 });
+
+/**
+ * A named Code Review search the user saved, as stored and served. The
+ * query is the whole search, the pull requests it covers included. A view
+ * written by newer code may exceed today's save limits, so this schema
+ * enforces none.
+ */
+export const UserCodeReviewViewSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  /**
+   * The query as typed. Clients that predate one of its qualifiers mark it
+   * unsupported instead of dropping it, so saving the view again keeps it.
+   */
+  query: z.string(),
+});
+
+/** Body for saving a new view, answered with the stored view. */
+export const CreateUserCodeReviewViewRequestSchema = z.object({
+  id: SavedViewIdSchema,
+  name: z.string().trim().min(1).max(CODE_REVIEW_VIEW_NAME_MAX_LENGTH),
+  query: z.string().max(CODE_REVIEW_VIEW_QUERY_MAX_LENGTH),
+});
+
+/** Save limits the server enforces, sent so clients need not compile them in. */
+export const CodeReviewViewLimitsSchema = SessionSidebarViewLimitsSchema.extend(
+  {
+    /** Longest query, in characters. */
+    maxQueryLength: z.number(),
+  }
+);
+
+export const GetUserCodeReviewViewsResponseSchema = z.object({
+  /** Oldest first, the order the inbox lists their tabs; empty until the user saves one. */
+  views: z.array(UserCodeReviewViewSchema),
+  limits: CodeReviewViewLimitsSchema,
+});
+
+/** Body for renaming a view or changing its query; fields left out stay as saved. */
+export const UpdateUserCodeReviewViewRequestSchema =
+  CreateUserCodeReviewViewRequestSchema.pick({
+    name: true,
+    query: true,
+  }).partial();
 
 /**
  * The sidebar's section order and hidden items, as stored and served. Ids
@@ -668,6 +1084,89 @@ export const GetUserSessionSidebarCustomizationResponseSchema =
     // Not strict, so a field a newer server adds does not drop the session.
     sessions: readableListSchema(FactoryDroidSessionListItemSchema.strip()),
     limits: SessionSidebarCustomizationLimitsSchema,
+  });
+
+/**
+ * The `HEAD` the session sidebar last read for one directory on one of the
+ * user's machines: the checkout holding the directory, and its branch or, on
+ * a detached HEAD, its commit. As stored and served, without limits. The
+ * browser also keeps this shape in local storage.
+ */
+export const SessionSidebarCheckoutHeadSchema = wireRole(
+  DaemonCheckoutMetadataSchema.pick({
+    cwd: true,
+    checkoutPath: true,
+    branch: true,
+    detachedSha: true,
+  }).extend({ machineId: z.string() }),
+  'read'
+);
+
+// As long as a daemon checkout read accepts.
+const SessionSidebarCheckoutPathSchema = z
+  .string()
+  .min(1)
+  .max(DAEMON_CHECKOUT_METADATA_PATH_MAX_LENGTH);
+
+/** One directory on one of the user's machines, as a save names it. */
+export const SessionSidebarCheckoutDirectorySchema = z.object({
+  machineId: z
+    .string()
+    .min(1)
+    .max(SESSION_SIDEBAR_CHECKOUT_MACHINE_ID_MAX_LENGTH),
+  cwd: SessionSidebarCheckoutPathSchema,
+});
+
+/** A head as a save carries it, within Prem's limits. */
+export const SessionSidebarCheckoutHeadSaveSchema =
+  SessionSidebarCheckoutDirectorySchema.extend({
+    checkoutPath: SessionSidebarCheckoutPathSchema.optional(),
+    branch: z
+      .string()
+      .min(1)
+      .max(SESSION_SIDEBAR_CHECKOUT_BRANCH_MAX_LENGTH)
+      .optional(),
+    detachedSha: z
+      .string()
+      .regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+      .optional(),
+  });
+
+/**
+ * What one checkout read changed: heads Prem does not hold yet, each
+ * replacing the head Prem holds for its machine and directory, and the
+ * directories whose `HEAD` the read could no longer find, whose heads Prem
+ * drops.
+ */
+export const SaveSessionSidebarCheckoutHeadsRequestSchema = z
+  .object({
+    heads: z.array(SessionSidebarCheckoutHeadSaveSchema),
+    forgotten: z.array(SessionSidebarCheckoutDirectorySchema),
+  })
+  .refine(
+    ({ heads, forgotten }) => {
+      const count = heads.length + forgotten.length;
+      return count > 0 && count <= SESSION_SIDEBAR_CHECKOUT_HEADS_SAVE_MAX;
+    },
+    {
+      message: `A save covers 1 to ${SESSION_SIDEBAR_CHECKOUT_HEADS_SAVE_MAX} directories.`,
+    }
+  );
+
+/**
+ * Whether Prem keeps the user's checkout heads. It keeps none for an
+ * organization that keeps session content off Prem (CMEK, or cloud session
+ * sync off): it then serves none and drops what is saved, and the sidebar
+ * keeps heads only in the browser.
+ */
+export const SaveSessionSidebarCheckoutHeadsResponseSchema = z.object({
+  stored: z.boolean(),
+});
+
+/** The user's most recently saved checkout heads, oldest first. */
+export const GetSessionSidebarCheckoutHeadsResponseSchema =
+  SaveSessionSidebarCheckoutHeadsResponseSchema.extend({
+    heads: readableListSchema(SessionSidebarCheckoutHeadSchema),
   });
 
 export const UserSessionUsageTimeRangeSchema = z.enum(['7d', '30d', '90d']);

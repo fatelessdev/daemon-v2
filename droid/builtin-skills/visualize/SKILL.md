@@ -1,12 +1,12 @@
 ---
 name: visualize
-description: Inline charts and diagrams for desktop/web chat; use instead of <json-render> charts. Use proactively when results are data-shaped - benchmarks, trends, breakdowns, comparisons, distributions. Also a great way to show things that are hard to describe in prose, such as a UI mockup or before-and-after design change, an annotated architecture or flow, or a timeline.
+description: Inline charts and diagrams for desktop/web chat and for Markdown docs in a workstream's shared folder; use instead of <json-render> charts. Use proactively when results are data-shaped - benchmarks, trends, breakdowns, comparisons, distributions. Also a great way to show things that are hard to describe in prose, such as a UI mockup or before-and-after design change, an annotated architecture or flow, or a timeline.
 ---
 
 # Visualize
 
 Put a live, themed chart, dashboard, diagram, or UI mockup directly in your
-chat reply.
+chat reply, or in a Markdown doc in a workstream's shared folder (section 2b).
 The desktop and web apps render an HTML fragment wrapped in a
 `<droid-visualization>` tag inside a locked-down sandbox, with Factory styles,
 chart helpers, and an optional D3 runtime. It follows the user's theme,
@@ -14,7 +14,8 @@ accent, and fonts.
 
 ## 1. When to visualize
 
-Activate this skill before you draw anything visual in this chat. Here,
+Activate this skill before you draw anything visual in this chat or in a
+shared-folder doc (a plan, spec, report, or design discussion). Here,
 `<droid-visualization>` replaces the `<json-render>` `BarChart` and
 `Sparkline` components, so never draw a chart with `<json-render>`.
 
@@ -78,8 +79,8 @@ any next steps.
 
 ## 2. Output contract
 
-Write the tag in your reply text, on its own lines, **not** inside a code fence
-and **not** in a file:
+Write the tag in your reply text, on its own lines, or in a shared-folder doc
+(section 2b), **not** inside a code fence and **not** in any other file:
 
 ```text
 One or two sentences with the takeaway.
@@ -123,6 +124,14 @@ To use D3 v7, add this exact marker before any script that calls `d3`:
 
 Plain HTML, CSS, and inline SVG need no runtime. Prefer them for KPI tiles,
 tables, badges, and simple static diagrams.
+
+## 2b. In shared-folder docs
+
+Markdown docs in a workstream's shared folder (plans, specs, reports, design
+discussions) draw the same tag in the desktop and web Files pane.
+
+Write the tag in the doc body as its own top-level block, with a blank line
+before the opening tag and after the closing tag.
 
 ## 3. Choose the visual from the question
 
@@ -267,8 +276,9 @@ legend recede.
 
 ## 5. Frame environment
 
-- Width is the chat column (roughly 500–900 px) and can change. Read the width
-  with `vis.width(el)` and redraw with `vis.onResize(draw)`.
+- Width is the chat column or the doc column (roughly 500–900 px) and can
+  change. Read the width with `vis.width(el)` and redraw with
+  `vis.onResize(draw)`.
 - Height grows to fit the content automatically. Never set `height: 100vh` or
   fix the body height.
 - The background is transparent over the chat. Wrap charts in `.vis-card` to get
@@ -592,3 +602,4 @@ heatmap, map values onto `vis.ramp(5)` with `d3.scaleQuantize()` and redraw in
   and the D3 marker if and only if the code uses `d3`.
 - The tag is not inside a code fence, and the reply contains only the
   visualizations the user needs (usually one).
+- In a doc, the tag is its own top-level block (section 2b).

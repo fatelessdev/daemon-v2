@@ -3,6 +3,7 @@ import {
   DEFAULTS,
 } from '@/components/chat/constants';
 import type { RenderedInputRegion } from '@/components/chat/types';
+import { isWindowsLike } from '@/utils/isWsl';
 
 const INPUT_VIEWPORT_SAFETY_ROWS = 8;
 const INPUT_VIEWPORT_CHROME_ROWS = 2;
@@ -75,6 +76,15 @@ export function resolveInputFrameLayout(
     paddingX,
     paddingY: windowsLike ? 1 : 0,
   };
+}
+
+/**
+ * The columns the composer's frame takes on each side, inside which it
+ * draws its prompt.
+ */
+export function getComposerFrameInset(): number {
+  const frame = resolveInputFrameLayout(isWindowsLike());
+  return (frame.hasBorder ? 1 : 0) + frame.paddingX;
 }
 
 /** Inner text width of the chat composer for a terminal width. */
@@ -243,6 +253,19 @@ export function resolveTranscriptHistoryMaxRows({
       TRANSCRIPT_HISTORY_CHROME_ROWS -
       TRANSCRIPT_HISTORY_STATUS_SAFETY_ROWS
   );
+}
+
+/**
+ * Rows the durable-history viewport gets in the fullscreen chat: its
+ * transcript area's, less the `footerRows` the history footer takes there,
+ * and at least one. The alternate screen has no cursor row or late status
+ * line to hold rows back for.
+ */
+export function resolveFullscreenTranscriptHistoryMaxRows(
+  transcriptRows: number,
+  footerRows: number
+): number {
+  return Math.max(1, Math.floor(transcriptRows) - footerRows);
 }
 
 /**

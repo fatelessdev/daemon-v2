@@ -97,6 +97,7 @@ export class SessionBackedChildRunner {
 
     let settled = false;
     let sessionReaped = false;
+    let reapedAwaitingApproval = false;
     let childWaitingOnUser =
       sessionStateManager
         .getSessionManager(sessionId)
@@ -134,13 +135,15 @@ export class SessionBackedChildRunner {
           sessionId,
           timeoutMs: inactivityTimeoutMs,
           sessionReaped,
+          awaitingApproval: reapedAwaitingApproval,
           precedingError,
         })
       );
     };
     // Waiting on a human approval is not subagent inactivity: the timer stays
     // disarmed while the child sits in WaitingForToolConfirmation, so an
-    // unanswered permission can never expire the child and orphan the prompt.
+    // unanswered permission can never expire a live child and orphan the
+    // prompt; a daemon reap re-arms it (see DaemonReap below).
     const resetInactivityTimer = (): void => {
       if (settled || childWaitingOnUser) {
         return;
@@ -275,6 +278,11 @@ export class SessionBackedChildRunner {
           const classification = classifyChildSessionNotification(notification);
           if (classification.kind === ChildSessionNotificationKind.DaemonReap) {
             sessionReaped = true;
+            // A reaped child can no longer answer a pending approval, so bound
+            // the wait again.
+            reapedAwaitingApproval ||= childWaitingOnUser;
+            childWaitingOnUser = false;
+            resetInactivityTimer();
             clearOwedTurnProbeTimer();
             clearHeartbeatInterval();
             try {
@@ -387,6 +395,7 @@ export class SessionBackedChildRunner {
             ...(params.requestId && { requestId: params.requestId }),
             text: params.text,
             imagePaths: params.imagePaths,
+            ...(params.author && { author: params.author }),
           });
           // Abort/timeout can settle the turn while ensureSessionLoaded is
           // still pending inside addUserMessage. If that late send reloads the

@@ -1,8 +1,6 @@
 import { MetaError } from '@factory/common/errors';
 import { summarizeSessionToolUsage as summarizeSessionToolUsageImpl } from '@factory/daemon-sdk';
 import {
-  SYSTEM_REMINDER_END,
-  SYSTEM_REMINDER_START,
   ToolExecutionRenderStatus,
   type ToolStreamingUpdate,
 } from '@factory/droid-sdk-core/protocol/droid';
@@ -15,6 +13,9 @@ import {
   type ToolUseBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
+  DROID_COMMAND_NAMES,
+  DROID_TOOL_NAMES,
+  droidCommandLlmId,
   TOOL_LLM_ID_APPLY_PATCH,
   TOOL_LLM_ID_CREATE,
   TOOL_LLM_ID_EDIT,
@@ -22,29 +23,41 @@ import {
   TOOL_LLM_ID_FETCH_URL,
   TOOL_LLM_ID_GLOB,
   TOOL_LLM_ID_GREP,
+  TOOL_LLM_ID_LIST_WORK,
   TOOL_LLM_ID_LS,
   TOOL_LLM_ID_READ,
+  TOOL_LLM_ID_READ_WORK,
   TOOL_LLM_ID_TODO_WRITE,
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
 
 import {
+  getVisibleContent,
+  isPendingToolResultMarker,
+  isStandaloneSystemReminderText,
+  toolResultText,
+} from '../messages/contentBlocks';
+import { isScriptLifecycleWrapper } from '../messages/scriptPresentation';
+import {
+  FUSION_BRIEF_BEGIN_MARKER,
+  FUSION_BRIEF_END_MARKER,
   SESSION_ACTIVITY_MESSAGE_LOOKBACK,
+  SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
   TASK_BACKGROUND_LAUNCH_MARKER,
   TASK_INVOCATION_PROMPT_HEADING,
   TASK_PROMPT_BEGIN_MARKER,
   TASK_PROMPT_END_MARKER,
+  TASK_RESULT_ELAPSED_PREFIX,
   TASK_RESULT_GUIDANCE,
   TASK_RESULT_SESSION_ID_PREFIX,
   TODO_PLAN_UP_TO_DATE_REPLY,
 } from './constants';
-import {
-  isPendingToolResultMarker,
-  toolResultText,
-} from '../messages/contentBlocks';
-import { isScriptLifecycleWrapper } from '../messages/scriptPresentation';
 
-import type { LatestSessionActivitySummary, TaskResultPreamble } from './types';
+import type {
+  LatestSessionActivitySummary,
+  NewestFirstMessages,
+  TaskResultPreamble,
+} from './types';
 
 export function summarizeSessionToolUsage(messages: FactoryDroidMessage[]): {
   toolUseCount: number;
@@ -56,11 +69,26 @@ export function summarizeSessionToolUsage(messages: FactoryDroidMessage[]): {
 const DEFAULT_MAX_TEXT_LENGTH = 500;
 const EMPTY_TOOL_USE_IDS: ReadonlySet<string> = new Set();
 
+/**
+ * `text` with whitespace runs collapsed to one space and trimmed, or the same
+ * for a prefix of it once that prefix normalizes past `maxLength`. Normalizing
+ * a prefix yields a prefix of the normalized whole, so the rest of the text
+ * cannot change a preview cut at `maxLength`.
+ */
+function normalizeSessionTextHead(text: string, maxLength: number): string {
+  // A maxLength below 1 would keep `end` from growing.
+  for (let end = maxLength * 2; maxLength >= 1 && end < text.length; end *= 4) {
+    const head = text.slice(0, end).replace(/\s+/g, ' ').trim();
+    if (head.length > maxLength) return head;
+  }
+  return text.replace(/\s+/g, ' ').trim();
+}
+
 function truncateSessionText(
   text: string,
   maxLength = DEFAULT_MAX_TEXT_LENGTH
 ): string {
-  const normalized = text.replace(/\s+/g, ' ').trim();
+  const normalized = normalizeSessionTextHead(text, maxLength);
   if (normalized.length <= maxLength) return normalized;
   // Join copies the prefix; a slice or template string keeps the whole
   // normalized text alive (V8 and JSC).
@@ -83,14 +111,15 @@ function stringifySessionToolInput(input: unknown): string {
   return truncateSessionText(JSON.stringify(values), 180);
 }
 
-function extractSessionMessageText(message: FactoryDroidMessage): string {
-  return message.content
-    .map((block) => {
-      if (block.type === MessageContentBlockType.Text) return block.text;
-      return '';
-    })
-    .filter(Boolean)
-    .join('\n');
+/** The message's text; a reply that ended on progress updates alone reports those. */
+function extractSessionReplyText(message: FactoryDroidMessage): string {
+  const { parts, hasAnswerText } = getVisibleContent(message.content);
+  const kind = hasAnswerText ? 'answer' : 'note';
+  return parts
+    .filter((part) => part.kind === kind && part.text)
+    .map((part) => part.text)
+    .join('\n')
+    .trim();
 }
 
 function sessionMessageHasToolUse(message: FactoryDroidMessage): boolean {
@@ -116,20 +145,7 @@ const LEGACY_TASK_PROMPT_LEAD_IN =
   'Execute the following assignment precisely and efficiently. Do not perform any other work.';
 const LEGACY_TASK_PROMPT_REPORTING_HEADING = '\n\n## Reporting requirements\n';
 
-/**
- * The parent's assignment inside the prompt that started a Task's subagent,
- * without the framing addressed to the subagent model, or `undefined` for any
- * other text. Older prompts also put a lead-in line before the assignment and
- * a list of reporting requirements after it.
- */
-export function extractTaskInvocationAssignment(
-  text: string
-): string | undefined {
-  if (
-    !text.startsWith(`${TASK_INVOCATION_PROMPT_HEADING}\n\nSubagent type: `)
-  ) {
-    return undefined;
-  }
+function extractFramedTaskAssignment(text: string): string | undefined {
   // The header's task description can hold the marker too, so the framing
   // is the first marker that opens the `## Task` section.
   const begin = `\n${TASK_PROMPT_BEGIN_MARKER}\n`;
@@ -161,6 +177,42 @@ export function extractTaskInvocationAssignment(
   return text.slice(assignmentStart, end);
 }
 
+function extractFusionBrief(text: string): string | undefined {
+  // The lead conversation before the brief can quote the framing, so the
+  // brief starts at the last opening marker.
+  const begin = `\n## Task\n${FUSION_BRIEF_BEGIN_MARKER}\n`;
+  const start = text.lastIndexOf(begin);
+  if (start === -1) return undefined;
+  const briefStart = start + begin.length;
+  const end = text.lastIndexOf(`\n${FUSION_BRIEF_END_MARKER}`);
+  if (end < briefStart) return undefined;
+  const trailer = text
+    .slice(end + 1 + FUSION_BRIEF_END_MARKER.length)
+    .replace(/^\n+/, '');
+  if (trailer && !isStandaloneSystemReminderText(trailer)) return undefined;
+  return text.slice(briefStart, end);
+}
+
+/**
+ * The parent's assignment inside the prompt that started a Task's subagent,
+ * without the framing addressed to the subagent model, or `undefined` for any
+ * other text. Older prompts also put a lead-in line before the assignment and
+ * a list of reporting requirements after it. A Fusion worker's prompt has no
+ * subagent type line, frames the lead's brief with its own markers, and may
+ * end with a system reminder after them.
+ */
+export function extractTaskInvocationAssignment(
+  text: string
+): string | undefined {
+  if (text.startsWith(`${TASK_INVOCATION_PROMPT_HEADING}\n\nSubagent type: `)) {
+    return extractFramedTaskAssignment(text);
+  }
+  if (text.startsWith(`${TASK_INVOCATION_PROMPT_HEADING}\n\n`)) {
+    return extractFusionBrief(text);
+  }
+  return undefined;
+}
+
 // Leading whitespace, any letter case, and a report that continues on the
 // `session_id:` line are accepted because Desktop has always stripped them.
 const TASK_RESULT_SESSION_ID_LINE = new RegExp(
@@ -168,10 +220,14 @@ const TASK_RESULT_SESSION_ID_LINE = new RegExp(
   'i'
 );
 
+const TASK_RESULT_ELAPSED_LINE = new RegExp(
+  String.raw`^${TASK_RESULT_ELAPSED_PREFIX}[^\r\n]*(?:\r?\n|$)`
+);
+
 /**
  * Split a foreground Task result into the child session it names and the
  * child's report, or `undefined` when the result does not start with a
- * `session_id:` line.
+ * `session_id:` line. An `elapsed:` line right after it is dropped too.
  */
 export function splitTaskResultPreamble(
   result: string
@@ -179,7 +235,11 @@ export function splitTaskResultPreamble(
   const match = TASK_RESULT_SESSION_ID_LINE.exec(result);
   const sessionId = match?.[1];
   if (!match || !sessionId) return undefined;
-  const rest = result.slice(match[0].length);
+  const afterSessionId = result.slice(match[0].length);
+  const elapsedLine = TASK_RESULT_ELAPSED_LINE.exec(afterSessionId);
+  const rest = elapsedLine
+    ? afterSessionId.slice(elapsedLine[0].length)
+    : afterSessionId;
   const afterGuidance = rest.startsWith(TASK_RESULT_GUIDANCE)
     ? rest.slice(TASK_RESULT_GUIDANCE.length)
     : undefined;
@@ -256,7 +316,36 @@ type ToolActivityKind =
   | 'webpage'
   | 'write';
 
+/**
+ * Read-only lookups agents often run many times in a row. They group with
+ * searches so a run of them reads as one exploration step.
+ */
+const LOOKUP_TOOL_NAMES: ReadonlySet<string> = new Set([
+  DROID_TOOL_NAMES.ListSessions,
+  DROID_TOOL_NAMES.ListSettings,
+  DROID_TOOL_NAMES.ListTasks,
+  DROID_TOOL_NAMES.ReadSession,
+  DROID_TOOL_NAMES.ReadTask,
+  DROID_TOOL_NAMES.SearchSessions,
+  DROID_TOOL_NAMES.SlackListChannels,
+  DROID_TOOL_NAMES.ViewSession,
+  TOOL_LLM_ID_LIST_WORK,
+  TOOL_LLM_ID_READ_WORK,
+  ...[
+    DROID_COMMAND_NAMES.AnalyticsEffectivenessUsage,
+    DROID_COMMAND_NAMES.ComputerList,
+    DROID_COMMAND_NAMES.ComputerServiceAccountsList,
+    DROID_COMMAND_NAMES.EvalsDatasetsList,
+    DROID_COMMAND_NAMES.EvalsDatasetsRead,
+    DROID_COMMAND_NAMES.EvalsPresetsList,
+    DROID_COMMAND_NAMES.EvalsRunsList,
+    DROID_COMMAND_NAMES.EvalsRunsRead,
+    DROID_COMMAND_NAMES.LoopList,
+  ].map(droidCommandLlmId),
+]);
+
 function getToolActivityKind(toolName: string): ToolActivityKind {
+  if (LOOKUP_TOOL_NAMES.has(toolName)) return 'search';
   switch (toolName) {
     case TOOL_LLM_ID_READ:
       return 'read';
@@ -660,8 +749,19 @@ type SessionProgressEntry =
       call?: ToolUseBlock;
     };
 
+/** An array's messages newest-first, without copying it. */
+export function newestFirstMessages(
+  messages: readonly FactoryDroidMessage[]
+): NewestFirstMessages {
+  return function* () {
+    for (let index = messages.length - 1; index >= 0; index--) {
+      yield messages[index]!;
+    }
+  };
+}
+
 export function buildSessionToolProgressUpdates(
-  messages: FactoryDroidMessage[],
+  readNewestFirst: NewestFirstMessages,
   options: {
     maxUpdates?: number;
     maxTextLength?: number;
@@ -677,10 +777,18 @@ export function buildSessionToolProgressUpdates(
       ? Math.trunc(maxUpdates)
       : Number.POSITIVE_INFINITY;
   // Untimestamped messages read the clock oldest-first, so their fallback
-  // timestamps stay nondecreasing in history order.
-  const timestamps = messages.map(
-    (message) => message.updatedAt || message.createdAt || Date.now()
-  );
+  // timestamps stay nondecreasing in history order. Only a walk that meets
+  // one pays for the full read.
+  let fallbackTimestamps: number[] | undefined;
+  const readFallbackTimestamps = (): number[] => {
+    const history = Array.from(readNewestFirst());
+    const timestamps = new Array<number>(history.length);
+    for (let index = history.length - 1; index >= 0; index--) {
+      const message = history[index]!;
+      timestamps[index] = message.updatedAt || message.createdAt || Date.now();
+    }
+    return timestamps;
+  };
   const newestFirst: SessionProgressEntry[] = [];
   // A kept result is named by the nearest earlier assistant call with its id,
   // which can sit before the kept window, so the walk continues until each
@@ -689,13 +797,14 @@ export function buildSessionToolProgressUpdates(
     string,
     Array<Extract<SessionProgressEntry, { kind: 'result' }>>
   >();
-  for (
-    let messageIndex = messages.length - 1;
-    messageIndex >= 0 && (newestFirst.length < limit || unresolved.size > 0);
-    messageIndex--
-  ) {
-    const message = messages[messageIndex]!;
-    const timestamp = timestamps[messageIndex]!;
+  let messageIndex = -1;
+  for (const message of readNewestFirst()) {
+    if (newestFirst.length >= limit && unresolved.size === 0) break;
+    messageIndex++;
+    const timestamp =
+      message.updatedAt ||
+      message.createdAt ||
+      (fallbackTimestamps ??= readFallbackTimestamps())[messageIndex]!;
     const isAssistant = message.role === MessageRole.Assistant;
     for (
       let blockIndex = message.content.length - 1;
@@ -794,7 +903,7 @@ export function getLatestSessionAssistantText(
     if (message.role !== MessageRole.Assistant) continue;
     if (sessionMessageHasToolUse(message)) continue;
 
-    const text = extractSessionMessageText(message).trim();
+    const text = extractSessionReplyText(message);
     if (!text) continue;
 
     // The end-of-turn TodoWrite reminder can coerce the model into replying
@@ -812,10 +921,15 @@ export function getLatestSessionAssistantText(
   return reminderReplyFallback;
 }
 
-/** Whether text is exactly one system-reminder block authored by the CLI. */
-export function isStandaloneSystemReminderText(text: string): boolean {
+function isStandaloneSystemReminderBlock(block: unknown): boolean {
   return (
-    text.startsWith(SYSTEM_REMINDER_START) && text.endsWith(SYSTEM_REMINDER_END)
+    typeof block === 'object' &&
+    block !== null &&
+    'type' in block &&
+    block.type === MessageContentBlockType.Text &&
+    'text' in block &&
+    typeof block.text === 'string' &&
+    isStandaloneSystemReminderText(block.text.trim())
   );
 }
 
@@ -823,63 +937,80 @@ export function isStandaloneSystemReminderText(text: string): boolean {
  * Whether a persisted user message opens a turn.
  *
  * Harness reminders are persisted mid-turn as hidden user messages. They must
- * not cut off that turn's result the way a real follow-up prompt does, so a
- * message that is nothing but reminder blocks is not an anchor.
+ * not cut off that turn's result the way a real follow-up prompt does. An
+ * LLM-only message under the CLI's reminder id prefix is never an anchor,
+ * whatever its text, because some of those rows hold text the CLI did not
+ * write, such as a hook's context saved as the hook returned it. Prompt
+ * submission refuses a client id in that namespace; cloud-sync writes and
+ * transcript imports keep the ids of the rows they carry. Any other LLM-only
+ * message that is nothing but reminder blocks is not an anchor either.
  *
  * Hook runs (e.g. PreToolUse) also persist a `user_only` bookkeeping entry
  * mid-turn. That visibility never reaches the LLM, so from the model's
  * perspective the turn never restarted there either; treating it as an
  * anchor truncated turn-output recovery to whatever text preceded the first
  * hooked tool call (usually nothing).
+ *
+ * A reader may hand over a transcript row as it was written, which is cast
+ * rather than validated, or its own projection of one that keeps the role as
+ * its string value. String content is read as its text, an id that is no
+ * string is under no prefix, and content holding anything other than text
+ * blocks is not reminders alone.
  */
 export function isSessionTurnUserMessage(
-  message: FactoryDroidMessage
+  message: Pick<FactoryDroidMessage, 'visibility'> & {
+    role: `${MessageRole}`;
+    id: string;
+    content?: unknown;
+  }
 ): boolean {
   if (message.role !== MessageRole.User) return false;
   if (message.visibility === MessageVisibility.UserOnly) return false;
-  return !(
-    message.visibility === MessageVisibility.LLMOnly &&
-    message.content.length > 0 &&
-    message.content.every(
-      (block) =>
-        block.type === MessageContentBlockType.Text &&
-        isStandaloneSystemReminderText(block.text.trim())
-    )
-  );
+  if (message.visibility !== MessageVisibility.LLMOnly) return true;
+  if (
+    typeof message.id === 'string' &&
+    message.id.startsWith(SYSTEM_REMINDER_MESSAGE_ID_PREFIX)
+  ) {
+    return false;
+  }
+  const { content } = message;
+  return !(typeof content === 'string'
+    ? isStandaloneSystemReminderText(content.trim())
+    : Array.isArray(content) &&
+      content.length > 0 &&
+      content.every(isStandaloneSystemReminderBlock));
 }
 
 /**
- * Like `getSessionTurnFinalText`, but also reports whether the turn's prompt
- * was found, so a missing anchor is distinguishable from an empty answer.
+ * Final assistant text for one exact user-message turn, and whether the turn's
+ * prompt was found, so a missing anchor is distinguishable from an empty
+ * answer.
+ *
+ * The scan is bounded on both sides of the anchoring prompt: it starts after
+ * `turnMessageId` and stops at the next real prompt, so a later resume of the
+ * same session cannot supply the requested turn's result.
  */
 export function getSessionTurnFinalOutput(
   messages: FactoryDroidMessage[],
-  turnMessageId: string
+  turnMessageId: string,
+  /**
+   * User messages folded into the running turn, such as a message steered
+   * into it, which continue the turn rather than open the next one.
+   */
+  { coalescedTurnIds }: { coalescedTurnIds?: ReadonlySet<string> } = {}
 ): { anchored: boolean; text: string } {
   const anchorIndex = messages.findIndex(
     (message) => message.id === turnMessageId
   );
   if (anchorIndex === -1) return { anchored: false, text: '' };
   const messagesAfterAnchor = messages.slice(anchorIndex + 1);
-  const nextUserIndex = messagesAfterAnchor.findIndex(isSessionTurnUserMessage);
+  const nextUserIndex = messagesAfterAnchor.findIndex(
+    (message) =>
+      isSessionTurnUserMessage(message) && !coalescedTurnIds?.has(message.id)
+  );
   const turnMessages =
     nextUserIndex === -1
       ? messagesAfterAnchor
       : messagesAfterAnchor.slice(0, nextUserIndex);
   return { anchored: true, text: getLatestSessionAssistantText(turnMessages) };
-}
-
-/**
- * Final assistant text for one exact user-message turn, or empty string when
- * the anchor is not present in `messages`.
- *
- * The scan is bounded on both sides of the anchoring prompt: it starts after
- * `turnMessageId` and stops at the next real prompt, so a later resume of the
- * same session cannot supply the requested turn's result.
- */
-export function getSessionTurnFinalText(
-  messages: FactoryDroidMessage[],
-  turnMessageId: string
-): string {
-  return getSessionTurnFinalOutput(messages, turnMessageId).text;
 }

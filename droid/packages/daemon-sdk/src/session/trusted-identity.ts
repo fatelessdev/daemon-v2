@@ -1,4 +1,9 @@
-import type { TrustedComputerIdentity } from './types';
+import { RelayTransportSelection } from '../transports/enums';
+
+import type {
+  ResolvedTrustedComputerIdentity,
+  TrustedComputerIdentity,
+} from './types';
 import type { ServerIdentityPin } from '@factory/droid-sdk-core/transport-protocol';
 
 /** The identity fields of a computer returned by trusted backend discovery. */
@@ -16,6 +21,43 @@ function pinFromComputerResponse(
 }
 
 /**
+ * Pure resolution of the session-layer identity and, when plaintext is
+ * selected, the bounded reason (`plaintext_flag_off` vs `plaintext_no_identity`).
+ * Prefer this helper in flag-gated callers so `plaintextTransportReason` can
+ * be forwarded explicitly into transport config without shared global state.
+ */
+export function resolveTrustedIdentityFromComputerResponse(
+  computer: ComputerIdentityResponse,
+  refetchComputer: () => Promise<ComputerIdentityResponse | null>,
+  {
+    encryptedRelayTransportEnabled = true,
+  }: { encryptedRelayTransportEnabled?: boolean } = {}
+): ResolvedTrustedComputerIdentity {
+  if (!encryptedRelayTransportEnabled) {
+    return {
+      trustedIdentity: null,
+      plaintextTransportReason: RelayTransportSelection.PlaintextFlagOff,
+    };
+  }
+  const pin = pinFromComputerResponse(computer);
+  if (!pin) {
+    return {
+      trustedIdentity: null,
+      plaintextTransportReason: RelayTransportSelection.PlaintextNoIdentity,
+    };
+  }
+  return {
+    trustedIdentity: {
+      pin,
+      refresh: async () => {
+        const refreshed = await refetchComputer();
+        return refreshed ? pinFromComputerResponse(refreshed) : null;
+      },
+    },
+  };
+}
+
+/**
  * Builds the session-layer identity from a trusted Computer response. Call
  * only after successful discovery; `refetchComputer` must re-read the same
  * trusted source and resolve null when the computer is gone. First-party
@@ -24,20 +66,13 @@ function pinFromComputerResponse(
 export function trustedIdentityFromComputerResponse(
   computer: ComputerIdentityResponse,
   refetchComputer: () => Promise<ComputerIdentityResponse | null>,
-  {
-    encryptedRelayTransportEnabled = true,
-  }: { encryptedRelayTransportEnabled?: boolean } = {}
+  options: { encryptedRelayTransportEnabled?: boolean } = {}
 ): TrustedComputerIdentity | null {
-  if (!encryptedRelayTransportEnabled) return null;
-  const pin = pinFromComputerResponse(computer);
-  if (!pin) return null;
-  return {
-    pin,
-    refresh: async () => {
-      const refreshed = await refetchComputer();
-      return refreshed ? pinFromComputerResponse(refreshed) : null;
-    },
-  };
+  return resolveTrustedIdentityFromComputerResponse(
+    computer,
+    refetchComputer,
+    options
+  ).trustedIdentity;
 }
 
 export function serverIdentityPinsEqual(

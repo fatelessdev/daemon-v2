@@ -12,5 +12,5 @@ import type {
  */
 export const PickerPanesContext = createContext<PickerPanesWiring | null>(null);
 
-/** Live wiring for the /btw scroll-view pane. Null when no provider mounted. */
+/** Live wiring for the /btw side chat pane. Null when no provider mounted. */
 export const BtwPaneContext = createContext<BtwPaneWiring | null>(null);

@@ -1,10 +1,8 @@
 import { YOU_ARE_DROID_SYSTEM_PROMPT } from '@factory/common/cli';
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import {
-  MissionMachineTargetKind,
-  MissionV2SessionKind,
-} from '@factory/common/session';
+import { MissionV2SessionKind } from '@factory/common/session';
 import { ONE_HOUR_CACHE_CONTROL } from '@factory/droid-core/llms/client/constants';
+import { createAutomationCliTool } from '@factory/droid-core/tools/definitions';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
 import {
   TextBlock,
   CacheLabel,
@@ -12,15 +10,17 @@ import {
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 import {
+  DROID_TOOL_NAMES,
   TOOL_LLM_ID_GLOB,
   TOOL_LLM_ID_GREP,
   TOOL_LLM_ID_LS,
+  TOOL_LLM_ID_SCRIPT,
+  TOOL_LLM_ID_TASK,
   TOOL_LLM_ID_TODO_WRITE,
   TOOL_LLM_ID_EXECUTE,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { logWarn } from '@factory/logging';
 import { getCachedPrincipalKind } from '@factory/runtime/auth';
-import { getFlag } from '@factory/runtime/feature-flags';
 import {
   findClosestModelId,
   getLLMConfig,
@@ -28,17 +28,31 @@ import {
 } from '@factory/utils/llm';
 import {
   getMissionV2SessionTagMetadata,
+  isInMissionV2Session,
   isMissionV2LedgerOn,
 } from '@factory/utils/session';
 
+import { usesClaudeProgressUpdateCadence } from '@/agent/progressUpdateCadence';
+import { compressTriggerFromEnv } from '@/core/compressArms';
+import { CONTEXT_COMPRESSION_GUIDANCE } from '@/core/constants';
+import { isSearchSessionsToolEnabled } from '@/feature-flags/service';
 import {
-  COMMUNICATION_GUIDANCE,
-  COMMUNICATION_GUIDANCE_V2,
+  ANTHROPIC_PROSE_GUIDANCE,
+  ASK_USER_GUIDANCE,
+  CLAUDE_PROGRESS_UPDATE_CADENCE_GUIDANCE,
+  EXEC_COMMUNICATION_GUIDANCE,
+  IMPLEMENTATION_AND_VALIDATION_GUIDANCE,
   PARALLEL_TOOL_CALL_GUIDANCE,
+  PROGRESS_NOTE_GUIDANCE,
   SCRIPT_ONLY_TOOL_CALL_GUIDANCE,
+  SECRETS_GUIDANCE,
   SERVICE_ACCOUNT_CONNECTOR_GUIDANCE,
+  SOL_TASK_REMINDER,
   TODO_BATCHING_GUIDANCE,
   TODO_TOOL_GUIDANCE,
+  USER_WORK_GUIDANCE,
+  WORKSTREAM_USER_WORK_GUIDANCE,
+  WORKSTREAM_PR_COMMENT_GUIDANCE,
 } from '@/hooks/constants';
 import {
   riskLevelNudgeForGemini,
@@ -47,45 +61,98 @@ import {
 } from '@/hooks/geminiSystemPrompt';
 import { noUnnecessaryCommentsSpec } from '@/hooks/opus47SystemPrompt';
 import { getSystemPrompt } from '@/hooks/systemPrompt';
-import { BuildSystemMessageParams } from '@/hooks/types';
-import { getEffectiveToolExecutionMode } from '@/repl/settings';
+import { isFusionActive } from '@/models/fusion';
+import { buildFusionLeadPrompt } from '@/models/fusionSidekick';
+import {
+  areSubagentsAllowedInScripts,
+  getEffectiveToolExecutionMode,
+} from '@/repl/settings';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
+import { getLocalMachineName } from '@/services/machines/utils';
 import {
   getActiveMigrationRecord,
   getMigrationInstructions,
 } from '@/services/migration/store';
-import { getMissionV2RoleGuidance } from '@/services/mission/prompts';
-import { getCachedMissionTemplateRepositories } from '@/services/mission-v2/machines';
+import { isWorkstreamDocCollabM2Enabled } from '@/services/mission/missionV2Access';
+import {
+  getMissionV2AgentSessionIdentity,
+  getMissionV2EvidenceGuidance,
+  getMissionV2RoleGuidance,
+} from '@/services/mission/prompts';
 import {
   getHackbotIdentityBlock,
   getHackbotRoleGuidance,
   omitsWorkstreamExtras,
 } from '@/services/mission-v2/profile';
+import { isTopLevelSessionAgent } from '@/services/mission-v2/session';
 import { getSessionService } from '@/services/SessionService';
 import { MISSION_SHARED_FOLDER_GUIDANCE } from '@/services/space-sync/constants';
+import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import { getBuiltinSkillDefinitions } from '@/skills/builtin/builtinSkillDefinitions';
+import { getTUIToolRegistry } from '@/tools/registry';
+import { getSessionEvidenceDir } from '@/utils/factoryPaths';
 
+import type { MissionV2SessionTagMetadata } from '@factory/common/session';
+import type { BuildSystemMessageRequest } from '@factory/droid-core/llms/client/types';
 import type { SystemPromptConfig } from '@factory/droid-sdk-core/protocol/session';
+
+/**
+ * The base prompt as a workstream role reads it. An orchestrator delegates
+ * the work, so it drops the implementation and validation rules but keeps the
+ * user-work and secrets rules, since it can still edit files. Its agents may
+ * share its checkout, and the user-work rule names their work; an agent on a
+ * computer created for it from a Factory Environment shares it with no one
+ * and drops the rule. An agent's brief says when to use AskUser, so it drops
+ * the base AskUser rule. Text the prompt doesn't contain, as in a replaced
+ * prompt, is left as it is.
+ */
+function adaptBasePromptToMissionV2Role(
+  prompt: string,
+  identity: MissionV2SessionTagMetadata | undefined
+): string {
+  switch (identity?.kind) {
+    case MissionV2SessionKind.Orchestrator:
+      return prompt.replace(
+        `\n\n${IMPLEMENTATION_AND_VALIDATION_GUIDANCE}`,
+        `\n${WORKSTREAM_USER_WORK_GUIDANCE}\n${SECRETS_GUIDANCE}`
+      );
+    case MissionV2SessionKind.Agent:
+      return prompt
+        .replace(
+          `${USER_WORK_GUIDANCE}\n`,
+          identity.templateId ? '' : `${WORKSTREAM_USER_WORK_GUIDANCE}\n`
+        )
+        .replace(`\n${ASK_USER_GUIDANCE}`, '');
+    default:
+      return prompt;
+  }
+}
 
 const ASTRA_AUTONOMY_REMINDER =
   'Work autonomously: make reasonable in-scope assumptions and continue unless a consequential ambiguity blocks you.';
 
-const ANTHROPIC_PROSE_GUIDANCE =
-  'In user-facing prose, avoid mannered phrasing and compressed shorthand. Use plain language and clear, complete sentences; stay concise without sacrificing clarity or necessary technical detail.';
+interface SystemPromptOverrideInputs {
+  systemPrompt?: SystemPromptConfig;
+  systemPromptOverride?: string;
+  appendSystemPrompt?: string | null;
+}
 
 /**
  * Resolves the behavioral prompt in precedence order: replacement or runtime
  * base, preset append, then the legacy CLI append.
  */
+export function resolveSystemPromptOverride(
+  inputs: SystemPromptOverrideInputs & { systemPromptOverride: string }
+): string;
+export function resolveSystemPromptOverride(
+  inputs: SystemPromptOverrideInputs
+): string | undefined;
 export function resolveSystemPromptOverride({
   systemPrompt,
   systemPromptOverride,
   appendSystemPrompt,
-}: {
-  systemPrompt?: SystemPromptConfig;
-  systemPromptOverride?: string;
-  appendSystemPrompt?: string | null;
-}): string | undefined {
+}: SystemPromptOverrideInputs): string | undefined {
   const basePrompt =
     typeof systemPrompt === 'string' ? systemPrompt : systemPromptOverride;
 
@@ -126,10 +193,12 @@ export function resolveSessionSystemPrompt(
 
 export function buildSystemMessageBlocks({
   modelId,
+  modelProvider,
   tools,
   systemPromptOverride,
   outputStylePrompt,
-}: BuildSystemMessageParams): (TextBlock & CacheLabel)[] {
+  personalInstructions,
+}: BuildSystemMessageRequest): (TextBlock & CacheLabel)[] {
   const todoWriteAvailable = tools.some(
     (tool) => tool.name === TOOL_LLM_ID_TODO_WRITE
   );
@@ -150,12 +219,40 @@ export function buildSystemMessageBlocks({
     }
   }
   const promptReminders = new Set(modelConfig?.systemPromptReminders);
-  const baseSystemPrompt = systemPromptOverride ?? getSystemPrompt();
-  const systemPrompt = getFlag(FactoryFeatureFlags.CommunicationPromptV2)
-    ? baseSystemPrompt.replace(
-        COMMUNICATION_GUIDANCE,
-        COMMUNICATION_GUIDANCE_V2
-      )
+  const sessionService = getSessionService();
+  const sessionTags = sessionService.getCurrentSessionTags();
+  const missionIdentity = getMissionV2SessionTagMetadata(sessionTags);
+  const sessionId = sessionService.getCurrentSessionId();
+  // The lead rules direct work through the Task tool, so they only apply
+  // when this request can call it, either directly or from inside Script when
+  // Script-only mode moves Task off the top level.
+  const taskIsTopLevel = tools.some((tool) => tool.name === TOOL_LLM_ID_TASK);
+  const fusionLead =
+    isFusionActive(sessionService) &&
+    (taskIsTopLevel ||
+      (tools.some((tool) => tool.name === TOOL_LLM_ID_SCRIPT) &&
+        areSubagentsAllowedInScripts()));
+  const baseSystemPrompt = adaptBasePromptToMissionV2Role(
+    systemPromptOverride ?? getSystemPrompt(),
+    missionIdentity
+  );
+  const systemPrompt = usesClaudeProgressUpdateCadence(
+    modelConfig?.provider,
+    modelProvider
+  )
+    ? baseSystemPrompt.includes(PROGRESS_NOTE_GUIDANCE)
+      ? baseSystemPrompt.replace(
+          PROGRESS_NOTE_GUIDANCE,
+          CLAUDE_PROGRESS_UPDATE_CADENCE_GUIDANCE
+        )
+      : // Only the built-in exec section, so replacement prompts stay as written.
+        baseSystemPrompt.replace(
+          EXEC_COMMUNICATION_GUIDANCE,
+          EXEC_COMMUNICATION_GUIDANCE.replace(
+            '- Name what a tool accomplished, not the tool.',
+            `${CLAUDE_PROGRESS_UPDATE_CADENCE_GUIDANCE}\n- Name what a tool accomplished, not the tool.`
+          )
+        )
     : baseSystemPrompt;
 
   const systemMessageBlocks: (TextBlock & CacheLabel)[] = [
@@ -181,54 +278,76 @@ export function buildSystemMessageBlocks({
     });
   };
 
-  const sessionService = getSessionService();
-  const sessionId = sessionService.getCurrentSessionId();
   if (sessionId && getActiveMigrationRecord(sessionId)) {
     pushBlock(getMigrationInstructions(sessionId));
   }
-  const sessionTags = sessionService.getCurrentSessionTags();
-  const missionIdentity = getMissionV2SessionTagMetadata(sessionTags);
+  let sessionIdentity: string | undefined;
+  let evidenceGuidance: string | undefined;
   if (missionIdentity) {
+    // A side chat speaks as the main session it was forked from, so it takes
+    // that session's id rather than its own.
+    const sideChatSourceId = isSideChatSession()
+      ? sessionService.getBtwSourceSessionId()
+      : undefined;
     // An agent's own session title describes its assignment, not the mission.
     // Remote orchestrator titles may be unavailable in the local session store.
-    const missionTitle = sessionService.getSessionTitle(
+    // An orchestrator hears its own title through a reminder instead.
+    const missionTitle =
       missionIdentity.kind === MissionV2SessionKind.Agent
-        ? missionIdentity.missionId
-        : undefined
-    );
-    // Rebuilt on every request, so the repositories come from a cache that
-    // changes only when a template's build does; the prompt stays stable.
-    const templateRepositories =
-      missionIdentity.kind === MissionV2SessionKind.Orchestrator
-        ? getCachedMissionTemplateRepositories(
-            (missionIdentity.machines ?? []).flatMap((machine) =>
-              machine.target.kind === MissionMachineTargetKind.Template
-                ? [machine.target.templateId]
-                : []
-            )
-          )
+        ? sessionService.getSessionTitle(missionIdentity.missionId)
         : undefined;
+    const machinesBaseline = isMissionV2Lead(missionIdentity)
+      ? sessionService.getMissionMachinesPromptBaseline()
+      : undefined;
+    const localMachineName = isMissionV2Lead(missionIdentity)
+      ? getLocalMachineName()
+      : undefined;
     const roleGuidanceOptions = {
-      missionTitle: missionTitle ?? undefined,
-      sessionId: sessionId ?? undefined,
-      templateRepositories,
-    };
+        missionTitle: missionTitle ?? undefined,
+        machinesBaseline,
+        localMachineName,
+        searchSessions: isSearchSessionsToolEnabled(),
+        oneMachine: getSpaceSyncService().isOneMachineOrchestrator(
+          sessionId ?? missionIdentity.missionId,
+          sessionTags
+        ),
+        workstreamTasks: sessionService.getWorkstreamTasks(),
+        docCollab: isWorkstreamDocCollabM2Enabled(),
+        // Only the native tool: an editor's can hold the name where the
+        // native one isn't registered, as in Airgap Mode.
+        automations:
+          tools.some(
+            (tool) => tool.name === DROID_TOOL_NAMES.CreateAutomation
+          ) &&
+          getTUIToolRegistry().getToolByLlmId(DROID_TOOL_NAMES.CreateAutomation)
+            ?.id === createAutomationCliTool.id,
+        topLevelAgent: isTopLevelSessionAgent(missionIdentity, sessionTags),
+      };
     pushBlock(
       getHackbotRoleGuidance(missionIdentity, roleGuidanceOptions) ??
-        getMissionV2RoleGuidance(missionIdentity, {
-          ...roleGuidanceOptions,
-          sharedSessionDelivery: getFlag(
-            FactoryFeatureFlags.AutomationSharedSessionDelivery
-          ),
-          listeners: getFlag(FactoryFeatureFlags.Listeners),
-        })
+        getMissionV2RoleGuidance(missionIdentity, roleGuidanceOptions)
     );
+    const ownSessionId = sideChatSourceId ?? sessionId ?? undefined;
+    sessionIdentity = getMissionV2AgentSessionIdentity(
+      missionIdentity,
+      ownSessionId
+    );
+    evidenceGuidance = ownSessionId
+      ? getMissionV2EvidenceGuidance(missionIdentity, {
+          evidenceDir: getSessionEvidenceDir(ownSessionId),
+          sessionId: ownSessionId,
+        })
+      : undefined;
     const omitExtras = omitsWorkstreamExtras();
     if (isMissionV2LedgerOn(missionIdentity) && !omitExtras) {
       pushBlock(getBuiltinSkillDefinitions().missionLedger.systemPrompt);
     }
-    // Daemon (Hackbot ADR-0003): a detached agent has no shared folder.
+    // The guidance has agents change the folder through shell commands, which
+    // a top-level session cannot run.
+    // Daemon (Hackbot ADR-0003): a detached agent has no shared folder, and a
+    // Hackbot HQ session leaves the folder guidance out (omitsWorkstreamExtras).
     if (
+      missionIdentity.kind !== MissionV2SessionKind.TopLevel &&
       !omitExtras &&
       !(
         missionIdentity.kind === MissionV2SessionKind.Agent &&
@@ -238,6 +357,14 @@ export function buildSystemMessageBlocks({
       pushBlock(MISSION_SHARED_FOLDER_GUIDANCE);
     }
   }
+  if (isInMissionV2Session(sessionTags)) {
+    pushBlock(WORKSTREAM_PR_COMMENT_GUIDANCE);
+  }
+
+  if (fusionLead) {
+    pushBlock(buildFusionLeadPrompt({ taskIsTopLevel }));
+  }
+
   // Block text carries content only. Separation between blocks belongs to the
   // provider send path, which is the only layer that knows whether the target
   // API joins them or concatenates them bare.
@@ -246,6 +373,10 @@ export function buildSystemMessageBlocks({
     if (modelConfig?.systemPromptAdditions?.batchTodoWrite) {
       pushBlock(TODO_BATCHING_GUIDANCE[toolExecutionMode]);
     }
+  }
+
+  if (compressTriggerFromEnv() !== undefined) {
+    pushBlock(CONTEXT_COMPRESSION_GUIDANCE);
   }
 
   if (getCachedPrincipalKind() === 'service') {
@@ -266,6 +397,9 @@ export function buildSystemMessageBlocks({
 
   if (promptReminders.has(ModelSystemPromptReminder.AstraAutonomy)) {
     pushBlock(ASTRA_AUTONOMY_REMINDER);
+  }
+  if (promptReminders.has(ModelSystemPromptReminder.SolTask)) {
+    pushBlock(SOL_TASK_REMINDER);
   }
 
   if (promptReminders.has(ModelSystemPromptReminder.GeminiRiskLevel)) {
@@ -298,8 +432,8 @@ export function buildSystemMessageBlocks({
     pushBlock(SCRIPT_ONLY_TOOL_CALL_GUIDANCE);
   }
 
-  // Last content block so an active style leaves every earlier block's
-  // text unchanged; only the trailing cache breakpoint moves onto it.
+  // Last cached block so an active style leaves every earlier block's text
+  // unchanged; only the cache breakpoint moves onto it.
   if (outputStylePrompt) {
     pushBlock(outputStylePrompt);
   }
@@ -310,6 +444,18 @@ export function buildSystemMessageBlocks({
       ...systemMessageBlocks[lastIndex],
       cache_control: ONE_HOUR_CACHE_CONTROL,
     };
+  }
+  // After the breakpoint: the cached prefix stops before these, so sessions
+  // that differ only here, such as different users or a workstream's agents,
+  // all read one entry.
+  if (personalInstructions) {
+    pushBlock(personalInstructions);
+  }
+  if (sessionIdentity) {
+    pushBlock(sessionIdentity);
+  }
+  if (evidenceGuidance) {
+    pushBlock(evidenceGuidance);
   }
 
   return systemMessageBlocks;

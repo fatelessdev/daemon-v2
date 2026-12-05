@@ -1,3 +1,4 @@
+import { ASK_USER_MULTI_ANSWER_SEPARATOR } from '@factory/common/askUser';
 import { MetaError } from '@factory/logging/errors';
 
 import type {
@@ -23,6 +24,9 @@ export function createAskUserFormState(): AskUserFormState {
     answers: {},
   };
 }
+
+/** The form nobody has touched, for a reader that only replaces it. */
+export const NEW_ASK_USER_FORM = createAskUserFormState();
 
 export function getAskUserAnswerState(
   answers: Record<number, AskUserAnswerState>,
@@ -59,6 +63,36 @@ export function hasAskUserAnswer(
   );
 }
 
+function isEveryAskUserQuestionAnswered(
+  questions: AskUserParsedQuestion[],
+  state: AskUserFormState
+): boolean {
+  return questions.every((question, index) =>
+    hasAskUserAnswer(question, state.answers[index])
+  );
+}
+
+/**
+ * Whether the form shows the review of a multi-question set: every answer,
+ * then submitting the set. A single question has none.
+ */
+export function isAskUserReview(
+  questions: AskUserParsedQuestion[],
+  state: AskUserFormState
+): boolean {
+  return questions.length > 1 && state.questionIndex === questions.length;
+}
+
+/** Whether the review can be shown: a multi-question set, all answered. */
+export function canShowAskUserReview(
+  questions: AskUserParsedQuestion[],
+  state: AskUserFormState
+): boolean {
+  return (
+    questions.length > 1 && isEveryAskUserQuestionAnswered(questions, state)
+  );
+}
+
 export function getAskUserAnswer(
   question: AskUserParsedQuestion,
   state?: AskUserAnswerState
@@ -79,7 +113,9 @@ export function getAskUserAnswer(
     }
   }
 
-  return answers.length > 0 ? answers.join(', ') : undefined;
+  return answers.length > 0
+    ? answers.join(ASK_USER_MULTI_ANSWER_SEPARATOR)
+    : undefined;
 }
 
 export function collectAskUserAnswers(
@@ -143,6 +179,25 @@ function isSameChoice(first: AskUserChoice, second: AskUserChoice): boolean {
   );
 }
 
+function assertNever(value: never): never {
+  throw new MetaError('Unhandled AskUser form case', { value });
+}
+
+/** Whether a question draws the row a focus is on: the button only in a multi-select. */
+function askUserFocusExists(
+  question: AskUserParsedQuestion,
+  focus: Exclude<AskUserFocus, { kind: 'custom' }>
+): boolean {
+  switch (focus.kind) {
+    case 'option':
+      return focus.index >= 0 && focus.index < question.options.length;
+    case 'action':
+      return !!question.multiSelect;
+    default:
+      return assertNever(focus);
+  }
+}
+
 function isSameFocus(first: AskUserFocus, second: AskUserFocus): boolean {
   return (
     first.kind === second.kind &&
@@ -186,22 +241,36 @@ function updateCurrentAnswer(
   };
 }
 
+function showReview(
+  state: AskUserFormState,
+  questions: AskUserParsedQuestion[]
+): AskUserFormState {
+  return {
+    questionIndex: questions.length,
+    answers: state.answers,
+  };
+}
+
 function showQuestion(
   state: AskUserFormState,
   questions: AskUserParsedQuestion[],
   questionIndex: number
 ): AskUserFormState {
-  if (
-    questionIndex < 0 ||
-    questionIndex >= questions.length ||
-    questionIndex === state.questionIndex
-  ) {
+  if (questionIndex === state.questionIndex) {
+    return state;
+  }
+  if (questionIndex === questions.length) {
+    return canShowAskUserReview(questions, state)
+      ? showReview(state, questions)
+      : state;
+  }
+  if (questionIndex < 0 || questionIndex > questions.length) {
     return state;
   }
 
   const answer = state.answers[questionIndex];
   if (!answer) {
-    return { ...state, questionIndex };
+    return { questionIndex, answers: state.answers };
   }
   const focus = getAskUserRestingFocus(answer);
   const answers = isSameFocus(answer.focus, focus)
@@ -220,12 +289,12 @@ function continueQuestion(
   state: AskUserFormState,
   questions: AskUserParsedQuestion[]
 ): AskUserTransition {
-  if (
-    questions.every((question, index) =>
-      hasAskUserAnswer(question, state.answers[index])
-    )
-  ) {
-    return { state, shouldComplete: true };
+  if (isEveryAskUserQuestionAnswered(questions, state)) {
+    // A multi-question set is submitted from its review, never by the
+    // answer that happens to complete it.
+    return questions.length > 1
+      ? { state: showReview(state, questions), shouldComplete: false }
+      : { state, shouldComplete: true };
   }
 
   for (let offset = 1; offset <= questions.length; offset++) {
@@ -243,8 +312,32 @@ function continueQuestion(
   return { state, shouldComplete: false };
 }
 
-function assertNever(value: never): never {
-  throw new MetaError('Unhandled AskUser form event', { value });
+function transitionReview(
+  state: AskUserFormState,
+  questions: AskUserParsedQuestion[],
+  event: AskUserFormEvent
+): AskUserTransition {
+  switch (event.type) {
+    case 'navigate':
+      return {
+        state: showQuestion(state, questions, event.questionIndex),
+        shouldComplete: false,
+      };
+    case 'continue':
+      return {
+        state,
+        shouldComplete: isEveryAskUserQuestionAnswered(questions, state),
+      };
+    case 'move-focus':
+    case 'hover':
+    case 'activate-option':
+    case 'edit-custom':
+    case 'submit-custom':
+    case 'focus-custom':
+      return { state, shouldComplete: false };
+    default:
+      return assertNever(event);
+  }
 }
 
 export function transitionAskUserForm(
@@ -252,6 +345,9 @@ export function transitionAskUserForm(
   questions: AskUserParsedQuestion[],
   event: AskUserFormEvent
 ): AskUserTransition {
+  if (isAskUserReview(questions, state)) {
+    return transitionReview(state, questions, event);
+  }
   const question = questions[state.questionIndex];
   if (!question) {
     return { state, shouldComplete: false };
@@ -271,6 +367,22 @@ export function transitionAskUserForm(
         })),
         shouldComplete: false,
       };
+    case 'hover': {
+      const { focus } = event;
+      return {
+        // Keys type into the own-answer field, so a drifting pointer never
+        // takes focus out of it: the next key would replace the typed text
+        // or pick an option.
+        state: updateCurrentAnswer(state, (answer) =>
+          answer.focus.kind === 'custom' ||
+          !askUserFocusExists(question, focus) ||
+          isSameFocus(answer.focus, focus)
+            ? answer
+            : { ...answer, focus }
+        ),
+        shouldComplete: false,
+      };
+    }
     case 'navigate':
       return {
         state: showQuestion(state, questions, event.questionIndex),
@@ -309,13 +421,21 @@ export function transitionAskUserForm(
         })),
         shouldComplete: false,
       };
+    case 'focus-custom':
     case 'submit-custom': {
-      const customAnswer = getAskUserAnswerState(
-        state.answers,
-        state.questionIndex
-      ).customAnswer.trim();
-      if (!customAnswer) {
-        return { state, shouldComplete: false };
+      const current = getAskUserAnswerState(state.answers, state.questionIndex);
+      const customAnswer = current.customAnswer.trim();
+      // A blank field takes focus to type an answer, and a clicked one keeps
+      // a draft it holds unsent.
+      if (!customAnswer || event.type === 'focus-custom') {
+        return {
+          state: updateCurrentAnswer(state, (answer) =>
+            answer.focus.kind === 'custom'
+              ? answer
+              : { ...answer, focus: { kind: 'custom' } }
+          ),
+          shouldComplete: false,
+        };
       }
       const nextState = updateCurrentAnswer(state, (answer) => ({
         ...answer,

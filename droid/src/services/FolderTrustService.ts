@@ -6,27 +6,35 @@
  * project-sourced hooks executed; the interactive TUI shows a trust prompt
  * before any project config is allowed to run.
  *
- * SECURITY: trust state is read exclusively from USER-level settings
- * (~/.factory/settings.json). It must never be read from resolved/merged
- * settings, because project-level settings.json is attacker-controlled in
- * the threat model this service exists for (a cloned repository must not be
- * able to self-trust).
+ * SECURITY: trust comes from two inputs only. Persisted trust is read
+ * exclusively from USER-level settings (~/.factory/settings.json), never from
+ * resolved/merged settings, because project-level settings.json is
+ * attacker-controlled in the threat model this service exists for (a cloned
+ * repository must not be able to self-trust). The agent's environment
+ * classifies the machine (`isAgentMachine`), and an agent machine trusts
+ * every folder, so anything that can set that environment can trust every
+ * folder.
  */
 import * as path from 'path';
 
 import { logInfo, logWarn } from '@factory/logging';
 import {
-  isWorkspaceTrusted,
+  isAgentMachine,
+  isFolderTrustGranted,
   resolveSandboxPath,
 } from '@factory/runtime/settings';
 import { discoverSettingsPathsSync } from '@factory/runtime/settings/paths';
 
 import {
+  getAgentProcessHost,
   getAgentScopedService,
   getAgentWorkingDirectory,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToEffectiveSettings,
+} from '@/services/SettingsService';
 
 import type {
   TrustedFolderEntry,
@@ -52,6 +60,8 @@ interface FolderTrustDeps {
    * unsubscribe.
    */
   subscribeToSettings: (listener: () => void) => () => void;
+  /** Whether the agent runs on an agent machine, where every folder is trusted. */
+  isAgentMachine: () => boolean;
 }
 
 function defaultDeps(): FolderTrustDeps {
@@ -62,8 +72,8 @@ function defaultDeps(): FolderTrustDeps {
     getProjectPath: () => getSettingsService().getManager().getProjectPath(),
     getProjectPathForDir: (dir) => discoverSettingsPathsSync(dir).projectPath,
     getCwd: () => getAgentWorkingDirectory(),
-    subscribeToSettings: (listener) =>
-      getSettingsService().subscribeToEffectiveSettings(listener),
+    subscribeToSettings: subscribeToEffectiveSettings,
+    isAgentMachine: () => isAgentMachine(getAgentProcessHost().env()),
   };
 }
 
@@ -107,11 +117,16 @@ export class FolderTrustService {
    * The trust root a folder WOULD have if the cwd were `dir`, found the way
    * getTrustRoot() finds the current one. Used to evaluate trust for a
    * target directory before chdir (e.g. /cwd), without mutating
-   * SettingsManager path discovery.
+   * SettingsManager path discovery. `dir` is canonicalized first so a
+   * symlink is judged where it lands, in the same form the trust store
+   * holds, rather than by the repository that contains the link.
    */
   getTrustRootForPath(dir: string): string {
-    const projectPath = this.deps.getProjectPathForDir(dir);
-    return this.canonicalize(projectPath ? path.dirname(projectPath) : dir);
+    const canonicalDir = this.canonicalize(dir);
+    const projectPath = this.deps.getProjectPathForDir(canonicalDir);
+    return this.canonicalize(
+      projectPath ? path.dirname(projectPath) : canonicalDir
+    );
   }
 
   private canonicalize(root: string): string {
@@ -129,18 +144,21 @@ export class FolderTrustService {
   }
 
   /**
-   * A folder is trusted when the trust root equals, or is a descendant of,
-   * any persisted trusted folder.
+   * A folder is trusted on an agent machine, or when the trust root equals,
+   * or is a descendant of, any persisted trusted folder.
    */
   isCurrentFolderTrusted(): boolean {
     return this.isTrustedRoot(this.getTrustRoot());
   }
 
   private isTrustedRoot(trustRoot: string): boolean {
-    return isWorkspaceTrusted({
-      trustRoot,
-      trustedFolders: this.deps.getUserTrustedFolders(),
-    });
+    return (
+      this.deps.isAgentMachine() ||
+      isFolderTrustGranted({
+        trustRoot,
+        trustedFolders: this.deps.getUserTrustedFolders(),
+      })
+    );
   }
 
   /**

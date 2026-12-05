@@ -8,7 +8,10 @@ import {
   ModelProvider,
   OpenAIPhase,
 } from '@factory/droid-sdk-core/protocol/llm';
-import { ToolUseSchema } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  ToolUseSchema,
+  toolCallId,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   TOOL_LLM_ID_ASK_USER,
   TOOL_LLM_ID_SCRIPT,
@@ -16,24 +19,6 @@ import {
 import { logError, logInfo, logWarn } from '@factory/logging';
 import { approxTokensFromChars } from '@factory/utils/llm';
 
-import {
-  AnthropicStopReason,
-  OpenAIMessageStatus,
-  RetryStrategy,
-  StreamingContentBlockType,
-} from './enums';
-import {
-  parseClaudeAskUserInvokeCalls,
-  parseNativeToolCallsFromText,
-  splitVisibleFromClaudeAskUserText,
-  splitVisibleFromNativeToolCallText,
-} from './native-tool-call-dsl';
-import { parseOptimisticJson } from './optimistic-json-parser';
-import {
-  createTurnScopedToolCallId,
-  isPositionalToolCallId,
-  sanitizeToolCallId,
-} from './tool-call-ids';
 import { normalizeImageMediaType } from '../../messages/utils';
 import { LanguageModelFinishReason } from '../../streaming/enums';
 import { toolSearchCliTool } from '../../tools/definitions/cli';
@@ -46,17 +31,43 @@ import {
 } from '../provider/google/finish-reason';
 import { mistralStructuredChatCompletionContentSchema } from '../provider/mistral';
 import { normalizeApplyPatchToolName } from '../provider/openai/apply-patch-interop';
+import { chatCompletionReasoningDetailSchema } from '../provider/openai/chunk-schema';
 import {
   throwMappedOpenAIResponseFailedChunkError,
   throwMappedOpenAIResponsesErrorEvent,
 } from '../provider/openai/error-handling';
 import { mapOpenaiFinishReason } from '../provider/openai/finish-reason';
+import { SCRIPT_PARTIAL_INPUT_MAX_LENGTH } from './constants';
+import {
+  AnthropicStopReason,
+  OpenAIMessageStatus,
+  OpenAIResponseStatus,
+  RetryStrategy,
+  StreamingContentBlockType,
+  ToolInputParseFailureKind,
+} from './enums';
+import {
+  decideNativeToolCallRecovery,
+  parseClaudeAskUserInvokeCalls,
+  parseNativeToolCallsFromText,
+  splitVisibleFromClaudeAskUserText,
+  splitVisibleFromNativeToolCallText,
+} from './native-tool-call-dsl';
+import { mergeReasoningDetail } from './openai-reasoning';
+import { isCutOffJson } from './optimistic-json-parser';
+import { sanitizeToolCallId } from './tool-call-ids';
+import {
+  emitStreamedToolInputDelta,
+  emitToolInputDeltaIfChanged,
+} from './tool-input-stream';
 
+import type { OpenAIResponseTokenUsage } from '../provider/openai/types';
 import type {
   ChunkProcessingOptions,
   EmptyResponseRetryState,
+  ExtendedChatCompletionChunkChoice,
   ExtendedChatCompletionDelta,
-  OptimisticParseResult,
+  ExtendedChatCompletionUsage,
   ParsedNativeToolCall,
   ProviderStreamMetadata,
   StreamingCallbacks,
@@ -98,44 +109,6 @@ type AnthropicStopDetails = Anthropic.RefusalStopDetails &
       | 'fallback_has_prefill_claim'
     >
   >;
-
-/**
- * Generate a unique tool call ID for Gemini
- * Gemini reuses tool call IDs (e.g., uses tool name as ID), so we generate our own unique IDs
- */
-function generateToolCallId(): string {
-  return `tc-${Math.random().toString(36).substring(2, 15)}`;
-}
-
-function generateStableToolCallId(
-  rawId: string,
-  options: ChunkProcessingOptions
-): string {
-  return options.nativeToolCallIdSeed
-    ? createTurnScopedToolCallId(rawId, options.nativeToolCallIdSeed)
-    : generateToolCallId();
-}
-
-/**
- * Responses providers can emit per-turn positional ids (`call_0`, `call_1`);
- * remap only that shape so replay history stays unique while added/done events remain stable.
- */
-function resolveResponsesToolCallId(
-  state: StreamingState,
-  rawCallId: string
-): string {
-  if (!/^call_\d+$/.test(rawCallId)) {
-    return rawCallId;
-  }
-  state.responsesToolCallIdMap ??= {};
-  const existing = state.responsesToolCallIdMap[rawCallId];
-  if (existing) {
-    return existing;
-  }
-  const generated = generateToolCallId();
-  state.responsesToolCallIdMap[rawCallId] = generated;
-  return generated;
-}
 
 /**
  * Creates initial streaming state.
@@ -251,6 +224,82 @@ function completeIncompleteContentBlocks(
   }
 }
 
+function openChatCompletionThinkingBlock(
+  state: StreamingState,
+  callbacks: StreamingCallbacks,
+  modelProvider: ModelProvider | undefined,
+  reasoningEntry: ChatCompletionReasoningField
+): StreamingContentBlock {
+  // Stamp the active model's provider so replay preserves reasoning as a
+  // thinking block instead of downgrading it to visible text.
+  // Fall back to OPENAI for tests / legacy callers that don't
+  // set `state.modelProvider`.
+  const thinkingBlock: StreamingContentBlock = {
+    type: StreamingContentBlockType.Thinking,
+    index: state.contentBlocks.length,
+    content: '',
+    signature: modelProvider === ModelProvider.GOOGLE ? '' : reasoningEntry,
+    signatureProvider: modelProvider ?? ModelProvider.OPENAI,
+    isComplete: false,
+  };
+  state.contentBlocks.push(thinkingBlock);
+  callbacks.onThinkingBlockStart?.(thinkingBlock.index);
+  return thinkingBlock;
+}
+
+function startChatCompletionReasoningDetails(
+  state: StreamingState,
+  callbacks: StreamingCallbacks,
+  modelProvider: ModelProvider | undefined
+): NonNullable<StreamingState['chatCompletionReasoningDetails']> {
+  const block =
+    state.contentBlocks.findLast(
+      ({ type }) => type === StreamingContentBlockType.Thinking
+    ) ??
+    openChatCompletionThinkingBlock(
+      state,
+      callbacks,
+      modelProvider,
+      ChatCompletionReasoningField.ReasoningContent
+    );
+  startThinkingDuration(block);
+  // Details that open the response show it is thinking; once answer
+  // output exists they are only replay metadata.
+  if (state.contentBlocks.length === 1) callbacks.onThinking?.();
+  return { blockIndex: block.index, entries: new Map(), chars: 0 };
+}
+
+/**
+ * Collect streamed `reasoning_details` for replay. They belong to the turn's
+ * thinking block, opened empty when no reasoning text came, and are stored
+ * once the stream ends. Entries are read one at a time, so a batch past the
+ * budget is not read further.
+ */
+function appendChatCompletionReasoningDetails(
+  state: StreamingState,
+  callbacks: StreamingCallbacks,
+  modelProvider: ModelProvider | undefined,
+  value: unknown
+): void {
+  if (
+    !Array.isArray(value) ||
+    state.chatCompletionReasoningDetails?.chars === Infinity
+  ) {
+    return;
+  }
+  for (const entry of value) {
+    const parsed = chatCompletionReasoningDetailSchema.safeParse(entry);
+    if (!parsed.success) continue;
+    state.chatCompletionReasoningDetails ??=
+      startChatCompletionReasoningDetails(state, callbacks, modelProvider);
+    if (
+      !mergeReasoningDetail(state.chatCompletionReasoningDetails, parsed.data)
+    ) {
+      break;
+    }
+  }
+}
+
 // Chat Completions has no block-level stop event: reasoning simply stops
 // arriving and `content` / `tool_calls` deltas begin. Treat that transition as
 // the end of the current thinking phase so the block completes (and reports
@@ -275,9 +324,20 @@ function completeOpenChatCompletionThinkingBlocks(
  * The field a custom tool's raw text is stored under: a Script call is
  * `{ script }` on every wire, so its readers never see a second shape.
  */
-function customToolInputField(toolName: string | undefined): string {
+function customToolInputField(
+  toolName: string | undefined
+): 'input' | 'script' {
   return toolName === TOOL_LLM_ID_SCRIPT ? 'script' : 'input';
 }
+
+/**
+ * The same field as a single-key list. Hoisted because the delta path reads it
+ * once per delta, where allocating a fresh one-element array is pure overhead.
+ */
+const STREAMING_VALUE_KEYS = {
+  input: ['input'],
+  script: ['script'],
+} as const satisfies Record<'input' | 'script', readonly string[]>;
 
 function getNonEmptyCustomToolInput(
   toolName: string | undefined,
@@ -334,160 +394,6 @@ function extractTextBlocks(
   return texts.length > 0 ? texts.join('\n') : undefined;
 }
 
-interface PartialStringStreamingConfig {
-  keys: readonly string[];
-  maxValueLength?: number;
-}
-
-// Partial-string value keys per tool. Large values use a capped preview so
-// parsing and protocol notifications do not grow quadratically with the full
-// accumulated input. The complete input still emits when the JSON closes.
-const SCRIPT_PARTIAL_INPUT_MAX_LENGTH = 32_768;
-
-const TOOL_PARTIAL_STRING_STREAMING_CONFIG: Record<
-  string,
-  PartialStringStreamingConfig
-> = {
-  Create: { keys: ['content'], maxValueLength: 4_096 },
-  // ExitSpecMode excludes `plan` because streaming the long body causes
-  // flicker on large specs.
-  ExitSpecMode: { keys: ['title'] },
-  [TOOL_LLM_ID_SCRIPT]: {
-    keys: ['script'],
-    maxValueLength: SCRIPT_PARTIAL_INPUT_MAX_LENGTH,
-  },
-};
-
-const MAX_CAPPED_PARTIAL_INPUT_PARSE_LENGTH = 32_768;
-
-function hasCompletedTrailingStringValue(rawInput: string): boolean {
-  const trimmed = rawInput.trimEnd();
-  if (!trimmed.endsWith('}')) {
-    return false;
-  }
-
-  let quoteIndex = trimmed.length - 2;
-  while (quoteIndex >= 0 && /\s/.test(trimmed.charAt(quoteIndex))) {
-    quoteIndex--;
-  }
-  if (trimmed[quoteIndex] !== '"') {
-    return false;
-  }
-
-  let precedingBackslashes = 0;
-  for (
-    let index = quoteIndex - 1;
-    index >= 0 && trimmed[index] === '\\';
-    index--
-  ) {
-    precedingBackslashes++;
-  }
-  return precedingBackslashes % 2 === 0;
-}
-
-// Return the first non-empty line of a partial `"plan":"..."` JSON value so
-// the ExitSpecMode header can show a title while `plan` streams in before
-// `title`. Handles just enough JSON escape semantics (`\n`/`\r` break the
-// line, `\"`/`\\`/`\/`/`\t` are single chars) to avoid pulling in a full
-// parser.
-function extractPartialPlanTitleHint(buffer: string): string | undefined {
-  const match = buffer.match(/"plan"\s*:\s*"/);
-  if (!match || match.index === undefined) {
-    return undefined;
-  }
-  let pos = match.index + match[0].length;
-  let hint = '';
-  let hasStartedHint = false;
-  while (pos < buffer.length) {
-    const ch = buffer.charAt(pos);
-    if (ch === '\\' && pos + 1 < buffer.length) {
-      const next = buffer.charAt(pos + 1);
-      if (next === 'n' || next === 'r') {
-        if (!hasStartedHint) {
-          pos += 2;
-          continue;
-        }
-        break;
-      }
-      let value: string;
-      if (next === '"' || next === '\\' || next === '/') {
-        value = next;
-      } else if (next === 't') {
-        value = '\t';
-      } else {
-        value = next;
-      }
-      if (!hasStartedHint && /\s/.test(value)) {
-        pos += 2;
-        continue;
-      }
-      hasStartedHint = true;
-      hint += value;
-      pos += 2;
-      continue;
-    }
-    if (ch === '"') {
-      break;
-    }
-    if (!hasStartedHint && /\s/.test(ch)) {
-      pos++;
-      continue;
-    }
-    hasStartedHint = true;
-    hint += ch;
-    pos++;
-  }
-  // Strip markdown wrappers to match ExitSpecModeTool.getPlanTitle output.
-  const cleaned = hint
-    .trim()
-    .replace(/^#{1,6}\s+/, '')
-    .replace(/^[-*]\s+/, '')
-    .replace(/^(?:plan|specification|spec)\s*:\s*/i, '')
-    .replace(/^\*\*(.+)\*\*$/, '$1')
-    .replace(/^__(.+)__$/, '$1')
-    .replace(/^`(.+)`$/, '$1')
-    .trim();
-  return cleaned.length > 0 ? cleaned : undefined;
-}
-
-export function parseOptimisticToolInput(
-  rawInput: string,
-  toolName: string | undefined
-): OptimisticParseResult {
-  const partialStringConfig = toolName
-    ? TOOL_PARTIAL_STRING_STREAMING_CONFIG[toolName]
-    : undefined;
-  const shouldCapParse =
-    partialStringConfig?.maxValueLength !== undefined &&
-    rawInput.length > MAX_CAPPED_PARTIAL_INPUT_PARSE_LENGTH &&
-    !hasCompletedTrailingStringValue(rawInput);
-  const inputToParse = shouldCapParse
-    ? rawInput.slice(0, MAX_CAPPED_PARTIAL_INPUT_PARSE_LENGTH)
-    : rawInput;
-  const result = parseOptimisticJson(inputToParse, {
-    attemptCompleteJsonParse: !shouldCapParse,
-    includeIncompleteStringValueKeys: partialStringConfig?.keys,
-    maxIncompleteStringValueLength: partialStringConfig?.maxValueLength,
-  });
-
-  // Display-only fallback: only applied before either `title` or `plan`
-  // surface from the real parse. Emitted under a dedicated `titleHint` key
-  // (never `title`) so the merged tool input is not misread as a completed
-  // proposal with the synthetic hint frozen as its real title.
-  if (
-    toolName === 'ExitSpecMode' &&
-    !('title' in result.data) &&
-    !('plan' in result.data)
-  ) {
-    const hint = extractPartialPlanTitleHint(rawInput);
-    if (hint) {
-      result.data = { ...result.data, titleHint: hint };
-    }
-  }
-
-  return result;
-}
-
 /**
  * Strictly parse complete tool-call arguments. A whitespace-only payload is a
  * genuine no-argument call; malformed JSON and non-object values fail rather
@@ -497,7 +403,7 @@ export function parseToolInputJson(
   rawInput: string
 ):
   | { success: true; input: Record<string, unknown> }
-  | { success: false; error: unknown } {
+  | { success: false; error: unknown; kind: ToolInputParseFailureKind } {
   if (rawInput.trim() === '') {
     return { success: true, input: {} };
   }
@@ -505,52 +411,44 @@ export function parseToolInputJson(
     const parsed = ToolUseSchema.shape.input.safeParse(JSON.parse(rawInput));
     return parsed.success
       ? { success: true, input: parsed.data }
-      : { success: false, error: parsed.error };
+      : {
+          success: false,
+          error: parsed.error,
+          kind: ToolInputParseFailureKind.NotObject,
+        };
   } catch (error) {
     if (error instanceof SyntaxError) {
-      return { success: false, error };
+      return {
+        success: false,
+        error,
+        kind: isCutOffJson(rawInput)
+          ? ToolInputParseFailureKind.Incomplete
+          : ToolInputParseFailureKind.Malformed,
+      };
     }
     throw error;
   }
 }
 
 /**
- * Call onToolInputDelta only when the parsed data has actually changed since
- * the last emission. Growing partial strings use their length in the retained
- * signature so dedupe state stays bounded as large tool inputs stream.
+ * Replace the buffered input for an index.
+ *
+ * A partial-string signature records only how long the buffered value was, so
+ * it identifies the content exactly as long as the buffer only grows by
+ * appends. A whole-value replacement breaks that premise: the signature still
+ * describes the old content, and a later append that lands on the same length
+ * would be suppressed. The signature therefore goes with the content it
+ * described.
  */
-export function emitToolInputDeltaIfChanged(params: {
-  state: StreamingState;
-  index: number;
-  toolId: string;
-  toolName?: string;
-  data: Record<string, unknown>;
-  callbacks: StreamingCallbacks;
-}): void {
-  const { state, index, toolId, toolName, data, callbacks } = params;
-  const partialStringValueKeys = toolName
-    ? TOOL_PARTIAL_STRING_STREAMING_CONFIG[toolName]?.keys
-    : undefined;
-  const signature = JSON.stringify(
-    partialStringValueKeys
-      ? Object.fromEntries(
-          Object.entries(data).map(([key, value]) => [
-            key,
-            partialStringValueKeys.includes(key) && typeof value === 'string'
-              ? { streamedStringLength: value.length }
-              : value,
-          ])
-        )
-      : data
-  );
-  if (!state.lastEmittedToolInputSignatures) {
-    state.lastEmittedToolInputSignatures = {};
+function replaceToolInputBuffer(
+  state: StreamingState,
+  index: number,
+  value: string
+): void {
+  state.toolInputBuffers[index] = value;
+  if (state.lastEmittedToolInputSignatures) {
+    delete state.lastEmittedToolInputSignatures[index];
   }
-  if (state.lastEmittedToolInputSignatures[index] === signature) {
-    return;
-  }
-  state.lastEmittedToolInputSignatures[index] = signature;
-  callbacks.onToolInputDelta?.(toolId, data);
 }
 
 /**
@@ -612,7 +510,8 @@ export function hasStreamingOutput(state: StreamingState): boolean {
 
 /**
  * Whether the provider explicitly closed the assistant turn: a completed
- * OpenAI `message` item, or an Anthropic-protocol `end_turn` stop reason.
+ * OpenAI `message` item (or a completed response that carried none), or an
+ * Anthropic-protocol `end_turn` stop reason.
  * Such a turn is a deliberate (possibly silent) answer rather than a dropped
  * stream, so callers skip the empty-response retry and end the agent run
  * instead of re-prompting. Anthropic `max_tokens` / `tool_use` /
@@ -623,6 +522,9 @@ export function providerClosedAssistantTurn(
 ): boolean {
   return (
     metadata.openaiMessageStatus === OpenAIMessageStatus.Completed ||
+    // Bedrock completes a silent final answer without its empty message item.
+    (metadata.openaiResponseStatus === OpenAIResponseStatus.Completed &&
+      metadata.openaiMessageStatus === undefined) ||
     metadata.anthropicStopReason === AnthropicStopReason.EndTurn
   );
 }
@@ -679,6 +581,51 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+const FACTORY_PROXY_USAGE_KEYS = {
+  credits: 'factory_credits',
+  contextPercent: 'factory_context_percent',
+} as const;
+
+const GEMINI_FACTORY_PROXY_USAGE_KEYS = {
+  credits: 'factoryCredits',
+  contextPercent: 'factoryContextPercent',
+} as const;
+
+function readFiniteNumber(source: unknown, key: string): number | undefined {
+  const value = isPlainRecord(source) ? source[key] : undefined;
+  return typeof value === 'number' && Number.isFinite(value)
+    ? value
+    : undefined;
+}
+
+/**
+ * Reads what the Factory proxy adds to a terminal usage object when it
+ * withholds an organization's token counts (and zeroes them): the billed
+ * credits and the prompt's whole percent of the model's input window. Present
+ * credits mark the call's counts as withheld.
+ */
+export function readFactoryProxyUsage(
+  usage: unknown,
+  state: StreamingState,
+  options: ChunkProcessingOptions,
+  keys:
+    | typeof FACTORY_PROXY_USAGE_KEYS
+    | typeof GEMINI_FACTORY_PROXY_USAGE_KEYS = FACTORY_PROXY_USAGE_KEYS
+): void {
+  if (!options.viaFactoryProxy) return;
+  const credits = readFiniteNumber(usage, keys.credits);
+  if (credits === undefined) return;
+  state.usage.factoryCredits = Math.max(0, credits);
+  // The proxy zeroes reported counts, but a thinking count estimated from the
+  // stream would otherwise survive as a managed count.
+  state.usage.thinkingTokens = 0;
+  const contextPercent = readFiniteNumber(usage, keys.contextPercent);
+  state.factoryContextPercent =
+    contextPercent === undefined
+      ? undefined
+      : Math.min(100, Math.max(0, contextPercent));
+}
+
 /**
  * Append visible assistant text to an Anthropic content block and surface it
  * via `onTextDelta`. Shared by the live `text_delta` path and the native
@@ -731,8 +678,10 @@ function processAnthropicVisibleContent({
 
   const buffers =
     state.anthropicNativeToolCallBuffers ?? new Map<number, string>();
-  const combined = (buffers.get(blockIndex) ?? '') + text;
-  const { visible, buffered } = splitVisibleFromClaudeAskUserText(combined);
+  const { visible, buffered } = splitVisibleFromClaudeAskUserText(
+    buffers.get(blockIndex) ?? '',
+    text
+  );
   if (buffered) {
     buffers.set(blockIndex, buffered);
     state.anthropicNativeToolCallBuffers = buffers;
@@ -777,86 +726,49 @@ function releaseHeldAnthropicBlock(
   }
 }
 
-// A missing stop reason means the stream ended without a terminal event.
-const ANTHROPIC_ASK_USER_RECOVERY_STOP_REASONS: ReadonlySet<
-  string | undefined
-> = new Set([
-  undefined,
-  AnthropicStopReason.EndTurn,
-  AnthropicStopReason.StopSequence,
-]);
-
-/**
- * Whether held text in `blockIndex` is an AskUser invocation the model ended
- * its turn on. Quoted examples, mentions mid-prose, refusals, and invocations
- * cut off by `max_tokens` must stay text: converting them into a question the
- * model did not ask makes it apologize and re-quote the markup, which loops.
- */
-function isTrailingAnthropicAskUserInvocation(
-  state: StreamingState,
-  blockIndex: number,
-  heldText: string
-): boolean {
-  if (
-    !ANTHROPIC_ASK_USER_RECOVERY_STOP_REASONS.has(state.anthropicStopReason)
-  ) {
-    return false;
-  }
-  if (!heldText.trimEnd().endsWith('</invoke>')) return false;
-  const hasLaterText = state.contentBlocks.some(
-    (block, index) =>
-      index > blockIndex &&
-      block?.type === StreamingContentBlockType.Text &&
-      block.content.trim() !== ''
-  );
-  if (hasLaterText) return false;
-  // Held text starts at the opener, so the block's visible text is everything
-  // before it; an odd number of fences there means the opener is quoted.
-  const visibleBeforeOpener = state.contentBlocks[blockIndex]?.content ?? '';
-  return (visibleBeforeOpener.match(/```/g)?.length ?? 0) % 2 === 0;
-}
-
 /**
  * Flush any text withheld in `state.anthropicNativeToolCallBuffers` at stream
- * finalization. When Claude ended its turn on an AskUser invocation written as
- * text instead of a `tool_use` block, recover it into `state.toolUses` (with
- * its arguments in `toolInputBuffers` for the shared post-stream parse) and
- * keep the markup out of visible text. Any other held text, including
- * everything when the message has a structured `tool_use`, is released
- * unchanged so the question is never dropped silently. Mirrors
- * `flushNativeToolCallContent` on the Chat Completions path.
+ * finalization, applying the same rules as `flushNativeToolCallContent` on the
+ * Chat Completions path (see `decideNativeToolCallRecovery`). A recovered
+ * AskUser invocation goes into `state.toolUses` (with its arguments in
+ * `toolInputBuffers` for the shared post-stream parse) and its markup leaves
+ * the visible text.
  */
 function flushAnthropicNativeToolCallContent(
   state: StreamingState,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   const buffers = state.anthropicNativeToolCallBuffers;
   if (!buffers) return;
   state.anthropicNativeToolCallBuffers = undefined;
 
-  const heldBlocks = [...buffers.entries()]
-    .sort(([a], [b]) => a - b)
-    .map(([blockIndex, text]) => ({ blockIndex, text }));
-  const lastHeld = heldBlocks.at(-1);
-  const recovered =
-    lastHeld &&
-    !state.toolUses.some((toolUse) => toolUse !== null) &&
-    isTrailingAnthropicAskUserInvocation(
+  const hasStructuredToolCalls = state.toolUses.some(
+    (toolUse) => toolUse !== null
+  );
+  const lastFallbackIndex = state.contentBlocks.findLastIndex(
+    (block) => block?.type === StreamingContentBlockType.Fallback
+  );
+  const recoveredToolCalls: ParsedNativeToolCall[] = [];
+  const heldBlocks = [...buffers.entries()].sort(([a], [b]) => a - b);
+  for (const [blockIndex, heldText] of heldBlocks) {
+    const recovery = decideNativeToolCallRecovery({
+      text: heldText,
+      parsed: parseClaudeAskUserInvokeCalls(heldText),
+      // Markup from a model that declined at a fallback handoff is dropped
+      // like its structured tool calls (`dropDeclinedFallbackOutput`).
+      hasStructuredToolCalls:
+        hasStructuredToolCalls || blockIndex < lastFallbackIndex,
+      finishReason: state.stopReason,
+      allowedToolNames: options.allowedNativeToolCallNames,
+    });
+    releaseHeldAnthropicBlock(
       state,
-      lastHeld.blockIndex,
-      lastHeld.text
-    )
-      ? parseClaudeAskUserInvokeCalls(lastHeld.text)
-      : undefined;
-  const parsedToolCalls = recovered?.toolCalls ?? [];
-
-  for (const held of heldBlocks) {
-    const visible =
-      held === lastHeld && recovered && parsedToolCalls.length > 0
-        ? recovered.cleanedText
-        : held.text;
-    releaseHeldAnthropicBlock(state, callbacks, held.blockIndex, visible);
+      callbacks,
+      blockIndex,
+      recovery.visibleText
+    );
+    recoveredToolCalls.push(...recovery.toolCalls);
   }
   // Later blocks streamed while this text was held, so appending it reordered
   // the flat content; rebuild it in provider block order. A rebuild only
@@ -870,11 +782,11 @@ function flushAnthropicNativeToolCallContent(
     state.streamingContent = orderedContent;
   }
 
-  if (parsedToolCalls.length === 0) return;
+  if (recoveredToolCalls.length === 0) return;
 
-  for (const parsed of parsedToolCalls) {
+  for (const parsed of recoveredToolCalls) {
     const index = Math.max(state.contentBlocks.length, state.toolUses.length);
-    const toolUseId = generateStableToolCallId(parsed.nativeCallId, options);
+    const toolUseId = toolCallId(options.assistantMessageId, index);
     const parsedInput: unknown = JSON.parse(parsed.argumentsJson);
     const input = isPlainRecord(parsedInput) ? parsedInput : {};
 
@@ -882,7 +794,7 @@ function flushAnthropicNativeToolCallContent(
       state.toolUses.push(null);
     }
     state.toolUses[index] = { id: toolUseId, name: parsed.name, input };
-    state.toolInputBuffers[index] = parsed.argumentsJson;
+    replaceToolInputBuffer(state, index, parsed.argumentsJson);
     const toolBlock: StreamingContentBlock = {
       type: StreamingContentBlockType.ToolUse,
       index,
@@ -898,7 +810,7 @@ function flushAnthropicNativeToolCallContent(
   }
 
   logInfo('[LLM] Recovered Claude AskUser invocation from Anthropic text', {
-    count: parsedToolCalls.length,
+    count: recoveredToolCalls.length,
   });
 
   state.stopReason = mapAnthropicFinishReason(AnthropicStopReason.ToolUse);
@@ -915,7 +827,7 @@ function flushAnthropicNativeToolCallContent(
 export function finalizeAnthropicStreamContent(
   state: StreamingState,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   flushAnthropicNativeToolCallContent(state, callbacks, options);
 }
@@ -929,11 +841,12 @@ export function finalizeAnthropicStreamContent(
 function finalizeAnthropicStream(
   state: StreamingState,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   if (state.finalStreamingContent !== undefined) return;
 
   flushAnthropicNativeToolCallContent(state, callbacks, options);
+  state.toolInputStreams = undefined;
   state.finalStreamingContent = state.streamingContent;
   options.onTokenUsage?.(
     {
@@ -951,6 +864,21 @@ function finalizeAnthropicStream(
 }
 
 /**
+ * One-hour TTL cache writes from Anthropic's `cache_creation` split, or
+ * `undefined` when the usage carries no split.
+ */
+function getAnthropicOneHourCacheWriteTokens(
+  usage: unknown
+): number | undefined {
+  // The installed SDK types `cache_creation` on message_start usage only.
+  if (!isPlainRecord(usage) || !isPlainRecord(usage.cache_creation)) {
+    return undefined;
+  }
+  const tokens = usage.cache_creation.ephemeral_1h_input_tokens;
+  return typeof tokens === 'number' ? tokens : undefined;
+}
+
+/**
  * Processes an Anthropic streaming chunk and updates state.
  * @param event - The Anthropic message stream event
  * @param state - The streaming state (will be mutated)
@@ -960,7 +888,7 @@ export function processAnthropicChunk(
   event: Anthropic.MessageStreamEvent,
   state: StreamingState,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   switch (event.type) {
     case 'message_start': {
@@ -973,6 +901,10 @@ export function processAnthropicChunk(
         messageUsage.cache_creation_input_tokens || 0;
       state.usage.cacheReadInputTokens =
         messageUsage.cache_read_input_tokens || 0;
+      // Assigned even when absent so a repeated message_start cannot keep a
+      // split that no longer matches the cache-write total.
+      state.usage.cacheCreationOneHourInputTokens =
+        getAnthropicOneHourCacheWriteTokens(messageUsage);
 
       // Don't update session totals yet - wait for message_stop to ensure
       // we only count tokens from successful streams (no failed retries)
@@ -1009,8 +941,9 @@ export function processAnthropicChunk(
           state.toolUses.push(null);
         }
 
+        const toolUseId = toolCallId(options.assistantMessageId, blockIndex);
         state.toolUses[blockIndex] = {
-          id: event.content_block.id,
+          id: toolUseId,
           name: event.content_block.name,
           input: event.content_block.input as Record<string, unknown>,
         };
@@ -1020,7 +953,7 @@ export function processAnthropicChunk(
           type: StreamingContentBlockType.ToolUse,
           index: blockIndex,
           content: '',
-          toolUseId: event.content_block.id,
+          toolUseId,
           toolName: event.content_block.name,
           isComplete: false,
         };
@@ -1028,7 +961,7 @@ export function processAnthropicChunk(
         // Notify about tool use detection immediately
         if (callbacks.onToolUseDetected) {
           callbacks.onToolUseDetected({
-            id: event.content_block.id,
+            id: toolUseId,
             name: event.content_block.name,
             input: event.content_block.input as Record<string, unknown>,
           });
@@ -1093,7 +1026,12 @@ export function processAnthropicChunk(
           if (block?.type === StreamingContentBlockType.Thinking) {
             startThinkingDuration(block);
             block.content += thinkingDelta;
-            callbacks.onThinkingDelta?.(blockIndex, thinkingDelta);
+            if (state.thinkingDisplayUpdates) block.progressUpdate = true;
+            callbacks.onThinkingDelta?.(
+              blockIndex,
+              thinkingDelta,
+              block.progressUpdate ? { progressUpdate: true } : undefined
+            );
           }
 
           // Keep legacy accumulation for backward compatibility
@@ -1134,31 +1072,27 @@ export function processAnthropicChunk(
       ) {
         // Accumulate the partial JSON string
         const partialJson = event.delta.partial_json || '';
-        const accumulatedInput =
-          (state.toolInputBuffers[event.index] ?? '') + partialJson;
+        const previousInput = state.toolInputBuffers[event.index] ?? '';
+        const accumulatedInput = previousInput + partialJson;
         state.toolInputBuffers[event.index] = accumulatedInput;
 
         // Try to parse partial input and notify streaming state manager
         if (callbacks.onToolInputDelta && partialJson) {
           const toolUse = state.toolUses[event.index];
           if (toolUse && toolUse.id) {
-            // Parse the accumulated JSON optimistically
-            const parseResult = parseOptimisticToolInput(
-              accumulatedInput,
-              toolUse.name
-            );
-
-            // Only send updates if we have some meaningful data
-            if (Object.keys(parseResult.data).length > 0) {
-              emitToolInputDeltaIfChanged({
-                state,
-                index: event.index,
-                toolId: toolUse.id,
-                toolName: toolUse.name,
-                data: parseResult.data,
-                callbacks,
-              });
-            }
+            // Parse the accumulated JSON optimistically and send updates
+            // only when it has some meaningful data
+            emitStreamedToolInputDelta({
+              state,
+              index: event.index,
+              toolName: toolUse.name,
+              toolId: toolUse.id,
+              previous: previousInput,
+              delta: partialJson,
+              input: accumulatedInput,
+              callbacks,
+              emitEmptyInput: false,
+            });
           }
         }
       }
@@ -1193,6 +1127,13 @@ export function processAnthropicChunk(
           state.usage.cacheReadInputTokens =
             event.usage.cache_read_input_tokens;
         }
+        // A delta without the TTL split keeps the split from message_start.
+        const oneHourCacheWriteTokens = getAnthropicOneHourCacheWriteTokens(
+          event.usage
+        );
+        if (oneHourCacheWriteTokens !== undefined) {
+          state.usage.cacheCreationOneHourInputTokens = oneHourCacheWriteTokens;
+        }
         state.usage.outputTokens = event.usage.output_tokens;
         // Prefer provider usage, retaining the streamed estimate when omitted.
         // The installed SDK does not yet type this usage breakdown.
@@ -1204,6 +1145,7 @@ export function processAnthropicChunk(
         if (typeof thinkingTokens === 'number') {
           state.usage.thinkingTokens = thinkingTokens;
         }
+        readFactoryProxyUsage(event.usage, state, options);
       }
       if (event.delta?.stop_reason) {
         state.stopReason = mapAnthropicFinishReason(event.delta.stop_reason);
@@ -1260,7 +1202,7 @@ function recordResponsesFinalArguments(
   argumentsJson: string
 ): void {
   if (argumentsJson !== '') {
-    state.toolInputBuffers[outputIndex] = argumentsJson;
+    replaceToolInputBuffer(state, outputIndex, argumentsJson);
   }
 }
 
@@ -1274,6 +1216,7 @@ function recordResponsesFinalArguments(
 function recordOpenAIClientToolSearchCall({
   item,
   outputIndex,
+  assistantMessageId,
   state,
   toolCalls,
   callbacks,
@@ -1285,6 +1228,7 @@ function recordOpenAIClientToolSearchCall({
     execution?: unknown;
   };
   outputIndex: number;
+  assistantMessageId: string;
   state: StreamingState;
   toolCalls: Record<number, ToolCallInfo | undefined>;
   callbacks: StreamingCallbacks;
@@ -1298,7 +1242,7 @@ function recordOpenAIClientToolSearchCall({
     return;
   }
 
-  const toolUseId = resolveResponsesToolCallId(state, item.call_id);
+  const toolUseId = toolCallId(assistantMessageId, outputIndex);
   const toolName = toolSearchCliTool.llmId as string;
   const argumentsJson =
     typeof item.arguments === 'string'
@@ -1360,6 +1304,33 @@ function readFunctionCallNamespace(item: {
     : undefined;
 }
 
+/** Split inclusive OpenAI counts into the client's disjoint input buckets. */
+export function applyOpenAIResponseUsage(
+  usage: OpenAIResponseTokenUsage,
+  state: StreamingState
+): void {
+  const rawInputTokens = usage.input_tokens || 0;
+  const inputDetails = usage.input_tokens_details;
+  state.usage.outputTokens = usage.output_tokens || 0;
+  // Cache writes and reads are included in the reported input total.
+  state.usage.cacheCreationInputTokens =
+    inputDetails?.cache_write_tokens ||
+    inputDetails?.cache_creation_input_tokens ||
+    0;
+  state.usage.cacheReadInputTokens = inputDetails?.cached_tokens || 0;
+  state.usage.inputTokens = Math.max(
+    0,
+    rawInputTokens -
+      state.usage.cacheReadInputTokens -
+      state.usage.cacheCreationInputTokens
+  );
+  const finalThinking =
+    usage.output_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens;
+  if (typeof finalThinking === 'number') {
+    state.usage.thinkingTokens = finalThinking;
+  }
+}
+
 /**
  * Processes an OpenAI streaming chunk and updates state
  * @param chunk - The OpenAI response chunk
@@ -1367,14 +1338,13 @@ function readFunctionCallNamespace(item: {
  * @param toolCalls - Tool call tracking for OpenAI
  * @param callbacks - Callbacks for streaming events
  */
-
 export function processOpenAIChunk(
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   chunk: any, // OpenAI ResponseStreamEvent type is complex and not exported
   state: StreamingState,
   toolCalls: Record<number, ToolCallInfo | undefined>,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   switch (chunk.type) {
     case 'response.created': {
@@ -1428,7 +1398,10 @@ export function processOpenAIChunk(
         callbacks.onThinking?.();
       } else if (item.type === 'function_call') {
         // Track tool call for parameter streaming
-        const toolUseId = resolveResponsesToolCallId(state, item.call_id);
+        const toolUseId = toolCallId(
+          options.assistantMessageId,
+          chunk.output_index
+        );
         const namespace = readFunctionCallNamespace(item);
         toolCalls[chunk.output_index] = {
           id: toolUseId,
@@ -1470,7 +1443,10 @@ export function processOpenAIChunk(
         }
       } else if (item.type === 'custom_tool_call') {
         const normalizedToolName = normalizeApplyPatchToolName(item.name);
-        const toolUseId = resolveResponsesToolCallId(state, item.call_id);
+        const toolUseId = toolCallId(
+          options.assistantMessageId,
+          chunk.output_index
+        );
         const initialInputValue = getPreferredCustomToolInput({
           directInput: item.input,
           bufferedInput: state.toolInputBuffers[chunk.output_index],
@@ -1484,7 +1460,7 @@ export function processOpenAIChunk(
           initialInputValue
         );
         if (initialInputValue) {
-          state.toolInputBuffers[chunk.output_index] = initialInputValue;
+          replaceToolInputBuffer(state, chunk.output_index, initialInputValue);
         }
 
         toolCalls[chunk.output_index] = {
@@ -1523,6 +1499,7 @@ export function processOpenAIChunk(
         recordOpenAIClientToolSearchCall({
           item,
           outputIndex: chunk.output_index,
+          assistantMessageId: options.assistantMessageId,
           state,
           toolCalls,
           callbacks,
@@ -1589,7 +1566,10 @@ export function processOpenAIChunk(
         // Update final tool call state
         const toolCall = toolCalls[chunk.output_index];
         if (toolCall && state.toolUses[chunk.output_index]) {
-          const toolUseId = resolveResponsesToolCallId(state, item.call_id);
+          const toolUseId = toolCallId(
+            options.assistantMessageId,
+            chunk.output_index
+          );
           // The done item is authoritative, but keep the namespace seen on
           // the added item if a proxy strips it from the final copy.
           const namespace =
@@ -1626,7 +1606,10 @@ export function processOpenAIChunk(
         }
       } else if (item.type === 'custom_tool_call') {
         const normalizedToolName = normalizeApplyPatchToolName(item.name);
-        const toolUseId = resolveResponsesToolCallId(state, item.call_id);
+        const toolUseId = toolCallId(
+          options.assistantMessageId,
+          chunk.output_index
+        );
         const finalInputValue = getPreferredCustomToolInput({
           directInput: item.input,
           bufferedInput: state.toolInputBuffers[chunk.output_index],
@@ -1636,7 +1619,7 @@ export function processOpenAIChunk(
           ),
         });
         if (finalInputValue) {
-          state.toolInputBuffers[chunk.output_index] = finalInputValue;
+          replaceToolInputBuffer(state, chunk.output_index, finalInputValue);
         }
 
         state.toolUses[chunk.output_index] = {
@@ -1654,6 +1637,7 @@ export function processOpenAIChunk(
         recordOpenAIClientToolSearchCall({
           item,
           outputIndex: chunk.output_index,
+          assistantMessageId: options.assistantMessageId,
           state,
           toolCalls,
           callbacks,
@@ -1733,29 +1717,25 @@ export function processOpenAIChunk(
       const toolCall = toolCalls[chunk.output_index];
       if (toolCall) {
         // Accumulate the partial arguments
-        const accumulatedInput =
-          (state.toolInputBuffers[chunk.output_index] ?? '') + chunk.delta;
+        const previousInput = state.toolInputBuffers[chunk.output_index] ?? '';
+        const accumulatedInput = previousInput + chunk.delta;
         state.toolInputBuffers[chunk.output_index] = accumulatedInput;
 
         // Try to parse partial input and notify streaming state manager
         if (callbacks.onToolInputDelta && chunk.delta) {
-          // Parse the accumulated arguments optimistically
-          const parseResult = parseOptimisticToolInput(
-            accumulatedInput,
-            toolCall.name
-          );
-
-          // Only send updates if we have some meaningful data
-          if (Object.keys(parseResult.data).length > 0) {
-            emitToolInputDeltaIfChanged({
-              state,
-              index: chunk.output_index,
-              toolId: toolCall.id,
-              toolName: toolCall.name,
-              data: parseResult.data,
-              callbacks,
-            });
-          }
+          // Parse the accumulated arguments optimistically and send updates
+          // only when it has some meaningful data
+          emitStreamedToolInputDelta({
+            state,
+            index: chunk.output_index,
+            toolName: toolCall.name,
+            toolId: toolCall.id,
+            previous: previousInput,
+            delta: chunk.delta,
+            input: accumulatedInput,
+            callbacks,
+            emitEmptyInput: false,
+          });
         }
       }
       break;
@@ -1801,6 +1781,9 @@ export function processOpenAIChunk(
           state,
           index: chunk.output_index,
           toolId: toolUseId,
+          // Deltas only append to the raw input, so its length identifies it.
+          partialStringValueKeys:
+            STREAMING_VALUE_KEYS[customToolInputField(toolName)],
           data: toCustomToolInput(toolName, streamedInput),
           callbacks,
         });
@@ -1821,7 +1804,7 @@ export function processOpenAIChunk(
         ),
       });
       if (finalInputValue) {
-        state.toolInputBuffers[chunk.output_index] = finalInputValue;
+        replaceToolInputBuffer(state, chunk.output_index, finalInputValue);
       }
 
       if (toolCall || existingToolUse) {
@@ -1837,6 +1820,7 @@ export function processOpenAIChunk(
     case 'response.completed':
     case 'response.incomplete': {
       // Handle response completion (both completed and incomplete)
+      state.toolInputStreams = undefined;
       state.finalStreamingContent = state.streamingContent;
       state.stopReason = mapOpenaiFinishReason(
         chunk.type === 'response.incomplete' ? 'max_output_tokens' : 'stop'
@@ -1861,33 +1845,30 @@ export function processOpenAIChunk(
         }
       }
 
-      if (chunk.response && chunk.response.usage) {
-        const rawInputTokens = chunk.response.usage.input_tokens || 0;
-        const inputDetails = chunk.response.usage.input_tokens_details;
-        state.usage.outputTokens = chunk.response.usage.output_tokens || 0;
-        // OpenAI names prompt-cache writes `cache_write_tokens`; the
-        // Anthropic-style name is still accepted from gateways that use it.
-        state.usage.cacheCreationInputTokens =
-          inputDetails?.cache_write_tokens ||
-          inputDetails?.cache_creation_input_tokens ||
-          0;
-        state.usage.cacheReadInputTokens = inputDetails?.cached_tokens || 0;
-
-        // OpenAI Responses API reports input_tokens as TOTAL (including cache
-        // reads and writes). Split it into the same disjoint buckets as the
-        // Anthropic path so cache writes are priced as cache creation.
-        state.usage.inputTokens = Math.max(
-          0,
-          rawInputTokens -
-            state.usage.cacheReadInputTokens -
-            state.usage.cacheCreationInputTokens
+      // A proxy that skips `output_item.done` still lists the message here.
+      if (
+        state.openaiMessageStatus === undefined &&
+        Array.isArray(chunk.response?.output)
+      ) {
+        const lastMessage = chunk.response.output.findLast(
+          (item: { type?: string }) => item.type === 'message'
         );
-
-        const finalThinking =
-          chunk.response.usage.output_tokens_details?.reasoning_tokens;
-        if (typeof finalThinking === 'number') {
-          state.usage.thinkingTokens = finalThinking;
+        const messageStatus: OpenAIMessageStatus | undefined =
+          lastMessage?.status;
+        if (messageStatus !== undefined) {
+          state.openaiMessageStatus = messageStatus;
         }
+      }
+
+      const responseStatus: OpenAIResponseStatus | undefined =
+        chunk.response?.status;
+      if (responseStatus !== undefined) {
+        state.openaiResponseStatus = responseStatus;
+      }
+
+      if (chunk.response && chunk.response.usage) {
+        applyOpenAIResponseUsage(chunk.response.usage, state);
+        readFactoryProxyUsage(chunk.response.usage, state, options);
         options.onTokenUsage?.(
           {
             inputTokens: state.usage.inputTokens,
@@ -1929,25 +1910,17 @@ export function processOpenAIChunk(
 function emitOpenAIChatToolUseDetected(params: {
   state: StreamingState;
   callbacks: StreamingCallbacks;
-  toolCallId: string;
+  id: string;
   toolName: string;
   input: Record<string, unknown>;
   thoughtSignature?: string;
 }): void {
-  const { state, callbacks, toolCallId, toolName, input, thoughtSignature } =
-    params;
+  const { state, callbacks, id, toolName, input, thoughtSignature } = params;
 
   if (!toolName) return;
 
-  const existingBlock = state.contentBlocks.find(
-    (block) =>
-      block.type === StreamingContentBlockType.ToolUse &&
-      block.toolUseId === toolCallId
-  );
-  if (existingBlock) return;
-
   callbacks.onToolUseDetected?.({
-    id: toolCallId,
+    id,
     name: toolName,
     input,
     ...(thoughtSignature && { thoughtSignature }),
@@ -1958,7 +1931,7 @@ function emitOpenAIChatToolUseDetected(params: {
     type: StreamingContentBlockType.ToolUse,
     index: toolBlockIndex,
     content: '',
-    toolUseId: toolCallId,
+    toolUseId: id,
     toolName,
     isComplete: false,
   });
@@ -2013,8 +1986,10 @@ function processChatCompletionVisibleContent({
 }: ProcessChatCompletionVisibleContentOptions): void {
   if (!text) return;
 
-  const combined = (state.chatNativeToolCallBuffer ?? '') + text;
-  const { visible, buffered } = splitVisibleFromNativeToolCallText(combined);
+  const { visible, buffered } = splitVisibleFromNativeToolCallText(
+    state.chatNativeToolCallBuffer ?? '',
+    text
+  );
   state.chatNativeToolCallBuffer = buffered || undefined;
   appendChatCompletionVisibleText(state, callbacks, visible);
 }
@@ -2036,33 +2011,21 @@ function appendChatCompletionReasoning({
 }: AppendChatCompletionReasoningOptions): void {
   if (!reasoningText) return;
 
-  let thinkingBlockIndex = state.contentBlocks.findIndex(
-    (block) =>
-      block.type === StreamingContentBlockType.Thinking && !block.isComplete
-  );
-  let thinkingBlock = state.contentBlocks[thinkingBlockIndex];
-
-  if (thinkingBlock === undefined) {
-    thinkingBlockIndex = state.contentBlocks.length;
-    // Stamp the active model's provider so replay preserves reasoning as a
-    // thinking block instead of downgrading it to visible text.
-    // Fall back to OPENAI for tests / legacy callers that don't
-    // set `state.modelProvider`.
-    thinkingBlock = {
-      type: StreamingContentBlockType.Thinking,
-      index: thinkingBlockIndex,
-      content: '',
-      signature: modelProvider === ModelProvider.GOOGLE ? '' : reasoningEntry,
-      signatureProvider: modelProvider ?? ModelProvider.OPENAI,
-      isComplete: false,
-    };
-    state.contentBlocks.push(thinkingBlock);
-    callbacks.onThinkingBlockStart?.(thinkingBlockIndex);
-  }
+  const thinkingBlock =
+    state.contentBlocks.find(
+      (block) =>
+        block.type === StreamingContentBlockType.Thinking && !block.isComplete
+    ) ??
+    openChatCompletionThinkingBlock(
+      state,
+      callbacks,
+      modelProvider,
+      reasoningEntry
+    );
 
   startThinkingDuration(thinkingBlock);
   thinkingBlock.content += reasoningText;
-  callbacks.onThinkingDelta?.(thinkingBlockIndex, reasoningText);
+  callbacks.onThinkingDelta?.(thinkingBlock.index, reasoningText);
 
   // Keep legacy accumulation for backward compatibility
   if (!state.chatCompletionReasoningField) {
@@ -2174,99 +2137,74 @@ function resolveNativeToolCallName(
  * instead of structured `delta.tool_calls`, recover the structured calls into
  * the `toolCalls` accumulator + `state.toolUses` (so the existing finish-reason
  * argument parsing handles them) and keep the marker envelope out of visible
- * text. Non-marker text (a withheld partial prefix, or text surrounding the
- * section) is surfaced normally. No-op when the provider already streamed
- * structured tool calls. See `native-tool-call-dsl.ts` (CL-564 / CL-680).
+ * text. The rules are shared with the native Anthropic path; see
+ * `decideNativeToolCallRecovery` and `native-tool-call-dsl.ts`.
  */
 function flushNativeToolCallContent(
   state: StreamingState,
   toolCalls: Record<number, ToolCallInfo | undefined>,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   const buffer = state.chatNativeToolCallBuffer;
   if (!buffer) return;
   state.chatNativeToolCallBuffer = undefined;
 
-  const { toolCalls: parsedToolCalls, cleanedText } =
-    parseNativeToolCallsFromText(buffer);
-  const resolvedToolCalls = parsedToolCalls.map((parsed) =>
-    resolveNativeToolCallName(parsed, options)
-  );
-
-  // Only synthesize tool calls from text when the provider did not already
-  // stream structured ones — structured `delta.tool_calls` always win.
-  if (resolvedToolCalls.length === 0 || Object.keys(toolCalls).length > 0) {
-    // Surface any legitimate text (a withheld partial marker that never
-    // completed, or prose surrounding the section) so we never drop content.
-    appendChatCompletionVisibleText(state, callbacks, cleanedText);
-    return;
-  }
-
-  const unexposedToolCall = resolvedToolCalls.find(
-    (parsed) => !options.allowedNativeToolCallNames?.has(parsed.name)
-  );
-  if (unexposedToolCall) {
-    // Leave marker-like text visible when it names a tool that was not exposed
-    // to this turn; only the strict allowlisted path can synthesize executable
-    // tool calls from text.
-    appendChatCompletionVisibleText(state, callbacks, buffer);
+  const parseResult = parseNativeToolCallsFromText(buffer);
+  const recovery = decideNativeToolCallRecovery({
+    text: buffer,
+    parsed: {
+      ...parseResult,
+      toolCalls: parseResult.toolCalls.map((toolCall) =>
+        resolveNativeToolCallName(toolCall, options)
+      ),
+    },
+    hasStructuredToolCalls: Object.keys(toolCalls).length > 0,
+    finishReason: state.stopReason,
+    allowedToolNames: options.allowedNativeToolCallNames,
+  });
+  appendChatCompletionVisibleText(state, callbacks, recovery.visibleText);
+  if (recovery.unexposedToolName) {
     logWarn('[LLM] Ignoring native tool-call DSL with unexposed tool name', {
-      toolName: unexposedToolCall.name,
+      toolName: recovery.unexposedToolName,
     });
-    return;
   }
+  if (recovery.toolCalls.length === 0) return;
 
-  // Surface legitimate prose surrounding the parsed, allowlisted tool-call
-  // section while keeping the marker envelope itself out of visible text.
-  appendChatCompletionVisibleText(state, callbacks, cleanedText);
-
-  for (const [ordinal, parsed] of resolvedToolCalls.entries()) {
+  for (const parsed of recovery.toolCalls) {
     const index = state.toolUses.length;
-    const toolCallId = generateStableToolCallId(
-      parsed.nativeCallId || `${parsed.name}:${ordinal}`,
-      options
-    );
+    const toolUseId = toolCallId(options.assistantMessageId, index);
 
     toolCalls[index] = {
-      id: toolCallId,
+      id: toolUseId,
       name: parsed.name,
       arguments: parsed.argumentsJson,
     };
-    state.toolUses.push({ id: toolCallId, name: parsed.name, input: {} });
+    state.toolUses.push({ id: toolUseId, name: parsed.name, input: {} });
     if (parsed.argumentsJson) {
-      state.toolInputBuffers[index] = parsed.argumentsJson;
+      replaceToolInputBuffer(state, index, parsed.argumentsJson);
     }
 
     emitOpenAIChatToolUseDetected({
       state,
       callbacks,
-      toolCallId,
+      id: toolUseId,
       toolName: parsed.name,
       input: {},
     });
   }
 
   logInfo('[LLM] Recovered native tool-call DSL from text content', {
-    count: resolvedToolCalls.length,
+    count: recovery.toolCalls.length,
   });
 
   state.stopReason = mapOpenaiFinishReason('tool_calls');
 }
 
-function completeOpenAIChatToolUseBlocks(
-  state: StreamingState,
-  toolCalls: Record<number, ToolCallInfo | undefined>
-): void {
-  for (const toolCall of Object.values(toolCalls)) {
-    if (!toolCall) continue;
-    const toolBlock = state.contentBlocks.find(
-      (b) =>
-        b.type === StreamingContentBlockType.ToolUse &&
-        b.toolUseId === toolCall.id
-    );
-    if (toolBlock) {
-      toolBlock.isComplete = true;
+function completeOpenAIChatToolUseBlocks(state: StreamingState): void {
+  for (const block of state.contentBlocks) {
+    if (block.type === StreamingContentBlockType.ToolUse) {
+      block.isComplete = true;
     }
   }
 }
@@ -2275,10 +2213,10 @@ function finalizeOpenAIChatToolCalls(
   state: StreamingState,
   toolCalls: Record<number, ToolCallInfo | undefined>,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   flushNativeToolCallContent(state, toolCalls, callbacks, options);
-  completeOpenAIChatToolUseBlocks(state, toolCalls);
+  completeOpenAIChatToolUseBlocks(state);
 }
 
 /**
@@ -2294,8 +2232,8 @@ export function processOpenAIChatChunk(
   state: StreamingState,
   toolCalls: Record<number, ToolCallInfo | undefined>,
   callbacks: StreamingCallbacks,
-  responseHeaders?: Headers,
-  options: ChunkProcessingOptions = {}
+  responseHeaders: Headers | undefined,
+  options: ChunkProcessingOptions
 ): void {
   // The SDK only throws when a stream `error` frame nests its details under
   // `error`; the flat frame Fireworks sends is yielded as an ordinary chunk and
@@ -2317,23 +2255,25 @@ export function processOpenAIChatChunk(
     if (!toolCall) continue;
     const idx = parseInt(indexStr, 10);
     nextAutoIndex = Math.max(nextAutoIndex, idx + 1);
-    const providerId = toolCall.providerId ?? toolCall.id;
-    if (providerId) {
-      toolCallIdToIndex[providerId] = idx;
+    if (toolCall.providerId) {
+      toolCallIdToIndex[toolCall.providerId] = idx;
     }
   }
 
   // Session totals are committed per attempt by the send loop.
-  if (chunk.usage) {
-    // The SDK type predates `cache_write_tokens`, which GPT-5.6+ reports here
-    // as it does in Responses `input_tokens_details`.
-    const promptDetails:
-      | { cached_tokens?: number; cache_write_tokens?: number }
-      | null
-      | undefined = chunk.usage.prompt_tokens_details;
+  const choices: ExtendedChatCompletionChunkChoice[] | undefined =
+    chunk.choices;
+  const usage: ExtendedChatCompletionUsage | null | undefined =
+    chunk.usage ?? choices?.find((choice) => choice?.usage)?.usage;
+  if (usage) {
+    const promptDetails = usage.prompt_tokens_details;
     state.usage.cacheCreationInputTokens =
       promptDetails?.cache_write_tokens || 0;
-    state.usage.cacheReadInputTokens = promptDetails?.cached_tokens || 0;
+    state.usage.cacheReadInputTokens =
+      promptDetails?.cached_tokens ||
+      usage.prompt_cache_hit_tokens ||
+      usage.cached_tokens ||
+      0;
     // Check for Fireworks cached token header if not in chunk usage
     if (!state.usage.cacheReadInputTokens && responseHeaders) {
       const fireworksCachedTokens = responseHeaders.get(
@@ -2345,11 +2285,16 @@ export function processOpenAIChatChunk(
     }
     state.usage.inputTokens = Math.max(
       0,
-      (chunk.usage.prompt_tokens || 0) -
+      (usage.prompt_tokens || 0) -
         state.usage.cacheReadInputTokens -
         state.usage.cacheCreationInputTokens
     );
-    state.usage.outputTokens = chunk.usage.completion_tokens || 0;
+    state.usage.outputTokens = usage.completion_tokens || 0;
+    const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
+    if (typeof reasoningTokens === 'number') {
+      state.usage.thinkingTokens = reasoningTokens;
+    }
+    readFactoryProxyUsage(usage, state, options);
 
     options.onTokenUsage?.(
       {
@@ -2437,6 +2382,25 @@ export function processOpenAIChatChunk(
           reasoningText: delta[reasoningEntry],
           reasoningEntry,
         });
+      }
+
+      // Gemini blocks keep native thought signatures in `signature`. Details
+      // describe one choice's output, but the turn joins every choice's, so
+      // another choice's delta discards them for the rest of the stream. A
+      // proxy may omit the index of its only choice.
+      if (modelProvider !== ModelProvider.GOOGLE && !choice.index) {
+        appendChatCompletionReasoningDetails(
+          state,
+          callbacks,
+          modelProvider,
+          delta.reasoning_details
+        );
+      } else if (modelProvider !== ModelProvider.GOOGLE) {
+        state.chatCompletionReasoningDetails = {
+          blockIndex: -1,
+          entries: new Map(),
+          chars: Infinity,
+        };
       }
 
       // Capture Gemini thought signature (for maintaining context across turns)
@@ -2530,30 +2494,10 @@ export function processOpenAIChatChunk(
           }
 
           if (!toolCalls[index]) {
-            // Regenerate a unique id for providers whose raw tool_call ids
-            // collide across turns:
-            //   - Gemini reuses ids like tool names;
-            //   - Fireworks/Kimi (vLLM native fn-call format) emits
-            //     positional per-assistant-message ids like
-            //     `functions.Read:0`, `Read:0`, or `Read_0` that reset each
-            //     turn. The separator before the numeric index varies. These
-            //     ids collide on replay, breaking tool_use ↔ tool_result
-            //     pairing and sending the model into a retry loop. Other
-            //     Fireworks-hosted
-            //     Chat-Completions models (GLM `chatcmpl-tool-<hex>`,
-            //     MiniMax `call_<hex>`) emit session-unique ids and are
-            //     left alone. FAC-18554.
-            const rawDeltaId = toolCallDelta.id;
-            const isKimiPositionalId = isPositionalToolCallId(
-              rawDeltaId,
-              toolCallDelta.function?.name
+            const uniqueToolCallId = toolCallId(
+              options.assistantMessageId,
+              index
             );
-            let uniqueToolCallId = sanitizedDeltaId;
-            if (isKimiPositionalId && rawDeltaId) {
-              uniqueToolCallId = generateStableToolCallId(rawDeltaId, options);
-            } else if (modelProvider === ModelProvider.GOOGLE) {
-              uniqueToolCallId = generateToolCallId();
-            }
 
             // Initialize new tool call
             toolCalls[index] = {
@@ -2580,13 +2524,16 @@ export function processOpenAIChatChunk(
             emitOpenAIChatToolUseDetected({
               state,
               callbacks,
-              toolCallId: uniqueToolCallId,
+              id: uniqueToolCallId,
               toolName: toolCallDelta.function?.name || '',
               input: {},
               thoughtSignature: toolCallThoughtSignature,
             });
           } else if (toolCallDelta.function?.name) {
             const toolCall = toolCalls[index]!;
+            // A call is detected when its name first arrives; some providers
+            // resend the name on later deltas of the same call.
+            const detected = toolCall.name !== '';
             const name = toolCallDelta.function.name;
             toolCall.name = name;
 
@@ -2595,19 +2542,23 @@ export function processOpenAIChatChunk(
               toolUse.name = name;
             }
 
-            emitOpenAIChatToolUseDetected({
-              state,
-              callbacks,
-              toolCallId: toolCall.id,
-              toolName: name,
-              input: toolUse?.input ?? {},
-              thoughtSignature: toolCallThoughtSignature,
-            });
+            if (!detected) {
+              emitOpenAIChatToolUseDetected({
+                state,
+                callbacks,
+                id: toolCall.id,
+                toolName: name,
+                input: toolUse?.input ?? {},
+                thoughtSignature: toolCallThoughtSignature,
+              });
+            }
           }
 
           // Accumulate function arguments
           if (toolCallDelta.function?.arguments) {
-            toolCalls[index]!.arguments += toolCallDelta.function.arguments;
+            const previousArgs = toolCalls[index]!.arguments;
+            const currentArgs = previousArgs + toolCallDelta.function.arguments;
+            toolCalls[index]!.arguments = currentArgs;
 
             // Store in buffer for later parsing
             if (!state.toolInputBuffers[index]) {
@@ -2615,24 +2566,21 @@ export function processOpenAIChatChunk(
             }
             state.toolInputBuffers[index] += toolCallDelta.function.arguments;
 
-            // Try optimistic parsing
-            const currentArgs = toolCalls[index]!.arguments;
-            const parseResult = parseOptimisticToolInput(
-              currentArgs,
-              toolCalls[index]!.name
-            );
-
+            // Try optimistic parsing; the parse runs even when nothing can
+            // be emitted yet
             const toolUse = state.toolUses[index];
-            if (parseResult.data && callbacks.onToolInputDelta && toolUse) {
-              emitToolInputDeltaIfChanged({
-                state,
-                index,
-                toolId: toolUse.id,
-                toolName: toolCalls[index]!.name,
-                data: parseResult.data,
-                callbacks,
-              });
-            }
+            emitStreamedToolInputDelta({
+              state,
+              index,
+              toolName: toolCalls[index]!.name,
+              toolId:
+                callbacks.onToolInputDelta && toolUse ? toolUse.id : undefined,
+              previous: previousArgs,
+              delta: toolCallDelta.function.arguments,
+              input: currentArgs,
+              callbacks,
+              emitEmptyInput: true,
+            });
           }
         }
       }
@@ -2641,6 +2589,11 @@ export function processOpenAIChatChunk(
     // Check for finish reason — outside the delta guard so that a chunk with
     // finish_reason but a null/undefined delta still finalizes the stream.
     if (choice.finish_reason) {
+      // Only the details' own choice finishing shows they arrived whole.
+      if (!choice.index && state.chatCompletionReasoningDetails) {
+        state.chatCompletionReasoningDetails.finished = true;
+      }
+      state.toolInputStreams = undefined;
       state.stopReason = mapOpenaiFinishReason(choice.finish_reason);
       // Recover any native tool-call envelope emitted as text, parse final tool
       // arguments, and mark tool_use blocks complete (CL-564).
@@ -2675,10 +2628,22 @@ export function finalizeOpenAIChatStream(
   state: StreamingState,
   toolCalls: Record<number, ToolCallInfo | undefined>,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   finalizeOpenAIChatToolCalls(state, toolCalls, callbacks, options);
+  // Stored once here: serializing at every output boundary would cost time
+  // quadratic in fragments interleaved with the answer. A stream that ended
+  // before its choice finished keeps its text, but a cut-off encrypted entry
+  // cannot replay.
+  const details = state.chatCompletionReasoningDetails;
+  const block = details?.finished && state.contentBlocks[details.blockIndex];
+  if (block && details.entries.size > 0) {
+    block.signature = JSON.stringify([...details.entries.values()]);
+  }
 }
+
+/** Gemini's raw prompt count per attempt, which includes the cached part. */
+const geminiPromptTokens = new WeakMap<StreamingState, number>();
 
 /**
  * Processes a native Gemini API GenerateContentResponse chunk and updates state
@@ -2690,7 +2655,7 @@ export function processGeminiSSEChunk(
   response: GenerateContentResponse,
   state: StreamingState,
   callbacks: StreamingCallbacks,
-  options: ChunkProcessingOptions = {}
+  options: ChunkProcessingOptions
 ): void {
   // Error envelopes never reach here: the stream reader throws them via
   // `isGeminiErrorEnvelope` before chunk processing.
@@ -2798,12 +2763,12 @@ export function processGeminiSSEChunk(
       }
       // Handle function calls
       else if (part.functionCall?.name) {
-        const toolCallId = generateToolCallId();
         const index = state.toolUses.length;
+        const toolUseId = toolCallId(options.assistantMessageId, index);
         const functionName = part.functionCall.name;
 
         state.toolUses.push({
-          id: toolCallId,
+          id: toolUseId,
           name: functionName,
           input: part.functionCall.args || {},
           thoughtSignature: part.thoughtSignature,
@@ -2816,21 +2781,23 @@ export function processGeminiSSEChunk(
           state.toolCallSignatures[index] = part.thoughtSignature;
         }
 
-        state.toolInputBuffers[index] = JSON.stringify(
-          part.functionCall.args || {}
+        replaceToolInputBuffer(
+          state,
+          index,
+          JSON.stringify(part.functionCall.args || {})
         );
 
         state.contentBlocks.push({
           type: StreamingContentBlockType.ToolUse,
           index: state.contentBlocks.length,
           content: '',
-          toolUseId: toolCallId,
+          toolUseId,
           toolName: functionName,
           isComplete: false,
         });
 
         callbacks.onToolUseDetected?.({
-          id: toolCallId,
+          id: toolUseId,
           name: functionName,
           input: part.functionCall.args || {},
           ...(part.thoughtSignature && {
@@ -2895,6 +2862,12 @@ export function processGeminiSSEChunk(
   // Process usage metadata
   if (response.usageMetadata) {
     const usage = response.usageMetadata;
+    readFactoryProxyUsage(
+      usage,
+      state,
+      options,
+      GEMINI_FACTORY_PROXY_USAGE_KEYS
+    );
     const promptTokenCount = usage.promptTokenCount;
     const candidatesTokenCount = usage.candidatesTokenCount;
     const thoughtsTokenCount = usage.thoughtsTokenCount;
@@ -2911,10 +2884,13 @@ export function processGeminiSSEChunk(
       hasCachedContentTokenCount;
     if (!hasTokenUsage) return;
 
-    // Gemini's promptTokenCount includes cached tokens, so we store total for state
+    // Gemini's promptTokenCount includes the cached part, and the two counts
+    // can arrive in separate chunks, so the split is recomputed from the
+    // latest of each; state.usage keeps the disjoint buckets results report.
     if (hasPromptTokenCount) {
-      state.usage.inputTokens = promptTokenCount;
+      geminiPromptTokens.set(state, promptTokenCount);
     }
+    const promptTokens = geminiPromptTokens.get(state) ?? 0;
     if (hasCandidatesTokenCount || hasThoughtsTokenCount) {
       state.usage.outputTokens =
         (hasCandidatesTokenCount ? candidatesTokenCount : 0) +
@@ -2924,23 +2900,20 @@ export function processGeminiSSEChunk(
       state.usage.cacheReadInputTokens = cachedContentTokenCount;
     }
 
-    // Subtract cached tokens from input to avoid double-counting
-    // (cacheReadTokens is tracked separately)
-    const rawInputTokens =
-      state.usage.inputTokens - state.usage.cacheReadInputTokens;
+    const rawInputTokens = promptTokens - state.usage.cacheReadInputTokens;
     if (rawInputTokens < 0) {
       logError(
         '[LLM] cachedContentTokenCount exceeds promptTokenCount, clamping to 0',
         {
-          inputTokens: state.usage.inputTokens,
+          inputTokens: promptTokens,
           cachedTokensRead: state.usage.cacheReadInputTokens,
         }
       );
     }
-    const inputTokensExcludingCache = Math.max(0, rawInputTokens);
+    state.usage.inputTokens = Math.max(0, rawInputTokens);
     options.onTokenUsage?.(
       {
-        inputTokens: inputTokensExcludingCache,
+        inputTokens: state.usage.inputTokens,
         outputTokens: state.usage.outputTokens,
         cacheReadTokens: state.usage.cacheReadInputTokens,
       },

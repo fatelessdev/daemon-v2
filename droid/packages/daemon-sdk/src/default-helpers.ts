@@ -24,6 +24,7 @@ import {
   MessageContentBlockType,
   MessageRole,
   MessageVisibility,
+  shownHookRow,
   type Base64ImageSource,
   type ContentBlock,
   type DocumentSource,
@@ -151,6 +152,13 @@ export function stripHiddenUserTextTags(text: string): string {
   );
 }
 
+function hasHiddenUserTextTag(text: string): boolean {
+  for (const [startTag] of HIDDEN_USER_TEXT_TAGS) {
+    if (text.includes(startTag)) return true;
+  }
+  return false;
+}
+
 function isPersistedHookMessage(
   message: Pick<
     FactoryDroidMessage,
@@ -162,51 +170,113 @@ function isPersistedHookMessage(
   );
 }
 
-/** The content a user sees for a message: hidden tagged sections removed from user text. */
+/**
+ * The content a user sees for a message: hidden tagged sections removed from
+ * user text. Returns `message.content` itself when nothing is hidden.
+ */
 export function visibleMessageContent(
   message: FactoryDroidMessage
 ): ContentBlock[] {
-  if (!Array.isArray(message.content)) return [];
-  if (message.role === MessageRole.Assistant) return message.content;
-  return message.content
-    .map((block) => {
-      if (
-        block.type === MessageContentBlockType.Text &&
-        HIDDEN_USER_TEXT_TAGS.some(([startTag]) =>
-          block.text.includes(startTag)
-        )
-      ) {
-        const text = stripHiddenUserTextTags(block.text).trim();
-        return text ? { ...block, text } : null;
-      }
-      return block;
-    })
-    .filter((block): block is ContentBlock => block !== null);
+  const { content } = message;
+  if (!Array.isArray(content)) return [];
+  if (message.role === MessageRole.Assistant) return content;
+  let visible: ContentBlock[] | undefined;
+  for (let index = 0; index < content.length; index++) {
+    const block = content[index]!;
+    if (
+      block.type !== MessageContentBlockType.Text ||
+      !hasHiddenUserTextTag(block.text)
+    ) {
+      visible?.push(block);
+      continue;
+    }
+    visible ??= content.slice(0, index);
+    const text = stripHiddenUserTextTags(block.text).trim();
+    if (text) visible.push({ ...block, text });
+  }
+  return visible ?? content;
 }
 
+// Vitest sets NODE_ENV to 'test'. Production skips the freeze: it walks every
+// content block on each streamed update, and a mutation no test reaches must
+// not start throwing for users.
+const freezeMessages =
+  typeof process !== 'undefined' && process.env.NODE_ENV === 'test';
+
+/**
+ * Under test, freezes a message shared by identity (a stored message or a
+ * cached projection) down to its content blocks, so an in-place edit throws
+ * instead of leaking into every snapshot and projection that shares it.
+ */
+export function freezeMessage(
+  message: FactoryDroidMessage
+): FactoryDroidMessage {
+  if (!freezeMessages) return message;
+  if (Array.isArray(message.content)) {
+    message.content.forEach((block) => Object.freeze(block));
+    Object.freeze(message.content);
+  }
+  return Object.freeze(message);
+}
+
+// Keyed by the immutable source message, so a stripped message keeps its
+// identity for as long as its source does.
+const strippedMessages = new WeakMap<
+  FactoryDroidMessage,
+  FactoryDroidMessage
+>();
+
+function visibleMessage(
+  message: FactoryDroidMessage,
+  hooks: Pick<FactoryDroidMessage, 'hookCommands' | 'hookResults'>
+): FactoryDroidMessage {
+  const stripped = strippedMessages.get(message);
+  if (stripped) return stripped;
+  const content = visibleMessageContent(message);
+  const narrowed =
+    (hooks.hookResults?.length ?? 0) !== (message.hookResults?.length ?? 0);
+  if (content === message.content && !narrowed) return message;
+  const visible = freezeMessage({
+    ...message,
+    content,
+    ...(narrowed && {
+      hookCommands: hooks.hookCommands,
+      hookResults: hooks.hookResults,
+    }),
+  });
+  strippedMessages.set(message, visible);
+  return visible;
+}
+
+/**
+ * The messages a user sees, in order, each hook row as `shownHookRow` shows
+ * it. Messages are treated as immutable: one with nothing to hide is returned
+ * as is, and a stripped one maps to the same projection for as long as its
+ * source object lives, so an unchanged message keeps its identity across calls.
+ */
 function filterMessagesForUI(
   messages: FactoryDroidMessage[]
 ): FactoryDroidMessage[] {
-  return messages
-    .filter((message) => {
-      if (
-        'hiddenFromUserViews' in message &&
-        message.hiddenFromUserViews === true
-      ) {
-        return false;
-      }
-      return (
-        (message.visibility ?? MessageVisibility.Both) !==
-        MessageVisibility.LLMOnly
-      );
-    })
-    .map((message) => ({
-      ...message,
-      content: visibleMessageContent(message),
-    }))
-    .filter(
-      (message) => message.content.length > 0 || isPersistedHookMessage(message)
-    );
+  const visible: FactoryDroidMessage[] = [];
+  for (const message of messages) {
+    const hooks = isPersistedHookMessage(message)
+      ? shownHookRow(message)
+      : message;
+    if (
+      ('hiddenFromUserViews' in message &&
+        message.hiddenFromUserViews === true) ||
+      (message.visibility ?? MessageVisibility.Both) ===
+        MessageVisibility.LLMOnly ||
+      hooks === undefined
+    ) {
+      continue;
+    }
+    const shown = visibleMessage(message, hooks);
+    if (shown.content.length > 0 || isPersistedHookMessage(shown)) {
+      visible.push(shown);
+    }
+  }
+  return visible;
 }
 
 function sumTokenUsage(values: Iterable<Partial<TokenUsage>>): TokenUsage {
@@ -296,6 +366,10 @@ function machineTypeToMachineConnectionType(
       return MachineConnectionType.TUI;
     case MachineType.Ephemeral:
       return MachineConnectionType.Workspace;
+    default: {
+      const exhaustive: never = machineType;
+      return exhaustive;
+    }
   }
 }
 
@@ -381,7 +455,7 @@ function toError(error: unknown): Error {
   return new Error(typeof error === 'string' ? error : JSON.stringify(error));
 }
 
-export const defaultDaemonHelpers = {
+const defaultDaemonHelpers = {
   areToolStreamingUpdatesEqual,
   buildUserMessageContentBlocks,
   filterMessagesForUI,
@@ -399,3 +473,4 @@ export const defaultDaemonHelpers = {
   summarizeSessionToolUsage,
   toError,
 };
+export { defaultDaemonHelpers };

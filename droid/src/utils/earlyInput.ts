@@ -265,6 +265,8 @@ function applyStartupKey(
         resolveTextEditingIntent(event) ?? plainArrowIntent(handoff, event);
       return intent === undefined ? undefined : editDraft(handoff, intent);
     }
+    case KeyEventKind.Mouse:
+      return undefined;
     default:
       return assertNever(event);
   }
@@ -355,6 +357,7 @@ export function createStartupInput(
     onChange();
   };
 
+  let colorSchemeReported = false;
   const driver = createTerminalInputDriver(decoder, (step, read) => {
     const keys: KeyEvent[] = [];
     for (const output of step.outputs) {
@@ -370,6 +373,12 @@ export function createStartupInput(
           break;
         case TerminalInputOutputKind.Clipboard:
           processTerminalClipboardPacket(output.packet);
+          break;
+        case TerminalInputOutputKind.ColorScheme:
+          colorSchemeReported = true;
+          break;
+        case TerminalInputOutputKind.BackgroundColor:
+          // The theme follows the terminal only once the app owns input.
           break;
         default:
           assertNever(output);
@@ -409,9 +418,15 @@ export function createStartupInput(
     },
     claim: () => {
       driver.pause();
-      const transfer = { decoder, declined: [...declined], skipLineFeed };
+      const transfer = {
+        decoder,
+        declined: [...declined],
+        skipLineFeed,
+        colorSchemeReported,
+      };
       declined.length = 0;
       skipLineFeed = false;
+      colorSchemeReported = false;
       return transfer;
     },
     dispose: driver.pause,

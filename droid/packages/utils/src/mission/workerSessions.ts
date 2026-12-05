@@ -346,8 +346,8 @@ export function formatMissionWorkerActivityStatus({
       return variant === 'compact' ? 'Needs approval' : 'Waiting for approval';
     case MissionWorkerActivityPhase.Compacting:
       return variant === 'compact'
-        ? 'Compressing'
-        : 'Compressing session history…';
+        ? 'Compacting'
+        : 'Compacting session history…';
     default: {
       const exhaustiveCheck: never = phase;
       return exhaustiveCheck;

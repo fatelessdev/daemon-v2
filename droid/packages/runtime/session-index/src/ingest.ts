@@ -36,6 +36,10 @@ import {
 import { sleep } from '@factory/utils/time';
 
 import {
+  readFirstJsonlLine,
+  sessionFilePathsForProjectKey,
+} from '../../session-paths/src';
+import {
   BTW_SESSION_PROJECT_KEY,
   DELIBERATE_BUSY_TIMEOUT_MS,
   DISCOVERY_CONCURRENCY,
@@ -82,10 +86,6 @@ import {
   createTermFilter,
   isTermFilterTrusted,
 } from './term';
-import {
-  readFirstJsonlLine,
-  sessionFilePathsForProjectKey,
-} from '../../session-paths/src';
 
 import type {
   DiscoveredSessionFile,

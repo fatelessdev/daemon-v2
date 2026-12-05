@@ -4,9 +4,8 @@ import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
 import { isSessionIndexSearchEnabled } from '@factory/runtime/session-index';
 import { getErrorKind } from '@factory/utils/errors/errorCode';
 
-import { getRuntimeAuthConfig } from '@/environment';
+import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { getSettingsService } from '@/services/SettingsService';
 import { initAgentTelemetry } from '@/telemetry/agent/AgentTelemetry';
 import { CustomerEvents } from '@/telemetry/customer/CustomerEvents';
@@ -19,12 +18,39 @@ import { GenAiMetrics } from '@/telemetry/genai/GenAiMetrics';
 import { startProductMetricsAggregation } from '@/telemetry/product/productMetrics';
 
 /**
- * Shared gate for every CLI Missions entry point: `/missions`, Mission
+ * Shared gate for CLI Missions 1.0 entry points: `/missions`, Mission
  * Control, startup tips, Mission Defaults settings, and `droid exec --mission`.
- * A missing or unfetched flag leaves Missions shown.
+ * A missing or unfetched flag leaves Missions shown. Workstreams use
+ * `missions_v2_tui` independently.
  */
 export function areMissionsHidden(): boolean {
   return getFlag(FactoryFeatureFlags.HideMissions);
+}
+
+let tuiFullscreenAvailable: boolean | undefined;
+
+/**
+ * Whether this session may draw fullscreen, kept from the first read (at
+ * startup, once flags are primed): a gate change mid-session must neither
+ * pull the chat off the alternate screen nor hide `/tui` and its settings.
+ */
+export function isTuiFullscreenAvailable(): boolean {
+  tuiFullscreenAvailable ??= getFlag(FactoryFeatureFlags.TuiFullscreen);
+  return tuiFullscreenAvailable;
+}
+
+/**
+ * Shared live gate for the automation file tools (ReadAutomationFiles and
+ * EditAutomationFiles, over `memory/` and `skills/`) and
+ * SetAutomationRunOutcome: their registration, the `/automations` enablement,
+ * and the matching skill. The tools register with the automation tools,
+ * which an airgapped CLI never loads.
+ */
+export function areAutomationMemoryToolsEnabled(): boolean {
+  return (
+    !isAirgapEnabled() &&
+    getFlag(FactoryFeatureFlags.AutomationMemoryTools) === true
+  );
 }
 
 /** Shared live gate for tool registration and the matching skill variant. */
@@ -73,7 +99,8 @@ export async function initCustomerTelemetry(
     // is the one telemetry surface an airgapped deployment has.
     const airgapEnabled = getRuntimeAuthConfig().airgapEnabled === true;
 
-    const managedTelemetry = getSettingsService().getOrgTelemetrySettings();
+    const { settings: managedTelemetry, source } =
+      getSettingsService().getOrgTelemetrySettings();
     if (managedTelemetry === undefined) {
       logInfo(
         '[initCustomerTelemetry] No org telemetry settings at init (logged out or none configured); running on OTEL_* env and flag defaults for the life of this process'
@@ -85,7 +112,7 @@ export async function initCustomerTelemetry(
     // returned client is the effective one, so the agent trace below cannot
     // end up on a different pipeline than the metrics.
     const client = CustomerMetrics.initialize(
-      () => new CustomerOtelClient(managedTelemetry)
+      () => new CustomerOtelClient(managedTelemetry, source)
     );
 
     if (managedTelemetry?.enabled === false) {
@@ -167,39 +194,4 @@ export async function initCustomerTelemetry(
       cause: error,
     });
   }
-}
-
-/**
- * Initialize the subagents remote execution flag.
- * Sets the flag immediately from disk cache (synchronous), then kicks off
- * an async remote fetch to update for the current session. When the fetched
- * value differs from the cached one, `onChanged` fires so callers can
- * reconcile everything derived from the flag (tool registration) from the
- * new value instead of serving a mixed toolset.
- */
-export function initSubagentsRemoteExecutionFlag(
-  onChanged?: (enabled: boolean) => void,
-  flagsReady: Promise<unknown> = fetchFeatureFlags()
-): void {
-  getExecRuntimeConfig().setSubagentsRemoteExecutionEnabled(
-    getFlag(FactoryFeatureFlags.SubagentsRemoteExecution)
-  );
-
-  // Fetch remote flags and update (non-blocking)
-  flagsReady
-    .then(() => {
-      const enabled = getFlag(FactoryFeatureFlags.SubagentsRemoteExecution);
-      const changed =
-        getExecRuntimeConfig().isSubagentsRemoteExecutionEnabled() !== enabled;
-      getExecRuntimeConfig().setSubagentsRemoteExecutionEnabled(enabled);
-      if (changed) {
-        onChanged?.(enabled);
-      }
-    })
-    .catch((error) => {
-      logWarn(
-        '[initSubagentsRemoteExecutionFlag] failed to fetch remote flag',
-        { cause: error }
-      );
-    });
 }

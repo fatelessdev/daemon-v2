@@ -12,6 +12,8 @@ import { loadSkillFromContent } from '@factory/runtime/frontmatter';
 
 import { getRuntimeAuthConfig } from '@/environment';
 import {
+  EDIT_EXISTING_FILE_INSTRUCTIONS,
+  EDIT_EXISTING_FILE_PLACEHOLDER,
   LOCATE_REPOSITORY_INSTRUCTIONS,
   LOCATE_REPOSITORY_PLACEHOLDER,
   LOOKUP_TOOL_PREFERENCE_PLACEHOLDER,
@@ -92,10 +94,15 @@ export function loadBuiltinSkill(
 ): Skill {
   // Function replacer, so a `$` sequence in the steps is never read as a
   // replacement pattern.
-  const rawContent = skillContent.replaceAll(
-    LOCATE_REPOSITORY_PLACEHOLDER,
-    () => LOCATE_REPOSITORY_INSTRUCTIONS
-  );
+  const rawContent = skillContent
+    .replaceAll(
+      LOCATE_REPOSITORY_PLACEHOLDER,
+      () => LOCATE_REPOSITORY_INSTRUCTIONS
+    )
+    .replaceAll(
+      EDIT_EXISTING_FILE_PLACEHOLDER,
+      () => EDIT_EXISTING_FILE_INSTRUCTIONS
+    );
   const skill = loadSkillFromContent(rawContent, SkillLocation.Builtin, '', 0);
   skill.filePath = `builtin:${skill.metadata.name}`;
   if (files.length > 0) {

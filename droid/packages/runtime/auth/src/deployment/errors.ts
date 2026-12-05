@@ -13,3 +13,25 @@ export class AuthDeploymentSelectionError extends ResponseError {
     Object.setPrototypeOf(this, AuthDeploymentSelectionError.prototype);
   }
 }
+
+/** A computer pinned to a customer Prem origin found a different saved deployment. */
+export class ExpectedPremDeploymentError extends ResponseError {
+  constructor(
+    expectedPremOrigin: string,
+    deployment: { kind: string; origin?: string }
+  ) {
+    super(
+      'The saved authentication deployment does not match this computer. Run droid deployment set --private-origin with the expected Prem origin, then restart.',
+      HttpStatusCode.InvalidData,
+      {
+        value: {
+          expectedPremOrigin,
+          deploymentKind: deployment.kind,
+          deploymentOrigin: deployment.origin,
+        },
+      }
+    );
+    this.name = 'ExpectedPremDeploymentError';
+    Object.setPrototypeOf(this, ExpectedPremDeploymentError.prototype);
+  }
+}

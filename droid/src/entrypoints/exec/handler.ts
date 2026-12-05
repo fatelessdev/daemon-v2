@@ -7,18 +7,16 @@ import chalk from 'chalk';
 import { SESSION_TAG_MISSION_ORCHESTRATOR } from '@factory/common/session';
 import { DroidMode } from '@factory/common/shared';
 import { droidApi } from '@factory/droid-core/api/droid';
-import { LLMError } from '@factory/droid-core/llms/errors';
-import { storeAgentReadinessReportRemoteTool } from '@factory/droid-core/tools/definitions';
-import { SYSTEM_REMINDER_START } from '@factory/droid-sdk-core/protocol/droid';
+import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
 import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
+import { MessageContentBlockType } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
-  MessageContentBlockType,
-  MessageRole,
-} from '@factory/droid-sdk-core/protocol/sessionV2';
-import {
-  AutonomyMode,
+  AutonomyLevel,
   DroidInteractionMode,
+  ExecInputFormatSchema,
+  ExecOutputFormat as OutputFormat,
 } from '@factory/droid-sdk-core/protocol/shared';
+import { EnvironmentVariable } from '@factory/environment';
 import { logWarn } from '@factory/logging';
 import {
   AuthenticationError,
@@ -37,73 +35,104 @@ import {
   resolveCliWorktreesRoot,
   setupCliWorktree,
 } from '@factory/runtime/git';
+import { FUSION_PRESET } from '@factory/utils/llm';
 import { ensureExecSessionTag } from '@factory/utils/session';
 
+import { mintExecOriginAttribution } from '@/api/config';
 import { getAuthErrorMessage } from '@/commands/authHelpers';
-import { READINESS_REPORT_COMMAND_NAME } from '@/commands/constants';
+import {
+  READINESS_REPORT_COMMAND_NAME,
+  READINESS_TOOLS,
+} from '@/commands/constants';
 import { resolveDeferredPromptFromRawText } from '@/commands/deferredPromptResolution';
-import { OutputFormat } from '@/commands/enums';
 import { readinessReportCommand } from '@/commands/readiness-report';
 import { markReadinessToolsLoaded } from '@/commands/readinessTools';
 import {
   createExecAllowedToolIdsProvider,
+  resolveExecAutonomy,
   resolveToolSelection,
 } from '@/commands/resolveToolSelection';
 import { ToolSelectionResult, ExecCommandOptions } from '@/commands/types';
 import { getSessionController } from '@/controllers/SessionController';
 import { resolveModelOptions } from '@/entrypoints/exec/assertValidOptions';
-import { STREAM_JSONRPC_IGNORED_FLAGS } from '@/entrypoints/exec/constants';
-import { startExecMcpInitialization } from '@/entrypoints/exec/mcpStartup';
-import { buildOneShotJsonRpcOptions } from '@/entrypoints/exec/oneShotJsonRpcOptions';
 import {
-  AgentEvent,
-  subscribeToMultipleAgentEvents,
-} from '@/events/AgentEventBus';
+  EXEC_WORKTREE_DELETION_WAIT_MS,
+  STREAM_JSONRPC_IGNORED_FLAGS,
+} from '@/entrypoints/exec/constants';
+import { startExecMcpInitialization } from '@/entrypoints/exec/mcpStartup';
+import {
+  buildOneShotJsonRpcOptions,
+  getExecSessionToolRestriction,
+  getExecSessionToolRestrictionWrites,
+} from '@/entrypoints/exec/oneShotJsonRpcOptions';
+import { ExecSystemEventSubtype } from '@/exec/enums';
 import {
   buildExecFailureSummary,
   buildExecSummaryFromResult,
 } from '@/exec/exec-summary';
-import { runRenderlessExec } from '@/exec/renderlessExecRunner';
+import { prepareExecRun, runRenderlessExec } from '@/exec/renderlessExecRunner';
+import { getMissionExecSystemPrompt } from '@/exec/sessionSystemPrompt';
 import {
-  buildExecEventsFromAssistantMessage,
-  buildExecEventsFromToolMessage,
+  buildCliErrorEvent,
+  buildExecCompletionEvent,
+  buildHookSettingsChangedEvent,
+  getExecUsage,
+  printHookNoticesToStderr,
+  subscribeToStreamJsonEvents,
+  toExecUsage,
+  writeExecEvent,
 } from '@/exec/streamJsonEventHelpers';
+import { createTurnStopLatch, onStopSignal } from '@/exec/turnStopLatch';
 import type {
   ExecEvent,
   ExecRunResult,
   ExecSummary,
   ExecUsage,
 } from '@/exec/types';
+import {
+  runWorkstreamExec,
+  sumWorkstreamUsage,
+} from '@/exec/workstreamExecRunner';
 import { areMissionsHidden } from '@/feature-flags/service';
 import { resolveSessionSystemPrompt } from '@/hooks/buildSystemMessageBlocks';
-import { MISSION_EXEC_SYSTEM_PROMPT } from '@/hooks/constants';
 import { getExecSystemPrompt } from '@/hooks/systemPrompt';
 import {
   getI18n,
   getWorktreeBranchUnavailableMessage,
   getWorktreeDirDeprecationMessage,
 } from '@/i18n';
-import { getDefaultModelId } from '@/models/availability';
-import {
-  getModelDefaultReasoningEffort,
-  getTuiModelConfig,
-} from '@/models/config';
+import { getTuiModelConfig } from '@/models/config';
+import { getAgentEnvironmentVariable } from '@/runtime/agent/AgentRuntimeScope';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
+import {
+  getExecRuntimeConfig,
+  resolveAutonomyLevelInForce,
+} from '@/services/ExecRuntimeConfigService';
+import {
+  describeHookSettingsIssue,
+  listHookSettingsIssues,
+  watchHookConfigChanges,
+} from '@/services/hookConfigChanges';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
-import { getOrchestratorSystemPrompt } from '@/services/mission/prompts';
+import { assertMissionV2Access } from '@/services/mission/missionV2Access';
 import { initModel } from '@/services/modelInit';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { ensureTaskInvocationStoreExists } from '@/services/task-invocations/taskInvocationStore';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
-import { commandWrapper, markErrorReported } from '@/utils/command-wrapper';
-import { exitWithCodeSync } from '@/utils/exitWithCode';
+import {
+  commandWrapper,
+  isErrorReported,
+  markErrorReported,
+} from '@/utils/command-wrapper';
+import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
+import { exitWithCode } from '@/utils/exitWithCode';
 import { resolveActiveSessionModel } from '@/utils/modelResolution';
 import { safeStdoutWrite } from '@/utils/safeStdoutWrite';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import {
-  changeSessionWorkingDirectory,
   rescopeSettingsAfterCwdChange,
+  setAgentWorkingDirectory,
 } from '@/utils/sessionCwd';
 import { getForkSessionTitle } from '@/utils/sessionFork';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
@@ -132,6 +161,18 @@ function writeStdout(message: string): void {
 
 function writeStderr(message: string): void {
   process.stderr.write(`${message}\n`);
+}
+
+/**
+ * Hook entries dropped at load, loaded with a default, or kept but never
+ * matching would otherwise go unexplained in exec.
+ */
+function printHookSettingsIssues(): void {
+  for (const issue of listHookSettingsIssues(
+    getSettingsService().getHookLevels()
+  )) {
+    writeStderr(chalk.yellow(describeHookSettingsIssue(issue)));
+  }
 }
 
 function isStdinPiped(): boolean {
@@ -204,27 +245,6 @@ async function readFilePrompt(filePath: string): Promise<string> {
 }
 
 /**
- * Get token usage from the current session and convert to ExecUsage format.
- * Uses snake_case naming for compatibility with Claude Code and OpenAI Codex CLI conventions.
- */
-function getExecUsage(): ExecUsage {
-  const sessionService = getSessionService();
-  // Inclusive of child sessions, matching the stream-jsonrpc turn-completion
-  // payload: subagent tokens are billed to this run either way.
-  const tokenUsage = sessionService.getInclusiveTokenUsage();
-  const ttftMs = sessionService.getMeanTimeToFirstTokenMs();
-  return {
-    input_tokens: tokenUsage.inputTokens,
-    output_tokens: tokenUsage.outputTokens,
-    cache_read_input_tokens: tokenUsage.cacheReadTokens,
-    cache_creation_input_tokens: tokenUsage.cacheCreationTokens,
-    factory_credits: tokenUsage.factoryCredits ?? 0,
-    thinking_tokens: tokenUsage.thinkingTokens,
-    ...(ttftMs !== undefined ? { ttft_ms: ttftMs } : {}),
-  };
-}
-
-/**
  * Get zero usage for error cases where no tokens were consumed.
  */
 function getZeroUsage(): ExecUsage {
@@ -241,10 +261,9 @@ function getZeroUsage(): ExecUsage {
 function printSuccessOutput(
   result: ExecRunResult,
   durationMs: number,
-  outputFormat?: OutputFormat
+  outputFormat?: OutputFormat,
+  usage: ExecUsage = getExecUsage()
 ): void {
-  const usage = getExecUsage();
-
   if (outputFormat === OutputFormat.Json) {
     const output: ExecSummary = buildExecSummaryFromResult(
       result,
@@ -258,17 +277,7 @@ function printSuccessOutput(
     outputFormat === OutputFormat.StreamJson ||
     outputFormat === OutputFormat.Debug
   ) {
-    // Emit a final completion event with the result
-    const completionEvent: ExecEvent = {
-      type: 'completion',
-      finalText: result.finalText,
-      numTurns: result.numTurns,
-      durationMs,
-      session_id: result.sessionId,
-      timestamp: Date.now(),
-      usage,
-    };
-    safeStdoutWrite(`${JSON.stringify(completionEvent)}\n`);
+    writeExecEvent(buildExecCompletionEvent(result, durationMs, usage));
     return;
   }
   writeStdout(result.finalText);
@@ -284,9 +293,6 @@ function getUserFacingError(err: unknown): string {
   const msg = err instanceof Error ? err.message : String(err);
   if (isWorktreeBranchUnavailableError(err)) {
     return getWorktreeBranchUnavailableMessage(msg);
-  }
-  if (/not authenticated/i.test(msg) || /FACTORY_API_KEY/i.test(msg)) {
-    return getAuthErrorMessage();
   }
   return msg;
 }
@@ -396,6 +402,21 @@ async function assertMissionsAvailable(): Promise<void> {
 }
 
 /**
+ * Rejects `--workstream` before any session or worktree exists without
+ * Workstreams access. run.ts committed the flags before admitting the option.
+ */
+async function assertWorkstreamsAvailable(): Promise<void> {
+  try {
+    await assertMissionV2Access();
+  } catch (error) {
+    writeStderr(chalk.red(getUserFacingError(error)));
+    throw markErrorReported(
+      error instanceof Error ? error : new MetaError(String(error))
+    );
+  }
+}
+
+/**
  * Defers --worktree warmup until the execution directory is selected.
  * initModel captures getAgentWorkingDirectory() for both the cache and hook
  * subprocess; scoped agents use their logical cwd, not process-global chdir.
@@ -405,36 +426,20 @@ function startModelWarmupInWorkingDirectory(options: ExecCommandOptions): void {
   initModel(options.model ?? resolveActiveSessionModel().modelId);
 }
 
-/**
- * Resolve the AutonomyMode for an exec run. This controls the Execute tool's
- * command risk auto-approval level, NOT which tools are available (that's
- * handled by resolveToolSelection based on the presence of --auto).
- *
- * - Mission mode always uses AutoHigh (full autonomy).
- * - --auto <level> maps to the corresponding AutonomyMode.
- * - No --auto defaults to AutoLow (auto-approve only low-risk shell commands).
- */
-function getExecAutonomyMode(
-  options: ExecCommandOptions
-): AutonomyMode | undefined {
-  if (options.mission) return AutonomyMode.AutoHigh;
-  // When --auto is provided, autoLevel is passed separately and takes precedence
-  // in renderlessExecRunner, so we return undefined to avoid conflicting values.
-  if (options.auto) return undefined;
-  // No --auto: tools are restricted to read-only set by resolveToolSelection;
-  // AutoLow here only governs the Execute tool's risk auto-approval.
-  return AutonomyMode.AutoLow;
-}
-
 function describeAutonomy(options: ExecCommandOptions): string {
   const t = getI18n().t;
-  if (options.skipPermissionsUnsafe) {
-    return t('commands:exec.skipPermissionsUnsafe');
+  if (!options.skipPermissionsUnsafe && !options.auto) {
+    return t('commands:exec.readOnly');
   }
-  if (options.auto) {
-    return t('commands:exec.autoLevel', { level: options.auto });
-  }
-  return t('commands:exec.readOnly');
+  const level = resolveAutonomyLevelInForce(options.auto ?? AutonomyLevel.Low, {
+    bypassesConfirmations: options.skipPermissionsUnsafe ?? false,
+    maxAutonomyLevel: getSettingsService().getMaxAutonomyLevel(),
+  });
+  // A bypass the organization's maximum refuses is listed as the level the
+  // run confirms at.
+  return options.skipPermissionsUnsafe && level === AutonomyLevel.High
+    ? t('commands:exec.skipPermissionsUnsafe')
+    : t('commands:exec.autoLevel', { level });
 }
 
 function getCategoryLabel(category: ToolCategory): string {
@@ -543,14 +548,13 @@ function printErrorOutput(
   outputFormat: ExecCommandOptions['outputFormat'],
   sessionId: string,
   startTime: number,
-  error: unknown
-): void {
+  error: unknown,
+  message: string,
   // Try to get actual usage if any tokens were consumed, otherwise use zero
-  const usage = sessionId ? getExecUsage() : getZeroUsage();
-
+  usage: ExecUsage = sessionId ? getExecUsage() : getZeroUsage()
+): void {
   if (outputFormat === OutputFormat.Json) {
     const durationMs = Date.now() - startTime;
-    const message = getUserFacingError(error);
     const errorSummary: ExecSummary = buildExecFailureSummary(
       sessionId,
       durationMs,
@@ -565,20 +569,13 @@ function printErrorOutput(
     outputFormat === OutputFormat.StreamJson ||
     outputFormat === OutputFormat.Debug
   ) {
-    const event = {
-      type: 'error',
-      source: 'cli' as const,
-      message: error instanceof Error ? error.message : String(error),
-      timestamp: Date.now(),
-      session_id: sessionId,
-    };
-    safeStdoutWrite(`${JSON.stringify(event)}\n`);
+    writeExecEvent(buildCliErrorEvent(error, sessionId));
     return;
   }
   writeStderr(
     chalk.red(
       getI18n().t('commands:exec.errorDuringExecution', {
-        message: getUserFacingError(error),
+        message: sanitizeTerminalDisplayText(message, { stripSgr: true }),
       })
     )
   );
@@ -625,6 +622,23 @@ export async function runExecAction({
   awaitCatalogReady?: () => Promise<void>;
   mcpStartup?: Promise<void>;
 }): Promise<void> {
+  // Only a daemon marks the workers it spawns. Anything else invoked exec
+  // itself, including SDK releases that predate the marker and name only
+  // FACTORY_UPSTREAM_CLIENT_TYPE.
+  const daemonWorker =
+    getAgentEnvironmentVariable(
+      EnvironmentVariable.FACTORY_EXEC_ORIGINAL_INVOCATION
+    ) === '0';
+  getExecRuntimeConfig().setOriginAttribution(
+    daemonWorker
+      ? undefined
+      : mintExecOriginAttribution({
+          execInputFormat: ExecInputFormatSchema.optional().parse(
+            options.inputFormat
+          ),
+          execOutputFormat: options.outputFormat ?? OutputFormat.Text,
+        })
+  );
   // Mutable reference so the cleanup closure can access worktreeInfo
   // set later inside commandWrapper.
   let worktreeInfoRef: WorktreeSessionInfo | undefined;
@@ -636,11 +650,13 @@ export async function runExecAction({
   const doWorktreeCleanup = async (): Promise<void> => {
     if (worktreeCleanedUp || !worktreeInfoRef) return;
     worktreeCleanedUp = true;
-    const result = await cleanupWorktree(worktreeInfoRef, {
-      // `droid exec` runs from inside the worktree it is about to remove, and
-      // owns its process working directory.
-      allowProcessChdir: true,
+    const worktreeInfo = worktreeInfoRef;
+    // Leaving releases this run's own claim on the checkout; what remains
+    // claimed belongs to other processes, and keeps it.
+    await setAgentWorkingDirectory(worktreeInfo.repoRoot);
+    const result = await cleanupWorktree(worktreeInfo, {
       print: (msg: string) => writeStderr(msg),
+      deletionWaitMs: EXEC_WORKTREE_DELETION_WAIT_MS,
     });
     if (result.removed) {
       // Stamp the removal on the session so it keeps resolving to its parent
@@ -652,8 +668,7 @@ export async function runExecAction({
 
   const wrapperOptions = {
     cleanup: async (): Promise<void> => {
-      // Worktree cleanup is handled by shutdownCoordinator hook (signal path)
-      // and the finally block inside commandWrapper's function body (normal/error path).
+      // Worktree cleanup is the shutdownCoordinator hook's, on every exit.
       // Do NOT clean up here — it races with shutdownCoordinator.
     },
     formatError: formatUncaughtExecError,
@@ -662,6 +677,7 @@ export async function runExecAction({
   // Wrap everything in commandWrapper so SIG handling & telemetry flushing
   // mirror headless mode.
   await commandWrapper(async () => {
+    let stopListening: (() => void) | undefined;
     try {
       // Set log group ID if provided
       if (options.logGroupId) {
@@ -681,6 +697,9 @@ export async function runExecAction({
       if (options.mission) {
         await assertMissionsAvailable();
       }
+      if (options.workstream) {
+        await assertWorkstreamsAvailable();
+      }
 
       // Handle --worktree flag: create the worktree before any run setup
       let worktreeInfo: WorktreeSessionInfo | undefined;
@@ -696,15 +715,21 @@ export async function runExecAction({
           // one now when the session is only created later in this run.
           worktreeSessionId =
             options.initSessionId ?? options.sessionId ?? randomUUID();
-          worktreeInfo = await setupCliWorktree({
+          const created = await setupCliWorktree({
             worktreeOption: options.worktree,
             worktreeName: worktreeSessionId.slice(-8),
             worktreesRoot,
             seedWorktreeIncludes: true,
             print: (msg: string) => writeStderr(msg),
           });
+          worktreeInfo = created.worktreeInfo;
           worktreeInfoRef = worktreeInfo;
-          process.chdir(worktreeInfo.path);
+          // The run's own claim on the checkout replaces setup's.
+          try {
+            await setAgentWorkingDirectory(worktreeInfo.path);
+          } finally {
+            created.reservation.release();
+          }
           getExecRuntimeConfig().setWorktreeInfo(worktreeInfo);
           writeStderr(
             worktreeInfo.isNewlyCreated
@@ -719,6 +744,10 @@ export async function runExecAction({
               'worktree-cleanup',
               async () => {
                 await doWorktreeCleanup();
+              },
+              {
+                priority: SHUTDOWN_HOOK_PRIORITY.WorktreeCleanup,
+                timeoutMs: EXEC_WORKTREE_DELETION_WAIT_MS,
               }
             );
           }
@@ -908,17 +937,17 @@ export async function runExecAction({
         markStartupReady();
         await runStreamingExec({
           sessionId: effectiveSessionId,
-          cwd: options.cwd,
+          cwd: options.cwd ? process.cwd() : undefined,
           disableBuiltinSkills: options.disableBuiltinSkills,
+          toolRestriction: getExecSessionToolRestriction(options),
           modelsAppliedAtCreation: Boolean(options.fork),
+          onSessionReady: printHookSettingsIssues,
           options: {
             modelId: options.model,
             reasoningEffort: options.reasoningEffort,
             specModelId: options.specModel,
             specReasoningEffort: options.specReasoningEffort,
-            useSpec: options.useSpec,
-            autoLevel: options.auto,
-            autonomyMode: getExecAutonomyMode(options),
+            autonomy: resolveExecAutonomy(options),
           },
         });
         return;
@@ -947,10 +976,6 @@ export async function runExecAction({
         return;
       }
 
-      // Every path below runs one prompt and exits, so its caller can only
-      // tell an interrupted run from a finished one by the exit code.
-      getShutdownCoordinator().useSignalExitCodes();
-
       // `--output-format stream-jsonrpc` without the matching input format:
       // one-shot run whose prompt comes from argv but whose events use the
       // JSON-RPC notification stream instead of the bespoke stream-json events.
@@ -958,6 +983,8 @@ export async function runExecAction({
         const { runStreamingJsonRpcExec } =
           await import('@/exec/runStreamingJsonRpcExec');
         const oneShotPrompt = await resolvePromptArg(prompt, options);
+        // One-shot runs always start a new session in the launch directory.
+        printHookSettingsIssues();
         if (selection.warnings.length > 0) {
           for (const warning of selection.warnings) {
             writeStderr(chalk.yellow(warning));
@@ -975,7 +1002,66 @@ export async function runExecAction({
       }
 
       // Resolve prompt (argument or stdin)
-      let finalPrompt = await resolvePromptArg(prompt, options);
+      const submittedPrompt = await resolvePromptArg(prompt, options);
+
+      if (options.workstream) {
+        markStartupReady({ emitTotalLatency: true });
+        const startTime = Date.now();
+        const sessionId =
+          worktreeSessionId ?? options.initSessionId ?? randomUUID();
+        const memberIds = new Set([sessionId]);
+        let result: ExecRunResult;
+        try {
+          result = await runWorkstreamExec({
+            sessionId,
+            memberIds,
+            prompt: submittedPrompt,
+            options,
+          });
+        } catch (error) {
+          printErrorOutput(
+            options.outputFormat,
+            sessionId,
+            startTime,
+            error,
+            getUserFacingError(error),
+            toExecUsage(await sumWorkstreamUsage(memberIds))
+          );
+          throw markErrorReported(
+            error instanceof Error ? error : new MetaError(String(error))
+          );
+        }
+        const usage = toExecUsage(await sumWorkstreamUsage(memberIds));
+        if (result.isError) {
+          const message =
+            result.finalText ||
+            `The workstream orchestrator's last turn ended with ${result.completionReason}.`;
+          printErrorOutput(
+            options.outputFormat,
+            sessionId,
+            startTime,
+            message,
+            message,
+            usage
+          );
+          throw markErrorReported(
+            new MetaError('Workstream run ended with an error', {
+              sessionId,
+              reason: result.completionReason,
+            })
+          );
+        }
+        printSuccessOutput(
+          result,
+          Date.now() - startTime,
+          options.outputFormat,
+          usage
+        );
+        process.exitCode = 0;
+        return;
+      }
+
+      let finalPrompt = submittedPrompt;
 
       // Handle /readiness-report slash command
       const trimmedPrompt = finalPrompt.trim();
@@ -994,7 +1080,9 @@ export async function runExecAction({
             // In exec mode, write messages to stderr
             writeStderr(content);
           },
-          appExit: () => exitWithCodeSync(0),
+          appExit: () => {
+            void exitWithCode(0);
+          },
         };
 
         const result = await readinessReportCommand.execute(args, execContext);
@@ -1030,15 +1118,21 @@ export async function runExecAction({
                 getSettingsService().getMissionOrchestratorReasoningEffort(),
             })
           : undefined;
+      // assertValidOptions has already rejected a --fusion run that names
+      // another model, or that combines it with --mission.
       const execModelSelection = {
-        modelId: options.mission
-          ? (options.model ?? missionDefaults?.missionOrchestratorModel)
-          : options.model,
-        reasoningEffort: options.mission
-          ? (missionDefaults?.missionOrchestratorReasoningEffort ??
-            options.reasoningEffort ??
-            getSettingsService().getMissionOrchestratorReasoningEffort())
-          : options.reasoningEffort,
+        modelId: options.fusion
+          ? FUSION_PRESET.lead.modelId
+          : options.mission
+            ? (options.model ?? missionDefaults?.missionOrchestratorModel)
+            : options.model,
+        reasoningEffort: options.fusion
+          ? (options.reasoningEffort ?? FUSION_PRESET.lead.reasoningEffort)
+          : options.mission
+            ? (missionDefaults?.missionOrchestratorReasoningEffort ??
+              options.reasoningEffort ??
+              getSettingsService().getMissionOrchestratorReasoningEffort())
+            : options.reasoningEffort,
         specModelId: options.specModel,
         specReasoningEffort: options.specReasoningEffort,
       };
@@ -1076,7 +1170,7 @@ export async function runExecAction({
             ? {
                 additionalTools: [
                   ...(options.additionalTools ?? []),
-                  storeAgentReadinessReportRemoteTool.id,
+                  ...READINESS_TOOLS,
                 ],
               }
             : {}),
@@ -1092,37 +1186,45 @@ export async function runExecAction({
         }
       }
 
-      // Set spec mode before creating session so session settings capture correct autonomy
-      // Use setInteractionMode to preserve the autonomy level
-      if (options.useSpec || options.specModel) {
-        getSessionService().setInteractionMode(DroidInteractionMode.Spec);
-      }
+      const autonomy = resolveExecAutonomy(options);
+
+      // Subscribed before the session exists, so SessionStart notices print.
+      // stderr keeps json and stream-json stdout machine-readable.
+      printHookNoticesToStderr();
 
       // Use SessionController to manage session (creates or loads as needed)
       // This ensures conversation history is loaded properly like ACP/JSONRPC modes
 
       const sessionController = getSessionController();
+      // Task subagents take their tool ceiling from the session settings, not
+      // from this process's live provider.
+      const toolRestrictionWrites = getExecSessionToolRestrictionWrites(
+        getExecSessionToolRestriction(options)
+      );
 
-      // A new session or fork takes the requested models at creation, so
-      // it knows which models the caller named: those are kept rather than
-      // upgraded or reported as an upgraded saved default, and a fork's
-      // legacy source model they replace is not upgraded either. A resumed
-      // session has them applied by the runner as a mid-session change.
-      let modelsAppliedAtCreation = Boolean(options.fork);
+      // A stop signal from here on stops the run's turn for its cause, as it
+      // does a stream-json turn. One that lands before the turn can be
+      // stopped, in a SessionStart hook say, is held for it.
+      const turnStop = createTurnStopLatch();
+      stopListening = onStopSignal((reason) => {
+        turnStop.stop(reason);
+        // SessionStart hooks run under the session, not the turn. Cancelled
+        // here, they report nothing; left to shutdown cleanup, the kill reads
+        // as a failed hook and its notice is saved and printed.
+        void getSessionService().endSessionStartHooks();
+      });
 
       let sessionId: string;
       if (effectiveSessionId) {
         // Load existing session via SessionController (loads conversation history)
         await runBlockingStartupPhase(StartupPhase.SessionCreate, () =>
-          sessionController.ensureSessionLoaded(
-            effectiveSessionId,
-            options.cwd,
-            { disableBuiltinSkills: options.disableBuiltinSkills }
-          )
+          sessionController.ensureSessionLoaded(effectiveSessionId, {
+            cwd: options.cwd ? process.cwd() : undefined,
+            autonomy,
+            disableBuiltinSkills: options.disableBuiltinSkills,
+          })
         );
-        if (options.cwd) {
-          await changeSessionWorkingDirectory(process.cwd());
-        }
+        toolRestrictionWrites.applyToLoadedSession(sessionController);
         sessionId = effectiveSessionId;
       } else {
         // Create new session via SessionController
@@ -1136,10 +1238,13 @@ export async function runExecAction({
               sessionId: options.initSessionId ?? worktreeSessionId,
               cwd: options.cwd,
               tags,
-              firstUserMessage: finalPrompt,
+              // No title from the prompt yet: a UserPromptSubmit hook can
+              // still block it, and the agent loop titles the session from
+              // the first prompt it accepts.
               callingSessionId: options.callingSessionId,
               callingToolUseId: options.callingToolUseId,
               title: options.sessionTitle,
+              ...toolRestrictionWrites.createSessionParams,
               // `--calling-session-id` is set only by delegated `droid exec`
               // subprocesses (today: background Task subagents), which run
               // detached with no permission back-channel, so they must
@@ -1156,131 +1261,95 @@ export async function runExecAction({
                 modelId: execModelSelection.modelId,
                 reasoningEffort: execModelSelection.reasoningEffort,
                 specModeModelId: execModelSelection.specModelId,
-                // Entering spec mode above copied the session effort into
-                // the pending spec effort. Clear that copy so `--spec-model`
-                // without an effort uses the spec-mode default effort, and a
-                // spec model upgraded at creation its replacement's default.
+                // `--spec-model` without an effort uses that model's default
+                // effort (or its replacement's, when upgraded at creation),
+                // never a pending or saved spec effort.
                 specModeReasoningEffort:
                   execModelSelection.specReasoningEffort ??
                   (execModelSelection.specModelId ? null : undefined),
                 toolExecutionMode: options.toolExecutionMode,
                 allowSubagentsInScripts: options.allowSubagentsInScripts,
+                ...autonomy,
+                ...(options.fusion === true && { fusion: true }),
               },
+              runAutonomy: autonomy,
             })
         );
-        modelsAppliedAtCreation = true;
+        // Exec shows no transcript, so a model creation moved off is reported
+        // on stderr, where machine-readable output stays clean.
+        for (const notice of getSessionService().getCreateModelFallbackNotices()) {
+          for (const block of notice.content) {
+            if (block.type === MessageContentBlockType.Text) {
+              writeStderr(block.text);
+            }
+          }
+        }
       }
+      // A resumed or forked session may run in another directory, whose
+      // settings are in force only now.
+      printHookSettingsIssues();
       // Stateful skills need the created or resumed session before resolving.
       finalPrompt = await resolveExecPromptForAgent(finalPrompt);
 
       if (shouldLoadReadinessTools) {
-        // /readiness-report manually enables a deferred reporting tool
-        // after initial selection; mark it loaded so its schema is sent.
+        // /readiness-report allows its deferred store tool after initial
+        // selection; mark it loaded so its schema is sent.
         markReadinessToolsLoaded(sessionId);
       }
 
       // Measure execution duration
       const startTime = Date.now();
 
-      // Map to track toolUseId -> toolId mappings for stream-json mode
-      const toolUseIdMap = new Map<string, string>();
-
-      // Subscribe to agentEventBus for stream-json mode
       const isStreamJsonMode =
         options.outputFormat === OutputFormat.StreamJson ||
         options.outputFormat === OutputFormat.Debug;
       const unsubscribeStreamJson = isStreamJsonMode
-        ? subscribeToMultipleAgentEvents({
-            [AgentEvent.UserMessage]: ({ message: msg, sessionId: sid }) => {
-              for (const block of msg.content) {
-                if (block.type === MessageContentBlockType.Text) {
-                  const text = block.text.trim();
-                  if (text && !text.startsWith(SYSTEM_REMINDER_START)) {
-                    const event: ExecEvent = {
-                      type: 'message',
-                      role: MessageRole.User,
-                      id: msg.id,
-                      text,
-                      timestamp: msg.createdAt,
-                      session_id: sid,
-                    };
-                    safeStdoutWrite(`${JSON.stringify(event)}\n`);
-                  }
-                }
-              }
-            },
-            [AgentEvent.AssistantMessage]: ({
-              message: msg,
-              sessionId: sid,
-            }) => {
-              const events = buildExecEventsFromAssistantMessage(
-                msg,
-                sid,
-                toolUseIdMap
-              );
-              for (const event of events) {
-                safeStdoutWrite(`${JSON.stringify(event)}\n`);
-              }
-            },
-            [AgentEvent.ToolMessage]: ({ message: msg, sessionId: sid }) => {
-              const events = buildExecEventsFromToolMessage(
-                msg,
-                sid,
-                toolUseIdMap
-              );
-              for (const event of events) {
-                safeStdoutWrite(`${JSON.stringify(event)}\n`);
-              }
-            },
-            [AgentEvent.AgentError]: ({ error, sessionId: sid }) => {
-              // stdout is the only surface an exec user sees, so it gets
-              // the local diagnostic (which may name the configured AWS
-              // profile or quote the provider), not the telemetry text.
-              const errorMessage =
-                error instanceof Error
-                  ? LLMError.getLocalDiagnosticMessage(error)
-                  : String(error);
-              const event: ExecEvent = {
-                type: 'error',
-                source: 'agent_loop',
-                message: errorMessage,
-                timestamp: Date.now(),
-                session_id: sid,
-              };
-              safeStdoutWrite(`${JSON.stringify(event)}\n`);
-            },
-          })
+        ? subscribeToStreamJsonEvents()
         : undefined;
 
-      // Emit system init event ONCE for stream-json mode
-      if (isStreamJsonMode) {
-        const tools = getRegisteredTools();
-        const toolNames = tools.map((t) => t.llmId || t.id);
-        // A created session reports the model it actually runs on, which
-        // differs from --model or the saved default when a legacy model was
-        // upgraded.
-        const resolvedModel = modelsAppliedAtCreation
-          ? getSessionService().getModel()
-          : options.model || getDefaultModelId();
-        const resolvedReasoningEffort = modelsAppliedAtCreation
-          ? getSessionService().getReasoningEffort()
-          : options.reasoningEffort ||
-            getModelDefaultReasoningEffort(resolvedModel);
-        const systemInitEvent: ExecEvent = {
-          type: 'system',
-          subtype: 'init',
-          cwd: process.cwd(),
-          session_id: sessionId,
-          tools: toolNames,
-          model: resolvedModel,
-          reasoning_effort: resolvedReasoningEffort,
-        };
-        safeStdoutWrite(`${JSON.stringify(systemInitEvent)}\n`);
-      }
+      // Hooks reload when their settings change mid-run; say so where the
+      // run reports.
+      const hookConfigWatch = watchHookConfigChanges(
+        getSettingsService(),
+        (notice) => {
+          if (isStreamJsonMode) {
+            writeExecEvent(buildHookSettingsChangedEvent(notice, sessionId));
+          } else {
+            writeStderr(chalk.yellow(notice));
+          }
+        }
+      );
 
       try {
+        // A new session or fork took the run's models at creation, which
+        // tells named models apart from saved defaults; a resumed one takes
+        // them as a mid-session change, once the run may start.
+        const refusal = await prepareExecRun(
+          sessionId,
+          effectiveSessionId && !options.fork ? execModelSelection : {}
+        );
+
+        // Emit system init event ONCE for stream-json mode
+        if (isStreamJsonMode) {
+          const tools = getRegisteredTools();
+          // One read names one selection: the active slot's model and the
+          // level it runs, or Auto Model itself until a route is primed.
+          const { modelId, used } =
+            getSessionService().getActiveResolvedReasoningEffort();
+          const systemInitEvent: ExecEvent = {
+            type: 'system',
+            subtype: ExecSystemEventSubtype.Init,
+            cwd: process.cwd(),
+            session_id: sessionId,
+            tools: tools.map((t) => t.llmId || t.id),
+            model: modelId,
+            reasoning_effort: used,
+          };
+          writeExecEvent(systemInitEvent);
+        }
+
         // Mission mode: upgrade session to orchestrator and configure Mission mode
-        if (options.mission) {
+        if (!refusal && options.mission) {
           const sessionService = getSessionService();
           await sessionService.upgradeToOrchestratorSession();
           sessionService.setInteractionMode(DroidInteractionMode.Mission);
@@ -1327,30 +1396,70 @@ export async function runExecAction({
         // total startup latency from the recorder's process-start anchor.
         markStartupReady({ emitTotalLatency: true });
 
-        // Mission mode: dedicated preamble + orchestrator prompt
         const baseSystemPrompt = options.mission
-          ? `${MISSION_EXEC_SYSTEM_PROMPT}\n\n${getOrchestratorSystemPrompt()}`
+          ? getMissionExecSystemPrompt()
           : getExecSystemPrompt();
 
         const systemPrompt = resolveSessionSystemPrompt(baseSystemPrompt);
 
         // Run the droid via TUI renderless exec
-        const result = await runRenderlessExec({
-          sessionId,
-          prompt: finalPrompt,
-          opts: {
-            ...(modelsAppliedAtCreation ? {} : execModelSelection),
-            useSpec: options.useSpec || Boolean(options.specModel),
-            autoLevel: options.auto,
-            autonomyMode: getExecAutonomyMode(options),
-          },
-          systemPromptOverride: systemPrompt,
-        });
+        const result =
+          refusal ??
+          (await runRenderlessExec({
+            sessionId,
+            prompt: finalPrompt,
+            submittedPrompt,
+            systemPromptOverride: systemPrompt,
+            callbacks: turnStop.callbacks,
+          }));
         const durationMs = Date.now() - startTime;
 
         // Treat runner-surfaced errors (auth, early-termination, fatal) as failures
         if (result.isError) {
-          throw new MetaError(result.finalText || 'Exec failed');
+          // A run a signal stopped did not fail: its exit code says so.
+          if (turnStop.interruption() !== undefined) return;
+          // The final text can be the assistant's reply or a hook's block or
+          // stop reason quoting the prompt, so it is shown to the user but
+          // kept out of the error that commandWrapper logs.
+          const reportedText = result.finalText || 'Exec failed';
+          const { hookReason } = result;
+          // Text output already showed a hook's block or stop reason as the
+          // owner's notice; the run then ends with the exit code alone. A
+          // notice the owner could not append was never shown, so the reason
+          // prints here.
+          const shownAsNotice =
+            hookReason?.noticeAppended &&
+            options.outputFormat === OutputFormat.Text;
+          if (!shownAsNotice) {
+            const authMessage = getAuthErrorMessage();
+            // The runner reports a rejected or missing Factory credential as login
+            // advice under errors:agent.authError; text and JSON print that advice
+            // without the label.
+            const isRunnerAuthMessage =
+              !hookReason &&
+              reportedText ===
+                getI18n().t('errors:agent.authError', {
+                  message: authMessage,
+                });
+            printErrorOutput(
+              options.outputFormat,
+              sessionId,
+              startTime,
+              reportedText,
+              isRunnerAuthMessage ? authMessage : reportedText
+            );
+          }
+          throw markErrorReported(
+            new MetaError(
+              !hookReason
+                ? 'Exec run ended with an error'
+                : result.completionReason ===
+                    AgentTurnCompletionReason.PromptRejected
+                  ? 'Prompt refused by a hook'
+                  : 'Run stopped by a hook',
+              { sessionId, reason: result.completionReason }
+            )
+          );
         }
         printSuccessOutput(result, durationMs, options.outputFormat);
         // Mark the successful-output boundary before commandWrapper begins
@@ -1358,18 +1467,30 @@ export async function runExecAction({
         // EPIPE in this gap after the complete result is already delivered.
         process.exitCode = 0;
       } catch (error) {
-        printErrorOutput(options.outputFormat, sessionId, startTime, error);
+        if (!isErrorReported(error)) {
+          printErrorOutput(
+            options.outputFormat,
+            sessionId,
+            startTime,
+            error,
+            getUserFacingError(error)
+          );
+        }
         // propagate failure so commandWrapper sets exit code
         throw markErrorReported(
           error instanceof Error ? error : new MetaError(String(error))
         );
       } finally {
-        // Clean up stream-json event subscriptions
+        hookConfigWatch.stop();
         unsubscribeStreamJson?.();
       }
     } catch (error) {
       // Re-throw so commandWrapper treats as failure
       throw error instanceof Error ? error : new MetaError(String(error));
+    } finally {
+      // The listeners are added before the session is set up, outside the
+      // inner try, so a setup that throws has to remove them here.
+      stopListening?.();
     }
   }, wrapperOptions); // end commandWrapper
 }

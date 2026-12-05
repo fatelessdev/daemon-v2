@@ -9,21 +9,20 @@ import {
 } from '@factory/droid-core/tools/types';
 import { logWarn } from '@factory/logging';
 import { ToolAbortError } from '@factory/logging/errors';
+import { CredentialAvailability } from '@factory/utils/api';
 import { normalizeConnectorSlug } from '@factory/utils/connectors';
 
-import { getConnectorBackendScope } from '@/api/config';
+import { getConnectorApiConfig, getConnectorBackendScope } from '@/api/config';
+import { getI18n } from '@/i18n';
 import { fetchConnectorTools } from '@/tools/executors/client/connectors/client';
 import {
-  callConnectorTool,
+  authenticateConnector,
+  connectorAttributionOptions,
   throwIfConnectorAbort,
 } from '@/tools/executors/client/connectors/connector-call';
-import { AUTHENTICATE_TOOL_PREFIX } from '@/tools/executors/client/connectors/constants';
+import { seedConnectorToolsCache } from '@/tools/executors/client/connectors/connector-tools-selection';
 import { ConnectorToolsResponseError } from '@/tools/executors/client/connectors/errors';
 import { formatConnectableAppsList } from '@/tools/executors/client/connectors/format';
-import {
-  invalidateConnectorToolsReminderCache,
-  seedConnectorToolsCache,
-} from '@/tools/executors/client/connectors/reminder';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -61,6 +60,23 @@ export class ConnectAppCliExecutor implements ClientToolExecutor<
     }
 
     const { app } = parameters;
+
+    // A dev connector key carries its own credential, and its config reports
+    // no availability.
+    if (
+      (await getConnectorApiConfig().getCredentialAvailability?.()) ===
+      CredentialAvailability.Absent
+    ) {
+      yield {
+        type: DraftToolFeedbackType.Result,
+        isError: true,
+        errorType: ToolExecutionErrorType.EnvironmentStateError,
+        llmError:
+          'ConnectApp lists and connects apps through the Factory API, which needs a Factory login or FACTORY_API_KEY, and this session has neither.',
+        userError: getI18n().t('common:connectApp.needsFactoryLogin'),
+      };
+      return;
+    }
 
     try {
       if (!app || app.trim().length === 0) {
@@ -109,27 +125,15 @@ export class ConnectAppCliExecutor implements ClientToolExecutor<
         yield {
           type: DraftToolFeedbackType.Result,
           isError: false,
-          value: formatConnectableAppsList(tools, authenticatedTools),
+          ...formatConnectableAppsList(tools, authenticatedTools),
         };
         return;
       }
 
-      const slug = normalizeConnectorSlug(app);
-      // callConnectorTool invalidates the cached connector tools on the
-      // auth-required outcome carrying the connect link, so the new app's
-      // tools surface on the next turn once the user connects.
-      const outcome = await callConnectorTool(
-        `${AUTHENTICATE_TOOL_PREFIX}${slug}`,
-        undefined,
-        { signal: dependencies.abortSignal }
-      );
-      // A successful (non-auth-required) authenticate call means the app is
-      // already connected — typically the retry right after the user completes
-      // the connect link. Invalidate so the next request build refetches and
-      // the new app's tools enter the unified catalog immediately.
-      if (!outcome.isError && !outcome.authRequired) {
-        invalidateConnectorToolsReminderCache(outcome.backend);
-      }
+      const outcome = await authenticateConnector(normalizeConnectorSlug(app), {
+        signal: dependencies.abortSignal,
+        ...connectorAttributionOptions(dependencies),
+      });
       yield outcome.isError
         ? {
             type: DraftToolFeedbackType.Result,

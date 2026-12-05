@@ -1,12 +1,15 @@
 import {
-  getDefaultEnvironment,
-  StdioClientTransport,
-  type StdioServerParameters,
-} from '@modelcontextprotocol/client/stdio';
+  ReadBuffer,
+  SdkError,
+  SdkErrorCode,
+  serializeMessage,
+} from '@modelcontextprotocol/client';
+import { getDefaultEnvironment } from '@modelcontextprotocol/client/stdio';
 
 import { MetaError } from '@factory/logging/errors';
-import { wrapWorkloadCommand } from '@factory/runtime/shell';
+import { findErrorCause, toError } from '@factory/utils/errors';
 
+import type { McpClient } from '@/mcp/clients/McpClient';
 import {
   classifyEraFailure,
   connectWithProtocolEra,
@@ -19,7 +22,9 @@ import {
   mcpProtocolProbeTimeoutMs,
   registerMcpLoggingHandler,
 } from '@/mcp/clients/shared';
+import { spawnStdioFamily } from '@/mcp/clients/stdioFamily';
 import {
+  MCP_SERVER_TEARDOWN_BOUND_MS,
   MCP_STDIO_SERVER_CONNECT_TIMEOUT_MS,
   McpEraPlans,
 } from '@/mcp/constants';
@@ -27,22 +32,26 @@ import {
   McpEraEvidence,
   McpEraNegotiation,
   McpProbeTransport,
-  McpStdioProcessRole,
+  McpStdioStartupFailureReason,
 } from '@/mcp/enums';
 import { ILogger } from '@/mcp/types';
 import type {
   McpEraConnection,
   McpEraPlan,
   McpProtocolEraContext,
-  McpStdioProcessHandle,
-  McpStdioProcessStartedCallback,
+  StdioFamily,
+  StdioFamilySpec,
 } from '@/mcp/types';
 import { mcpCommandBasename } from '@/mcp/utils';
+import { ProcessSource } from '@/services/enums';
+import { processTracker } from '@/services/ProcessTracker';
+import { readProcessStartToken } from '@/utils/processTable';
 
 import type {
-  Client,
   Implementation,
+  JSONRPCMessage,
   PriorDiscovery,
+  Transport,
 } from '@modelcontextprotocol/client';
 
 interface StdioServerArgs {
@@ -51,6 +60,8 @@ interface StdioServerArgs {
   args: string[];
   env?: Record<string, string>;
   cwd?: string;
+  /** Original configured command when `command` is a host launcher wrapper. */
+  targetCommand?: string;
   /** Stable transport fingerprint for telemetry (see mcpServerIdentity). */
   serverIdentity?: string;
   /**
@@ -59,108 +70,176 @@ interface StdioServerArgs {
    * runs before it and how a caller `deadline` replaces it.
    */
   connectTimeoutMs?: number;
-  onProcessStarted?: McpStdioProcessStartedCallback;
 }
 
 /**
- * Reports its child's PID as soon as it is spawned and runs the caller's
- * release before any close of a child that never finished connecting, since
- * the SDK closes a transport whose negotiation failed before rethrowing.
- * Being a subclass also makes the SDK probe on this connection itself
- * instead of on a sibling process it spawns out of sight.
+ * Speaks MCP over a stdio server family's stdin and stdout. Closing releases
+ * the family before anything is awaited, so a caller that stops waiting
+ * cannot leak it; the close then waits, bounded, for the root to exit so a
+ * replacement never overlaps it. Defining no `_dispose` keeps the SDK's era
+ * probe on this connection instead of a sibling process it spawns itself.
  */
-class ReportingStdioTransport extends StdioClientTransport {
-  private handle: McpStdioProcessHandle | undefined;
+export class McpStdioTransport implements Transport {
+  onclose?: Transport['onclose'];
+
+  onerror?: Transport['onerror'];
+
+  onmessage?: Transport['onmessage'];
+
+  /** With `pid`, makes the SDK classify this transport as stdio. */
+  readonly stderr = null;
+
+  // The 2025 client read messages of any size; the SDK's default cap would
+  // close the connection on a large tool result and restart the server.
+  private readonly buffer = new ReadBuffer({
+    maxBufferSize: Number.POSITIVE_INFINITY,
+  });
+
+  private family: StdioFamily | undefined;
+
+  /** Ends the family's memory attribution, recorded at spawn. */
+  private releaseOwnership: (() => void) | undefined;
+
+  /** Settles once the root exited and its stdout closed. */
+  private ended: Promise<void> | undefined;
 
   private closing: Promise<void> | undefined;
 
-  private spawned = false;
+  private closed = false;
 
   private exitedBeforeClose = false;
 
-  constructor(
-    parameters: StdioServerParameters,
-    private readonly onSpawned:
-      | ((pid: number) => McpStdioProcessHandle | void)
-      | undefined,
-    private readonly logger: ILogger | undefined,
-    private readonly serverName: string
-  ) {
-    // The 2025 client read messages of any size; the SDK's default cap would
-    // close the connection on a large tool result and restart the server.
-    super({ ...parameters, maxBufferSize: Number.POSITIVE_INFINITY });
+  private readonly spec: StdioFamilySpec;
+
+  constructor(spec: StdioFamilySpec) {
+    this.spec = spec;
   }
 
-  override async start(): Promise<void> {
-    const startup = super.start();
-    try {
-      if (this.pid !== null) {
-        this.spawned = true;
-        this.handle = this.onSpawned?.(this.pid) ?? undefined;
+  get pid(): number | null {
+    return this.family?.pid ?? null;
+  }
+
+  /** Whether the root exited on its own, before any close began. */
+  get exitedUnprompted(): boolean {
+    return this.exitedBeforeClose;
+  }
+
+  async start(): Promise<void> {
+    if (this.family) throw new MetaError('McpStdioTransport already started');
+    const family = spawnStdioFamily(this.spec);
+    this.family = family;
+    if (family.pid !== undefined) {
+      // Retained past release while the group has members, so descendants
+      // still dying after the root stay attributed to MCP.
+      this.releaseOwnership = processTracker.recordOwnership(
+        ProcessSource.Mcp,
+        family.pid,
+        {
+          startToken: readProcessStartToken(family.pid),
+          processGroup: true,
+          retainWhileGroupAlive: true,
+        }
+      );
+    }
+    family.stdin.on('error', (error) => this.onerror?.(error));
+    family.stdout.on('error', (error) => this.onerror?.(error));
+    family.stdout.on('data', (chunk: Buffer) => {
+      this.buffer.append(chunk);
+      this.readMessages();
+    });
+    const exited = family.exited.then(() => {
+      if (!this.closing) this.exitedBeforeClose = true;
+    });
+    const stdoutClosed = new Promise<void>((resolve) => {
+      family.stdout.once('close', resolve);
+    });
+    this.ended = Promise.all([exited, stdoutClosed]).then(() => this.finish());
+    await family.spawned;
+  }
+
+  send(message: JSONRPCMessage): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const stdin = this.family?.stdin;
+      if (!stdin || this.closing || this.exitedBeforeClose) {
+        reject(new SdkError(SdkErrorCode.NotConnected, 'Not connected'));
+        return;
       }
-    } finally {
-      await startup;
-    }
+      if (stdin.write(serializeMessage(message))) resolve();
+      else stdin.once('drain', resolve);
+    });
   }
 
-  /**
-   * Idempotent: the SDK, the connect timeout, and the client all close an
-   * abandoned connect, and each must await the same exit.
-   */
-  override close(): Promise<void> {
-    if (!this.closing) {
-      this.exitedBeforeClose = this.spawned && this.pid === null;
-      this.closing = this.releaseProcess().then(() => super.close());
-    }
+  /** Idempotent and never rejects. */
+  close(): Promise<void> {
+    this.closing ??= this.stop();
     return this.closing;
   }
 
-  /** Whether the child exited on its own, before any close began. */
-  get exitedUnprompted(): boolean {
-    return this.closing
-      ? this.exitedBeforeClose
-      : this.spawned && this.pid === null;
-  }
-
-  /** A connected child's close belongs to the caller, without a release. */
-  keepConnected(): void {
-    const keep = this.handle?.keep;
-    this.handle = undefined;
-    keep?.();
-  }
-
-  private async releaseProcess(): Promise<void> {
-    const release = this.handle?.release;
-    this.handle = undefined;
-    if (!release) return;
-    try {
-      await release();
-    } catch (error) {
-      this.logger?.warn('MCP stdio process release failed before close', {
-        name: this.serverName,
-        cause: error,
-      });
+  private async stop(): Promise<void> {
+    this.family?.release();
+    if (this.ended) {
+      let timer: NodeJS.Timeout | undefined;
+      await Promise.race([
+        this.ended,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, MCP_SERVER_TEARDOWN_BOUND_MS);
+          timer.unref();
+        }),
+      ]);
+      clearTimeout(timer);
     }
+    this.finish();
   }
 
-  /** Closes the client and the transport, releasing the child first. */
-  async teardown(client: Client): Promise<void> {
-    await Promise.allSettled([this.close(), client.close()]);
+  /**
+   * A process that left the family's group can still hold the server's
+   * stdio, so the streams are destroyed here rather than left to its exit.
+   */
+  private finish(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.family?.stdin.destroy();
+    this.family?.stdout.destroy();
+    this.buffer.clear();
+    this.releaseOwnership?.();
+    this.onclose?.();
+  }
+
+  private readMessages(): void {
+    for (;;) {
+      try {
+        const message = this.buffer.readMessage();
+        if (message === null) return;
+        this.onmessage?.(message);
+      } catch (error) {
+        this.onerror?.(toError(error));
+      }
+    }
   }
 }
 
-function reportAs(
-  onProcessStarted: McpStdioProcessStartedCallback | undefined,
-  role: McpStdioProcessRole
-) {
-  return onProcessStarted && ((pid: number) => onProcessStarted(pid, role));
+/**
+ * Returns the allowlisted stdio startup failure reason when an error (or a
+ * cause in its chain) carries verified startup-boundary classification.
+ */
+export function getMcpStdioStartupFailureReason(
+  error: unknown
+): McpStdioStartupFailureReason | undefined {
+  const match = findErrorCause(
+    error,
+    (cause) =>
+      cause instanceof MetaError &&
+      cause.metadata?.reason === McpStdioStartupFailureReason.MissingExecutable
+  );
+  return match !== undefined
+    ? McpStdioStartupFailureReason.MissingExecutable
+    : undefined;
 }
 
 interface StdioSession {
-  client: Client;
-  transport: ReportingStdioTransport;
+  client: McpClient;
+  transport: McpStdioTransport;
 }
-
 /**
  * Settles a stdio server's era on a child of its own, with a production
  * client pinned to the 2026-07-28 revision. A server that negotiates it is
@@ -178,7 +257,7 @@ async function probeStdioEra({
   probeTimeoutMs,
   signal,
 }: {
-  spawnTransport: (role: McpStdioProcessRole) => ReportingStdioTransport;
+  spawnTransport: () => McpStdioTransport;
   serverName: string;
   clientInfo?: Implementation;
   probeTimeoutMs: number;
@@ -187,7 +266,7 @@ async function probeStdioEra({
   | { session: StdioSession; conclusive?: undefined }
   | { session?: undefined; conclusive: boolean }
 > {
-  const transport = spawnTransport(McpStdioProcessRole.Probe);
+  const transport = spawnTransport();
   const startedAt = performance.now();
   const client = createMcpClient({
     clientInfo,
@@ -207,7 +286,7 @@ async function probeStdioEra({
     adopted = true;
     return { session: { client, transport } };
   } catch (error) {
-    // Measured before teardown, which waits for the child to exit.
+    // Measured before the close, which waits for the child to exit.
     const timedOut =
       isMcpServerConnectTimeoutError(error) ||
       performance.now() - startedAt >= probeTimeoutMs;
@@ -224,7 +303,7 @@ async function probeStdioEra({
     }
     throw error;
   } finally {
-    if (!adopted) await transport.teardown(client);
+    if (!adopted) await transport.close();
   }
 }
 
@@ -242,42 +321,35 @@ async function connectStdioClient({
   plan: McpEraPlan;
   budget: McpConnectBudget;
   signal?: AbortSignal;
-}): Promise<McpEraConnection & { transport: StdioClientTransport }> {
+}): Promise<
+  McpEraConnection & { client: McpClient; transport: McpStdioTransport }
+> {
   const {
     name: serverName,
     command,
     args,
     env,
     cwd,
+    targetCommand,
     serverIdentity,
-    onProcessStarted,
   } = serverArgs;
   // Absolute command paths embed usernames/home dirs; telemetry gets the
   // executable basename only.
-  const commandBasename = mcpCommandBasename(command);
+  const commandBasename = mcpCommandBasename(targetCommand ?? command);
   try {
     signal?.throwIfAborted();
-    const parameters: StdioServerParameters = {
-      ...wrapWorkloadCommand(command, args, {
-        cwd,
-        // The SDK spawns with this environment, so the executable preflight
-        // searches the PATH the child gets.
-        env: { ...getDefaultEnvironment(), ...env },
-      }),
-      env,
+    const spec: StdioFamilySpec = {
+      command,
+      args,
+      env: { ...getDefaultEnvironment(), ...env },
       ...(cwd ? { cwd } : {}),
-      stderr: 'ignore', // Direct output from the MCP servers isn't very useful/actionable currently.
+      ...(targetCommand ? { targetCommand } : {}),
     };
 
     // The handlers go on before the client connects, which chains them; a
     // probe child may become the session.
-    const spawnTransport = (role: McpStdioProcessRole) => {
-      const transport = new ReportingStdioTransport(
-        parameters,
-        reportAs(onProcessStarted, role),
-        logger,
-        serverName
-      );
+    const spawnTransport = () => {
+      const transport = new McpStdioTransport(spec);
 
       transport.onerror = (error: Error) => {
         logger?.warn(`Error in MCP server`, {
@@ -327,7 +399,7 @@ async function connectStdioClient({
     if (!session) {
       signal?.throwIfAborted();
       const timeoutMs = budget.claimRemainingMs();
-      const transport = spawnTransport(McpStdioProcessRole.Session);
+      const transport = spawnTransport();
       // The session probes only when pinned (a rescue, in place on a child
       // that may still be starting), so its probe gets the whole remaining
       // budget.
@@ -350,12 +422,11 @@ async function connectStdioClient({
         });
       } catch (error) {
         // Wait for the child to exit, so a retry never overlaps it.
-        await transport.teardown(client);
+        await transport.close();
         throw error;
       }
       session = { client, transport };
     }
-    session.transport.keepConnected();
 
     registerMcpLoggingHandler(session.client, logger, serverName);
 
@@ -400,10 +471,7 @@ export async function initializeStdioClient({
    * the connect timeout.
    */
   deadline?: number;
-}): Promise<{
-  client: Client;
-  transport: StdioClientTransport;
-}> {
+}): Promise<StdioSession> {
   const timeoutMs =
     serverArgs.connectTimeoutMs ?? MCP_STDIO_SERVER_CONNECT_TIMEOUT_MS;
   // One budget after the probe's grace: session, and any retry or rescue,

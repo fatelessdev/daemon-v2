@@ -1,7 +1,12 @@
 import fs from 'fs';
 import path from 'path';
 
-import { searchSessionsCliTool } from '@factory/droid-core/tools/definitions/cli';
+import { requestAttentionTool } from '@factory/droid-core/tools/definitions';
+import {
+  isDroidCommandTool,
+  readSessionCliTool,
+  searchSessionsCliTool,
+} from '@factory/droid-core/tools/definitions/cli';
 import { SandboxSideEffect } from '@factory/droid-core/tools/enums';
 import {
   type FactoryTool,
@@ -14,21 +19,36 @@ import {
   SandboxViolationType,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
+  DROID_TOOL_NAMES,
   TOOL_LLM_ID_ARCHIVE_AGENT,
-  TOOL_LLM_ID_CREATE_LISTENER,
+  TOOL_LLM_ID_CREATE_TASK,
+  TOOL_LLM_ID_DELETE_TASK,
+  TOOL_LLM_ID_LIST_TASKS,
+  TOOL_LLM_ID_READ_TASK,
+  TOOL_LLM_ID_START_SESSION,
+  TOOL_LLM_ID_START_WORKSTREAM,
+  TOOL_LLM_ID_UPDATE_TASK,
   TOOL_LLM_ID_INTERRUPT_AGENT,
   TOOL_LLM_ID_LIST_AGENTS,
   TOOL_LLM_ID_RENAME_AGENT,
+  TOOL_LLM_ID_REQUEST_ATTENTION,
   TOOL_LLM_ID_SEND_MESSAGE,
+  TOOL_LLM_ID_SET_PR_AUTOFIX,
+  TOOL_LLM_ID_SET_WORKSTREAM_PR_AUTOFIX,
   TOOL_LLM_ID_SPAWN_AGENT,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { expandTilde } from '@factory/runtime/shell/path-expansion';
 
 import { normalizeMacScreenshotPath } from '@/agent/file-edit/utils';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { SESSION_HISTORY_NETWORK_SCOPE_URL } from '@/sandbox/constants';
 import { checkSessionSearchSandboxPolicy } from '@/sandbox/sessionSearchPolicy';
 import type { SandboxViolation } from '@/sandbox/types';
 import { getSandboxService } from '@/services/SandboxService';
+import {
+  connectorFilePathValues,
+  connectorToolFileArguments,
+} from '@/tools/executors/client/connectors/file-arguments';
 
 type SandboxPreCheckContext = {
   cwd?: string;
@@ -658,6 +678,36 @@ function checkExternalServiceTool(
   return policyViolation ? [policyViolation] : [];
 }
 
+// A connector call is an external-service dispatch, plus a read of every
+// local file it names in a file path argument; the client sends those bytes.
+function checkConnectorTool(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  tool: McpToolPreCheckDefinition | undefined,
+  context: SandboxPreCheckContext | undefined,
+  sandbox: ReturnType<typeof getSandboxService>
+): SandboxViolation[] {
+  const fileArguments = connectorToolFileArguments(tool);
+  if (fileArguments.length === 0) {
+    return checkExternalServiceTool(toolName, tool);
+  }
+  const policyViolation = validateDeclaredSideEffectsAreHandled(
+    toolName,
+    tool,
+    [SandboxSideEffect.ExternalService, SandboxSideEffect.FilesystemRead]
+  );
+  if (policyViolation) return [policyViolation];
+  return connectorFilePathValues(toolInput, fileArguments).flatMap(
+    (filePath) => {
+      const violation = sandbox.checkFileAccess(
+        resolveFilesystemTarget(filePath, context),
+        SandboxOperationType.Read
+      );
+      return violation ? [violation] : [];
+    }
+  );
+}
+
 function validateDefaultToolPolicy(
   toolName: string,
   tool?: Pick<FactoryTool, 'id' | 'sideEffects'>
@@ -701,7 +751,19 @@ export function checkSandboxViolationsForTool(
   }
 
   if (isConnectorToolDefinition(tool)) {
-    return checkExternalServiceTool(toolName, tool);
+    return checkConnectorTool(toolName, toolInput, tool, context, sandbox);
+  }
+
+  // A droid command reaches the outside only through what it declares: a
+  // service call, or a write whose path it computes and gates itself through
+  // context.requestPermission, so prompting here would prompt twice.
+  if (isDroidCommandTool(tool)) {
+    const policyViolation = validateDeclaredSideEffectsAreHandled(
+      toolName,
+      tool,
+      [SandboxSideEffect.ExternalService, SandboxSideEffect.FilesystemWrite]
+    );
+    return policyViolation ? [policyViolation] : [];
   }
 
   switch (toolKey) {
@@ -978,13 +1040,12 @@ export function checkSandboxViolationsForTool(
     case 'SlackCreateOrUpdateCodeChannel':
     case 'slack_create_or_update_code_channel':
     case 'SlackArchiveCodeChannel':
-    case 'slack_archive_code_channel':
-    case 'PickSlackChannels':
-    case 'slack-channels-pick-cli': {
+    case 'slack_archive_code_channel': {
       return checkExternalServiceTool(toolName, tool);
     }
 
-    // Mission tools only talk to the Factory backend about other sessions.
+    // Mission tools only talk to the Factory backend about other sessions
+    // and the workstream's pull requests.
     case TOOL_LLM_ID_SPAWN_AGENT:
     case 'spawn-agent':
     case TOOL_LLM_ID_LIST_AGENTS:
@@ -997,8 +1058,36 @@ export function checkSandboxViolationsForTool(
     case 'rename-agent':
     case TOOL_LLM_ID_ARCHIVE_AGENT:
     case 'archive-agent':
-    case TOOL_LLM_ID_CREATE_LISTENER:
-    case 'create-listener': {
+    case TOOL_LLM_ID_SET_PR_AUTOFIX:
+    case 'set-pr-autofix':
+    case TOOL_LLM_ID_SET_WORKSTREAM_PR_AUTOFIX:
+    case 'set-workstream-pr-autofix':
+    case TOOL_LLM_ID_CREATE_TASK:
+    case 'create-task':
+    case TOOL_LLM_ID_READ_TASK:
+    case 'read-task':
+    case TOOL_LLM_ID_LIST_TASKS:
+    case 'list-tasks':
+    case TOOL_LLM_ID_UPDATE_TASK:
+    case 'update-task':
+    case TOOL_LLM_ID_DELETE_TASK:
+    case 'delete-task':
+    case DROID_TOOL_NAMES.ListSessions:
+    case 'list-sessions':
+    case DROID_TOOL_NAMES.ViewSession:
+    case 'view-session':
+    case TOOL_LLM_ID_START_SESSION:
+    case 'start-session':
+    case TOOL_LLM_ID_START_WORKSTREAM:
+    case 'start-workstream':
+    case DROID_TOOL_NAMES.MessageSession:
+    case 'message-session':
+    case DROID_TOOL_NAMES.AnswerPrompt:
+    case 'answer-prompt':
+    case DROID_TOOL_NAMES.Watch:
+    case 'watch':
+    case DROID_TOOL_NAMES.Unwatch:
+    case 'unwatch': {
       return checkExternalServiceTool(toolName, tool);
     }
 
@@ -1015,7 +1104,13 @@ export function checkSandboxViolationsForTool(
     case 'DeleteAutomation':
     case 'automation-delete-cli':
     case 'RunAutomation':
-    case 'automation-run-cli': {
+    case 'automation-run-cli':
+    case 'ReadAutomationFiles':
+    case 'automation-files-read-cli':
+    case 'EditAutomationFiles':
+    case 'automation-files-edit-cli':
+    case 'SetAutomationRunOutcome':
+    case 'automation-run-outcome-set-cli': {
       return checkExternalServiceTool(toolName, tool);
     }
 
@@ -1127,6 +1222,21 @@ export function checkSandboxViolationsForTool(
       );
     }
 
+    case readSessionCliTool.llmId:
+    case readSessionCliTool.id: {
+      // Reads only the backend's synced copy, never the local session store,
+      // so filesystem read-denies on that store do not apply here. The
+      // network check shares session search's mediated scope.
+      const policyViolation = validateDeclaredSideEffectsAreHandled(
+        toolName,
+        tool,
+        [SandboxSideEffect.Network]
+      );
+      if (policyViolation) return [policyViolation];
+      const v = sandbox.checkNetworkAccess(SESSION_HISTORY_NETWORK_SCOPE_URL);
+      return v ? [v] : [];
+    }
+
     case 'TaskOutput':
     case 'task-output-cli':
     case 'UpgradeSessionModel':
@@ -1178,36 +1288,25 @@ export function checkSandboxViolationsForTool(
       return policyViolation ? [policyViolation] : [];
     }
 
+    case TOOL_LLM_ID_REQUEST_ATTENTION:
+    case requestAttentionTool.id: {
+      // A Prem folder is read through the Factory backend. A local folder's
+      // file path is known only once the executor resolves the folder, so the
+      // executor checks that read (enforceSandboxFileAccess).
+      const policyViolation = validateDeclaredSideEffectsAreHandled(
+        toolName,
+        tool,
+        [SandboxSideEffect.ExternalService, SandboxSideEffect.FilesystemRead]
+      );
+      return policyViolation ? [policyViolation] : [];
+    }
+
     case 'DismissHandoffItems':
     case 'dismiss-handoff-items': {
       const policyViolation = validateDeclaredSideEffectsAreHandled(
         toolName,
         tool,
         [SandboxSideEffect.FilesystemWrite, SandboxSideEffect.FilesystemRead]
-      );
-      return policyViolation ? [policyViolation] : [];
-    }
-
-    case 'render_agent_effectiveness_report': {
-      // Metadata-only: the report path is computed inside the executor, which
-      // owns the single sandbox prompt via enforceSandboxFileAccess. Prompting
-      // here too would double-prompt before the report is written.
-      const policyViolation = validateDeclaredSideEffectsAreHandled(
-        toolName,
-        tool,
-        [SandboxSideEffect.FilesystemWrite]
-      );
-      return policyViolation ? [policyViolation] : [];
-    }
-
-    case 'store_agent_readiness_report': {
-      // Metadata-only: the executor owns the file prompt for its computed
-      // repository-local fallback path. The connected path may call the
-      // Factory API before falling back locally.
-      const policyViolation = validateDeclaredSideEffectsAreHandled(
-        toolName,
-        tool,
-        [SandboxSideEffect.ExternalService, SandboxSideEffect.FilesystemWrite]
       );
       return policyViolation ? [policyViolation] : [];
     }

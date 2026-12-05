@@ -6,13 +6,26 @@ import {
   CLOUD_SYNC_BATCH_MAX_MESSAGES,
   CLOUD_SYNC_BATCH_MAX_MESSAGES_PER_OPERATION,
   CLOUD_SYNC_BATCH_MAX_OPERATIONS,
+  CLOUD_SYNC_MESSAGE_MAX_BYTES,
   CloudSyncBatchErrorCode,
   CloudSyncBatchOperationSchema,
   CloudSyncBatchOperationStatus,
   CloudSyncBatchOperationType,
   CloudSyncBatchResponseSchema,
+  CloudSyncLaneWriteResponseSchema,
 } from '@factory/common/api/prem';
+import { SESSION_VERSION_RESULT_HEADER } from '@factory/common/api/sessions';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import {
+  DroidExecutionStatus,
+  MissionV2SessionKind,
+} from '@factory/common/session';
+import { replaceImagesInMessage } from '@factory/droid-core/llms/client/image-limits';
+import { stripChatCompletionReasoningDetails } from '@factory/droid-core/llms/client/openai-reasoning';
+import {
+  MessageContentBlockType,
+  withMessageSenderHeaderInContent,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logInfo, logWarn, logWarnOnce } from '@factory/logging';
 import { FetchError, HttpStatusCode, MetaError } from '@factory/logging/errors';
 import { getFactoryHome } from '@factory/runtime/cli';
@@ -21,15 +34,19 @@ import {
   findSessionFilePath,
   readValidatedSessionOrganizationId,
 } from '@factory/runtime/session-paths';
+import { CredentialAvailability } from '@factory/utils/api';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever, getErrorKind } from '@factory/utils/errors';
+import { canonicalJsonStringify, isRecord } from '@factory/utils/json';
 import { promisePool } from '@factory/utils/promise';
+import { toPullRequestLinkArtifacts } from '@factory/utils/sessionArtifacts';
 
 import {
   BackendClient,
   compareRequestIdentity,
   readRequestIdentity,
 } from '@/api/BackendClient';
+import { getFactoryApiConfig } from '@/api/config';
 import type { RequestIdentity } from '@/api/types';
 import { getRuntimeAuthConfig } from '@/environment';
 import { runOutsideAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
@@ -56,6 +73,7 @@ import {
   SESSION_CREATE_FAILED_RETRY_MS,
   SESSION_CREATE_MAX_ATTEMPTS,
   SESSION_CREATE_RETRY_BASE_DELAY_MS,
+  SESSION_MISSING_RETRY_MAX_MS,
 } from '@/services/cloud-sync/constants';
 import { LegacyRouteErrorBodySchema } from '@/services/cloud-sync/schemas';
 import type {
@@ -66,16 +84,49 @@ import type {
   CloudSyncLaneType,
   CloudSyncWaiter,
 } from '@/services/cloud-sync/types';
-import { CloudSyncOperation } from '@/services/enums';
-import type { CloudSyncRequest } from '@/services/exitCourier/types';
+import { CloudSyncOperation, CloudSyncRefusal } from '@/services/enums';
+import type {
+  CloudSyncRequest,
+  KnownLaneValue,
+} from '@/services/exitCourier/types';
 import { OrganizationSwitchedError } from '@/utils/errors';
 
 import type {
   CloudSyncBatchOperation,
   CloudSyncBatchOperationResult,
+  CloudSyncCreateMessageRequest,
+  CloudSyncCreateSessionRequest,
+  CloudSyncLaneWriteResponse,
   CloudSyncSessionMetadata,
+  CloudSyncSuperseded,
+  CloudSyncUpdateArtifactsRequest,
+  CloudSyncUpdateDroidStatusRequest,
+  CloudSyncUpdateMissionRequest,
+  CloudSyncUpdateSettingsRequest,
+  CloudSyncUpdateTitleRequest,
   CloudSyncV2Message,
 } from '@factory/common/api/prem';
+import type {
+  TextBlock,
+  ToolResultBlock,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
+
+/** A message body the cloud write routes accept. */
+type CloudSyncMessageWrite = CloudSyncCreateMessageRequest['message'];
+
+/** Body of the single-operation route a lane write replaces. */
+type CloudSyncLaneRequest =
+  | CloudSyncUpdateSettingsRequest
+  | CloudSyncUpdateTitleRequest
+  | CloudSyncUpdateDroidStatusRequest
+  | CloudSyncUpdateArtifactsRequest
+  | CloudSyncUpdateMissionRequest;
+
+/** Body of a single-operation route, sent live or spooled for a courier. */
+type CloudSyncRequestBody =
+  | CloudSyncCreateSessionRequest
+  | CloudSyncCreateMessageRequest
+  | CloudSyncLaneRequest;
 
 interface EnqueueOptions {
   /** Live upload consent; the write is dropped instead of sent once revoked. */
@@ -98,6 +149,16 @@ interface EnqueueOptions {
    * the one signed in now.
    */
   organizationId?: string | null;
+  /** The lane's confirmed value in the process that handed off a state write. */
+  confirmed?: KnownLaneValue;
+  /** The lane's unanswered values in the process that handed off a state write. */
+  unanswered?: KnownLaneValue[];
+  /**
+   * Sends the write after the expedited delay: the user just made it and may
+   * exit before a coalesced flush, or its caller already coalesced it and
+   * waits on it.
+   */
+  expedite?: boolean;
 }
 
 interface QueuedEntry {
@@ -118,10 +179,12 @@ interface QueuedCreate extends QueuedEntry {
 
 interface QueuedLane extends QueuedEntry {
   operation: CloudSyncLaneOperation;
+  /** What became of a handed-off write a refusal found still its process's. */
+  refusal?: CloudSyncRefusal;
 }
 
 interface QueuedMessage extends QueuedEntry {
-  message: CloudSyncV2Message;
+  message: CloudSyncMessageWrite;
   bytes: number;
   /** Enqueue order, which requeued messages are restored to. */
   seq: number;
@@ -132,6 +195,25 @@ interface QueuedMessage extends QueuedEntry {
    * rejected append is split to isolate the message that caused it.
    */
   operationLimit?: number;
+}
+
+/**
+ * What a status, title or settings lane holds as this process last learned
+ * it from an answer to its own write there (a create writes all three): the
+ * value the write left once applied (see laneValueAfter), its fields this
+ * process cannot know left unknown, or the value a refusal found, at the
+ * session version the answer reported. `version` is 0 until then, and
+ * follows each own write that found the session at it, so an own write that
+ * found the session at `version` applied over `value` (see learnWrite).
+ * `unanswered` holds the values this process's writes whose answers were
+ * lost since that answer would have left in the lane: each may have landed,
+ * so a refusal holding one found this process's own write. A write that was
+ * answered, whatever the answer, adds none.
+ */
+interface LaneKnowledge {
+  value?: KnownLaneValue;
+  version: number;
+  unanswered: KnownLaneValue[];
 }
 
 interface SessionState {
@@ -148,10 +230,22 @@ interface SessionState {
   identity: Promise<RequestIdentity | undefined>;
   /** The organization of `identity` once read, with its account if known. */
   resolvedOrganization?: { id: string | null | undefined; userId?: string };
-  /** Latest create payload, kept to recreate a session the backend lost. */
+  /**
+   * Latest create payload, kept to send again for a session the backend has
+   * not acknowledged, or to replace its sync-off record. Absent once the
+   * batch route's schema has refused it.
+   */
   createOperation?: CloudSyncCreateOperation;
   /** Consent the latest create was queued with; a recreate carries it too. */
   createConsent?: CloudSyncConsent;
+  /**
+   * The backend has held the session: a write other than a registration
+   * landed, or it answered the create as a conflict. From then on a write
+   * that finds the session missing recreates it only over its sync-off
+   * record; any other absence means the session was deleted. Nothing sets
+   * this back.
+   */
+  acknowledged?: boolean;
   /** Create held for a session registered while cloud sync was off. */
   heldCreate?: () => CloudSyncCreateOperation;
   /** Whether a service in this process still hosts the held create's session. */
@@ -171,20 +265,36 @@ interface SessionState {
   /**
    * Completion time of the last create that failed outright (or of a
    * missing-session result with nothing to recreate from). Inside the window
-   * the session's writes are retained, not sent; see
-   * SESSION_CREATE_FAILED_RETRY_MS.
+   * the session's writes are retained, not sent; see failedCreateWindowMs.
    */
   createFailedAtMs?: number;
+  /**
+   * Consecutive missing-session results with nothing to recreate from. Each
+   * doubles the failed-create window; reset to 0 once the session proves
+   * reachable, is created explicitly, or starts a self-heal.
+   */
+  missingResults: number;
   droppedMessages: number;
   warnedForbidden: boolean;
   /** Holds writes an exiting process handed off; see EnqueueOptions. */
   handedOff: boolean;
   /** The backend refused the session's content because its org disables session sync. */
   contentSyncForbidden: boolean;
-  lastSyncedTitle?: string;
-  lastSyncedSettings?: string;
   lastSyncedMissionMetadata?: string;
   lastSyncedArtifacts?: string;
+  lastSyncedMessageReactions?: string;
+  lastSyncedPullRequestLinks?: string;
+  knownLanes: Record<KnownLaneValue['type'], LaneKnowledge>;
+  /**
+   * The newest session version an answer to this process's writes reported;
+   * 0, the version of a session not created yet, until one does. A status,
+   * title or settings write is made against it as it stands when the write
+   * is queued, and is moved on only by an own write that found the session
+   * there (see followOwnWrites), so it lands only if no other writer moved
+   * the session after its process last heard from it. A live process sends
+   * it unfenced; only a hand-off sends the fence.
+   */
+  version: number;
 }
 
 type InFlightOperation =
@@ -204,7 +314,7 @@ type InFlightOperation =
       kind: 'lane';
       session: SessionState;
       entry: QueuedLane;
-      body: CloudSyncBatchOperation;
+      opId: string;
     };
 
 /** An unacknowledged write in the form an exit spool holds. */
@@ -214,6 +324,8 @@ interface PendingWrite {
   seq?: number;
   /** Its session's organization once read. */
   organization?: { id: string | null | undefined };
+  /** Whether an exiting process handed its session's writes to this one. */
+  handedOff: boolean;
 }
 
 /** A state lane's value with the consent that authorizes sending it. */
@@ -273,9 +385,20 @@ type RequestOutcome =
       status: CloudSyncBatchOperationStatus;
       statusCode?: number;
       errorCode?: string;
+      /** The session's `updated_at` as the operation found it. */
+      previousUpdatedAtMs?: number;
+      /** The session's `updated_at` after the operation. */
+      updatedAtMs?: number;
+      /** What a superseded state write found. */
+      superseded?: CloudSyncSuperseded;
     }
   /** The whole request failed transiently; the operation is sent again. */
-  | { kind: 'requeue'; statusCode?: number }
+  | {
+      kind: 'requeue';
+      statusCode?: number;
+      /** The request went out and may have landed: see mayFollowCommit. */
+      lost?: boolean;
+    }
   /** The whole request was rejected for its credentials. */
   | { kind: 'unauthorized' }
   /**
@@ -283,6 +406,8 @@ type RequestOutcome =
    * in, before the write was sent; it is dropped unsent.
    */
   | { kind: 'revoked' };
+
+type ResultOutcome = Extract<RequestOutcome, { kind: 'result' }>;
 
 type OperationOutcome =
   | RequestOutcome
@@ -299,58 +424,185 @@ const ERROR_OUTCOME: RequestOutcome = {
 
 const REVOKED_OUTCOME: RequestOutcome = { kind: 'revoked' };
 
+/** The lanes a session's version fences. */
+const FENCED_LANE_ORDER: readonly KnownLaneValue['type'][] = [
+  CloudSyncBatchOperationType.UpdateSettings,
+  CloudSyncBatchOperationType.UpdateTitle,
+  CloudSyncBatchOperationType.UpdateDroidStatus,
+];
+
 /**
  * State lanes are sent after create and messages, in this order. A metadata
  * registration goes first so a sync-off session exists before its status.
  */
 const LANE_ORDER: readonly CloudSyncLaneType[] = [
   CloudSyncBatchOperationType.RegisterMetadata,
-  CloudSyncBatchOperationType.UpdateSettings,
-  CloudSyncBatchOperationType.UpdateTitle,
-  CloudSyncBatchOperationType.UpdateDroidStatus,
+  ...FENCED_LANE_ORDER,
   CloudSyncBatchOperationType.UpdateArtifacts,
+  CloudSyncBatchOperationType.UpdateMessageReactions,
+  CloudSyncBatchOperationType.UpdatePullRequestLinks,
   CloudSyncBatchOperationType.UpdateMissionMetadata,
 ];
 
-/** Metadata registration exists only as a batch operation. */
-const LANE_ROUTES: Record<
-  Exclude<CloudSyncLaneType, CloudSyncBatchOperationType.RegisterMetadata>,
-  BackendRoute
-> = {
+/**
+ * Lanes that exist only as batch operations: no single-operation route takes
+ * them, so a backend without them in its batch drops them, and an exit spool
+ * cannot hold them.
+ */
+type BatchOnlyLaneType =
+  | CloudSyncBatchOperationType.RegisterMetadata
+  | CloudSyncBatchOperationType.UpdateMessageReactions;
+
+type RoutedLaneType = Exclude<CloudSyncLaneType, BatchOnlyLaneType>;
+
+type RoutedLaneOperation = Exclude<
+  CloudSyncLaneOperation,
+  { type: BatchOnlyLaneType }
+>;
+
+const LANE_ROUTES: Record<RoutedLaneType, BackendRoute> = {
   [CloudSyncBatchOperationType.UpdateSettings]: BackendRoute.UpdateSettings,
   [CloudSyncBatchOperationType.UpdateTitle]: BackendRoute.UpdateTitle,
   [CloudSyncBatchOperationType.UpdateDroidStatus]:
     BackendRoute.UpdateDroidStatus,
   [CloudSyncBatchOperationType.UpdateArtifacts]: BackendRoute.UpdateArtifacts,
+  [CloudSyncBatchOperationType.UpdatePullRequestLinks]:
+    BackendRoute.UpdatePullRequestLinks,
   [CloudSyncBatchOperationType.UpdateMissionMetadata]:
     BackendRoute.UpdateMissionMetadata,
 };
 
+function isRoutedLaneType(type: CloudSyncLaneType): type is RoutedLaneType {
+  return Object.hasOwn(LANE_ROUTES, type);
+}
+
+function isRoutedLaneOperation(
+  operation: CloudSyncLaneOperation
+): operation is RoutedLaneOperation {
+  return isRoutedLaneType(operation.type);
+}
+
 /** How a lane's write is named in an exit spool. */
-const LANE_OPERATIONS: Record<
-  Exclude<CloudSyncLaneType, CloudSyncBatchOperationType.RegisterMetadata>,
-  CloudSyncOperation
-> = {
+const LANE_OPERATIONS: Record<RoutedLaneType, CloudSyncOperation> = {
   [CloudSyncBatchOperationType.UpdateSettings]: CloudSyncOperation.Settings,
   [CloudSyncBatchOperationType.UpdateTitle]: CloudSyncOperation.Title,
   [CloudSyncBatchOperationType.UpdateDroidStatus]:
     CloudSyncOperation.DroidStatus,
   [CloudSyncBatchOperationType.UpdateArtifacts]: CloudSyncOperation.Artifacts,
+  [CloudSyncBatchOperationType.UpdatePullRequestLinks]:
+    CloudSyncOperation.PullRequestLinks,
   [CloudSyncBatchOperationType.UpdateMissionMetadata]:
     CloudSyncOperation.MissionMetadata,
 };
-
-const EXPEDITED_LANES = new Set<CloudSyncLaneType>([
-  CloudSyncBatchOperationType.UpdateDroidStatus,
-  // Callers coalesce mission snapshots themselves and wait on the upload.
-  CloudSyncBatchOperationType.UpdateMissionMetadata,
-]);
 
 /** JSON framing of an appendMessages operation around its messages. */
 const MESSAGE_OPERATION_OVERHEAD_BYTES = 256;
 
 function byteLength(value: string): number {
   return Buffer.byteLength(value, 'utf8');
+}
+
+const IMAGE_NOT_SYNCED_TEXT =
+  '[Image not synced because the message is too large]';
+const MESSAGE_TOO_LARGE_TO_SYNC_TEXT = '[Message too large to sync]';
+
+/**
+ * The cloud never stores the `unknown` doc variant, so a thread whose doc this
+ * client could not read is left off the synced copy.
+ */
+function toCloudSyncMessageWrite(
+  message: CloudSyncV2Message
+): CloudSyncMessageWrite {
+  const { docCommentThread, ...rest } = message;
+  if (!docCommentThread) return rest;
+  const { doc } = docCommentThread;
+  return doc.kind === 'unknown'
+    ? rest
+    : { ...rest, docCommentThread: { ...docCommentThread, doc } };
+}
+
+/**
+ * The stub keeps the message's identity and a note. Web and desktop show a
+ * tool result only by attaching it to its call through `toolUseId`, so a
+ * result keeps that envelope with the note as its content.
+ */
+function toTooLargeToSyncStub(
+  message: CloudSyncMessageWrite
+): CloudSyncMessageWrite {
+  const note: TextBlock = {
+    type: MessageContentBlockType.Text,
+    text: MESSAGE_TOO_LARGE_TO_SYNC_TEXT,
+  };
+  const toolResults = message.content.flatMap((block): ToolResultBlock[] =>
+    block.type === MessageContentBlockType.ToolResult
+      ? [
+          {
+            type: MessageContentBlockType.ToolResult,
+            toolUseId: block.toolUseId,
+            ...(block.isError !== undefined && { isError: block.isError }),
+            content: [note],
+          },
+        ]
+      : []
+  );
+  return { ...message, content: toolResults.length > 0 ? toolResults : [note] };
+}
+
+/**
+ * The cloud rejects a message over the limit with 413 and the whole message
+ * goes missing from web and desktop. Replay-only reasoning details go first,
+ * since nothing shows them, then inline images, which usually push it over;
+ * only when the rest is still too large does the synced copy become a stub.
+ * The local transcript is never changed.
+ */
+function fitMessageToSyncLimit(message: CloudSyncMessageWrite): {
+  message: CloudSyncMessageWrite;
+  bytes: number;
+} {
+  const bytes = byteLength(JSON.stringify(message));
+  if (bytes <= CLOUD_SYNC_MESSAGE_MAX_BYTES) return { message, bytes };
+
+  const content = stripChatCompletionReasoningDetails(message.content);
+  const withoutReplayDetails = { ...message, content };
+  if (content !== message.content) {
+    const withoutReplayDetailsBytes = byteLength(
+      JSON.stringify(withoutReplayDetails)
+    );
+    if (withoutReplayDetailsBytes <= CLOUD_SYNC_MESSAGE_MAX_BYTES) {
+      return {
+        message: withoutReplayDetails,
+        bytes: withoutReplayDetailsBytes,
+      };
+    }
+  }
+
+  const withoutImages = replaceImagesInMessage(
+    withoutReplayDetails,
+    IMAGE_NOT_SYNCED_TEXT
+  ).message;
+  const withoutImagesBytes = byteLength(JSON.stringify(withoutImages));
+  if (withoutImagesBytes <= CLOUD_SYNC_MESSAGE_MAX_BYTES) {
+    return { message: withoutImages, bytes: withoutImagesBytes };
+  }
+
+  const stub = toTooLargeToSyncStub(message);
+  return { message: stub, bytes: byteLength(JSON.stringify(stub)) };
+}
+
+/**
+ * A message from the user's top-level session with its sender written into
+ * its text, the form daemons that predate the `top-level` sender store.
+ * Undefined for any other message.
+ */
+function withTopLevelSenderInText(
+  message: CloudSyncMessageWrite
+): CloudSyncMessageWrite | undefined {
+  const { sender, ...rest } = message;
+  if (sender?.kind !== MissionV2SessionKind.TopLevel) return undefined;
+  return {
+    ...rest,
+    content: withMessageSenderHeaderInContent(sender, rest.content),
+  };
 }
 
 function getStatusCode(error: unknown): number | undefined {
@@ -370,14 +622,36 @@ function getLegacyErrorCode(error: unknown): string | undefined {
   }
 }
 
+/**
+ * A failed request that may still have applied its write: no response came
+ * back, or a server error did, which can follow a commit.
+ */
+function mayFollowCommit(statusCode: number | undefined): boolean {
+  return statusCode === undefined || statusCode >= 500;
+}
+
 /** A failure of the request itself (no response, timeout, 408, 429, 5xx). */
 function isTransientRequestFailure(statusCode: number | undefined): boolean {
   return (
-    statusCode === undefined ||
+    mayFollowCommit(statusCode) ||
     statusCode === HttpStatusCode.RequestTimeout ||
-    statusCode === HttpStatusCode.RateLimitExceeded ||
-    statusCode >= 500
+    statusCode === HttpStatusCode.RateLimitExceeded
   );
+}
+
+/** Whether an operation's answer was lost, leaving open that it landed. */
+function isAnswerLost(outcome: RequestOutcome): boolean {
+  switch (outcome.kind) {
+    case 'requeue':
+      return outcome.lost === true;
+    case 'result':
+      return (
+        outcome.status === CloudSyncBatchOperationStatus.Error &&
+        mayFollowCommit(outcome.statusCode)
+      );
+    default:
+      return false;
+  }
 }
 
 /** Whether a request was aborted by its AbortSignal.timeout deadline. */
@@ -466,7 +740,10 @@ function queuedOperationCount(session: SessionState): number {
  * and the backend keeps stored values for fields a registration leaves out,
  * so the older registration's fields survive unless the newer one sets them.
  * The backend also keeps the first creation time it stored. The title is the
- * exception: a registration without one clears the stored title.
+ * exception: a registration without one clears the stored title, and with
+ * it whether and when a person set it. Like the backend, a title a person
+ * set is kept over a later-queued one unless a person set that one after it:
+ * a registration can read its title before a rename and be queued after it.
  */
 function mergeMetadataRegistration(
   previous: CloudSyncSessionMetadata,
@@ -480,8 +757,36 @@ function mergeMetadataRegistration(
     ...nextFields,
     createdAt: Math.min(previous.createdAt, next.createdAt),
   };
-  if (next.title === undefined) delete merged.title;
+  if (next.title === undefined) {
+    delete merged.title;
+    delete merged.titleManuallySet;
+    delete merged.titleUpdatedAt;
+  } else if (
+    previous.title !== undefined &&
+    previous.titleManuallySet === true &&
+    !(
+      next.titleManuallySet === true &&
+      (next.titleUpdatedAt ?? -1) > (previous.titleUpdatedAt ?? -1)
+    )
+  ) {
+    merged.title = previous.title;
+    merged.titleManuallySet = true;
+    if (previous.titleUpdatedAt === undefined) delete merged.titleUpdatedAt;
+    else merged.titleUpdatedAt = previous.titleUpdatedAt;
+  }
   return merged;
+}
+
+/**
+ * The manual flag a title write leaves over a stored one: Prem sets it only
+ * for a write that sends it and never clears it, so it is unknown after a
+ * write without it over a stored flag that is.
+ */
+function titleManuallySet(
+  write: Readonly<{ isManuallySet?: boolean }>,
+  stored: boolean | undefined
+): boolean | undefined {
+  return write.isManuallySet === true || stored;
 }
 
 /**
@@ -514,12 +819,11 @@ function mergeLaneOperation(
   }
   if (
     previous.type === CloudSyncBatchOperationType.UpdateTitle &&
-    next.type === CloudSyncBatchOperationType.UpdateTitle &&
-    previous.isManuallySet === true &&
-    next.isManuallySet !== true
+    next.type === CloudSyncBatchOperationType.UpdateTitle
   ) {
-    // The manual flag is sticky on the backend once sent.
-    return { ...next, isManuallySet: true };
+    return titleManuallySet(next, previous.isManuallySet === true)
+      ? { ...next, isManuallySet: true }
+      : next;
   }
   if (
     previous.type === CloudSyncBatchOperationType.UpdateMissionMetadata &&
@@ -555,21 +859,286 @@ function isMissionBackfill(operation: CloudSyncLaneOperation): boolean {
   );
 }
 
+/**
+ * Spells out what a write does on the backend beyond its fields: an Idle
+ * clears attention whatever it carries. A write folded into a later one then
+ * keeps that clear without a merge rule that knows about it.
+ */
+function withExplicitEffects(
+  operation: Readonly<CloudSyncLaneOperation>
+): CloudSyncLaneOperation {
+  return operation.type === CloudSyncBatchOperationType.UpdateDroidStatus &&
+    operation.droidStatus === DroidExecutionStatus.Idle
+    ? { ...operation, attention: null }
+    : operation;
+}
+
+type FencedLaneOperation = Extract<
+  CloudSyncLaneOperation,
+  { type: KnownLaneValue['type'] }
+>;
+
+function isFencedLane(
+  operation: Readonly<CloudSyncLaneOperation>
+): operation is FencedLaneOperation {
+  return FENCED_LANE_ORDER.some((type) => type === operation.type);
+}
+
+/**
+ * A state write as it goes out. A live process's applies as it arrives, as
+ * every write did before fences, so only a handed-off one carries its fence.
+ */
+function sentLaneOperation(
+  session: SessionState,
+  operation: CloudSyncLaneOperation
+): CloudSyncLaneOperation {
+  if (session.handedOff || !isFencedLane(operation)) return operation;
+  const { fence: _fence, ...unfenced } = operation;
+  return unfenced;
+}
+
+/**
+ * The batch operation an in-flight operation sends. A state write's is its
+ * queued write as it stands when it goes out: an own write answered since it
+ * was taken has moved its fence on.
+ */
+function batchOperationOf(
+  operation: InFlightOperation
+): CloudSyncBatchOperation {
+  return operation.kind === 'lane'
+    ? {
+        ...sentLaneOperation(operation.session, operation.entry.operation),
+        opId: operation.opId,
+      }
+    : operation.body;
+}
+
+/** A write that sets fenced lanes: a create sets all three. */
+type FencedLaneWrite = FencedLaneOperation | CloudSyncCreateOperation;
+
+/** The lanes a write sets: a create sets all three. */
+function lanesOf(
+  write: Readonly<FencedLaneWrite>
+): readonly KnownLaneValue['type'][] {
+  return write.type === CloudSyncBatchOperationType.Create
+    ? FENCED_LANE_ORDER
+    : [write.type];
+}
+
+/**
+ * What lane `type` holds once Prem's merge applies `write` over `held`, the
+ * value the lane is known to have held when it applied, rather than the
+ * write's fields as sent. A field the merge takes from what the lane held is
+ * unknown where `held` does not know it or is not given. Every create sets
+ * the title and clears the manual flag and the settings. It clears the
+ * status too, but keeps that of a sync-off record it upgrades, which any
+ * process may have written; a create still counts as clearing it, since a
+ * handed-off write's process is gone and could not correct an Idle sent
+ * over a live one.
+ */
+function laneValueAfter(
+  write: Readonly<FencedLaneWrite>,
+  type: KnownLaneValue['type'],
+  held?: Readonly<KnownLaneValue>
+): KnownLaneValue {
+  if (write.type === CloudSyncBatchOperationType.Create) {
+    switch (type) {
+      case CloudSyncBatchOperationType.UpdateSettings:
+        return { type, sessionSettings: null };
+      case CloudSyncBatchOperationType.UpdateTitle:
+        return { type, title: write.session.title, isManuallySet: false };
+      case CloudSyncBatchOperationType.UpdateDroidStatus:
+        return { type, droidStatus: null, droidProcessId: null };
+      default:
+        return assertNever(type);
+    }
+  }
+  switch (write.type) {
+    case CloudSyncBatchOperationType.UpdateDroidStatus:
+      return {
+        type: write.type,
+        droidStatus: write.droidStatus,
+        droidProcessId: write.droidProcessId,
+      };
+    case CloudSyncBatchOperationType.UpdateTitle: {
+      const isManuallySet = titleManuallySet(
+        write,
+        held?.type === write.type ? held.isManuallySet : undefined
+      );
+      return {
+        type: write.type,
+        title: write.title,
+        ...(isManuallySet !== undefined && { isManuallySet }),
+      };
+    }
+    case CloudSyncBatchOperationType.UpdateSettings:
+      return { type: write.type, sessionSettings: write.sessionSettings };
+    default:
+      return assertNever(write);
+  }
+}
+
+/**
+ * Records what an answer reported a lane holds, at the version it reported;
+ * an answer without one leaves the version the lane was known at. What it
+ * reports settles every write there whose answer was lost before it.
+ */
+function learnLane(
+  session: SessionState,
+  value: KnownLaneValue,
+  version: number | undefined,
+  unanswered: KnownLaneValue[] = []
+): void {
+  session.knownLanes[value.type] = {
+    value,
+    version: version ?? session.knownLanes[value.type].version,
+    unanswered,
+  };
+}
+
+/**
+ * Records a write that landed at `version`: each lane it sets holds what
+ * it left there. It applied over what a lane was known to hold only when
+ * that lane was known at the version the write found, which followOwnWrites
+ * has moved to `version`; otherwise, or with no version, another writer's
+ * value may have been there. A create's answer reports nothing of the
+ * writes whose answers were lost.
+ */
+function learnWrite(
+  session: SessionState,
+  write: Readonly<FencedLaneWrite>,
+  version: number | undefined
+): void {
+  for (const type of lanesOf(write)) {
+    const known = session.knownLanes[type];
+    learnLane(
+      session,
+      laneValueAfter(
+        write,
+        type,
+        version !== undefined && known.version === version
+          ? known.value
+          : undefined
+      ),
+      version,
+      write.type === CloudSyncBatchOperationType.Create ? known.unanswered : []
+    );
+  }
+}
+
+/**
+ * Whether a lane holding `held` holds `value`: alike, as the backend stores
+ * them, in every field `value` knows, settings whole and in any key order,
+ * unknown keys included. A field `value` does not know matches anything.
+ */
+function holdsLaneValue(
+  held: Readonly<KnownLaneValue>,
+  value: Readonly<KnownLaneValue>
+): boolean {
+  const heldFields: Readonly<Record<string, unknown>> = held;
+  return Object.entries(value).every(
+    ([field, known]) =>
+      known === undefined ||
+      canonicalJsonStringify(known) ===
+        canonicalJsonStringify(heldFields[field])
+  );
+}
+
+/** Whether a lane holding `held` already holds all `write` sets. */
+function holdsLaneWrite(
+  held: Readonly<KnownLaneValue>,
+  write: Readonly<FencedLaneOperation>
+): boolean {
+  return holdsLaneValue(held, laneValueAfter(write, write.type, held));
+}
+
+/** Whether a lane holding `value` holds one of `values`. */
+function isAmong(
+  value: Readonly<KnownLaneValue>,
+  values: readonly KnownLaneValue[]
+): boolean {
+  return values.some((candidate) => holdsLaneValue(value, candidate));
+}
+
+function withLaneValue(
+  values: KnownLaneValue[],
+  value: KnownLaneValue
+): KnownLaneValue[] {
+  return isAmong(value, values) ? values : [...values, value];
+}
+
+/**
+ * Records a write whose answer was lost. It may have landed unfenced, over
+ * a value this process never saw.
+ */
+function noteAnswerLost(
+  knownLanes: SessionState['knownLanes'],
+  write: Readonly<CloudSyncLaneOperation | CloudSyncCreateOperation>
+): void {
+  if (
+    write.type !== CloudSyncBatchOperationType.Create &&
+    !isFencedLane(write)
+  ) {
+    return;
+  }
+  for (const type of lanesOf(write)) {
+    const known = knownLanes[type];
+    known.unanswered = withLaneValue(
+      known.unanswered,
+      laneValueAfter(write, type)
+    );
+  }
+}
+
+/** The value a lane holds for certain: none while a write there has a lost answer. */
+function settledLaneValue({
+  value,
+  unanswered,
+}: LaneKnowledge): KnownLaneValue | undefined {
+  return unanswered.length === 0 ? value : undefined;
+}
+
+/**
+ * The session versions a single-operation route answer reports, and what a
+ * refused state write found. Every route that reports them uses the same
+ * fields.
+ */
+async function readWriteAnswer(
+  response: Response
+): Promise<CloudSyncLaneWriteResponse> {
+  try {
+    const answer = CloudSyncLaneWriteResponseSchema.safeParse(
+      await response.json()
+    ).data;
+    return {
+      previousUpdatedAtMs: answer?.previousUpdatedAtMs,
+      updatedAtMs: answer?.updatedAtMs,
+      superseded: answer?.superseded,
+    };
+  } catch {
+    // An answer that is not JSON reports nothing.
+    return {};
+  }
+}
+
 /** Request body of the single-operation route a lane write replaces. */
 function legacyLanePayload(
-  operation: Exclude<
-    CloudSyncLaneOperation,
-    { type: CloudSyncBatchOperationType.RegisterMetadata }
-  >
-): Record<string, unknown> {
+  operation: RoutedLaneOperation
+): CloudSyncLaneRequest {
+  const fence =
+    'fence' in operation && operation.fence ? { fence: operation.fence } : {};
   switch (operation.type) {
     case CloudSyncBatchOperationType.UpdateSettings:
-      return { sessionSettings: operation.sessionSettings };
+      return {
+        sessionSettings: operation.sessionSettings,
+        ...fence,
+      } satisfies CloudSyncUpdateSettingsRequest;
     case CloudSyncBatchOperationType.UpdateTitle:
       return {
         title: operation.title,
         ...(operation.isManuallySet === true ? { isManuallySet: true } : {}),
-      };
+        ...fence,
+      } satisfies CloudSyncUpdateTitleRequest;
     case CloudSyncBatchOperationType.UpdateDroidStatus:
       return {
         droidStatus: operation.droidStatus,
@@ -577,14 +1146,18 @@ function legacyLanePayload(
         ...(operation.attention !== undefined
           ? { attention: operation.attention }
           : {}),
-      };
+        ...fence,
+      } satisfies CloudSyncUpdateDroidStatusRequest;
     case CloudSyncBatchOperationType.UpdateArtifacts:
-      return { artifacts: operation.artifacts };
+    case CloudSyncBatchOperationType.UpdatePullRequestLinks:
+      return {
+        artifacts: operation.artifacts,
+      } satisfies CloudSyncUpdateArtifactsRequest;
     case CloudSyncBatchOperationType.UpdateMissionMetadata:
       return {
         mission: operation.mission,
         ...(operation.syncMode ? { syncMode: operation.syncMode } : {}),
-      };
+      } satisfies CloudSyncUpdateMissionRequest;
     default:
       return assertNever(operation);
   }
@@ -594,10 +1167,7 @@ function laneTypeOf(
   operation: CloudSyncOperation
 ): CloudSyncLaneType | undefined {
   for (const type of LANE_ORDER) {
-    if (
-      type !== CloudSyncBatchOperationType.RegisterMetadata &&
-      LANE_OPERATIONS[type] === operation
-    ) {
+    if (isRoutedLaneType(type) && LANE_OPERATIONS[type] === operation) {
       return type;
     }
   }
@@ -609,6 +1179,15 @@ function withoutOperationId<Operation extends CloudSyncBatchOperation>({
   ...operation
 }: Operation): Omit<Operation, 'opId'> {
   return operation;
+}
+
+/**
+ * A parsed body laid over the raw one it was read from, so the fields this
+ * build does not know, which a newer writer's spool may carry and the
+ * schemas strip, are sent and re-spooled with it. Parsed fields win.
+ */
+function overRaw<Parsed extends object>(raw: object, parsed: Parsed): Parsed {
+  return { ...raw, ...parsed };
 }
 
 /**
@@ -648,38 +1227,37 @@ function parseHandedOffRequest(
   const parsed = CloudSyncBatchOperationSchema.safeParse(candidate);
   if (!parsed.success) return undefined;
   const operation = parsed.data;
-  // Validated, then sent and re-spooled with the fields this build does not
-  // know, which a newer writer's spool may carry and the schemas strip.
-  // Parsed fields win. One case per variant: a spread over the whole union
-  // would lose its discriminant.
+  // One case per variant: a spread over the whole union would lose its
+  // discriminant.
   switch (operation.type) {
     case CloudSyncBatchOperationType.Create:
       return withoutOperationId({
         ...operation,
-        session: { ...payload, ...operation.session },
+        session: overRaw(payload, operation.session),
       });
     case CloudSyncBatchOperationType.AppendMessages: {
       const raw = 'message' in payload ? payload.message : undefined;
       return withoutOperationId({
         ...operation,
         messages: operation.messages.map((message) =>
-          typeof raw === 'object' && raw !== null
-            ? { ...raw, ...message }
-            : message
+          isRecord(raw) ? { ...raw, ...message } : message
         ),
       });
     }
     case CloudSyncBatchOperationType.UpdateSettings:
-      return withoutOperationId({ ...payload, ...operation });
+      return withoutOperationId(overRaw(payload, operation));
     case CloudSyncBatchOperationType.UpdateTitle:
-      return withoutOperationId({ ...payload, ...operation });
+      return withoutOperationId(overRaw(payload, operation));
     case CloudSyncBatchOperationType.UpdateDroidStatus:
-      return withoutOperationId({ ...payload, ...operation });
+      return withoutOperationId(overRaw(payload, operation));
     case CloudSyncBatchOperationType.UpdateArtifacts:
-      return withoutOperationId({ ...payload, ...operation });
+      return withoutOperationId(overRaw(payload, operation));
+    case CloudSyncBatchOperationType.UpdatePullRequestLinks:
+      return withoutOperationId(overRaw(payload, operation));
     case CloudSyncBatchOperationType.UpdateMissionMetadata:
-      return withoutOperationId({ ...payload, ...operation });
+      return withoutOperationId(overRaw(payload, operation));
     case CloudSyncBatchOperationType.RegisterMetadata:
+    case CloudSyncBatchOperationType.UpdateMessageReactions:
       return undefined;
     default:
       return assertNever(operation);
@@ -746,6 +1324,19 @@ function identityRefusal(
   return REVOKED_OUTCOME;
 }
 
+/**
+ * Length of the session's failed-create window: SESSION_CREATE_FAILED_RETRY_MS
+ * after a create ladder fails, doubling with each missing-session result the
+ * session cannot recreate from, up to SESSION_MISSING_RETRY_MAX_MS.
+ */
+function failedCreateWindowMs({ missingResults }: SessionState): number {
+  if (missingResults === 0) return SESSION_CREATE_FAILED_RETRY_MS;
+  return Math.min(
+    SESSION_CREATE_FAILED_RETRY_MS * 2 ** (missingResults - 1),
+    SESSION_MISSING_RETRY_MAX_MS
+  );
+}
+
 function createSessionState(
   sessionId: string,
   { userId: boundUserId, organizationId: boundOrganizationId }: EnqueueOptions
@@ -771,9 +1362,22 @@ function createSessionState(
     messageBytes: 0,
     lanes: new Map(),
     droppedMessages: 0,
+    missingResults: 0,
     warnedForbidden: false,
     handedOff: false,
     contentSyncForbidden: false,
+    knownLanes: {
+      [CloudSyncBatchOperationType.UpdateSettings]: {
+        version: 0,
+        unanswered: [],
+      },
+      [CloudSyncBatchOperationType.UpdateTitle]: { version: 0, unanswered: [] },
+      [CloudSyncBatchOperationType.UpdateDroidStatus]: {
+        version: 0,
+        unanswered: [],
+      },
+    },
+    version: 0,
   };
   void session.identity.then((identity) => {
     session.resolvedOrganization = {
@@ -839,13 +1443,10 @@ export class CloudSyncCoordinator {
     number
   >();
 
-  private queuedMessageCount = 0;
-
-  private queuedMessageBytes = 0;
-
-  private queuedEntryCount = 0;
-
-  /** A create carrying `consent` is dropped instead of sent once it is revoked. */
+  /**
+   * Queues a create. A create carrying `consent` is dropped instead of sent
+   * once it is revoked.
+   */
   enqueueCreate(
     operation: CloudSyncCreateOperation,
     options: EnqueueOptions = {}
@@ -857,6 +1458,7 @@ export class CloudSyncCoordinator {
     // An explicit create always runs its own ladder, as the window only
     // throttles recreates triggered by missing-session results.
     session.createFailedAtMs = undefined;
+    session.missingResults = 0;
     const result = new Promise<boolean>((resolve) => {
       if (session.create) {
         session.create.operation = operation;
@@ -874,7 +1476,6 @@ export class CloudSyncCoordinator {
         attempts: 0,
         healed: false,
       };
-      this.queuedEntryCount += 1;
     });
     this.markDue(session, CLOUD_SYNC_EXPEDITED_FLUSH_DELAY_MS);
     return result;
@@ -903,6 +1504,8 @@ export class CloudSyncCoordinator {
    * metadata registered while cloud sync was off, which content writes
    * cannot land on. Nothing is sent unless a write finds the session missing.
    * Without `isHosted` the session counts as hosted and is never evicted.
+   * Writes retained by missing-session results go out at once: the recreate
+   * may now answer the next one, so they need not wait out a grown window.
    */
   recreateIfMissing(
     sessionId: string,
@@ -912,6 +1515,10 @@ export class CloudSyncCoordinator {
     const session = this.touchSession(sessionId);
     session.recreate = resolve;
     session.isRecreateHosted = isHosted;
+    if (session.missingResults > 0 && hasQueuedWork(session)) {
+      session.createFailedAtMs = undefined;
+      this.markDue(session, CLOUD_SYNC_EXPEDITED_FLUSH_DELAY_MS);
+    }
   }
 
   /**
@@ -931,29 +1538,33 @@ export class CloudSyncCoordinator {
   /** The held create is sent under the consent of the write releasing it. */
   private releaseHeldCreate(
     session: SessionState,
-    consent: CloudSyncConsent | undefined
+    options: Pick<EnqueueOptions, 'consent' | 'queuedAtMs'>
   ): void {
     const resolve = session.heldCreate;
     if (!resolve) return;
     session.heldCreate = undefined;
     session.isHeldCreateHosted = undefined;
-    void this.enqueueCreate(resolve(), { consent });
+    void this.enqueueCreate(resolve(), options);
   }
 
   /**
    * Queues a transcript message. A `replay` (a fork copying its source's
    * transcript) is exempt from the queue bound: it is finite, and dropping
    * its oldest messages would silently truncate the copy. A message carrying
-   * `consent` is dropped instead of sent once it is revoked.
+   * `consent` is dropped instead of sent once it is revoked. A message over
+   * the cloud size limit is queued in the smaller form the limit allows.
    */
   enqueueMessage(
     sessionId: string,
-    message: CloudSyncV2Message,
+    queuedMessage: CloudSyncV2Message,
     options: EnqueueOptions & { replay?: boolean } = {}
   ): Promise<boolean> {
     const session = this.touchSession(sessionId, options);
-    this.releaseHeldCreate(session, options.consent);
-    const bytes = byteLength(JSON.stringify(message));
+    const queuedAtMs = options.queuedAtMs ?? Date.now();
+    this.releaseHeldCreate(session, { consent: options.consent, queuedAtMs });
+    const { message, bytes } = fitMessageToSyncLimit(
+      toCloudSyncMessageWrite(queuedMessage)
+    );
     const capExempt = options.replay === true;
     const result = new Promise<boolean>((resolve) => {
       const retained = this.isRetainingWrites(session);
@@ -963,7 +1574,7 @@ export class CloudSyncCoordinator {
         seq: this.nextMessageSeq++,
         capExempt,
         consent: options.consent,
-        queuedAtMs: options.queuedAtMs ?? Date.now(),
+        queuedAtMs,
         waiters: retained ? [] : [resolve],
         attempts: 0,
         healed: false,
@@ -971,8 +1582,6 @@ export class CloudSyncCoordinator {
       if (retained) resolve(false);
     });
     session.messageBytes += bytes;
-    this.queuedMessageCount += 1;
-    this.queuedMessageBytes += bytes;
     // A healthy queue drains in batches, however large a burst; the bound
     // applies only while failures hold the session's writes back.
     if (!capExempt && this.isHeldBackByFailure(session)) {
@@ -989,24 +1598,46 @@ export class CloudSyncCoordinator {
    * dropped or its request fails, or at once while writes are retained after
    * a failure; a write that failed or was retained stays queued for retry.
    * A write carrying `consent` is dropped instead of sent once it is revoked.
+   * A status, title or settings write is made against the session's version
+   * as it stands now; a live process sends it unfenced, so it applies as it
+   * arrives, and only a hand-off sends the fence. A handed-off write keeps
+   * the fence its spool states; one a build before fences spooled states
+   * none and applies as it arrives.
    */
   enqueueLane(
-    operation: CloudSyncLaneOperation,
+    write: CloudSyncLaneOperation,
     options: EnqueueOptions = {}
   ): Promise<boolean> {
+    const queuedAtMs = options.queuedAtMs ?? Date.now();
+    let operation = withExplicitEffects(write);
     const existing = this.sessions.get(operation.sessionId);
     if (existing && this.isRedundantLaneWrite(existing, operation)) {
       return Promise.resolve(true);
     }
     const session = this.touchSession(operation.sessionId, options);
-    const queuedAtMs = options.queuedAtMs ?? Date.now();
-    // Registration and droid status are the writes allowed while content
-    // sync is off, so neither means sync was turned on.
+    if (isFencedLane(operation)) {
+      // A handed-off write's fence is the version its process had seen, not
+      // one it knew the lane's value at.
+      if (options.confirmed) {
+        learnLane(session, options.confirmed, undefined, options.unanswered);
+      } else if (options.unanswered) {
+        session.knownLanes[operation.type].unanswered = options.unanswered;
+      }
+      if (!options.handedOff) {
+        operation = { ...operation, fence: { updatedAtMs: session.version } };
+      }
+    }
+    // Registration, droid status and pull request links are the writes
+    // allowed while content sync is off, so none means sync was turned on.
     if (
       operation.type !== CloudSyncBatchOperationType.RegisterMetadata &&
-      operation.type !== CloudSyncBatchOperationType.UpdateDroidStatus
+      operation.type !== CloudSyncBatchOperationType.UpdateDroidStatus &&
+      operation.type !== CloudSyncBatchOperationType.UpdatePullRequestLinks
     ) {
-      this.releaseHeldCreate(session, options.consent);
+      this.releaseHeldCreate(session, {
+        consent: options.consent,
+        queuedAtMs,
+      });
     }
     const result = new Promise<boolean>((resolve) => {
       const retained =
@@ -1035,49 +1666,36 @@ export class CloudSyncCoordinator {
           attempts: 0,
           healed: false,
         });
-        this.queuedEntryCount += 1;
       }
       if (retained) resolve(false);
     });
-    const expedite =
-      EXPEDITED_LANES.has(operation.type) ||
-      (operation.type === CloudSyncBatchOperationType.UpdateTitle &&
-        operation.isManuallySet === true);
     this.markDue(
       session,
-      expedite ? CLOUD_SYNC_EXPEDITED_FLUSH_DELAY_MS : CLOUD_SYNC_FLUSH_DELAY_MS
+      options.expedite
+        ? CLOUD_SYNC_EXPEDITED_FLUSH_DELAY_MS
+        : CLOUD_SYNC_FLUSH_DELAY_MS
     );
     return result;
   }
 
   /**
    * Sends everything queued now, ignoring the coalescing delay, retry
-   * backoff, and failed-create windows, and waits up to `timeoutMs`.
+   * backoff, and failed-create windows, and waits up to `timeoutMs`. Writes
+   * still unacknowledged at the deadline stay queued for the caller to hand
+   * off, requeue, or retry.
    */
   async flush(timeoutMs: number = CLOUD_SYNC_FLUSH_TIMEOUT_MS): Promise<void> {
-    const count = this.pendingOperationCount();
-    if (count === 0) {
+    if (this.pendingOperationCount() === 0) {
       return;
     }
 
     let timeoutId: ReturnType<typeof setTimeout> | undefined;
-    const timeoutPromise = new Promise<'timeout'>((resolve) => {
-      timeoutId = setTimeout(() => resolve('timeout'), timeoutMs);
+    const timeoutPromise = new Promise<void>((resolve) => {
+      timeoutId = setTimeout(resolve, timeoutMs);
       timeoutId.unref?.();
     });
-    const result = await Promise.race([
-      this.drain(Date.now() + timeoutMs).then(() => 'completed' as const),
-      timeoutPromise,
-    ]);
+    await Promise.race([this.drain(Date.now() + timeoutMs), timeoutPromise]);
     clearTimeout(timeoutId);
-
-    if (result === 'timeout') {
-      logWarn('Timed out waiting for cloud sync flush', {
-        count,
-        timeout: timeoutMs,
-        ...this.pendingWorkCounts(),
-      });
-    }
   }
 
   /**
@@ -1128,11 +1746,18 @@ export class CloudSyncCoordinator {
   /**
    * The snapshot grouped by the organization each write's session is bound
    * to; undefined for sessions whose organization is still being read.
-   * Writes of sessions whose organization could not be read are left out.
+   * Writes of sessions whose organization could not be read are left out,
+   * as are writes another process handed off: they stay with the courier
+   * replaying them, whose requeue owns their remainder.
    */
   snapshotByOrganization(): Map<string | null | undefined, CloudSyncRequest[]> {
     const groups = new Map<string | null | undefined, CloudSyncRequest[]>();
-    for (const { request, organization } of this.orderedPendingWrites()) {
+    for (const {
+      request,
+      organization,
+      handedOff,
+    } of this.orderedPendingWrites()) {
+      if (handedOff) continue;
       if (organization && organization.id === undefined) continue;
       const organizationId = organization?.id;
       const group = groups.get(organizationId) ?? [];
@@ -1170,7 +1795,10 @@ export class CloudSyncCoordinator {
    * backend no longer has, which replay never recreates since its user may
    * have deleted it. A write whose account cannot be confirmed is returned
    * unsent. The courier admitted every write under the organization
-   * requests go out as now, so sessions first seen here bind to it.
+   * requests go out as now, so sessions first seen here bind to it. What it
+   * returns is the caller's to save: none of it stays queued here, where a
+   * later flush (the courier's own exit's, say) would send it after the
+   * caller saved it.
    */
   async replay(
     requests: readonly CloudSyncRequest[],
@@ -1201,6 +1829,8 @@ export class CloudSyncCoordinator {
         handedOff: true,
         userId,
         ...(active && { organizationId: active.organizationId }),
+        confirmed: request.confirmed,
+        unanswered: request.unanswered,
       };
       if (!operation) {
         dropped += 1;
@@ -1240,7 +1870,12 @@ export class CloudSyncCoordinator {
     await this.flush(timeoutMs);
     dropped += this.handedOffDropped;
     this.handedOffDropped = 0;
-    return { remaining: [...unconfirmed, ...this.snapshot()], dropped };
+    const remaining = [...unconfirmed, ...this.snapshot()];
+    for (const [sessionId, session] of this.sessions) {
+      if (session.handedOff) this.sessions.delete(sessionId);
+    }
+    this.scheduleNextFlush();
+    return { remaining, dropped };
   }
 
   /** Unacknowledged writes as spool requests, in flight first. */
@@ -1251,8 +1886,16 @@ export class CloudSyncCoordinator {
       entry: Pick<QueuedEntry, 'consent' | 'queuedAtMs'>,
       operation: CloudSyncOperation,
       route: BackendRoute,
-      body: unknown,
-      seq?: number
+      body: CloudSyncRequestBody,
+      {
+        seq,
+        confirmed,
+        unanswered,
+      }: {
+        seq?: number;
+        confirmed?: KnownLaneValue;
+        unanswered?: KnownLaneValue[];
+      } = {}
     ) => {
       if (isConsentRevoked(entry)) return;
       writes.push({
@@ -1265,9 +1908,12 @@ export class CloudSyncCoordinator {
           ...(session.resolvedOrganization?.userId !== undefined && {
             userId: session.resolvedOrganization.userId,
           }),
+          ...(confirmed && { confirmed }),
+          ...(unanswered && unanswered.length > 0 && { unanswered }),
         },
         seq,
         organization: session.resolvedOrganization,
+        handedOff: session.handedOff,
       });
     };
     const addCreate = (session: SessionState, entry: QueuedCreate) =>
@@ -1285,27 +1931,43 @@ export class CloudSyncCoordinator {
         CloudSyncOperation.Message,
         BackendRoute.CreateMessage,
         { message: entry.message },
-        entry.seq
+        { seq: entry.seq }
       );
-    const inFlightLanes = new Map<string, QueuedLaneValue>();
+    const inFlightLanes = new Map<string, QueuedLane>();
+    const laneKey = (session: SessionState, { operation }: QueuedLane) =>
+      `${session.sessionId}:${operation.type}`;
+    // An exiting process never hears the answers to its writes in flight.
+    const knownAtExit = new Map<SessionState, SessionState['knownLanes']>();
+    for (const operation of this.inFlightOperations) {
+      if (operation.kind === 'messages') continue;
+      const knownLanes =
+        knownAtExit.get(operation.session) ??
+        structuredClone(operation.session.knownLanes);
+      knownAtExit.set(operation.session, knownLanes);
+      noteAnswerLost(knownLanes, operation.entry.operation);
+    }
     const addLane = (session: SessionState, entry: QueuedLane) => {
-      const key = `${session.sessionId}:${entry.operation.type}`;
-      const inFlight = inFlightLanes.get(key);
-      // A queued value folds in an unanswered one, as a requeue would.
-      const value = inFlight ? mergeQueuedLane(inFlight, entry) : entry;
-      inFlightLanes.set(key, value);
-      const { operation, consent } = value;
-      // A registration has no single-operation route a spool could hold; the
-      // session's next activity refresh registers it again.
-      if (operation.type === CloudSyncBatchOperationType.RegisterMetadata) {
+      const inFlight = inFlightLanes.get(laneKey(session, entry));
+      // A queued value folds in the one in flight, as a requeue would.
+      const { operation, consent } = inFlight
+        ? mergeQueuedLane(inFlight, entry)
+        : entry;
+      // A batch-only write has no single-operation route a spool could hold.
+      // The session's next activity refresh registers it again, and its next
+      // load or reaction change sends the full reaction list again.
+      if (!isRoutedLaneOperation(operation)) {
         return;
       }
+      const known = isFencedLane(operation)
+        ? (knownAtExit.get(session) ?? session.knownLanes)[operation.type]
+        : undefined;
       add(
         session,
         { consent, queuedAtMs: entry.queuedAtMs },
         LANE_OPERATIONS[operation.type],
         LANE_ROUTES[operation.type],
-        legacyLanePayload(operation)
+        legacyLanePayload(operation),
+        { confirmed: known?.value, unanswered: known?.unanswered }
       );
     };
     for (const operation of this.inFlightOperations) {
@@ -1318,6 +1980,7 @@ export class CloudSyncCoordinator {
           for (const entry of operation.entries) addMessage(session, entry);
           break;
         case 'lane':
+          inFlightLanes.set(laneKey(session, operation.entry), operation.entry);
           addLane(session, operation.entry);
           break;
         default:
@@ -1333,27 +1996,6 @@ export class CloudSyncCoordinator {
       }
     }
     return writes;
-  }
-
-  /** Content-free counts of the writes a deadline left unsent. */
-  private pendingWorkCounts(): {
-    pendingCount: number;
-    pendingMessages: number;
-    pendingSessions: number;
-  } {
-    let pendingMessages = 0;
-    let pendingSessions = 0;
-    const inFlightSessions = this.inFlightSessions();
-    for (const session of this.sessions.values()) {
-      if (!hasQueuedWork(session) && !inFlightSessions.has(session)) continue;
-      pendingSessions += 1;
-      pendingMessages += session.messages.length;
-    }
-    return {
-      pendingCount: this.pendingOperationCount(),
-      pendingMessages,
-      pendingSessions,
-    };
   }
 
   private pendingOperationCount(): number {
@@ -1401,7 +2043,7 @@ export class CloudSyncCoordinator {
         (!session.recreate || session.isRecreateHosted?.() === false)
       ) {
         // Expected at the bound. A late write for the session can no longer
-        // recreate it; "cannot self-heal" warns if one arrives before a reload.
+        // recreate it; one arriving before a reload is retained with backoff.
         if (session.heldCreate) {
           logInfo('Cloud sync dropped the held create of an unhosted session', {
             sessionId,
@@ -1461,16 +2103,24 @@ export class CloudSyncCoordinator {
   ): boolean {
     switch (operation.type) {
       case CloudSyncBatchOperationType.UpdateTitle:
+      case CloudSyncBatchOperationType.UpdateSettings: {
         // Manual renames always go out: the backend must learn the sticky
         // flag even for a title it already has.
-        return (
-          operation.isManuallySet !== true &&
-          session.lastSyncedTitle === operation.title
-        );
-      case CloudSyncBatchOperationType.UpdateSettings:
-        return session.lastSyncedSettings === JSON.stringify(operation);
+        if (
+          operation.type === CloudSyncBatchOperationType.UpdateTitle &&
+          operation.isManuallySet === true
+        ) {
+          return false;
+        }
+        const known = settledLaneValue(session.knownLanes[operation.type]);
+        return known !== undefined && holdsLaneWrite(known, operation);
+      }
       case CloudSyncBatchOperationType.UpdateArtifacts:
         return session.lastSyncedArtifacts === JSON.stringify(operation);
+      case CloudSyncBatchOperationType.UpdateMessageReactions:
+        return session.lastSyncedMessageReactions === JSON.stringify(operation);
+      case CloudSyncBatchOperationType.UpdatePullRequestLinks:
+        return session.lastSyncedPullRequestLinks === JSON.stringify(operation);
       case CloudSyncBatchOperationType.UpdateMissionMetadata:
         // Backfills are never cached: they must not suppress a live update.
         return (
@@ -1482,19 +2132,26 @@ export class CloudSyncCoordinator {
     }
   }
 
+  /**
+   * Records a state write that landed. Its lane holds what it left there at
+   * the version the answer reported, whatever else moved the session before
+   * it.
+   */
   private recordSynced(
     session: SessionState,
-    operation: CloudSyncLaneOperation
+    operation: CloudSyncLaneOperation,
+    updatedAtMs: number | undefined
   ): void {
+    if (isFencedLane(operation)) learnWrite(session, operation, updatedAtMs);
     switch (operation.type) {
-      case CloudSyncBatchOperationType.UpdateTitle:
-        session.lastSyncedTitle = operation.title;
-        break;
-      case CloudSyncBatchOperationType.UpdateSettings:
-        session.lastSyncedSettings = JSON.stringify(operation);
-        break;
       case CloudSyncBatchOperationType.UpdateArtifacts:
         session.lastSyncedArtifacts = JSON.stringify(operation);
+        break;
+      case CloudSyncBatchOperationType.UpdateMessageReactions:
+        session.lastSyncedMessageReactions = JSON.stringify(operation);
+        break;
+      case CloudSyncBatchOperationType.UpdatePullRequestLinks:
+        session.lastSyncedPullRequestLinks = JSON.stringify(operation);
         break;
       case CloudSyncBatchOperationType.UpdateMissionMetadata:
         if (!isMissionBackfill(operation)) {
@@ -1512,7 +2169,7 @@ export class CloudSyncCoordinator {
   ): boolean {
     return (
       session.createFailedAtMs !== undefined &&
-      nowMs - session.createFailedAtMs < SESSION_CREATE_FAILED_RETRY_MS
+      nowMs - session.createFailedAtMs < failedCreateWindowMs(session)
     );
   }
 
@@ -1545,7 +2202,7 @@ export class CloudSyncCoordinator {
     if (this.isInsideFailedCreateWindow(session)) {
       readyAt = Math.max(
         readyAt,
-        (session.createFailedAtMs ?? 0) + SESSION_CREATE_FAILED_RETRY_MS
+        (session.createFailedAtMs ?? 0) + failedCreateWindowMs(session)
       );
     }
     return readyAt;
@@ -1571,15 +2228,29 @@ export class CloudSyncCoordinator {
     );
   }
 
+  /**
+   * Whether the work that can go out now already fills a batch. Writes a
+   * session's window or backoff holds back are in no batch until it ends,
+   * so they do not hurry the other sessions' writes.
+   */
   private isOverBatchBudget(): boolean {
+    const nowMs = Date.now();
+    let messages = 0;
+    let messageBytes = 0;
+    let entries = 0;
+    for (const session of this.sessions.values()) {
+      if (this.sessionReadyAtMs(session) > nowMs) continue;
+      messages += session.messages.length;
+      messageBytes += session.messageBytes;
+      entries += (session.create ? 1 : 0) + session.lanes.size;
+    }
     const messageOperations = Math.ceil(
-      this.queuedMessageCount / CLOUD_SYNC_BATCH_MAX_MESSAGES_PER_OPERATION
+      messages / CLOUD_SYNC_BATCH_MAX_MESSAGES_PER_OPERATION
     );
     return (
-      this.queuedMessageBytes >= CLOUD_SYNC_BATCH_BYTE_BUDGET ||
-      this.queuedMessageCount >= CLOUD_SYNC_BATCH_MAX_MESSAGES ||
-      this.queuedEntryCount + messageOperations >=
-        CLOUD_SYNC_BATCH_MAX_OPERATIONS
+      messageBytes >= CLOUD_SYNC_BATCH_BYTE_BUDGET ||
+      messages >= CLOUD_SYNC_BATCH_MAX_MESSAGES ||
+      entries + messageOperations >= CLOUD_SYNC_BATCH_MAX_OPERATIONS
     );
   }
 
@@ -1658,8 +2329,8 @@ export class CloudSyncCoordinator {
           if (this.pendingOperationCount() === 0) break;
           this.cycleMadeProgress = false;
           await this.runCycle(true);
-          // Nothing landed or was dropped: another pass would only repeat
-          // the same failing request.
+          // Nothing landed, was dropped or was resent: another pass would
+          // only repeat the same failing request.
           if (!this.cycleMadeProgress) break;
         }
         this.reportDroppedMessages();
@@ -1700,7 +2371,6 @@ export class CloudSyncCoordinator {
       .finally(() => {
         this.inFlight = undefined;
         this.inFlightOperations.clear();
-        this.recountQueued();
         this.evictIdleSessions();
         this.scheduleNextFlush();
       });
@@ -1725,17 +2395,6 @@ export class CloudSyncCoordinator {
       batches.push(operations);
     }
     return batches;
-  }
-
-  private recountQueued(): void {
-    this.queuedMessageCount = 0;
-    this.queuedMessageBytes = 0;
-    this.queuedEntryCount = 0;
-    for (const session of this.sessions.values()) {
-      this.queuedMessageCount += session.messages.length;
-      this.queuedMessageBytes += session.messageBytes;
-      this.queuedEntryCount += (session.create ? 1 : 0) + session.lanes.size;
-    }
   }
 
   /**
@@ -1787,7 +2446,6 @@ export class CloudSyncCoordinator {
         session.dueAtMs = undefined;
       }
     }
-    this.recountQueued();
     return batch.operations;
   }
 
@@ -1908,7 +2566,7 @@ export class CloudSyncCoordinator {
   ): void {
     for (const type of types) {
       const entry = session.lanes.get(type);
-      if (!entry) continue;
+      if (!entry || entry.refusal === CloudSyncRefusal.HandedOn) continue;
       if (isConsentRevoked(entry)) {
         session.lanes.delete(type);
         settle(entry, false);
@@ -1919,17 +2577,25 @@ export class CloudSyncCoordinator {
         settle(entry, true);
         continue;
       }
-      const body: CloudSyncBatchOperation = {
-        ...entry.operation,
+      const operation: InFlightOperation = {
+        kind: 'lane',
+        session,
+        entry,
         opId: String(batch.operations.length),
       };
-      const bytes = byteLength(JSON.stringify(body));
+      const bytes = byteLength(JSON.stringify(batchOperationOf(operation)));
       if (!this.fitsBatch(batch, bytes)) {
         batch.full = true;
         return;
       }
       session.lanes.delete(type);
-      this.addToBatch(batch, { kind: 'lane', session, entry, body }, bytes);
+      this.addToBatch(batch, operation, bytes);
+      // A reaction write whose answer is lost may still land, so the list
+      // confirmed before it no longer says what the cloud holds; its success
+      // records it again.
+      if (type === CloudSyncBatchOperationType.UpdateMessageReactions) {
+        session.lastSyncedMessageReactions = undefined;
+      }
     }
   }
 
@@ -1950,49 +2616,37 @@ export class CloudSyncCoordinator {
 
   private async sendOperations(operations: InFlightOperation[]): Promise<void> {
     const outcomes = new Map<InFlightOperation, OperationOutcome>();
+    // Signed out, every write could only be refused. A credential that is
+    // present but unreadable right now is not absent and still retries.
+    if (
+      (await getFactoryApiConfig().getCredentialAvailability?.()) ===
+      CredentialAvailability.Absent
+    ) {
+      this.setOutcomes(operations, outcomes, { kind: 'unauthorized' });
+      return;
+    }
     if (this.isBatchTransportEnabled()) {
       await this.sendBatch(
         operations.filter(
-          (operation) => !this.isOperationTypeUnsupported(operation.body.type)
+          (operation) =>
+            !this.isOperationTypeUnsupported(batchOperationOf(operation).type)
         ),
         outcomes
       );
-      for (const [operation, outcome] of outcomes) {
-        if (
-          outcome.kind === 'result' &&
-          outcome.status === CloudSyncBatchOperationStatus.Unsupported
-        ) {
-          this.unsupportedTypesUntilMs.set(
-            operation.body.type,
-            Date.now() + CLOUD_SYNC_BATCH_UNSUPPORTED_TTL_MS
-          );
-          logWarnOnce(
-            `cloud-sync-batch-unsupported-${operation.body.type}`,
-            'Cloud sync batch does not support an operation type; using its single-operation route',
-            { type: operation.body.type }
-          );
-          outcomes.delete(operation);
-        }
-      }
     }
 
     const legacyOperations = operations.filter(
       (operation) => !outcomes.has(operation)
     );
-    if (legacyOperations.length > 0) {
-      const requestFailed = [...outcomes.values()].some(
-        (outcome) => outcome.kind === 'requeue'
-      );
-      if (requestFailed) {
-        for (const operation of legacyOperations) {
-          outcomes.set(operation, { kind: 'requeue' });
-        }
-      } else {
-        await this.sendLegacy(legacyOperations, outcomes);
-      }
+    if (legacyOperations.length === 0) return;
+    const requestFailed = [...outcomes.values()].some(
+      (outcome) => outcome.kind === 'requeue'
+    );
+    if (requestFailed) {
+      this.setOutcomes(legacyOperations, outcomes, { kind: 'requeue' });
+    } else {
+      await this.sendLegacy(legacyOperations, outcomes);
     }
-
-    this.applyOutcomes(operations, outcomes);
   }
 
   /**
@@ -2020,7 +2674,7 @@ export class CloudSyncCoordinator {
     const admitted = operations.filter((operation, index) => {
       const refusal = identityRefusal(sessionIdentities[index], identity);
       if (!refusal) return true;
-      outcomes.set(operation, refusal);
+      this.recordOutcome(operation, outcomes, refusal);
       requeued ||= refusal.kind === 'requeue';
       return false;
     });
@@ -2057,7 +2711,7 @@ export class CloudSyncCoordinator {
         init: {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
-            operations: operations.map((operation) => operation.body),
+            operations: operations.map(batchOperationOf),
           }),
           signal: AbortSignal.timeout(CLOUD_SYNC_REQUEST_TIMEOUT_MS),
         },
@@ -2078,17 +2732,80 @@ export class CloudSyncCoordinator {
       this.batchShrinkSteps -= 1;
     }
     const results = await this.readBatchResults(response);
+    const sourceFreeRetries: InFlightOperation[] = [];
     for (const operation of operations) {
       // The response schema skips unreadable results, so a response can
       // hold fewer results than operations. A missing result is an error to
       // retry, never a write that landed.
-      const result = results.get(operation.body.opId);
-      outcomes.set(operation, {
+      const result = results.get(batchOperationOf(operation).opId);
+      if (result?.status === CloudSyncBatchOperationStatus.Unsupported) {
+        const { type } = batchOperationOf(operation);
+        this.unsupportedTypesUntilMs.set(
+          type,
+          Date.now() + CLOUD_SYNC_BATCH_UNSUPPORTED_TTL_MS
+        );
+        logWarnOnce(
+          `cloud-sync-batch-unsupported-${type}`,
+          'Cloud sync batch does not support an operation type; using its single-operation route',
+          { type }
+        );
+        // Left unanswered, it goes out over its own route.
+        continue;
+      }
+      if (
+        operation.kind === 'lane' &&
+        operation.entry.operation.type ===
+          CloudSyncBatchOperationType.RegisterMetadata &&
+        result?.status === CloudSyncBatchOperationStatus.Invalid &&
+        result.httpStatus === HttpStatusCode.BadRequest &&
+        result.errorCode === CloudSyncBatchErrorCode.InvalidOperation &&
+        operation.entry.operation.metadata.sessionSource &&
+        ('delegationSessionId' in
+          operation.entry.operation.metadata.sessionSource ||
+          'automationId' in operation.entry.operation.metadata.sessionSource) &&
+        CloudSyncBatchOperationSchema.safeParse(batchOperationOf(operation))
+          .success
+      ) {
+        // Older Prem rejects delegated and automation source variants before
+        // applying the operation. Preserve the baseline registration, never
+        // strip fields for a policy refusal or an already locally-invalid
+        // operation.
+        const metadata = { ...operation.entry.operation.metadata };
+        delete metadata.sessionSource;
+        operation.entry.operation = {
+          ...operation.entry.operation,
+          metadata,
+        };
+        sourceFreeRetries.push(operation);
+        continue;
+      }
+      // Pull request links found no record because their registration was
+      // just refused for its source. LANE_ORDER put that registration ahead
+      // of them, so they follow it into the retry.
+      if (
+        operation.kind === 'lane' &&
+        operation.entry.operation.type ===
+          CloudSyncBatchOperationType.UpdatePullRequestLinks &&
+        result?.status === CloudSyncBatchOperationStatus.NotFound &&
+        sourceFreeRetries.some((retry) => retry.session === operation.session)
+      ) {
+        sourceFreeRetries.push(operation);
+        continue;
+      }
+      this.recordOutcome(operation, outcomes, {
         kind: 'result',
         status: result?.status ?? CloudSyncBatchOperationStatus.Error,
         statusCode: result?.httpStatus,
         errorCode: result?.errorCode,
+        previousUpdatedAtMs: result?.previousUpdatedAtMs,
+        updatedAtMs: result?.updatedAtMs,
+        superseded: result?.superseded,
       });
+    }
+    // Removing the source bounds this downgrade to once per registration.
+    // The normal send path rechecks account, organization, and consent.
+    if (sourceFreeRetries.length > 0) {
+      await this.sendBatch(sourceFreeRetries, outcomes);
     }
   }
 
@@ -2104,7 +2821,7 @@ export class CloudSyncCoordinator {
     return operations.filter((operation) => {
       if (operation.kind !== 'messages') {
         if (!isConsentRevoked(operation.entry)) return true;
-        outcomes.set(operation, REVOKED_OUTCOME);
+        this.recordOutcome(operation, outcomes, REVOKED_OUTCOME);
         return false;
       }
       if (!operation.entries.some(isConsentRevoked)) return true;
@@ -2112,7 +2829,7 @@ export class CloudSyncCoordinator {
         (entry) => !isConsentRevoked(entry)
       );
       if (kept.length === 0) {
-        outcomes.set(operation, REVOKED_OUTCOME);
+        this.recordOutcome(operation, outcomes, REVOKED_OUTCOME);
         return false;
       }
       for (const entry of operation.entries) {
@@ -2214,7 +2931,10 @@ export class CloudSyncCoordinator {
           attempt,
           errorName: error instanceof Error ? error.name : 'UnknownError',
         });
-        this.setOutcomes(operations, outcomes, { kind: 'requeue' });
+        this.setOutcomes(operations, outcomes, {
+          kind: 'requeue',
+          lost: mayFollowCommit(statusCode),
+        });
       }
     }
   }
@@ -2250,7 +2970,7 @@ export class CloudSyncCoordinator {
     outcome: OperationOutcome
   ): void {
     for (const operation of operations) {
-      outcomes.set(operation, outcome);
+      this.recordOutcome(operation, outcomes, outcome);
     }
   }
 
@@ -2294,7 +3014,7 @@ export class CloudSyncCoordinator {
       bySession.set(operation.session, sessionOperations);
     }
     let failedStatusCode: number | undefined;
-    let requestFailed = false;
+    let attempt: number | undefined;
     let requestSucceeded = false;
     await promisePool(
       [...bySession.values()].map((sessionOperations) => async () => {
@@ -2305,7 +3025,6 @@ export class CloudSyncCoordinator {
           const outcome: OperationOutcome = sessionRequeued
             ? { kind: 'requeue' }
             : await this.sendLegacyOperation(operation);
-          outcomes.set(operation, outcome);
           const requests =
             outcome.kind === 'messages'
               ? [...outcome.outcomes.values()]
@@ -2313,18 +3032,22 @@ export class CloudSyncCoordinator {
           for (const request of requests) {
             if (request.kind === 'requeue') {
               sessionRequeued = true;
-              if (!requestFailed) failedStatusCode = request.statusCode;
-              requestFailed = true;
+              // Backing off before the write is requeued holds its
+              // session's messages to the outage bound.
+              if (attempt === undefined) {
+                failedStatusCode = request.statusCode;
+                attempt = this.backOffRequests();
+              }
             } else if (request.kind !== 'revoked') {
               requestSucceeded = true;
             }
           }
+          this.recordOutcome(operation, outcomes, outcome);
         }
       }),
       CLOUD_SYNC_LEGACY_REQUEST_CONCURRENCY
     );
-    if (requestFailed) {
-      const attempt = this.backOffRequests();
+    if (attempt !== undefined) {
       logWarn('Cloud sync per-route request failed; retrying', {
         statusCode: failedStatusCode,
         count: operations.length,
@@ -2353,9 +3076,11 @@ export class CloudSyncCoordinator {
           operation.entry.operation.session
         );
         // The session already exists: an earlier attempt whose response was
-        // lost committed it, or another writer created it.
+        // lost committed it, or another writer created it. Prem answers 204
+        // and Backend 409, and neither wrote the create's title.
         return outcome.kind === 'result' &&
-          outcome.status === CloudSyncBatchOperationStatus.Conflict
+          (outcome.status === CloudSyncBatchOperationStatus.Conflict ||
+            outcome.statusCode === HttpStatusCode.NoContent)
           ? { ...outcome, status: CloudSyncBatchOperationStatus.AlreadyApplied }
           : outcome;
       }
@@ -2385,10 +3110,11 @@ export class CloudSyncCoordinator {
         };
       }
       case 'lane': {
-        const laneOperation = operation.entry.operation;
-        if (
-          laneOperation.type === CloudSyncBatchOperationType.RegisterMetadata
-        ) {
+        const laneOperation = sentLaneOperation(
+          session,
+          operation.entry.operation
+        );
+        if (!isRoutedLaneOperation(laneOperation)) {
           return {
             kind: 'result',
             status: CloudSyncBatchOperationStatus.Unsupported,
@@ -2410,7 +3136,7 @@ export class CloudSyncCoordinator {
     route: BackendRoute,
     session: SessionState,
     entry: { consent?: CloudSyncConsent },
-    body: unknown
+    body: CloudSyncRequestBody
   ): Promise<RequestOutcome> {
     if (isConsentRevoked(entry)) return REVOKED_OUTCOME;
     const [identity, sessionIdentity] = await Promise.all([
@@ -2422,24 +3148,39 @@ export class CloudSyncCoordinator {
     const refusal = identityRefusal(sessionIdentity, identity);
     if (refusal) return refusal;
     try {
-      await this.client.request({
+      const response = await this.client.request({
         route,
         params: { sessionId: session.sessionId },
         init: {
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            [SESSION_VERSION_RESULT_HEADER]: 'true',
+          },
           body: JSON.stringify(body),
           signal: AbortSignal.timeout(CLOUD_SYNC_REQUEST_TIMEOUT_MS),
         },
         identity,
       });
-      return { kind: 'result', status: CloudSyncBatchOperationStatus.Applied };
+      const answer = await readWriteAnswer(response);
+      return {
+        kind: 'result',
+        status: answer.superseded
+          ? CloudSyncBatchOperationStatus.Superseded
+          : CloudSyncBatchOperationStatus.Applied,
+        statusCode: response.status,
+        ...answer,
+      };
     } catch (error) {
       if (error instanceof OrganizationSwitchedError) return REVOKED_OUTCOME;
       const statusCode = getStatusCode(error);
       // As on the batch route, a failed request keeps its write queued
       // through the outage instead of spending per-operation attempts.
       if (isTransientRequestFailure(statusCode)) {
-        return { kind: 'requeue', statusCode };
+        return {
+          kind: 'requeue',
+          statusCode,
+          lost: mayFollowCommit(statusCode),
+        };
       }
       return {
         kind: 'result',
@@ -2450,40 +3191,76 @@ export class CloudSyncCoordinator {
     }
   }
 
-  private applyOutcomes(
-    operations: InFlightOperation[],
-    outcomes: Map<InFlightOperation, OperationOutcome>
+  /**
+   * Applies an operation's answer the moment it arrives. A session's later
+   * operations go out only after its earlier ones are answered, so each
+   * pending write's fence and each lane have followed this answer first.
+   */
+  private recordOutcome(
+    operation: InFlightOperation,
+    outcomes: Map<InFlightOperation, OperationOutcome>,
+    outcome: OperationOutcome
   ): void {
-    const requeuedMessages = new Map<SessionState, QueuedMessage[]>();
-    for (const operation of operations) {
-      this.inFlightOperations.delete(operation);
-      const outcome = outcomes.get(operation) ?? ERROR_OUTCOME;
-      if (outcome.kind === 'messages' && operation.kind === 'messages') {
-        this.applyMessageOutcomes(
-          operation,
-          outcome.outcomes,
-          requeuedMessages
-        );
-      } else {
-        this.applyOutcome(
-          operation,
-          outcome.kind === 'messages' ? ERROR_OUTCOME : outcome,
-          requeuedMessages
-        );
+    outcomes.set(operation, outcome);
+    this.followOwnWrites(operation.session, outcome);
+    this.inFlightOperations.delete(operation);
+    if (outcome.kind === 'messages' && operation.kind === 'messages') {
+      this.applyMessageOutcomes(operation, outcome.outcomes);
+    } else {
+      this.applyOutcome(
+        operation,
+        outcome.kind === 'messages' ? ERROR_OUTCOME : outcome
+      );
+    }
+  }
+
+  /**
+   * Every answer that reports a version raises the session's to it. An own
+   * write that reports the version it found the session at and the one it
+   * left moved the session with nothing landing in between, so each lane
+   * known at the first, and each pending write made against it, holds at the
+   * second. Outcomes are followed in the order their operations ran, and the
+   * messages the per-route fallback sent at once in the order their versions
+   * give, since every landed write moves the version forward. An answer that
+   * reports no such step moves no lane or pending write.
+   */
+  private followOwnWrites(
+    session: SessionState,
+    outcome: OperationOutcome
+  ): void {
+    const answers =
+      outcome.kind === 'messages' ? [...outcome.outcomes.values()] : [outcome];
+    for (const answer of answers) {
+      if (answer.kind === 'result' && answer.updatedAtMs !== undefined) {
+        session.version = Math.max(session.version, answer.updatedAtMs);
       }
     }
-    // Requeued messages go ahead of anything queued while they were in
-    // flight, in enqueue order, so the transcript keeps its order.
-    for (const [session, messages] of requeuedMessages) {
-      messages.sort((a, b) => a.seq - b.seq);
-      session.messages.unshift(...messages);
-      session.messageBytes += messages.reduce(
-        (total, entry) => total + entry.bytes,
-        0
-      );
-      // Requeues that only split a rejected append must not cost the
-      // session its oldest valid messages; the bound is for outages.
-      if (this.isHeldBackByFailure(session)) this.enforceMessageCap(session);
+    const steps = answers
+      .flatMap((answer) =>
+        answer.kind === 'result' &&
+        answer.previousUpdatedAtMs !== undefined &&
+        answer.updatedAtMs !== undefined
+          ? [{ from: answer.previousUpdatedAtMs, to: answer.updatedAtMs }]
+          : []
+      )
+      .sort((a, b) => a.from - b.from);
+    if (steps.length === 0) return;
+    const pending = [...session.lanes.values()];
+    for (const operation of this.inFlightOperations) {
+      if (operation.kind === 'lane' && operation.session === session) {
+        pending.push(operation.entry);
+      }
+    }
+    for (const { from, to } of steps) {
+      for (const known of Object.values(session.knownLanes)) {
+        if (known.version === from) known.version = to;
+      }
+      for (const entry of pending) {
+        const write = entry.operation;
+        if (isFencedLane(write) && write.fence?.updatedAtMs === from) {
+          entry.operation = { ...write, fence: { updatedAtMs: to } };
+        }
+      }
     }
   }
 
@@ -2495,8 +3272,7 @@ export class CloudSyncCoordinator {
    */
   private applyMessageOutcomes(
     operation: Extract<InFlightOperation, { kind: 'messages' }>,
-    outcomes: ReadonlyMap<QueuedMessage, RequestOutcome>,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
+    outcomes: ReadonlyMap<QueuedMessage, RequestOutcome>
   ): void {
     const groups = new Map<
       string,
@@ -2518,20 +3294,22 @@ export class CloudSyncCoordinator {
       }
     });
     for (const { outcome, entries } of groups.values()) {
-      this.applyOutcome({ ...operation, entries }, outcome, requeuedMessages);
+      this.applyOutcome({ ...operation, entries }, outcome);
     }
   }
 
   private applyOutcome(
     operation: InFlightOperation,
-    outcome: RequestOutcome,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
+    outcome: RequestOutcome
   ): void {
+    if (operation.kind !== 'messages' && isAnswerLost(outcome)) {
+      noteAnswerLost(operation.session.knownLanes, operation.entry.operation);
+    }
     if (outcome.kind === 'requeue') {
       // An outage can outlast anything waiting on the write, so callers
       // learn now that it did not land; the write stays queued for retry.
       for (const entry of operationEntries(operation)) settle(entry, false);
-      this.requeue(operation, requeuedMessages);
+      this.requeue(operation);
       return;
     }
     if (outcome.kind === 'unauthorized' || outcome.kind === 'revoked') {
@@ -2542,24 +3320,36 @@ export class CloudSyncCoordinator {
     const { status, statusCode } = outcome;
     if (outcome.errorCode === CloudSyncBatchErrorCode.SessionSyncDisabled) {
       operation.session.contentSyncForbidden = true;
+      this.enqueuePullRequestLinksOf(operation);
     }
     if (
       operation.kind === 'messages' &&
-      this.splitRejectedMessages(operation, status, requeuedMessages)
+      (this.splitRejectedMessages(operation, status) ||
+        this.resendWithSenderInText(operation, outcome))
     ) {
       return;
     }
 
     if (isAppliedStatus(status)) {
-      this.applySuccess(operation);
+      if (
+        operation.kind === 'create' &&
+        status === CloudSyncBatchOperationStatus.Applied
+      ) {
+        learnWrite(
+          operation.session,
+          operation.entry.operation,
+          outcome.updatedAtMs
+        );
+      }
+      this.applySuccess(operation, outcome.updatedAtMs);
       return;
     }
     if (operation.kind === 'create') {
-      this.handleCreateFailure(operation, status, statusCode);
+      this.handleCreateFailure(operation, outcome);
       return;
     }
     const { session } = operation;
-    const type = operation.body.type;
+    const type = batchOperationOf(operation).type;
     if (
       type === CloudSyncBatchOperationType.RegisterMetadata &&
       status !== CloudSyncBatchOperationStatus.Error
@@ -2575,14 +3365,19 @@ export class CloudSyncCoordinator {
       );
       return;
     }
+    if (
+      type === CloudSyncBatchOperationType.UpdateMessageReactions &&
+      status === CloudSyncBatchOperationStatus.Unsupported
+    ) {
+      // A backend predating reactions has nowhere to keep them, and its batch
+      // answer already warned once for the type; each later reaction change
+      // would otherwise warn again.
+      this.drop(operation);
+      return;
+    }
     switch (status) {
       case CloudSyncBatchOperationStatus.NotFound:
-        this.handleMissingSession(
-          operation,
-          statusCode,
-          outcome.errorCode,
-          requeuedMessages
-        );
+        this.handleMissingSession(operation, statusCode, outcome.errorCode);
         return;
       case CloudSyncBatchOperationStatus.Forbidden:
         this.drop(operation);
@@ -2595,14 +3390,113 @@ export class CloudSyncCoordinator {
           });
         }
         return;
+      case CloudSyncBatchOperationStatus.Superseded:
+        if (operation.kind === 'lane') {
+          this.handleSuperseded(operation, outcome);
+        } else {
+          this.dropFailedWrite(operation, outcome);
+        }
+        return;
       case CloudSyncBatchOperationStatus.Invalid:
       case CloudSyncBatchOperationStatus.TooLarge:
       case CloudSyncBatchOperationStatus.Conflict:
       case CloudSyncBatchOperationStatus.Unsupported:
-        this.dropFailedWrite(operation, status, statusCode);
+        this.dropFailedWrite(operation, outcome);
         return;
       default:
-        this.retryOperation(operation, status, statusCode, requeuedMessages);
+        this.retryOperation(operation, outcome);
+    }
+  }
+
+  /**
+   * A handed-off state write (the only kind fenced) refused because the
+   * session had moved past the version it was made against; its lane is
+   * known to hold what the refusal found from then on. Its process can no
+   * longer correct it, so it is sent again only while the lane holds the
+   * value its process knew there (the write it lost to was in another lane)
+   * or one of its process's writes whose answer was lost (the write it lost
+   * to was its own; the write being answered never counts, since this is its
+   * answer), and only as an Idle, since a replayed Running could outlive its
+   * process. It never counts a status its process's create may have kept
+   * (see laneValueAfter), and one whose lane its process had learned
+   * nothing of is dropped. Otherwise another writer set the lane since, and
+   * the write settles with that value, as does a value queued behind it,
+   * which was made before its process learned it. Either way a lane that
+   * already holds all the write sets leaves nothing to send. Lane values
+   * leave out a status's attention, which only a non-Idle status could
+   * carry, and that is never resent. A refusal reports where the session
+   * stands rather than a failure, so it spends none of the write's attempts.
+   * A write still its process's is resent once, against the version its
+   * refusal reported, and that resend is progress, so a final flush sends it
+   * whatever else lands; refused again, it is handed on unsent to the next
+   * courier against the version that refusal reported.
+   */
+  private handleSuperseded(
+    operation: Extract<InFlightOperation, { kind: 'lane' }>,
+    {
+      updatedAtMs,
+      superseded,
+    }: Pick<CloudSyncLaneWriteResponse, 'updatedAtMs' | 'superseded'>
+  ): void {
+    const { session, entry } = operation;
+    const write = entry.operation;
+    if (!isFencedLane(write)) {
+      this.cycleMadeProgress = true;
+      settle(entry, true);
+      return;
+    }
+    const held =
+      superseded?.held?.type === write.type ? superseded.held : undefined;
+    const { value: known, unanswered } = session.knownLanes[write.type];
+    // Ownership is by value alone, so two peer writes count as the exited
+    // process's own and are replaced as an unfenced write would replace
+    // them: an identical value committed while one of its writes' answers
+    // was lost, and a change to the confirmed value that the peer then
+    // restored. Prem keeps one version per session and none per lane, so
+    // neither can be told apart from the process's own commit.
+    const stillOurs =
+      held !== undefined &&
+      isAmong(held, known ? [known, ...unanswered] : unanswered);
+    const holdsWrite = held !== undefined && holdsLaneWrite(held, write);
+    const resend =
+      stillOurs &&
+      !holdsWrite &&
+      updatedAtMs !== undefined &&
+      !(
+        write.type === CloudSyncBatchOperationType.UpdateDroidStatus &&
+        write.droidStatus !== DroidExecutionStatus.Idle
+      );
+    if (held) learnLane(session, held, updatedAtMs);
+    if (resend) {
+      entry.refusal =
+        entry.refusal === undefined
+          ? CloudSyncRefusal.Resent
+          : CloudSyncRefusal.HandedOn;
+      entry.operation = { ...write, fence: { updatedAtMs } };
+      if (entry.refusal === CloudSyncRefusal.Resent) {
+        this.cycleMadeProgress = true;
+      }
+      this.requeue(operation);
+    } else {
+      this.cycleMadeProgress = true;
+      settle(entry, true);
+      if (!stillOurs && known === undefined) {
+        logWarnOnce(
+          `cloud-sync-unobserved-handoff-dropped-${write.type}`,
+          'Cloud sync dropped a handed-off state write its process made before learning what its lane held',
+          { type: write.type }
+        );
+      }
+    }
+    logInfo('[CloudSync] State write superseded', {
+      sessionId: session.sessionId,
+      type: write.type,
+      outcome: resend ? entry.refusal : holdsWrite ? 'held' : 'dropped',
+    });
+    const queued = session.lanes.get(write.type);
+    if (held && !stillOurs && queued && isFencedLane(queued.operation)) {
+      session.lanes.delete(write.type);
+      settle(queued, true);
     }
   }
 
@@ -2615,8 +3509,7 @@ export class CloudSyncCoordinator {
    */
   private splitRejectedMessages(
     operation: Extract<InFlightOperation, { kind: 'messages' }>,
-    status: CloudSyncBatchOperationStatus,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
+    status: CloudSyncBatchOperationStatus
   ): boolean {
     if (
       operation.entries.length <= 1 ||
@@ -2629,16 +3522,75 @@ export class CloudSyncCoordinator {
       entry.operationLimit = operationLimit;
     }
     this.cycleMadeProgress = true;
-    this.requeue(operation, requeuedMessages);
+    this.requeue(operation);
     return true;
   }
 
-  private applySuccess(operation: InFlightOperation): void {
+  /**
+   * A customer-hosted Prem upgrades on its own schedule, and one older than
+   * the `top-level` sender refuses a message carrying it as invalid. Once a
+   * split has isolated such a message, it is sent once more with the sender
+   * in its text; that form has no sender, so a second refusal drops it.
+   */
+  private resendWithSenderInText(
+    operation: Extract<InFlightOperation, { kind: 'messages' }>,
+    { status, statusCode }: ResultOutcome
+  ): boolean {
+    const [entry] = operation.entries;
+    if (
+      operation.entries.length !== 1 ||
+      !entry ||
+      status !== CloudSyncBatchOperationStatus.Invalid ||
+      statusCode !== HttpStatusCode.BadRequest
+    ) {
+      return false;
+    }
+    const legacy = withTopLevelSenderInText(entry.message);
+    if (!legacy) return false;
+    // The header block can make an image-first message larger than before.
+    const fitted = fitMessageToSyncLimit(legacy);
+    entry.message = fitted.message;
+    entry.bytes = fitted.bytes;
+    this.cycleMadeProgress = true;
+    this.requeue(operation);
+    return true;
+  }
+
+  /**
+   * A refused artifacts snapshot still records its pull request links, which
+   * are session metadata the organization keeps while its session sync is off.
+   */
+  private enqueuePullRequestLinksOf(operation: InFlightOperation): void {
+    if (
+      operation.kind !== 'lane' ||
+      operation.entry.operation.type !==
+        CloudSyncBatchOperationType.UpdateArtifacts
+    ) {
+      return;
+    }
+    const artifacts = toPullRequestLinkArtifacts(
+      operation.entry.operation.artifacts
+    );
+    if (artifacts.length === 0) return;
+    void this.enqueueLane({
+      sessionId: operation.session.sessionId,
+      type: CloudSyncBatchOperationType.UpdatePullRequestLinks,
+      artifacts,
+    });
+  }
+
+  private applySuccess(
+    operation: InFlightOperation,
+    updatedAtMs: number | undefined
+  ): void {
     const { session } = operation;
     this.cycleMadeProgress = true;
     // A registration stores a record of its own, which proves nothing
     // about the session a failed create left missing.
-    if (operation.body.type !== CloudSyncBatchOperationType.RegisterMetadata) {
+    if (
+      batchOperationOf(operation).type !==
+      CloudSyncBatchOperationType.RegisterMetadata
+    ) {
       this.noteSessionReachable(session);
     }
     switch (operation.kind) {
@@ -2653,7 +3605,7 @@ export class CloudSyncCoordinator {
         this.reportDroppedMessages(session);
         return;
       case 'lane':
-        this.recordSynced(session, operation.entry.operation);
+        this.recordSynced(session, operation.entry.operation, updatedAtMs);
         settle(operation.entry, true);
         return;
       default:
@@ -2662,10 +3614,12 @@ export class CloudSyncCoordinator {
   }
 
   /**
-   * Any landed write proves the session exists: writes the failed-create
-   * window retained go out with the next flush.
+   * Any landed write proves the session exists: it is acknowledged, and
+   * writes the failed-create window retained go out with the next flush.
    */
   private noteSessionReachable(session: SessionState): void {
+    session.acknowledged = true;
+    session.missingResults = 0;
     if (session.createFailedAtMs === undefined) return;
     session.createFailedAtMs = undefined;
     if (hasQueuedWork(session)) {
@@ -2678,19 +3632,22 @@ export class CloudSyncCoordinator {
     for (const entry of operationEntries(operation)) settle(entry, false);
   }
 
-  /** Drops a write the backend did not take and reports why. */
+  /**
+   * Drops a write the backend did not take and reports why. Messages the
+   * per-route fallback drops together report their first answer's code.
+   */
   private dropFailedWrite(
     operation: InFlightOperation,
-    status: CloudSyncBatchOperationStatus,
-    statusCode: number | undefined,
+    { status, statusCode, errorCode }: ResultOutcome,
     attempt?: number
   ): void {
     this.drop(operation);
     logWarn('Cloud sync write failed', {
       sessionId: operation.session.sessionId,
-      type: operation.body.type,
+      type: batchOperationOf(operation).type,
       statusCode,
       reason: status,
+      code: errorCode,
       ...(attempt !== undefined ? { attempt } : {}),
       count: operationEntries(operation).length,
     });
@@ -2698,20 +3655,32 @@ export class CloudSyncCoordinator {
 
   private handleCreateFailure(
     operation: Extract<InFlightOperation, { kind: 'create' }>,
-    status: CloudSyncBatchOperationStatus,
-    statusCode: number | undefined
+    outcome: ResultOutcome
   ): void {
     const { session, entry } = operation;
     const { sessionId } = session;
+    const { status, statusCode } = outcome;
     switch (status) {
       case CloudSyncBatchOperationStatus.Conflict:
-        this.dropFailedWrite(operation, status, statusCode);
+        session.acknowledged = true;
+        this.dropFailedWrite(operation, outcome);
         return;
       case CloudSyncBatchOperationStatus.Invalid:
       case CloudSyncBatchOperationStatus.TooLarge:
       case CloudSyncBatchOperationStatus.Forbidden:
       case CloudSyncBatchOperationStatus.Unsupported:
-        this.dropFailedWrite(operation, status, statusCode);
+        // The backend's verdict on a payload does not change, so the payload
+        // its schema refused is not kept for a later write to send again.
+        // Only the batch route names that refusal. A create queued since
+        // was offered after this one, and its payload stays.
+        if (
+          status === CloudSyncBatchOperationStatus.Invalid &&
+          outcome.errorCode === CloudSyncBatchErrorCode.InvalidOperation &&
+          !session.create
+        ) {
+          session.createOperation = undefined;
+        }
+        this.dropFailedWrite(operation, outcome);
         this.openFailedCreateWindow(session);
         return;
       default:
@@ -2745,9 +3714,9 @@ export class CloudSyncCoordinator {
   }
 
   /**
-   * Retains the session's queued writes for SESSION_CREATE_FAILED_RETRY_MS.
-   * Their callers learn now that the write did not land; the writes stay
-   * queued and go out when the window ends or the session proves reachable.
+   * Retains the session's queued writes for failedCreateWindowMs. Their
+   * callers learn now that the write did not land; the writes stay queued
+   * and go out when the window ends or the session proves reachable.
    */
   private openFailedCreateWindow(session: SessionState): void {
     session.createFailedAtMs = Date.now();
@@ -2765,22 +3734,67 @@ export class CloudSyncCoordinator {
   private handleMissingSession(
     operation: Exclude<InFlightOperation, { kind: 'create' }>,
     statusCode: number | undefined,
-    errorCode: string | undefined,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
+    errorCode: string | undefined
   ): void {
     const { session } = operation;
-    const type = operation.body.type;
+    const type = batchOperationOf(operation).type;
     // A create is still on its ladder: wait behind it.
     if (session.create) {
-      this.requeue(operation, requeuedMessages);
+      this.requeue(operation);
       return;
     }
     if (session.handedOff) {
-      this.dropHandedOffSession(operation, requeuedMessages);
+      this.dropHandedOffSession(operation);
+      return;
+    }
+    // Pull request links only update a record, and a backend predating them
+    // answers their route the same way, so they never recreate the session
+    // or hold its other writes back. Links sent alongside a registration that
+    // has not landed yet wait for it.
+    if (type === CloudSyncBatchOperationType.UpdatePullRequestLinks) {
+      if (session.lanes.has(CloudSyncBatchOperationType.RegisterMetadata)) {
+        this.requeue(operation);
+        return;
+      }
+      logInfo(
+        'Cloud sync dropped pull request links for a session missing from the cloud',
+        { sessionId: session.sessionId, statusCode, code: errorCode }
+      );
+      this.drop(operation);
+      return;
+    }
+    // Mission metadata only updates a session record, so a record the cloud
+    // does not have (deleted, another account's, registered while sync was
+    // off) is nothing to recreate or wait for: a later live update or an
+    // eligible backfill carries the latest snapshot anyway. The rejected
+    // snapshot is dropped, and the window this result opens holds the next
+    // one back, so an actively written mission costs one attempt per window
+    // instead of one per coalesced write. It stays ahead of the recreate gate
+    // below: mission metadata must never promote a sync-off record into a
+    // create. A result that arrives while this round's window is already open
+    // (a batch carrying a transcript and a snapshot, messages first) has
+    // nothing to grow, or one round would double the backoff twice.
+    if (type === CloudSyncBatchOperationType.UpdateMissionMetadata) {
+      if (!this.isInsideFailedCreateWindow(session)) {
+        session.missingResults += 1;
+        this.openFailedCreateWindow(session);
+      }
+      logInfo(
+        'Cloud sync dropped mission metadata for a session missing from the cloud',
+        {
+          sessionId: session.sessionId,
+          statusCode,
+          code: errorCode,
+          // A window a create failure opened has no missing result behind it,
+          // and every attempt this lane logs is at least its first.
+          attempt: Math.max(session.missingResults, 1),
+        }
+      );
+      this.drop(operation);
       return;
     }
     if (this.isInsideFailedCreateWindow(session)) {
-      this.retain(operation, requeuedMessages);
+      this.retain(operation);
       return;
     }
     const entries = operationEntries(operation);
@@ -2793,13 +3807,15 @@ export class CloudSyncCoordinator {
       this.drop(operation);
       return;
     }
+    const foundSyncOffRecord =
+      errorCode === CloudSyncBatchErrorCode.MetadataOnlySession;
     // Only a content write that found the sync-off record may recreate a
     // session this process did not create: a session deleted on the web is
     // missing too, and recreating it would bring it back.
     if (
       !session.createOperation &&
       session.recreate &&
-      errorCode === CloudSyncBatchErrorCode.MetadataOnlySession &&
+      foundSyncOffRecord &&
       type !== CloudSyncBatchOperationType.UpdateDroidStatus
     ) {
       session.createOperation = session.recreate();
@@ -2807,15 +3823,27 @@ export class CloudSyncCoordinator {
       session.recreate = undefined;
       session.isRecreateHosted = undefined;
     }
-    if (!session.createOperation) {
-      // A session this process never created (e.g. resumed) has nothing to
-      // recreate it from, and that will not change within the window: open
-      // it so this warning fires once per window, not once per write.
-      logWarn('Cloud sync cannot self-heal missing session', {
-        sessionId: session.sessionId,
-        type,
-      });
-      this.retain(operation, requeuedMessages);
+    if (
+      !session.createOperation ||
+      (session.acknowledged && !foundSyncOffRecord)
+    ) {
+      // Nothing recreates a session the backend has acknowledged, and one
+      // this process never created (e.g. resumed) has nothing to recreate it
+      // from: an expected absence (deleted on the web, another account's,
+      // never synced), not a failure more attempts repair. The write is
+      // retained behind a window that doubles with each result, since only a
+      // reload or a landed write can end the episode. Each attempt logs
+      // once, so retry traffic stays measurable per session.
+      session.missingResults += 1;
+      logInfo(
+        'Cloud sync is retaining writes for a session missing from the cloud',
+        {
+          sessionId: session.sessionId,
+          type,
+          attempt: session.missingResults,
+        }
+      );
+      this.retain(operation);
       this.openFailedCreateWindow(session);
       return;
     }
@@ -2824,6 +3852,8 @@ export class CloudSyncCoordinator {
       type,
     });
     this.cycleMadeProgress = true;
+    // The create ladder's own failure window starts over at the base length.
+    session.missingResults = 0;
     session.create = {
       operation: session.createOperation,
       consent: session.createConsent,
@@ -2833,7 +3863,7 @@ export class CloudSyncCoordinator {
       healed: false,
     };
     for (const entry of entries) entry.healed = true;
-    this.requeue(operation, requeuedMessages);
+    this.requeue(operation);
   }
 
   /**
@@ -2841,16 +3871,13 @@ export class CloudSyncCoordinator {
    * its user, so it is not recreated: its writes, queued and answered, drop.
    */
   private dropHandedOffSession(
-    operation: Exclude<InFlightOperation, { kind: 'create' }>,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
+    operation: Exclude<InFlightOperation, { kind: 'create' }>
   ): void {
     const { session } = operation;
     const queued: QueuedEntry[] = [
-      ...(requeuedMessages.get(session) ?? []),
       ...session.messages,
       ...session.lanes.values(),
     ];
-    requeuedMessages.delete(session);
     this.handedOffDropped += operationEntries(operation).length + queued.length;
     this.drop(operation);
     for (const entry of queued) settle(entry, false);
@@ -2861,9 +3888,7 @@ export class CloudSyncCoordinator {
 
   private retryOperation(
     operation: Exclude<InFlightOperation, { kind: 'create' }>,
-    status: CloudSyncBatchOperationStatus,
-    statusCode: number | undefined,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
+    outcome: ResultOutcome
   ): void {
     const { session } = operation;
     for (const entry of operationEntries(operation)) entry.attempts += 1;
@@ -2875,8 +3900,7 @@ export class CloudSyncCoordinator {
       if (exhausted.length > 0) {
         this.dropFailedWrite(
           { ...operation, entries: exhausted },
-          status,
-          statusCode,
+          outcome,
           highestAttempt(exhausted)
         );
         const remaining = operation.entries.filter(
@@ -2888,44 +3912,46 @@ export class CloudSyncCoordinator {
     }
     const attempt = highestAttempt(operationEntries(retried));
     if (attempt >= CLOUD_SYNC_OPERATION_MAX_ATTEMPTS) {
-      this.dropFailedWrite(retried, status, statusCode, attempt);
+      this.dropFailedWrite(retried, outcome, attempt);
       return;
     }
     session.notBeforeMs = Math.max(
       session.notBeforeMs ?? 0,
       Date.now() + CLOUD_SYNC_OPERATION_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1)
     );
-    this.requeue(retried, requeuedMessages);
+    this.requeue(retried);
   }
 
   /** Requeues an operation whose callers already learned it did not land. */
-  private retain(
-    operation: InFlightOperation,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
-  ): void {
+  private retain(operation: InFlightOperation): void {
     for (const entry of operationEntries(operation)) {
       settle(entry, false);
       entry.healed = false;
     }
-    this.requeue(operation, requeuedMessages);
+    this.requeue(operation);
   }
 
-  private requeue(
-    operation: InFlightOperation,
-    requeuedMessages: Map<SessionState, QueuedMessage[]>
-  ): void {
+  private requeue(operation: InFlightOperation): void {
     const { session } = operation;
     session.dueAtMs = Math.min(session.dueAtMs ?? Infinity, Date.now());
     switch (operation.kind) {
       case 'create':
         this.requeueCreate(session, operation.entry);
         return;
-      case 'messages': {
-        const messages = requeuedMessages.get(session) ?? [];
-        messages.push(...operation.entries);
-        requeuedMessages.set(session, messages);
+      case 'messages':
+        // Back in enqueue order, ahead of anything queued while they were
+        // in flight, so the transcript keeps its order.
+        session.messages = [...operation.entries, ...session.messages].sort(
+          (a, b) => a.seq - b.seq
+        );
+        session.messageBytes += operation.entries.reduce(
+          (total, entry) => total + entry.bytes,
+          0
+        );
+        // Requeues that only split a rejected append must not cost the
+        // session its oldest valid messages; the bound is for outages.
+        if (this.isHeldBackByFailure(session)) this.enforceMessageCap(session);
         return;
-      }
       case 'lane': {
         const { entry } = operation;
         const newer = session.lanes.get(entry.operation.type);
@@ -2980,8 +4006,6 @@ export class CloudSyncCoordinator {
       count -= 1;
       bytes -= entry.bytes;
       session.messageBytes -= entry.bytes;
-      this.queuedMessageCount -= 1;
-      this.queuedMessageBytes -= entry.bytes;
       session.droppedMessages += 1;
       settle(entry, false);
     }

@@ -9,7 +9,11 @@
  * backend converges the mirror to it, deleting docs that are no longer
  * present (AUT-1223). Because of that, a section whose state cannot be
  * determined (an unexpected FS error mid-walk) is omitted entirely rather
- * than reported as empty, so a transient error never wipes the mirror.
+ * than reported as empty, so a transient error never wipes the mirror. The
+ * exceptions are a `daemon_owned` memory upload (`AutomationMemorySyncMode`),
+ * which lists only the files the daemon writes and is merged rather than
+ * converged, and a `cloud_owned` skills upload (`AutomationSkillsSyncMode`),
+ * which lists no skills and says so.
  *
  * The scaffold is also the run session's default cwd, so an agent can grow
  * `memory/` or a skill directory without bound (clones, build output, logs).
@@ -20,14 +24,17 @@
  * streamed rather than listed, and a section with too many files to report
  * faithfully is omitted rather than serialized.
  */
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
 import {
+  AUTOMATION_DAEMON_OWNED_MEMORY_FILES,
   AUTOMATION_MEMORY_DIR,
+  AUTOMATION_RUN_RECORDS_FILE,
   AUTOMATION_SECRETS_FILE,
   AUTOMATION_SKILLS_DIR,
+  AUTOMATION_SKILL_FILE,
+  MAX_AUTOMATION_MEMORY_FILE_READ_BYTES,
   MAX_SYNCED_AUTOMATION_MEMORY_FILES,
   MAX_SYNCED_AUTOMATION_SKILL_FILES,
   MAX_SYNCED_CONTENT_BYTES_PER_AUTOMATION,
@@ -35,7 +42,25 @@ import {
 } from '@factory/common/automations';
 import { logWarn, logWarnOnce } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import { automationRunRecordKey } from '@factory/utils/automations';
+import { assertNever } from '@factory/utils/errors';
+import { getErrorCode } from '@factory/utils/errors/errorCode';
 
+import { loadAutomationState } from './automation-state';
+import { AutomationFileOverReadBoundError } from './errors';
+import {
+  lstatIfExists,
+  readRegularFileNoFollow,
+  sha256Hex,
+} from './memory-files';
+import { AutomationRunRecordKeySchema } from './schemas';
+
+import type {
+  AutomationMemorySyncMode,
+  AutomationSkillsSyncMode,
+  CollectAutomationSyncContentOptions,
+} from './types';
+import type { AutomationContentSection } from '@factory/common/automations';
 import type {
   AutomationSyncContent,
   AutomationSyncFileEntry,
@@ -47,11 +72,6 @@ import type {
  * and skill supporting files alike so host secrets can't be mirrored.
  */
 const EXCLUDED_SYNC_FILES = new Set([AUTOMATION_SECRETS_FILE]);
-
-const SKILL_FILE = 'SKILL.md';
-
-/** The two mirrored sections; the only location detail the logs carry. */
-type SyncSection = typeof AUTOMATION_MEMORY_DIR | typeof AUTOMATION_SKILLS_DIR;
 
 /**
  * One static message for every omitted section; `reason` says which case.
@@ -130,19 +150,32 @@ function isBinary(buffer: Buffer): boolean {
   return buffer.includes(0);
 }
 
-/** The errno code (`ENOENT`, `EACCES`, ...) of a Node FS error, if any. */
-function getErrorCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? String(error.code)
-    : undefined;
-}
-
 function isMissingFileError(error: unknown): boolean {
   return getErrorCode(error) === 'ENOENT';
 }
 
-function sha256(input: Buffer | string): string {
-  return crypto.createHash('sha256').update(input).digest('hex');
+/** The manifest entry for a file's bytes, already read and under the per-file cap. */
+function fileEntryFromBuffer({
+  fileId,
+  buffer,
+  updatedAt,
+  budget,
+}: {
+  fileId: string;
+  buffer: Buffer;
+  updatedAt: number;
+  budget: ContentBudget;
+}): AutomationSyncFileEntry {
+  const contentSynced =
+    !isBinary(buffer) && budget.tryCharge(buffer.byteLength);
+  return {
+    fileId,
+    ...(contentSynced && { content: buffer.toString('utf-8') }),
+    contentSynced,
+    fingerprint: sha256Hex(buffer),
+    sizeBytes: buffer.byteLength,
+    updatedAt,
+  };
 }
 
 /**
@@ -182,23 +215,18 @@ async function readFileEntry({
       return {
         fileId,
         contentSynced: false,
-        fingerprint: sha256(`${stats.size}:${updatedAt}`),
+        fingerprint: sha256Hex(`${stats.size}:${updatedAt}`),
         sizeBytes: stats.size,
         updatedAt,
       };
     }
 
-    const buffer = await fs.promises.readFile(filePath);
-    const contentSynced =
-      !isBinary(buffer) && budget.tryCharge(buffer.byteLength);
-    return {
+    return fileEntryFromBuffer({
       fileId,
-      ...(contentSynced && { content: buffer.toString('utf-8') }),
-      contentSynced,
-      fingerprint: sha256(buffer),
-      sizeBytes: buffer.byteLength,
+      buffer: await fs.promises.readFile(filePath),
       updatedAt,
-    };
+      budget,
+    });
   } catch (error) {
     if (isMissingFileError(error)) {
       return null;
@@ -283,7 +311,8 @@ async function collectSection<T>({
   collect,
 }: {
   automationPath: string;
-  source: SyncSection;
+  /** The mirrored section; the only location detail the logs carry. */
+  source: AutomationContentSection;
   budget: ContentBudget;
   collect: () => Promise<T>;
 }): Promise<T | undefined> {
@@ -351,8 +380,8 @@ async function collectSkills(
       for (const dir of skillDirs) {
         const skillDir = path.join(skillsDir, dir.name);
         const skillEntry = await readFileEntry({
-          filePath: path.join(skillDir, SKILL_FILE),
-          fileId: SKILL_FILE,
+          filePath: path.join(skillDir, AUTOMATION_SKILL_FILE),
+          fileId: AUTOMATION_SKILL_FILE,
           budget,
         });
         if (!skillEntry) {
@@ -361,7 +390,7 @@ async function collectSkills(
 
         const relPaths = (await listFilesRecursive(skillDir, counter)).filter(
           (relPath) =>
-            relPath !== SKILL_FILE &&
+            relPath !== AUTOMATION_SKILL_FILE &&
             !EXCLUDED_SYNC_FILES.has(path.basename(relPath))
         );
         const supportingFiles = await readFileEntries({
@@ -430,6 +459,256 @@ async function collectMemoryFiles(
 }
 
 /**
+ * The records of a `runs.json` text that belong to the run `key` names, or
+ * undefined when the text is not the daemon's record list. The rest of the
+ * file is the history the run restored at start, which the mirror already
+ * holds in a possibly newer form; uploading it back would present it as
+ * news (`otherRuns`). Records of another shape are dropped, not the file,
+ * and counted apart (`malformed`): a key is all that is read here, and a
+ * malformed record of the current run would otherwise vanish into an
+ * apparently successful empty upload.
+ */
+function selectRunRecords(
+  text: string,
+  key: string | undefined
+): { records: unknown[]; malformed: number; otherRuns: number } | undefined {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch (error) {
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+  if (!Array.isArray(parsed)) return undefined;
+  const records: unknown[] = [];
+  let malformed = 0;
+  let otherRuns = 0;
+  for (const entry of parsed) {
+    // Each entry on its own, as the read path reads them: one of another
+    // shape is counted, not the file. The entry travels as written.
+    const keyed = AutomationRunRecordKeySchema.safeParse(entry);
+    if (!keyed.success) malformed += 1;
+    else if (automationRunRecordKey(keyed.data) !== key) otherRuns += 1;
+    else records.push(entry);
+  }
+  return { records, malformed, otherRuns };
+}
+
+/**
+ * The daemon-owned memory files only (`state.json`, `runs.json`): each is
+ * listed when it exists on disk as a regular file and could be read, and
+ * one that could not be (a symlink or other non-regular file, a read past
+ * its bound, a `runs.json` that is not a record list) is logged and left
+ * out while the other is still uploaded, so the list may be shorter than
+ * the files on disk, or empty. Undefined only when the section as a whole
+ * fails (`collectSection`). No directory walk: the paths are fixed, and a
+ * file the daemon has not written yet is simply absent. Each path is read
+ * the way the memory store reads a file (`readRegularFileNoFollow`): opened
+ * without following a symlink and read through a descriptor checked to be a
+ * regular file, so a `runs.json` swapped for a symlink to `secrets.json`
+ * between a check and the read cannot send the secrets under the allowed
+ * file id. `runs.json` is reduced to the records keyed by `runRecordKey`
+ * (`selectRunRecords`). Not a manifest, so an empty result tells the
+ * backend nothing to prune.
+ */
+async function collectDaemonOwnedMemoryFiles(
+  automationPath: string,
+  budget: ContentBudget,
+  runRecordKey: string | undefined
+): Promise<AutomationSyncFileEntry[] | undefined> {
+  const memoryDir = path.join(automationPath, AUTOMATION_MEMORY_DIR);
+  return collectSection({
+    automationPath,
+    source: AUTOMATION_MEMORY_DIR,
+    budget,
+    collect: async () => {
+      const entries: AutomationSyncFileEntry[] = [];
+      for (const relPath of AUTOMATION_DAEMON_OWNED_MEMORY_FILES) {
+        const filePath = path.join(memoryDir, relPath);
+        const fileId = encodeURIComponent(relPath);
+        // The upload of `runs.json` is the current run's records, not the
+        // file, so the per-file cap applies to that selection: the restored
+        // history can sit just under the cap and the run's own terminal
+        // record push the whole file over it, and skipping the file there
+        // would lose the outcome with the temporary Computer.
+        // The read bound is the one the daemon writes the file under
+        // (`writeRunOutcomeRecords`), so any history it kept is read.
+        const readLimit =
+          relPath === AUTOMATION_RUN_RECORDS_FILE
+            ? MAX_AUTOMATION_MEMORY_FILE_READ_BYTES
+            : MAX_SYNCED_FILE_BYTES;
+        const stats = lstatIfExists(filePath);
+        if (stats === undefined) continue;
+        let buffer: Buffer | undefined;
+        try {
+          // Bounded as it is read: the size just checked does not hold a
+          // file a run script is still appending to.
+          buffer = readRegularFileNoFollow(filePath, readLimit);
+        } catch (error) {
+          if (error instanceof AutomationFileOverReadBoundError) {
+            logWarn(
+              '[Automation] Daemon-owned memory file exceeds the per-file cap; not uploaded',
+              { path: relPath, limit: readLimit }
+            );
+          } else {
+            // A symlink, FIFO or device at the path, or an unreadable file.
+            logWarn(
+              '[Automation] Daemon-owned memory file could not be read; not uploaded',
+              { path: relPath, errnoCode: getErrorCode(error) }
+            );
+          }
+          continue;
+        }
+        if (buffer === undefined) continue;
+        const updatedAt = Math.round(stats.mtimeMs);
+        if (relPath === AUTOMATION_RUN_RECORDS_FILE) {
+          const selected = isBinary(buffer)
+            ? undefined
+            : selectRunRecords(buffer.toString('utf-8'), runRecordKey);
+          if (selected === undefined) {
+            logWarn(
+              '[Automation] Daemon-owned run records are not a record list; not uploaded',
+              { path: relPath }
+            );
+            continue;
+          }
+          if (selected.malformed > 0) {
+            // Apart from the records of other runs, which are left out by
+            // design; a malformed record of this run must not vanish into
+            // an apparently successful empty upload.
+            logWarn(
+              '[Automation] Daemon-owned run records skipped as malformed',
+              {
+                path: relPath,
+                skippedCount: selected.malformed,
+                count: selected.records.length,
+                totalCount: selected.records.length + selected.otherRuns,
+              }
+            );
+          }
+          buffer = Buffer.from(
+            JSON.stringify(selected.records, null, 2),
+            'utf-8'
+          );
+          if (buffer.byteLength > MAX_SYNCED_FILE_BYTES) {
+            logWarn(
+              '[Automation] Daemon-owned run records exceed the per-file cap; not uploaded',
+              { path: relPath, limit: MAX_SYNCED_FILE_BYTES }
+            );
+            continue;
+          }
+        }
+        entries.push(
+          fileEntryFromBuffer({ fileId, buffer, updatedAt, budget })
+        );
+      }
+      return entries;
+    },
+  });
+}
+
+/** The memory section in the form `mode` asks for; undefined when it is omitted. */
+async function collectMemorySection(
+  automationPath: string,
+  budget: ContentBudget,
+  mode: AutomationMemorySyncMode
+): Promise<
+  | Pick<AutomationSyncContent, 'memoryFiles' | 'daemonOwnedMemoryFiles'>
+  | undefined
+> {
+  switch (mode.kind) {
+    case 'manifest': {
+      const memoryFiles = await collectMemoryFiles(automationPath, budget);
+      return memoryFiles === undefined ? undefined : { memoryFiles };
+    }
+    case 'daemon_owned': {
+      const daemonOwnedMemoryFiles = await collectDaemonOwnedMemoryFiles(
+        automationPath,
+        budget,
+        mode.runRecordKey
+      );
+      return daemonOwnedMemoryFiles === undefined
+        ? undefined
+        : { daemonOwnedMemoryFiles };
+    }
+    case 'omit':
+      return undefined;
+    default:
+      return assertNever(mode);
+  }
+}
+
+/** The skills section in the form `mode` asks for; undefined when it is omitted. */
+async function collectSkillsSection(
+  automationPath: string,
+  budget: ContentBudget,
+  mode: AutomationSkillsSyncMode
+): Promise<
+  Pick<AutomationSyncContent, 'skills' | 'skillsUploadMode'> | undefined
+> {
+  switch (mode.kind) {
+    case 'manifest': {
+      const skills = await collectSkills(automationPath, budget);
+      return skills === undefined ? undefined : { skills };
+    }
+    case 'cloud_owned':
+      return { skillsUploadMode: 'cloud_owned' };
+    case 'omit':
+      return undefined;
+    default:
+      return assertNever(mode);
+  }
+}
+
+/**
+ * How an automation's memory and skills sections are uploaded. An
+ * automation hosted on an execution-template Computer uploads only the
+ * memory files the daemon writes (`daemonOwnedMemoryFiles`): every other
+ * memory write of its run already went through the backend, and a
+ * whole-folder upload from the temporary disk would undo cloud edits. Its
+ * `runs.json` is reduced to the current run's own records, the ones keyed
+ * by the session `registerAutomationRun` stamped as `lastRunSessionId`;
+ * the rest is restored history. Likewise it uploads no skills at all
+ * (`skillsUploadMode: 'cloud_owned'`): the run's skill changes went through
+ * the backend too, and a manifest from the temporary disk would replace the
+ * cloud copy's edits made during the run.
+ *
+ * The marker is `hostedOnExecutionTemplate` in state.json, written by the
+ * RUN_AUTOMATION dispatch from the backend's explicit word and from nothing
+ * else, so the backend's decision is the only source here: this daemon's
+ * own copy of the file-tools flag is not consulted, since it can disagree
+ * with the run worker's. A setup session on the same kind of Computer
+ * scaffolds an automation that has no such marker yet, so it keeps
+ * uploading the whole folder: that upload is what creates the mirror the
+ * first run restores from. An unreadable state.json tells neither story,
+ * and the manifest fallback would prune the cloud edits of a
+ * template-hosted run, so both sections are omitted instead.
+ */
+export function resolveSyncModes(
+  automationPath: string
+): Required<Pick<CollectAutomationSyncContentOptions, 'memory' | 'skills'>> {
+  const loaded = loadAutomationState(automationPath);
+  switch (loaded.kind) {
+    case 'missing':
+      return { memory: { kind: 'manifest' }, skills: { kind: 'manifest' } };
+    case 'unreadable':
+      return { memory: { kind: 'omit' }, skills: { kind: 'omit' } };
+    case 'state': {
+      const { hostedOnExecutionTemplate, lastRunSessionId } = loaded.state;
+      if (hostedOnExecutionTemplate !== true) {
+        return { memory: { kind: 'manifest' }, skills: { kind: 'manifest' } };
+      }
+      return {
+        memory: { kind: 'daemon_owned', runRecordKey: lastRunSessionId },
+        skills: { kind: 'cloud_owned' },
+      };
+    }
+    default:
+      return assertNever(loaded);
+  }
+}
+
+/**
  * Collect the automation's syncable content manifests. Empty arrays are
  * meaningful (they converge the mirror to "nothing on disk"), so they are
  * always sent; a section is omitted only when its on-disk state could not be
@@ -440,18 +719,30 @@ async function collectMemoryFiles(
  * syncs. Memory goes first: it is the run state the prompt tells agents to
  * rely on and exists only in the mirror, while skills are static and
  * recoverable elsewhere, so a large skill corpus must not starve it.
+ *
+ * `options.memory` picks the memory section's form (`AutomationMemorySyncMode`):
+ * the complete manifest, the daemon-owned files alone as
+ * `daemonOwnedMemoryFiles`, or no memory section at all. `options.skills`
+ * picks the skills section's (`AutomationSkillsSyncMode`): the complete
+ * manifest, the `cloud_owned` mark alone, or no skills section at all.
  */
 export async function collectAutomationSyncContent(
-  automationPath: string
+  automationPath: string,
+  options: CollectAutomationSyncContentOptions = {}
 ): Promise<AutomationSyncContent | undefined> {
   const budget = createContentBudget(MAX_SYNCED_CONTENT_BYTES_PER_AUTOMATION);
-  const memoryFiles = await collectMemoryFiles(automationPath, budget);
-  const skills = await collectSkills(automationPath, budget);
-  if (skills === undefined && memoryFiles === undefined) {
+  const memory = await collectMemorySection(
+    automationPath,
+    budget,
+    options.memory ?? { kind: 'manifest' }
+  );
+  const skills = await collectSkillsSection(
+    automationPath,
+    budget,
+    options.skills ?? { kind: 'manifest' }
+  );
+  if (skills === undefined && memory === undefined) {
     return undefined;
   }
-  return {
-    ...(skills !== undefined && { skills }),
-    ...(memoryFiles !== undefined && { memoryFiles }),
-  };
+  return { ...skills, ...memory };
 }

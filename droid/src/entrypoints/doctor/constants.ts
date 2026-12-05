@@ -23,6 +23,41 @@ export const SELF_LAUNCH_FIRST_RUN_WARN_MS = 5_000;
 /** A slower second start means something slows droid every time it starts. */
 export const SELF_LAUNCH_SECOND_RUN_WARN_MS = 1_000;
 
+/** How long each other droid on PATH gets to print its version. */
+export const DUPLICATE_INSTALL_VERSION_TIMEOUT_MS = 2_000;
+
+/** A slower `git status` makes every Droid turn in the repository slow. */
+export const GIT_STATUS_SLOW_MS = 5_000;
+
+/** More untracked files than this usually means a build or dependency folder git does not ignore. */
+export const GIT_UNTRACKED_FILES_WARN = 10_000;
+
+export const PROCESS_LIMIT_ID = 'system.processes';
+export const PROCESS_LIMIT_LABEL = 'Process limit';
+
+/**
+ * Free process and thread slots below which Droid itself can fail to start:
+ * one droid runs about 20 threads, and Bun crashes when it cannot start one.
+ */
+export const PROCESS_HEADROOM_FAIL = 32;
+
+/** Free slots below which the daemon, subagents, and tool processes can use up the rest. */
+export const PROCESS_HEADROOM_WARN = 256;
+
+/**
+ * Zombies one parent holds at which doctor names it. A parent that waits on its
+ * children in launch order can hold this many for a while, so only a count that
+ * persists across runs shows it is not reaping, as a container whose PID 1 is
+ * not an init.
+ */
+export const PROCESS_ZOMBIES_WARN = 32;
+
+/** How many bundled binaries the doctor runs at once. */
+export const BUNDLED_BINARY_CONCURRENCY = 3;
+
+/** A text report cuts a longer detail short. */
+export const MAX_REPORT_DETAIL_LENGTH = 100;
+
 /** Shared names, report order, and cost gates for the doctor CLI. */
 export const CATEGORY_DEFINITIONS: readonly DoctorCategoryDefinition[] = [
   {
@@ -43,10 +78,28 @@ export const CATEGORY_DEFINITIONS: readonly DoctorCategoryDefinition[] = [
     option: 'system',
   },
   {
+    category: DoctorCategory.Binaries,
+    title: 'Bundled binaries',
+    name: 'binaries',
+    option: 'binaries',
+  },
+  {
     category: DoctorCategory.Updates,
     title: 'Updates',
     name: 'updates',
     option: 'updates',
+  },
+  {
+    category: DoctorCategory.Filesystem,
+    title: 'File system',
+    name: 'filesystem',
+    option: 'filesystem',
+  },
+  {
+    category: DoctorCategory.Git,
+    title: 'Git',
+    name: 'git',
+    option: 'git',
   },
   {
     category: DoctorCategory.CustomModels,

@@ -1,19 +1,23 @@
 // Clean Factory Environments API contracts. /templates and persisted records retain legacy fields.
 import { z } from 'zod';
 
+import { ComputerResourcesRequestSchema } from '@factory/droid-sdk-core/computers';
 import {
   SandboxEnvironmentSetupScriptSchema,
+  repositoryScriptBudgetError,
   SandboxEnvironmentNameSchema,
   SandboxEnvironmentRepositorySchema,
   SandboxEnvironmentStatusReadSchema,
   SandboxEnvironmentBuildStatusReadSchema,
+  SandboxEnvironmentBuildSummaryFieldsSchema,
   withholdBuildExcerpt,
 } from '@factory/droid-sdk-core/environments';
+import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
 
+import { SingleDocumentIdSchema } from '../../../shared/schemas';
 import {
   SANDBOX_ENVIRONMENT_DIAGNOSTIC_EXCERPT_MAX_LENGTH,
   SANDBOX_ENVIRONMENT_REPOSITORY_LIMIT,
-  SANDBOX_ENVIRONMENT_REPOSITORY_SCRIPTS_MAX_BYTES,
 } from './constants';
 import {
   SandboxEnvironmentBuildStatus,
@@ -28,7 +32,6 @@ export {
   SandboxEnvironmentBuildSummaryFieldsSchema,
   SandboxEnvironmentBuildSummarySchema,
   SandboxEnvironmentSourceOptionFieldsSchema,
-  SandboxEnvironmentSourceOptionSchema,
   SandboxEnvironmentSourceProviderSummaryFieldsSchema,
   SandboxEnvironmentSourceProviderSummarySchema,
   SandboxEnvironmentSourceProviderOptionSchema,
@@ -36,6 +39,7 @@ export {
   ListSandboxEnvironmentSourcesResponseSchema,
   SandboxEnvironmentResponseFieldsSchema,
   SandboxEnvironmentSchema,
+  ListSandboxEnvironmentsResponseWriteSchema,
   ListSandboxEnvironmentsResponseSchema,
 } from '@factory/droid-sdk-core/environments';
 
@@ -187,7 +191,9 @@ export const SandboxEnvironmentSelectorAliasConstraintSchema = z
 /** Route identity for a Factory Environment; distinct from a provider source ID. */
 export const SandboxEnvironmentIdSchema = z
   .object({
-    environmentId: z.string().min(1),
+    environmentId: SingleDocumentIdSchema.describe(
+      'Factory Environment ID. Must not contain "/" and must not be "." or "..".'
+    ),
   })
   .strip();
 
@@ -198,28 +204,43 @@ export const SandboxEnvironmentBuildParamsSchema =
   }).strip();
 
 // Count and combined-size limits belong to writes, not response or persisted reads.
-const SandboxEnvironmentRepositoriesRequestSchema = z
-  .array(SandboxEnvironmentRepositorySchema.strip())
-  .max(SANDBOX_ENVIRONMENT_REPOSITORY_LIMIT);
-
-const repositoryScriptEncoder = new TextEncoder();
+function repositoryListForWrite({ allowClear }: { allowClear: boolean }) {
+  return z
+    .array(
+      SandboxEnvironmentRepositorySchema.extend({
+        check: SandboxEnvironmentRepositorySchema.shape.check
+          .nullable()
+          .refine(
+            (value) => allowClear || value == null || !!value.trim(),
+            'Supply a nonblank repository check or omit it when creating an Environment.'
+          )
+          .transform((value) => (value === null ? '' : value)),
+      })
+        .passthrough()
+        .transform(({ url, script, check }) => ({
+          url,
+          script,
+          ...(check !== undefined && { check }),
+        }))
+    )
+    .max(SANDBOX_ENVIRONMENT_REPOSITORY_LIMIT);
+}
 
 /** Combined UTF-8 repository script budget for writes, never persisted or response reads. */
 export const SandboxEnvironmentRepositoryScriptsConstraintSchema = z
   .object({
-    repositories: z.array(z.object({ script: z.string() })).optional(),
+    repositories: z
+      .array(z.object({ script: z.string(), check: z.string().nullish() }))
+      .optional(),
   })
   .superRefine((request, context) => {
     if (request.repositories === undefined) return;
-    let totalBytes = 0;
-    for (const { script } of request.repositories) {
-      totalBytes += repositoryScriptEncoder.encode(script).length;
-    }
-    if (totalBytes > SANDBOX_ENVIRONMENT_REPOSITORY_SCRIPTS_MAX_BYTES) {
+    const message = repositoryScriptBudgetError(request.repositories);
+    if (message) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
         path: ['repositories'],
-        message: `Repository setup scripts must total at most ${SANDBOX_ENVIRONMENT_REPOSITORY_SCRIPTS_MAX_BYTES / 1024} KiB.`,
+        message,
       });
     }
   });
@@ -241,9 +262,13 @@ export const SandboxEnvironmentDefinitionSchema = z
     scope: z
       .nativeEnum(SandboxEnvironmentScope)
       .default(SandboxEnvironmentScope.User),
-    repositories: SandboxEnvironmentRepositoriesRequestSchema,
+    repositories: repositoryListForWrite({ allowClear: false }),
     setupScript: SandboxEnvironmentSetupScriptSchema.optional(),
     sourceId: z.string().min(1).optional(),
+    defaultComputerResources:
+      ComputerResourcesRequestSchema.optional().describe(
+        'Size new computers from this environment get when the launch does not choose one.'
+      ),
   })
   .strip();
 
@@ -284,9 +309,12 @@ export const CreateSandboxEnvironmentRequestSchema =
 export const SandboxEnvironmentUpdateFieldsSchema = z
   .object({
     name: SandboxEnvironmentNameSchema.optional(),
-    repositories: SandboxEnvironmentRepositoriesRequestSchema.optional(),
+    repositories: repositoryListForWrite({ allowClear: true }).optional(),
     setupScript: SandboxEnvironmentSetupScriptSchema.nullable().optional(),
     sourceId: z.string().min(1).optional(),
+    defaultComputerResources: ComputerResourcesRequestSchema.nullable()
+      .optional()
+      .describe('Default size for new computers; null removes it.'),
   })
   .strip();
 
@@ -294,11 +322,18 @@ export const SandboxEnvironmentUpdateFieldsSchema = z
 export const UpdateSandboxEnvironmentRequestSchema =
   SandboxEnvironmentUpdateFieldsSchema.passthrough()
     .refine(
-      ({ name, repositories, setupScript, sourceId }) =>
+      ({
+        name,
+        repositories,
+        setupScript,
+        sourceId,
+        defaultComputerResources,
+      }) =>
         name !== undefined ||
         repositories !== undefined ||
         setupScript !== undefined ||
-        sourceId !== undefined,
+        sourceId !== undefined ||
+        defaultComputerResources !== undefined,
       { message: 'At least one sandbox environment field must be provided.' }
     )
     .superRefine(rejectLegacySandboxEnvironmentSourceSelectors)
@@ -341,10 +376,7 @@ export const SandboxEnvironmentBuildDiagnosticsFieldsSchema = z
   .object({
     buildId: z.string().min(1),
     status: z.nativeEnum(SandboxEnvironmentStatus),
-    excerpt: z
-      .string()
-      .max(SANDBOX_ENVIRONMENT_DIAGNOSTIC_EXCERPT_MAX_LENGTH)
-      .optional(),
+    excerpt: z.string().optional(),
     truncated: z.boolean(),
     withheld: z.boolean(),
   })
@@ -354,7 +386,6 @@ export const SandboxEnvironmentBuildDiagnosticsSchema =
   SandboxEnvironmentBuildDiagnosticsFieldsSchema.extend({
     buildId: z.string(),
     status: SandboxEnvironmentStatusReadSchema,
-    excerpt: z.string().optional(),
   })
     .strip()
     .transform(withholdBuildExcerpt);
@@ -374,19 +405,36 @@ export const SandboxEnvironmentBuildStatusPollFieldsSchema = z
   })
   .strict();
 
-export const SandboxEnvironmentBuildStatusPollSchema = z.object({
-  environmentId: z.string(),
-  environmentStatus: SandboxEnvironmentStatusReadSchema,
-  latestBuild: z
-    .object({
-      id: z.string(),
-      status: SandboxEnvironmentBuildStatusReadSchema,
-      excerpt: z.string().optional(),
-      truncated: z.boolean(),
-      withheld: z.boolean(),
-    })
-    .transform(withholdBuildExcerpt),
-});
+/** Lifecycle of one polled Environment and its latest build. */
+export const SandboxEnvironmentBuildStatusPollResponseWriteSchema = wireRole(
+  z.object({
+    environmentId: z.string().min(1),
+    environmentStatus: z.nativeEnum(SandboxEnvironmentStatus),
+    latestBuild: SandboxEnvironmentBuildSummaryFieldsSchema.pick({
+      id: true,
+      status: true,
+      excerpt: true,
+      truncated: true,
+      withheld: true,
+    }),
+  }),
+  'write'
+);
+
+export const SandboxEnvironmentBuildStatusPollSchema =
+  SandboxEnvironmentBuildStatusPollResponseWriteSchema.extend({
+    environmentId: z.string(),
+    environmentStatus: SandboxEnvironmentStatusReadSchema,
+    latestBuild: z
+      .object({
+        id: z.string(),
+        status: SandboxEnvironmentBuildStatusReadSchema,
+        excerpt: z.string().optional(),
+        truncated: z.boolean(),
+        withheld: z.boolean(),
+      })
+      .transform(withholdBuildExcerpt),
+  });
 
 export const SandboxEnvironmentMutationResponseSchema = z.object({
   id: z.string(),
@@ -398,6 +446,13 @@ export const SetDefaultSandboxEnvironmentResponseSchema = z.object({
 });
 
 /** Current builds requested by the polling query. */
+export const ListSandboxEnvironmentBuildStatusesResponseWriteSchema = wireRole(
+  z.object({
+    builds: z.array(SandboxEnvironmentBuildStatusPollResponseWriteSchema),
+  }),
+  'write'
+);
+
 export const ListSandboxEnvironmentBuildStatusesResponseSchema = z.object({
   builds: z.array(SandboxEnvironmentBuildStatusPollSchema),
 });

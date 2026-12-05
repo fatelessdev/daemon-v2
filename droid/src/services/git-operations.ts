@@ -50,6 +50,15 @@ export async function getRemoteUrl(): Promise<string> {
 }
 
 /**
+ * The `origin` URL as the repository configures it. `git remote get-url`
+ * applies `url.<base>.insteadOf` rewrites, which can swap in a credential or
+ * another host, so this is the one that names where the repository is served.
+ */
+export async function getConfiguredRemoteUrl(): Promise<string> {
+  return executeGitCommand('git config --get remote.origin.url');
+}
+
+/**
  * Get all local branches
  */
 export async function getAllBranches(): Promise<BranchInfo[]> {

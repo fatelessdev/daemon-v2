@@ -7,11 +7,11 @@ import {
   TOOL_LLM_ID_APPLY_PATCH,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import { applyPatchCliSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 import { FileOperation } from '../../utils/enums';
 import { APPLY_PATCH_TUI_DESC } from '../constants';
+import { applyPatchCliSchema } from './schema';
 
 export const applyPatchCliTool = createTool({
   id: 'apply-patch-cli',

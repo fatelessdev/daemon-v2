@@ -3,8 +3,10 @@ import {
   MessageRole,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { stripSystemReminders } from '@factory/utils/messages';
+import { isSessionTurnUserMessage } from '@factory/utils/session';
 
 import type { DroidMessageEvent } from '@/services/types';
+import { isHookContextRow } from '@/utils/messageUtils';
 
 import type { LocallyPersistedDroidMessage } from '@factory/common/session';
 
@@ -142,7 +144,9 @@ function extractToolResultContent(
  *
  * The skeleton includes:
  * - Assistant text (reasoning/explanations)
- * - User messages (but NOT system messages)
+ * - The person's prompts after the bootstrap one, by the session turn rule
+ *   (not rows in the system-reminder namespace, nor a prompt's hook context,
+ *   which is left out whole)
  * - Tool calls with truncated params (long strings replaced with char count)
  * - Placeholders for tool results
  *
@@ -161,9 +165,12 @@ export function generateTranscriptSkeleton(
     if (!message) continue;
 
     const { role } = message;
+    const row = { ...message, id: event.id };
+    if (isHookContextRow(row)) continue;
+    const isPrompt = isSessionTurnUserMessage(row);
 
-    // Skip the first user message (bootstrap/startup message)
-    if (role === MessageRole.User && !skippedFirstUserMessage) {
+    // Skip the bootstrap prompt, the first one the session turn rule accepts
+    if (isPrompt && !skippedFirstUserMessage) {
       skippedFirstUserMessage = true;
       continue;
     }
@@ -193,7 +200,7 @@ export function generateTranscriptSkeleton(
           lines.push(`[tool_result: ${toolResult.text.length} chars]`);
         }
         lines.push('');
-      } else {
+      } else if (isPrompt) {
         const rawText = extractTextContent(message.content);
         const text = stripSystemReminders(rawText);
         if (text) {

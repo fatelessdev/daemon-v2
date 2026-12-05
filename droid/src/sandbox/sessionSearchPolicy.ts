@@ -1,5 +1,6 @@
 import { SandboxOperationType } from '@factory/droid-sdk-core/protocol/droid';
 
+import { SESSION_HISTORY_NETWORK_SCOPE_URL } from '@/sandbox/constants';
 import type { SandboxViolation } from '@/sandbox/types';
 import type { SandboxService } from '@/services/SandboxService';
 import { getSessionService } from '@/services/SessionService';
@@ -22,7 +23,7 @@ export function checkSessionSearchSandboxPolicy(
         )
       : null);
   const networkViolation = sandbox.checkNetworkAccess(
-    'factory-mediated-search://session-search'
+    SESSION_HISTORY_NETWORK_SCOPE_URL
   );
   return [readViolation, networkViolation].filter(
     (violation) => violation !== null

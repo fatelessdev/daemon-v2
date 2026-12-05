@@ -8,12 +8,10 @@
 import { logInfo, logWarn } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import {
-  getActiveOrganizationId,
   getAuthToken,
-  getAuthedUser,
-  getTokenWithSource,
+  getCustomerPremOrigin,
   setAdditionalOrganizationIdsProvider,
-  TokenSourceType,
+  subscribePrincipalChanges,
 } from '@factory/runtime/auth';
 import {
   fetchFeatureFlags,
@@ -21,64 +19,95 @@ import {
   setPrincipalProvider,
 } from '@factory/runtime/feature-flags';
 import {
+  getAuthedUserForActiveOrganization,
+  SettingsManager,
   setConnectedModelProvidersSource,
+  setCustomerHostedDeploymentProvider,
   setOrgSettingsIdentityProvider,
+  toOrgSettingsIdentity,
 } from '@factory/runtime/settings';
+import { CredentialAvailability } from '@factory/utils/api';
 import { getErrorKind } from '@factory/utils/errors/errorCode';
 
 import type { BootstrapLightweightOptions } from '@/entrypoints/bootstrap/types';
+import { announceAuthChange } from '@/telemetry/consent';
+
+import type { RuntimeAuthConfig } from '@factory/runtime/auth';
+
+/**
+ * Auth answered a confirmation these caches already resolved without, or
+ * withdrew the identity they resolved, so what each holds no longer belongs
+ * to the principal the process has. They reload the way login reloads them:
+ * the flags owner drops its values and fetches for the principal it now
+ * resolves, and the org-policy owner ends every scope so each manager
+ * reloads under it. The announcement stays on the caller's stack: the
+ * managers that follow auth changes are reset before it returns. What a
+ * settings service has installed stays until its next publication.
+ */
+function reloadPrincipalScopedCaches(): void {
+  resetFeatureFlagCache();
+  void fetchFeatureFlags().catch((error) => {
+    logWarn(
+      '[bootstrap] Failed to fetch feature flags for the replaced principal',
+      {
+        reason: getErrorKind(error),
+      }
+    );
+  });
+  announceAuthChange(SettingsManager.getInstance());
+}
+
+/**
+ * Tell settings resolution whether this deployment is customer-hosted, which
+ * keeps the organization's reasoning level rules on without the rollout flag.
+ * Resolution reads it synchronously, so it must be installed before the first
+ * settings read.
+ */
+export function registerCustomerHostedDeploymentProvider(
+  getRuntimeAuthConfig: () => Readonly<RuntimeAuthConfig>
+): void {
+  setCustomerHostedDeploymentProvider(
+    () => getCustomerPremOrigin(getRuntimeAuthConfig()) !== undefined
+  );
+}
 
 /**
  * Register the principal for both credential-scoped disk caches (feature
  * flags and the managed-settings SWR snapshot) so neither can serve one
  * principal's data to another. Exec and daemon entrypoints call this
  * directly, so this module must stay import-light: everything heavier is
- * loaded lazily inside bootstrapAuth.
+ * loaded lazily inside bootstrapAuth, and callers pass the auth config.
+ * `@/telemetry/consent` is imported statically because the principal-change
+ * listener announces the change on the change's own stack.
  */
-export function registerOrgIdentityProviders(): void {
+export function registerOrgIdentityProviders(
+  getRuntimeAuthConfig: () => Readonly<RuntimeAuthConfig>
+): void {
+  registerCustomerHostedDeploymentProvider(getRuntimeAuthConfig);
   // The token's orgId is the org the user signed in to. After switching to a
   // sub-org the backend evaluates flags and managed settings for the active
   // org, so both caches must be keyed by it or the sign-in org's cached
-  // values keep being served for the selected one. The user is resolved
-  // first because a cold whoami can correct the stored selection.
+  // values keep being served for the selected one.
   const resolveUser = async () => {
-    const { getRuntimeAuthConfig } = await import('@/environment');
-    const config = getRuntimeAuthConfig();
-    const user = await getAuthedUser(config);
-    if (!user) return null;
-    // The backend ignores the active-org header for API keys and answers for
-    // the key's own org, so a stored WorkOS selection must not rekey them.
-    const tokenWithSource = await getTokenWithSource(config);
-    if (tokenWithSource?.type === TokenSourceType.ApiKey) return user;
-    const activeOrganizationId = await getActiveOrganizationId(config).catch(
-      (error: unknown) => {
-        logWarn('[bootstrap] Failed to resolve active organization', {
-          reason: getErrorKind(error),
-        });
-        return null;
-      }
-    );
-    return activeOrganizationId
-      ? { ...user, orgId: activeOrganizationId }
-      : user;
+    // `@/environment` is already loaded by the static import above, so this
+    // await only yields before the stored-login read.
+    // `e2e-stream-jsonrpc/org-policy-refresh.test.ts` names this reader by
+    // that yield, and two of its cases fail on a direct call.
+    const { getRuntimeAuthConfig: current } = await import('@/environment');
+    return await getAuthedUserForActiveOrganization(current());
   };
   // Flags are evaluated per user inside an org; a user without an org still
   // has flags.
-  setPrincipalProvider(async () => (await resolveUser()) ?? undefined);
-  // The managed-settings snapshot exists only under an org: the endpoint
-  // resolves the payload per user, so the cache key needs both.
-  setOrgSettingsIdentityProvider(async () => {
-    const user = await resolveUser();
-    return user?.orgId !== undefined
-      ? {
-          orgId: user.orgId,
-          userId: user.userId,
-          ...(user.authority === 'customer-prem'
-            ? { origin: user.origin }
-            : {}),
-        }
+  setPrincipalProvider(async () => {
+    const resolved = await resolveUser();
+    return resolved.availability === CredentialAvailability.Present
+      ? resolved.user
       : undefined;
   });
+  subscribePrincipalChanges(reloadPrincipalScopedCaches);
+  setOrgSettingsIdentityProvider(async () =>
+    toOrgSettingsIdentity(await resolveUser())
+  );
   // Connected model provider accounts are synced into user settings.
   // That sync is an automatic write, so while those are disabled the source
   // reports an unknown status, which leaves settings.json untouched.
@@ -88,7 +117,9 @@ export function registerOrgIdentityProviders(): void {
     if (areAutomaticSettingsWritesDisabled()) return undefined;
     const { requestConnectedModelProviders } =
       await import('@/llm-proxy/utils');
-    return await requestConnectedModelProviders();
+    return await requestConnectedModelProviders({
+      includeAvailableModels: true,
+    });
   });
   // Local session visibility widens to the user's opted-in organizations.
   // The settings service is uninitialized in processes that never list
@@ -109,14 +140,10 @@ export async function bootstrapAuth({
     import('@/utils/startupLatency'),
   ]);
 
-  try {
-    CliTelemetryClient.getInstance().setAuthTokenGetter(async () => {
-      const { getRuntimeAuthConfig } = await import('@/environment');
-      return getAuthToken(getRuntimeAuthConfig());
-    });
-  } catch {
-    // Best-effort: telemetry client not initialized.
-  }
+  CliTelemetryClient.getInstance().setAuthTokenGetter(async () => {
+    const { getRuntimeAuthConfig } = await import('@/environment');
+    return getAuthToken(getRuntimeAuthConfig());
+  });
 
   const token = await withStartupLatency(
     Metric.CLI_STARTUP_AUTH_TOKEN_LATENCY,

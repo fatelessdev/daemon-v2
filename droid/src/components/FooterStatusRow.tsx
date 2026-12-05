@@ -3,7 +3,10 @@ import { useCallback, useEffect, useReducer, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { type CronRecord } from '@factory/droid-sdk-core/protocol/daemon';
-import { McpStatus } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  McpStatus,
+  type McpStatusChangedNotification,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { isDiagnosticIssue } from '@factory/runtime/diagnostics';
 import {
   classifyUpdateError,
@@ -22,9 +25,12 @@ import type {
 } from '@/components/droids-view/types';
 import {
   fitRemoteDroidLocation,
+  getDroidsViewHintKey,
   getRemoteDroidBranchLabel,
 } from '@/components/droids-view/utils';
+import { FooterNoticeTone } from '@/components/enums';
 import type {
+  FooterNotice,
   FooterPullRequest,
   TimerPersistentState,
   UpdateNotice,
@@ -34,10 +40,9 @@ import { AgentStatusState } from '@/hooks/enums';
 import type { IdeContextState } from '@/hooks/types';
 import { useDiagnosticsStatus } from '@/hooks/useDiagnosticsStatus';
 import { getI18n } from '@/i18n/index';
-import {
-  formatChordLabelForFooter,
-  getKeyboardChords,
-} from '@/keyboard/keyboardChords';
+import { formatChordLabelForFooter } from '@/keyboard/keyboardChords';
+import { describeBtwSideChatTag } from '@/services/btw/BtwManager';
+import type { BtwSideChatTag } from '@/services/btw/enums';
 import type { DroidPullRequest } from '@/services/droids-view/types';
 import { PrStatus } from '@/services/enums';
 import { getSandboxService } from '@/services/SandboxService';
@@ -50,7 +55,10 @@ import {
 } from '@/services/update/UpdateService';
 import { useAnimationTick } from '@/utils/animationClock';
 import { SYSTEM_PROMPT_TOKENS } from '@/utils/constants';
-import { computeContextPercentage } from '@/utils/contextUsage';
+import {
+  computeContextPercentage,
+  contextPercentageFromRatio,
+} from '@/utils/contextUsage';
 import { detectManagedEnvironment } from '@/utils/detectManagedEnvironment';
 import { displayWidth } from '@/utils/displayWidth';
 import { ManagedEnvironmentConfidence } from '@/utils/enums';
@@ -85,22 +93,30 @@ let cachedTerminalInfo: TerminalInfo | null = null;
 const STATUS_SEPARATOR = ' | ';
 const ROW_GAP = 1;
 
-/** ← opens the view only from an empty prompt; Alt/Option+S works with a draft. */
-const DROIDS_VIEW_EMPTY_DRAFT_KEY = '←';
-
 interface FooterStatusRowProps {
   width: number;
+  /**
+   * What just happened to the draft, such as Ctrl+S parking it, or the tip
+   * that Ctrl+S can park it
+   */
+  draftNotice?: string | null;
   chatDraftEmpty: boolean;
   timerState: MutableRefObject<TimerPersistentState>;
   statusState: AgentStatusState;
   sessionId: string | null;
   lastTokenUsage?: number | null;
+  /** Sizes the context meter when {@link lastTokenUsage} is hidden. */
+  contextUsageRatio?: number | null;
   scheduledTasks: CronRecord[];
+  /** Queued AskUser sets still waiting on the user. */
+  pendingSetCount: number;
   /** Null shows no pull request. */
   pullRequest: FooterPullRequest | null;
   sandboxEnabled: boolean;
   mcpVisible: boolean;
   mcpStatus: McpStatus;
+  /** The daemon summary behind `mcpStatus`; null before the first report. */
+  mcpSummary?: McpStatusChangedNotification['summary'] | null;
   ideState: IdeContextState;
   getSelectedLineCount: () => number;
   hasSelection: () => boolean;
@@ -111,6 +127,10 @@ interface FooterStatusRowProps {
   droidsHint?: DroidsFooterHint;
   /** Where a droid on another machine works; set only for remote sessions. */
   remoteDroidLocation?: RemoteDroidLocation;
+  /** What the closed side chat is doing or holds; omitted while it is open. */
+  btwTag?: BtwSideChatTag | null;
+  /** A short-lived notice, such as where a copy went, shown in place of the whole left side. */
+  notice?: FooterNotice;
 }
 
 function appendWithSeparator(
@@ -134,9 +154,7 @@ function buildDroidsHintSegments(
   chatDraftEmpty: boolean
 ): TerminalSegment[] {
   const t = getI18n().t;
-  const key = chatDraftEmpty
-    ? DROIDS_VIEW_EMPTY_DRAFT_KEY
-    : formatChordLabelForFooter(getKeyboardChords().droidsViewToggle.label);
+  const key = getDroidsViewHintKey(chatDraftEmpty, formatChordLabelForFooter);
   if (attentionCount === 0 && unseenCount === 0) {
     return canOpen
       ? [
@@ -174,6 +192,15 @@ function buildDroidsHintSegments(
     );
   }
   return segments;
+}
+
+/** The side chat's hint, longest form first. */
+function buildBtwTagForms(tag: BtwSideChatTag): TerminalSegment[][] {
+  const t = getI18n().t;
+  return [
+    t('common:btw.tag.withKey', { tag: describeBtwSideChatTag(tag) }),
+    t('common:btw.tag.short'),
+  ].map((text) => [textSegment(text, { color: COLORS.btw })]);
 }
 
 function selectUpdateErrorKey(
@@ -229,8 +256,6 @@ function classifyUpdateNotice(state: UpdaterState | null): UpdateNotice {
       return state.skipped
         ? { kind: 'hidden' }
         : { kind: 'ready', version: state.version };
-    case UpdaterStateType.PendingInstall:
-      return { kind: 'ready', version: state.version };
     case UpdaterStateType.Error:
       return { kind: 'error', error: state.error };
     case UpdaterStateType.NoUpdate:
@@ -287,17 +312,28 @@ export function useUpdateNoticeDisplay(): {
   return { display, dismissAfterDraftEdit };
 }
 
-function formatContextPercentage(lastTokenUsage: number | null): string | null {
-  if (lastTokenUsage === null || lastTokenUsage === 0) return null;
+export function getContextTokenLimit(): number {
+  return getSettingsService().getCompactionTokenLimitForModel(
+    getSessionService().getModel()
+  );
+}
 
-  const currentModel = getSessionService().getModel();
-  const tokenLimit =
-    getSettingsService().getCompactionTokenLimitForModel(currentModel);
-  const { percentage } = computeContextPercentage({
-    lastTokenUsage,
-    tokenLimit,
-    systemPromptTokens: SYSTEM_PROMPT_TOKENS,
-  });
+function formatContextPercentage(
+  lastTokenUsage: number | null,
+  contextUsageRatio: number | null
+): string | null {
+  let percentage: number;
+  if (lastTokenUsage !== null && lastTokenUsage > 0) {
+    ({ percentage } = computeContextPercentage({
+      lastTokenUsage,
+      tokenLimit: getContextTokenLimit(),
+      systemPromptTokens: SYSTEM_PROMPT_TOKENS,
+    }));
+  } else if (contextUsageRatio !== null) {
+    ({ percentage } = contextPercentageFromRatio(contextUsageRatio));
+  } else {
+    return null;
+  }
 
   if (percentage === 0) {
     return getI18n().t('common:assistantTimer.lessThanOnePercent');
@@ -310,10 +346,15 @@ function useAssistantTimerLabel({
   statusState,
   sessionId,
   lastTokenUsage,
+  contextUsageRatio,
   timerState,
 }: Pick<
   FooterStatusRowProps,
-  'statusState' | 'sessionId' | 'lastTokenUsage' | 'timerState'
+  | 'statusState'
+  | 'sessionId'
+  | 'lastTokenUsage'
+  | 'contextUsageRatio'
+  | 'timerState'
 >): string | null {
   const { t } = useTranslation('common');
   const ps = timerState.current;
@@ -370,13 +411,8 @@ function useAssistantTimerLabel({
   );
   const assistantTimeLabel = formatDurationCompact(displayAssistantTimeMs);
   const showTimer = assistantTimeLabel !== '0s';
-  const showTokenUsage =
-    getSettingsService().getShowTokenUsageIndicator() &&
-    lastTokenUsage !== null &&
-    lastTokenUsage !== undefined &&
-    lastTokenUsage > 0;
-  const contextPercentage = showTokenUsage
-    ? formatContextPercentage(lastTokenUsage ?? null)
+  const contextPercentage = getSettingsService().getShowTokenUsageIndicator()
+    ? formatContextPercentage(lastTokenUsage ?? null, contextUsageRatio ?? null)
     : null;
 
   if (!showTimer && !contextPercentage) return null;
@@ -393,7 +429,14 @@ function useAssistantTimerLabel({
 function useFooterPrimaryLabel({
   chatDraftEmpty,
   updateNoticeDisplay,
-}: Pick<FooterStatusRowProps, 'chatDraftEmpty' | 'updateNoticeDisplay'>): {
+  isRemoteSession,
+  draftNotice,
+}: Pick<
+  FooterStatusRowProps,
+  'chatDraftEmpty' | 'updateNoticeDisplay' | 'draftNotice'
+> & {
+  isRemoteSession: boolean;
+}): {
   text: string;
   color: string;
   bold?: boolean;
@@ -401,7 +444,14 @@ function useFooterPrimaryLabel({
   const { t } = useTranslation('common');
   const { hasIssues, results } = useDiagnosticsStatus();
 
-  if (hasIssues) {
+  // Answers a key the user just pressed, and clears itself in seconds.
+  if (draftNotice) {
+    return { text: draftNotice, color: COLORS.text.secondary };
+  }
+
+  // The issues are this machine's and point at /diagnostics, which a remote
+  // session turns off, so they would read as the remote machine's and dead-end.
+  if (hasIssues && !isRemoteSession) {
     const issueCount = results.filter(isDiagnosticIssue).length;
     return {
       text: t('footer.configIssueCount', { count: issueCount }),
@@ -533,7 +583,10 @@ function buildPrSegments(
   ]);
 }
 
-function buildMcpSegments(status: McpStatus): TerminalSegment[] {
+function buildMcpSegments(
+  status: McpStatus,
+  summary: McpStatusChangedNotification['summary'] | null
+): TerminalSegment[] {
   const t = getI18n().t.bind(getI18n());
   switch (status) {
     case McpStatus.Initializing:
@@ -551,6 +604,19 @@ function buildMcpSegments(status: McpStatus): TerminalSegment[] {
         }),
       ];
     case McpStatus.Failed:
+      // Some servers connected: show how many work instead of a bare failure,
+      // using the same enabled-server count the header shows.
+      if (summary && !summary.configError && summary.connected > 0) {
+        return [
+          textSegment(
+            t('common:mcpStatus.partial', {
+              connected: summary.connected,
+              total: summary.total - (summary.disabled ?? 0),
+            }),
+            { color: COLORS.warning, bold: true }
+          ),
+        ];
+      }
       return [
         textSegment(t('common:mcpStatus.failed'), {
           color: COLORS.disconnected,
@@ -660,11 +726,14 @@ export function FooterStatusRow({
   statusState,
   sessionId,
   lastTokenUsage,
+  contextUsageRatio,
   scheduledTasks,
+  pendingSetCount,
   pullRequest,
   sandboxEnabled,
   mcpVisible,
   mcpStatus,
+  mcpSummary = null,
   ideState,
   getSelectedLineCount,
   hasSelection,
@@ -672,31 +741,68 @@ export function FooterStatusRow({
   updateNoticeDisplay,
   droidsHint,
   remoteDroidLocation,
+  btwTag,
+  draftNotice,
+  notice,
 }: FooterStatusRowProps) {
+  const isRemoteSession = remoteDroidLocation !== undefined;
   const timerLabel = useAssistantTimerLabel({
     statusState,
     sessionId,
     lastTokenUsage,
+    contextUsageRatio,
     timerState,
   });
   const primary = useFooterPrimaryLabel({
     chatDraftEmpty,
     updateNoticeDisplay,
+    isRemoteSession,
+    draftNotice,
   });
   const scheduledTaskSegmentText = formatNextLoopSummary(scheduledTasks);
-  const hints = [
-    [textSegment(primary.text, { color: primary.color, bold: primary.bold })],
-    droidsHint ? buildDroidsHintSegments(droidsHint, chatDraftEmpty) : [],
+  // Each hint lists its forms, longest first.
+  const hintForms: TerminalSegment[][][] = [
+    [[textSegment(primary.text, { color: primary.color, bold: primary.bold })]],
+    btwTag ? buildBtwTagForms(btwTag) : [],
+    droidsHint ? [buildDroidsHintSegments(droidsHint, chatDraftEmpty)] : [],
     scheduledTaskSegmentText
-      ? [textSegment(scheduledTaskSegmentText, { color: COLORS.primary })]
+      ? [[textSegment(scheduledTaskSegmentText, { color: COLORS.primary })]]
       : [],
-  ].filter((hint) => hint.length > 0);
-  const buildLeft = (hintCount: number): TerminalSegment[] => {
+  ].filter((forms) => forms.length > 0 && forms[0].length > 0);
+  // From fullest to leanest: the last hint gives up its longer forms, then
+  // itself, before the one ahead of it shortens.
+  const hintSteps: TerminalSegment[][][] = [hintForms.map((forms) => forms[0])];
+  for (let index = hintForms.length - 1; index >= 0; index--) {
+    const ahead = hintForms.slice(0, index).map((forms) => forms[0]);
+    for (const shorter of hintForms[index].slice(1)) {
+      hintSteps.push([...ahead, shorter]);
+    }
+    hintSteps.push(ahead);
+  }
+  const buildLeft = (hints: TerminalSegment[][]): TerminalSegment[] => {
     const left: TerminalSegment[] = timerLabel
       ? [textSegment(timerLabel, { color: COLORS.text.muted })]
       : [];
-    hints.slice(0, hintCount).forEach((hint, index) => {
-      appendWithSeparator(left, hint, index === 0 ? ' ' : STATUS_SEPARATOR);
+    if (pendingSetCount > 0) {
+      appendWithSeparator(
+        left,
+        [
+          textSegment(
+            getI18n().t('common:footer.pendingQuestionSets', {
+              count: pendingSetCount,
+            }),
+            { color: COLORS.primary }
+          ),
+        ],
+        ' '
+      );
+    }
+    hints.forEach((hint, index) => {
+      appendWithSeparator(
+        left,
+        hint,
+        index === 0 && pendingSetCount === 0 ? ' ' : STATUS_SEPARATOR
+      );
     });
     return left;
   };
@@ -716,8 +822,7 @@ export function FooterStatusRow({
           }),
         ]
       : [];
-  const mcp = mcpVisible ? buildMcpSegments(mcpStatus) : [];
-  const isRemoteSession = remoteDroidLocation !== undefined;
+  const mcp = mcpVisible ? buildMcpSegments(mcpStatus, mcpSummary) : [];
   const ide = buildIdeSegments({
     ideState,
     getSelectedLineCount,
@@ -750,17 +855,34 @@ export function FooterStatusRow({
     segmentsWidth(statuses) -
     width;
 
-  let left = buildLeft(hints.length);
+  // Steps the hints down until the row fits beside `statuses`.
+  const leftFitting = (statuses: TerminalSegment[]) => {
+    let step = 0;
+    let fitted = buildLeft(hintSteps[step]);
+    while (step < hintSteps.length - 1 && overflow(fitted, statuses) > 0) {
+      fitted = buildLeft(hintSteps[++step]);
+    }
+    return fitted;
+  };
+
+  let left = buildLeft(hintSteps[0]);
   let statuses: TerminalSegment[];
   if (remoteDroidLocation) {
-    // A remote session's location and pull request outrank the hints: whole
-    // hints drop first, then the location gives up its folder and is cut.
-    const location = fitRemoteDroidLocation(remoteDroidLocation, width);
-    statuses = statusesWith(location);
-    let hintCount = hints.length;
-    while (hintCount > 0 && overflow(left, statuses) > 0) {
-      left = buildLeft(--hintCount);
+    // The daemon version drops first, then the hints, then the location
+    // gives up its folder and is cut. The timer and pending questions stay
+    // on the left throughout.
+    let location = fitRemoteDroidLocation(remoteDroidLocation, width);
+    if (
+      remoteDroidLocation.daemonVersion !== undefined &&
+      overflow(left, statusesWith(location)) > 0
+    ) {
+      location = fitRemoteDroidLocation(
+        { ...remoteDroidLocation, daemonVersion: undefined },
+        width
+      );
     }
+    statuses = statusesWith(location);
+    left = leftFitting(statuses);
     const excess = overflow(left, statuses);
     if (excess > 0) {
       statuses = statusesWith(
@@ -780,14 +902,40 @@ export function FooterStatusRow({
     }
   } else {
     statuses = statusesWith('');
+    // A narrow row would otherwise cut the pending count and its command off
+    // the end, so hints drop first here too while questions wait, then the
+    // statuses give up room the way the remote location does.
+    if (pendingSetCount > 0) {
+      left = leftFitting(statuses);
+      const excess = overflow(left, statuses);
+      if (excess > 0) {
+        statuses = truncateSegments(
+          statuses,
+          Math.max(0, segmentsWidth(statuses) - excess)
+        );
+      }
+    } else if (btwTag) {
+      // A cut side-chat hint would lose the key that opens it.
+      left = leftFitting(statuses);
+    }
   }
 
   const right: TerminalSegment[] = [];
-  if (isWindows) {
+  if (notice !== undefined) {
+    // It answers what the user just did and goes in a few seconds, so it
+    // takes the whole left side, the timer and context % too.
+    left = [
+      textSegment(notice.text, {
+        color:
+          notice.tone === FooterNoticeTone.Warning
+            ? COLORS.warning
+            : COLORS.text.muted,
+      }),
+    ];
+  } else if (isWindows) {
     appendWithSeparator(left, statuses);
-  } else {
-    right.push(...statuses);
   }
+  if (!isWindows) right.push(...statuses);
 
   return (
     <Text>

@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
-import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  DROID_TOOL_NAMES,
+  ToolExecutionLocation,
+} from '@factory/droid-sdk-core/protocol/tools';
 
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
@@ -14,7 +17,7 @@ export type TaskStopParams = z.infer<typeof taskStopSchema>;
 
 export const taskStopCliTool = createTool({
   id: 'task-stop-cli',
-  llmId: 'TaskStop',
+  llmId: DROID_TOOL_NAMES.TaskStop,
   uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
   displayName: 'TaskStop',
   description: `Stops a running background task by its ID.

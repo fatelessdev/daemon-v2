@@ -2,13 +2,14 @@ import { spawn } from 'child_process';
 import { createHash, randomBytes } from 'crypto';
 import { constants as fsConstants, promises as fsPromises } from 'fs';
 import { syncBuiltinESMExports } from 'module';
-import { dirname, join } from 'path';
+import { dirname, join, relative } from 'path';
 
+import { containsGlobChars } from '@anthropic-ai/sandbox-runtime/dist/sandbox/sandbox-utils.js';
 import shellquote from 'shell-quote';
 import { z } from 'zod';
 
 import { SandboxMode } from '@factory/droid-sdk-core/protocol/settings';
-import { FactoryEnv } from '@factory/environment';
+import { EnvironmentVariable, FactoryEnv } from '@factory/environment';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import {
@@ -21,10 +22,16 @@ import {
   isFactorydWorkloadRoutingActive,
   withWorkloadCgroup,
 } from '@factory/runtime/shell';
+import {
+  getErrorCode,
+  isMissingPathError,
+} from '@factory/utils/errors/errorCode';
 import { canonicalJsonStringify } from '@factory/utils/json';
 import { domainMatchesPattern } from '@factory/utils/settings';
 
 import { getEnv } from '@/environment';
+import { parseMountRecord } from '@/perf-engine/procfs';
+import type { MountRecord } from '@/perf-engine/types';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { buildSandboxConfig } from '@/sandbox/buildSandboxConfig';
 import {
@@ -34,7 +41,7 @@ import {
 } from '@/sandbox/constants';
 import {
   DroidSandboxManager,
-  getFactoryDenyWriteFloorPaths,
+  getFactoryDenyWriteFloorEntries,
 } from '@/sandbox/DroidSandboxManager';
 import type {
   GuardFileContents,
@@ -72,8 +79,8 @@ import {
   recordValidatedWholeProcessChildLaunch,
 } from '@/sandbox/wholeProcessSandboxState';
 import {
-  handleWholeProcessUserSettingsFileRequest,
   installWholeProcessUserSettingsBroker,
+  serveWholeProcessUserSettingsFiles,
 } from '@/sandbox/wholeProcessUserSettingsBroker';
 import { adoptRootHistoryFile } from '@/services/HistoryService';
 import { ensureAllSecurePermissions } from '@/utils/filePermissions';
@@ -103,6 +110,7 @@ const GuardFileSchema = z.object({
   denyReadCanaryPath: z.string(),
   denyReadCanarySecret: z.string(),
   denyWriteCanaryPath: z.string(),
+  checkoutClaimDirectories: z.array(z.string()),
   expectedProxyEnv: z.object({
     HTTP_PROXY: z.string().optional(),
     HTTPS_PROXY: z.string().optional(),
@@ -204,7 +212,12 @@ type OnControlChannelStream = (stream: Duplex) => void;
 /** The IPC surface shared by `process` (toward the parent) and a ChildProcess. */
 interface IpcEndpoint {
   connected: boolean;
-  send?(message: unknown, callback: (error: Error | null) => void): boolean;
+  send?(
+    message: unknown,
+    sendHandle: undefined,
+    options: undefined,
+    callback: (error: Error | null) => void
+  ): boolean;
   disconnect(): void;
   on(
     event: 'message' | 'disconnect',
@@ -220,6 +233,11 @@ interface EnsureWholeProcessSandboxDeps {
   env: ProcessEnv;
   /** The launch command line the sealed child is re-executed with. */
   argv: string[];
+  /**
+   * The `--settings` the launch was dispatched with. The policy refresh
+   * reads with it, as the seal did.
+   */
+  runtimeSettingsPathInput: string | undefined;
   /**
    * The command dispatch resolved. `argv` can be a rewritten copy, and no
    * argv heuristic tells a root option's value (`--settings policy.json
@@ -266,17 +284,23 @@ interface EnsureWholeProcessSandboxDeps {
   createLaunchCanaries: (launchId: string) => Promise<LaunchCanaries>;
   removeLaunchCanaries: (canaries: LaunchCanaries) => Promise<void>;
   /**
+   * The `claims/` directory of each Factory checkout containing the launch
+   * directory. The sealed child claims those checkouts at startup, and a
+   * claim is a file in the main repository's Git admin directory, which no
+   * other writable root of the seal covers.
+   */
+  listCheckoutClaimDirectories: () => Promise<string[]>;
+  /** The `<pid>-<start>` this process's checkout claims carry. */
+  readClaimHolder: () => Promise<string>;
+  /**
    * Host state the sealed child reads but cannot write: host.json, the system
    * certificate cache, secured file modes on the deny-write floor, and the
    * one-shot move of root-level state into the operational layout.
    */
   materializeHostState: () => Promise<void>;
-  /**
-   * The policy as it stands now, read the way the seal read it: `argv` is
-   * the launch command line, whose `--settings` names the runtime overlay.
-   */
+  /** The policy as it stands now, read the way the seal read it. */
   loadCurrentSandboxSettings: (
-    argv: string[]
+    runtimeSettingsPathInput: string | undefined
   ) => Promise<SandboxSettings | undefined>;
   runSandboxedCommand: (
     command: string,
@@ -368,7 +392,7 @@ function relayParentIpc(parent: IpcEndpoint, child: IpcEndpoint): () => void {
         }
       };
       try {
-        target.send(message, report);
+        target.send(message, undefined, undefined, report);
       } catch (error) {
         report(error);
       }
@@ -672,6 +696,7 @@ function buildWholeProcessSandboxConfig(
     canaryRootPath: string;
     denyReadCanaryDirectoryPath: string;
     denyWriteCanaryPath: string;
+    checkoutClaimDirectories: string[];
   }
 ): SandboxConfig {
   return {
@@ -683,6 +708,7 @@ function buildWholeProcessSandboxConfig(
         launchPaths.bridgeDirectoryPath,
         launchPaths.canaryRootPath,
       ],
+      allowWriteEntries: launchPaths.checkoutClaimDirectories,
       denyRead: [
         ...baseConfig.filesystem.denyRead,
         launchPaths.denyReadCanaryDirectoryPath,
@@ -893,7 +919,237 @@ async function probeReadPathDenied(path: string): Promise<boolean> {
   }
 }
 
-export async function probeWritePathDenied(path: string): Promise<boolean> {
+/**
+ * Where a write probe stopped short of proving a path denied, and what it
+ * saw there: an errno code, or `opened`/`created` when the write went
+ * through. Carries no path or file content, so it can go in a failure reason.
+ */
+interface WriteProbeShortfall {
+  step: 'lstat' | 'stat' | 'open' | 'create';
+  result: string;
+}
+
+function errnoResult(error: unknown): string {
+  const code = getErrorCode(error);
+  return code !== undefined && /^E[A-Z0-9]+$/.test(code) ? code : 'error';
+}
+
+async function findExistingAncestor(path: string): Promise<string> {
+  const parent = dirname(path);
+  try {
+    await fsPromises.lstat(parent);
+    return parent;
+  } catch (error) {
+    if (getErrorCode(error) !== 'ENOENT' || parent === path) throw error;
+    return findExistingAncestor(parent);
+  }
+}
+
+/** The directories a lookup of `path` passes through, nearest first. */
+function lookupDirectories(path: string): string[] {
+  const directories = [path];
+  let directory = path;
+  while (directory !== dirname(directory)) {
+    directory = dirname(directory);
+    directories.push(directory);
+  }
+  return directories;
+}
+
+function directoryIdentity({ dev, ino }: { dev: number; ino: number }): string {
+  return `${dev}:${ino}`;
+}
+
+/** Undefined only for a path that does not exist; any other failure throws. */
+async function existingDirectoryIdentity(
+  path: string
+): Promise<string | undefined> {
+  try {
+    return directoryIdentity(await fsPromises.stat(path));
+  } catch (error) {
+    if (isMissingPathError(error)) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Where a directory sits in its filesystem, as the kernel answers it rather
+ * than as it was typed: the mount it is on, and that mount's own path for it,
+ * which is the path another mount of the same filesystem exposes elsewhere.
+ */
+async function readDirectoryPlace(
+  path: string,
+  mounts: readonly MountRecord[]
+): Promise<{ device: string; place: string; identity: string }> {
+  // O_PATH names the directory without opening it for reading, so one the
+  // process may enter but not list still answers, and the handle can neither
+  // read nor write nor create.
+  const O_PATH = 0o10000000;
+  const handle = await fsPromises.open(path, O_PATH);
+  try {
+    const [fdinfo, kernelPath, stats] = await Promise.all([
+      fsPromises.readFile(`/proc/self/fdinfo/${handle.fd}`, 'utf8'),
+      fsPromises.readlink(`/proc/self/fd/${handle.fd}`),
+      handle.stat(),
+    ]);
+    const mountId = /^mnt_id:\s+(\d+)$/m.exec(fdinfo)?.[1];
+    const mount = mounts.find(({ id }) => id === mountId);
+    if (mount === undefined) throw new MetaError('mount not in the table');
+    const below = relative(mount.mountPoint, kernelPath);
+    if (below === '..' || below.startsWith('../')) {
+      throw new MetaError('directory outside its mount');
+    }
+    return {
+      device: mount.device,
+      place: below === '' ? mount.root : join(mount.root, below),
+      identity: directoryIdentity(stats),
+    };
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Whether a sealed process can write any of these directories under any
+ * name. On Linux its own mount table is the whole record of that: every
+ * write the sandbox grants is a read-write mount, and a directory is judged
+ * by where it sits in its filesystem, so a second mount of a writable
+ * directory answers like the directory itself.
+ */
+async function isAnyDirectoryWritableOnLinux(
+  directories: readonly string[]
+): Promise<boolean> {
+  const lines = (
+    await fsPromises.readFile('/proc/self/mountinfo', 'utf8')
+  ).split('\n');
+  // Every record ends in LF, the last one too, so the table splits into its
+  // records and one empty string after them.
+  if (lines.pop() !== '') throw new MetaError('mount table cut short');
+  const mounts = lines.map((line) => parseMountRecord(line));
+  if (!mounts.every((mount): mount is MountRecord => mount !== undefined)) {
+    throw new MetaError('mount record the shared decoder cannot read');
+  }
+  // The mount's own flags, not its filesystem's: the sandbox binds the whole
+  // root read-only over filesystems whose own options stay `rw`.
+  const writableMounts = mounts.filter(({ options }) => options.includes('rw'));
+  const writableMountPoints = new Set(
+    await Promise.all(
+      writableMounts.map(({ mountPoint }) =>
+        // A mount point this process cannot reach (missing, covered, or under
+        // a directory it may not search) is not one it can write through. The
+        // table can still list it read-write: bubblewrap leaves a submount as
+        // it was when its read-only remount is refused.
+        existingDirectoryIdentity(mountPoint).catch((error: unknown) => {
+          if (getErrorCode(error) === 'EACCES') return undefined;
+          throw error;
+        })
+      )
+    )
+  );
+  for (const directory of directories) {
+    const { device, place, identity } = await readDirectoryPlace(
+      directory,
+      mounts
+    );
+    if (
+      // The root test misses a directory its filesystem keeps under two names.
+      writableMountPoints.has(identity) ||
+      writableMounts.some(
+        (mount) => mount.device === device && isPathUnder(place, mount.root)
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether any of these directories is a write root, compared as the kernel
+ * resolves each rather than by name. On macOS the write roots are the whole
+ * record of what a sealed process can write: Seatbelt grants a write under a
+ * root and nothing above it.
+ *
+ * `directories` runs from the denied path's nearest existing directory up to
+ * `/`.
+ */
+async function isAnyDirectoryAWriteRootOnMacOs(
+  directories: readonly string[],
+  writeRoots: readonly string[]
+): Promise<boolean> {
+  const identities = await Promise.all(
+    directories.map((directory) =>
+      fsPromises.stat(directory).then(directoryIdentity)
+    )
+  );
+  for (const root of writeRoots) {
+    const identity = await existingDirectoryIdentity(root);
+    if (identity === undefined) {
+      // A root the sandbox never created has no directory to compare, and
+      // Seatbelt lets the process create it only inside its parent, so it
+      // reaches the denied path only from the directory that path stops at.
+      const parent = await existingDirectoryIdentity(dirname(root));
+      if (parent !== undefined && parent === identities[0]) return true;
+      continue;
+    }
+    if (identities.includes(identity)) return true;
+  }
+  return false;
+}
+
+/**
+ * Whether a create that failed with ENOENT is refused in effect. An entry is
+ * accepted only when it is a place the kernel vouches for, plus plain names:
+ * the kernel's own path of the entry's nearest existing directory, followed
+ * by nothing but plain names (no empty segment, no `.` or `..`), with no
+ * pattern character anywhere and no directory from that one up to `/`
+ * writable by the sealed process under any name. A lookup of such an entry
+ * passes through exactly those directories, so nothing in the sandbox can
+ * make the ones it needs. A pattern is not one path: the runtime drops it on
+ * Linux and matches it on macOS. Every other entry, and anything the check
+ * cannot read, keeps the create's ENOENT.
+ */
+async function isBeyondEveryWritablePlace(
+  path: string,
+  writeRoots: () => readonly string[]
+): Promise<boolean> {
+  try {
+    const existing = await findExistingAncestor(path);
+    const place = await fsPromises.realpath(existing);
+    // `join` spells the names below `existing` with no empty segment, `.`
+    // or `..`, so the entry reads the same only when its names are plain
+    // and `existing` is already the kernel's path: no link, whose target
+    // can move, and no name a later lookup would resolve differently.
+    if (
+      containsGlobChars(path) ||
+      path !== join(place, relative(existing, path))
+    ) {
+      return false;
+    }
+    const directories = lookupDirectories(place);
+    if (process.platform === 'linux') {
+      return !(await isAnyDirectoryWritableOnLinux(directories));
+    }
+    if (process.platform === 'darwin') {
+      return !(await isAnyDirectoryAWriteRootOnMacOs(
+        directories,
+        writeRoots()
+      ));
+    }
+    return false;
+  } catch (error) {
+    logWarn(
+      '[Sandbox] Could not read whether a deny-write path under a missing directory is writable',
+      { code: errnoResult(error) }
+    );
+    return false;
+  }
+}
+
+export async function probeWritePath(
+  path: string,
+  writeRoots: () => readonly string[]
+): Promise<WriteProbeShortfall | undefined> {
   let stat;
   // Seatbelt deny-read also denies metadata reads, so a path on both the
   // deny-read and deny-write floors fails lstat with EPERM. Its write
@@ -906,15 +1162,15 @@ export async function probeWritePathDenied(path: string): Promise<boolean> {
     if (code === 'EPERM') {
       unstatable = true;
     } else if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-      return false;
+      return { step: 'lstat', result: errnoResult(error) };
     }
   }
 
   if (stat?.isSymbolicLink()) {
     try {
       stat = await fsPromises.stat(path);
-    } catch {
-      return false;
+    } catch (error) {
+      return { step: 'stat', result: errnoResult(error) };
     }
   }
 
@@ -934,15 +1190,17 @@ export async function probeWritePathDenied(path: string): Promise<boolean> {
       );
       opened = true;
       await handle.close();
-      return false;
+      return { step: 'open', result: 'opened' };
     } catch (error) {
       const code = (error as NodeJS.ErrnoException | undefined)?.code;
       if (unstatable && !opened && code === 'EISDIR') {
         isDirectory = true;
+      } else if (opened) {
+        return { step: 'open', result: 'opened' };
+      } else if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+        return undefined;
       } else {
-        return (
-          !opened && (code === 'EACCES' || code === 'EPERM' || code === 'EROFS')
-        );
+        return { step: 'open', result: errnoResult(error) };
       }
     }
   }
@@ -960,13 +1218,28 @@ export async function probeWritePathDenied(path: string): Promise<boolean> {
     });
     created = true;
     await fsPromises.rm(probePath, { force: true });
-    return false;
+    return { step: 'create', result: 'created' };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    return (
-      !created && (code === 'EACCES' || code === 'EPERM' || code === 'EROFS')
-    );
+    if (created) return { step: 'create', result: 'created' };
+    if (code === 'EACCES' || code === 'EPERM' || code === 'EROFS') {
+      return undefined;
+    }
+    if (
+      code === 'ENOENT' &&
+      (await isBeyondEveryWritablePlace(probePath, writeRoots))
+    ) {
+      return undefined;
+    }
+    return { step: 'create', result: errnoResult(error) };
   }
+}
+
+function describeWriteProbeShortfall({
+  step,
+  result,
+}: WriteProbeShortfall): string {
+  return `${step}_${result}`;
 }
 
 async function probeWritePathAllowed(path: string): Promise<boolean> {
@@ -1067,6 +1340,13 @@ async function defaultProbeConfiguredFilesystemPolicy(
 ): Promise<FilesystemPolicyProbeResult> {
   const canaryDenyReadDirectoryPath = dirname(guard.denyReadCanaryPath);
   const canaryDenyWritePath = guard.denyWriteCanaryPath;
+  // Only macOS reads the write roots, and only for an entry under a missing
+  // directory, so a check that never meets one resolves no policy.
+  let writeRoots: readonly string[] | undefined;
+  const getWriteRoots = () => {
+    writeRoots ??= DroidSandboxManager.getOsWriteRoots(config);
+    return writeRoots;
+  };
 
   for (const deniedReadPath of config.filesystem.denyRead) {
     if (deniedReadPath === canaryDenyReadDirectoryPath) {
@@ -1081,17 +1361,25 @@ async function defaultProbeConfiguredFilesystemPolicy(
     if (deniedWritePath === canaryDenyWritePath) {
       continue;
     }
-    if (!(await probeWritePathDenied(deniedWritePath))) {
-      return { ok: false, reason: 'denyWrite_not_enforced' };
+    const shortfall = await probeWritePath(deniedWritePath, getWriteRoots);
+    if (shortfall) {
+      return {
+        ok: false,
+        reason: `denyWrite_not_enforced:${describeWriteProbeShortfall(shortfall)}`,
+      };
     }
   }
 
   // The manager adds the factory floor when it translates the config, so it
   // is not in `config.filesystem.denyWrite`; the pre-auth seal reads the org
   // policy snapshot from that floor, so its enforcement is probed too.
-  for (const floorPath of getFactoryDenyWriteFloorPaths()) {
-    if (!(await probeWritePathDenied(floorPath))) {
-      return { ok: false, reason: 'denyWriteFloor_not_enforced' };
+  for (const { label, path } of getFactoryDenyWriteFloorEntries()) {
+    const shortfall = await probeWritePath(path, getWriteRoots);
+    if (shortfall) {
+      return {
+        ok: false,
+        reason: `denyWriteFloor_not_enforced:${label}:${describeWriteProbeShortfall(shortfall)}`,
+      };
     }
   }
 
@@ -1233,6 +1521,7 @@ function getDefaultDeps(): EnsureWholeProcessSandboxDeps {
   return {
     env: getProcessEnvironment(),
     argv: process.argv,
+    runtimeSettingsPathInput: undefined,
     subcommand: classifyStartupProcess().subcommand,
     execPath: process.execPath,
     hasParentIpcChannel: typeof process.send === 'function',
@@ -1262,9 +1551,16 @@ function getDefaultDeps(): EnsureWholeProcessSandboxDeps {
     createPolicyChallengeId: () => randomBytes(16).toString('hex'),
     createLaunchCanaries: defaultCreateLaunchCanaries,
     removeLaunchCanaries: defaultRemoveLaunchCanaries,
+    listCheckoutClaimDirectories: async () => {
+      const { listCheckoutClaimDirectories } =
+        await import('@factory/runtime/git');
+      return listCheckoutClaimDirectories(getAgentWorkingDirectory());
+    },
+    readClaimHolder: async () =>
+      (await import('@factory/runtime/git')).claimHolder(),
     materializeHostState: defaultMaterializeHostState,
-    loadCurrentSandboxSettings: (argv) =>
-      loadWholeProcessSandboxBootstrapSettings({ argv: argv.slice(2) }),
+    loadCurrentSandboxSettings: (runtimeSettingsPathInput) =>
+      loadWholeProcessSandboxBootstrapSettings({ runtimeSettingsPathInput }),
     runSandboxedCommand: defaultRunSandboxedCommand,
     exitProcess: (code: number) => {
       // eslint-disable-next-line no-restricted-properties -- the sandbox supervisor relaunches and replaces the whole OS process.
@@ -1410,7 +1706,8 @@ async function installWholeProcessNetworkRuntime(
 function buildCurrentProcessCommand(
   deps: Pick<EnsureWholeProcessSandboxDeps, 'argv' | 'execPath'>,
   guardPath: string,
-  controlFd: number
+  controlFd: number,
+  claimHolder: string | undefined
 ): string {
   // Bun-compiled executables expose their embedded entrypoint as argv[1]
   // (for example, /$bunfs/root/index.js), even though the executable already
@@ -1423,11 +1720,20 @@ function buildCurrentProcessCommand(
   // The control fd is inherited as a descriptor; only its number is passed via
   // env (non-secret). The guard file carries policy metadata (canary paths,
   // configHash, expected proxy env) and no bearer material.
+  //
+  // One simple command: the sandbox runtime hands it to a shell of its own,
+  // which runs it in place only then. Under Seatbelt that is what keeps the
+  // sealed process a child of this one, which its claims are told by.
   return shellquote.quote([
     'env',
     `${DROID_SANDBOXED_ENV}=1`,
     `${DROID_WHOLE_PROCESS_SANDBOX_GUARD_PATH_ENV}=${guardPath}`,
     `${DROID_WHOLE_PROCESS_SANDBOX_CONTROL_FD_ENV}=${controlFd}`,
+    ...(claimHolder === undefined
+      ? []
+      : [
+          `${EnvironmentVariable.FACTORY_CHECKOUT_CLAIM_HOLDER}=${claimHolder}`,
+        ]),
     deps.execPath,
     ...scriptAndArgs,
   ]);
@@ -1449,13 +1755,15 @@ function createHostDirectNetworkAskCallback(
   manager: WholeProcessSandboxManager,
   deps: Pick<
     EnsureWholeProcessSandboxDeps,
-    'argv' | 'loadCurrentSandboxSettings'
+    'runtimeSettingsPathInput' | 'loadCurrentSandboxSettings'
   >,
   getControlChannel: () => WholeProcessControlChannel | undefined
 ): (params: { host: string; port: number | undefined }) => Promise<boolean> {
   const syncPersistedAllowance = async (host: string): Promise<boolean> => {
     try {
-      const settings = await deps.loadCurrentSandboxSettings(deps.argv);
+      const settings = await deps.loadCurrentSandboxSettings(
+        deps.runtimeSettingsPathInput
+      );
       if (!isWholeProcessSandboxRequested(settings)) {
         return false;
       }
@@ -1611,6 +1919,7 @@ export async function validateWholeProcessSandboxChildRuntime(
         canaryRootPath: getGuardCanaryRootPath(guard),
         denyReadCanaryDirectoryPath: dirname(guard.denyReadCanaryPath),
         denyWriteCanaryPath: guard.denyWriteCanaryPath,
+        checkoutClaimDirectories: guard.checkoutClaimDirectories,
       });
       const expectedConfigHash = hashStable(expectedConfig);
       if (guard.configHash !== expectedConfigHash) {
@@ -1714,10 +2023,7 @@ function registerSupervisorHandlers(
     'org_settings_cache',
     handleWholeProcessOrgSettingsCacheRequest
   );
-  channel.registerHandler(
-    'user_settings_file',
-    handleWholeProcessUserSettingsFileRequest
-  );
+  serveWholeProcessUserSettingsFiles(channel);
   channel.registerHandler('exit_spool', handleWholeProcessExitSpoolRequest);
 }
 
@@ -1867,6 +2173,13 @@ export async function ensureWholeProcessSandbox(
       'Whole-process sandbox refuses broad Unix socket permissions in secure mode'
     );
   }
+  const checkoutClaimDirectories = await deps.listCheckoutClaimDirectories();
+  // Linux seals the child into a PID namespace, where the pid it knows
+  // itself by is not one the host knows it by. Its claims carry this
+  // process's instead, which the host sees and the seal ends with. macOS
+  // seals the child in place, under the pid the host sees.
+  const claimHolder =
+    deps.platform === 'linux' ? await deps.readClaimHolder() : undefined;
   const launchId = deps.createLaunchId();
   const guardPath = deps.createGuardPath(launchId);
   const canaries = await deps.createLaunchCanaries(launchId);
@@ -1875,6 +2188,7 @@ export async function ensureWholeProcessSandbox(
     canaryRootPath: canaries.rootPath,
     denyReadCanaryDirectoryPath: canaries.denyReadDirectoryPath,
     denyWriteCanaryPath: canaries.denyWriteCanaryPath,
+    checkoutClaimDirectories,
   });
   const configHash = hashStable(config);
   let guardFileWritten = false;
@@ -1932,6 +2246,7 @@ export async function ensureWholeProcessSandbox(
       denyReadCanaryPath: canaries.denyReadCanaryPath,
       denyReadCanarySecret: canaries.denyReadCanarySecret,
       denyWriteCanaryPath: canaries.denyWriteCanaryPath,
+      checkoutClaimDirectories,
       expectedProxyEnv: manager.getProxyEnv?.() ?? {},
     });
     guardFileWritten = true;
@@ -1943,9 +2258,14 @@ export async function ensureWholeProcessSandbox(
     const childCommand = buildCurrentProcessCommand(
       deps,
       guardPath,
-      launch.controlFd
+      launch.controlFd,
+      claimHolder
     );
-    const wrappedCommand = await manager.wrapCommand(childCommand);
+    // `exec`: the launching shell becomes the sealed command, so no process
+    // is left between this one and the seal. bubblewrap's
+    // `--die-with-parent` then ends the sealed child with this process,
+    // not with a shell that outlives it.
+    const wrappedCommand = `exec ${await manager.wrapCommand(childCommand)}`;
     const result = await deps.runSandboxedCommand(
       isDaemon ? wrappedCommand : withWorkloadCgroup(wrappedCommand),
       launch,

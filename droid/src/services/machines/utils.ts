@@ -1,3 +1,6 @@
+import { execFileSync } from 'child_process';
+import os from 'os';
+
 import {
   AvailableComputerProvider,
   ComputerProviderStatus,
@@ -7,6 +10,16 @@ import {
   type Computer,
 } from '@factory/common/api/v0/computers';
 import { ConnectionFailureError } from '@factory/daemon-sdk/session';
+import { logWarn } from '@factory/logging';
+import { getAuthedUser } from '@factory/runtime/auth';
+import {
+  hasComputerRegistration,
+  hasHostConflict,
+} from '@factory/runtime/computer';
+import {
+  getHostIdentityAuthContext,
+  getHostIdentityService,
+} from '@factory/runtime/host';
 import {
   buildComputerByHostId,
   isByomProvider,
@@ -16,7 +29,9 @@ import { assertNever } from '@factory/utils/errors';
 import { isOpenComputeProviderType } from '@factory/utils/opencompute';
 import { isOwningServicePrincipal } from '@factory/utils/organization/computers/utils';
 
+import { getComputerById } from '@/api/computer';
 import type { BackendSessionRow } from '@/api/types';
+import { getEnv, getRuntimeAuthConfig } from '@/environment';
 import {
   ComputerConnectIntent,
   ComputerConnectionPhase,
@@ -39,6 +54,7 @@ import type {
   MachineFolder,
   MachineInventoryState,
 } from '@/services/machines/types';
+import type { StatusLineComputer } from '@/services/types';
 
 import type { PrincipalRef } from '@factory/common/api/service-accounts';
 
@@ -99,6 +115,69 @@ export function isThisMachine(
   );
 }
 
+function getLocalHostAuthContext() {
+  return getHostIdentityAuthContext(() =>
+    getAuthedUser(getRuntimeAuthConfig())
+  );
+}
+
+export async function getLocalMachineIdentity(): Promise<LocalMachineIdentity> {
+  const hostIdentity = getHostIdentityService();
+  const auth = await getLocalHostAuthContext();
+  const identity = await hostIdentity.getHostIdentity(auth);
+  return {
+    hostId: identity.hostId,
+    // A TUI running on a Droid computer is told its computer id.
+    computerId:
+      getEnv().extras.remoteMachineId ??
+      identity.computerRegistration?.computerId,
+  };
+}
+
+/**
+ * This machine's computer record: the one an existing registration of this
+ * principal names, unless the backend binds that computer to another host.
+ * Such a registration is the reconciler's to clear; this lookup writes no
+ * registration and lists nothing.
+ *
+ * After a cancel or the deadline the lookup starts no credential check and
+ * no request; a request whose setup shared transport has already begun
+ * finishes that setup and is not sent. The identity read is the auth read,
+ * which can refresh a login, and starts when the lookup is called, before
+ * the status line's signal can fire; only the read of host.json is
+ * read-only.
+ */
+export async function getLocalComputerRecord(
+  signal: AbortSignal
+): Promise<StatusLineComputer | undefined> {
+  const auth = await getLocalHostAuthContext();
+  if (!auth) return undefined;
+  const identity =
+    await getHostIdentityService().readExistingHostIdentity(auth);
+  if (!hasComputerRegistration(identity)) return undefined;
+  signal.throwIfAborted();
+  const record = await getComputerById(
+    identity.computerRegistration.computerId,
+    { signal }
+  );
+  return record && !hasHostConflict(record, identity.hostId)
+    ? { id: record.id, name: record.name }
+    : undefined;
+}
+
+/**
+ * Whether a backend row places its session on a machine other than this
+ * one. A row that names neither a host nor a computer is placed nowhere.
+ */
+export function isRowOnAnotherMachine(
+  row: Pick<BackendSessionRow, 'hostId' | 'computerId'>,
+  identity: LocalMachineIdentity
+): boolean {
+  if (row.hostId && row.hostId === identity.hostId) return false;
+  if (row.computerId && row.computerId === identity.computerId) return false;
+  return Boolean(row.hostId || row.computerId);
+}
+
 /**
  * The remote machine a backend row runs on: its host's preferred computer
  * (see `buildComputerByHostId`), else its computer id. Rows from this host
@@ -136,6 +215,26 @@ export function createRemoteMachineResolver(machines: readonly MachineEntry[]) {
 }
 
 /**
+ * The machine a backend row's session runs on, when that is not this one:
+ * its host's live computer, else its recorded computer the inventory lists,
+ * else its host's deleted computer, else its recorded computer unlisted.
+ * Undefined for a row on this machine or placed nowhere, and for a row known
+ * only by a host the inventory has no computer for.
+ */
+export function createSessionMachineResolver(
+  machines: readonly MachineEntry[],
+  identity: LocalMachineIdentity
+): (
+  row: Pick<BackendSessionRow, 'hostId' | 'computerId'>
+) => string | undefined {
+  const resolveListed = createRemoteMachineResolver(machines);
+  return (row) =>
+    isRowOnAnotherMachine(row, identity)
+      ? (resolveListed(row) ?? row.computerId ?? undefined)
+      : undefined;
+}
+
+/**
  * This machine's name when it is not a registered computer. The OS name is
  * read only when the hostname is unusable, e.g. an IP assigned by DHCP.
  */
@@ -148,6 +247,34 @@ export function resolveLocalMachineName(
     tryNormalizeComputerName(readOsName() ?? '') ??
     LOCAL_MACHINE_FALLBACK_NAME
   );
+}
+
+/** The name set in macOS Sharing settings, e.g. `Armans-MacBook-Pro`. */
+function readMacLocalHostName(): string | null {
+  if (process.platform !== 'darwin') return null;
+  try {
+    return execFileSync('/usr/sbin/scutil', ['--get', 'LocalHostName'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1000,
+    }).trim();
+  } catch (error) {
+    logWarn('[machines] Cannot read the macOS host name', {
+      cause: error,
+    });
+    return null;
+  }
+}
+
+let localMachineName: string | null = null;
+
+/** This machine's name when it is not a registered computer, read once. */
+export function getLocalMachineName(): string {
+  localMachineName ??= resolveLocalMachineName(
+    os.hostname(),
+    readMacLocalHostName
+  );
+  return localMachineName;
 }
 
 /**
@@ -380,6 +507,7 @@ export function isSameMachineList(
         entry.kind === other.kind &&
         entry.state === other.state &&
         entry.computer === other.computer &&
+        entry.daemonVersion === other.daemonVersion &&
         entry.error?.message === other.error?.message &&
         entry.error?.retryable === other.error?.retryable
       );

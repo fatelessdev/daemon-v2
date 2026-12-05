@@ -1,12 +1,12 @@
 import { z } from 'zod';
 
+import { ComputerResourcesSchema } from '../computers/schemas';
+import { wireRole } from '../protocol/shared';
 import {
   SANDBOX_ENVIRONMENT_NAME_MAX_LENGTH,
   SANDBOX_ENVIRONMENT_NAME_REGEX,
   SANDBOX_ENVIRONMENT_NAME_REGEX_HUMAN_MESSAGE,
   SANDBOX_ENVIRONMENT_SETUP_SCRIPT_MAX_LENGTH,
-  SANDBOX_ENVIRONMENT_FAILURE_REASON_MAX_LENGTH,
-  SANDBOX_ENVIRONMENT_DIAGNOSTIC_EXCERPT_MAX_LENGTH,
 } from './constants';
 import {
   SandboxEnvironmentScope,
@@ -54,15 +54,23 @@ export const SandboxEnvironmentRepositorySchema = z
   .object({
     url: SandboxEnvironmentRepositoryUrlSchema,
     script: z.string().max(SANDBOX_ENVIRONMENT_SETUP_SCRIPT_MAX_LENGTH),
+    check: z
+      .string()
+      .max(SANDBOX_ENVIRONMENT_SETUP_SCRIPT_MAX_LENGTH)
+      .refine(
+        (value) => !value.includes('\0') && !value.includes('\r'),
+        'Use LF line endings for the repository check.'
+      )
+      .optional(),
   })
   .strict();
 
 const SandboxEnvironmentBuildRepositoryRevisionSchema = z
   .object({
-    url: SandboxEnvironmentRepositoryUrlSchema,
+    url: z.string().url(),
     name: z.string().min(1),
     defaultBranch: z.string().min(1),
-    commitSha: z.string().regex(/^[0-9a-f]{40,64}$/),
+    commitSha: z.string().min(1),
   })
   .strict();
 
@@ -89,12 +97,17 @@ export function withholdBuildExcerpt<
 const SandboxEnvironmentRepositoryReadSchema = z.object({
   url: z.string(),
   script: z.string(),
+  check: z.string().optional(),
 });
 const SandboxEnvironmentRepositoriesReadSchema = z.array(
   SandboxEnvironmentRepositoryReadSchema
 );
 
-/** Sanitized build provenance and lifecycle metadata exposed to callers. */
+/**
+ * Sanitized build provenance and lifecycle metadata exposed to callers.
+ * Response shapes carry no write limits, so a raised limit never breaks a
+ * client that compiled them in.
+ */
 export const SandboxEnvironmentBuildSummaryFieldsSchema = z
   .object({
     id: z.string().min(1),
@@ -103,23 +116,38 @@ export const SandboxEnvironmentBuildSummaryFieldsSchema = z
     repositories: z
       .array(SandboxEnvironmentBuildRepositoryRevisionSchema)
       .optional(),
-    failureReason: z
-      .string()
-      .max(SANDBOX_ENVIRONMENT_FAILURE_REASON_MAX_LENGTH)
-      .optional(),
+    failureReason: z.string().optional(),
     failureCategory: z
       .nativeEnum(SandboxEnvironmentBuildFailureCategory)
       .optional(),
-    excerpt: z
-      .string()
-      .max(SANDBOX_ENVIRONMENT_DIAGNOSTIC_EXCERPT_MAX_LENGTH)
-      .optional(),
+    excerpt: z.string().optional(),
     truncated: z.boolean(),
     withheld: z.boolean(),
-    createdAt: z.number().int().nonnegative(),
-    startedAt: z.number().int().nonnegative().optional(),
-    finishedAt: z.number().int().nonnegative().optional(),
-    promotedAt: z.number().int().nonnegative().optional(),
+    createdAt: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe('Unix timestamp, in milliseconds, when the build was created.'),
+    startedAt: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Unix timestamp, in milliseconds, when the build started.'),
+    finishedAt: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe('Unix timestamp, in milliseconds, when the build finished.'),
+    promotedAt: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Unix timestamp, in milliseconds, when the build became the one launches use.'
+      ),
   })
   .strict();
 
@@ -142,12 +170,10 @@ export const SandboxEnvironmentBuildSummarySchema =
         })
       )
       .optional(),
-    failureReason: z.string().optional(),
     failureCategory: z
       .nativeEnum(SandboxEnvironmentBuildFailureCategory)
       .optional()
       .catch(undefined),
-    excerpt: z.string().optional(),
     createdAt: z.number(),
     startedAt: z.number().optional(),
     finishedAt: z.number().optional(),
@@ -156,6 +182,15 @@ export const SandboxEnvironmentBuildSummarySchema =
     .strip()
     .transform(withholdBuildExcerpt);
 
+/** One computer size an Environment's launches admit, labeled by the server. */
+export const OfferedComputerSizeSchema = z.object({
+  preset: z.string().min(1),
+  label: z.string().min(1),
+  cpuMillis: z.number().int().positive(),
+  memoryMiB: z.number().int().positive(),
+  isDefault: z.boolean(),
+});
+
 /** Catalog option within a provider; its ID is a source ID, not an environment ID. */
 export const SandboxEnvironmentSourceOptionFieldsSchema = z
   .object({
@@ -163,6 +198,8 @@ export const SandboxEnvironmentSourceOptionFieldsSchema = z
     name: z.string().min(1).max(100),
     supportsRepositories: z.boolean(),
     supportsSetupScripts: z.boolean(),
+    /** Provider kind for capability-specific UI; absent on older hosts. */
+    providerType: z.string().optional(),
   })
   .strict();
 
@@ -187,7 +224,18 @@ export const SandboxEnvironmentSourceProviderSummarySchema =
 /** Source catalog grouped by provider, preserving opaque provider and source IDs. */
 export const SandboxEnvironmentSourceProviderOptionSchema =
   SandboxEnvironmentSourceProviderSummarySchema.extend({
-    sources: z.array(SandboxEnvironmentSourceOptionSchema),
+    sources: z.array(
+      SandboxEnvironmentSourceOptionSchema.extend({
+        /**
+         * Sizes a new environment on this source may default to, as a launch
+         * would admit them for the caller; absent when the source offers none.
+         */
+        computerSizes: z
+          .array(OfferedComputerSizeSchema.strip())
+          .optional()
+          .catch(undefined),
+      })
+    ),
   }).strip();
 
 /** Selected source metadata, flattened to avoid source.source nesting. */
@@ -207,24 +255,31 @@ export const SandboxEnvironmentSetupScriptSchema = z
   .string()
   .max(SANDBOX_ENVIRONMENT_SETUP_SCRIPT_MAX_LENGTH);
 
-const SandboxEnvironmentRepositoriesSchema = z.array(
-  SandboxEnvironmentRepositorySchema
-);
+const SandboxEnvironmentRepositoryResponseFieldsSchema = z.object({
+  url: z.string().url(),
+  script: z.string(),
+  check: z.string().optional(),
+});
 
 /** Clean caller-visible Environment state; contains no legacy template or provider-input keys. */
 export const SandboxEnvironmentResponseFieldsSchema = z
   .object({
     id: z.string().min(1),
-    name: SandboxEnvironmentNameSchema,
+    name: z.string().min(1),
     scope: z.nativeEnum(SandboxEnvironmentScope),
-    repositories: SandboxEnvironmentRepositoriesSchema,
+    repositories: z.array(SandboxEnvironmentRepositoryResponseFieldsSchema),
     /**
      * Immutable repository definition from the build currently authorized for
      * launches. This can differ from `repositories` while a replacement build
      * is pending or after it fails.
      */
-    activeRepositories: SandboxEnvironmentRepositoriesSchema.optional(),
-    setupScript: SandboxEnvironmentSetupScriptSchema.optional(),
+    activeRepositories: z
+      .array(SandboxEnvironmentRepositoryResponseFieldsSchema)
+      .optional(),
+    setupScript: z.string().optional(),
+    defaultComputerResources: ComputerResourcesSchema.optional().describe(
+      'Size new computers from this environment get when the launch does not choose one.'
+    ),
     /** Mutable provider source selected for the desired definition. */
     source: SandboxEnvironmentSourceSchema,
     /**
@@ -233,16 +288,41 @@ export const SandboxEnvironmentResponseFieldsSchema = z
      * or after it fails.
      */
     activeSource: SandboxEnvironmentSourceSchema.optional(),
+    /** Repository paths frozen into the launch-authorized build, not the candidate. */
+    activeRepositoryCheckouts: z
+      .array(z.object({ repoUrl: z.string(), path: z.string() }))
+      .optional(),
     status: z.nativeEnum(SandboxEnvironmentStatus),
     isDefault: z.boolean().optional(),
-    latestBuild: SandboxEnvironmentBuildSummarySchema.optional(),
-    lastSuccessfulBuildAt: z.number().int().nonnegative().optional(),
-    failureReason: z
-      .string()
-      .max(SANDBOX_ENVIRONMENT_FAILURE_REASON_MAX_LENGTH)
-      .optional(),
-    createdAt: z.number().int().nonnegative(),
-    updatedAt: z.number().int().nonnegative(),
+    /**
+     * Computer sizes a launch from this environment admits right now, smallest
+     * first. Absent where the server cannot launch sized computers.
+     */
+    computerSizes: z.array(OfferedComputerSizeSchema).optional(),
+    latestBuild: SandboxEnvironmentBuildSummaryFieldsSchema.optional(),
+    lastSuccessfulBuildAt: z
+      .number()
+      .int()
+      .nonnegative()
+      .optional()
+      .describe(
+        'Unix timestamp, in milliseconds, when the last successful build finished.'
+      ),
+    failureReason: z.string().optional(),
+    createdAt: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe(
+        'Unix timestamp, in milliseconds, when the environment was created.'
+      ),
+    updatedAt: z
+      .number()
+      .int()
+      .nonnegative()
+      .describe(
+        'Unix timestamp, in milliseconds, when the environment last changed.'
+      ),
   })
   .strict();
 
@@ -254,22 +334,35 @@ export const SandboxEnvironmentSchema =
     scope: SandboxEnvironmentScopeReadSchema,
     repositories: SandboxEnvironmentRepositoriesReadSchema,
     activeRepositories: SandboxEnvironmentRepositoriesReadSchema.optional(),
-    setupScript: z.string().optional(),
     status: SandboxEnvironmentStatusReadSchema,
+    computerSizes: z
+      .array(OfferedComputerSizeSchema.strip())
+      .optional()
+      .catch(undefined),
+    latestBuild: SandboxEnvironmentBuildSummarySchema.optional(),
     lastSuccessfulBuildAt: z.number().optional(),
-    failureReason: z.string().optional(),
     createdAt: z.number(),
     updatedAt: z.number(),
   }).strip();
 
 /** Visible environments with the optional organization default identity. */
-export const ListSandboxEnvironmentsResponseSchema = z.object({
-  environments: z.array(SandboxEnvironmentSchema),
-  defaultEnvironmentId: z.string().optional(),
-  /**
-   * Organization environments omitted because the caller cannot access every
-   * repository in them. Only a count is exposed so hidden repository names
-   * never reach the caller.
-   */
-  hiddenOrganizationEnvironmentCount: z.number().optional().catch(undefined),
-});
+export const ListSandboxEnvironmentsResponseWriteSchema = wireRole(
+  z.object({
+    environments: z.array(SandboxEnvironmentResponseFieldsSchema),
+    defaultEnvironmentId: z.string().min(1).optional(),
+    /**
+     * Organization environments omitted because the caller cannot access every
+     * repository in them. Only a count is exposed so hidden repository names
+     * never reach the caller.
+     */
+    hiddenOrganizationEnvironmentCount: z.number().int().positive().optional(),
+  }),
+  'write'
+);
+
+export const ListSandboxEnvironmentsResponseSchema =
+  ListSandboxEnvironmentsResponseWriteSchema.extend({
+    environments: z.array(SandboxEnvironmentSchema),
+    defaultEnvironmentId: z.string().optional(),
+    hiddenOrganizationEnvironmentCount: z.number().optional().catch(undefined),
+  });

@@ -4,13 +4,13 @@
  */
 import z from 'zod';
 
-import { DaemonRelayEvent, DaemonRelayMethod } from './enums';
 import {
   JsonRpcBaseNotificationSchema,
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseFailureSchema,
   JsonRpcBaseResponseSuccessSchema,
 } from '../../shared';
+import { DaemonRelayEvent, DaemonRelayMethod } from './enums';
 
 // daemon.relay.start
 export const DaemonRelayStartRequestSchema = JsonRpcBaseRequestSchema.extend({

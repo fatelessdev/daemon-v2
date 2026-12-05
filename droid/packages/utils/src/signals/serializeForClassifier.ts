@@ -69,12 +69,23 @@ function hasIdentifier(text: string): boolean {
  * Keeps the head and tail of a block longer than `cap`, each half the cap,
  * around a marker naming how much was removed. A block of exactly `cap` chars
  * is returned unchanged.
+ *
+ * Composed with `join` for the reason `clampClassifierTranscript` documents: a
+ * `+` over two slices of a long text is a rope that pins the whole text.
  */
 function clipText(text: string, cap: number): string {
   if (text.length <= cap) return text;
+  // A cap that cannot bound anything keeps only the marker, as it does in
+  // `clampClassifierTranscript`: with a NaN cap the slice bounds are NaN too,
+  // so the "clip" would come back longer than the text it replaced.
+  if (!(cap > 0)) return `…[${text.length} chars clipped]…`;
   const head = Math.floor(cap / 2);
   const tail = cap - head;
-  return `${text.slice(0, head)}…[${text.length - cap} chars clipped]…${text.slice(text.length - tail)}`;
+  return [
+    text.slice(0, head),
+    `…[${text.length - cap} chars clipped]…`,
+    text.slice(text.length - tail),
+  ].join('');
 }
 
 /**

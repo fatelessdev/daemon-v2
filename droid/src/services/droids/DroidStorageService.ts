@@ -7,9 +7,14 @@ import {
 } from '@factory/droid-sdk-core/protocol/settings';
 import { logInfo } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { SettingsManager } from '@factory/runtime/settings';
+import {
+  SettingsManager,
+  isFactorySeededDroid,
+  stringifyDroid,
+} from '@factory/runtime/settings';
 
 import { getAvailableModelsForExec } from '@/models/availability';
+import { listCustomModelIds } from '@/models/modelRegistry';
 import { DroidParser } from '@/services/droids/DroidParser';
 import { DroidValidator } from '@/services/droids/DroidValidator';
 import { DroidConfig } from '@/services/droids/types';
@@ -38,13 +43,18 @@ export class DroidStorageService {
   }
 
   /**
-   * Create a new droid
+   * The one locked write for a droid record. Decides against the raw
+   * destination level under the settings lock. `create` and `upsert` replace
+   * in place a seeded copy that resolution hides; `create` rejects any other
+   * record with the name as a duplicate, and `upsert` merges into it. `update`
+   * merges into whatever raw record has the name, seeded or not, and fails
+   * only when none exists.
    */
-  async createDroid(
+  private async writeDroid(
     name: string,
-    systemPrompt: string,
-    metadata: Partial<DroidMetadata>,
-    location: DroidLocation
+    location: DroidLocation,
+    record: { systemPrompt?: string; metadata?: Partial<DroidMetadata> },
+    mode: 'create' | 'update' | 'upsert'
   ): Promise<CustomDroid> {
     const sanitizedName = sanitizeDroidName(name);
     const manager = this.settingsManager;
@@ -64,36 +74,100 @@ export class DroidStorageService {
 
     const filePath = path.join(targetPath, 'droids', `${sanitizedName}.md`);
 
-    const newDroid: CustomDroid = {
-      metadata: {
-        ...metadata,
-        name: sanitizedName, // Must come after spread to prevent override
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      },
-      systemPrompt,
-      location,
-      filePath,
-      lastModified: Date.now(),
-      validationResult: { valid: true, errors: [], warnings: [] },
-    };
-
     // Compute the new list inside the updater: persisting the droid list
     // deletes any droid file not in it, so the base must be the fresh
-    // on-disk state, never this process's cached snapshot.
+    // on-disk state, never this process's cached snapshot. A user droid
+    // another process just wrote with this name is therefore still seen.
+    let written: CustomDroid | undefined;
     await manager.updateLevelSettings(level, (current) => {
       const currentDroids = current.droids?.customDroids ?? [];
-      if (currentDroids.some((d) => d.metadata.name === sanitizedName)) {
+      const base =
+        location === 'personal' && mode !== 'update'
+          ? currentDroids.filter(
+              (d) =>
+                !(d.metadata.name === sanitizedName && isFactorySeededDroid(d))
+            )
+          : currentDroids;
+      const existingIndex = base.findIndex(
+        (d) => d.metadata.name === sanitizedName
+      );
+
+      if (existingIndex === -1) {
+        if (mode === 'update') {
+          throw new MetaError('Droid not found', {
+            name: sanitizedName,
+            location,
+          });
+        }
+        const now = new Date().toISOString();
+        written = {
+          metadata: {
+            ...record.metadata,
+            name: sanitizedName, // Must come after spread to prevent override
+            createdAt: now,
+            updatedAt: now,
+          },
+          systemPrompt: record.systemPrompt ?? '',
+          location,
+          filePath,
+          lastModified: Date.now(),
+          validationResult: { valid: true, errors: [], warnings: [] },
+        };
+        return { droids: { customDroids: [...base, written] } };
+      }
+
+      if (mode === 'create') {
         throw new MetaError('Droid already exists', {
           name: sanitizedName,
           location,
         });
       }
-      return { droids: { customDroids: [...currentDroids, newDroid] } };
+      const existing = base[existingIndex];
+      written = {
+        ...existing,
+        systemPrompt: record.systemPrompt ?? existing.systemPrompt,
+        metadata: {
+          ...existing.metadata,
+          ...record.metadata,
+          name: existing.metadata.name, // Preserve original name, prevent rename
+          updatedAt: new Date().toISOString(),
+        },
+        lastModified: Date.now(),
+      };
+      const newDroids = [...base];
+      newDroids[existingIndex] = written;
+      return { droids: { customDroids: newDroids } };
     });
 
-    logInfo('Created droid', { name: sanitizedName, path: filePath });
-    return newDroid;
+    if (!written) {
+      throw new MetaError('Droid write did not run', {
+        name: sanitizedName,
+        location,
+      });
+    }
+    return written;
+  }
+
+  /**
+   * Create a new droid
+   */
+  async createDroid(
+    name: string,
+    systemPrompt: string,
+    metadata: Partial<DroidMetadata>,
+    location: DroidLocation
+  ): Promise<CustomDroid> {
+    const created = await this.writeDroid(
+      name,
+      location,
+      { systemPrompt, metadata },
+      'create'
+    );
+    logInfo('Created droid', {
+      name: created.metadata.name,
+      path: created.filePath,
+    });
+    return created;
   }
 
   /**
@@ -135,52 +209,9 @@ export class DroidStorageService {
     },
     location: DroidLocation
   ): Promise<CustomDroid> {
-    const sanitizedName = sanitizeDroidName(name);
-    const manager = this.settingsManager;
-    const level =
-      location === 'personal' ? SettingsLevel.User : SettingsLevel.Project;
-
-    let updatedDroid: CustomDroid | undefined;
-    await manager.updateLevelSettings(level, (current) => {
-      const currentDroids = current.droids?.customDroids ?? [];
-      const existingIndex = currentDroids.findIndex(
-        (d) => d.metadata.name === sanitizedName
-      );
-
-      if (existingIndex === -1) {
-        throw new MetaError('Droid not found', {
-          name: sanitizedName,
-          location,
-        });
-      }
-
-      const existing = currentDroids[existingIndex];
-      updatedDroid = {
-        ...existing,
-        systemPrompt: updates.systemPrompt ?? existing.systemPrompt,
-        metadata: {
-          ...existing.metadata,
-          ...updates.metadata,
-          name: existing.metadata.name, // Preserve original name, prevent rename
-          updatedAt: new Date().toISOString(),
-        },
-        lastModified: Date.now(),
-      };
-
-      const newDroids = [...currentDroids];
-      newDroids[existingIndex] = updatedDroid;
-      return { droids: { customDroids: newDroids } };
-    });
-
-    if (!updatedDroid) {
-      throw new MetaError('Droid update did not run', {
-        name: sanitizedName,
-        location,
-      });
-    }
-
-    logInfo('Updated droid', { name: sanitizedName });
-    return updatedDroid;
+    const updated = await this.writeDroid(name, location, updates, 'update');
+    logInfo('Updated droid', { name: updated.metadata.name });
+    return updated;
   }
 
   /**
@@ -277,7 +308,7 @@ export class DroidStorageService {
       throw new MetaError('Droid not found', { name });
     }
 
-    return DroidParser.stringify(droid.systemPrompt, droid.metadata);
+    return stringifyDroid(droid.systemPrompt, droid.metadata);
   }
 
   /**
@@ -295,23 +326,10 @@ export class DroidStorageService {
       throw new MetaError('Invalid droid content: missing name in metadata');
     }
 
-    const metadata = parsed.metadata;
-    const sanitizedName = sanitizeDroidName(metadata.name);
-
-    // Check if droid exists
-    const existing = await this.readDroid(sanitizedName, location);
-
-    if (!overwrite && existing) {
-      throw new MetaError('Droid already exists', {
-        name: sanitizedName,
-        location,
-      });
-    }
-
     // Validate metadata (not full config since filePath is not known yet)
     const metadataValidation = DroidValidator.validateMetadata(
       parsed.metadata,
-      availableModels
+      [...availableModels, ...listCustomModelIds()]
     );
     if (!metadataValidation.valid) {
       throw new MetaError('Invalid droid configuration', {
@@ -329,32 +347,31 @@ export class DroidStorageService {
       });
     }
 
-    // Create or update the droid
-    if (existing) {
-      const updated = await this.updateDroid(
-        sanitizedName,
-        { systemPrompt: parsed.systemPrompt.trim(), metadata },
-        location
-      );
-      return {
-        metadata: updated.metadata,
-        systemPrompt: updated.systemPrompt,
-        location: updated.location,
-        filePath: updated.filePath,
-      };
+    const metadata = { ...parsed.metadata };
+    // An omitted `tools` stays absent: an overwrite merges this record into
+    // the existing one, which then keeps its own tools.
+    if (metadata.tools !== undefined) {
+      metadata.tools = DroidValidator.normalizeTools(
+        metadata.tools,
+        metadata.model
+      ).persisted;
     }
 
-    const created = await this.createDroid(
-      sanitizedName,
-      parsed.systemPrompt.trim(),
-      metadata,
-      location
+    const written = await this.writeDroid(
+      metadata.name,
+      location,
+      { systemPrompt: parsed.systemPrompt.trim(), metadata },
+      overwrite ? 'upsert' : 'create'
     );
+    logInfo('Imported droid', {
+      name: written.metadata.name,
+      path: written.filePath,
+    });
     return {
-      metadata: created.metadata,
-      systemPrompt: created.systemPrompt,
-      location: created.location,
-      filePath: created.filePath,
+      metadata: written.metadata,
+      systemPrompt: written.systemPrompt,
+      location: written.location,
+      filePath: written.filePath,
     };
   }
 }

@@ -1,8 +1,10 @@
 import { ToolExecutionErrorType } from '@factory/common/session';
 import { fetch } from '@factory/droid-core/api/fetch';
 import {
+  slackListChannelsRequestSchema,
   slackListChannelsResultSchema,
   type SlackListChannelsInput,
+  type SlackListChannelsRequest,
   type SlackListChannelsResult,
 } from '@factory/droid-core/tools/definitions/slack';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
@@ -13,10 +15,14 @@ import {
 import { ToolAbortError } from '@factory/logging/errors';
 
 import { getFactoryApiConfig } from '@/api/config';
+import { slackToolRefusal } from '@/tools/executors/client/slack/slack-create-or-update-code-channel-cli';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
 } from '@/tools/types';
+
+const MISSING_CHANNEL_HINT =
+  'A public channel appears once the Factory Slack app is invited to it. A private channel appears only in a direct message with the app. In an automation run, pass the exact name of a private channel to the posting tool; elsewhere ask for its channel ID.';
 
 function formatSlackListChannelsResult(
   result: SlackListChannelsResult,
@@ -24,8 +30,8 @@ function formatSlackListChannelsResult(
 ): string {
   if (result.channels.length === 0) {
     return query
-      ? `No Slack channels matching "${query}" are accessible to the Factory Slack app. Ensure the app has been invited to the channel.`
-      : 'No Slack channels are accessible to the Factory Slack app. Invite the app to a channel first.';
+      ? `No Slack channels matching "${query}" are listed. ${MISSING_CHANNEL_HINT}`
+      : `No Slack channels are listed. ${MISSING_CHANNEL_HINT}`;
   }
 
   const lines = result.channels.map((channel) => {
@@ -61,6 +67,13 @@ export class SlackListChannelsCliExecutor implements ClientToolExecutor<
       throw new ToolAbortError();
     }
 
+    // The backend admits a person's computer key only from a Slack delegation
+    // it owns, which it finds by this session id. A local session id that is
+    // not a UUID names no delegation, and the backend would refuse it.
+    const sessionId = slackListChannelsRequestSchema.shape.sessionId.safeParse(
+      dependencies.sessionId
+    );
+
     try {
       const response = await fetch(
         '/api/tools/slack/list-channels',
@@ -69,7 +82,11 @@ export class SlackListChannelsCliExecutor implements ClientToolExecutor<
           headers: {
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify(parameters),
+          // The backend lists the channels of the app this session posts as.
+          body: JSON.stringify({
+            ...parameters,
+            ...(sessionId.success && { sessionId: sessionId.data }),
+          } satisfies SlackListChannelsRequest),
         },
         getFactoryApiConfig()
       );
@@ -99,6 +116,11 @@ export class SlackListChannelsCliExecutor implements ClientToolExecutor<
         ),
       };
     } catch (error) {
+      const refusal = slackToolRefusal(error);
+      if (refusal) {
+        yield refusal;
+        return;
+      }
       const errorMessage =
         error instanceof Error ? error.message : 'Unknown error';
 

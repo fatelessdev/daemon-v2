@@ -1,6 +1,5 @@
 import { useEffect, useRef } from 'react';
 
-import type { MissionRosterModel } from '@/hooks/types';
 import { useMountEffect } from '@/hooks/useMountEffect';
 import {
   getRemoteDaemonMachineId,
@@ -23,30 +22,35 @@ const byLatestActivity = (left: WarmCandidate, right: WarmCandidate): number =>
   right.lastActivityAt - left.lastActivityAt;
 
 /**
- * The participants on remote computers the inventory lists. A computer it
- * doesn't list yet is left out until it does, so the warmer dials it then.
- * A participant that works or waits, or one of the
+ * The droids of `nodes` on remote computers the inventory lists. A computer
+ * it doesn't list yet is left out until it does, so the warmer dials it then.
+ * Unless `wakes` is false, a participant that works or waits, or one of the
  * {@link MISSION_IDLE_PRELOAD_LIMIT} latest idle ones on a reachable
  * computer, wakes its computer: the user is likely to open it next.
  */
 function listWarmCandidates(
   nodes: readonly DroidNode[],
-  machinesById: ReadonlyMap<string, MachineEntry>
+  machinesById: ReadonlyMap<string, MachineEntry>,
+  wakes: boolean
 ): WarmCandidate[] {
   const candidates = nodes.flatMap(({ droid, prompt }) => {
     const machineId = getRemoteDaemonMachineId(droid.machineId);
-    if (!machineId || !machinesById.has(machineId)) return [];
+    // A daemon refuses to load an archived session, so waking it is waste.
+    if (!machineId || !machinesById.has(machineId) || droid.archived) {
+      return [];
+    }
     const active = isDroidActive(droid.workingState, prompt);
     return [
       {
         sessionId: droid.sessionId,
         machineId,
         active,
-        wake: active,
+        wake: wakes && active,
         lastActivityAt: droid.lastActivityAt,
       },
     ];
   });
+  if (!wakes) return candidates;
   const unreachable = getUnreachableMachines([...machinesById.values()]);
   for (const candidate of candidates
     .filter(({ active, machineId }) => !active && !unreachable.has(machineId))
@@ -55,16 +59,6 @@ function listWarmCandidates(
     candidate.wake = true;
   }
   return candidates;
-}
-
-function listRosterWarmCandidates({
-  roster,
-  machinesById,
-}: MissionRosterModel): WarmCandidate[] {
-  return listWarmCandidates(
-    [roster.lead, ...roster.sections.flatMap(({ nodes }) => nodes)],
-    machinesById
-  );
 }
 
 /**
@@ -111,19 +105,22 @@ function isConnectedIn(
 }
 
 /**
- * While the roster is open, dials the participants' computers without
- * waking them, the selected participant's first, and again whenever the
- * selection moves to one whose computer isn't connected. A computer a dial
- * found paused is woken when a participant there works or waits on the
+ * While a view is open, dials the computers of `nodes`, the sessions it
+ * opens, without waking them, the selected one's first, and again whenever
+ * the selection moves to one whose computer isn't connected. A computer a
+ * dial found paused is woken when a participant there works or waits on the
  * user, or is one of the latest idle participants. The live remote session
  * store dials them while a mission is on screen, roster open or not.
  * Also loads those participants ahead of being opened (see {@link preload}),
  * so opening one from the roster finds it loaded; with the roster closed, a
- * mission loads none.
+ * mission loads none. `dialOnly` only dials: it never wakes a computer or
+ * loads a session, for a view that loads what it shows itself.
  */
 export function useMissionRosterWarmup(
-  model: MissionRosterModel,
-  selectedSessionId: string | undefined
+  nodes: readonly DroidNode[],
+  machinesById: ReadonlyMap<string, MachineEntry>,
+  selectedSessionId: string | undefined,
+  { dialOnly = false }: { dialOnly?: boolean } = {}
 ): void {
   const holdRef = useRef<RemoteSessionWarmerHold | null>(null);
   const candidatesRef = useRef<readonly WarmCandidate[]>([]);
@@ -133,9 +130,9 @@ export function useMissionRosterWarmup(
     holdRef.current = hold;
     idleLoadsRef.current = new Set();
     // A listing can find a participant opened without changing its row.
-    const unsubscribe = getLiveRemoteSessionStore().subscribe(() =>
-      preload(candidatesRef.current, idleLoadsRef.current)
-    );
+    const unsubscribe = getLiveRemoteSessionStore().subscribe(() => {
+      if (!dialOnly) preload(candidatesRef.current, idleLoadsRef.current);
+    });
     return () => {
       unsubscribe();
       hold.release();
@@ -145,12 +142,12 @@ export function useMissionRosterWarmup(
   useEffect(() => {
     const hold = holdRef.current;
     if (!hold) return;
-    const candidates = listRosterWarmCandidates(model);
+    const candidates = listWarmCandidates(nodes, machinesById, !dialOnly);
     candidatesRef.current = candidates;
     hold.warm(candidates, {
-      isConnected: isConnectedIn(model.machinesById),
+      isConnected: isConnectedIn(machinesById),
       priority: selectedSessionId,
     });
-    preload(candidates, idleLoadsRef.current);
-  }, [model, selectedSessionId]);
+    if (!dialOnly) preload(candidates, idleLoadsRef.current);
+  }, [nodes, machinesById, selectedSessionId, dialOnly]);
 }

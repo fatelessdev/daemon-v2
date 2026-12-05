@@ -9,6 +9,7 @@ import {
   UpdateAutomationRequest,
 } from '@factory/common/api/v0/automations';
 import {
+  AUTOMATION_PAYLOAD_REGEX_INVALID_MESSAGE,
   AUTOMATION_WEBHOOK_DEFAULT_MAX_RUNS_PER_HOUR,
   AutomationPrivacyLevel,
   AutomationTemplateId,
@@ -33,16 +34,24 @@ import { getFlag } from '@factory/runtime/feature-flags';
 import { getHostIdentityService } from '@factory/runtime/host';
 import {
   buildAutomationSlug,
+  isCompilableWebhookPayloadFilter,
   isLocalAutomation,
+  isSetupRunRow,
+  normalizeDaemonRunStatus,
+  resolveBackendRunStatus,
+  resolveRunRowStatus,
 } from '@factory/utils/automations';
 import { getComputerTemplateId } from '@factory/utils/computers';
 import { assertNever } from '@factory/utils/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
+import { isOfferedAgentProfileServiceAccount } from '@factory/utils/organization/agentProfiles';
 
 import {
   createAutomation as createCloudAutomation,
   deleteAutomation as deleteCloudAutomation,
   getAutomation as getCloudAutomation,
+  isRunAutomationAvailable,
+  listAutomationRuns as listCloudAutomationRuns,
   listAutomationWebhookDeliveries as listCloudWebhookDeliveries,
   listAutomations as listCloudAutomations,
   rotateAutomationWebhookSecret as rotateCloudWebhookSecret,
@@ -51,8 +60,12 @@ import {
 } from '@/api/automation';
 import { getComputerById, listComputers } from '@/api/computer';
 import { listSandboxEnvironments } from '@/api/sandboxEnvironment';
-import { resolveServiceAccount } from '@/api/serviceAccount';
+import {
+  resolveServiceAccount,
+  serviceAccountLabel,
+} from '@/api/serviceAccount';
 import { readBackendSession } from '@/api/sessions';
+import type { ServiceAccountSummary } from '@/api/types';
 import { getDaemonMachineType, isAirgapEnabled } from '@/environment';
 import {
   createLocalAutomation,
@@ -60,6 +73,7 @@ import {
   dispatchLocalAutomationRun,
   editLocalAutomation,
   getLocalAutomation,
+  getLocalAutomationHistory,
   isOwningDaemonAvailable,
   listLocalAutomations,
 } from '@/services/automations/automationActions';
@@ -72,15 +86,16 @@ import {
 } from '@/services/automations/constants';
 import { ExistingAutomationLocation } from '@/services/automations/enums';
 import {
+  applySlackTriggerEvents,
   buildSlackTriggerConfigUpdate,
   listSlackChannelChoices,
   resolveSlackChannels,
-  toSlackMessageSource,
   validateSlackChannelPatterns,
 } from '@/services/automations/slackTriggerConfig';
 import type {
   AutomationTemplateInput,
   AutomationTemplatePreset,
+  RecentAutomationRuns,
   SlackChannelChoices,
 } from '@/services/automations/types';
 
@@ -92,11 +107,13 @@ import type {
 import type { Computer } from '@factory/common/api/v0/computers';
 import type { SandboxEnvironment } from '@factory/common/api/v0/environments';
 import type { AutomationCreationSource } from '@factory/common/automations';
+import type { AutomationRunContextTagMetadata } from '@factory/common/session';
 import type { AutomationEntry } from '@factory/droid-sdk-core/protocol/daemon';
 import type {
   AutomationTrigger,
   SlackAutomationEditFields,
   SlackMessageSourceInput,
+  SlackTriggerEventInput,
 } from '@factory/droid-sdk-core/protocol/droid';
 
 // Single fork point for automation operations. `executionLocation` selects the
@@ -142,7 +159,11 @@ interface CreateAutomationInput extends SandboxEnvironmentTargetAliases {
   slackChannels?: string[];
   /** Wildcard channel-name rules such as `incident-*`. Slack only. */
   slackChannelPatterns?: string[];
-  /** Which senders trigger a run; omitted means anyone. Slack only. */
+  /** Slack events that start a run; supersedes `messageSource`. Slack only. */
+  triggerOn?: SlackTriggerEventInput[];
+  /** Emoji names an `emoji_reactions` trigger starts a run on. Slack only. */
+  reactionEmojis?: string[];
+  /** Older form of `triggerOn`; omitted means anyone. Slack only. */
   messageSource?: SlackMessageSourceInput;
   /** Only messages containing one of these trigger a run. Slack only. */
   keywords?: string[];
@@ -186,13 +207,18 @@ interface CreateAutomationInput extends SandboxEnvironmentTargetAliases {
   /** Surface the creation originated from (`cli` for the agent tool). */
   creationSource?: AutomationCreationSource;
   /**
+   * Session whose agent ran the create; the server verifies ownership and
+   * derives the mission from it. Never a model-visible tool parameter.
+   */
+  creationSessionId?: string;
+  /**
    * Existing session every run is delivered into; resolved by
    * `resolveDeliveryTarget`, which also picks `executionLocation`.
    */
   targetSessionId?: string;
 }
 
-// The Slack add/remove lists and `messageSource` come from the tool-input
+// The Slack add/remove lists and event fields come from the tool-input
 // schema, which owns that field set; see `SlackAutomationEditFieldsSchema`.
 // They apply to remote Slack automations only, and channels are resolved like
 // a create's `slackChannels`.
@@ -264,7 +290,10 @@ interface RunAutomationResult {
   /** The automation that was started; resolved from the name when given one. */
   automationId: string;
   name: string;
-  /** Null when the run has no session of its own (non-session executor). */
+  /**
+   * The run's own new session, or, for an automation that delivers into an
+   * existing session, that session.
+   */
   sessionId: string | null;
   /** The automation is paused; a manual run starts regardless. */
   isPaused: boolean;
@@ -384,6 +413,23 @@ function isSlackAutomation(automation: Automation): boolean {
   return automation.triggerType === AutomationTriggerType.Slack;
 }
 
+/**
+ * The backend's create/update rejection, run before the request with the
+ * same compiler the receiver matches with. The tool-input preflight only
+ * checks that the pattern is a JavaScript regex, so a lookahead or a
+ * backreference (what the model writes to require several fields) passes it
+ * and would otherwise fail as a 400 after the round trip. An empty filter
+ * is the edit form's "clear it" and is not a pattern.
+ */
+function assertCompilablePayloadRegex(payloadRegex: string | undefined): void {
+  if (!payloadRegex) return;
+  if (!isCompilableWebhookPayloadFilter(payloadRegex)) {
+    throw new MetaError(AUTOMATION_PAYLOAD_REGEX_INVALID_MESSAGE, {
+      reason: 'automation_payload_regex_invalid',
+    });
+  }
+}
+
 function assertManageableAutomation(
   automation: Automation | null,
   automationId: string
@@ -445,7 +491,7 @@ async function resolveComputerId(input: {
       return input.computerId;
     }
     throw new MetaError(
-      `Computer ${input.computerId} is not owned by service account ${input.runAsServiceAccountId}. Use ListComputers with serviceAccountId to see its computers.`,
+      `Computer ${input.computerId} is not owned by service account ${input.runAsServiceAccountId}. Use computer_list with serviceAccountId to see its computers.`,
       { reason: 'remote_automation_computer_not_owned_by_service_account' }
     );
   }
@@ -476,6 +522,15 @@ async function resolveComputerId(input: {
       data: { matchCount: matches.length },
     }
   );
+}
+
+// Picking an agent profile only lends the run the profile's account, as on
+// the web, so the result says what does not come with it.
+function describeRunAs(runAs: ServiceAccountSummary): string {
+  const identity = `Runs as service account ${serviceAccountLabel(runAs)} (${runAs.id}).`;
+  return isOfferedAgentProfileServiceAccount(runAs)
+    ? `${identity} Runs use this agent profile's account, credentials and connectors, but not its model, instructions or computer.`
+    : identity;
 }
 
 // Matches a name the way users say it: case- and surrounding-space-insensitive.
@@ -738,6 +793,20 @@ async function createRemoteSlackAutomation(
       { reason: 'remote_automation_missing_prompt' }
     );
   }
+  // Written explicitly, every message included, as the web composer does. An
+  // explicit messageSource replaces the preset's events.
+  const triggerEvents = applySlackTriggerEvents(
+    {},
+    {
+      triggerOn:
+        input.triggerOn ??
+        (input.messageSource === undefined
+          ? (preset?.triggerOn ?? ['user_messages', 'bot_messages'])
+          : undefined),
+      messageSource: input.messageSource,
+      addReactionEmojis: input.reactionEmojis,
+    }
+  );
   const channelReferences = input.slackChannels ?? [];
   const channelPatterns = validateSlackChannelPatterns(
     input.slackChannelPatterns ?? []
@@ -804,9 +873,6 @@ async function createRemoteSlackAutomation(
     runAsServiceAccountId: runAs?.id,
     runAsServiceAccountName: undefined,
   });
-  const messageSource = toSlackMessageSource(
-    input.messageSource ?? preset?.messageSource ?? 'anyone'
-  );
   const body: CreateAutomationRequestInput = {
     id: uuidv4(),
     name,
@@ -833,8 +899,7 @@ async function createRemoteSlackAutomation(
       ...(input.excludedAuthors?.length
         ? { excludedAuthors: input.excludedAuthors }
         : {}),
-      // Written explicitly, "anyone" included, as the web composer does.
-      messageSource,
+      ...triggerEvents,
       ...(runAs ? { serviceAccountId: runAs.id } : {}),
     },
     model: input.model ?? '',
@@ -848,10 +913,13 @@ async function createRemoteSlackAutomation(
     ...(input.status ? { status: toAutomationStatus(input.status) } : {}),
     ...(input.workstreamId ? { workstreamId: input.workstreamId } : {}),
     ...(input.creationSource ? { creationSource: input.creationSource } : {}),
-    // A Slack automation can be chained after others (it cannot start a
-    // chain itself); the edges land on the sources, as for every type. The
-    // upstream-context switch is stored as an opt-out only: absent means
-    // on, so a `true` on create is not sent (it would pin a default).
+    ...(input.creationSessionId
+      ? { creationSessionId: input.creationSessionId }
+      : {}),
+    // A Slack automation can be chained after others; the edges land on the
+    // sources, as for every type. The upstream-context switch is stored as an
+    // opt-out only: absent means on, so a `true` on create is not sent (it
+    // would pin a default).
     ...(input.triggeredByAutomationIds
       ? { triggeredByAutomationIds: input.triggeredByAutomationIds }
       : {}),
@@ -868,9 +936,7 @@ async function createRemoteSlackAutomation(
     automationId: automation.id,
     visibilityNote: describeVisibility(visibility),
     ...(targetNote ? { targetNote } : {}),
-    ...(runAs
-      ? { runAsNote: `Runs as service account ${runAs.name} (${runAs.id}).` }
-      : {}),
+    ...(runAs ? { runAsNote: describeRunAs(runAs) } : {}),
     ...(passUpstreamContextNote ? { passUpstreamContextNote } : {}),
   };
 }
@@ -925,9 +991,7 @@ async function createRemoteAutomation(
     ? { target: {}, targetNote: undefined }
     : await resolveExecutionTarget(resolvedInput);
   const visibility = resolveVisibility(resolvedInput);
-  const runAsNote = runAs
-    ? `Runs as service account ${runAs.name} (${runAs.id}).`
-    : undefined;
+  const runAsNote = runAs ? describeRunAs(runAs) : undefined;
   // The pre-default input type, as the web's register mutation uses, so the
   // two surfaces build the same body shape (blank description omitted).
   const body: CreateAutomationRequestInput = {
@@ -979,6 +1043,9 @@ async function createRemoteAutomation(
     ...(input.workstreamId ? { workstreamId: input.workstreamId } : {}),
     ...(input.status ? { status: toAutomationStatus(input.status) } : {}),
     ...(input.creationSource ? { creationSource: input.creationSource } : {}),
+    ...(input.creationSessionId
+      ? { creationSessionId: input.creationSessionId }
+      : {}),
     ...(input.triggeredByAutomationIds
       ? { triggeredByAutomationIds: input.triggeredByAutomationIds }
       : {}),
@@ -1118,6 +1185,9 @@ async function createLocalAutomationEntry(
     ...(input.status === 'paused' ? { paused: true } : {}),
     ...(input.workstreamId ? { workstreamId: input.workstreamId } : {}),
     ...(input.creationSource ? { creationSource: input.creationSource } : {}),
+    ...(input.creationSessionId
+      ? { creationSessionId: input.creationSessionId }
+      : {}),
     ...(input.targetSessionId
       ? { targetSessionId: input.targetSessionId }
       : {}),
@@ -1143,6 +1213,8 @@ async function createLocalAutomationEntry(
 const SLACK_ONLY_CREATE_FIELDS = [
   'slackChannels',
   'slackChannelPatterns',
+  'triggerOn',
+  'reactionEmojis',
   'messageSource',
   'keywords',
   'excludedKeywords',
@@ -1285,6 +1357,7 @@ export async function createAutomation(
       { reason: 'automation_payload_regex_requires_webhook' }
     );
   }
+  assertCompilablePayloadRegex(input.payloadRegex);
   if (trigger !== 'webhook' && input.maxRunsPerHour !== undefined) {
     throw new MetaError(
       'maxRunsPerHour is only supported when trigger is "webhook"',
@@ -1538,6 +1611,7 @@ export async function editAutomation(
   input: EditAutomationInput
 ): Promise<EditAutomationResult> {
   assertEditInputValid(input);
+  assertCompilablePayloadRegex(input.payloadRegex);
   const slackEditFields = requestedSlackEditFields(input);
   const webhookEditField = requestedWebhookEditField(input);
   if (input.executionLocation === 'remote') {
@@ -1756,7 +1830,7 @@ function describeRunTargetCandidate({ cloud, local }: RunTarget): string {
  * (no daemon core yet, IPC hiccup) must not turn a runnable cloud target into
  * a failure, so the local view degrades to "nothing hosted here".
  */
-async function listHostedAutomations(): Promise<AutomationEntry[]> {
+export async function listHostedAutomations(): Promise<AutomationEntry[]> {
   try {
     return await listLocalAutomations();
   } catch (error) {
@@ -1768,11 +1842,30 @@ async function listHostedAutomations(): Promise<AutomationEntry[]> {
 }
 
 /** The local entry that is the same automation as `cloud`, if it lives here. */
-function findHostedTwin(
+export function findHostedTwin(
   cloud: Automation,
   hosted: AutomationEntry[]
 ): AutomationEntry | null {
   return hosted.find((entry) => entry.uuid === cloud.id) ?? null;
+}
+
+/**
+ * Whether `run` is a run of the target. A run's tag names its automation by
+ * directory slug when this machine's daemon started it and by cloud id when
+ * the backend did, with the cloud id beside the slug once one is known. When
+ * the run and the target both carry a cloud id, that id alone decides: a
+ * slug outlives the automation it named, and a replacement created under it
+ * while a run of the deleted one is still alive is another automation.
+ */
+function isRunOfTarget(
+  run: AutomationRunContextTagMetadata,
+  { cloud, local }: RunTarget
+): boolean {
+  const targetUuid = cloud?.id ?? local?.uuid;
+  if (run.automationUuid !== undefined && targetUuid !== undefined) {
+    return run.automationUuid === targetUuid;
+  }
+  return [cloud?.id, local?.id, local?.uuid].includes(run.automationId);
 }
 
 /**
@@ -1801,12 +1894,14 @@ async function findRunTarget(
   const hosted = await listHostedAutomations();
   if (parsed.data.automationId !== undefined) {
     const automationId = parsed.data.automationId;
-    const cloud = await getCloudAutomation(automationId);
-    const local = cloud
-      ? findHostedTwin(cloud, hosted)
-      : (hosted.find(
-          (entry) => entry.id === automationId || entry.uuid === automationId
-        ) ?? null);
+    // The cloud knows a hosted automation by the uuid the daemon stamped at
+    // sync time, so one named by its slug is looked up under that uuid.
+    const hostedMatch =
+      hosted.find(
+        (entry) => entry.id === automationId || entry.uuid === automationId
+      ) ?? null;
+    const cloud = await getCloudAutomation(hostedMatch?.uuid ?? automationId);
+    const local = cloud ? findHostedTwin(cloud, hosted) : hostedMatch;
     return cloud || local ? { cloud, local } : null;
   }
   // Narrowed by the schema: without automationId, automationName is present.
@@ -1852,18 +1947,23 @@ async function findRunTarget(
 }
 
 /**
- * Start a run of an automation now. A target hosted by the standalone daemon
- * running this session (the common chaining case: one of its runs starting
- * another) is handed to that daemon directly, the way the desktop's "Run now"
- * does, so it needs neither the relay nor a computer registration. Any other
- * target goes through the backend, which accepts what the web's "Run now"
- * can start: a managed computer, a Factory Environment, or a self-hosted
- * (BYOM) machine reached via its daemon. Everything else is refused here,
- * before any request, with a message naming why that automation cannot be
- * started on demand, since the agent is expected to relay it to the user.
+ * Start a run of an automation now, sending it where the web's "Run now"
+ * does. A local automation (including a BYOM one) hosted by the standalone
+ * daemon running this session is handed to that daemon, since nothing else
+ * can reach a local automation without a computer registration. Every other
+ * target goes to the backend run endpoint, which decides what can be started
+ * on demand. That includes a computer's automation whose files live on this
+ * machine: the backend, not this daemon, schedules and records its runs. A
+ * customer deployment has no run endpoint, so there this daemon starts every
+ * automation it hosts.
+ *
+ * `callerRun` is the automation run the calling session works for, if any.
+ * It is refused its own automation: the run it started would make the same
+ * call, and nothing else stops that chain.
  */
 export async function runAutomation(
-  input: RunAutomationInput
+  input: RunAutomationInput,
+  callerRun?: AutomationRunContextTagMetadata
 ): Promise<RunAutomationResult> {
   const target = await findRunTarget(input);
   if (!target) {
@@ -1877,23 +1977,21 @@ export async function runAutomation(
   }
   const { cloud, local } = target;
   const automationId = cloud?.id ?? local!.id;
-  if (cloud?.triggerType === AutomationTriggerType.CI) {
+  if (callerRun && isRunOfTarget(callerRun, target)) {
     throw new MetaError(
-      'CI automations run from their repository workflow and cannot be started on demand',
-      { reason: 'remote_automation_ci_not_runnable', automationId }
-    );
-  }
-  if (cloud && isSlackAutomation(cloud)) {
-    throw new MetaError(
-      'Slack automations run when a matching message arrives and cannot be started on demand',
-      { reason: 'remote_automation_slack_not_runnable', automationId }
+      `Automation ${automationId} is the one this run belongs to, and a run cannot start its own automation`,
+      { reason: 'remote_automation_self_start', automationId }
     );
   }
   const isPaused =
     cloud?.status === AutomationStatus.Paused ||
     local?.status === AutomationStatus.Paused;
   const isWebhook = cloud ? isWebhookAutomation(cloud) : false;
-  if (local && isOwningDaemonAvailable()) {
+  if (
+    local &&
+    (!cloud || isLocalAutomation(cloud) || !isRunAutomationAvailable()) &&
+    isOwningDaemonAvailable()
+  ) {
     const dispatched = await dispatchLocalAutomationRun(local.id);
     if (!dispatched.success) {
       const { code, message } = dispatched.error;
@@ -1903,9 +2001,12 @@ export async function runAutomation(
             `Automation ${automationId} is no longer hosted by this machine's daemon`,
             { reason: 'remote_automation_not_found', automationId }
           );
+        // Only a daemon that predates concurrent runs answers this. It is a
+        // refusal of the target as it stands, like the run endpoint's 409,
+        // not a failure to dispatch.
         case 'already_running':
           throw new MetaError(message, {
-            reason: 'local_automation_already_running',
+            reason: 'local_automation_not_runnable',
             automationId,
           });
         case 'dispatch_failed':
@@ -1928,12 +2029,9 @@ export async function runAutomation(
       nextAutomationIds: cloud?.nextAutomationIds ?? [],
     };
   }
-  // A local automation's `computerId` is its host's BYOM registration; without
-  // one the automation lives only on its machine and, from a session its
-  // daemon is not running, nothing can reach it.
-  if (!cloud || (isLocalAutomation(cloud) && !cloud.computerId)) {
+  if (!cloud) {
     throw new MetaError(
-      'Automation is local to its owning machine and has no computer registration; RunAutomation can start automations that target a computer, a self-hosted computer, or a Factory Environment',
+      "Automation exists only as files on this machine and has no cloud record, so only a session this machine's daemon runs can start it",
       { reason: 'remote_automation_local_only', automationId }
     );
   }
@@ -2043,4 +2141,63 @@ export async function readWebhookDeliveries(
   }
   const { deliveries } = await listCloudWebhookDeliveries(automation.id);
   return deliveries;
+}
+
+/** How many runs ReadAutomation reports. */
+const RECENT_RUN_COUNT = 5;
+
+/**
+ * The newest runs of an automation: the daemon's run records for one that
+ * lives on this machine, the backend's run history for a cloud one. Setup
+ * sessions share both histories but never ran the automation, so they are
+ * left out; one extra row is fetched so an automation's single setup session
+ * does not cost it a run.
+ */
+export async function readRecentAutomationRuns(
+  read: ReadAutomationResult
+): Promise<RecentAutomationRuns> {
+  if (!read.automation) return { runs: [], incomplete: false };
+  if (read.location === 'local') {
+    const records = await getLocalAutomationHistory(
+      read.automation.id,
+      undefined,
+      RECENT_RUN_COUNT + 1
+    );
+    return {
+      runs: records
+        .filter((record) => !isSetupRunRow(record))
+        .slice(0, RECENT_RUN_COUNT)
+        .map((record) => ({
+          startedAt: Date.parse(record.startedAt),
+          status: resolveRunRowStatus({
+            status: normalizeDaemonRunStatus(record.status),
+            delivery: record.delivery,
+          }),
+          failureReason: record.failureReason,
+          errorMessage: record.errorMessage,
+          sessionId: record.sessionId,
+        })),
+      incomplete: false,
+    };
+  }
+  const { runs, pagination, unreadableRunCount } =
+    await listCloudAutomationRuns(read.automation.id, RECENT_RUN_COUNT + 1);
+  const executions = runs
+    .filter((run) => !isSetupRunRow(run))
+    .slice(0, RECENT_RUN_COUNT);
+  return {
+    runs: executions.map((run) => ({
+      startedAt: run.startedAt,
+      status: resolveRunRowStatus({
+        status: resolveBackendRunStatus(run),
+        delivery: run.delivery,
+      }),
+      failureReason: run.failureReason ?? run.delivery?.reason,
+      errorMessage: run.errorMessage,
+      triggerSource: run.triggerSource,
+      sessionId: run.sessionId,
+    })),
+    incomplete:
+      executions.length === 0 && (pagination.hasMore || unreadableRunCount > 0),
+  };
 }

@@ -9,6 +9,8 @@ import type { JsonRpcMessage } from '@factory/droid-sdk-core/protocol/shared';
 export class IpcServerTransport implements ServerTransport {
   private readonly processRef: IpcProcessRef;
 
+  readonly peerOnThisMachine = true;
+
   public constructor(processRef: IpcProcessRef) {
     this.processRef = processRef;
   }

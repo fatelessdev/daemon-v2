@@ -6,26 +6,29 @@ import path from 'path';
 import {
   AgentTurnCompletionReason,
   TaskInvocationStatus,
+  TERMINAL_TASK_INVOCATION_STATUSES,
   type SubagentInvocationSummary,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { EnvironmentVariable, resolveEnv } from '@factory/environment';
-import { logWarn, Metrics } from '@factory/logging';
+import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { Metric } from '@factory/logging/metrics/enums';
+import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
 import {
   acquireFileLock,
   FileLockAbortedError,
   FileLockTimeoutError,
+  getFileLockFamily,
   releaseFileLock,
   tryReclaimFileLock,
-} from '@factory/runtime/auth';
-import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
+} from '@factory/runtime/file-lock';
 import {
   loadJsonFileWithBackup,
   mutateJsonFileAtomic,
 } from '@factory/runtime/json-store';
 import { getErrorCode } from '@factory/utils/errors';
 
+import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import type { TurnCompletion } from '@/exec/types';
 import { getTaskCompletionCategoryFromReason } from '@/services/task-invocations/completion';
 import {
   MAX_SUPPORTED_TASK_INVOCATION_DEPTH,
@@ -34,29 +37,59 @@ import {
 } from '@/services/task-invocations/constants';
 import {
   TaskCompletionCategory,
+  TaskGenerationCloseOutcome,
   TaskInvocationRecoveryApplication,
   TaskInvocationRejectionReason,
 } from '@/services/task-invocations/enums';
 import type {
-  TaskInvocationCapacity,
-  TaskInvocationLimits,
-  TaskInvocationLineage,
+  TaskInvocationPublishOptions,
   TaskInvocationRecoveryApplicationResult,
   TaskInvocationState,
   TaskInvocationUpsertInput,
 } from '@/services/task-invocations/types';
+import {
+  isSameStoppedScriptCalls,
+  projectAgentTurnStopReason,
+  projectStoppedScriptCalls,
+  toKnownAgentTurnCompletionReason,
+} from '@/utils/agentTurnCompletion';
 import { generateUUID } from '@/utils/uuid';
 
 interface PersistedTaskInvocationState extends Omit<
   TaskInvocationState,
-  'status' | 'completionReason'
+  'status' | 'completionReason' | 'stopReason' | 'stoppedScriptCalls'
 > {
   status: string;
   completionReason?: string;
+  /**
+   * Whatever the binary that wrote the row recorded. Unlike the fields above,
+   * a stop reason is not required to be a value this build models: it only
+   * explains an already-terminal reason, every reader drops one it does not
+   * recognise, and a newer binary's shape must not make the row unreadable.
+   */
+  stopReason?: unknown;
+  /** Read like `stopReason`: a list this build cannot use names no call. */
+  stoppedScriptCalls?: unknown;
 }
 
-interface TaskInvocationStoreData {
+/** The ledger file: one row per Task generation, in generation order. */
+interface TaskInvocationStoreRoot {
+  invocations: unknown[];
+}
+
+/**
+ * The ledger as this version reads it. `invocations` are the rows it can
+ * read, in ledger order; `rows` are all of the file's rows, including those a
+ * newer version wrote in a shape this one cannot read. Mutators edit
+ * `invocations`, and a write puts the edited rows back among the rest, so a
+ * row this version cannot read is kept as the JSON value it was, in its
+ * place. Rows are edited in place: a row object that leaves `invocations`
+ * counts as removed, and one new to it as appended, which is how a resumed
+ * generation moves behind the newer ones of its child.
+ */
+interface TaskInvocationLedger {
   invocations: PersistedTaskInvocationState[];
+  rows: readonly unknown[];
 }
 
 interface CachedTaskInvocationStore {
@@ -64,14 +97,13 @@ interface CachedTaskInvocationStore {
   inode: number;
   modifiedAtMs: number;
   size: number;
-  data: TaskInvocationStoreData;
+  data: TaskInvocationLedger;
 }
 
 let cachedStore: CachedTaskInvocationStore | undefined;
 const taskInvocationLockMaintenancePaths = new Set<string>();
-const taskInvocationCapacityEpoch = Date.now();
 
-function emptyStore(): TaskInvocationStoreData {
+function emptyStore(): TaskInvocationStoreRoot {
   return { invocations: [] };
 }
 
@@ -111,9 +143,9 @@ function isPersistedTaskInvocationState(
     isOptionalString(value.parentCwd) &&
     isOptionalString(value.parentAutonomyMode) &&
     isOptionalString(value.machineId) &&
+    isOptionalString(value.automationRunSessionId) &&
     isOptionalNumber(value.toolUseCount) &&
     isOptionalNumber(value.durationMs) &&
-    isOptionalString(value.finalOutput) &&
     isOptionalString(value.promptMessageId) &&
     isOptionalNumber(value.daemonReapedAt) &&
     isOptionalNumber(value.processObservedAt) &&
@@ -125,25 +157,50 @@ function isPersistedTaskInvocationState(
         Number.isInteger(value.completionEvidenceVersion) &&
         value.completionEvidenceVersion >= 1)) &&
     isOptionalNumber(value.subagentStopHookClaimedAt) &&
+    isOptionalNumber(value.stoppedByUserAt) &&
+    isOptionalNumber(value.publishedAt) &&
     typeof value.createdAt === 'number' &&
     typeof value.updatedAt === 'number'
   );
 }
 
-function isTaskInvocationStoreData(
+/**
+ * The check handed to the JSON store loader, which serves and restores the
+ * backup when it fails. It ignores rows: a row written by a newer version
+ * must not make the loader roll the whole ledger back to its backup.
+ */
+function isTaskInvocationStoreRoot(
   value: unknown
-): value is TaskInvocationStoreData {
-  if (!isRecord(value)) {
-    return false;
-  }
-  const { invocations } = value;
-  return (
-    Array.isArray(invocations) &&
-    invocations.every(isPersistedTaskInvocationState)
-  );
+): value is TaskInvocationStoreRoot {
+  return isRecord(value) && Array.isArray(value.invocations);
 }
 
-function getStorePaths(): { storePath: string; backupPath: string } {
+function readLedger(root: TaskInvocationStoreRoot): TaskInvocationLedger {
+  const invocations = root.invocations.filter(isPersistedTaskInvocationState);
+  if (invocations.length < root.invocations.length) {
+    logWarn(
+      '[Agent] Task invocation ledger holds rows this version cannot read',
+      {
+        count: root.invocations.length - invocations.length,
+      }
+    );
+  }
+  return { invocations, rows: root.invocations };
+}
+
+/** The file's rows after a mutation, per the `TaskInvocationLedger` rule. */
+function toLedgerRows({ invocations, rows }: TaskInvocationLedger): unknown[] {
+  const kept = new Set<unknown>(invocations);
+  const loaded = new Set<unknown>(rows);
+  return [
+    ...rows.filter(
+      (row) => kept.has(row) || !isPersistedTaskInvocationState(row)
+    ),
+    ...invocations.filter((invocation) => !loaded.has(invocation)),
+  ];
+}
+
+export function getStorePaths(): { storePath: string; backupPath: string } {
   const vitestWorkerId = resolveEnv({
     name: EnvironmentVariable.VITEST_WORKER_ID,
   });
@@ -186,15 +243,14 @@ function isTaskInvocationLockArtifact(
   fileName: string,
   storePath: string
 ): boolean {
-  const legacyPrefix = `${path.basename(storePath)}.`;
-  if (fileName.startsWith(legacyPrefix)) {
-    const legacyName = fileName.slice(legacyPrefix.length);
-    return /^(?:[a-f0-9]{32}\.pending|[a-f0-9]{64}\.generation\.lock(?:\.reclaim|\.(?:[a-f0-9]{32}|[a-f0-9-]{36})\.pending)?)$/.test(
-      legacyName
-    );
-  }
-  return /^task-invocations\.[a-f0-9]{32}\.(?:lock(?:\.reclaim)?|pending)$/.test(
-    fileName
+  const family = getFileLockFamily(fileName);
+  if (family === undefined) return false;
+  const storeName = path.basename(storePath);
+  return (
+    family === 'task-invocations' ||
+    family === storeName ||
+    (family.startsWith(`${storeName}.`) &&
+      /^[a-f0-9]{64}\.generation$/.test(family.slice(storeName.length + 1)))
   );
 }
 
@@ -296,7 +352,9 @@ async function withChildSessionGenerationLock<T>(
   }
 }
 
-function loadStore(): TaskInvocationStoreData {
+function loadStore({
+  readOnly = false,
+}: { readOnly?: boolean } = {}): TaskInvocationLedger {
   const { storePath, backupPath } = getStorePaths();
   let observedStats: fs.Stats | undefined;
   try {
@@ -314,12 +372,14 @@ function loadStore(): TaskInvocationStoreData {
     cachedStore = undefined;
   }
 
-  const data = loadJsonFileWithBackup(
-    storePath,
-    backupPath,
-    isTaskInvocationStoreData,
-    emptyStore,
-    { throwOnError: true }
+  const data = readLedger(
+    loadJsonFileWithBackup(
+      storePath,
+      backupPath,
+      isTaskInvocationStoreRoot,
+      emptyStore,
+      { throwOnError: true, readOnly }
+    )
   );
   try {
     const stats = fs.statSync(storePath);
@@ -385,31 +445,31 @@ function indexInvocations(
   return index;
 }
 
-function isActiveTaskInvocationStatus(status: string): boolean {
+export function isActiveTaskInvocationStatus(status: string): boolean {
   return (
     status === TaskInvocationStatus.Pending ||
     status === TaskInvocationStatus.Running
   );
 }
 
-function holdsTaskInvocationCapacity(
-  invocation: PersistedTaskInvocationState,
+/**
+ * Whether a row's hosting process was observed within the lease window.
+ * The one lease-expiry rule: admission reads it here, and outcome recovery
+ * settles a child whose lease ran out by its negation.
+ */
+export function holdsTaskInvocationProcessLease(
+  invocation: Pick<TaskInvocationState, 'processObservedAt' | 'updatedAt'>,
   now: number
 ): boolean {
-  if (!isActiveTaskInvocationStatus(invocation.status)) {
-    return false;
-  }
   const observedAt = invocation.processObservedAt ?? invocation.updatedAt;
-  return (
-    observedAt >= taskInvocationCapacityEpoch &&
-    now - observedAt < TASK_INVOCATION_PROCESS_LEASE_MS
-  );
+  return now - observedAt < TASK_INVOCATION_PROCESS_LEASE_MS;
 }
 
+/** A session's Task root and its parent-edge depth below it (0 for a root). */
 function getTaskInvocationLineageFromInvocations(
   invocations: ReadonlyMap<string, PersistedTaskInvocationState>,
   sessionId: string
-): TaskInvocationLineage {
+): { rootSessionId: string; depth: number } {
   const visited = new Set<string>();
   let currentSessionId = sessionId;
   let depth = 0;
@@ -445,40 +505,8 @@ function getTaskInvocationLineageFromInvocations(
   }
 }
 
-function getTaskInvocationCapacityFromStore(
-  store: TaskInvocationStoreData,
-  parentSessionId: string,
-  now = Date.now()
-): TaskInvocationCapacity {
-  const invocations = getLatestInvocationsByChildSessionId(store.invocations);
-  const lineage = getTaskInvocationLineageFromInvocations(
-    invocations,
-    parentSessionId
-  );
-  let activeDescendantCount = 0;
-
-  for (const invocation of invocations.values()) {
-    if (!holdsTaskInvocationCapacity(invocation, now)) {
-      continue;
-    }
-    const candidateLineage = getTaskInvocationLineageFromInvocations(
-      invocations,
-      invocation.childSessionId
-    );
-    if (candidateLineage.rootSessionId !== lineage.rootSessionId) {
-      continue;
-    }
-    activeDescendantCount += 1;
-  }
-
-  return {
-    lineage,
-    activeDescendantCount,
-  };
-}
-
 async function mutateStore(
-  mutator: (store: TaskInvocationStoreData) => boolean,
+  mutator: (store: TaskInvocationLedger) => boolean,
   options?: { signal?: AbortSignal }
 ): Promise<void> {
   const { storePath, backupPath } = getStorePaths();
@@ -489,9 +517,14 @@ async function mutateStore(
   await mutateJsonFileAtomic(
     storePath,
     backupPath,
-    isTaskInvocationStoreData,
+    isTaskInvocationStoreRoot,
     emptyStore,
-    mutator,
+    (root) => {
+      const ledger = readLedger(root);
+      if (!mutator(ledger)) return false;
+      root.invocations = toLedgerRows(ledger);
+      return true;
+    },
     {
       throwOnError: true,
       ...(options?.signal && { lock: { signal: options.signal } }),
@@ -508,7 +541,7 @@ type InvocationSelector =
   | { childSessionId: string; promptMessageId: string };
 
 function findInvocationIndex(
-  store: TaskInvocationStoreData,
+  store: TaskInvocationLedger,
   selector: InvocationSelector
 ): number {
   if ('taskInvocationId' in selector) {
@@ -555,10 +588,12 @@ function upsertInvocationInStore({
   store,
   next,
   now,
+  asLatestGeneration = false,
 }: {
-  store: TaskInvocationStoreData;
+  store: TaskInvocationLedger;
   next: TaskInvocationUpsertInput;
   now: number;
+  asLatestGeneration?: boolean;
 }): PersistedTaskInvocationState {
   const existingIndex = store.invocations.findIndex(
     (candidate) =>
@@ -567,19 +602,43 @@ function upsertInvocationInStore({
   );
   const existing =
     existingIndex === -1 ? undefined : store.invocations[existingIndex];
-  const invocation = {
-    ...(existing ?? {
-      taskInvocationId: next.taskInvocationId ?? generateUUID(),
-      createdAt: next.createdAt ?? now,
-    }),
-    ...next,
-    updatedAt: now,
-  };
+  // Generation order is array order, so a republished record moves behind
+  // the newer generations of its child instead of being updated in place.
+  const moves =
+    existing !== undefined &&
+    asLatestGeneration &&
+    findInvocationIndex(store, { childSessionId: next.childSessionId }) !==
+      existingIndex;
+  // Only an ending writes the Script calls a turn's close stopped. A publish
+  // leaves the row the list it held, or none when it gives it another prompt.
+  const stoppedScriptCalls =
+    (next.promptMessageId ?? existing?.promptMessageId) ===
+    existing?.promptMessageId
+      ? existing?.stoppedScriptCalls
+      : undefined;
+  const invocation: PersistedTaskInvocationState = Object.assign(
+    existing && !moves
+      ? existing
+      : {
+          ...(existing ?? {
+            taskInvocationId: next.taskInvocationId ?? generateUUID(),
+            createdAt: next.createdAt ?? now,
+          }),
+        },
+    next,
+    { publishedAt: now, updatedAt: now, stoppedScriptCalls }
+  );
+  // A republish outside any run clears the field by passing undefined; the
+  // merge above would otherwise keep the persisted run.
+  if (invocation.automationRunSessionId === undefined) {
+    delete invocation.automationRunSessionId;
+  }
 
-  if (existingIndex === -1) {
+  if (moves) {
+    store.invocations.splice(existingIndex, 1);
+  }
+  if (invocation !== existing) {
     store.invocations.push(invocation);
-  } else {
-    store.invocations[existingIndex] = invocation;
   }
   return invocation;
 }
@@ -617,15 +676,23 @@ function toTaskInvocationState(
   const {
     status,
     completionReason: persistedCompletionReason,
+    stopReason: persistedStopReason,
+    stoppedScriptCalls: persistedStoppedScriptCalls,
     ...metadata
   } = invocation;
   const completionReason = projectTaskInvocationCompletionReason(
     persistedCompletionReason
   );
+  const stopReason = projectAgentTurnStopReason(persistedStopReason);
+  const stoppedScriptCalls = projectStoppedScriptCalls(
+    persistedStoppedScriptCalls
+  );
   return {
     ...metadata,
     status: projectTaskInvocationStatus(status),
     ...(completionReason ? { completionReason } : {}),
+    ...(stopReason ? { stopReason } : {}),
+    ...(stoppedScriptCalls ? { stoppedScriptCalls } : {}),
   };
 }
 
@@ -681,38 +748,73 @@ export function getTaskInvocationForChildTurn(params: {
 }
 
 /**
- * Live delegation capacity for a session's root: lineage depth plus active
- * descendant count. May throw if the ledger lineage is cyclic or exceeds the
- * platform depth bound (fail closed).
+ * Reject a Task call from a session that is itself a Task child: its child
+ * would sit deeper than {@link MAX_SUPPORTED_TASK_INVOCATION_DEPTH}. Also
+ * throws, failing closed, when the caller's ledger lineage is cyclic or
+ * over-deep.
  */
-export function getTaskInvocationCapacity(
-  parentSessionId: string
-): TaskInvocationCapacity {
-  return getTaskInvocationCapacityFromStore(loadStore(), parentSessionId);
+export function assertTaskDepthLimit(parentSessionId: string): void {
+  const { depth: parentDepth } = getTaskInvocationLineageFromInvocations(
+    indexInvocations(loadStore().invocations).latestByChild,
+    parentSessionId
+  );
+  if (parentDepth >= MAX_SUPPORTED_TASK_INVOCATION_DEPTH) {
+    throw new MetaError(
+      'Nested Task delegation has reached its maximum depth. Complete this work in the current subagent instead of delegating further.',
+      {
+        reason: TaskInvocationRejectionReason.DepthLimit,
+        sessionId: parentSessionId,
+      }
+    );
+  }
 }
+
+// A session's root changes only when a Task is published on its lineage,
+// which clears this. Bounded because a daemon hosts sessions for its whole
+// lifetime.
+const MAX_CACHED_ROOT_SESSION_IDS = 256;
+const rootSessionIds = new Map<string, string>();
 
 /**
  * Root of a session's Task lineage, walking parent edges only. Throws like
- * `getTaskInvocationCapacity` when the lineage is cyclic or too deep.
+ * {@link assertTaskDepthLimit} when the lineage is cyclic or too deep. Runs
+ * on inference requests outside the writer lock, so it never repairs the
+ * ledger it reads.
  */
 export function getTaskInvocationRootSessionId(sessionId: string): string {
-  return getTaskInvocationLineageFromInvocations(
-    indexInvocations(loadStore().invocations).latestByChild,
+  const cached = rootSessionIds.get(sessionId);
+  if (cached !== undefined) return cached;
+  const { rootSessionId } = getTaskInvocationLineageFromInvocations(
+    indexInvocations(loadStore({ readOnly: true }).invocations).latestByChild,
     sessionId
-  ).rootSessionId;
+  );
+  if (rootSessionIds.size >= MAX_CACHED_ROOT_SESSION_IDS) {
+    const oldest = rootSessionIds.keys().next().value;
+    if (oldest !== undefined) rootSessionIds.delete(oldest);
+  }
+  rootSessionIds.set(sessionId, rootSessionId);
+  return rootSessionId;
 }
 
 /**
- * Active (Pending/Running) descendant child session ids under a parent,
- * ordered leaf-first, for cancellation. Throws if the descendant graph is
- * cyclic (fail closed) so a corrupt ledger cannot recurse indefinitely.
+ * Descendant child session ids under a parent whose status `includes` keeps,
+ * every one by default, ordered leaf-first. Edges come from every
+ * latest-generation row, so a running grandchild under a child that already
+ * finished is still reached. Throws if the descendant graph is cyclic (fail
+ * closed) so a corrupt ledger cannot recurse indefinitely.
  */
-export function getActiveTaskInvocationDescendantIds(
-  parentSessionId: string
+export function getTaskInvocationDescendantIds(
+  parentSessionId: string,
+  includes: (status: string) => boolean = () => true
 ): string[] {
   const invocations = Array.from(
     indexInvocations(loadStore().invocations).latestByChild.values()
-  ).filter((invocation) => isActiveTaskInvocationStatus(invocation.status));
+  );
+  const included = new Set(
+    invocations
+      .filter((invocation) => includes(invocation.status))
+      .map((invocation) => invocation.childSessionId)
+  );
   const childrenByParent = new Map<string, string[]>();
   for (const invocation of invocations) {
     const children = childrenByParent.get(invocation.parentSessionId) ?? [];
@@ -731,7 +833,7 @@ export function getActiveTaskInvocationDescendantIds(
     visited.add(sessionId);
     for (const childSessionId of childrenByParent.get(sessionId) ?? []) {
       visit(childSessionId);
-      descendants.push(childSessionId);
+      if (included.has(childSessionId)) descendants.push(childSessionId);
     }
     visited.delete(sessionId);
   };
@@ -787,36 +889,12 @@ function isTaskInvocationAncestorSession(params: {
 }
 
 /**
- * Whether a row still represents a running process. Confirmed membership of
- * the asking daemon is decisive and outranks an expired lease, but only for
- * rows this daemon could be hosting: a row owned by another machine is never
- * classified from local membership and falls back to the lease alone.
- */
-function isLiveTaskInvocationProcess(params: {
-  invocation: PersistedTaskInvocationState;
-  hostedSessionIds: ReadonlySet<string>;
-  now: number;
-}): boolean {
-  const { invocation, hostedSessionIds, now } = params;
-  if (
-    invocation.machineId === undefined &&
-    hostedSessionIds.has(invocation.childSessionId)
-  ) {
-    return true;
-  }
-  const observedAt = invocation.processObservedAt ?? invocation.updatedAt;
-  return now - observedAt < TASK_INVOCATION_PROCESS_LEASE_MS;
-}
-
-/**
  * Whether any live Task invocation anywhere below `sessionId` still needs it
  * loaded, used to hold a silent ancestor open while its delegation tree works.
  *
- * Deliberately distinct from `getActiveTaskInvocationDescendantIds`, which
- * builds its edges from active rows only and therefore severs a running
- * grandchild from its ancestor as soon as the intermediate child goes
- * terminal. Here ancestry is walked over every latest-generation row, so a
- * terminal row contributes an edge but can never anchor retention itself.
+ * Like `getTaskInvocationDescendantIds`, ancestry is walked over every
+ * latest-generation row, so a terminal row contributes an edge but can never
+ * anchor retention itself.
  *
  * Throws on a cyclic or over-deep ledger so callers fail closed.
  */
@@ -832,12 +910,10 @@ export function hasLiveTaskInvocationDescendant(params: {
     if (!isActiveTaskInvocationStatus(invocation.status)) {
       continue;
     }
+    // Confirmed membership of the asking daemon outranks an expired lease.
     if (
-      !isLiveTaskInvocationProcess({
-        invocation,
-        hostedSessionIds: params.hostedSessionIds,
-        now,
-      })
+      !params.hostedSessionIds.has(invocation.childSessionId) &&
+      !holdsTaskInvocationProcessLease(invocation, now)
     ) {
       continue;
     }
@@ -869,20 +945,62 @@ export function findTaskInvocationChildSessionIdsByPrefix(
 }
 
 /**
+ * Let the publisher refuse on the child's latest generation. Runs inside the
+ * generation lock and before the store changes, so a refusal writes nothing.
+ */
+function admitTaskInvocation(
+  store: TaskInvocationLedger,
+  next: TaskInvocationUpsertInput,
+  now: number,
+  options: TaskInvocationPublishOptions | undefined
+): void {
+  if (!options?.admit) {
+    return;
+  }
+  const latestIndex = findInvocationIndex(store, {
+    childSessionId: next.childSessionId,
+  });
+  const latest =
+    latestIndex === -1 ? undefined : store.invocations[latestIndex];
+  options.admit({
+    latestChildInvocation: latest && toTaskInvocationState(latest),
+    latestChildInvocationLeaseHeld:
+      latest !== undefined && holdsTaskInvocationProcessLease(latest, now),
+  });
+}
+
+/**
  * Record (or update) a Task invocation, keyed by parent session + tool-use id.
  * Call when a Task launches or its durable metadata changes; preserves the
  * existing invocation id and creation time on update.
  */
 export async function upsertTaskInvocation(
-  next: TaskInvocationUpsertInput
+  next: TaskInvocationUpsertInput,
+  options?: TaskInvocationPublishOptions
 ): Promise<TaskInvocationState> {
-  const now = Date.now();
   let persistedInvocation!: PersistedTaskInvocationState;
   await withChildSessionGenerationLock(next.childSessionId, () =>
     mutateStore((store) => {
-      persistedInvocation = upsertInvocationInStore({ store, next, now });
+      // Taken once both locks are held: the publish time starts the handoff
+      // grace the admission fence measures against the wall clock, so time
+      // spent waiting for the locks must not count against it.
+      const now = Date.now();
+      admitTaskInvocation(store, next, now, options);
+      persistedInvocation = upsertInvocationInStore({
+        store,
+        next,
+        now,
+        asLatestGeneration: options?.asLatestGeneration,
+      });
+      // Walks the lineage this write would persist; a cycle or over-deep
+      // chain throws out of the mutator before the store is saved.
+      getTaskInvocationLineageFromInvocations(
+        getLatestInvocationsByChildSessionId(store.invocations),
+        next.childSessionId
+      );
       return true;
-    })
+      // Before the lock is released: a failed release follows a commit.
+    }).finally(() => rootSessionIds.clear())
   );
   return toTaskInvocationState(persistedInvocation);
 }
@@ -903,145 +1021,38 @@ function getTaskInvocationStatusFromCompletionReason(
 }
 
 /**
- * Atomically admit a new (or same-child idempotent) Task invocation against
- * the per-root depth and concurrency limits, persisting the record only if it
- * fits. Throws a `MetaError` carrying a
- * `TaskInvocationRejectionReason` and the numeric limit when capacity is
- * exhausted, so callers can render a localized message.
+ * Tell the parent's clients that a Task child settled. A client connected
+ * only to the parent's computer never receives the child's own terminal
+ * notifications when the child runs on another computer.
+ *
+ * The status is the invocation's, or the one `completionReason` maps to when
+ * the caller learned the outcome before the ledger records it. Returns the
+ * status announced, or undefined when it is not terminal.
  */
-export async function reserveTaskInvocation(
-  next: TaskInvocationUpsertInput,
-  limits: TaskInvocationLimits
-): Promise<TaskInvocationState> {
-  const now = Date.now();
-  let persistedInvocation!: PersistedTaskInvocationState;
-  let admittedCapacity: TaskInvocationCapacity | undefined;
-  let admittedActiveDescendantCount: number | undefined;
-  const runReservation = withChildSessionGenerationLock(
-    next.childSessionId,
-    () =>
-      mutateStore((store) => {
-        const existing = store.invocations.find(
-          (candidate) =>
-            candidate.parentSessionId === next.parentSessionId &&
-            candidate.parentToolUseId === next.parentToolUseId
-        );
-        if (existing?.childSessionId === next.childSessionId) {
-          persistedInvocation = upsertInvocationInStore({
-            store,
-            next,
-            now,
-          });
-          return true;
-        }
-
-        const capacity = getTaskInvocationCapacityFromStore(
-          store,
-          next.parentSessionId,
-          now
-        );
-        const maximumDepth = Math.min(
-          limits.maxDepth,
-          MAX_SUPPORTED_TASK_INVOCATION_DEPTH
-        );
-        const childDepth = capacity.lineage.depth + 1;
-        if (childDepth > maximumDepth) {
-          throw new MetaError(
-            `Task depth limit reached (maximum: ${maximumDepth}). Complete the task yourself.`,
-            {
-              reason: TaskInvocationRejectionReason.DepthLimit,
-              limit: maximumDepth,
-              sessionId: next.parentSessionId,
-            }
-          );
-        }
-        const invocations = getLatestInvocationsByChildSessionId(
-          store.invocations
-        );
-        const isReplacingActiveInvocation =
-          existing !== undefined &&
-          invocations.get(existing.childSessionId)?.taskInvocationId ===
-            existing.taskInvocationId &&
-          holdsTaskInvocationCapacity(existing, now);
-        const currentChildInvocation = invocations.get(next.childSessionId);
-        const isReattachingActiveChild =
-          currentChildInvocation !== undefined &&
-          currentChildInvocation.taskInvocationId !==
-            existing?.taskInvocationId &&
-          holdsTaskInvocationCapacity(currentChildInvocation, now) &&
-          getTaskInvocationLineageFromInvocations(
-            invocations,
-            next.childSessionId
-          ).rootSessionId === capacity.lineage.rootSessionId;
-        const activeDescendantCount =
-          capacity.activeDescendantCount -
-          (isReplacingActiveInvocation ? 1 : 0) -
-          (isReattachingActiveChild ? 1 : 0);
-        if (activeDescendantCount >= limits.maxActiveDescendantsPerRoot) {
-          throw new MetaError(
-            `Task concurrency limit reached (${limits.maxActiveDescendantsPerRoot} active descendants). Wait for a running task to finish.`,
-            {
-              reason: TaskInvocationRejectionReason.ConcurrencyLimit,
-              limit: limits.maxActiveDescendantsPerRoot,
-              sessionId: next.parentSessionId,
-            }
-          );
-        }
-
-        if (
-          existing &&
-          existing.childSessionId !== next.childSessionId &&
-          invocations.get(existing.childSessionId)?.taskInvocationId ===
-            existing.taskInvocationId
-        ) {
-          invocations.delete(existing.childSessionId);
-        }
-        invocations.set(next.childSessionId, {
-          ...(existing ?? {
-            taskInvocationId: next.taskInvocationId ?? '',
-            createdAt: next.createdAt ?? now,
-          }),
-          ...next,
-          updatedAt: now,
-        });
-        getTaskInvocationLineageFromInvocations(
-          invocations,
-          next.childSessionId
-        );
-
-        admittedCapacity = capacity;
-        admittedActiveDescendantCount = activeDescendantCount + 1;
-        persistedInvocation = upsertInvocationInStore({
-          store,
-          next,
-          now,
-        });
-        return true;
-      })
-  );
-  try {
-    await runReservation;
-  } catch (error) {
-    const reason =
-      error instanceof MetaError && typeof error.metadata?.reason === 'string'
-        ? error.metadata.reason
-        : 'unknown';
-    Metrics.addToCounter(Metric.TASK_INVOCATION_ADMISSION_COUNT, 1, {
-      outcome: 'rejected',
-      reason,
-    });
-    throw error;
+export function announceTaskChildSettled({
+  invocation,
+  completionReason,
+}: {
+  invocation: TaskInvocationState | undefined;
+  completionReason?: AgentTurnCompletionReason;
+}): TaskInvocationStatus | undefined {
+  if (!invocation) {
+    return undefined;
   }
-  if (admittedCapacity && admittedActiveDescendantCount !== undefined) {
-    Metrics.addToCounter(Metric.TASK_INVOCATION_ADMISSION_COUNT, 1, {
-      outcome: 'admitted',
-    });
-    Metrics.recordHistogram(
-      Metric.TASK_INVOCATION_ACTIVE_DESCENDANT_COUNT,
-      admittedActiveDescendantCount
-    );
+  const status =
+    completionReason === undefined
+      ? invocation.status
+      : getTaskInvocationStatusFromCompletionReason(completionReason);
+  if (!TERMINAL_TASK_INVOCATION_STATUSES.has(status)) {
+    return undefined;
   }
-  return toTaskInvocationState(persistedInvocation);
+  agentEventBus.emit(AgentEvent.ChildSessionSettled, {
+    parentSessionId: invocation.parentSessionId,
+    childSessionId: invocation.childSessionId,
+    toolUseId: invocation.parentToolUseId,
+    status,
+  });
+  return status;
 }
 
 /**
@@ -1076,8 +1087,7 @@ export async function markTaskInvocationPromptAccepted(
     }
     invocation.status = TaskInvocationStatus.Running;
     invocation.completionEvidenceVersion ??= 1;
-    invocation.hostPid =
-      invocation.machineId === undefined ? hostPid : undefined;
+    invocation.hostPid = hostPid;
     invocation.processObservedAt = Date.now();
     invocation.updatedAt = invocation.processObservedAt;
     return true;
@@ -1116,125 +1126,272 @@ export async function markTaskInvocationProcessObserved(
   });
 }
 
-type TaskInvocationResultUpdate = {
-  completionReason?: AgentTurnCompletionReason;
+/** A Task row's terminal outcome, and the receipt fields that may come with it. */
+type TaskInvocationEnding = {
+  completion: TurnCompletion;
+  /**
+   * The prompt `completion` answers. The Script calls its turn's close
+   * stopped describe that turn alone, so only a row holding this prompt
+   * takes them.
+   */
+  promptMessageId?: string;
   toolUseCount?: number;
   durationMs?: number;
-  finalOutput?: string;
 };
 
-function applyTaskInvocationResultUpdate(
-  invocation: PersistedTaskInvocationState,
-  params: TaskInvocationResultUpdate
-): boolean {
-  let changed = false;
-
+/**
+ * A finished turn, completed or failed, outranks a stopped one, and a stop
+ * outranks a lost child: a ProcessExit no process explained with a stop
+ * reason. Whether an ending is explained is read from the stored field, so a
+ * stop reason only a newer binary knows still counts as witnessed. A
+ * persistence failure outranks everything: the child's runner reports it once
+ * per turn, after it could not write the turn's ending or could not record
+ * the outcome of the ending it wrote, so it is that turn's last word and keeps
+ * the Task failing closed.
+ */
+function rankEnding(
+  completionReason: AgentTurnCompletionReason,
+  explained: boolean
+): number {
   if (
-    params.completionReason !== undefined &&
-    invocation.completionReason !== params.completionReason
+    completionReason === AgentTurnCompletionReason.CompletionPersistenceFailed
   ) {
-    invocation.completionReason = params.completionReason;
-    changed = true;
+    return 3;
   }
-  if (params.completionReason !== undefined) {
-    const status = getTaskInvocationStatusFromCompletionReason(
-      params.completionReason
-    );
+  if (
+    completionReason === AgentTurnCompletionReason.ProcessExit &&
+    !explained
+  ) {
+    return 0;
+  }
+  return getTaskCompletionCategoryFromReason(completionReason) ===
+    TaskCompletionCategory.Cancelled
+    ? 1
+    : 2;
+}
+
+/**
+ * The ending a stored reason reads as in this binary beside what its row
+ * holds: a reason it does not know reads as the Error it ranks as, with the
+ * row's stop reason when this protocol knows that too, and the Script calls
+ * the row says the turn's close stopped.
+ */
+function toStandingEnding(
+  completionReason: string,
+  row: Pick<PersistedTaskInvocationState, 'stopReason' | 'stoppedScriptCalls'>
+): TurnCompletion {
+  const stopReason = projectAgentTurnStopReason(row.stopReason);
+  const stoppedScriptCalls = projectStoppedScriptCalls(row.stoppedScriptCalls);
+  return {
+    reason: toKnownAgentTurnCompletionReason(completionReason),
+    ...(stopReason !== undefined && { stopReason }),
+    ...(stoppedScriptCalls !== undefined && { stoppedScriptCalls }),
+  };
+}
+
+/**
+ * The rule every terminal write of a Task row goes through. The first ending
+ * stands unless a later one outranks it, so an inferred loss never replaces a
+ * witnessed stop and a stop never replaces a finished turn. An equal ending
+ * may still name the stop reason the first one lacked. Receipt fields are
+ * recorded either way, and so are the Script calls the turn's close stopped
+ * while the row holds the prompt the ending answers: they describe the turn,
+ * not how it ended. Returns whether the row changed and the ending it stands
+ * on after the write.
+ */
+export function applyEnding(
+  invocation: PersistedTaskInvocationState,
+  ending: TaskInvocationEnding
+): { changed: boolean; standing: TurnCompletion } {
+  const {
+    completion: { reason: completionReason, stopReason, stoppedScriptCalls },
+    promptMessageId,
+    toolUseCount,
+    durationMs,
+  } = ending;
+  let changed = false;
+  const rank = rankEnding(completionReason, stopReason !== undefined);
+  const saved =
+    invocation.completionReason === undefined
+      ? undefined
+      : {
+          reason: invocation.completionReason,
+          rank: rankEnding(
+            toKnownAgentTurnCompletionReason(invocation.completionReason),
+            invocation.stopReason !== undefined
+          ),
+        };
+  let standingReason: string = completionReason;
+  let settledReason: AgentTurnCompletionReason | undefined = completionReason;
+
+  if (saved === undefined || rank > saved.rank) {
+    invocation.completionReason = completionReason;
+    if (stopReason === undefined) {
+      delete invocation.stopReason;
+    } else {
+      invocation.stopReason = stopReason;
+    }
+    changed = true;
+  } else {
+    standingReason = saved.reason;
+    // A reason this binary does not know keeps the status its writer chose.
+    settledReason = projectTaskInvocationCompletionReason(saved.reason);
+    if (
+      rank === saved.rank &&
+      invocation.stopReason === undefined &&
+      stopReason !== undefined
+    ) {
+      invocation.stopReason = stopReason;
+      changed = true;
+    }
+  }
+  if (settledReason !== undefined) {
+    const status = getTaskInvocationStatusFromCompletionReason(settledReason);
     if (invocation.status !== status) {
       invocation.status = status;
       changed = true;
     }
   }
-  if (
-    params.toolUseCount !== undefined &&
-    invocation.toolUseCount !== params.toolUseCount
-  ) {
-    invocation.toolUseCount = params.toolUseCount;
+  if (toolUseCount !== undefined && invocation.toolUseCount !== toolUseCount) {
+    invocation.toolUseCount = toolUseCount;
+    changed = true;
+  }
+  if (durationMs !== undefined && invocation.durationMs !== durationMs) {
+    invocation.durationMs = durationMs;
     changed = true;
   }
   if (
-    params.durationMs !== undefined &&
-    invocation.durationMs !== params.durationMs
+    stoppedScriptCalls !== undefined &&
+    invocation.promptMessageId === promptMessageId &&
+    !isSameStoppedScriptCalls(
+      projectStoppedScriptCalls(invocation.stoppedScriptCalls),
+      stoppedScriptCalls
+    )
   ) {
-    invocation.durationMs = params.durationMs;
-    changed = true;
-  }
-  if (
-    params.finalOutput !== undefined &&
-    invocation.finalOutput !== params.finalOutput
-  ) {
-    invocation.finalOutput = params.finalOutput;
+    invocation.stoppedScriptCalls = stoppedScriptCalls;
     changed = true;
   }
   if (changed) {
     invocation.updatedAt = Date.now();
   }
-  return changed;
+  return {
+    changed,
+    standing: toStandingEnding(standingReason, invocation),
+  };
 }
 
-/** Check ownership, close, and terminalize under the resume generation lock. */
-async function closeTaskInvocationGenerationIfLatest(params: {
-  taskInvocationId: string;
-  childSessionId: string;
-  closeChild: () => Promise<void>;
-  completionReason: AgentTurnCompletionReason;
-}): Promise<boolean> {
-  return withChildSessionGenerationLock(params.childSessionId, async () => {
-    let ownsLatestGeneration = false;
-    await mutateStore((store) => {
-      const index = findInvocationIndex(store, {
-        taskInvocationId: params.taskInvocationId,
-      });
-      if (index === -1) {
-        return false;
-      }
-      const invocation = store.invocations[index];
-      const latestIndex = findInvocationIndex(store, {
-        childSessionId: params.childSessionId,
-      });
-      if (
-        invocation.childSessionId !== params.childSessionId ||
-        latestIndex !== index
-      ) {
-        return false;
-      }
-      ownsLatestGeneration = true;
-      return false;
-    });
-    if (!ownsLatestGeneration) {
-      await mutateInvocation(
-        { taskInvocationId: params.taskInvocationId },
-        (invocation) =>
-          applyTaskInvocationResultUpdate(invocation, {
-            completionReason: params.completionReason,
-          })
-      );
-      return false;
-    }
-    await params.closeChild();
-    await mutateInvocation(
-      { taskInvocationId: params.taskInvocationId },
-      (invocation) =>
-        applyTaskInvocationResultUpdate(invocation, {
-          completionReason: params.completionReason,
-        })
-    );
-    return true;
-  });
+/** The ending the row with this id stands on now; undefined until it ends. */
+export function getTaskInvocationStandingEnding(
+  taskInvocationId: string
+): TurnCompletion | undefined {
+  const store = loadStore();
+  const index = findInvocationIndex(store, { taskInvocationId });
+  const row = index === -1 ? undefined : store.invocations[index];
+  return row?.completionReason === undefined
+    ? undefined
+    : toStandingEnding(row.completionReason, row);
 }
 
 /**
- * Close one exact Task generation without allowing a concurrent resume to
- * claim the same child between the ownership check and process termination.
- * Returns false when a newer generation already owns the child.
+ * End one exact Task invocation, keyed by its stable id because one child
+ * session can have overlapping resumed generations. A child ending a prompt
+ * of its own names the prompt instead, and the row ended is the newest
+ * generation that owns the prompt when the write runs: its parent may resume
+ * it again at any moment before that. Resolves with the ending the row then
+ * stands on, which is an earlier ending when this one did not outrank it, or
+ * undefined when no row matches or `shouldEnd` refused. Ending a row does not
+ * mark it delivered to its parent.
+ */
+export async function endTaskInvocation(
+  params: TaskInvocationEnding &
+    (
+      | { taskInvocationId: string }
+      | { childSessionId: string; promptMessageId: string }
+    ) & {
+      /** Recheck inferred evidence against the current row under the store lock. */
+      shouldEnd?: (current: TaskInvocationState) => boolean;
+    }
+): Promise<TurnCompletion | undefined> {
+  const { shouldEnd } = params;
+  let result: TurnCompletion | undefined;
+  await mutateStore((store) => {
+    const index = findInvocationIndex(store, params);
+    if (index === -1) {
+      return false;
+    }
+    const invocation = store.invocations[index];
+    if (shouldEnd && !shouldEnd(toTaskInvocationState(invocation))) {
+      return false;
+    }
+    const { changed, standing } = applyEnding(invocation, params);
+    result = standing;
+    return changed;
+  });
+  return result;
+}
+
+/**
+ * Close one exact Task generation and end it, holding the resume generation
+ * lock so a concurrent resume cannot claim the child between the ownership
+ * check and process termination. Only a latest, still-active generation is
+ * closed; a replaced one is ended with `completionReason` only while it has
+ * no ending, since this caller did not see how its turn ended. A user stop is
+ * stamped before the child closes, since closing it can deliver its
+ * completion to the parent first.
  */
 export async function closeTaskInvocationIfLatest(params: {
   taskInvocationId: string;
   childSessionId: string;
   closeChild: () => Promise<void>;
   completionReason: AgentTurnCompletionReason;
-}): Promise<void> {
-  await closeTaskInvocationGenerationIfLatest(params);
+  stoppedByUser?: boolean;
+}): Promise<TaskGenerationCloseOutcome> {
+  return await withChildSessionGenerationLock(
+    params.childSessionId,
+    async () => {
+      const ending = { completion: { reason: params.completionReason } };
+      let outcome!: TaskGenerationCloseOutcome;
+      await mutateStore((store) => {
+        const index = findInvocationIndex(store, {
+          taskInvocationId: params.taskInvocationId,
+        });
+        if (index === -1) {
+          outcome = TaskGenerationCloseOutcome.Superseded;
+          return false;
+        }
+        const invocation = store.invocations[index];
+        const latestIndex = findInvocationIndex(store, {
+          childSessionId: params.childSessionId,
+        });
+        if (
+          invocation.childSessionId !== params.childSessionId ||
+          latestIndex !== index
+        ) {
+          outcome = TaskGenerationCloseOutcome.Superseded;
+          return (
+            isActiveTaskInvocationStatus(invocation.status) &&
+            applyEnding(invocation, ending).changed
+          );
+        }
+        if (!isActiveTaskInvocationStatus(invocation.status)) {
+          outcome = TaskGenerationCloseOutcome.Finished;
+          return false;
+        }
+        outcome = TaskGenerationCloseOutcome.Closed;
+        if (!params.stoppedByUser) return false;
+        invocation.stoppedByUserAt = Date.now();
+        invocation.updatedAt = invocation.stoppedByUserAt;
+        return true;
+      });
+      if (outcome !== TaskGenerationCloseOutcome.Closed) return outcome;
+      await params.closeChild();
+      await endTaskInvocation({
+        taskInvocationId: params.taskInvocationId,
+        ...ending,
+      });
+      return outcome;
+    }
+  );
 }
 
 /**
@@ -1243,28 +1400,14 @@ export async function closeTaskInvocationIfLatest(params: {
  */
 export async function closeFailedTaskLaunchIfLatest(
   params: Omit<
-    Parameters<typeof closeTaskInvocationGenerationIfLatest>[0],
+    Parameters<typeof closeTaskInvocationIfLatest>[0],
     'completionReason'
   >
-): Promise<boolean> {
-  return closeTaskInvocationGenerationIfLatest({
+): Promise<void> {
+  await closeTaskInvocationIfLatest({
     ...params,
     completionReason: AgentTurnCompletionReason.Error,
   });
-}
-
-/**
- * Persist a Task's completion metadata without marking it delivered to its
- * parent. Key by stable invocation id because one child session can have
- * overlapping resumed generations.
- */
-export async function updateTaskInvocationResultById(
-  params: TaskInvocationResultUpdate & { taskInvocationId: string }
-): Promise<boolean> {
-  const { taskInvocationId, ...update } = params;
-  return mutateInvocation({ taskInvocationId }, (invocation) =>
-    applyTaskInvocationResultUpdate(invocation, update)
-  );
 }
 
 /** Persist daemon-reap provenance before its trailing process exit arrives. */
@@ -1376,78 +1519,40 @@ function toSubagentInvocationSummary(
 }
 
 /**
- * Persisted subagent summaries for the newest Task invocation per child spawned
- * by a parent session, suitable for the loadSession `subagentInvocations`
- * field. Resuming a child appends a new record, so older records for the same
- * child are superseded; the collapse runs before the legacy filter so the
- * newest record decides. Legacy records predating subagent-type/description
- * capture are skipped: the summary requires both fields, and a partial summary
- * would render with empty labels.
+ * Persisted Task invocation summaries for a session's loadSession result, from
+ * one ledger read. `subagentInvocations` is the newest invocation per child
+ * this session spawned, suitable for the parent's Task renderer after child
+ * sessions close or the parent reloads. `taskInvocation` is the session's own
+ * newest invocation when it is itself a Task child: a client that attaches to
+ * the child after its turn ended (a resume raced the attach, or the client
+ * reconnected) settles the child's status from it instead of waiting for a
+ * completion notification it never received. Resuming a child appends a new
+ * record, so older records for the same child are superseded; the collapse
+ * runs before the legacy filter so the newest record decides. Legacy records
+ * predating subagent-type/description capture are skipped: the summary
+ * requires both fields, and a partial summary would render with empty labels.
  */
-export function getSubagentInvocationSummariesForParent(
-  parentSessionId: string
-): SubagentInvocationSummary[] {
-  return [
-    ...getLatestInvocationsByChildSessionId(
-      getTaskInvocationsForParent(parentSessionId)
-    ).values(),
-  ]
-    .filter(
-      (invocation) =>
-        invocation.subagentType !== undefined &&
-        invocation.description !== undefined
-    )
-    .map(toSubagentInvocationSummary);
-}
-
-/**
- * Finalize one exact invocation without replacing stronger durable evidence.
- * Exact callers may replace a lifecycle fallback discovered earlier; fallback
- * callers omit `exact` and preserve any reason already persisted by the
- * child turn.
- */
-export async function reconcileTaskInvocationOutcome(params: {
-  taskInvocationId: string;
-  completionReason: AgentTurnCompletionReason;
-  exact?: boolean;
-  /** Recheck inferred evidence against the current row under the store lock. */
-  shouldReconcile?: (current: TaskInvocationState) => boolean;
-}): Promise<TaskInvocationState | undefined> {
-  let result: TaskInvocationState | undefined;
-  await mutateStore((store) => {
-    const index = findInvocationIndex(store, {
-      taskInvocationId: params.taskInvocationId,
-    });
-    if (index === -1) {
-      return false;
-    }
-    const invocation = store.invocations[index];
-    if (
-      params.shouldReconcile &&
-      !params.shouldReconcile(toTaskInvocationState(invocation))
-    ) {
-      return false;
-    }
-    const persistedReason = projectTaskInvocationCompletionReason(
-      invocation.completionReason
-    );
-    const completionReason = params.exact
-      ? params.completionReason
-      : (persistedReason ?? params.completionReason);
-    const status =
-      getTaskInvocationStatusFromCompletionReason(completionReason);
-    const changed =
-      invocation.completionReason !== completionReason ||
-      invocation.status !== status;
-    if (changed) {
-      invocation.completionReason = completionReason;
-      invocation.status = status;
-      invocation.updatedAt = Date.now();
-    }
-    result = toTaskInvocationState(invocation);
-    return changed;
-  });
-  return result;
+export function getLoadSessionInvocationSummaries(sessionId: string): {
+  subagentInvocations: SubagentInvocationSummary[];
+  taskInvocation: SubagentInvocationSummary | undefined;
+} {
+  const { byParent, latestByChild } = indexInvocations(loadStore().invocations);
+  const summarize = (
+    invocation: PersistedTaskInvocationState
+  ): SubagentInvocationSummary | undefined =>
+    invocation.subagentType !== undefined &&
+    invocation.description !== undefined
+      ? toSubagentInvocationSummary(toTaskInvocationState(invocation))
+      : undefined;
+  const own = latestByChild.get(sessionId);
+  return {
+    subagentInvocations: [
+      ...getLatestInvocationsByChildSessionId(
+        byParent.get(sessionId) ?? []
+      ).values(),
+    ].flatMap((invocation) => summarize(invocation) ?? []),
+    taskInvocation: own && summarize(own),
+  };
 }
 
 /**
@@ -1463,17 +1568,12 @@ export async function reconcileTaskInvocationOutcome(params: {
  * before the mutator hands the store to the synchronous atomic save. Past
  * that gate nothing can yield, so `onCommit` tells the caller the write is
  * durable even if its deadline elapses during the save itself.
- *
- * `finalOutput` is written only when the caller has output that has nowhere
- * else to live (a remote child's transcript); a local child's transcript
- * stays its single source of truth.
  */
 export async function applyRecoveredTaskInvocationOutcome(params: {
   taskInvocationId: string;
   childSessionId: string;
   promptMessageId: string;
-  completionReason: AgentTurnCompletionReason;
-  finalOutput?: string;
+  completion: TurnCompletion;
   isOperationActive: () => boolean;
   /** Runs synchronously once the write passed its final lifetime gate. */
   onCommit?: () => void;
@@ -1484,12 +1584,16 @@ export async function applyRecoveredTaskInvocationOutcome(params: {
    */
   signal?: AbortSignal;
 }): Promise<TaskInvocationRecoveryApplicationResult> {
+  const expired: TaskInvocationRecoveryApplicationResult = {
+    application: TaskInvocationRecoveryApplication.Expired,
+  };
   if (!params.isOperationActive()) {
-    return { application: TaskInvocationRecoveryApplication.Expired };
+    return expired;
   }
 
-  let application = TaskInvocationRecoveryApplication.NotFound;
-  let invocation: TaskInvocationState | undefined;
+  let result: TaskInvocationRecoveryApplicationResult = {
+    application: TaskInvocationRecoveryApplication.NotFound,
+  };
 
   const lockOptions = { ...(params.signal && { signal: params.signal }) };
   try {
@@ -1497,19 +1601,18 @@ export async function applyRecoveredTaskInvocationOutcome(params: {
       params.childSessionId,
       async () => {
         if (!params.isOperationActive()) {
-          application = TaskInvocationRecoveryApplication.Expired;
+          result = expired;
           return;
         }
         await mutateStore((store) => {
           if (!params.isOperationActive()) {
-            application = TaskInvocationRecoveryApplication.Expired;
+            result = expired;
             return false;
           }
           const index = findInvocationIndex(store, {
             taskInvocationId: params.taskInvocationId,
           });
           if (index === -1) {
-            application = TaskInvocationRecoveryApplication.NotFound;
             return false;
           }
           const record = store.invocations[index];
@@ -1521,56 +1624,28 @@ export async function applyRecoveredTaskInvocationOutcome(params: {
             record.promptMessageId !== params.promptMessageId ||
             latestIndex !== index
           ) {
-            application = TaskInvocationRecoveryApplication.GenerationChanged;
+            result = {
+              application: TaskInvocationRecoveryApplication.GenerationChanged,
+            };
             return false;
           }
 
-          // An exact receipt settles an unfinished generation, and it replaces a
-          // ProcessExit. The ledger does not distinguish an observed exit
-          // notification from one merely inferred from the child's absence, and
-          // an exact anchored receipt for this turn is the stronger statement
-          // about the turn either way. Every other recorded failure or
-          // cancellation stands: a recovered report is evidence about the turn's
-          // text, never grounds to relabel a known failure a success.
-          const persistedReason = projectTaskInvocationCompletionReason(
-            record.completionReason
-          );
-          const preservesTerminalFailure =
-            persistedReason !== undefined &&
-            persistedReason !== AgentTurnCompletionReason.ProcessExit &&
-            !isActiveTaskInvocationStatus(record.status) &&
-            getTaskCompletionCategoryFromReason(persistedReason) !==
-              TaskCompletionCategory.Completed;
-          const completionReason = preservesTerminalFailure
-            ? persistedReason
-            : params.completionReason;
-
-          // A recovery that produced no text is a valid answer, but it is not
-          // grounds to destroy the cached copy of this same turn's remote report:
-          // that copy is the last one once the owning machine is unreachable, and
-          // the fence above has already established that the row is this turn's.
-          // Mirrors the safeguard recover() applies to empty hydration.
-          const retainsCachedOutput =
-            params.finalOutput?.trim() === '' &&
-            (record.finalOutput ?? '').trim() !== '';
-          const changed = applyTaskInvocationResultUpdate(record, {
-            completionReason,
-            ...(params.finalOutput !== undefined &&
-              !retainsCachedOutput && {
-                finalOutput: params.finalOutput,
-              }),
+          const { changed, standing: ending } = applyEnding(record, {
+            completion: params.completion,
           });
           if (changed) {
             // The record was edited in the freshly loaded copy only; returning
             // false discards it without saving.
             if (!params.isOperationActive()) {
-              application = TaskInvocationRecoveryApplication.Expired;
+              result = expired;
               return false;
             }
             params.onCommit?.();
           }
-          application = TaskInvocationRecoveryApplication.Applied;
-          invocation = toTaskInvocationState(record);
+          result = {
+            application: TaskInvocationRecoveryApplication.Applied,
+            standing: { invocation: toTaskInvocationState(record), ending },
+          };
           return changed;
         }, lockOptions);
       },
@@ -1581,12 +1656,12 @@ export async function applyRecoveredTaskInvocationOutcome(params: {
     // not a storage failure: it is the same answer the gates below the lock
     // would have given, reached before any further read.
     if (error instanceof FileLockAbortedError) {
-      return { application: TaskInvocationRecoveryApplication.Expired };
+      return expired;
     }
     throw error;
   }
 
-  return { application, ...(invocation && { invocation }) };
+  return result;
 }
 
 /**
@@ -1599,6 +1674,20 @@ export function getUnfinishedTaskInvocationsForParent(
 ): TaskInvocationState[] {
   return getTaskInvocationsForParent(parentSessionId).filter((invocation) =>
     isResumableTaskInvocationStatus(invocation.status)
+  );
+}
+
+/** Whether all rows are readable and the session's latest own Task has ended. */
+export function isFinishedTask(sessionId: string): boolean {
+  const { invocations, rows } = loadStore();
+  const own = indexInvocations(invocations).latestByChild.get(sessionId);
+  const reason = projectTaskInvocationCompletionReason(own?.completionReason);
+  return (
+    invocations.length === rows.length &&
+    reason !== undefined &&
+    // The exit of a process the daemon reaped is not how its turn ended.
+    (reason !== AgentTurnCompletionReason.ProcessExit ||
+      own?.daemonReapedAt === undefined)
   );
 }
 

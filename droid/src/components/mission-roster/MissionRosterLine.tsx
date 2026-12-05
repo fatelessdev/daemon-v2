@@ -3,11 +3,17 @@ import { Box, Text } from 'ink';
 import { MissionV2SessionKind } from '@factory/common/session';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { dropLowestRanked } from '@/components/mission-control/utils/text';
 import type { MissionRosterLineProps } from '@/components/mission-roster/types';
-import { showsMissionRosterLine } from '@/components/mission-roster/utils';
+import {
+  countActiveRosterSubagents,
+  showsMissionRosterLine,
+} from '@/components/mission-roster/utils';
 import { Spinner } from '@/components/Spinner';
+import { getWorkstreamControlChord } from '@/components/workstream-control/utils';
 import type { MissionRosterModel } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import { formatChordLabelForFooter } from '@/keyboard/keyboardChords';
 import { DroidGroup } from '@/services/droids-view/enums';
 import { displayWidth } from '@/utils/displayWidth';
 
@@ -44,20 +50,19 @@ function fitLine(
   hints: readonly LinePart[],
   width: number
 ): { status: LinePart[]; hints: LinePart[] } {
-  let fitted = { status: [...status], hints: [...hints] };
-  while (lineWidth(fitted.status, fitted.hints) > width) {
-    const ranks = [...fitted.status, ...fitted.hints].flatMap((part) =>
-      part.dropRank === undefined ? [] : [part.dropRank]
-    );
-    if (ranks.length === 0) break;
-    const lowest = Math.min(...ranks);
-    const keep = (part: LinePart) => part.dropRank !== lowest;
-    fitted = {
-      status: fitted.status.filter(keep),
-      hints: fitted.hints.filter(keep),
+  const split = (shown: readonly LinePart[]) => {
+    const kept = new Set(shown);
+    return {
+      status: status.filter((part) => kept.has(part)),
+      hints: hints.filter((part) => kept.has(part)),
     };
-  }
-  return fitted;
+  };
+  return split(
+    dropLowestRanked([...status, ...hints], (shown) => {
+      const line = split(shown);
+      return lineWidth(line.status, line.hints) <= width;
+    })
+  );
 }
 
 /** Why no agents are counted yet, or null once a listing found some. */
@@ -86,10 +91,11 @@ function isLeadWaitingElsewhere({ identity, roster }: MissionRosterModel) {
 /**
  * The mission's agents, the session on screen included, counted by what each
  * needs from the user; the idle count always shows, so the counts add up to
- * every agent. A lead waiting on the user away from its screen leads the
- * line. The composer's border already names the mission. The hints go
- * first as the line narrows, then the idle, working and unavailable counts;
- * who waits on the user, and the first part, always stay.
+ * every agent that isn't archived. A lead waiting on the user away from its
+ * screen leads the line, and the session on screen's Task subagents that
+ * work or wait close it. The composer's border already names the mission.
+ * The hints go first as the line narrows, then the subagent, idle and
+ * working counts; who waits on the user, and the first part, always stay.
  */
 function getMissionCounts(model: MissionRosterModel, t: TFunction): LinePart[] {
   const { counts } = model;
@@ -116,13 +122,13 @@ function getMissionCounts(model: MissionRosterModel, t: TFunction): LinePart[] {
     text: t('common:missionRoster.lineReady', { count: counts.ready }),
     dropRank: 3,
   });
-  if (counts.unavailable > 0) {
+  const subagents = countActiveRosterSubagents(model);
+  if (subagents > 0) {
     parts.push({
-      text: t('common:missionRoster.lineUnavailable', {
-        count: counts.unavailable,
+      text: t('common:missionRoster.lineSubagentsWorking', {
+        count: subagents,
       }),
-      color: COLORS.text.muted,
-      dropRank: 5,
+      dropRank: 2,
     });
   }
   const [first, ...rest] = parts;
@@ -136,6 +142,15 @@ function getLine(
   const hints: LinePart[] = [
     { text: t('common:missionRoster.lineViewHint'), dropRank: 1 },
   ];
+  // Only a mission's sessions open Workstream Control.
+  if (model.identity) {
+    hints.push({
+      text: t('common:missionRoster.lineControlHint', {
+        key: formatChordLabelForFooter(getWorkstreamControlChord().label),
+      }),
+      dropRank: 0,
+    });
+  }
   const listing = getListingState(model, t);
   if (listing) return { status: [listing], hints };
   if (model.identity) return { status: getMissionCounts(model, t), hints };
@@ -154,8 +169,8 @@ function getLine(
 
 /**
  * The mission under the composer, the same in every Missions 2.0 session:
- * its agents counted by what each needs from the user, and ↓ opens the
- * roster.
+ * its agents counted by what each needs from the user, ↓ opens the roster,
+ * and the platform's Workstream Control chord opens the Overview.
  */
 export function MissionRosterLine({
   model,

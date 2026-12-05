@@ -13,7 +13,12 @@ import { z } from 'zod';
 
 import { type McpPolicy, type McpServerConfig } from '@factory/common/settings';
 import { SandboxSideEffect } from '@factory/droid-core/tools/enums';
-import { McpAuthOutcome } from '@factory/droid-sdk-core/protocol/droid';
+import { MCP_SCRIPT_PATH_ROOT } from '@factory/droid-core/tools/utils/constants';
+import {
+  McpAuthOutcome,
+  type SubmitMcpAuthCodeRequest,
+  type SubmitMcpAuthErrorRequest,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
 import {
@@ -30,6 +35,7 @@ import { getFactoryHome } from '@factory/runtime/cli';
 import {
   McpSettingsManager,
   SettingsManager,
+  SettingsOrigin,
   trackFileWatcher,
   untrackFileWatcher,
 } from '@factory/runtime/settings';
@@ -39,10 +45,12 @@ import {
   normalizeServerName,
 } from '@factory/utils/mcp';
 
+import type { AdmittedTool } from '@/agent/types';
 import { getI18n } from '@/i18n';
 import { MCP_STDIO_SERVER_CONNECT_TIMEOUT_MS } from '@/mcp/constants';
 import {
   ClosedStdioTransportPhase,
+  McpAdmissionListingFailure,
   type McpToolListRejection,
 } from '@/mcp/enums';
 import { McpStdioTransportClosedError } from '@/mcp/errors';
@@ -57,14 +65,20 @@ import type {
   McpReloadServerSettleEvent,
   McpSubserver,
   McpToolCallAuthFailure,
+  McpServerRegistration,
+  McpServerRegistrationPlan,
   McpToolListing,
+  McpToolNames,
+  McpPreparedInvocation,
 } from '@/mcp/types';
 import {
-  buildServerToolLlmIdResolver,
+  buildServerToolSegmentResolver,
+  planServerRegistrations,
   createMcpLogger,
   getMcpClientInfo,
   getMcpToolListRejection,
   settleUnlessAborted,
+  toInputJsonSchema,
 } from '@/mcp/utils';
 import {
   getAgentScopedService,
@@ -74,6 +88,16 @@ import { getAgentMcpSettingsManager } from '@/runtime/agent/AgentRuntimeSettings
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { getFolderTrustService } from '@/services/FolderTrustService';
 import {
+  MCP_VAULT_GUIDANCE_REASONS,
+  MCP_VAULT_RECONNECT_ON_WEB_MESSAGE,
+} from '@/services/mcp/credentials/constants';
+import { McpVaultCacheState } from '@/services/mcp/credentials/enums';
+import { premVaultSource } from '@/services/mcp/credentials/PremVaultSource';
+import type {
+  McpVaultBinding,
+  McpVaultSource,
+} from '@/services/mcp/credentials/types';
+import {
   McpReadinessHoldReason,
   McpServiceEventType,
   SettledOAuthFlowReason,
@@ -81,11 +105,9 @@ import {
 import { persistPluginMcpServerNames } from '@/services/mcp/mcpConfigPresence';
 import { OAuthCallbackServer } from '@/services/mcp/oauth/CallbackServer';
 import { McpOAuthDriver } from '@/services/mcp/oauth/core/driver';
+import { McpOAuthGuidanceError } from '@/services/mcp/oauth/core/errors';
 import { OAuthDiscovery } from '@/services/mcp/oauth/OAuthDiscovery';
-import type {
-  OAuthAuthorizationChallenge,
-  OAuthDiscoveryResult,
-} from '@/services/mcp/oauth/types';
+import type { OAuthDiscoveryResult } from '@/services/mcp/oauth/types';
 import { getUrlOrigin } from '@/services/mcp/oauth/url';
 import type {
   McpAuthCompletedInfo,
@@ -100,12 +122,15 @@ import type { CliClientToolDependencies } from '@/tools/types';
 import { runBlockingStartupPhase } from '@/utils/startupLatency';
 
 import type {
+  McpOAuthAuthorizationChallenge,
+  McpOAuthServerCredential,
+} from '@factory/common/mcp-oauth';
+import type {
   FactoryTool,
   InputJSONSchema,
   ToolImplementation,
 } from '@factory/droid-core/tools/types';
 import type { McpOAuthTokenEndpointAuthMethod } from '@factory/droid-sdk-core/protocol/mcp-oauth';
-import type { McpOAuthServerCredential } from '@factory/runtime/auth';
 import type { SettingsChangedEvent } from '@factory/runtime/settings';
 import type { OAuthClientInformationMixed } from '@modelcontextprotocol/sdk/shared/auth.js';
 
@@ -140,12 +165,32 @@ interface CallToolParams {
   args: Record<string, unknown>;
   sessionId?: string;
   signal?: AbortSignal;
+  prepared?: McpPreparedInvocation;
+  /**
+   * Called once, when the tools/call request is first sent to the server.
+   * A call that fails or is aborted before that never calls it.
+   */
+  onDispatched?: () => void;
+  /** Receives the server's progress text while the call runs. */
+  onStatus?: (text: string) => void;
 }
 
 interface DisconnectServerWithErrorParams {
   serverName: string;
   error: Error;
   metricsContext: 'clear authentication' | 'tool call authentication failure';
+}
+
+/** Same-direction tool toggles for one server, written as one settings change. */
+interface ToolToggleRun {
+  enabled: boolean;
+  toolNames: string[];
+}
+
+interface ToolToggleBatch {
+  runs: ToolToggleRun[];
+  /** Settles when the batch is committed, keyed by the runs whose write failed. */
+  failures: Promise<Map<ToolToggleRun, unknown>>;
 }
 
 /**
@@ -165,15 +210,17 @@ interface ConfiguredOAuthOptions {
   authorizationServerIssuer?: string;
   clientMetadataUrl?: string;
   tokenEndpointAuthMethod?: McpOAuthTokenEndpointAuthMethod;
+  useLocalhostCallback?: boolean;
+  skipOfflineAccessConsentPrompt?: boolean;
 }
 
 interface CreateOAuthDriverParams {
   serverName: string;
-  serverUrl: string;
+  config: Extract<McpServerConfig, { type: 'http' | 'sse' }>;
   showNotifications?: boolean;
   discovery?: OAuthDiscoveryResult;
   configuredOAuth: ConfiguredOAuthOptions;
-  authorizationChallenge?: OAuthAuthorizationChallenge;
+  authorizationChallenge?: McpOAuthAuthorizationChallenge;
   replaceClientOnConnect?: boolean;
   /** Invoked when the driver starts waiting on the user to authorize in the browser. */
   onAuthorizationRequired?: () => void;
@@ -184,6 +231,10 @@ interface OAuthServerParams {
   serverName: string;
   serverUrl: string;
 }
+
+/** Where an MCP tool registers: registry id, provider and Claude Code names, and Script path. */
+type McpToolRegistrationNames = McpToolNames &
+  Pick<FactoryTool, 'id' | 'scriptPath'>;
 
 interface SetOAuthSupportCacheParams extends OAuthServerParams {
   result: OAuthDiscoveryResult;
@@ -207,6 +258,93 @@ function hasConfiguredAuthorizationHeader(
   return Object.keys(config.headers ?? {}).some(
     (header) => header.toLowerCase() === 'authorization'
   );
+}
+
+/** Config origins whose MCP servers the Prem vault serves. */
+const VAULT_CONFIG_ORIGINS: ReadonlySet<SettingsOrigin> = new Set([
+  SettingsOrigin.OrgRemote,
+]);
+
+/**
+ * The vault for one remote server, or none when its config sets an
+ * Authorization header. The vault serves only a row from an origin in
+ * VAULT_CONFIG_ORIGINS that owns this exact name; the owner is read on each
+ * answer, so an ownership change applies to the next request.
+ *
+ * `onReconnect` runs when the vault ends a request with the Reconnect
+ * guidance. That guidance offers a sign-in here, but it ends the request
+ * before any 401 that would mark the server as needing one. While
+ * `isConnected` says the server is connected, its /mcp menu offers no
+ * sign-in, so the guidance names only the reconnect on the web.
+ */
+function bindVault({
+  serverName,
+  config,
+  owners,
+  vault,
+  onReconnect,
+  isConnected,
+}: {
+  serverName: string;
+  config: Extract<McpServerConfig, { type: 'http' | 'sse' }>;
+  owners: Pick<McpSettingsManager, 'getMcpServerOwner'>;
+  vault: McpVaultSource;
+  onReconnect?: () => void;
+  isConnected?: () => boolean;
+}): McpVaultBinding | undefined {
+  if (hasConfiguredAuthorizationHeader(config)) return undefined;
+  const server = { serverName, serverUrl: config.url };
+  const reconnectReason =
+    MCP_VAULT_GUIDANCE_REASONS[McpVaultCacheState.Reconnect];
+  const toGuidance = (error: unknown): unknown => {
+    if (
+      !(error instanceof McpOAuthGuidanceError) ||
+      error.metadata?.reason !== reconnectReason
+    ) {
+      return error;
+    }
+    onReconnect?.();
+    return isConnected?.()
+      ? new McpOAuthGuidanceError(MCP_VAULT_RECONNECT_ON_WEB_MESSAGE, {
+          name: serverName,
+          reason: reconnectReason,
+          errorMessage: MCP_VAULT_RECONNECT_ON_WEB_MESSAGE,
+          cause: error,
+        })
+      : error;
+  };
+  return {
+    answer: async () => {
+      const owner = await owners
+        .getMcpServerOwner(serverName)
+        .catch((error: unknown) => {
+          // Local sign-in, as for a server the vault does not serve.
+          logWarn('[McpService] Could not read the owner of an MCP server', {
+            name: serverName,
+            errorName: error instanceof Error ? error.name : 'NonError',
+          });
+          return undefined;
+        });
+      if (
+        owner?.name !== serverName ||
+        !VAULT_CONFIG_ORIGINS.has(owner.origin)
+      ) {
+        return undefined;
+      }
+      try {
+        return await vault.answer(server);
+      } catch (error) {
+        throw toGuidance(error);
+      }
+    },
+    refused: async (sent) => {
+      try {
+        return await vault.refused(server, sent);
+      } catch (error) {
+        throw toGuidance(error);
+      }
+    },
+  };
 }
 
 function getOAuthOptions(
@@ -260,6 +398,8 @@ function resolveConfiguredOAuthOptions(
     authorizationServerIssuer: oauth?.authorizationServerIssuer,
     clientMetadataUrl: oauth?.clientMetadataUrl,
     tokenEndpointAuthMethod: oauth?.tokenEndpointAuthMethod,
+    useLocalhostCallback: oauth?.useLocalhostCallback,
+    skipOfflineAccessConsentPrompt: oauth?.skipOfflineAccessConsentPrompt,
   };
 }
 
@@ -273,6 +413,9 @@ function configuredOAuthDriverOptions(configuredOAuth: ConfiguredOAuthOptions) {
       configuredOAuth.authorizationServerIssuer,
     configuredClientMetadataUrl: configuredOAuth.clientMetadataUrl,
     configuredTokenEndpointAuthMethod: configuredOAuth.tokenEndpointAuthMethod,
+    configuredUseLocalhostCallback: configuredOAuth.useLocalhostCallback,
+    skipOfflineAccessConsentPrompt:
+      configuredOAuth.skipOfflineAccessConsentPrompt,
   };
 }
 
@@ -303,6 +446,12 @@ export function createNonInteractiveOAuthDriver({
     ...configuredOAuthDriverOptions(
       resolveConfiguredOAuthOptions(serverName, config)
     ),
+    vault: bindVault({
+      serverName,
+      config,
+      owners: McpSettingsManager.getInstance(),
+      vault: premVaultSource,
+    }),
   });
 }
 
@@ -378,6 +527,8 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
 
   private mcpSettingsManager: McpSettingsManager;
 
+  private readonly vault: McpVaultSource;
+
   private readonly workingDirectory: string | undefined;
 
   private mcpHub: McpHub | null = null;
@@ -395,10 +546,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
    * is the settled snapshot for that server until its first live list
    * replaces it (or drops it on failure).
    */
-  private registeredToolsByServer = new Map<
-    string,
-    { toolIds: string[]; seeded: boolean; tools: McpToolListing['tools'] }
-  >();
+  private registeredToolsByServer = new Map<string, McpServerRegistration>();
 
   /** Where each server's settled catalog persists between sessions. */
   private readonly catalogStore: McpCatalogStore;
@@ -488,7 +636,8 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
 
   /**
    * In-flight user-initiated authentication attempts, keyed by normalized
-   * server name. Doubles as the config-reload gate while any attempt runs.
+   * server name. Doubles as the config-reload gate while any attempt runs,
+   * and as the shared-credential reconnect gate for each server it holds.
    */
   private readonly inFlightAuthAttempts = new Map<string, Promise<void>>();
 
@@ -501,13 +650,17 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     Promise<Error | undefined>
   >();
 
-  /** Track if a targeted server operation is in progress to skip global config reloads */
-  private targetedServerOperation: boolean = false;
+  /**
+   * Admission listing failures already recorded. Concurrent admissions, and
+   * admissions within the hub's failure TTL, observe one shared error object.
+   */
+  private readonly recordedAdmissionListingFailures = new WeakSet<object>();
 
   /**
    * Last queued targeted operation per server. Disable and remove publish
    * their status before the old process exits, so the next operation on that
    * server must wait for the stop instead of racing the exiting entry.
+   * Doubles as the config-reload gate while any server has an entry.
    */
   private readonly targetedOperationTails = new Map<string, Promise<void>>();
 
@@ -528,6 +681,12 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
 
   /** Serialize settings reloads from file events and plugin reconciliation. */
   private settingsReloadTail: Promise<void> = Promise.resolve();
+
+  /**
+   * Open toggle batch per server. Toggles join it until its commit seals it
+   * or a later targeted operation on the server closes it.
+   */
+  private readonly pendingToolToggles = new Map<string, ToolToggleBatch>();
 
   private pluginServerNamesPersistTail: Promise<void> = Promise.resolve();
 
@@ -594,6 +753,21 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   /** Track settings change listener for cleanup */
   private settingsChangeListener: (() => void) | null = null;
 
+  /** Set by stopWatching: only organization settings changes still reload. */
+  private reloadsOnlyOrgSettingsChanges = false;
+
+  /**
+   * A settings change landed while the start ran, and the reload that
+   * applies it is not queued yet.
+   */
+  private settingsChangedDuringStart = false;
+
+  /**
+   * A settings reload skipped because an OAuth flow or a targeted operation
+   * was in flight, replayed once neither is.
+   */
+  private deferredSettingsReload = false;
+
   /** Override redirect URI for remote/daemon sessions */
   private remoteCallbackUri?: string;
 
@@ -614,14 +788,15 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     return await this.withToolRegistryUpdate(async () => {
       const run = async (): Promise<T> => {
         this.settingsManager.disableWatching();
-        this.targetedServerOperation = true;
         try {
           return await operation();
         } finally {
           this.settingsManager.enableWatching();
-          this.targetedServerOperation = false;
         }
       };
+      // A later operation on the server closes its open toggle batch, so no
+      // toggle overtakes it.
+      this.pendingToolToggles.delete(serverName);
       const previous = this.targetedOperationTails.get(serverName);
       const queued = previous ? previous.then(run) : run();
       const tail = queued.then(
@@ -635,6 +810,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         if (this.targetedOperationTails.get(serverName) === tail) {
           this.targetedOperationTails.delete(serverName);
         }
+        void this.replayDeferredSettingsReload();
       }
     });
   }
@@ -738,7 +914,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       return;
     }
 
-    await this.refreshServerTools(serverName);
+    await this.refreshServerTools([serverName]);
   }
 
   /**
@@ -754,7 +930,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     let trackedRefresh!: Promise<void>;
     const isCurrent = () =>
       this.pendingSettleRefreshes.get(serverName) === trackedRefresh;
-    const refresh = this.refreshServerTools(serverName, { isCurrent }).catch(
+    const refresh = this.refreshServerTools([serverName], { isCurrent }).catch(
       (error) => {
         logException(
           error,
@@ -929,14 +1105,14 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Update mcpHub config from settings without reloading servers.
+   * Update mcpHub config from settings without reloading servers. The map is
+   * the one a full reload applies, so client-supplied servers stay in it.
    */
   private async syncConfigWithoutReload(): Promise<
     Record<string, McpServerConfig>
   > {
-    const configs = canonicalizeMcpServerNameMap(
-      await this.mcpSettingsManager.getEnabledMcpServers()
-    );
+    const { effectiveServers: configs } =
+      await this.resolveEffectiveMcpConfigs();
     this.mcpHub?.setUserMcpConfigsWithoutReload(configs);
     this.scheduleOAuthCredentialSync();
     void this.persistPluginServerNamesForStartup();
@@ -1161,12 +1337,14 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   constructor(
     settingsManager = SettingsManager.getInstance(),
     mcpSettingsManager = McpSettingsManager.getInstance(),
-    workingDirectory: string | undefined = undefined
+    workingDirectory: string | undefined = undefined,
+    vault: McpVaultSource = premVaultSource
   ) {
     super();
 
     this.settingsManager = settingsManager;
     this.mcpSettingsManager = mcpSettingsManager;
+    this.vault = vault;
     this.workingDirectory = workingDirectory;
 
     const storageDir = path.join(getFactoryHome(), getFactoryDirName());
@@ -1296,11 +1474,11 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Point this session's OAuth flows at the configured callback port, if any.
-   * Nothing is bound here: the loopback listener is process-wide and the
-   * driver binds it on the first flow that needs a redirect. A port change
-   * swaps the registry, so flows aimed at the old port are cancelled and the
-   * next flow rebinds the listener on the new one.
+   * Point this session's OAuth flows at the configured callback port and
+   * host, if any. Nothing is bound here: the loopback listener is
+   * process-wide and the driver binds it on the first flow that needs a
+   * redirect. A port or host change swaps the registry, so flows aimed at
+   * the old redirect URI are cancelled and the next flow uses the new one.
    */
   private configureOAuthCallbackPort(
     servers: Record<string, McpServerConfig>
@@ -1325,6 +1503,29 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   private async runStartSequence(onHandoff: () => void): Promise<void> {
+    // Subscribed before the first settings read: the first reload applies
+    // what that read returned, so a change that lands while it runs (the
+    // organization load replacing its saved copy) is noted here and applied
+    // by one reload after the start.
+    const settingsChangeHandler = async (event: SettingsChangedEvent) => {
+      if (!this.initialized) {
+        this.settingsChangedDuringStart = true;
+        return;
+      }
+      if (
+        this.reloadsOnlyOrgSettingsChanges &&
+        event.level !== SettingsLevel.Org
+      ) {
+        return;
+      }
+      await this.queueSettingsReload();
+    };
+    const stopListening = () => {
+      this.settingsManager.off('settings-changed', settingsChangeHandler);
+    };
+    this.settingsManager.on('settings-changed', settingsChangeHandler);
+    this.settingsChangeListener = stopListening;
+
     try {
       const [enabledServers, catalogScope] = await Promise.all([
         this.mcpSettingsManager.getEnabledMcpServers(),
@@ -1361,10 +1562,16 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
           this.emitAuthFlowCompleted(info);
         },
         onToolsListChanged: async (serverName) => {
-          await this.refreshServerTools(serverName);
+          await this.refreshServerTools([serverName]);
         },
         onToolCallAuthFailure: async (info) => {
           await this.handleToolCallAuthFailure(info);
+        },
+        onRemoteToolCallSucceeded: (serverName) => {
+          this.handleRemoteToolCallSucceeded(serverName);
+        },
+        onServerSessionChanged: () => {
+          this.emit(McpServiceEventType.SERVER_ROWS_MAY_HAVE_CHANGED);
         },
       });
 
@@ -1379,15 +1586,19 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       this.emit(McpServiceEventType.SERVERS_RELOADING);
       // From here the connecting set is the whole unknown, so the snapshot
       // settles as soon as every still-connecting server holds a seed: the
-      // seed phase registers them (through onToolsListChanged) before the
-      // reload connects anything.
+      // seed phase registers them, in one plan, before the reload connects
+      // anything.
       this.startupReloadRequested = true;
       this.emit(McpServiceEventType.STARTUP_SETTLEMENT_CHANGED);
       onHandoff();
       const mcpHub = this.mcpHub;
       await runBlockingStartupPhase(
         StartupPhase.McpCatalogSeed,
-        () => mcpHub.seedServers(),
+        async () => {
+          const seeds = await mcpHub.seedServers();
+          await this.refreshServerTools(seeds.seeded);
+          return seeds;
+        },
         {
           attributes: ({ seeded, unseeded }) => ({
             [SpanAttribute.FACTORY_MCP_CATALOG_SEED_HITS]: seeded.length,
@@ -1426,6 +1637,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     } catch (error) {
       this.startFailed = true;
       this.startupReloadRequested = false;
+      this.settingsChangedDuringStart = false;
+      stopListening();
+      this.settingsChangeListener = null;
       // Cleanup callback server on error
       this.callbackServer.close();
       logWarn('[McpService] Error reloading MCP servers', {
@@ -1440,15 +1654,18 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       throw error;
     }
 
-    // Listen for settings changes to reload MCP servers.
-    const settingsChangeHandler = async (_event: SettingsChangedEvent) => {
-      await this.queueSettingsReload();
-    };
+    this.reloadsOnlyOrgSettingsChanges = false;
 
-    this.settingsManager.on('settings-changed', settingsChangeHandler);
-    this.settingsChangeListener = () => {
-      this.settingsManager.off('settings-changed', settingsChangeHandler);
-    };
+    if (this.settingsChangedDuringStart) {
+      // Queued in the same step that clears the latch, so the live catalog
+      // stays unsettled from the change to the end of its reload.
+      this.settingsChangedDuringStart = false;
+      void this.queueSettingsReload().catch((error) => {
+        logWarn('[McpService] Config reload after start failed', {
+          cause: error,
+        });
+      });
+    }
 
     // Enable file watching
     this.settingsManager.enableWatching();
@@ -1487,10 +1704,16 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     canonicalSettingsServers: Record<string, McpServerConfig>;
     effectiveServers: Record<string, McpServerConfig>;
   }> {
-    const [allSettingsServers, mcpPolicy] = await Promise.all([
-      this.mcpSettingsManager.getMcpServers(),
-      this.mcpSettingsManager.getMcpPolicy(),
-    ]);
+    const clientEntries = Object.entries(clientConfigs ?? {});
+    const [allSettingsServers, mcpPolicy, clientNameOwners] = await Promise.all(
+      [
+        this.mcpSettingsManager.getMcpServers(),
+        this.mcpSettingsManager.getMcpPolicy(),
+        this.mcpSettingsManager.getMcpServerOwners(
+          clientEntries.map(([name]) => name)
+        ),
+      ]
+    );
     const canonicalSettingsServers =
       canonicalizeMcpServerNameMap(allSettingsServers);
     const enabledSettingsServers =
@@ -1498,11 +1721,18 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         canonicalSettingsServers,
         mcpPolicy
       );
+    // An organization row keeps its name when the member turns it off or
+    // policy blocks it, so a client config cannot start under that name.
+    const allowedClientConfigs = Object.fromEntries(
+      clientEntries.filter(
+        (_, index) => clientNameOwners[index]?.source !== SettingsLevel.Org
+      )
+    );
 
     return {
       canonicalSettingsServers,
       effectiveServers: canonicalizeMcpServerNameMap({
-        ...clientConfigs,
+        ...allowedClientConfigs,
         ...enabledSettingsServers,
       }),
     };
@@ -1526,9 +1756,10 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     if (this.inFlightAuthAttempts.size > 0) {
       if (!opts?.waitForAuthentication) {
         logInfo(
-          '[McpService] Skipping config reload - authentication in progress for',
+          '[McpService] Deferring config reload - authentication in progress for',
           { name: Array.from(this.inFlightAuthAttempts.keys()).join(', ') }
         );
+        this.deferredSettingsReload = true;
         return;
       }
       logInfo(
@@ -1541,16 +1772,21 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       return;
     }
 
-    if (this.targetedServerOperation) {
+    if (this.targetedOperationTails.size > 0) {
       logInfo(
-        '[McpService] Skipping config reload - targeted server operation in progress'
+        '[McpService] Deferring config reload - targeted server operation in progress'
       );
+      this.deferredSettingsReload = true;
       return;
     }
 
     try {
       const change = await this.diffMcpConfigs(this.mcpHub);
-      if (!change || this.disposed) return;
+      if (this.disposed) return;
+      if (!change) {
+        this.emit(McpServiceEventType.SERVER_ROWS_MAY_HAVE_CHANGED);
+        return;
+      }
       const { updatedServers, changedServerNames } = change;
       void this.persistPluginServerNamesForStartup();
 
@@ -1567,11 +1803,10 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         }
       }
       for (const name of changedServerNames) {
+        this.dropOAuthDriverAndVaultAnswer(name);
         if (!Object.prototype.hasOwnProperty.call(updatedServers, name)) {
           this.clearOAuthDriverState(name);
-          continue;
         }
-        this.oauthDrivers.delete(name);
       }
 
       const runningServers = this.listServers();
@@ -1727,7 +1962,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
    */
   private createOAuthDriver({
     serverName,
-    serverUrl,
+    config,
     showNotifications = false,
     discovery,
     configuredOAuth,
@@ -1736,10 +1971,20 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     onAuthorizationRequired,
     onAuthorizationReceived,
   }: CreateOAuthDriverParams): McpOAuthDriver {
+    const serverUrl = config.url;
     return new McpOAuthDriver({
       serverName,
       serverUrl,
       storage: this.oauthStorage,
+      vault: bindVault({
+        serverName,
+        config,
+        owners: this.mcpSettingsManager,
+        vault: this.vault,
+        onReconnect: () =>
+          this.markServerRequiresOAuth({ serverName, serverUrl }),
+        isConnected: () => this.isServerConnected(serverName),
+      }),
       callbackServer: this.callbackServer,
       replaceClientOnConnect,
       onAuthorizationReceived,
@@ -1781,7 +2026,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
           normalizeServerName(serverName),
           this.createOAuthDriver({
             serverName,
-            serverUrl,
+            config,
             discovery,
             configuredOAuth,
             authorizationChallenge,
@@ -1832,12 +2077,21 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     );
     const driver = this.createOAuthDriver({
       serverName,
-      serverUrl: config.url,
+      config,
       discovery: discovery?.requiresAuth ? discovery : undefined,
       configuredOAuth: resolveConfiguredOAuthOptions(serverName, config),
     });
     this.oauthDrivers.set(serverName, driver);
     return driver;
+  }
+
+  /**
+   * Drops the server's OAuth driver and what the vault holds for it, so the
+   * next request builds a new driver and asks Prem again.
+   */
+  private dropOAuthDriverAndVaultAnswer(serverName: string): void {
+    this.oauthDrivers.delete(serverName);
+    this.vault.forget(serverName);
   }
 
   /**
@@ -1937,6 +2191,13 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     await this.startPromise?.catch(() => {});
     await this.settingsReloadTail;
 
+    // Server operations that write settings (a toggle batch, a save, an
+    // enable) queue outside settingsReloadTail, so drain them too: a request
+    // made just before exit must land before the servers close.
+    while (this.targetedOperationTails.size > 0) {
+      await Promise.all([...this.targetedOperationTails.values()]);
+    }
+
     // Close all MCP servers (terminates chrome-devtools, playwright, etc.)
     if (this.mcpHub) {
       try {
@@ -1960,13 +2221,13 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   /**
    * Stop watching for config file changes.
    * Used by ACP to prevent file watcher from interfering with merged configs.
+   * Organization settings changes still reload, keeping the client configs,
+   * so a server the organization withdraws or its policy blocks stops. Such
+   * a reload reads every settings level, so a local file edit made since
+   * applies with it.
    */
   public async stopWatching(): Promise<void> {
-    if (this.settingsChangeListener) {
-      this.settingsChangeListener();
-      this.settingsChangeListener = null;
-    }
-    this.settingsManager.disableWatching();
+    this.reloadsOnlyOrgSettingsChanges = true;
     this.closeOAuthCredentialWatcher();
     logInfo('[McpService] Stopped watching for config file changes');
   }
@@ -2053,15 +2314,148 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     }
   }
 
-  /**
-   * Call a tool on a specific MCP server.
-   */
+  /** Bind schemas and connection authority before the shared permission pipeline runs. */
+  public async prepareToolForInvocation(
+    registered: FactoryTool,
+    signal?: AbortSignal
+  ): Promise<AdmittedTool | undefined> {
+    const identity = registered.mcpIdentity;
+    const hub = this.mcpHub;
+    if (
+      !identity ||
+      !hub ||
+      !(await hub.bindsInvocationAtAdmission(identity.serverName, signal))
+    )
+      return undefined;
+    const pending = this.stdioRestarts.get(
+      normalizeServerName(identity.serverName)
+    );
+    if (pending) {
+      const error = await settleUnlessAborted(pending, signal);
+      if (error) throw error;
+    }
+    const isClosedStdio = () => {
+      const server = hub.getServers()[identity.serverName];
+      return (
+        server !== undefined &&
+        server.config.type !== 'http' &&
+        server.config.type !== 'sse' &&
+        server.client.transport === undefined
+      );
+    };
+    const restart = async () => {
+      const error = await settleUnlessAborted(
+        this.restartExitedStdioServer(identity.serverName),
+        signal
+      );
+      if (error) throw error;
+    };
+    // A failure before onListing is a failed listing; one after it is a
+    // refusal of a listing that succeeded.
+    let listed = false;
+    let activeMs = 0;
+    const prepare = async (priorElapsedMs = 0) => {
+      listed = false;
+      const startedAt = performance.now();
+      try {
+        return await hub.prepareToolInvocation(
+          identity.serverName,
+          identity.toolName,
+          signal,
+          (listing) => {
+            listed = true;
+            this.applyToolListings(new Map([[identity.serverName, listing]]));
+          },
+          priorElapsedMs
+        );
+      } finally {
+        activeMs = priorElapsedMs + (performance.now() - startedAt);
+      }
+    };
+    const fail = (error: unknown): never => {
+      if (!listed && !signal?.aborted && !this.disposed) {
+        this.recordAdmissionListingFailure(
+          identity.serverName,
+          error,
+          activeMs
+        );
+      }
+      throw error;
+    };
+    // No tools/call has been dispatched at admission. Reuse the existing
+    // coalesced restart owner, including when the process exits during listing.
+    const restarted = isClosedStdio();
+    if (restarted && !signal?.aborted) await restart();
+    const prepared = await prepare().catch(async (error: unknown) => {
+      if (
+        restarted ||
+        signal?.aborted ||
+        this.disposed ||
+        (error instanceof SdkError &&
+          error.code === SdkErrorCode.RequestTimeout) ||
+        !isClosedStdio()
+      )
+        return fail(error);
+      // The retry keeps the invocation's one budget; restart time is not charged.
+      await restart();
+      return await prepare(activeMs).catch(fail);
+    });
+    if (!prepared.isCurrent()) {
+      throw new MetaError(
+        'The MCP tool catalog changed before execution; retry the tool call'
+      );
+    }
+    // Publishing the admitted listing can add a sibling that moves this
+    // tool's registry id, llmId, Script path, and Claude Code name, so the
+    // call takes the names its server's registration now holds for it rather
+    // than the ones it was dispatched under. A tool the listing withdrew
+    // keeps those, which no registration holds, so execution refuses it.
+    const names = this.registeredToolFor(identity) ?? registered;
+    const tool = McpService.createMcpTool(prepared.tool, identity.serverName, {
+      id: names.id,
+      llmId: names.llmId,
+      scriptPath: names.scriptPath,
+      claudeCodeName: names.mcpIdentity?.claudeCodeName,
+    });
+    return {
+      tool,
+      mcpInvocation: prepared,
+      executor: new McpToolExecutor(
+        identity.serverName,
+        identity.toolName,
+        this,
+        // The listing owns schema identity across admissions and cache hits.
+        prepared.tool.inputSchema,
+        tool.mcpIdentity?.outputSchema !== undefined,
+        prepared
+      ),
+    };
+  }
+
+  private catalogRefreshTurn?: { turnId: string; promise: Promise<void> };
+
+  /** Demand-driven turn refresh; never removes registrations just because time passed. */
+  public async refreshExpiredToolsForTurn(turnId: string): Promise<void> {
+    if (!this.mcpHub) return;
+    if (this.catalogRefreshTurn?.turnId === turnId) {
+      return await this.catalogRefreshTurn.promise;
+    }
+    const promise = this.refreshServerTools(
+      this.mcpHub.getExpiredToolCatalogServers()
+    );
+    this.catalogRefreshTurn = { turnId, promise };
+    await promise;
+  }
+
   public async callTool({
     serverName,
     toolName,
     args,
     sessionId = 'unknown-session',
     signal,
+    prepared,
+    onDispatched,
+    onStatus,
   }: CallToolParams): Promise<CallToolResult> {
     // A server the hub is running or connecting needs only its own
     // connection, which the hub joins; waiting for the whole start would hold
@@ -2075,8 +2469,28 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       throw new MetaError('MCP service not initialized');
     }
 
+    // An unsent call is re-issued after a stdio restart, so the listener is
+    // shared across attempts and still reports a single dispatch.
+    let reportedDispatch = false;
+    const reportDispatch = onDispatched
+      ? () => {
+          if (reportedDispatch) return;
+          reportedDispatch = true;
+          onDispatched();
+        }
+      : undefined;
     const call = () =>
-      mcpHub.callTool(serverName, toolName, args, sessionId, undefined, signal);
+      mcpHub.callTool(
+        serverName,
+        toolName,
+        args,
+        sessionId,
+        undefined,
+        signal,
+        prepared,
+        reportDispatch,
+        onStatus
+      );
     const exited = (phase: ClosedStdioTransportPhase) =>
       phase === ClosedStdioTransportPhase.InFlight
         ? `MCP server ${serverName} exited while handling this call`
@@ -2212,7 +2626,15 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         (!hasStaticAuthorizationHeader || hasStoredOAuthAccessToken);
 
       if (usesManagedOAuth) {
-        await this.clearAuthentication(normalizedName);
+        // A tool result arrives over a transport that accepted the bearer,
+        // and a wrapper server reports a downstream API's 401 the same way,
+        // so the text is a hint for the user, never a reason to change the
+        // grant. Only an expired token or an HTTP 401 refreshes it.
+        logInfo(
+          '[McpService] MCP tool result reported an authentication failure; grant kept',
+          { name: normalizedName, url: getUrlOrigin(config.url) }
+        );
+        this.emit(McpServiceEventType.SERVER_ROWS_MAY_HAVE_CHANGED);
         return;
       }
 
@@ -2228,6 +2650,21 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     } catch (error) {
       this.toolCallAuthFailures.delete(normalizedName);
       throw error;
+    }
+  }
+
+  /**
+   * Whether a tool result from this connected server read like an
+   * authentication failure since it last connected, signed in, or returned a
+   * result without `isError`.
+   */
+  public hasToolCallAuthHint(serverName: string): boolean {
+    return this.toolCallAuthFailures.has(normalizeServerName(serverName));
+  }
+
+  private handleRemoteToolCallSucceeded(serverName: string): void {
+    if (this.toolCallAuthFailures.delete(normalizeServerName(serverName))) {
+      this.emit(McpServiceEventType.SERVER_ROWS_MAY_HAVE_CHANGED);
     }
   }
 
@@ -2286,6 +2723,15 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       return {};
     }
     return this.mcpHub.getServers();
+  }
+
+  /** Whether the server runs with a live session, as its status row shows. */
+  private isServerConnected(serverName: string): boolean {
+    const normalizedName = normalizeServerName(serverName);
+    return Object.entries(this.listServers()).some(
+      ([name, server]) =>
+        normalizeServerName(name) === normalizedName && !server.lostSession
+    );
   }
 
   /**
@@ -2355,7 +2801,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       // driver but keep persisted credentials so re-enabling reconnects
       // without forcing a new authorization flow.
       if (isOAuthEnabledRemoteMcpServer(config)) {
-        this.oauthDrivers.delete(normalizedName);
+        this.dropOAuthDriverAndVaultAnswer(normalizedName);
       }
 
       await this.stopServerAndEmitResult(normalizedName);
@@ -2376,7 +2822,8 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Save a server config to settings without starting it.
+   * Save a server config to settings without starting it. Refuses a server
+   * the organization MCP policy blocks, so every add path shares one check.
    */
   public async saveServerConfig(
     name: string,
@@ -2384,7 +2831,15 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   ): Promise<void> {
     const normalizedName = normalizeServerName(name);
 
+    // Checked inside the operation so the save keeps its place in the
+    // server's queue.
     await this.withTargetedOperation(normalizedName, async () => {
+      if (!(await this.mcpSettingsManager.checkServerAgainstPolicy(config))) {
+        throw new MetaError(
+          getI18n().t('commands:mcp.add.blockedByPolicy', { name }),
+          { name: normalizedName }
+        );
+      }
       this.clearOAuthSupportState(normalizedName);
       await this.mcpSettingsManager.addMcpServer(
         normalizedName,
@@ -2449,6 +2904,11 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         });
       }
       await this.syncConfigWithoutReload();
+      // Under a name an organization row owns, the server that runs is the
+      // organization's: the entry that went was hidden and never ran.
+      const owner =
+        await this.mcpSettingsManager.getMcpServerOwner(normalizedName);
+      if (owner?.source === SettingsLevel.Org) return;
       await this.stopServerAndEmitResult(normalizedName);
       this.unregisterServerTools(normalizedName);
       this.oauthDrivers.delete(normalizedName);
@@ -2458,6 +2918,8 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
 
   /**
    * Enable or disable a specific MCP tool without triggering a full server reload.
+   * Toggles for one server that arrive in the same tick, or while its batch
+   * waits behind another operation on that server, commit as one batch.
    */
   public async toggleTool(
     serverName: string,
@@ -2466,19 +2928,75 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   ): Promise<void> {
     const normalizedName = normalizeServerName(serverName);
 
-    await this.withTargetedOperation(normalizedName, async () => {
-      if (enabled) {
-        await this.mcpSettingsManager.enableMcpTools(normalizedName, [
-          toolName,
-        ]);
-      } else {
-        await this.mcpSettingsManager.disableMcpTools(normalizedName, [
-          toolName,
-        ]);
+    let batch = this.pendingToolToggles.get(normalizedName);
+    if (!batch) {
+      const runs: ToolToggleRun[] = [];
+      batch = {
+        runs,
+        failures: this.withTargetedOperation(normalizedName, () =>
+          this.commitToolToggles(normalizedName, runs)
+        ),
+      };
+      this.pendingToolToggles.set(normalizedName, batch);
+    }
+    let run = batch.runs.at(-1);
+    if (run?.enabled !== enabled) {
+      run = { enabled, toolNames: [] };
+      batch.runs.push(run);
+    }
+    run.toolNames.push(toolName);
+
+    const failures = await batch.failures;
+    if (failures.has(run)) {
+      throw failures.get(run);
+    }
+  }
+
+  private async commitToolToggles(
+    normalizedName: string,
+    runs: readonly ToolToggleRun[]
+  ): Promise<Map<ToolToggleRun, unknown>> {
+    // On an idle server the operation starts synchronously, before the first
+    // toggle has even registered the batch; yield once so same-tick toggles
+    // join before it seals.
+    await Promise.resolve();
+    // A later operation may already have closed this batch and a newer one
+    // may be open, so seal only when the open batch is still this one.
+    if (this.pendingToolToggles.get(normalizedName)?.runs === runs) {
+      this.pendingToolToggles.delete(normalizedName);
+    }
+
+    const failures = new Map<ToolToggleRun, unknown>();
+    for (const run of runs) {
+      try {
+        if (run.enabled) {
+          await this.mcpSettingsManager.enableMcpTools(
+            normalizedName,
+            run.toolNames
+          );
+        } else {
+          await this.mcpSettingsManager.disableMcpTools(
+            normalizedName,
+            run.toolNames
+          );
+        }
+      } catch (error) {
+        failures.set(run, error);
       }
-      await this.syncConfigWithoutReload();
-      await this.refreshServerTools(normalizedName);
-    });
+    }
+    if (failures.size < runs.length) {
+      try {
+        await this.syncConfigWithoutReload();
+        await this.refreshServerTools([normalizedName]);
+      } catch (error) {
+        for (const run of runs) {
+          if (!failures.has(run)) {
+            failures.set(run, error);
+          }
+        }
+      }
+    }
+    return failures;
   }
 
   /**
@@ -2489,12 +3007,18 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     const normalizedName = normalizeServerName(name);
     await this.withToolRegistryUpdate(async () => {
       await this.syncConfigWithoutReload();
-      this.oauthDrivers.delete(normalizedName);
+      // A retry asks Prem again, for example after a reconnect on the web.
+      this.dropOAuthDriverAndVaultAnswer(normalizedName);
 
       await this.startServerAndEmitResult(normalizedName);
       await this.refreshServerToolsAfterStart(normalizedName);
       void this.warmOAuthSupportForConfiguredServers([normalizedName]);
     });
+  }
+
+  /** Whether client configs set by `setMergedMcpConfigs` are in force. */
+  public hasClientMcpConfigs(): boolean {
+    return Object.keys(this.clientMcpConfigs ?? {}).length > 0;
   }
 
   /**
@@ -2838,8 +3362,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * The startup settlement still in flight, or null once startup has settled
-   * and no server still stands on its persisted seed. A turn whose catalog
+   * The startup settlement still in flight, or null once startup has settled,
+   * no server still stands on its persisted seed, and no settings change
+   * from the start still waits for its reload. A turn whose catalog
    * snapshot was taken before settlement hands this off instead of polling.
    * Readiness gates proceed on a seed ({@link isStartupSettled}); this feed
    * does not, because the turn wants the tools the first live list adds, and
@@ -2872,9 +3397,12 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     return this.startupSettlement;
   }
 
-  /** {@link isStartupSettled} with no server still standing on its seed. */
+  /**
+   * {@link isStartupSettled} with no server still standing on its seed and
+   * no settings change from the start still waiting for its reload.
+   */
   private isLiveCatalogSettled(): boolean {
-    if (!this.isStartupSettled()) {
+    if (!this.isStartupSettled() || this.settingsChangedDuringStart) {
       return false;
     }
     for (const { seeded } of this.registeredToolsByServer.values()) {
@@ -2883,6 +3411,23 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       }
     }
     return true;
+  }
+
+  private registeredToolFor({
+    serverName,
+    toolName,
+  }: NonNullable<FactoryTool['mcpIdentity']>): FactoryTool | undefined {
+    const registration = this.registeredToolsByServer.get(serverName);
+    const index =
+      registration?.tools.findIndex((tool) => tool.name === toolName) ?? -1;
+    const tool =
+      index < 0
+        ? undefined
+        : this.toolRegistry.getTool(registration!.toolIds[index]!);
+    return tool?.mcpIdentity?.serverName === serverName &&
+      tool.mcpIdentity.toolName === toolName
+      ? tool
+      : undefined;
   }
 
   /** Live registered tools only; a pending or seeded catalog is not a known count. */
@@ -2914,7 +3459,12 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     credentialFingerprint: string
   ): void {
     const normalizedName = normalizeServerName(serverName);
+    // A sign-in owns the connection until it is cancelled or its own connect
+    // and tools refresh settle. A second connect here would replace that
+    // client before its tools/list returns, and the hub drops a listing from
+    // a replaced client.
     if (
+      this.inFlightAuthAttempts.has(normalizedName) ||
       this.sharedCredentialReconnects.has(normalizedName) ||
       this.sharedCredentialReconnectFingerprints.get(normalizedName) ===
         credentialFingerprint
@@ -3419,6 +3969,23 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       if (this.inFlightAuthAttempts.get(normalizedName) === attempt) {
         this.inFlightAuthAttempts.delete(normalizedName);
       }
+      void this.replayDeferredSettingsReload();
+    }
+  }
+
+  /**
+   * Neither the browser wait nor a targeted operation holds the settings
+   * queue, so a change that lands during one (such as an organization
+   * withdrawing a server) is replayed here once neither is left.
+   */
+  private async replayDeferredSettingsReload(): Promise<void> {
+    // The reload defers itself again while either is still in flight.
+    if (!this.deferredSettingsReload) return;
+    this.deferredSettingsReload = false;
+    try {
+      await this.queueSettingsReload();
+    } catch (error) {
+      logWarn('[McpService] Deferred config reload failed', { cause: error });
     }
   }
 
@@ -3471,14 +4038,28 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       serverName: normalizedName,
       connectionUrl: new URL(config.url),
     });
-    const discovery = authorizationChallenge
-      ? await OAuthDiscovery.discoverOAuthSupport(config.url, {
-          challenge: authorizationChallenge,
-          fetchFn: discoveryFetch,
-        })
-      : await OAuthDiscovery.discoverOAuthSupport(config.url, {
-          fetchFn: discoveryFetch,
-        });
+    // Discovery can reject before any connect starts, so its failure is
+    // reported here the way the connect layer reports a failed flow.
+    const discovery = await (
+      authorizationChallenge
+        ? OAuthDiscovery.discoverOAuthSupport(config.url, {
+            challenge: authorizationChallenge,
+            fetchFn: discoveryFetch,
+          })
+        : OAuthDiscovery.discoverOAuthSupport(config.url, {
+            fetchFn: discoveryFetch,
+          })
+    ).catch((error: unknown) => {
+      logWarn('MCP OAuth flow failed', {
+        name: normalizedName,
+        reason: McpOAuthGuidanceError.failureReason(
+          error,
+          McpAuthOutcome.Failed
+        ),
+        cause: error,
+      });
+      throw McpService.authenticationFailedError(normalizedName, error);
+    });
     this.setOAuthSupportCache({
       serverName: normalizedName,
       serverUrl: config.url,
@@ -3528,7 +4109,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     let authorized = Promise.withResolvers<void>();
     const driver = this.createOAuthDriver({
       serverName: normalizedName,
-      serverUrl: config.url,
+      config,
       showNotifications: true, // Show notifications for user-initiated authentication
       discovery: discovery.requiresAuth ? discovery : undefined,
       configuredOAuth: resolveConfiguredOAuthOptions(normalizedName, config),
@@ -3638,7 +4219,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
             normalizedName,
             this.createOAuthDriver({
               serverName: normalizedName,
-              serverUrl: config.url,
+              config,
               discovery: discovery.requiresAuth ? discovery : undefined,
               configuredOAuth: resolveConfiguredOAuthOptions(
                 normalizedName,
@@ -3705,24 +4286,28 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         await this.refreshServerToolsAfterStart(normalizedName);
       });
 
-      let errorDetails = '';
-      if (
-        serverError instanceof MetaError &&
-        serverError.metadata?.errorMessage
-      ) {
-        errorDetails = serverError.metadata.errorMessage;
-      } else {
-        errorDetails = serverError.message;
-      }
-
-      throw new MetaError(
-        `Authentication failed for ${normalizedName}.${errorDetails ? `\n\n${errorDetails}` : ''}`,
-        {
-          name: normalizedName,
-          cause: serverError,
-        }
-      );
+      throw McpService.authenticationFailedError(normalizedName, serverError);
     }
+  }
+
+  /** Puts a failure's actionable guidance, when it has one, after the summary. */
+  private static authenticationFailedError(
+    serverName: string,
+    error: unknown
+  ): MetaError {
+    const serverError =
+      error instanceof Error ? error : new Error(String(error));
+    const errorDetails =
+      serverError instanceof MetaError && serverError.metadata?.errorMessage
+        ? serverError.metadata.errorMessage
+        : serverError.message;
+    return new MetaError(
+      `Authentication failed for ${serverName}.${errorDetails ? `\n\n${errorDetails}` : ''}`,
+      {
+        name: serverName,
+        cause: serverError,
+      }
+    );
   }
 
   /**
@@ -3777,40 +4362,22 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
    * Called when the daemon forwards a code from the frontend.
    * @returns true if a matching pending callback was resolved
    */
-  public submitAuthCode(params: {
-    serverName: string;
-    code: string;
-    state: string;
-  }): boolean {
+  public submitAuthCode(params: SubmitMcpAuthCodeRequest['params']): boolean {
     logInfo('[McpService] submitAuthCode called', {
       name: params.serverName,
       hasState: Boolean(params.state),
     });
 
-    return this.callbackServer.submitCodeForState({
-      state: params.state,
-      serverName: params.serverName,
-      code: params.code,
-    });
+    return this.callbackServer.submitCodeForState(params);
   }
 
-  public submitAuthError(params: {
-    serverName: string;
-    error: string;
-    errorDescription?: string;
-    state: string;
-  }): boolean {
+  public submitAuthError(params: SubmitMcpAuthErrorRequest['params']): boolean {
     logInfo('[McpService] submitAuthError called', {
       name: params.serverName,
       hasState: Boolean(params.state),
     });
 
-    return this.callbackServer.submitErrorForState({
-      state: params.state,
-      serverName: params.serverName,
-      error: params.error,
-      errorDescription: params.errorDescription,
-    });
+    return this.callbackServer.submitErrorForState(params);
   }
 
   /**
@@ -3850,6 +4417,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       serverUrl: config.url,
     });
     this.pendingAuthByServer.delete(normalizedName);
+    this.toolCallAuthFailures.delete(normalizedName);
     // A full auth reset also forgets the CIMD demotion so the shared URL
     // client gets a fresh chance (the server operator may have fixed it).
     this.cimdRejectedServers.delete(normalizedName);
@@ -3859,7 +4427,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     this.callbackServer.cancelPendingCallbacksForServer(normalizedName);
 
     // Remove the OAuth driver for the target server
-    this.oauthDrivers.delete(normalizedName);
+    this.dropOAuthDriverAndVaultAnswer(normalizedName);
 
     await this.disconnectServerWithError({
       serverName: normalizedName,
@@ -3884,8 +4452,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Register MCP tools from all servers with the TUI tool registry.
-   * Errors are isolated per-server so one server's failure doesn't affect others.
+   * Register MCP tools from all servers with the TUI tool registry, in one
+   * registration plan. Errors are isolated per-server so one server's failure
+   * doesn't affect others.
    */
   public async registerAllMcpTools(): Promise<void> {
     if (this.disposed || !this.mcpHub) {
@@ -3906,13 +4475,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     }
 
     if (this.disposed) return;
-    for (const [serverName, listing] of Object.entries(listingsByServer)) {
-      // A key in the result proves this server's listing fulfilled
-      // (listAllTools omits rejected servers), which is the "refresh
-      // success" clear point this path otherwise skips.
-      this.toolsUnavailableServers.delete(serverName);
-      this.registerToolsForServer(serverName, listing);
-    }
+    this.registerToolListings(new Map(Object.entries(listingsByServer)));
 
     // Conversely, a running server absent from the result is connected but
     // failed its listing; record the wedge so the transition notice fires
@@ -3929,17 +4492,76 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
     this.emit(McpServiceEventType.TOOLS_UPDATED);
   }
 
-  private registerToolsForServer(
-    serverName: string,
-    { tools, seeded }: McpToolListing
-  ): void {
-    if (this.disposed) return;
+  /**
+   * Registers each listed server's tools, replacing any registration it
+   * already has; whether the registry changed. A listing the hub no longer
+   * serves (a superseded live list, a withdrawn seed) is left out; one it
+   * still serves ends the server's failed-listing streak.
+   */
+  private registerToolListings(
+    listings: ReadonlyMap<string, McpToolListing>
+  ): boolean {
+    if (this.disposed) return false;
+    const current = new Map(
+      [...listings].filter(
+        ([serverName, listing]) =>
+          this.mcpHub?.isToolListingCurrent(serverName, listing) === true
+      )
+    );
+    for (const serverName of current.keys()) {
+      this.toolsUnavailableServers.delete(serverName);
+    }
+    return current.size > 0 && this.reconcileToolNames(current);
+  }
+
+  /**
+   * Re-registers every server whose Script segment, registry ids, or
+   * provider ids the live set (with `joining` in it) allocates differently;
+   * whether any did. See {@link planServerRegistrations} for what moves and
+   * why both joins and leaves run this.
+   */
+  private reconcileToolNames(
+    joining: ReadonlyMap<string, McpToolListing> = new Map()
+  ): boolean {
+    const { release, register } = planServerRegistrations(
+      this.registeredToolsByServer,
+      joining
+    );
+    for (const serverName of release) {
+      this.dropRegistration(serverName);
+    }
+    for (const plan of register) {
+      this.registerToolsAtSegment(plan);
+    }
+    return register.length > 0;
+  }
+
+  /**
+   * Removes a server's tools from the registry, leaving the other servers'
+   * names as they are; whether that server was registered.
+   */
+  private dropRegistration(serverName: string): boolean {
+    const registration = this.registeredToolsByServer.get(serverName);
+    if (!registration) {
+      return false;
+    }
+    for (const toolId of registration.toolIds) {
+      this.toolRegistry.unregisterTool(toolId);
+    }
+    this.registeredToolsByServer.delete(serverName);
+    return true;
+  }
+
+  private registerToolsAtSegment(plan: McpServerRegistrationPlan): void {
+    const {
+      serverName,
+      serverSegment,
+      listing: { tools, seeded },
+      namesFor,
+    } = plan;
     try {
       const registry = this.toolRegistry;
-      const implementations = this.createMcpToolImplementations(
-        serverName,
-        tools
-      );
+      const implementations = this.createMcpToolImplementations(plan);
 
       const toolIds: string[] = [];
       for (const impl of implementations) {
@@ -3948,7 +4570,13 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         logInfo('Registered MCP tool', { toolId: impl.tool.id, seeded });
       }
 
-      this.registeredToolsByServer.set(serverName, { toolIds, seeded, tools });
+      this.registeredToolsByServer.set(serverName, {
+        toolIds,
+        seeded,
+        tools,
+        serverSegment,
+        llmIds: tools.map((tool) => namesFor(tool.name).llmId),
+      });
     } catch (error) {
       logException(
         error,
@@ -3961,41 +4589,56 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Re-lists one server and replaces its registration. Before the server
-   * connects the hub lists its persisted seed, so the registration is marked
-   * seeded; the first live list after connect replaces it, and a failed list
-   * drops a seed outright (a live registration survives a failed refresh, a
-   * seed never does: nothing has confirmed it). Either flip of a server's
-   * seeded state is a settlement input, so it wakes waiters.
+   * Re-lists each server and registers every listing it gets in one plan,
+   * replacing what each server held. Before a server connects the hub lists
+   * its persisted seed, so the registration is marked seeded; the first live
+   * list after connect replaces it, and a failed list drops a seed outright
+   * (a live registration survives a failed refresh, a seed never does:
+   * nothing has confirmed it). Either flip of a server's seeded state is a
+   * settlement input, so it wakes waiters.
    */
   private async refreshServerTools(
-    serverName: string,
+    serverNames: readonly string[],
     opts?: { isCurrent?: () => boolean }
   ): Promise<void> {
-    if (this.disposed || !this.mcpHub) {
+    const hub = this.mcpHub;
+    if (this.disposed || !hub) {
       return;
     }
 
-    const start = performance.now();
-    let listing: McpToolListing;
-    try {
-      listing = await this.mcpHub.listToolsForServer(serverName);
-    } catch (error) {
-      if (this.disposed || (opts?.isCurrent && !opts.isCurrent())) {
-        return;
-      }
-      Metrics.addToCounter(
-        Metric.MCP_TOOLS_REFRESH_LATENCY_MS,
-        performance.now() - start,
-        {
-          serverName,
-          outcome:
-            error instanceof SdkError &&
-            error.code === SdkErrorCode.RequestTimeout
-              ? 'timeout'
-              : 'error',
+    const outcomes = await Promise.all(
+      serverNames.map(async (serverName) => {
+        const start = performance.now();
+        try {
+          const listing = await hub.listToolsForServer(serverName);
+          return { serverName, latencyMs: performance.now() - start, listing };
+        } catch (error) {
+          return { serverName, latencyMs: performance.now() - start, error };
         }
-      );
+      })
+    );
+    if (this.disposed || (opts?.isCurrent && !opts.isCurrent())) {
+      return;
+    }
+
+    const listings = new Map<string, McpToolListing>();
+    for (const { serverName, latencyMs, listing, error } of outcomes) {
+      if (listing) {
+        Metrics.addToCounter(Metric.MCP_TOOLS_REFRESH_LATENCY_MS, latencyMs, {
+          serverName,
+          outcome: 'success',
+        });
+        listings.set(serverName, listing);
+        continue;
+      }
+      Metrics.addToCounter(Metric.MCP_TOOLS_REFRESH_LATENCY_MS, latencyMs, {
+        serverName,
+        outcome:
+          error instanceof SdkError &&
+          error.code === SdkErrorCode.RequestTimeout
+            ? 'timeout'
+            : 'error',
+      });
       logException(
         error,
         '[McpService] Failed to refresh tools for MCP server',
@@ -4011,35 +4654,67 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
         serverName,
         getMcpToolListRejection(error)
       );
-      return;
     }
+    this.applyToolListings(listings);
+  }
 
-    if (this.disposed || (opts?.isCurrent && !opts.isCurrent())) {
-      return;
+  /**
+   * Records an admission `tools/list` that failed with a closed outcome
+   * vocabulary only: the error message can carry server text.
+   */
+  private recordAdmissionListingFailure(
+    serverName: string,
+    error: unknown,
+    latencyMs: number
+  ): void {
+    if (typeof error === 'object' && error !== null) {
+      if (this.recordedAdmissionListingFailures.has(error)) return;
+      this.recordedAdmissionListingFailures.add(error);
     }
+    const rejection = getMcpToolListRejection(error);
+    const outcome =
+      error instanceof SdkError && error.code === SdkErrorCode.RequestTimeout
+        ? McpAdmissionListingFailure.Timeout
+        : rejection !== undefined
+          ? McpAdmissionListingFailure.InvalidResult
+          : McpAdmissionListingFailure.Error;
+    const labels = {
+      serverName,
+      outcome,
+      ...(rejection !== undefined && { reason: rejection }),
+    };
     Metrics.addToCounter(
-      Metric.MCP_TOOLS_REFRESH_LATENCY_MS,
-      performance.now() - start,
-      { serverName, outcome: 'success' }
+      Metric.MCP_TOOL_ADMISSION_LISTING_FAILED_LATENCY_MS,
+      latencyMs,
+      labels
     );
-    this.toolsUnavailableServers.delete(serverName);
-    const registration = this.registeredToolsByServer.get(serverName);
-    // Re-registering moves the server's tools to the end of the registry,
-    // which reorders the model's tools and breaks its prompt cache, so a
-    // live list that matches the live registration leaves it alone.
-    if (
-      registration &&
-      !registration.seeded &&
-      !listing.seeded &&
-      isDeepStrictEqual(registration.tools, listing.tools)
-    ) {
+    logWarn('[McpService] MCP tool admission listing failed', {
+      name: serverName,
+      outcome,
+      ...(rejection !== undefined && { reason: rejection }),
+    });
+  }
+
+  /**
+   * Registers the listings and announces what changed. Registration enables
+   * discovery, not execution authority: even a continuation-only tool must
+   * be discoverable, and admission always re-lists it.
+   */
+  private applyToolListings(
+    listings: ReadonlyMap<string, McpToolListing>
+  ): void {
+    const wasSeeded = new Map(
+      [...listings.keys()].map((name) => [name, this.isServerSeeded(name)])
+    );
+    if (!this.registerToolListings(listings)) {
       return;
     }
-    const wasSeeded = registration?.seeded === true;
-    this.unregisterServerTools(serverName, { emitToolsUpdated: false });
-    this.registerToolsForServer(serverName, listing);
     this.emit(McpServiceEventType.TOOLS_UPDATED);
-    if (wasSeeded !== listing.seeded) {
+    if (
+      [...wasSeeded].some(
+        ([name, seeded]) => this.isServerSeeded(name) !== seeded
+      )
+    ) {
       this.emit(McpServiceEventType.STARTUP_SETTLEMENT_CHANGED);
     }
   }
@@ -4070,22 +4745,17 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Unregister MCP tools for a specific server.
+   * Unregister MCP tools for a specific server, and move the remaining
+   * servers' tools to the names the set without it calls for.
    */
   public unregisterServerTools(
     serverName: string,
     opts?: { emitToolsUpdated?: boolean }
   ): void {
-    const registration = this.registeredToolsByServer.get(serverName);
-    if (!registration) {
+    if (!this.dropRegistration(serverName)) {
       return;
     }
-
-    for (const toolId of registration.toolIds) {
-      this.toolRegistry.unregisterTool(toolId);
-    }
-
-    this.registeredToolsByServer.delete(serverName);
+    this.reconcileToolNames();
 
     if (opts?.emitToolsUpdated ?? true) {
       this.emit(McpServiceEventType.TOOLS_UPDATED);
@@ -4098,7 +4768,7 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   public unregisterAllMcpTools(): void {
     const serverNames = Array.from(this.registeredToolsByServer.keys());
     for (const serverName of serverNames) {
-      this.unregisterServerTools(serverName, { emitToolsUpdated: false });
+      this.dropRegistration(serverName);
     }
 
     if (serverNames.length > 0) {
@@ -4112,25 +4782,16 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   private static createMcpTool(
     mcpTool: McpTool,
     serverName: string,
-    llmId: string
+    { id, llmId, scriptPath, claudeCodeName }: McpToolRegistrationNames
   ): FactoryTool {
-    const toolId = `mcp_${serverName}_${mcpTool.name}`;
-
-    const inputSchema: InputJSONSchema = mcpTool.inputSchema
-      ? ({
-          ...mcpTool.inputSchema,
-          properties: mcpTool.inputSchema.properties ?? {},
-        } satisfies InputJSONSchema)
-      : {
-          type: 'object',
-          properties: {},
-        };
+    const inputSchema = toInputJsonSchema(mcpTool.inputSchema);
     const outputSchema = toObjectOutputSchema(mcpTool.outputSchema);
     const deferred = shouldDeferMcpTool(serverName);
 
     return {
-      id: toolId,
+      id,
       llmId,
+      scriptPath,
       displayName: `[MCP] ${serverName}:${mcpTool.name}`,
       description: mcpTool.description || `MCP tool from ${serverName}`,
       inputSchema,
@@ -4141,7 +4802,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
       mcpIdentity: {
         serverName,
         toolName: mcpTool.name,
+        ...(claudeCodeName ? { claudeCodeName } : {}),
         ...(outputSchema ? { outputSchema } : {}),
+        readOnlyHint: mcpTool.annotations?.readOnlyHint === true,
       },
       isVisibleToUser: true,
       isTopLevelTool: true,
@@ -4165,9 +4828,9 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   private createMcpToolImplementation(
     mcpTool: McpTool,
     serverName: string,
-    llmId: string
+    names: McpToolRegistrationNames
   ): ToolImplementation<CliClientToolDependencies> {
-    const factoryTool = McpService.createMcpTool(mcpTool, serverName, llmId);
+    const factoryTool = McpService.createMcpTool(mcpTool, serverName, names);
     return {
       tool: factoryTool,
       executorFactory: () =>
@@ -4182,18 +4845,30 @@ export class McpService extends EventEmitter<McpServiceEventMap> {
   }
 
   /**
-   * Create multiple tool implementations from a server's tools.
+   * Create multiple tool implementations from a server's tools at the names
+   * allocated for them. Registry and provider ids come from
+   * {@link allocateServerToolIds} and {@link allocateServerToolNames}, which
+   * cover every registered server, so this must not allocate its own.
    */
-  private createMcpToolImplementations(
-    serverName: string,
-    tools: McpTool[]
-  ): ToolImplementation<CliClientToolDependencies>[] {
-    const llmIdFor = buildServerToolLlmIdResolver(
+  private createMcpToolImplementations({
+    serverName,
+    serverSegment,
+    listing: { tools },
+    namesFor,
+  }: McpServerRegistrationPlan): ToolImplementation<CliClientToolDependencies>[] {
+    const segmentFor = buildServerToolSegmentResolver(
       serverName,
       tools.map((tool) => tool.name)
     );
     return tools.map((tool) =>
-      this.createMcpToolImplementation(tool, serverName, llmIdFor(tool.name))
+      this.createMcpToolImplementation(tool, serverName, {
+        ...namesFor(tool.name),
+        scriptPath: [
+          MCP_SCRIPT_PATH_ROOT,
+          serverSegment,
+          segmentFor(tool.name),
+        ],
+      })
     );
   }
 }

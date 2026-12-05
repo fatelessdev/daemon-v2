@@ -8,15 +8,32 @@ import { MetaError } from '@factory/logging/errors';
 import { MAX_SYMLINK_HOPS } from './constants';
 
 /**
- * Expands a leading current-user tilde in a filesystem path.
+ * Expands a leading current-user tilde in a filesystem path. `home` is the
+ * directory `~` stands for, `os.homedir()` unless given; Electron's main
+ * process passes `app.getPath('home')`, which on Windows keeps a non-ASCII
+ * user name that `os.homedir()` can return with its characters replaced.
  */
-export function expandTilde(filepath: string): string {
+export function expandTilde(filepath: string, home?: string): string {
   if (!filepath) return filepath;
-  if (filepath === '~') return homedir();
+  if (filepath === '~') return home ?? homedir();
   if (filepath.startsWith('~/') || filepath.startsWith('~\\')) {
-    return path.join(homedir(), filepath.slice(2));
+    return path.join(home ?? homedir(), filepath.slice(2));
   }
   return filepath;
+}
+
+/**
+ * `filepath` as an absolute, normalized path: a leading `~` expanded and a
+ * relative path resolved against `workingDirectory`.
+ */
+export function resolveUserPath(
+  filepath: string,
+  workingDirectory: string
+): string {
+  const expanded = expandTilde(filepath);
+  return path.isAbsolute(expanded)
+    ? path.normalize(expanded)
+    : path.resolve(workingDirectory, expanded);
 }
 
 function errorCode(error: unknown): string | undefined {
@@ -27,17 +44,26 @@ function errorCode(error: unknown): string | undefined {
     : undefined;
 }
 
-/** Real path of `directory`, keeping the segments that do not exist yet. */
-function resolveExistingAncestors(directory: string): string | undefined {
+/**
+ * `target` with its deepest existing ancestor resolved by `resolve`
+ * (`fs.realpathSync` by default), keeping the segments that do not exist
+ * yet. `undefined` when an ancestor cannot be resolved for another reason
+ * than being absent (an unreadable directory, a symlink loop), which is
+ * logged by its code so a caller can refuse or fall back knowingly.
+ */
+export function resolveExistingAncestors(
+  target: string,
+  resolve: (filePath: string) => string = fs.realpathSync
+): string | undefined {
   const missing: string[] = [];
-  let current = directory;
+  let current = target;
   for (;;) {
     try {
-      return path.join(fs.realpathSync(current), ...missing);
+      return path.join(resolve(current), ...missing);
     } catch (error) {
       const code = errorCode(error);
       if (code !== 'ENOENT' && code !== 'ENOTDIR') {
-        logWarn('Cannot resolve the symlinks of a write target', { code });
+        logWarn('Cannot resolve the existing ancestors of a path', { code });
         return undefined;
       }
       const parent = path.dirname(current);

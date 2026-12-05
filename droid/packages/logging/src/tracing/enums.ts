@@ -77,6 +77,8 @@ export enum SpanName {
   WEB_INITIALIZE_SESSION_AND_ADD_MESSAGE = 'web.initialize_session_and_add_message',
   WEB_SESSION_OPEN = 'web.session_open',
   WEB_SESSION_LOAD = 'web.session_load',
+  /** The app opened a session from a link in a delegation's messages. */
+  WEB_DELEGATION_LINK_OPEN = 'web.delegation_link_open',
 
   // ----------------------------------------------------------------
   // Daemon-side spans (server in the daemon process)
@@ -105,6 +107,13 @@ export enum SpanName {
   // DAEMON_RPC_REQUEST. Diff with the envelope = pre/post-dispatch
   // overhead (parse + serialize).
   DAEMON_RPC_DISPATCH = 'daemon.rpc_dispatch',
+  /**
+   * One wait that can hold a daemon JSON-RPC request, discriminated by
+   * factory.daemon.rpc.phase (closed DaemonRpcPhase set), the same pattern
+   * as CLI_STARTUP_PHASE. A child of the span that was active when the wait
+   * began, and never a parent itself.
+   */
+  DAEMON_RPC_PHASE = 'daemon.rpc.phase',
 
   // ----------------------------------------------------------------
   // CLI spans
@@ -132,7 +141,21 @@ export enum SpanName {
    * names — same pattern as COMPUTER_PROVISION_STEP.
    */
   CLI_STARTUP_PHASE = 'cli.startup.phase',
+  /**
+   * One wait on a session's pre-turn path, discriminated by
+   * factory.cli.pre_turn.step (closed set). Recorded by the CLI on the startup
+   * recorder's clock; precedes the turn, so never a turn child.
+   */
+  CLI_PRE_TURN_WAIT = 'cli.pre_turn_wait',
   CLI_RPC_REQUEST = 'cli.rpc_request',
+  /**
+   * One step that can hold a session load in the CLI, discriminated by
+   * factory.cli.session_load.phase (closed SessionLoadPhase set), the same
+   * pattern as CLI_STARTUP_PHASE. A child of the span that was active when
+   * the step began, CLI_RPC_REQUEST for a worker's load_session, and never a
+   * parent itself. A load with no active span records none.
+   */
+  CLI_SESSION_LOAD_PHASE = 'cli.session_load.phase',
   CLI_SEND_NOTIFICATION = 'cli.send_notification',
   CLI_REQUEST_PERMISSION = 'cli.request_permission',
   CLI_REQUEST_ASK_USER = 'cli.request_ask_user',
@@ -147,6 +170,7 @@ export enum SpanName {
   // Wraps SessionController.createSession. Stamped with
   // factory.session.origin derived from the CLI runtime mode.
   CLI_CREATE_SESSION = 'cli.create_session',
+  CLI_SKILL_ACTIVATION = 'cli.skill_activation',
 
   // ----------------------------------------------------------------
   // Computer lifecycle spans
@@ -171,6 +195,21 @@ export enum SpanName {
   COMPUTER_ENSURE_RUNNING = 'computer.ensure_running',
   COMPUTER_RESTART = 'computer.restart',
   COMPUTER_DELETE = 'computer.delete',
+  /**
+   * Client-side root of one computer list request. Its COMPUTER_LIST_PHASE
+   * children split the wait; the request phase parents the backend's spans.
+   */
+  COMPUTER_LIST = 'computer.list',
+  /**
+   * One bounded phase of listing computers, on the client or the backend.
+   * Stamped with factory.computer.list.phase and the counts it observes.
+   */
+  COMPUTER_LIST_PHASE = 'computer.list.phase',
+  /**
+   * One bounded phase of reading one computer for a caller, by id or by
+   * name. Stamped with factory.computer.read.phase.
+   */
+  COMPUTER_READ_PHASE = 'computer.read.phase',
 
   // E2B SDK call sub-spans — let dashboards split slow lifecycle spans
   // between control-plane state lookup, sandbox creation, and connects.
@@ -197,10 +236,24 @@ export enum SpanName {
   SCM_REQUEST = 'scm.request',
   /** Decides whether a user may read one pull request by URL. */
   PULL_REQUEST_ACCESS_CHECK = 'pull_request.access_check',
+  /** Filters one page of a Code Review list to repositories the member can access. */
+  PULL_REQUEST_LIST_ACCESS_FILTER = 'pull_request.list_access_filter',
+  /** Resolves the identity behind one request's bearer credential. */
+  ROUTE_IDENTITY_RESOLVE = 'route_identity.resolve',
+  /**
+   * One bounded phase of resolving a request's route context after its
+   * identity. Stamped with factory.route_context.phase.
+   */
+  ROUTE_CONTEXT_PHASE = 'route_context.phase',
 
   // Managed LLM proxy request breakdown shared by hosted backend and Prem.
   LLM_PROXY_REQUEST = 'llm_proxy.request',
   LLM_PROXY_PHASE = 'llm_proxy.phase',
+  /**
+   * One Factory-hosted Prem HTTP request outside the LLM proxy, named by its
+   * matched route pattern rather than the raw path.
+   */
+  PREM_REQUEST = 'prem.request',
 
   // ----------------------------------------------------------------
   // Task-oriented Droid execution spans
@@ -242,6 +295,11 @@ export enum SpanName {
    * surface and, for a refusal, `outcome=rejected` with its class.
    */
   SANDBOX_ENVIRONMENT_PROVISION_REQUEST = 'sandbox_environment.provision.request',
+  /**
+   * One launch recorded as environment activity on its refresh task. Carries
+   * whether `lastActiveAt` was written and whether a dormant refresh was woken.
+   */
+  SANDBOX_ENVIRONMENT_ACTIVITY_RECORD = 'sandbox_environment.activity.record',
 
   // ----------------------------------------------------------------
   // CLI local sandbox (Seatbelt/whole-process) spans
@@ -258,6 +316,11 @@ export enum ProvisioningOperation {
   SandboxCreate = 'sandbox.create',
   SandboxReuseConnect = 'sandbox.reuse_connect',
   SandboxConnect = 'sandbox.connect',
+  SandboxPause = 'sandbox.pause',
+  SandboxReboot = 'sandbox.reboot',
+  SandboxKill = 'sandbox.kill',
+  SandboxCommand = 'sandbox.command',
+  SandboxFileWrite = 'sandbox.file_write',
   DroidBinaryInstall = 'droid.binary_install',
   SetupUser = 'user.setup',
   RebindIdentity = 'identity.rebind',
@@ -279,6 +342,63 @@ export enum ProvisioningOperation {
   BootstrapScriptExecute = 'bootstrap.script_execute',
 }
 
+/** Phases of resolving a route context that can wait on I/O, after its identity. */
+export enum RouteContextPhase {
+  /** Reads the request's organization and, for a sub-organization, its root. */
+  Organization = 'organization',
+  /** Reads the role of the member who created a service account's key. */
+  KeyCreatorRole = 'key_creator_role',
+  /** Selects and refreshes the managed settings the policy checks enforce. */
+  ManagedSettings = 'managed_settings',
+  /** Runs an organization guard that reads beyond the loaded documents. */
+  Guard = 'guard',
+  /** Enforces the IP allowlist and IP ownership. */
+  NetworkPolicy = 'network_policy',
+  /** Applies the route's rate limit. */
+  RateLimit = 'rate_limit',
+}
+
+/** Phases of listing computers; the client and the backend each emit theirs. */
+export enum ComputerListPhase {
+  /**
+   * Client: resolves the base URL and the credential headers, which can
+   * refresh the token or fetch the signed-in user to learn its region, then
+   * sends the request and waits for the response headers.
+   */
+  Request = 'request',
+  /** Client: reads the response body. */
+  Body = 'body',
+  /** Client: parses and validates the response body. */
+  Validate = 'validate',
+  /** Backend: resolves the owner whose computers are listed. */
+  ResolveOwner = 'resolve_owner',
+  /** Backend: queries which of the owner's computers match. */
+  Query = 'query',
+  /** Backend: reads the full documents of the matched computers. */
+  Hydrate = 'hydrate',
+  /** Backend: settles each computer's provisioning and maps it to its response. */
+  Settle = 'settle',
+  /** Backend: serializes the response body. */
+  Respond = 'respond',
+}
+
+/** Phases of reading one computer for a caller, by id or by name. */
+export enum ComputerReadPhase {
+  /**
+   * Reads the computer the caller names: by id, with the access rule that
+   * admits the caller, or by its owner and name.
+   */
+  Lookup = 'lookup',
+  /** Reads the caller's organization. */
+  Organization = 'organization',
+  /** Checks the organization's computer policy for the caller. */
+  Policy = 'policy',
+  /** Decides whether the restart route would admit the caller too. */
+  RestartCheck = 'restart_check',
+  /** Settles the computer's provisioning and maps it to its response. */
+  Settle = 'settle',
+}
+
 /** Bounded latency phases emitted beneath a managed LLM proxy request. */
 export enum LlmProxyPhase {
   /** WebSocket frame receipt through queueing and parsing, before authentication. */
@@ -297,6 +417,105 @@ export enum LlmProxyPhase {
   ProviderFirstChunk = 'provider_first_chunk',
   /** Streams the provider response body from response headers to completion. */
   ProviderStream = 'provider_stream',
+}
+
+/**
+ * Steps the daemon records as phases while it handles an `add_user_message`
+ * or a `load_session`, one value per kind of step.
+ */
+export enum DaemonRpcPhase {
+  /**
+   * Waits for the session's admission decision on the request, which can wait
+   * on the earlier request's admission and on its own access check. Recorded
+   * only for load_session and add_user_message.
+   */
+  Admission = 'admission',
+  /**
+   * Takes the outcome of a pending or retained submission with the same
+   * session and request id instead of submitting again.
+   */
+  SubmissionWait = 'submission_wait',
+  /** Waits for a pending initialize_session of the same session to settle. */
+  InitializeWait = 'initialize_wait',
+  /** Waits for an in-flight load of the same session to settle. */
+  LoadWait = 'load_wait',
+  /**
+   * Tries to take the session's host lock, without waiting for one another
+   * host holds.
+   */
+  HostLock = 'host_lock',
+  /** Unregisters the session's worker and waits for its close. */
+  DroidUnregister = 'droid_unregister',
+  /** Waits for any close of the session's worker that is already in progress. */
+  DroidClose = 'droid_close',
+  /** Builds the new worker's launch, which waits for the login-shell environment. */
+  LaunchEnvironment = 'launch_environment',
+  /**
+   * Waits for the decision to admit the new worker's start, which can involve
+   * its checkouts and the session pool.
+   */
+  StartAdmission = 'start_admission',
+  /**
+   * Calls the worker's load of the session and waits for the call to settle,
+   * which includes whatever is left of a new worker's startup.
+   */
+  DroidLoad = 'droid_load',
+  /** Waits for the outcome of the branch pull the message asked for. */
+  OriginPull = 'origin_pull',
+  /** Tries to write one launch operation to the transcript, or to send its agent notice. */
+  LaunchOperations = 'launch_operations',
+  /** Forwards the message to the worker, once for each attempt. */
+  DroidForward = 'droid_forward',
+}
+
+/**
+ * Steps that can hold a session load in the CLI, one value per kind of step.
+ * `SessionController.loadSession` records `transcript`, `settings`,
+ * `session_start_hooks` and `mission_state` under whatever span is active;
+ * the worker's `load_session` handler records the rest.
+ */
+export enum SessionLoadPhase {
+  /** Waits for an initialize_session of the same session to settle. */
+  InitializeWait = 'initialize_wait',
+  /**
+   * Loads the session through the session service: the transcript and any
+   * saved session settings, after any wait for feature flags to settle.
+   */
+  Transcript = 'transcript',
+  /** Handles the load's cwd, then prepares the session's settings: one span each. */
+  Settings = 'settings',
+  /**
+   * Tries to start the session's SessionStart hooks. When a run starts, waits
+   * for it for at most the hook wait budget: a hook over budget keeps running
+   * after the phase ends.
+   */
+  SessionStartHooks = 'session_start_hooks',
+  /**
+   * Reads an orchestrator's mission state, and again after reconciling a
+   * stale one. A read can include a token-usage lookup for each of the
+   * mission's worker sessions.
+   */
+  MissionState = 'mission_state',
+  /** Waits for the tool catalog. */
+  ToolsReady = 'tools_ready',
+  /**
+   * Calls the MCP service's start, then hands it the configs of the MCP
+   * servers the client supplied: one span each.
+   */
+  ClientMcpServers = 'client_mcp_servers',
+  /**
+   * Waits for what is left of resolving the models the response lists, which
+   * started before tools_ready.
+   */
+  AvailableModels = 'available_models',
+  /** Checks for queued AskUser sets to restore. */
+  AskUserRestore = 'ask_user_restore',
+  /** Looks up the outcome of the turn the client asked about. */
+  TurnOutcome = 'turn_outcome',
+  /** Reads the message reactions of the worker's current session. */
+  MessageReactions = 'message_reactions',
+  /** Assembles the reply, which clones every message it returns. */
+  Reply = 'reply',
 }
 
 /** Product area that owns one CLI-process startup phase. */
@@ -361,12 +580,18 @@ export enum StartupPhase {
    * never gates daemon readiness.
    */
   DaemonMcpCatalogPrewarm = 'daemon_mcp_catalog_prewarm',
+  /**
+   * The daemon building the spare in-process Droid host the next session
+   * claims: started by the first authenticated connection and again, after
+   * a short delay, each time a root launch claims or bypasses the spare.
+   * Detached: it gates neither daemon readiness nor session requests.
+   */
+  DaemonSpareHostWarm = 'daemon_spare_host_warm',
   DaemonRequestCore = 'daemon_request_core',
   DaemonTransport = 'daemon_transport',
   DaemonInterruptedRunRecovery = 'daemon_interrupted_run_recovery',
   DaemonRelay = 'daemon_relay',
   DaemonServices = 'daemon_services',
-  PendingUpdateApply = 'pending_update_apply',
   Update = 'update',
   UpdateCheck = 'update_check',
   UpdateInstall = 'update_install',
@@ -376,7 +601,8 @@ export enum StartupPhase {
   UpdateStage = 'update_stage',
   UpdatePreserve = 'update_preserve',
   UpdateSwap = 'update_swap',
-  UpdateWarm = 'update_warm',
+  /** Desktop only: fetching and rebuilding a release ahead of its install. */
+  UpdatePrepare = 'update_prepare',
   TerminalCapabilityProbe = 'terminal_capability_probe',
   EnvBootstrap = 'env_bootstrap',
   HeaderSnapshot = 'header_snapshot',
@@ -467,13 +693,22 @@ export enum SpanAttribute {
   SESSION_CONTENT_SOURCE = 'factory.session.content_source',
   SESSION_OPEN_OUTCOME = 'factory.session.open_outcome',
   SESSION_OPEN_TRIGGER_SOURCE = 'factory.session.open_trigger_source',
+  /** Delegation surface whose link opened the session, such as `slack`. */
+  DELEGATION_LINK_SURFACE = 'factory.delegation.link_surface',
+  /** Which of the surface's links opened it: `session`, `web` or `desktop`. */
+  DELEGATION_LINK_TYPE = 'factory.delegation.link_type',
   /** Wall time of a local transcript read behind an optimistic open. */
   SESSION_LOCAL_READ_MS = 'factory.session.local_read_ms',
+  /**
+   * Time a session open waited to verify the machine it rendered with before
+   * connecting; included in the open's duration.
+   */
+  SESSION_MACHINE_VERIFY_WAIT_MS = 'factory.session.machine_verify_wait_ms',
   /** Messages delivered by a session read (count only, never content). */
   SESSION_MESSAGE_COUNT = 'factory.session.message_count',
   /** Whether a session read left earlier messages for paging. */
   SESSION_HAS_OLDER_MESSAGES = 'factory.session.has_older_messages',
-  /** Whether a local read was staged or discarded because a load owned state. */
+  /** Whether a local read was staged; false when the session had loaded, already showed messages, or was loading and the read found none. */
   SESSION_LOCAL_READ_APPLIED = 'factory.session.local_read_applied',
   /** Missions 2.0 role of the opened session: orchestrator | agent; absent outside a mission. */
   SESSION_MISSION_KIND = 'factory.session.mission_kind',
@@ -501,12 +736,22 @@ export enum SpanAttribute {
   FACTORY_SESSION_CALLING_TOOL_USE_ID = 'factory.session.calling_tool_use_id',
   /** Machine kind relative to the current client interaction: local | ephemeral | computer. */
   FACTORY_MACHINE_TYPE = 'factory.machine.type',
-  /** Computer provider (byom | e2b) when the client-relative machine.type = computer. */
+  /**
+   * @deprecated Use FACTORY_COMPUTER_PROVIDER. Still dual-written because
+   * CLI and desktop builds released before the canonical key (SBX-2063) send
+   * only this key; queries must coalesce both. Remove once the first CLI and
+   * desktop release that writes FACTORY_COMPUTER_PROVIDER is the minimum
+   * supported version.
+   */
   FACTORY_MACHINE_PROVIDER = 'factory.machine.provider',
   /** Client→daemon transport: ws_localhost | ws_direct | ws_relay. */
   FACTORY_DAEMON_TRANSPORT = 'factory.daemon.transport',
   /** True when client→daemon application traffic requires the pinned secure channel. */
   FACTORY_DAEMON_TRANSPORT_SECURE = 'factory.daemon.transport_secure',
+  /** How `daemon.load_session` obtained a worker: `reused` | `started`. */
+  FACTORY_DAEMON_LOAD_SESSION_WORKER = 'factory.daemon.load_session.worker',
+  /** Closed DaemonRpcPhase value on a DAEMON_RPC_PHASE span. */
+  FACTORY_DAEMON_RPC_PHASE = 'factory.daemon.rpc.phase',
   /** Session classification: user | subagent | mission_worker | delegation | automation. */
   FACTORY_SESSION_KIND = 'factory.session.kind',
   /** Missions 2.0: the orchestrator's session id, shared by every session of the mission. */
@@ -517,6 +762,11 @@ export enum SpanAttribute {
   FACTORY_CLIENT_APP = 'factory.client.app',
   /** True when the client-side RPC timeout fired. Excludes from transit percentiles. */
   FACTORY_RPC_TIMED_OUT = 'factory.rpc.timed_out',
+  /**
+   * UTF-8 size of the response frame text the client transport decoded (after
+   * secure-channel decryption). Absent for in-process transports.
+   */
+  FACTORY_RPC_RESPONSE_BYTES = 'factory.rpc.response_bytes',
   /** Bounded outcome of secure-channel negotiation. */
   FACTORY_SECURE_CHANNEL_OUTCOME = 'factory.secure_channel.outcome',
   /** Bounded failure classification for secure-channel negotiation. */
@@ -529,6 +779,11 @@ export enum SpanAttribute {
   FACTORY_RELAY_CLIENT_ID = 'factory.relay.client_id',
   /** Relay computer identifier for forwarded traffic. */
   FACTORY_RELAY_COMPUTER_ID = 'factory.relay.computer_id',
+  /**
+   * Hold (ms) a client asked the relay to keep its authentication waiting for
+   * the daemon, on a dial made while the Computer wakes. Absent otherwise.
+   */
+  FACTORY_RELAY_AUTH_AWAIT_COMPUTER_MS = 'factory.relay.auth.await_computer_ms',
   /**
    * Acting principal's ID: a human user ID or a service account ID, paired
    * with `factory.principal.kind`. The authenticated caller for a request, or
@@ -571,7 +826,16 @@ export enum SpanAttribute {
   FACTORY_COMPUTER_PAUSED_DURATION_MS = 'factory.computer.paused_duration_ms',
   /** Snapshot kind the resume is restoring (full_memory | filesystem_only), when known. Absent when the pause kind was never persisted. */
   FACTORY_COMPUTER_SNAPSHOT_KIND = 'factory.computer.snapshot_kind',
-  /** Computer provider type (byom | e2b). */
+  /**
+   * Canonical computer provider: e2b | byom | opencompute | opencompute-beta.
+   *
+   * Computer identity convention, set once at each root scope and inherited
+   * by child spans: FACTORY_COMPUTER_ID, FACTORY_ORG_ID (a verified
+   * request-store org wins), FACTORY_COMPUTER_PROVIDER, and
+   * FACTORY_COMPUTE_DEPLOYMENT_ID for OpenCompute only (absent for E2B and
+   * BYOM, never a synthetic value). Metric and log labels: computerId,
+   * orgId, providerType, deploymentId.
+   */
   FACTORY_COMPUTER_PROVIDER = 'factory.computer.provider',
   /**
    * Computer owner: a human user ID or service account ID. Distinct from
@@ -590,6 +854,10 @@ export enum SpanAttribute {
   FACTORY_COMPUTER_CONNECT_FAILURE_REASON = 'factory.computer.connect.failure_reason',
   /** Cold vs warm start for a computer-connect episode (cold = resume/restart required). */
   FACTORY_COMPUTER_CONNECT_START_TYPE = 'factory.computer.connect.start_type',
+  /** High-cardinality ID shared by every dial in one user-visible connect intent. */
+  FACTORY_COMPUTER_CONNECT_INTENT_ID = 'factory.computer.connect.intent_id',
+  /** Dials before this one in the same connect intent. */
+  FACTORY_COMPUTER_CONNECT_RETRY_COUNT = 'factory.computer.connect.retry_count',
   /** ProvisioningStepId for a COMPUTER_PROVISION_STEP span. */
   FACTORY_PROVISION_STEP = 'factory.provision.step',
   /** Low-cardinality phase for a COMPUTER_PROVISION_OPERATION span. */
@@ -650,6 +918,64 @@ export enum SpanAttribute {
   FACTORY_PULL_REQUEST_ACCESS_ALLOWED = 'factory.pull_request.access.allowed',
   /** Whether a pull-request access check reused a recent or in-flight decision. */
   FACTORY_PULL_REQUEST_ACCESS_CACHED = 'factory.pull_request.access.cached',
+  /** What a pull-request access check required: `view` or `member`. */
+  FACTORY_PULL_REQUEST_ACCESS_NEED = 'factory.pull_request.access.need',
+  /** How far the principal's access reached: `none`, `public_read` or `member`. */
+  FACTORY_PULL_REQUEST_ACCESS_LEVEL = 'factory.pull_request.access.level',
+  /** What established the access, when it reached past `none`. */
+  FACTORY_PULL_REQUEST_ACCESS_PROOF = 'factory.pull_request.access.proof',
+  /** Why the principal had no access. */
+  FACTORY_PULL_REQUEST_ACCESS_DENIAL_REASON = 'factory.pull_request.access.denial_reason',
+  /** The access the principal's own read of the pull request proves without listing their repositories. */
+  FACTORY_PULL_REQUEST_ACCESS_OWN_READ_LEVEL = 'factory.pull_request.access.own_read_level',
+  /** Repository visibility the provider reported: `public`, `internal` or `private`. */
+  FACTORY_SCM_REPOSITORY_VISIBILITY = 'factory.scm.repository.visibility',
+  /** The reading credential's own permission on the repository, as the provider reported it. */
+  FACTORY_SCM_REPOSITORY_PERMISSION = 'factory.scm.repository.permission',
+  /** Repositories behind the rows a pull-request list access filter decided. */
+  FACTORY_PULL_REQUEST_ACCESS_REPOSITORY_COUNT = 'factory.pull_request.access.repository_count',
+  /** Of those repositories, how many the filter listed the member's repositories to decide. */
+  FACTORY_PULL_REQUEST_ACCESS_LISTED_COUNT = 'factory.pull_request.access.listed_count',
+  /**
+   * What the identity cache held when the request asked: `hit` (a settled
+   * identity) or `inflight` (a pending load). `miss` when the request ran a
+   * load itself, whichever it found first.
+   */
+  FACTORY_ROUTE_IDENTITY_CACHE = 'factory.route_identity.cache',
+  /** Credential a request presented (`AuthType`): `api_key` or `access_token`. */
+  FACTORY_AUTH_TYPE = 'factory.auth.type',
+  /**
+   * How a Factory API key verification checked the secret: `cached` (reused a
+   * recent comparison) or `computed` (derived the hash). Stamped on the span
+   * active at the comparison: for a route identity resolution, the one whose
+   * load verified the key. Absent when the resolution joined or reused
+   * another request's load.
+   */
+  FACTORY_AUTH_PROOF = 'factory.auth.proof',
+  /**
+   * How a policy check's Prem managed-settings read was served: `hit`
+   * (reused), `inflight` (joined a pending read) or `miss` (read). Stamped on
+   * the span active while the read runs.
+   */
+  FACTORY_MANAGED_SETTINGS_CACHE = 'factory.managed_settings.cache',
+  /** Phase of a ROUTE_CONTEXT_PHASE span. */
+  FACTORY_ROUTE_CONTEXT_PHASE = 'factory.route_context.phase',
+  /** Phase of a COMPUTER_LIST_PHASE span. */
+  FACTORY_COMPUTER_LIST_PHASE = 'factory.computer.list.phase',
+  /** Phase of a COMPUTER_READ_PHASE span. */
+  FACTORY_COMPUTER_READ_PHASE = 'factory.computer.read.phase',
+  /** Whether a computer list asked for unlisted computers too. */
+  FACTORY_COMPUTER_LIST_INCLUDE_UNLISTED = 'factory.computer.list.include_unlisted',
+  /** Computer documents a list query read, deleted ones included. */
+  FACTORY_COMPUTER_LIST_SCANNED = 'factory.computer.list.scanned',
+  /** Of those, how many matched the list. */
+  FACTORY_COMPUTER_LIST_MATCHED = 'factory.computer.list.matched',
+  /** Computers a list returned. */
+  FACTORY_COMPUTER_LIST_RETURNED = 'factory.computer.list.returned',
+  /** Of those, how many are unlisted. */
+  FACTORY_COMPUTER_LIST_UNLISTED = 'factory.computer.list.unlisted',
+  /** Bytes in a computer list response body. */
+  FACTORY_COMPUTER_LIST_BYTES = 'factory.computer.list.bytes',
   /** Bounded phase within a managed LLM proxy request. */
   FACTORY_LLM_PROXY_PHASE = 'factory.llm_proxy.phase',
   /** Hosted provider selected for a managed LLM proxy attempt. */
@@ -670,6 +996,10 @@ export enum SpanAttribute {
   FACTORY_CLI_SHUTDOWN_HOOK_NAME = 'factory.cli.shutdown.hook_name',
   FACTORY_CLI_SHUTDOWN_HOOK_INDEX = 'factory.cli.shutdown.hook_index',
   FACTORY_CLI_SHUTDOWN_HOOK_PRIORITY = 'factory.cli.shutdown.hook_priority',
+  /** Closed CLI `PreTurnStep` value on a CLI_PRE_TURN_WAIT span. */
+  FACTORY_CLI_PRE_TURN_STEP = 'factory.cli.pre_turn.step',
+  /** Closed SessionLoadPhase value on a CLI_SESSION_LOAD_PHASE span. */
+  FACTORY_CLI_SESSION_LOAD_PHASE = 'factory.cli.session_load.phase',
 
   // CLI startup attributes (factory.cli.* namespace)
   /** Closed-set startup phase identifier on CLI_STARTUP_PHASE spans. */
@@ -728,14 +1058,22 @@ export enum SpanAttribute {
   /** Whether the DECRQSS startup probe forced 24-bit color: forced | not-forced. */
   FACTORY_STARTUP_TRUECOLOR = 'factory.startup.truecolor',
   FACTORY_RUNTIME_SETTINGS_ORIGIN = 'factory.settings.runtime_origin',
-  /** Bytes the `update_download` phase staged. */
+  /** Bytes the `update_download` phase transferred in this attempt (excludes resumed bytes). */
   FACTORY_UPDATE_BYTES = 'factory.update.bytes',
   /** Time from the `update_download` request to its response headers, in ms. */
   FACTORY_UPDATE_TTFB_MS = 'factory.update.ttfb_ms',
-  /** How `update_swap` put the new binary in place: rename | copy | pending_marker. */
-  FACTORY_UPDATE_SWAP_METHOD = 'factory.update.swap_method',
   /** What `update_preserve` did with the running binary: preserved | skipped | failed. */
   FACTORY_UPDATE_PRESERVE_RESULT = 'factory.update.preserve_result',
+  /** Artifact the `update_download` phase fetched: delta | full | raw. */
+  FACTORY_UPDATE_ARTIFACT_KIND = 'factory.update.artifact_kind',
+  /** Bytes of an existing `.part` file the `update_download` phase resumed from instead of refetching. */
+  FACTORY_UPDATE_RESUMED_BYTES = 'factory.update.resumed_bytes',
+  /** Peak resident set size of the updating process while `update_install` ran, in bytes. */
+  FACTORY_UPDATE_MAX_RSS_BYTES = 'factory.update.max_rss_bytes',
+  /** Resident set size of the updating process when `update_install` starts, in bytes. */
+  FACTORY_UPDATE_START_RSS_BYTES = 'factory.update.start_rss_bytes',
+  /** Longest event-loop stall observed while `update_install` ran, in milliseconds. */
+  FACTORY_UPDATE_EVENT_LOOP_MAX_STALL_MS = 'factory.update.event_loop_max_stall_ms',
   /** Whether the parent logically awaited the operation: joined | detached. */
   FACTORY_EXECUTION_JOIN = 'factory.execution.join',
   /** Where the operation executed: main_thread | child_process | network. */
@@ -767,8 +1105,14 @@ export enum SpanAttribute {
   // Task outcomes always sum to SCANNED.
   /** False when the run only listed due tasks without claiming them. */
   SANDBOX_ENVIRONMENT_REFRESH_LIVE_RUN = 'factory.sandbox_environment.refresh.live_run',
+  /** True when a launch wrote the refresh task's `lastActiveAt`; false when throttled or the task is missing. */
+  SANDBOX_ENVIRONMENT_ACTIVITY_RECORDED = 'factory.sandbox_environment.activity.recorded',
+  /** True when a launch pulled an inactive environment's next refresh forward to now. */
+  SANDBOX_ENVIRONMENT_ACTIVITY_WOKE = 'factory.sandbox_environment.activity.woke',
   /** Maximum number of due tasks the run listed. */
   SANDBOX_ENVIRONMENT_REFRESH_LIMIT = 'factory.sandbox_environment.refresh.limit',
+  /** Maximum number of due tasks the run processed at once. */
+  SANDBOX_ENVIRONMENT_REFRESH_CONCURRENCY = 'factory.sandbox_environment.refresh.concurrency',
   /** Due tasks listed by the run. */
   SANDBOX_ENVIRONMENT_REFRESH_SCANNED = 'factory.sandbox_environment.refresh.scanned',
   /** Tasks whose next refresh was scheduled or whose environment was gone. */
@@ -781,6 +1125,8 @@ export enum SpanAttribute {
   SANDBOX_ENVIRONMENT_REFRESH_DEFERRED = 'factory.sandbox_environment.refresh.deferred',
   /** Tasks that started a build workflow. */
   SANDBOX_ENVIRONMENT_REFRESH_DISPATCHED = 'factory.sandbox_environment.refresh.dispatched',
+  /** Tasks that verified active inputs unchanged and skipped building. */
+  SANDBOX_ENVIRONMENT_REFRESH_UNCHANGED = 'factory.sandbox_environment.refresh.unchanged',
   /** Tasks that threw. */
   SANDBOX_ENVIRONMENT_REFRESH_FAILED = 'factory.sandbox_environment.refresh.failed',
   /** Tasks not processed because of a dry run or the run deadline. */
@@ -793,6 +1139,22 @@ export enum SpanAttribute {
   SANDBOX_ENVIRONMENT_REFRESH_DEADLINE_HIT = 'factory.sandbox_environment.refresh.deadline_hit',
   /** Wall-clock duration of the run, in ms. */
   SANDBOX_ENVIRONMENT_REFRESH_DURATION_MS = 'factory.sandbox_environment.refresh.duration_ms',
+  // Post-pass gauge snapshot. Counts are the progress seen when the run
+  // stopped waiting, so they are partial unless the outcome is success.
+  /** Snapshot result: success | failed | timeout | not-attempted. */
+  SANDBOX_ENVIRONMENT_REFRESH_SNAPSHOT_OUTCOME = 'factory.sandbox_environment.refresh.snapshot.outcome',
+  /** Bounded cause of a failed snapshot: task-read-limit | other. */
+  SANDBOX_ENVIRONMENT_REFRESH_SNAPSHOT_FAILURE_REASON = 'factory.sandbox_environment.refresh.snapshot.failure_reason',
+  /** Wall-clock duration of the snapshot attempt, in ms. */
+  SANDBOX_ENVIRONMENT_REFRESH_SNAPSHOT_DURATION_MS = 'factory.sandbox_environment.refresh.snapshot.duration_ms',
+  /** Refresh task documents the snapshot listed, including malformed ones. */
+  SANDBOX_ENVIRONMENT_REFRESH_SNAPSHOT_TASKS_LISTED = 'factory.sandbox_environment.refresh.snapshot.tasks_listed',
+  /** Environments the snapshot read and counted in its gauges. */
+  SANDBOX_ENVIRONMENT_REFRESH_SNAPSHOT_TEMPLATES = 'factory.sandbox_environment.refresh.snapshot.templates',
+  /** Environments whose reads failed and were left out of the gauges. */
+  SANDBOX_ENVIRONMENT_REFRESH_SNAPSHOT_SKIPPED = 'factory.sandbox_environment.refresh.snapshot.skipped',
+  /** Organizations with at least one environment in the gauges. */
+  SANDBOX_ENVIRONMENT_REFRESH_SNAPSHOT_ORGANIZATIONS = 'factory.sandbox_environment.refresh.snapshot.organizations',
 
   // Sandbox environment builds (factory.sandbox_environment.*). Ids and
   // bounded enums only; never provider messages or build logs.
@@ -847,7 +1209,7 @@ export enum SpanAttribute {
 /**
  * Value space for the `factory.client.surface` resource attribute.
  * Identifies the process surface emitting the span. Human-facing surfaces
- * (web, desktop, cli_*) indicate direct user interaction; backend, daemon,
+ * (web, desktop, ios, cli_*) indicate direct user interaction; backend, daemon,
  * and relay are non-user processes that participate in the same trace.
  */
 export enum ClientUiSurface {
@@ -861,6 +1223,7 @@ export enum ClientUiSurface {
   Relay = 'relay',
   ComputeGateway = 'compute_gateway',
   Backend = 'backend',
+  Ios = 'ios',
 }
 
 /**
@@ -885,6 +1248,8 @@ export enum SessionKind {
 /** Terminal state of one recorded startup operation. */
 export enum StartupOperationOutcome {
   Success = 'success',
+  /** Processing completed, but expected refusals left some work unapplied. */
+  Blocked = 'blocked',
   Skipped = 'skipped',
   Error = 'error',
   Timeout = 'timeout',
@@ -903,4 +1268,12 @@ export enum StartupExecutionDomain {
   MainThread = 'main_thread',
   ChildProcess = 'child_process',
   Network = 'network',
+}
+
+/** How a `daemon.load_session` request obtained its agent worker. */
+export enum DaemonLoadSessionWorker {
+  /** Reused an already-connected worker registered for the session. */
+  Reused = 'reused',
+  /** Created and started a new worker host (subprocess or in-process). */
+  Started = 'started',
 }

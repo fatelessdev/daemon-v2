@@ -64,6 +64,8 @@ export enum PullRequestDiffUnavailableReason {
  */
 export enum PullRequestValidationUnavailableReason {
   NoPullRequest = 'no_pull_request',
+  /** The requesting user has no active personal provider connection. */
+  NotConnected = 'not_connected',
   ProviderNotConfigured = 'provider_not_configured',
   UnsupportedProvider = 'unsupported_provider',
   ProviderError = 'provider_error',
@@ -138,6 +140,125 @@ export enum PullRequestSearchStatus {
   All = 'all',
 }
 
+/** The review state a Code Review search narrows to, named as GitHub's `review:` qualifier names it. */
+export enum PullRequestSearchReviewState {
+  /** No review submitted yet. */
+  None = 'none',
+  /** The base branch requires a review the pull request does not have yet. */
+  Required = 'required',
+  Approved = 'approved',
+  ChangesRequested = 'changes_requested',
+}
+
+/** The head commit's check rollup a Code Review search narrows to. */
+export enum PullRequestSearchChecksState {
+  Passing = 'passing',
+  Failing = 'failing',
+  Pending = 'pending',
+}
+
+/** What a Code Review search finds pull requests without, as GitHub's `no:` names it. */
+export enum PullRequestSearchMissingField {
+  Label = 'label',
+  Assignee = 'assignee',
+  Milestone = 'milestone',
+}
+
+/**
+ * A pull request state a Code Review search narrows to, named and matched
+ * as GitHub's `is:` qualifier names and matches it. States of one kind,
+ * open or closed, merged or unmerged, and draft or ready, replace each
+ * other, so the last one named wins; states of different kinds must all
+ * match.
+ */
+export enum PullRequestSearchState {
+  Open = 'open',
+  /** Closed, merged pull requests included. */
+  Closed = 'closed',
+  Merged = 'merged',
+  /** Open, or closed without being merged. */
+  Unmerged = 'unmerged',
+  /** A draft, open or closed. */
+  Draft = 'draft',
+  /** Not a draft, open or closed, as GitHub's `draft:false` names it. */
+  Ready = 'ready',
+}
+
+/**
+ * Search filters a code host reads beyond text, status, and one author,
+ * reviewer, assignee, label, and repository. A server that predates one
+ * ignores or refuses it, so a client sends one only when the host lists it
+ * in `searchQualifiers`. A host that lists a filter newer than those reads
+ * every value given of it.
+ */
+export enum PullRequestSearchQualifier {
+  /** `state` in place of `status`. */
+  States = 'states',
+  /** More than one author, any of whom may match. */
+  Authors = 'authors',
+  /** More than one requested reviewer, any of whom may match. */
+  Reviewers = 'reviewers',
+  /** More than one assignee, any of whom may match. */
+  Assignees = 'assignees',
+  /** More than one label, all of which must match. */
+  Labels = 'labels',
+  /** More than one repository, any of which may match. */
+  Repositories = 'repositories',
+  ExcludedLabels = 'excluded_labels',
+  ExcludedAuthors = 'excluded_authors',
+  /**
+   * Reviewers requested directly, not only through a team, any of whom may
+   * match.
+   */
+  DirectReviewers = 'direct_reviewers',
+  /** Reviewers a pull request must not request directly. */
+  ExcludedDirectReviewers = 'excluded_direct_reviewers',
+  Review = 'review',
+  Checks = 'checks',
+  Base = 'base',
+  Head = 'head',
+  Updated = 'updated',
+  Created = 'created',
+  /**
+   * `@me` for the requesting user in place of an author, reviewer, or
+   * assignee login, excluded ones included.
+   */
+  ViewerLogin = 'viewer_login',
+  /** Teams whose review is requested. */
+  TeamReviewers = 'team_reviewers',
+  ExcludedTeamReviewers = 'excluded_team_reviewers',
+  /** Users who reviewed the pull request. */
+  ReviewedBy = 'reviewed_by',
+  ExcludedReviewedBy = 'excluded_reviewed_by',
+  ExcludedAssignees = 'excluded_assignees',
+  /** Users the pull request involves: author, assignee, mention, or comment. */
+  Involves = 'involves',
+  ExcludedInvolves = 'excluded_involves',
+  Mentions = 'mentions',
+  ExcludedMentions = 'excluded_mentions',
+  Commenters = 'commenters',
+  ExcludedCommenters = 'excluded_commenters',
+  Milestones = 'milestones',
+  ExcludedMilestones = 'excluded_milestones',
+  /** `missing`: no label, assignee, or milestone. */
+  Missing = 'missing',
+  Closed = 'closed',
+  Merged = 'merged',
+  ExcludedRepositories = 'excluded_repositories',
+  /** `state` naming `ready`, for pull requests that are not drafts. */
+  Ready = 'ready',
+  /**
+   * Dates with a time of day, and `*` for one open end of a range, in the
+   * date filters.
+   */
+  ExtendedDates = 'extended_dates',
+  /**
+   * `sort` naming any `PullRequestListSort`, not only `updated` and
+   * `relevance`.
+   */
+  Sort = 'sort',
+}
+
 /**
  * Named sets of pull request fields that a read returns together. Each set
  * costs the provider about the same to read, so a caller asks only for the
@@ -152,6 +273,8 @@ export enum PullRequestFieldGroup {
   Stats = 'stats',
   /** The head commit's check rollup and the review decision. */
   Status = 'status',
+  /** The provider's labels on it, by name. */
+  Labels = 'labels',
   /** The description and the images it embeds. */
   Description = 'description',
   /**
@@ -166,6 +289,13 @@ export enum PullRequestFieldGroup {
    * counts move as each one does.
    */
   Checks = 'checks',
+  /**
+   * How many of the head commit's checks the base branch requires have
+   * failed or are still running. The provider decides for each check
+   * whether it is required, which costs more than the rest of a list
+   * row's read, so a surface reads it only where the checks fail or run.
+   */
+  RequiredChecks = 'requiredChecks',
   /**
    * The provider stack the pull request belongs to, if any, and where it
    * sits in it.
@@ -192,14 +322,38 @@ export enum PullRequestReadKind {
   Checks = 'checks',
   Participants = 'participants',
   ViewerActions = 'viewer-actions',
+  Timeline = 'timeline',
+  AutomationState = 'automation-state',
+  Commits = 'commits',
 }
 
-/** The order of a pull request list. */
+/**
+ * The order of a pull request list. A server reads an order after
+ * `relevance` only once the host lists `PullRequestSearchQualifier.Sort`.
+ */
 export enum PullRequestListSort {
   /** Most recently updated first. */
   Updated = 'updated',
   /** The provider's best match first. */
   Relevance = 'relevance',
+  /** Least recently updated first. */
+  UpdatedAsc = 'updated-asc',
+  /** Newest first. */
+  Created = 'created',
+  /** Oldest first. */
+  CreatedAsc = 'created-asc',
+  /** Most comments first. */
+  Comments = 'comments',
+  /** Fewest comments first. */
+  CommentsAsc = 'comments-asc',
+  /** Most reactions first. */
+  Reactions = 'reactions',
+  /** Fewest reactions first. */
+  ReactionsAsc = 'reactions-asc',
+  /** Most comments and reactions together first. */
+  Interactions = 'interactions',
+  /** Fewest comments and reactions together first. */
+  InteractionsAsc = 'interactions-asc',
 }
 
 /** Detailed CI lifecycle/result. Unlike the legacy status, running is not pending. */
@@ -267,19 +421,93 @@ export enum PullRequestInternalChangeCategory {
   Performance = 'performance',
 }
 
-/** Role of one node in a walkthrough architecture diagram. */
+/**
+ * Role of one node in a walkthrough architecture diagram. Readers show a kind
+ * they do not know as `module`.
+ */
 export enum PullRequestArchitectureNodeKind {
+  /** An HTTP or RPC endpoint, or a family of them. */
   Route = 'route',
   Page = 'page',
   Component = 'component',
   Hook = 'hook',
+  /**
+   * In-memory state in any process, such as atoms, caches, registries, or a
+   * state container.
+   */
   Store = 'store',
+  /**
+   * Domain logic no narrower kind describes, such as rules, calculations,
+   * selection, and conversions.
+   */
   Service = 'service',
+  /** Code whose main job is calling another process, system, or OS API. */
+  Client = 'client',
+  /**
+   * Code that answers yes or no, such as a permission, admission,
+   * eligibility, or validation check.
+   */
+  Policy = 'policy',
+  /**
+   * Code that reads or writes one domain's stored data. The data itself is a
+   * `datastore`.
+   */
+  DataAccess = 'data_access',
+  /**
+   * Code that runs steps in order over time, such as startup, sync, retry, or
+   * cleanup.
+   */
+  Coordinator = 'coordinator',
+  /** Code no other kind describes, such as helpers. */
   Module = 'module',
   Schema = 'schema',
   Job = 'job',
   Cli = 'cli',
+  /** A system outside the repository; in-repo code is never external. */
   External = 'external',
+  /** Persisted data: a database table, collection, bucket, or index. */
+  Datastore = 'datastore',
+  Migration = 'migration',
+  /** An event, queue topic, webhook payload, or protocol message. */
+  Message = 'message',
+  /** A feature flag, setting, or environment variable. */
+  Config = 'config',
+  /** A CI workflow or pipeline. */
+  Workflow = 'workflow',
+  /** Deploy or infrastructure configuration, such as Terraform or Kubernetes. */
+  Infra = 'infra',
+  /** Code every request passes through, such as auth or rate limiting. */
+  Middleware = 'middleware',
+  /** An LLM prompt, skill, or instruction text. */
+  Prompt = 'prompt',
+  /** A tool an agent or model calls. */
+  Tool = 'tool',
+  /** A whole workspace package or library. */
+  Package = 'package',
+}
+
+/**
+ * How an architecture edge's `from` node acts on its `to` node, read as
+ * "from <kind> to". Readers drop a kind they do not know.
+ */
+export enum PullRequestArchitectureEdgeKind {
+  /** Calls a function, method, or endpoint, or imports and uses it. */
+  Calls = 'calls',
+  Renders = 'renders',
+  /** Reads stored data or state. */
+  Reads = 'reads',
+  /** Writes stored data or state. */
+  Writes = 'writes',
+  /** Sends an event or message. */
+  Publishes = 'publishes',
+  /** Starts or schedules work, as a message starts its handler. */
+  Triggers = 'triggers',
+  /** Implements an interface, schema, or contract. */
+  Implements = 'implements',
+  /** Gates or configures the target, as a flag or setting does. */
+  Configures = 'configures',
+  /** Builds, deploys, or provisions the target. */
+  Deploys = 'deploys',
 }
 
 /**
@@ -305,12 +533,10 @@ export enum PullRequestLayerValidationStatus {
 
 /**
  * Outcome `droid pull-request` records in `FACTORY_PULL_REQUEST_MANIFEST_RESULT_FILE`
- * for a CI step to check: the session submitted a manifest, or found the lease
- * held by another generation.
+ * for a CI step to check: the session submitted a manifest.
  */
 export enum PullRequestLayerManifestRunOutcome {
   Submitted = 'submitted',
-  LeaseUnavailable = 'lease-unavailable',
 }
 
 /**
@@ -429,6 +655,32 @@ export enum PullRequestReviewerState {
 }
 
 /**
+ * What one pull-request timeline event records. Clients skip a kind they do
+ * not know, so a kind added later never breaks an older client.
+ */
+export enum PullRequestTimelineEventKind {
+  /** A commit was added; its actor is the commit's author. */
+  Committed = 'committed',
+  ForcePushed = 'force_pushed',
+  ReviewRequested = 'review_requested',
+  /** A review was submitted, with its verdict. */
+  Reviewed = 'reviewed',
+  /** A review's verdict was dismissed; its actor is who dismissed it. */
+  ReviewDismissed = 'review_dismissed',
+  Labeled = 'labeled',
+  Unlabeled = 'unlabeled',
+  Renamed = 'renamed',
+  ReadyForReview = 'ready_for_review',
+  ConvertedToDraft = 'converted_to_draft',
+  /** Another issue or pull request mentioned this one. */
+  CrossReferenced = 'cross_referenced',
+  Deployed = 'deployed',
+  Merged = 'merged',
+  Closed = 'closed',
+  Reopened = 'reopened',
+}
+
+/**
  * Whether the head merges into the base without textual conflicts. The
  * provider computes this in the background, so a fresh head reads `unknown`
  * until it finishes.
@@ -486,6 +738,24 @@ export enum PullRequestParticipantKind {
   Reviewer = 'reviewer',
   Assignee = 'assignee',
   Label = 'label',
+}
+
+/**
+ * What `GET /api/v1/pull-requests/repository-options` lists besides a
+ * repository's people and labels, offered as Code Review search values. A
+ * server that predates one refuses it, so a client asks for one only when
+ * the host lists it in `repositoryOptionKinds`.
+ */
+export enum PullRequestRepositoryOptionKind {
+  /** Branch names, for `base:` and `head:`. */
+  Branch = 'branch',
+  /**
+   * Teams of the organization that owns the repository, for
+   * `team-review-requested:`.
+   */
+  Team = 'team',
+  /** Open milestone titles, for `milestone:`. */
+  Milestone = 'milestone',
 }
 
 /**

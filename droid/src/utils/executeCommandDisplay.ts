@@ -1,13 +1,15 @@
+import { TOOL_LLM_ID_EXECUTE } from '@factory/droid-sdk-core/protocol/tools';
+
+import { getSubmittedExecuteCommand } from '@/utils/command-utils';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
 export function getSanitizedExecuteCommand(
   input: Record<string, unknown>
 ): string | null {
-  if (typeof input.command !== 'string' || input.command.length === 0) {
-    return null;
-  }
-
-  return sanitizeTerminalDisplayText(input.command, { stripSgr: true });
+  const command = getSubmittedExecuteCommand(TOOL_LLM_ID_EXECUTE, input);
+  return command
+    ? sanitizeTerminalDisplayText(command, { stripSgr: true })
+    : null;
 }
 
 export function formatExecuteCommand(command: string): string {

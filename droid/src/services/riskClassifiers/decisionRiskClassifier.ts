@@ -583,7 +583,12 @@ export async function classifyWithDecisionModel(
         state,
         questions: EXECUTE_RISK_QUESTIONS,
       },
-      { sessionId: request.sessionId, toolCallId: request.toolCallId, signal }
+      {
+        sessionId: request.sessionId,
+        toolCallId: request.toolCallId,
+        signal,
+        usageTurnAttributionHeaders: request.usageTurnAttributionHeaders,
+      }
     );
     const answer = readExecuteRiskAnswer(response);
     if (!answer) {

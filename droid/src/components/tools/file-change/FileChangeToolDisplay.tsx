@@ -10,10 +10,17 @@ import { COLORS } from '@/components/chat/themedColors';
 import { wrapStyledTextToPhysicalRows } from '@/components/chat/wrapText';
 import { HorizontalLine } from '@/components/common/HorizontalLine';
 import { DiffRenderer } from '@/components/DiffRenderer';
+import { OverflowHintText } from '@/components/OverflowHintText';
 import { SyntaxHighlighter } from '@/components/SyntaxHighlighter';
+import { describeToolHeaderActivity } from '@/components/toolHeaderState';
 import type { FileChangePresentation } from '@/components/tools/file-change/types';
-import { getFileChangeLabel } from '@/components/tools/file-change/utils';
 import {
+  getFileChangeDiffStats,
+  getFileChangeLabel,
+} from '@/components/tools/file-change/utils';
+import { renderToolPlainText } from '@/components/tools/implementations/DefaultTool';
+import {
+  getToolDisplayResultWidth,
   ToolDisplayGroup,
   ToolDisplayShell,
 } from '@/components/tools/ToolDisplayShell';
@@ -33,15 +40,16 @@ import type { ReactNode } from 'react';
 
 interface FileChangeToolDisplayProps {
   changes: FileChangePresentation[];
-  toolName: string;
   status: ToolCallStatus;
   result?: string;
   executionPhase?: ToolExecutionLifecyclePhase;
-  contentWidth?: number;
+  contentWidth: number;
   isDetailedView?: boolean;
   isApprovalPreview?: boolean;
   isAwaitingPermission?: boolean;
   hideHeader?: boolean;
+  /** Under `hideHeader`, still names each file. */
+  showHeaderInput?: boolean;
   renderRegion?: 'static' | 'dynamic';
   associatedHooks?: AssociatedHooksByPlacement;
 }
@@ -120,13 +128,12 @@ function getStatusText(
 
 function FileChangeResult({
   change,
-  toolName,
-  contentWidth = 80,
+  contentWidth,
   isDetailedView = false,
   isApprovalPreview = false,
 }: Pick<
   FileChangeToolDisplayProps,
-  'toolName' | 'contentWidth' | 'isDetailedView' | 'isApprovalPreview'
+  'contentWidth' | 'isDetailedView' | 'isApprovalPreview'
 > & {
   change: FileChangePresentation;
 }) {
@@ -134,34 +141,25 @@ function FileChangeResult({
   const filePath = change.moveTo ?? change.filePath;
   const language = useLanguageFromFilePath(filePath);
   if (change.outcome === 'failed') {
-    return (
-      <Text color={COLORS.text.muted}>
-        {`↳ ${getToolErrorMessage(toolName, change.error ?? '')}`}
-      </Text>
-    );
+    return renderToolPlainText({
+      text: getToolErrorMessage(change.error ?? ''),
+      mode: isDetailedView ? 'detailed' : 'preview',
+      contentWidth,
+    });
   }
   if (change.outcome === 'pending' && !isApprovalPreview) return null;
 
-  const maxWidth = Math.max(contentWidth - 2, 40);
   const status = getStatusText(change, isApprovalPreview);
   const content = change.operation === 'create' ? change.content : undefined;
   const contentLines = content ? fileLines(content) : undefined;
-  const summary = contentLines
-    ? formatDiffStats({ additions: contentLines.length, deletions: 0 })
-    : change.diffStats
-      ? formatDiffStats(change.diffStats)
-      : '';
-  // Inside the Ctrl+O view, the compact label's "press Ctrl+O to expand" hint
-  // would point at the view the user is already in.
-  const moreLinesKey = isDetailedView
-    ? 'common:toolDisplay.moreLinesNotShown'
-    : 'common:toolDisplay.moreLines';
+  const stats = getFileChangeDiffStats(change);
+  const summary = stats ? formatDiffStats(stats) : '';
 
   let preview: ReactNode;
   let hiddenLines = 0;
   if (content && contentLines) {
     const wrapWidth =
-      maxWidth - DETAILED_FRAME_CHROME_WIDTH - SYNTAX_GUTTER_WIDTH;
+      contentWidth - DETAILED_FRAME_CHROME_WIDTH - SYNTAX_GUTTER_WIDTH;
     const displayLines = isDetailedView
       ? contentLines
           .slice(
@@ -182,7 +180,7 @@ function FileChangeResult({
       />
     );
   } else if (change.diffLines?.length) {
-    const rendererWidth = isDetailedView ? maxWidth - 4 : maxWidth;
+    const rendererWidth = isDetailedView ? contentWidth - 4 : contentWidth;
     // The renderer's indent (split) or +/- prefix (unified) column.
     const wrapWidth = rendererWidth - 1;
     const rowsOf = (line: DiffLine) =>
@@ -220,14 +218,23 @@ function FileChangeResult({
       <>
         {preview}
         <Text color={COLORS.text.muted}>
-          {t(moreLinesKey, { count: hiddenLines })}
+          {/* Inside the Ctrl+O view, the compact label's "press Ctrl+O to
+              expand" hint would point at the view the user is already in. */}
+          {isDetailedView ? (
+            t('common:toolDisplay.moreLinesNotShown', { count: hiddenLines })
+          ) : (
+            <OverflowHintText
+              hintKey="common:toolDisplay.moreLines"
+              count={hiddenLines}
+            />
+          )}
         </Text>
       </>
     );
   }
 
   return (
-    <Box flexDirection="column">
+    <Box flexDirection="column" width={contentWidth} overflowX="hidden">
       <Text color={COLORS.text.muted}>
         {`↳ ${status} ${summary}`.trimEnd()}
       </Text>
@@ -241,15 +248,14 @@ function FileChangeResult({
             paddingRight={0}
             paddingY={0}
             marginY={1}
-            width={maxWidth}
           >
             {preview}
           </Box>
         ) : (
-          <Box flexDirection="column" width={maxWidth}>
-            <HorizontalLine width={maxWidth} />
+          <Box flexDirection="column">
+            <HorizontalLine width={contentWidth} />
             {preview}
-            <HorizontalLine width={maxWidth} />
+            <HorizontalLine width={contentWidth} />
           </Box>
         ))}
     </Box>
@@ -258,7 +264,6 @@ function FileChangeResult({
 
 export function FileChangeToolDisplay({
   changes,
-  toolName,
   status,
   result,
   executionPhase,
@@ -267,6 +272,7 @@ export function FileChangeToolDisplay({
   isApprovalPreview = false,
   isAwaitingPermission = false,
   hideHeader = false,
+  showHeaderInput,
   renderRegion,
   associatedHooks,
 }: FileChangeToolDisplayProps) {
@@ -290,20 +296,26 @@ export function FileChangeToolDisplay({
         return (
           <ToolDisplayShell
             key={index}
-            toolName={displayName}
-            headerLabel={label}
-            status={status}
-            result={change.error ?? result}
-            isError={change.outcome === 'failed'}
-            executionPhase={executionPhase}
-            isAwaitingPermission={isAwaitingPermission}
-            renderRegion={renderRegion}
+            presentation={{
+              toolName: displayName,
+              label,
+              ...describeToolHeaderActivity({
+                toolName: displayName,
+                status,
+                result: change.error ?? result,
+                isError: change.outcome === 'failed',
+                executionPhase,
+                isAwaitingPermission,
+                renderRegion,
+              }),
+            }}
             hideHeader={hideHeader}
+            showHeaderInput={showHeaderInput}
             contentWidth={contentWidth}
             preview={
               change.outcome === 'pending' &&
               change.replaceAll && (
-                <Text color={COLORS.warning} dimColor>
+                <Text color={COLORS.warning}>
                   {getI18n().t('common:toolDisplay.edit.replaceAll')}
                 </Text>
               )
@@ -311,8 +323,7 @@ export function FileChangeToolDisplay({
           >
             <FileChangeResult
               change={change}
-              toolName={toolName}
-              contentWidth={contentWidth}
+              contentWidth={getToolDisplayResultWidth(contentWidth)}
               isDetailedView={isDetailedView}
               isApprovalPreview={isApprovalPreview}
             />

@@ -1,34 +1,116 @@
-import {
-  CACHE_CREATION_TOKENS_MULTIPLIER,
-  DEFAULT_CACHE_READ_TOKENS_MULTIPLIER,
-  ONE_HOUR_CACHE_CREATION_TOKENS_MULTIPLIER,
-  type TokenUsage,
-} from '@factory/common/usage';
 import { ModelID, ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 
 import {
   getEffectiveTokenMultiplier,
   getModel,
   getTokenMultiplier,
+  PromptCacheRetention,
 } from '../llm';
 import {
   getNonChatModelConfig,
   getProxyModelConfig,
   isNonChatModelId,
 } from '../models/registries';
+import {
+  PROVIDER_COST_CALCULATOR_VERSION,
+  PROVIDER_DECIMAL_SCALE,
+  PROVIDER_FSC_DECIMAL_PLACES,
+  PROVIDER_FSC_ROUNDING_DIVISOR,
+} from './constants';
+import {
+  calculateFactoryTokenUsageFromModel,
+  getOutputTokenMultiplierForModelConfig,
+} from './factory-credits';
+import {
+  ProviderPricingSnapshotSchema,
+  ProviderTokenUsageSchema,
+} from './schemas';
 
-import type { LLMModelConfig } from '../llm/types';
+import type { ResolvedProviderModelPricing } from '../llm/types';
+import type {
+  FactoryCreditCalculationParams,
+  GetOutputTokenMultiplierOptions,
+  ProviderCostCalculation,
+  ProviderTokenUsage,
+} from './types';
 import type { ProxyModelId } from '@factory/common/llm';
+import type { InferenceRegion } from '@factory/common/shared';
+import type { TokenUsage } from '@factory/common/usage';
 
-// Provider-level output token multipliers (fallback when model doesn't specify)
-const PROVIDER_OUTPUT_MULTIPLIER: Partial<Record<ModelProvider, number>> = {
-  [ModelProvider.ANTHROPIC]: 5.0,
-  [ModelProvider.OPENAI]: 8.0,
-  [ModelProvider.GOOGLE]: 6.0,
-  [ModelProvider.FACTORY]: 4.0,
-  [ModelProvider.XAI]: 5.0,
-};
-const DEFAULT_OUTPUT_MULTIPLIER = 4.0;
+export { calculateFactoryTokenUsageFromModel } from './factory-credits';
+
+/** Input has already passed the fixed-precision decimal schema. */
+function providerDecimalUnits(value: string): bigint {
+  const [whole = '0', fraction = ''] = value.split('.');
+  return (
+    BigInt(whole) * PROVIDER_DECIMAL_SCALE +
+    BigInt(fraction.padEnd(PROVIDER_FSC_DECIMAL_PLACES, '0'))
+  );
+}
+
+/**
+ * Rates one call from FSC-per-million-token prices, without legacy billing
+ * weights or rounding up to whole credits. No further USD conversion is applied.
+ * `pricingRegion` is the actual provider pricing geography, not the org's
+ * requested residency. Missing prices return undefined, never a zero estimate.
+ * Decimal arithmetic is exact until one half-up rounding to 12 FSC places per
+ * call. Rates and geography multipliers support up to 12 decimal places.
+ */
+export function calculateProviderCostFsc({
+  pricing,
+  pricingRegion,
+  usage,
+}: {
+  pricing: ResolvedProviderModelPricing;
+  pricingRegion: InferenceRegion;
+  usage: ProviderTokenUsage;
+}): ProviderCostCalculation | undefined {
+  const snapshot = ProviderPricingSnapshotSchema.parse(pricing);
+  const counts = ProviderTokenUsageSchema.parse(usage);
+  const cacheWrites = counts.cacheWriteInputTokens ?? {};
+  const promptTokens =
+    BigInt(counts.inputTokens) +
+    BigInt(counts.cacheReadInputTokens ?? 0) +
+    Object.values(cacheWrites).reduce(
+      (total, count) => total + BigInt(count),
+      BigInt(0)
+    );
+  const longContext = snapshot.longContext;
+  const rates =
+    longContext && promptTokens > BigInt(longContext.inputTokenThreshold)
+      ? longContext.rates
+      : snapshot.rates;
+  const multiplier = snapshot.regionalMultipliers[pricingRegion];
+  if (multiplier === undefined) return undefined;
+  let cost =
+    BigInt(counts.inputTokens) * providerDecimalUnits(rates.input) +
+    BigInt(counts.outputTokens) * providerDecimalUnits(rates.output);
+  if (counts.cacheReadInputTokens) {
+    if (rates.cacheRead === undefined) return undefined;
+    cost +=
+      BigInt(counts.cacheReadInputTokens) *
+      providerDecimalUnits(rates.cacheRead);
+  }
+  for (const retention of Object.values(PromptCacheRetention)) {
+    const count = cacheWrites[retention] ?? 0;
+    if (count === 0) continue;
+    const writeRate = rates.cacheWrite?.[retention];
+    if (writeRate === undefined) return undefined;
+    cost += BigInt(count) * providerDecimalUnits(writeRate);
+  }
+  const rounded =
+    (cost * providerDecimalUnits(multiplier) +
+      PROVIDER_FSC_ROUNDING_DIVISOR / BigInt(2)) /
+    PROVIDER_FSC_ROUNDING_DIVISOR;
+  return {
+    costFsc: `${rounded / PROVIDER_DECIMAL_SCALE}.${(
+      rounded % PROVIDER_DECIMAL_SCALE
+    )
+      .toString()
+      .padStart(PROVIDER_FSC_DECIMAL_PLACES, '0')}`,
+    calculatorVersion: PROVIDER_COST_CALCULATOR_VERSION,
+  };
+}
 
 export function formatTokenCount(value: number): string {
   const safeValue = Number.isFinite(value) ? value : 0;
@@ -43,23 +125,6 @@ export function formatTokenCount(value: number): string {
     return `${(safeValue / 1_000).toFixed(1)}K`;
   }
   return `${safeValue}`;
-}
-
-interface GetOutputTokenMultiplierOptions {
-  defaultOutputMultiplier?: number;
-}
-
-function getOutputTokenMultiplierForModelConfig(
-  modelConfig: Pick<LLMModelConfig, 'cost' | 'provider'>,
-  {
-    defaultOutputMultiplier = DEFAULT_OUTPUT_MULTIPLIER,
-  }: GetOutputTokenMultiplierOptions = {}
-): number {
-  return (
-    modelConfig.cost.outputTokenMultiplier ??
-    PROVIDER_OUTPUT_MULTIPLIER[modelConfig.provider] ??
-    defaultOutputMultiplier
-  );
 }
 
 export function getOutputTokenMultiplier(
@@ -81,55 +146,23 @@ export function getUsageTokenMultiplier(
     : getTokenMultiplier(model);
 }
 
-interface CalculateFactoryTokenUsageParams {
-  model: ProxyModelId;
-  inputTokens: number;
-  cacheCreationInputTokens?: number;
-  /**
-   * TTL breakdown of {@link cacheCreationInputTokens}. Anthropic reports
-   * `cache_creation_input_tokens` as the combined 5m + 1h total and only splits
-   * the two apart under `cache_creation`, so these are already counted in the
-   * aggregate rather than being additional tokens.
-   */
-  cacheCreationTtlBreakdown?: { oneHourInputTokens?: number };
-  cacheReadInputTokens?: number;
-  outputTokens?: number;
-}
+type CalculateFactoryTokenUsageParams = Omit<
+  FactoryCreditCalculationParams,
+  'modelConfig' | 'asOf'
+> & { model: ProxyModelId };
 
 export function calculateFactoryTokenUsage({
   model,
-  inputTokens,
-  cacheCreationInputTokens = 0,
-  cacheCreationTtlBreakdown,
-  cacheReadInputTokens = 0,
-  outputTokens = 0,
+  ...usage
 }: CalculateFactoryTokenUsageParams): number {
-  // Throws for unknown models (preserves original behavior)
-  const modelConfig = getProxyModelConfig(model);
-  const cacheReadTokenMultiplier =
-    modelConfig.cost.cacheReadTokenMultiplier ??
-    DEFAULT_CACHE_READ_TOKENS_MULTIPLIER;
-  // Every non-chat registry prices output, so only a chat model can fall back
-  // to its provider's rate.
-  const outputMultiplier =
-    modelConfig.cost.outputTokenMultiplier ?? getOutputTokenMultiplier(model);
-  const cacheCreation1hTokens = Math.min(
-    cacheCreationTtlBreakdown?.oneHourInputTokens ?? 0,
-    cacheCreationInputTokens
-  );
-  const cacheCreation5mTokens =
-    cacheCreationInputTokens - cacheCreation1hTokens;
-
-  let totalTokens =
-    inputTokens +
-    CACHE_CREATION_TOKENS_MULTIPLIER * cacheCreation5mTokens +
-    ONE_HOUR_CACHE_CREATION_TOKENS_MULTIPLIER * cacheCreation1hTokens +
-    cacheReadTokenMultiplier * cacheReadInputTokens +
-    outputMultiplier * outputTokens;
-
-  totalTokens *= getEffectiveTokenMultiplier(modelConfig.cost);
-  totalTokens = Math.ceil(totalTokens);
-  return totalTokens;
+  const config = getProxyModelConfig(model);
+  return calculateFactoryTokenUsageFromModel({
+    ...usage,
+    modelConfig:
+      'contextLimits' in config
+        ? config
+        : { cost: config.cost, provider: ModelProvider.FACTORY },
+  });
 }
 
 const TOKEN_COUNT_FIELDS = [

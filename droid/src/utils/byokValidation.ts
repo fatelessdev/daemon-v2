@@ -1,6 +1,9 @@
 import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 import { logWarn } from '@factory/logging';
-import { isOpenAIModelString } from '@factory/utils/llm';
+import {
+  isOpenAIModelString,
+  resolveCustomModelCapabilityId,
+} from '@factory/utils/llm';
 import { isDerivedCustomModel } from '@factory/utils/models';
 
 import { getI18n } from '@/i18n';
@@ -89,6 +92,23 @@ export function validateByokProviderConfig(
   }
 
   return buildByokMismatchGuidance(mismatch, customModel);
+}
+
+/**
+ * Notice for a custom model that inherits no built-in behavior (no
+ * `baseModelId` and no fuzzy match on its upstream name). Such models run
+ * without inheriting model-specific prompts, tools, reasoning metadata, or
+ * Script mode eligibility.
+ */
+export function getByokUnmappedModelNotice(
+  customModel: CustomModel
+): string | undefined {
+  if (resolveCustomModelCapabilityId(customModel) !== undefined) {
+    return undefined;
+  }
+  return getI18n().t('errors:agent.byokUnmappedModel', {
+    model: customModel.displayName || customModel.model,
+  });
 }
 
 /**

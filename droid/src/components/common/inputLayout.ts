@@ -1,39 +1,21 @@
-import { wrapTextToPhysicalRows } from '@/components/chat/wrapText';
+import { physicalRowEnds } from '@/components/chat/wrapText';
 import type {
   TextInputLayout,
   TextInputLayoutLineMapping,
   TextInputViewport,
   TextInputWrappedLayout,
 } from '@/components/types';
-import { displayWidth } from '@/utils/displayWidth';
+import {
+  getGraphemeSegmenter,
+  normalizeVisibleNFC,
+  stripAnsiSequences,
+} from '@/utils/displayWidth';
 
-// Rows that fit are normalized like wrapped ones, so every row's columns are
-// NFC columns and Up/Down can carry a column from one row to the next.
-function wrapInputLine(line: string, width: number): string[] {
-  return displayWidth(line) > width
-    ? wrapTextToPhysicalRows(line, width)
-    : [line.normalize('NFC')];
-}
-
-/**
- * How much of `line` from `start` a wrapped `row` covers. Wrapping
- * normalizes to NFC, so a row of decomposed input is shorter than its source,
- * and a row of characters NFC expands (U+0958, for one) is longer.
- */
-function rawRowLength(line: string, start: number, row: string): number {
-  if (line.startsWith(row, start)) return row.length;
-  const guess = Math.min(line.length, start + row.length);
-  for (let end = guess; end <= line.length; end++) {
-    const normalized = line.slice(start, end).normalize('NFC');
-    if (normalized === row) return end - start;
-    if (normalized.length > row.length) break;
-  }
-  for (let end = guess - 1; end > start; end--) {
-    const normalized = line.slice(start, end).normalize('NFC');
-    if (normalized === row) return end - start;
-    if (normalized.length < row.length) break;
-  }
-  return row.length;
+// Buffer text as a row shows it: what a terminal places in cells, styling
+// kept, in NFC, so a row's columns are NFC columns and Up/Down can carry a
+// column from one row to the next.
+function displayText(bufferText: string): string {
+  return normalizeVisibleNFC(stripAnsiSequences(bufferText, true));
 }
 
 /**
@@ -58,44 +40,26 @@ export function buildTextInputWrappedLayout({
   let bufferPos = 0;
   for (let rawIndex = 0; rawIndex < rawLines.length; rawIndex++) {
     const rawLine = rawLines[rawIndex] ?? '';
-    let wrappedLines: string[];
-    if (
-      rawIndex === 0 &&
-      firstRowWidth < safeWidth &&
-      displayWidth(rawLine) > firstRowWidth
-    ) {
-      const wrappedFirstRow = wrapInputLine(rawLine, firstRowWidth)[0] ?? '';
-      let firstRowLength = rawRowLength(rawLine, 0, wrappedFirstRow);
-      // Wrapping can split a character NFC expands (U+0958 into U+0915
-      // U+093C); end the row before it so the rest keeps the whole character.
-      while (
-        firstRowLength > 0 &&
-        !wrappedFirstRow.startsWith(
-          rawLine.slice(0, firstRowLength).normalize('NFC')
-        )
-      ) {
-        firstRowLength--;
-      }
-      const firstRow = rawLine.slice(0, firstRowLength).normalize('NFC');
-      const rest = rawLine.slice(firstRowLength);
-      wrappedLines = rest
-        ? [firstRow, ...wrapInputLine(rest, safeWidth)]
-        : [firstRow];
-    } else {
-      wrappedLines = wrapInputLine(rawLine, safeWidth);
-    }
+    // Where each row ends in the line; a row's buffer text is that raw slice,
+    // and shows as it is when the line is its own visible NFC text.
+    const { ends, visible } = physicalRowEnds(
+      rawLine,
+      safeWidth,
+      rawIndex === 0 ? firstRowWidth : safeWidth
+    );
+    const shownAsIs = visible === rawLine;
 
     let lineOffset = 0;
-    for (const wrappedLine of wrappedLines) {
-      const rowLength = rawRowLength(rawLine, lineOffset, wrappedLine);
-      displayLines.push(wrappedLine);
+    for (const rowEnd of ends) {
+      const bufferText = rawLine.slice(lineOffset, rowEnd);
+      displayLines.push(shownAsIs ? bufferText : displayText(bufferText));
       lineMapping.push({
         rawLineIndex: rawIndex,
-        isWrapped: wrappedLines.length > 1,
+        isWrapped: ends.length > 1,
         bufferStart: bufferPos + lineOffset,
-        bufferText: rawLine.slice(lineOffset, lineOffset + rowLength),
+        bufferText,
       });
-      lineOffset += rowLength;
+      lineOffset = rowEnd;
     }
 
     bufferPos += rawLine.length + 1;
@@ -116,32 +80,32 @@ export function toDisplayColumn(
   if (row === bufferText) return bufferColumn;
   return Math.min(
     row.length,
-    bufferText.slice(0, bufferColumn).normalize('NFC').length
+    displayText(bufferText.slice(0, bufferColumn)).length
   );
 }
 
-function isInsideSurrogatePair(text: string, index: number): boolean {
-  const high = text.charCodeAt(index - 1);
-  const low = text.charCodeAt(index);
-  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
+function clusterBoundaryAtOrAfter(text: string, index: number): number {
+  const cluster = getGraphemeSegmenter().segment(text).containing(index);
+  if (cluster === undefined) return text.length;
+  return cluster.index === index
+    ? index
+    : cluster.index + cluster.segment.length;
 }
 
 /**
  * Offset into a row's buffer text of a display column, never splitting a
- * surrogate pair or a character NFC composed or expanded.
+ * grapheme cluster or a character NFC composed or expanded.
  */
 export function toBufferColumn(
   row: string,
   bufferText: string,
   column: number
 ): number {
-  const displayColumn = isInsideSurrogatePair(row, column)
-    ? column + 1
-    : column;
+  const displayColumn = clusterBoundaryAtOrAfter(row, column);
   if (row === bufferText) return displayColumn;
   const displayed = row.slice(0, displayColumn);
   for (let end = 0; end < bufferText.length; end++) {
-    const normalized = bufferText.slice(0, end).normalize('NFC');
+    const normalized = displayText(bufferText.slice(0, end));
     if (normalized === displayed || normalized.length > displayColumn) {
       return end;
     }

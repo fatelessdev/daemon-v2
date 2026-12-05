@@ -1,12 +1,10 @@
 import { z } from 'zod';
 
+import { IntegrationType } from '../../../integrations/enums';
 import {
   LOCAL_SIGNALS_ADDITIONAL_ARTIFACTS_MAX_ITEMS,
   LOCAL_SIGNALS_DOCUMENTS_MAX_ITEMS,
-  LOCAL_SIGNALS_EXPERTISE_RUBRIC_VERSION,
-  LOCAL_SIGNALS_FRICTION_RUBRIC_VERSION,
   LOCAL_SIGNALS_IDENTIFIER_MAX_CHARS,
-  LOCAL_SIGNALS_INTENT_COMPLETENESS_RUBRIC_VERSION,
   LOCAL_SIGNALS_LIST_MAX_ITEMS,
   LOCAL_SIGNALS_OTHER_ARTIFACTS_MAX_ITEMS,
   LOCAL_SIGNALS_SHARE_MAX,
@@ -26,12 +24,11 @@ import {
   SubIntent,
   WorkedOnDocumentKind,
 } from './enums';
-import { IntegrationType } from '../../../integrations/enums';
 
 /**
  * What caused a localSignals classification pass over the current context window.
- * All triggers are client-initiated. `session_end` fires once as the session
- * closes (exit, clear, logout, daemon close).
+ * All triggers are client-initiated. No client sends `session_end` any more; it
+ * stays accepted for released clients and stored results.
  */
 export const LocalSignalsTriggerReasonSchema = z.enum([
   'compaction',
@@ -159,15 +156,14 @@ export const LocalSignalsOtherArtifactSchema = z.object({
 
 /**
  * Rubric provenance stamped onto every classification so each row is
- * traceable to the exact in-repo rubric module + A/B variant + model.
+ * traceable to the exact in-repo rubric module + model.
  */
 export const LocalSignalsRubricProvenanceSchema = z.object({
   rubricId: z.string().max(LOCAL_SIGNALS_TEXT_MAX_CHARS),
-  // Each concrete rubric schema pins its own default (see the intent/friction
-  // members below), so this base field carries no default of its own and every
-  // member self-describes its version.
   rubricVersion: z.string().max(LOCAL_SIGNALS_TEXT_MAX_CHARS),
   model: z.string().max(LOCAL_SIGNALS_TEXT_MAX_CHARS),
+  // Current clients no longer send it; kept for released clients and stored
+  // results.
   variant: z.string().max(LOCAL_SIGNALS_TEXT_MAX_CHARS).nullable().optional(),
 });
 
@@ -199,9 +195,8 @@ function refineSubIntent(
 
 /**
  * Combined intent + completion judgment produced by the classifier. Adapted
- * from the data-eng `intent_completeness` signal (schemas copied, not imported,
- * to keep this contract decoupled from `@factory/signal-core`), but widened to
- * the full session intent taxonomy. Assesses intent-specific completion
+ * from the data-eng `intent_completeness` signal, but widened to the full
+ * session intent taxonomy. Assesses intent-specific completion
  * separately from literal request fulfillment and process compliance.
  */
 const boundedList = z
@@ -309,23 +304,14 @@ export const LocalSignalsClassificationSchema =
   LocalSignalsRubricProvenanceSchema.merge(IntentCompletenessResultBase)
     // Lock provenance to the intent rubric so an intent-shaped payload can't
     // claim another rubric's id and get mis-keyed on persistence (the doc id is
-    // scoped by rubricId), and default an omitted version to the intent one.
-    .merge(
-      z.object({
-        rubricId: z.literal('intent_completeness'),
-        rubricVersion: z
-          .string()
-          .max(LOCAL_SIGNALS_TEXT_MAX_CHARS)
-          .default(LOCAL_SIGNALS_INTENT_COMPLETENESS_RUBRIC_VERSION),
-      })
-    )
+    // scoped by rubricId).
+    .merge(z.object({ rubricId: z.literal('intent_completeness') }))
     .superRefine((val, ctx) => refineSubIntent(val, ctx));
 
 /**
  * A single friction finding. A full copy of the server-side friction signal's
- * finding shape (`signal-core/src/signals/friction.ts`: indicators,
- * description, severity, category, relatedEventIds), copied rather than
- * imported to keep this contract decoupled from `@factory/signal-core`. It adds
+ * finding shape (indicators, description, severity, category,
+ * relatedEventIds). It adds
  * `owner`, derived from `category`, and makes one local-signals redaction
  * change: the verbatim `citations` block is dropped so no raw
  * excerpt/quote ever leaves the client. `relatedEventIds` reference serialized
@@ -352,13 +338,8 @@ export const LocalSignalsFrictionResultSchema =
   LocalSignalsRubricProvenanceSchema.merge(
     z.object({
       // Lock provenance to the friction rubric: a mislabeled payload can't be
-      // persisted under another rubric's scope (which shares the doc-id key),
-      // and an omitted version stamps the friction default, not the intent one.
+      // persisted under another rubric's scope (which shares the doc-id key).
       rubricId: z.literal('friction'),
-      rubricVersion: z
-        .string()
-        .max(LOCAL_SIGNALS_TEXT_MAX_CHARS)
-        .default(LOCAL_SIGNALS_FRICTION_RUBRIC_VERSION),
       friction: z
         .array(LocalSignalsFrictionFindingSchema)
         .max(LOCAL_SIGNALS_LIST_MAX_ITEMS),
@@ -388,13 +369,8 @@ export const LocalSignalsExpertiseResultSchema =
   LocalSignalsRubricProvenanceSchema.merge(
     z.object({
       // Lock provenance to the expertise rubric: a mislabeled payload can't be
-      // persisted under another rubric's scope (which shares the doc-id key),
-      // and an omitted version stamps the expertise default.
+      // persisted under another rubric's scope (which shares the doc-id key).
       rubricId: z.literal('expertise'),
-      rubricVersion: z
-        .string()
-        .max(LOCAL_SIGNALS_TEXT_MAX_CHARS)
-        .default(LOCAL_SIGNALS_EXPERTISE_RUBRIC_VERSION),
       expertiseLevel: ExpertiseLevelSchema,
       planningShareUser: decisionShare,
       executionShareUser: decisionShare,
@@ -462,32 +438,17 @@ export const PersistLocalSignalsRequestSchema = z
   })
   .strict();
 
-/** The annotation keeps rubric provenance in its shared envelope, not in the result. */
-export const LocalSignalsIntentAnnotationPayloadSchema =
-  IntentCompletenessResultBase.extend({
-    windowMetrics: LocalSignalsWindowMetricsSchema.optional(),
-  }).superRefine(refineSubIntent);
-export const LocalSignalsFrictionAnnotationPayloadSchema =
-  LocalSignalsFrictionResultSchema.omit({
-    rubricId: true,
-    rubricVersion: true,
-    model: true,
-    variant: true,
-  }).extend({ windowMetrics: LocalSignalsWindowMetricsSchema.optional() });
-export const LocalSignalsExpertiseAnnotationPayloadSchema =
-  LocalSignalsExpertiseResultSchema.omit({
-    rubricId: true,
-    rubricVersion: true,
-    model: true,
-    variant: true,
-  }).extend({ windowMetrics: LocalSignalsWindowMetricsSchema.optional() });
-
 /**
  * Response of `GET /api/v0/sessions/[sessionId]/local-signals`: per rubric id,
  * the end message ids of slices already classified for the session (live or
  * Signals Async, plus its fork parent's), so the client starts after them
  * instead of classifying them again.
  */
+/** Response of the persist route; Global forwards it from Prem unchanged. */
+export const PersistLocalSignalsResponseSchema = z.object({
+  success: z.literal(true),
+});
+
 export const LocalSignalsCoverageResponseSchema = z.object({
   coveredEndMessageIds: z.record(z.string(), z.array(z.string())),
 });

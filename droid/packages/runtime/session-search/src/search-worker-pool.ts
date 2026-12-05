@@ -79,7 +79,8 @@ function extractStrings(val, out) {
 
 function extractDocs(sessionId, eventId, msg) {
   const content = msg.content;
-  const role = msg.role === 'user' ? 'user' : 'assistant';
+  // Mirrors isSystemNotice, which this source cannot import.
+  const role = msg.systemNotice === true ? undefined : msg.role === 'user' ? 'user' : 'assistant';
 
   if (typeof content === 'string') {
     const n = norm(content);

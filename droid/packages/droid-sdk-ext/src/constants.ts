@@ -1,3 +1,8 @@
+import { SDK_DAEMON_PROTOCOL_VERSION } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  SessionOrigin,
+  type SessionTag,
+} from '@factory/droid-sdk-core/protocol/session';
 import {
   ClientType,
   formatSdkClientMetadata,
@@ -5,21 +10,13 @@ import {
   type SdkClientMetadata,
 } from '@factory/droid-sdk-core/protocol/shared';
 
-import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
-
 /** Default request timeout in milliseconds. */
 export const DEFAULT_REQUEST_TIMEOUT = 30_000;
 
 /** Session initialization timeout in milliseconds. */
 export const SESSION_INIT_TIMEOUT = 120_000;
 
-/** MCP authentication timeout in milliseconds. */
-export const MCP_AUTH_TIMEOUT = 300_000;
-
-/** Compaction timeout in milliseconds. */
-export const COMPACTION_TIMEOUT = 240_000;
-
-/** Rewind timeout in milliseconds. */
+/** How long `rewind()` waits for droid to answer, in milliseconds. */
 export const REWIND_TIMEOUT = 60_000;
 
 /** Injected at build time via tsup's `define` option. */
@@ -32,10 +29,18 @@ export const SDK_CLIENT_METADATA = Object.freeze({
 
 export const SDK_IDENTITY = formatSdkClientMetadata(SDK_CLIENT_METADATA);
 
-/** Attached to every SDK JSON-RPC request. */
+/**
+ * Attached to every SDK JSON-RPC request. Its `sdk` also names the protocol
+ * a worker must report to serve the request; `SDK_CLIENT_METADATA` does not,
+ * because `SDK_TAG` saves that object on the session.
+ */
 export const SDK_REQUEST_ATTRIBUTION = Object.freeze({
   client: ClientType.SDK,
-  sdk: SDK_CLIENT_METADATA,
+  sdk: Object.freeze({
+    ...SDK_CLIENT_METADATA,
+    minimumProtocolVersion: SDK_DAEMON_PROTOCOL_VERSION,
+  }),
+  requestSurface: SessionOrigin.Sdk,
 } satisfies ClientRequestAttribution);
 
 /** Injected into every `initializeSession` call for backend tracking. */

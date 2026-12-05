@@ -143,8 +143,13 @@ function persistDiskCache(entry: ChangelogEntry, viewCount: number): void {
   }
 }
 
-/** `## v0.181.0 (July 27, 2026)` — one per release in the generated changelog. */
-const RELEASE_HEADING = /^##\s+v([\w.-]+)\s+\(([^)]+)\)\s*$/;
+/**
+ * `## CLI v1.21.0 · Desktop v1.21.0 (November 25, 2026)`, or `## CLI v0.22.3
+ * (October 21, 2025)` for a CLI-only release: one per release in the
+ * generated changelog. The entry carries the CLI version.
+ */
+const RELEASE_HEADING =
+  /^##\s+CLI\s+v([\w.-]+)(?:\s+·\s+Desktop\s+v[\w.-]+)?\s+\(([^)]+)\)\s*$/;
 /** `<Update label="March 19" ...>` — entry wrapper Mintlify served. */
 const LEGACY_ENTRY_START = /^<Update\s+label="([^"]+)"/;
 const LEGACY_ENTRY_END = '</Update>';

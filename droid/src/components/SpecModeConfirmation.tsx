@@ -18,7 +18,10 @@ import {
   quickSelectIndex,
   useMenuListSelection,
 } from '@/components/common/menuListSelection';
+import { MouseTargetBox } from '@/components/common/MouseTargetBox';
 import { TextInput } from '@/components/common/TextInput';
+import { useDraft } from '@/hooks/permissionQueue';
+import type { ApprovalDraft } from '@/hooks/types';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 import { matchKeyboardChord } from '@/keyboard/keyboardChords';
@@ -63,6 +66,8 @@ interface SpecModeConfirmationProps {
   contextSavingsPercent?: number;
   ctrlCPressed?: boolean;
   defaultAutonomyLevel?: AutonomyLevel;
+  /** The queue entry's draft, which `useDraft` reads and writes. */
+  draft?: ApprovalDraft;
 }
 
 interface MenuItem {
@@ -126,6 +131,7 @@ export function SpecModeConfirmation({
   contextSavingsPercent,
   ctrlCPressed,
   defaultAutonomyLevel,
+  draft,
 }: SpecModeConfirmationProps) {
   const { t } = useTranslation();
   const settings = getSettingsService();
@@ -140,20 +146,27 @@ export function SpecModeConfirmation({
   }, [allowedOutcomes]);
   const maxAllowedAutonomyLevel =
     allowedAutonomyLevels[allowedAutonomyLevels.length - 1];
-  const [selectedAutonomyLevel, setSelectedAutonomyLevel] =
-    useState<AutonomyLevel>(() =>
-      clampAutonomyLevelToMax(
-        defaultAutonomyLevel ??
-          settings.getAutonomyLevel() ??
-          AutonomyLevel.Off,
-        maxAllowedAutonomyLevel
-      )
-    );
-  const [actualSpecPath, setActualSpecPath] = useState<string | null>(null);
-  const [stage, setStage] = useState<ConfirmationStage>(
-    ConfirmationStage.ChooseOption
+  const [highlight, setHighlight] = useDraft(draft, 'highlight');
+  const [chosenLevel, setSelectedAutonomyLevel] = useDraft(draft, 'level');
+  const [defaultLevel] = useState(
+    () =>
+      defaultAutonomyLevel ?? settings.getAutonomyLevel() ?? AutonomyLevel.Off
   );
-  const [comment, setComment] = useState('');
+  const selectedAutonomyLevel = clampAutonomyLevelToMax(
+    chosenLevel ?? defaultLevel,
+    maxAllowedAutonomyLevel
+  );
+  const [actualSpecPath, setActualSpecPath] = useState<string | null>(null);
+  // Set, even empty, while the comment is being written.
+  const [draftComment, setComment] = useDraft(draft, 'comment');
+  const comment = draftComment ?? '';
+  // The level chooser and the editor are not reopened from a draft: the
+  // action they would complete is not part of it.
+  const [stage, setStage] = useState<ConfirmationStage>(
+    draftComment === undefined
+      ? ConfirmationStage.ChooseOption
+      : ConfirmationStage.EnterComment
+  );
   const pendingAutonomyConfirmationRef =
     useRef<PendingAutonomyConfirmation | null>(null);
   // Bumped each time the autonomy picker opens so its selection re-anchors to
@@ -271,12 +284,6 @@ export function SpecModeConfirmation({
     }
   }, []);
 
-  useEffect(() => {
-    setSelectedAutonomyLevel((level) =>
-      clampAutonomyLevelToMax(level, maxAllowedAutonomyLevel)
-    );
-  }, [maxAllowedAutonomyLevel]);
-
   const chooseAutonomyForConfirmation = useCallback(
     (pendingConfirmation: PendingAutonomyConfirmation) => {
       const clampedLevel = clampAutonomyLevelToMax(
@@ -288,7 +295,7 @@ export function SpecModeConfirmation({
       setAutonomyEpoch((epoch) => epoch + 1);
       setStage(ConfirmationStage.ChooseAutonomy);
     },
-    [maxAllowedAutonomyLevel, selectedAutonomyLevel]
+    [maxAllowedAutonomyLevel, selectedAutonomyLevel, setSelectedAutonomyLevel]
   );
 
   const confirmEditedSpecWithAutonomyLevel = useCallback(
@@ -302,7 +309,7 @@ export function SpecModeConfirmation({
         editedSpecContent
       );
     },
-    [comment, onConfirm, onEditorGuidance]
+    [comment, onConfirm, onEditorGuidance, setSelectedAutonomyLevel]
   );
 
   const confirmEditedSpecOrChooseAutonomy = useCallback(
@@ -396,7 +403,7 @@ export function SpecModeConfirmation({
       setSelectedAutonomyLevel(level);
       pending.confirm(level);
     },
-    [onEditorGuidance]
+    [onEditorGuidance, setSelectedAutonomyLevel]
   );
 
   const handleSelect = useCallback(
@@ -419,6 +426,7 @@ export function SpecModeConfirmation({
           return;
         }
         if (action === SpecModeAction.ApproveWithComment) {
+          setComment('');
           setStage(ConfirmationStage.EnterComment);
           return;
         }
@@ -454,6 +462,7 @@ export function SpecModeConfirmation({
       handleEditSelected,
       comment,
       chooseAutonomyForConfirmation,
+      setComment,
     ]
   );
 
@@ -461,51 +470,59 @@ export function SpecModeConfirmation({
   // arrows, Enter selects, Esc cancels, printed 1-N numbers quick-select).
   // Char keys stay off: they would fire while the comment TextInput owns
   // input, and the old handler had no j/k/q bindings.
-  const { selectedIndex, selectKey } = useMenuListSelection<MenuItem>({
-    rows: menuItems,
-    rowKey: (item) => item.action,
-    wrapAround: true,
-    onSelect: (_item, index) => handleSelect(index),
-    onCancel,
-    onAdditionalKey: (event) => {
-      const index = quickSelectIndex(event, menuItems.length);
-      if (index === undefined) return false;
-      handleSelect(index);
-      return true;
-    },
-    enableCharKeys: false,
-    isActive: isFocused && stage === ConfirmationStage.ChooseOption,
-  });
-
-  // Canonical menu-list selection for the autonomy picker, re-anchored to the
-  // clamped current level every time it opens (epoch).
-  const { selectedIndex: autonomySelectedIndex } =
-    useMenuListSelection<AutonomyMenuItem>({
-      rows: autonomyMenuItems,
-      rowKey: (item) => item.level,
-      epoch: autonomyEpoch,
-      anchorKey: clampAutonomyLevelToMax(
-        selectedAutonomyLevel,
-        maxAllowedAutonomyLevel
-      ),
-      wrapAround: true,
-      onSelect: (item) => confirmWithAutonomyLevel(item.level),
-      onCancel: () => {
-        setStage(
-          pendingAutonomyConfirmationRef.current?.returnStage ??
-            ConfirmationStage.ChooseOption
-        );
-        pendingAutonomyConfirmationRef.current = null;
+  const { selectedIndex, selectKey, hoverRow, pressRow } =
+    useMenuListSelection<MenuItem>({
+      rows: menuItems,
+      rowKey: (item) => item.action,
+      anchorKey: highlight,
+      onIndexChange: (index) => {
+        setHighlight(menuItems[index]?.action);
       },
+      wrapAround: true,
+      onSelect: (_item, index) => handleSelect(index),
+      onCancel,
       onAdditionalKey: (event) => {
-        const index = quickSelectIndex(event, autonomyMenuItems.length);
+        const index = quickSelectIndex(event, menuItems.length);
         if (index === undefined) return false;
-        confirmWithAutonomyLevel(autonomyMenuItems[index].level);
+        handleSelect(index);
         return true;
       },
       enableCharKeys: false,
-      isActive: isFocused && stage === ConfirmationStage.ChooseAutonomy,
+      isActive: isFocused && stage === ConfirmationStage.ChooseOption,
     });
+
+  // Canonical menu-list selection for the autonomy picker, re-anchored to the
+  // clamped current level every time it opens (epoch).
+  const {
+    selectedIndex: autonomySelectedIndex,
+    hoverRow: hoverAutonomyRow,
+    pressRow: pressAutonomyRow,
+  } = useMenuListSelection<AutonomyMenuItem>({
+    rows: autonomyMenuItems,
+    rowKey: (item) => item.level,
+    epoch: autonomyEpoch,
+    anchorKey: clampAutonomyLevelToMax(
+      selectedAutonomyLevel,
+      maxAllowedAutonomyLevel
+    ),
+    wrapAround: true,
+    onSelect: (item) => confirmWithAutonomyLevel(item.level),
+    onCancel: () => {
+      setStage(
+        pendingAutonomyConfirmationRef.current?.returnStage ??
+          ConfirmationStage.ChooseOption
+      );
+      pendingAutonomyConfirmationRef.current = null;
+    },
+    onAdditionalKey: (event) => {
+      const index = quickSelectIndex(event, autonomyMenuItems.length);
+      if (index === undefined) return false;
+      confirmWithAutonomyLevel(autonomyMenuItems[index].level);
+      return true;
+    },
+    enableCharKeys: false,
+    isActive: isFocused && stage === ConfirmationStage.ChooseAutonomy,
+  });
 
   const handleEditingBack = useCallback(() => {
     void cleanupEditTempDir();
@@ -552,7 +569,7 @@ export function SpecModeConfirmation({
           ),
       });
     },
-    [chooseAutonomyForConfirmation, comment, onConfirm]
+    [chooseAutonomyForConfirmation, comment, onConfirm, setComment]
   );
 
   // Remaining bespoke keys. The two useMenuListSelection hooks above own
@@ -571,7 +588,8 @@ export function SpecModeConfirmation({
       // TextInput handles all other input
       if (stage === ConfirmationStage.EnterComment) {
         if (matchKeyboardChord(event, 'escape')) {
-          setComment('');
+          setComment(undefined);
+          setHighlight(undefined);
           selectKey(null);
           setStage(ConfirmationStage.ChooseOption);
         }
@@ -612,6 +630,8 @@ export function SpecModeConfirmation({
       handleEditingBack,
       onReasoningCycle,
       selectKey,
+      setComment,
+      setHighlight,
     ]
   );
 
@@ -623,6 +643,8 @@ export function SpecModeConfirmation({
 
   const editorSuffix =
     editorSource === 'IDE' ? editor : `${editor} via ${editorSource}`;
+  // Tab cycles the reasoning only where the surface hands it the key.
+  const reasoningHint = onReasoningCycle ? ' · Tab reasoning' : '';
 
   return (
     <Box flexDirection="column" width={safeWidth} paddingLeft={1}>
@@ -639,12 +661,14 @@ export function SpecModeConfirmation({
         width={safeWidth}
         helpText={
           stage === ConfirmationStage.EnterComment
-            ? t('common:specModeConfirmation.helpComment')
+            ? onReasoningCycle
+              ? t('common:specModeConfirmation.helpComment')
+              : t('common:specModeConfirmation.helpCommentNoReasoning')
             : stage === ConfirmationStage.Editing
-              ? '↵ done · Tab reasoning · Esc back'
+              ? `↵ done${reasoningHint} · Esc back`
               : stage === ConfirmationStage.ChooseAutonomy
-                ? `↑↓ navigate · 1-${autonomyMenuItems.length} select · Enter select · Tab reasoning · Esc back`
-                : `↑↓ navigate · 1-${menuItems.length} select · Enter select · Tab reasoning · Esc cancel`
+                ? `↑↓ navigate · 1-${autonomyMenuItems.length} select · Enter select${reasoningHint} · Esc back`
+                : `↑↓ navigate · 1-${menuItems.length} select · Enter select${reasoningHint} · Esc cancel`
         }
         showDefaultHelp={false}
         marginTop={0}
@@ -687,7 +711,13 @@ export function SpecModeConfirmation({
                 const isSelected = index === autonomySelectedIndex;
 
                 return (
-                  <Box key={item.level}>
+                  <MouseTargetBox
+                    key={item.level}
+                    onPress={
+                      pressAutonomyRow && (() => pressAutonomyRow(index))
+                    }
+                    onHover={() => hoverAutonomyRow(index)}
+                  >
                     <Text
                       color={
                         isSelected ? COLORS.text.primary : COLORS.text.muted
@@ -696,7 +726,7 @@ export function SpecModeConfirmation({
                     >
                       {index + 1}. {item.label}
                     </Text>
-                  </Box>
+                  </MouseTargetBox>
                 );
               })}
             </Box>
@@ -715,7 +745,11 @@ export function SpecModeConfirmation({
                 const isEditOption = item.action === SpecModeAction.Edit;
 
                 return (
-                  <Box key={item.action}>
+                  <MouseTargetBox
+                    key={item.action}
+                    onPress={pressRow && (() => pressRow(index))}
+                    onHover={() => hoverRow(index)}
+                  >
                     <Text
                       color={
                         isSelected ? COLORS.text.primary : COLORS.text.muted
@@ -727,7 +761,7 @@ export function SpecModeConfirmation({
                         <Text color={COLORS.text.muted}> ({editorSuffix})</Text>
                       )}
                     </Text>
-                  </Box>
+                  </MouseTargetBox>
                 );
               })}
             </Box>

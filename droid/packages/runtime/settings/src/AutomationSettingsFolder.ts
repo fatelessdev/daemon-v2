@@ -1,8 +1,5 @@
 import { EventEmitter } from 'events';
-import * as fs from 'fs';
 import * as path from 'path';
-
-import chokidar, { FSWatcher } from 'chokidar';
 
 import { AUTOMATIONS_DIR_NAME } from '@factory/common/automations';
 import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
@@ -10,18 +7,19 @@ import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
 import {
-  collectSkillFilesSync,
+  collectTreeCoverage,
   directoryExists,
   findSkillDirectories,
+  isSkillTreeChange,
   loadSkillFile,
 } from '../../frontmatter/src';
+import { watchTree } from './fileWatchers';
 
+import type { TreeWatch } from './types';
 import type { Settings, Skill, SkillSettings } from '@factory/common/settings';
 
 const SKILLS_DIR_NAME = 'skills';
 const SKILL_PROMPT_FILE = 'SKILL.md';
-
-const DEBOUNCE_MS = 300;
 
 function automationRootUnder(resolved: string, root: string): string | null {
   if (!resolved.startsWith(`${root}${path.sep}`)) return null;
@@ -80,13 +78,7 @@ export function resolveAutomationRootForCwd(
 export class AutomationSettingsFolder extends EventEmitter {
   private readonly folderPath: string;
 
-  private watcher: FSWatcher | null = null;
-
-  private debounceTimer: NodeJS.Timeout | null = null;
-
-  private rebuildDebounceTimer: NodeJS.Timeout | null = null;
-
-  private isWatching = false;
+  private tree: TreeWatch | null = null;
 
   constructor(folderPath: string, watch = false) {
     super();
@@ -113,6 +105,14 @@ export class AutomationSettingsFolder extends EventEmitter {
     throw new MetaError('settings.json is not supported for automation skills');
   };
 
+  readSettingsJson = async (): Promise<never> => {
+    throw new MetaError('settings.json is not supported for automation skills');
+  };
+
+  readHooksFile = async (): Promise<never> => {
+    throw new MetaError('hooks.json is not supported for automation skills');
+  };
+
   // Non-persisting folder: no guard parameter, the write contract's
   // commitCheck belongs only to sources that can actually commit.
   patchSettingsJsonRaw = async (
@@ -122,131 +122,28 @@ export class AutomationSettingsFolder extends EventEmitter {
   };
 
   /**
-   * Watch the automation directory for skill changes. Watches the base
-   * folder so creation of `skills/` triggers a rebuild, and seeds individual
-   * SKILL.md files so edits at any depth are detected (mirrors
-   * AgentSettingsFolder's skills watching).
+   * Watch the automation directory for skill changes. Only skills/ matters:
+   * scaffold bookkeeping (HEARTBEAT.md, VISUAL.html, memory/, reports/)
+   * churns constantly and must not trigger reloads.
    */
   startWatching(): void {
-    if (this.isWatching) return;
-    this.isWatching = true;
-
-    if (!fs.existsSync(this.folderPath)) return;
-
-    this.createWatcher();
+    // A missing root is awaited at its nearest existing ancestor.
+    if (this.tree) return;
+    this.tree = watchTree({
+      root: this.folderPath,
+      collect: () =>
+        collectTreeCoverage({
+          skills: path.join(this.folderPath, SKILLS_DIR_NAME),
+        }),
+      isRelevant: (eventType, relativePath) =>
+        isSkillTreeChange(eventType, this.folderPath, relativePath),
+      onChange: () => this.emit('change', { folderPath: this.folderPath }),
+    });
   }
 
   stopWatching(): void {
-    if (!this.isWatching) return;
-    this.isWatching = false;
-
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-      this.debounceTimer = null;
-    }
-
-    if (this.rebuildDebounceTimer) {
-      clearTimeout(this.rebuildDebounceTimer);
-      this.rebuildDebounceTimer = null;
-    }
-
-    if (this.watcher) {
-      this.watcher.close().catch((error) => {
-        logWarn('[Automation] Error closing automation skills watcher', {
-          error,
-        });
-      });
-      this.watcher = null;
-    }
-  }
-
-  private scheduleRebuild(): void {
-    if (this.rebuildDebounceTimer) {
-      clearTimeout(this.rebuildDebounceTimer);
-    }
-    this.rebuildDebounceTimer = setTimeout(() => {
-      this.rebuildDebounceTimer = null;
-      this.rebuildWatcher();
-    }, DEBOUNCE_MS);
-  }
-
-  private rebuildWatcher(): void {
-    if (this.watcher) {
-      this.watcher.close().catch((error) => {
-        logWarn(
-          '[Automation] Error closing automation skills watcher during rebuild',
-          {
-            error,
-          }
-        );
-      });
-      this.watcher = null;
-    }
-
-    this.createWatcher();
-    this.scheduleChange();
-  }
-
-  private createWatcher(): void {
-    // Watch the skills dir (not the whole scaffold): automation runs churn
-    // memory/, reports/, and VISUAL.html constantly, and those must not
-    // trigger settings reloads. The base folder is watched at depth 0 only
-    // so `skills/` creation is detected.
-    const watchTargets: string[] = [this.folderPath];
-
-    const skillsDir = path.join(this.folderPath, SKILLS_DIR_NAME);
-    if (fs.existsSync(skillsDir)) {
-      watchTargets.push(skillsDir);
-      collectSkillFilesSync(skillsDir, watchTargets);
-    }
-
-    const knownTargets = new Set(watchTargets);
-
-    this.watcher = chokidar.watch(watchTargets, {
-      ignoreInitial: true,
-      depth: 0,
-      atomic: true,
-    });
-
-    this.watcher.on('all', (event, filePath) => {
-      if (event === 'addDir' || event === 'add') {
-        if (!knownTargets.has(filePath)) {
-          if (this.isRelevantPath(filePath)) {
-            this.scheduleRebuild();
-          }
-        }
-        return;
-      }
-      if (this.isRelevantPath(filePath)) {
-        this.scheduleChange();
-      }
-    });
-
-    this.watcher.on('error', (error) => {
-      logWarn('[Automation] Automation skills watcher error', { error });
-    });
-  }
-
-  /**
-   * Only paths under `skills/` (or the skills dir itself) are relevant.
-   * Scaffold bookkeeping files (HEARTBEAT.md, VISUAL.html, memory/, reports/)
-   * live directly under the base folder and must not trigger reloads.
-   */
-  private isRelevantPath(filePath: string): boolean {
-    const skillsDir = path.join(this.folderPath, SKILLS_DIR_NAME);
-    return (
-      filePath === skillsDir || filePath.startsWith(`${skillsDir}${path.sep}`)
-    );
-  }
-
-  private scheduleChange(): void {
-    if (this.debounceTimer) {
-      clearTimeout(this.debounceTimer);
-    }
-    this.debounceTimer = setTimeout(() => {
-      this.debounceTimer = null;
-      this.emit('change', { folderPath: this.folderPath });
-    }, DEBOUNCE_MS);
+    this.tree?.close();
+    this.tree = null;
   }
 
   private async loadSkills(): Promise<SkillSettings | undefined> {

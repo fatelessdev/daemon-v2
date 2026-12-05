@@ -12,9 +12,7 @@ import * as Effect from 'effect/Effect';
 import * as Stdio from 'effect/Stdio';
 import * as Stream from 'effect/Stream';
 
-import { FactoryRegion } from '@factory/common/shared';
 import { MetaError } from '@factory/logging/errors';
-import { getWorkOSApiBaseUrl } from '@factory/runtime/auth';
 import {
   DiagnosticStatus,
   sanitizeDiagnosticResult,
@@ -23,14 +21,12 @@ import {
   type DiagnosticContext,
   type DiagnosticResult,
 } from '@factory/runtime/diagnostics';
-import { getManagedPremBaseUrl } from '@factory/utils/environment';
 
 import { ConfigDiagnostics } from '@/effect/services';
 import { Env } from '@/entrypoints/bootstrap/effect/services';
 import { CATEGORY_DEFINITIONS } from '@/entrypoints/doctor/constants';
 import {
   DoctorCategory,
-  DoctorProbeTargetId,
   FactoryApiReachability,
 } from '@/entrypoints/doctor/enums';
 import { DoctorLive } from '@/entrypoints/doctor/layers';
@@ -134,60 +130,6 @@ function selectCategories(options: DoctorOptions): {
   return { categories: flagged, notRun: new Set() };
 }
 
-export const buildProbeTargets = Effect.fnUntraced(function* () {
-  const { get, authConfig } = yield* Env;
-  const env = yield* get;
-  const workosApiBaseUrl = getWorkOSApiBaseUrl(yield* authConfig);
-  return [
-    {
-      id: DoctorProbeTargetId.FactoryApi,
-      name: 'Factory API',
-      url: new URL('/api/cli/whoami', env.apiBaseUrl),
-    },
-    {
-      id: DoctorProbeTargetId.FactoryApiEu,
-      name: 'Factory EU API',
-      url: new URL('/api/cli/whoami', env.apiBaseUrlEu),
-    },
-    {
-      id: DoctorProbeTargetId.FactoryPrem,
-      name: 'Factory Prem',
-      url: new URL(
-        '/api/external/health/live',
-        getManagedPremBaseUrl(env.deploymentEnv, FactoryRegion.Global)
-      ),
-    },
-    {
-      id: DoctorProbeTargetId.FactoryPremEu,
-      name: 'Factory EU Prem',
-      url: new URL(
-        '/api/external/health/live',
-        getManagedPremBaseUrl(env.deploymentEnv, FactoryRegion.Eu)
-      ),
-    },
-    {
-      id: DoctorProbeTargetId.FactoryApp,
-      name: 'Factory app',
-      url: new URL(env.appBaseUrl),
-    },
-    {
-      id: DoctorProbeTargetId.FactoryDownloads,
-      name: 'Factory downloads',
-      url: new URL('/factory-cli/LATEST', env.publicDownloadsBaseUrl),
-    },
-    {
-      id: DoctorProbeTargetId.FactoryTelemetry,
-      name: 'Factory telemetry',
-      url: new URL(env.telemetryIngestBaseUrl),
-    },
-    {
-      id: DoctorProbeTargetId.Workos,
-      name: 'WorkOS (login)',
-      url: new URL(workosApiBaseUrl),
-    },
-  ];
-});
-
 /**
  * Runs the selected categories concurrently and returns their results in
  * report order. The categories in CREDENTIAL_LANE run in sequence instead.
@@ -222,8 +164,14 @@ export const collectResults = Effect.fnUntraced(function* <R = never>(
         return resultsOnly(checks.environment);
       case DoctorCategory.System:
         return resultsOnly(checks.system(ctx));
+      case DoctorCategory.Binaries:
+        return resultsOnly(checks.binaries(ctx));
       case DoctorCategory.Updates:
         return resultsOnly(checks.updates(ctx));
+      case DoctorCategory.Filesystem:
+        return resultsOnly(checks.filesystem(ctx));
+      case DoctorCategory.Git:
+        return resultsOnly(checks.git(ctx));
       case DoctorCategory.CustomModels:
         return resultsOnly(checks.customModels(ctx));
       case DoctorCategory.Proxy:
@@ -244,11 +192,8 @@ export const collectResults = Effect.fnUntraced(function* <R = never>(
           });
         }
         return Effect.gen(function* () {
-          const targets = yield* buildProbeTargets().pipe(
-            Effect.provideService(Env, env)
-          );
           const [connectivityReport, startupResults] = yield* Effect.all(
-            [checks.connectivity(targets, ctx), checks.startup(ctx)],
+            [checks.connectivity(ctx), checks.startup(ctx)],
             { concurrency: 'unbounded' }
           );
           return {

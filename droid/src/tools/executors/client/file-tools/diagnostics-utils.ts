@@ -59,18 +59,18 @@ export async function fetchDiagnostics(
   const fetchOnce = async (): Promise<IdeDiagnostic[]> => {
     try {
       const uri = filePathToUri(filePath);
-      const result = await ideClient.callTool('getIdeDiagnostics', { uri });
-      logInfo('[Tool] Fetched IDE diagnostics', { path: uri, result });
-
-      // Parse the JSON response
-      const parsed = JSON.parse(result);
-
-      // The response should have a diagnostics array
-      if (parsed && Array.isArray(parsed.diagnostics)) {
-        return parsed.diagnostics;
+      const reply = await ideClient.callTool('getIdeDiagnostics', { uri });
+      if (reply.isError) {
+        logWarn('[Tool] IDE returned an error instead of diagnostics');
+        return [];
       }
 
-      return [];
+      const parsed = JSON.parse(reply.text);
+      const diagnostics: IdeDiagnostic[] = Array.isArray(parsed?.diagnostics)
+        ? parsed.diagnostics
+        : [];
+      logInfo('[Tool] Fetched IDE diagnostics', { count: diagnostics.length });
+      return diagnostics;
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';
 
@@ -79,13 +79,14 @@ export async function fetchDiagnostics(
       // log so it doesn't dominate error dashboards (FAC-18854).
       if (IDE_NOT_CONNECTED_MESSAGES.has(message)) {
         logInfo('[Tool] Skipping IDE diagnostics: IDE client not connected', {
-          path: filePath,
           error: message,
         });
       } else {
+        // The message can quote the editor's reply: a JSON parse error embeds
+        // the start of its text, an MCP error response carries its message.
+        // The path is the tool's own parameter, so it stays out as well.
         logWarn('[Tool] Failed to fetch IDE diagnostics', {
-          path: filePath,
-          error: message,
+          errorName: error instanceof Error ? error.name : undefined,
         });
       }
       return [];
@@ -113,7 +114,7 @@ export async function fetchDiagnostics(
 
     // Log retry attempts for debugging
     logInfo('[Tool] Retrying diagnostic fetch', {
-      path: filePath,
+      attempt: i + 1,
       count: diagnostics.length,
     });
 

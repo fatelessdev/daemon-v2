@@ -25,7 +25,7 @@ import { getSessionService } from '@/services/SessionService';
 import {
   getConnectedConnectorTools,
   whenConnectorCatalogSettles,
-} from '@/tools/executors/client/connectors/reminder';
+} from '@/tools/executors/client/connectors/connector-tools-selection';
 import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
 
 import type { ConnectorTool } from '@factory/common/api/connectors';
@@ -284,6 +284,7 @@ export async function wakeForSettledToolCatalog(
         );
         try {
           await queueSessionTurn({
+            requestAttribution: wake.requestAttribution,
             client: getTuiDaemonAdapter(),
             sessionId: wake.sessionId,
             messageId: lateToolCatalogWakeMessageId(wake.turnId, source),

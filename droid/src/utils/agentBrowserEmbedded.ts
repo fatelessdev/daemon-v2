@@ -28,10 +28,12 @@ import {
   AGENT_BROWSER_EMBEDDED_FILES,
 } from '@/generated/agent-browser/assets';
 import { resolveAgentBrowserSocketDir } from '@/utils/agentBrowserCleanup';
+import { BundledBinaryState } from '@/utils/enums';
 import {
   AgentBrowserTabBindingSchema,
   DesktopTabCapabilitySchema,
 } from '@/utils/schemas';
+import type { BundledBinaryInspection } from '@/utils/types';
 
 const VERSION_CHECK_TIMEOUT_MS = 10_000;
 
@@ -118,8 +120,14 @@ export async function applyAgentBrowserDefaults(
     if (
       pinned === undefined &&
       (await supportsDesktopTabLifecycle(discovery.url))
-    )
-      env.AGENT_BROWSER_PIN_TAB = '1';
+    ) {
+      // agent-browser attaches every command to AGENT_BROWSER_CDP. A pinned
+      // read would open an empty tab, and an unpinned one would leave the
+      // daemon on whatever desktop page it found, which the next pinned
+      // command would then claim instead of opening its own.
+      if (discovery.urlReadsOnly) delete env.AGENT_BROWSER_CDP;
+      else env.AGENT_BROWSER_PIN_TAB = '1';
+    }
     return;
   }
   // agent-browser keeps a pinned binding across connections, so another
@@ -144,29 +152,56 @@ export function getAgentBrowserSkillDataDir(): string {
   return path.join(factoryDir, 'tools', 'agent-browser', 'skill-data');
 }
 
+function agentBrowserPaths() {
+  const factoryDir = getFactoryDir();
+  const binDir = path.join(factoryDir, 'bin');
+  const toolDir = path.join(factoryDir, 'tools', 'agent-browser');
+  const binaryName =
+    process.platform === 'win32' ? 'agent-browser.exe' : 'agent-browser';
+  return {
+    binDir,
+    toolDir,
+    binaryPath: path.join(binDir, binaryName),
+    skillDataDir: path.join(toolDir, 'skill-data'),
+  };
+}
+
+/** Compares the on-disk binary with the SHA-256 recorded at build time. */
+function needsAgentBrowserExtraction(
+  binaryPath: string,
+  skillDataDir: string
+): boolean {
+  if (!existsSync(binaryPath) || !existsSync(skillDataDir)) return true;
+  const onDiskSha = createHash('sha256')
+    .update(readFileSync(binaryPath))
+    .digest('hex');
+  return onDiskSha !== AGENT_BROWSER_BINARY_SHA256;
+}
+
+/**
+ * The agent-browser {@link ensureAgentBrowserInstalled} would run, and
+ * whether it would extract a copy first. Never extracts anything.
+ */
+export function inspectAgentBrowserBinary(): BundledBinaryInspection {
+  const { binaryPath, skillDataDir } = agentBrowserPaths();
+  if (!existsSync(binaryPath)) {
+    return { state: BundledBinaryState.Missing, path: binaryPath };
+  }
+  return {
+    state: needsAgentBrowserExtraction(binaryPath, skillDataDir)
+      ? BundledBinaryState.Stale
+      : BundledBinaryState.Current,
+    path: binaryPath,
+  };
+}
+
 export async function ensureAgentBrowserInstalled(): Promise<{
   commandPath: string;
   binaryPath: string;
 }> {
-  const factoryDir = getFactoryDir();
-  const binDir = path.join(factoryDir, 'bin');
-  const toolDir = path.join(factoryDir, 'tools', 'agent-browser');
+  const { binDir, toolDir, binaryPath, skillDataDir } = agentBrowserPaths();
 
-  const binaryName =
-    process.platform === 'win32' ? 'agent-browser.exe' : 'agent-browser';
-  const binaryPath = path.join(binDir, binaryName);
-
-  // Check if binary needs extraction by comparing SHA against build-time constant.
-  const skillDataDir = path.join(toolDir, 'skill-data');
-  let needsExtraction = !existsSync(binaryPath) || !existsSync(skillDataDir);
-  if (!needsExtraction) {
-    const onDiskSha = createHash('sha256')
-      .update(readFileSync(binaryPath))
-      .digest('hex');
-    needsExtraction = onDiskSha !== AGENT_BROWSER_BINARY_SHA256;
-  }
-
-  if (needsExtraction) {
+  if (needsAgentBrowserExtraction(binaryPath, skillDataDir)) {
     const lockPath = path.join(toolDir, '.extracting.lock');
     try {
       mkdirSync(toolDir, { recursive: true });

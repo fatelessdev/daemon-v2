@@ -15,6 +15,11 @@ import { logWarn } from '@factory/logging';
 import { assertNever } from '@factory/utils/errors';
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import {
+  arePathsEqual,
+  isPathEqualOrDescendant,
+} from '../../../shell/src/path-comparison';
+import { HOOKS_FILE_NAME } from '../constants';
 import { ConfigSyncIdentity } from './ConfigSyncIdentity';
 import {
   CONFIG_SYNC_MAX_CAPTURE_ENTRIES,
@@ -25,7 +30,6 @@ import { ConfigSyncError } from './errors';
 import {
   assertConfigDirectory,
   readConfigDirectorySync,
-  readConfigFile,
   readConfigFileSync,
 } from './files';
 import {
@@ -44,11 +48,6 @@ import {
   isConfigPayloadPath,
   isExcludedConfigPath,
 } from './validation';
-import {
-  arePathsEqual,
-  isPathEqualOrDescendant,
-} from '../../../shell/src/path-comparison';
-import { HOOKS_FILE_NAME } from '../constants';
 
 import type {
   ConfigCaptureInventory,
@@ -190,6 +189,9 @@ function pluginReferenceFile(
     pluginId: source.pluginId,
     source: pinnedSource,
     version: source.entry.version,
+    ...(source.entry.externalCommit
+      ? { externalCommit: source.entry.externalCommit }
+      : {}),
     enabled: source.enabled,
   });
   if (!parsed.success) {
@@ -342,7 +344,7 @@ async function captureConfigItem(
       source.category === ConfigItemCategory.Skill &&
       options.purpose !== ConfigPreviewPurpose.Publish &&
       relativePath !== entrypoint;
-    const file = await readConfigFile({
+    const file = readConfigFileSync({
       rootPath: source.rootPath,
       relativePath,
       allowMissing,

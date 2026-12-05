@@ -1,34 +1,53 @@
-import { logException } from '@factory/logging';
+import { logException, logInfo } from '@factory/logging';
 import { sleep } from '@factory/utils/time';
 
 import type {
-  ForegroundLease,
-  ForegroundObserver,
+  ForegroundStopCause,
+  PublicationHold,
+  PublicationHolder,
   LifecycleLiveRun,
   LifecycleRunIdentity,
   LifecycleRunState,
   RunLifecycleCoreOptions,
+  TerminalAdmission,
   WaitForLifecycleRunParams,
 } from '@/repl/lifecycle/types';
+import { captureAgentLiveness } from '@/runtime/agent/AgentRuntimeScope';
+
+import type { InterruptReason } from '@factory/droid-sdk-core/protocol/droid';
 
 type LifecycleCancellation = 'interrupt' | 'kill';
 
-const CONCURRENT_CANCELLATION_ADMISSION_MS = 250;
-const CONCURRENT_CANCELLATION_SETTLE_MS = 10_000;
+const CANCELLATION_SETTLE_MS = 10_000;
+const CANCELLATION_POLL_MS = 50;
 
 function lifecycleKey(identity: LifecycleRunIdentity): string {
   return `${identity.parentSessionId}\0${identity.runId}`;
 }
 
 /**
+ * The turns the session holds for the deliveries of one run: each one an
+ * attempt delivers under once the session's host queued it or its delivery
+ * returned.
+ */
+function heldTurnIds(admissions: ReadonlySet<TerminalAdmission>): string[] {
+  return [...admissions].flatMap(({ attempt }) =>
+    attempt && (attempt.returned || attempt.delivery.admitted)
+      ? [attempt.turnId]
+      : []
+  );
+}
+
+/**
  * Generic live ownership, waiting, recovery, cancellation fencing, and
  * terminal publication for one durable run family.
  *
- * Durable publication ownership is deliberately not stored here. A short
- * foreground lease prevents an automatic turn while an outer tool call is
- * observing the run; transcript and stable-turn evidence decide whether a
- * terminal result is still owed after that lease disappears or a process
- * restarts.
+ * Durable publication ownership is deliberately not stored here. An
+ * in-memory publication hold keeps automatic turns off a run while something
+ * other than this core publishes it, such as an outer tool call observing
+ * the run or a notice that has yet to name it. Transcript and stable-turn
+ * evidence decide whether a terminal result is still owed after that hold is
+ * released or a process restarts.
  */
 export class RunLifecycleCore<
   TState extends LifecycleRunState,
@@ -37,9 +56,23 @@ export class RunLifecycleCore<
 > {
   private readonly liveRuns = new Map<string, TLive>();
 
-  private readonly foregroundLeases = new Map<
+  /**
+   * The live runs whose terminal state has reached {@link notify}. Each stays
+   * registered while its evaluation cleans up, which can take as long as its
+   * worker takes to exit, and the session is owed nothing for that.
+   */
+  private readonly notifiedLive = new WeakSet<TLive>();
+
+  private readonly publicationHolds = new Map<string, Set<PublicationHolder>>();
+
+  /**
+   * The owed spans open for each run (see owe). One run can ride several at
+   * once: a session load notifies a run whose earlier delivery is still
+   * running, and the second joins the first's delivery.
+   */
+  private readonly owedDeliveries = new Map<
     string,
-    Set<ForegroundObserver>
+    { run: LifecycleRunIdentity; admissions: Set<TerminalAdmission> }
   >();
 
   private readonly options: RunLifecycleCoreOptions<TState, TLive, TWaitResult>;
@@ -69,47 +102,157 @@ export class RunLifecycleCore<
     return [...this.liveRuns.values()];
   }
 
-  /** Hold automatic delivery while one exact outer tool call observes a run. */
-  acquireForegroundLease(
+  /**
+   * How many of the session's runs it is still owed: each one evaluating
+   * here, until its terminal state is notified ({@link notify}), or whose
+   * terminal delivery is in flight, while an automatic turn may still carry
+   * it (`admitsTurn`). A delivery stops owing its run once `releases` accepts
+   * a turn the session holds for it; `releases` is asked once per turn, since
+   * a batch's runs share one. A run in both states counts once.
+   */
+  countOwedRuns(
+    parentSessionId: string,
+    releases: (turnId: string) => boolean
+  ): number {
+    const owed = new Map<string, LifecycleRunIdentity>();
+    for (const [key, live] of this.liveRuns) {
+      if (this.notifiedLive.has(live)) continue;
+      if (live.parentSessionId === parentSessionId) owed.set(key, live);
+    }
+    const answers = new Map<string, boolean>();
+    const released = (turnId: string): boolean => {
+      const answer = answers.get(turnId) ?? releases(turnId);
+      answers.set(turnId, answer);
+      return answer;
+    };
+    for (const [key, delivery] of this.owedDeliveries) {
+      if (
+        delivery.run.parentSessionId === parentSessionId &&
+        !heldTurnIds(delivery.admissions).some(released)
+      ) {
+        owed.set(key, delivery.run);
+      }
+    }
+    return [...owed.values()].filter((run) => this.options.admitsTurn(run))
+      .length;
+  }
+
+  /**
+   * The turns the session holds that deliver its runs' terminal results,
+   * each from the moment its host queues it or its delivery returns, until
+   * its span ends or the attempt fails. These are the turns
+   * {@link countOwedRuns} asks `releases` about.
+   */
+  heldCompletionTurnIds(parentSessionId: string): string[] {
+    return [
+      ...new Set(
+        [...this.owedDeliveries.values()].flatMap((owed) =>
+          owed.run.parentSessionId === parentSessionId
+            ? heldTurnIds(owed.admissions)
+            : []
+        )
+      ),
+    ];
+  }
+
+  /** Whether the session holds such a turn ({@link heldCompletionTurnIds}). */
+  completionQueued(parentSessionId: string): boolean {
+    return this.heldCompletionTurnIds(parentSessionId).length > 0;
+  }
+
+  /**
+   * Count `runs` as owed ({@link countOwedRuns}) while `span` runs: from this
+   * call, before its first await, until `span` settles or a reader of the
+   * count releases them. `span` keeps `admission.attempt` on its current
+   * attempt.
+   */
+  async owe<TResult>(
+    runs: readonly LifecycleRunIdentity[],
+    span: (admission: TerminalAdmission) => Promise<TResult>
+  ): Promise<TResult> {
+    const admission: TerminalAdmission = { attempt: undefined };
+    const keys = runs.map((run) => {
+      const key = lifecycleKey(run);
+      const owed = this.owedDeliveries.get(key) ?? {
+        run: { parentSessionId: run.parentSessionId, runId: run.runId },
+        admissions: new Set<TerminalAdmission>(),
+      };
+      owed.admissions.add(admission);
+      this.owedDeliveries.set(key, owed);
+      return key;
+    });
+    try {
+      return await span(admission);
+    } finally {
+      for (const key of keys) {
+        const owed = this.owedDeliveries.get(key);
+        owed?.admissions.delete(admission);
+        if (owed?.admissions.size === 0) this.owedDeliveries.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Run one terminal delivery carrying `runs` as an owed span ({@link owe}),
+   * then the publication hooks of each state `deliver` returns as delivered,
+   * in order. The hooks run after the span, so a delivered run owes nothing
+   * while it is released, and a hook that fails rejects the call.
+   */
+  async deliverOwed(
+    runs: readonly LifecycleRunIdentity[],
+    deliver: (admission: TerminalAdmission) => Promise<readonly TState[]>
+  ): Promise<void> {
+    for (const state of await this.owe(runs, deliver)) {
+      await this.terminalPublished(state);
+    }
+  }
+
+  /**
+   * Hold automatic delivery while something other than this core publishes a
+   * run. An outer tool call observing the run in the foreground also passes
+   * `onForegroundStop` to take the declines and hook stops of its nested calls.
+   */
+  acquirePublicationHold(
     identity: LifecycleRunIdentity,
-    onPermissionRejected?: () => void
-  ): ForegroundLease {
+    onForegroundStop?: (cause: ForegroundStopCause) => void
+  ): PublicationHold {
     const key = lifecycleKey(identity);
-    const observer: ForegroundObserver = { onPermissionRejected };
-    const observers = this.foregroundLeases.get(key) ?? new Set();
-    observers.add(observer);
-    this.foregroundLeases.set(key, observers);
+    const holder: PublicationHolder = { onForegroundStop };
+    const holders = this.publicationHolds.get(key) ?? new Set();
+    holders.add(holder);
+    this.publicationHolds.set(key, holders);
     return {
       release: () => {
-        observer.onPermissionRejected = undefined;
-        observers.delete(observer);
-        if (
-          observers.size === 0 &&
-          this.foregroundLeases.get(key) === observers
-        ) {
-          this.foregroundLeases.delete(key);
+        holder.onForegroundStop = undefined;
+        holders.delete(holder);
+        if (holders.size === 0 && this.publicationHolds.get(key) === holders) {
+          this.publicationHolds.delete(key);
         }
       },
-      stopPermissionRejectionRouting: () => {
-        observer.onPermissionRejected = undefined;
+      stopForegroundRouting: () => {
+        holder.onForegroundStop = undefined;
       },
     };
   }
 
   /**
-   * A rejected nested prompt ends the turn like a rejected direct call, but
-   * only for outer calls observing the run in the foreground right now. A run
-   * the model already released as running keeps going.
+   * A declined nested prompt or hook stop (`continue: false`) ends the turn
+   * like a direct one, but only for outer calls observing the run in the
+   * foreground right now. A run the model already released as running keeps
+   * going.
    */
-  endForegroundTurnOnPermissionRejection(identity: LifecycleRunIdentity): void {
-    const observers = this.foregroundLeases.get(lifecycleKey(identity));
-    for (const observer of [...(observers ?? [])]) {
-      observer.onPermissionRejected?.();
+  endForegroundTurn(
+    identity: LifecycleRunIdentity,
+    cause: ForegroundStopCause
+  ): void {
+    const holders = this.publicationHolds.get(lifecycleKey(identity));
+    for (const holder of [...(holders ?? [])]) {
+      holder.onForegroundStop?.(cause);
     }
   }
 
-  hasForegroundLease(identity: LifecycleRunIdentity): boolean {
-    return this.foregroundLeases.has(lifecycleKey(identity));
+  hasPublicationHold(identity: LifecycleRunIdentity): boolean {
+    return this.publicationHolds.has(lifecycleKey(identity));
   }
 
   async terminalPublished(state: TState): Promise<void> {
@@ -118,37 +261,30 @@ export class RunLifecycleCore<
 
   async beginCancellation(
     identity: LifecycleRunIdentity,
-    cancellation: LifecycleCancellation
+    cancellation: LifecycleCancellation,
+    interruptReason?: InterruptReason
   ): Promise<TState> {
     return await this.options.mutateState(identity, (current) => {
       if (!this.options.isActive(current)) {
         return current;
       }
-      return this.options.fenceState(current, cancellation);
+      return this.options.fenceState(current, cancellation, interruptReason);
     });
   }
 
-  /** Join only a cancellation whose durable fence is actually observable. */
-  async joinConcurrentCancellation(
-    identity: LifecycleRunIdentity
-  ): Promise<TState | undefined> {
-    const admissionDeadline = Date.now() + CONCURRENT_CANCELLATION_ADMISSION_MS;
-    let cancellationObserved = false;
-    let settleDeadline = admissionDeadline;
-    while (Date.now() <= settleDeadline) {
-      const state = this.options.readState(identity);
-      if (!state || !this.options.isActive(state)) return state;
-      if (!this.options.isUnfenced(state)) {
-        if (!cancellationObserved) {
-          cancellationObserved = true;
-          settleDeadline = Date.now() + CONCURRENT_CANCELLATION_SETTLE_MS;
-        }
-      } else if (Date.now() >= admissionDeadline) {
-        return undefined;
-      }
-      await sleep(10);
+  /**
+   * Wait for the holder of a fenced run to end it, and end it here once the
+   * holder is gone. Past the deadline the fence still stands, so the run is
+   * returned active and its holder or the next reconcile ends it.
+   */
+  async joinCancellation(identity: LifecycleRunIdentity): Promise<TState> {
+    const deadline = Date.now() + CANCELLATION_SETTLE_MS;
+    let state = await this.reconcileOne(identity);
+    while (this.options.isActive(state) && Date.now() < deadline) {
+      await sleep(CANCELLATION_POLL_MS);
+      state = await this.reconcileOne(identity);
     }
-    return undefined;
+    return state;
   }
 
   async wait(params: WaitForLifecycleRunParams): Promise<TWaitResult> {
@@ -160,9 +296,8 @@ export class RunLifecycleCore<
       const snapshot = this.options.projectWaitResult(current, live);
       if (!this.options.isActive(current)) return snapshot;
 
-      if (params.signal?.aborted) return snapshot;
       const remaining = deadline - Date.now();
-      if (remaining <= 0) return snapshot;
+      if (remaining <= 0 || params.isReleased?.()) return snapshot;
       const pollMs = Math.min(100, remaining);
       if (live) {
         await Promise.race([live.promise.catch(() => {}), sleep(pollMs)]);
@@ -172,12 +307,21 @@ export class RunLifecycleCore<
     }
   }
 
-  /** Attempt a derived, stable-ID terminal publication when no lease owns it. */
-  notify(state: TState): void {
-    if (this.foregroundLeases.has(lifecycleKey(state))) return;
+  /**
+   * Attempt a derived, stable-ID terminal publication when nothing holds it.
+   * The run is owed ({@link deliverOwed}) from this call, before its first
+   * await, and the promise settles once that delivery and its publication
+   * hooks have. From this call a live run stops counting as evaluating
+   * ({@link countOwedRuns}), held or not: a holder publishes the run itself.
+   * It never rejects.
+   */
+  async notify(state: TState): Promise<void> {
     const deliveryId = this.options.terminalDeliveryId(state);
     if (!deliveryId) return;
-    void this.deliverIfOwed(state).catch((error) => {
+    const live = this.getLive(state);
+    if (live) this.notifiedLive.add(live);
+    if (this.publicationHolds.has(lifecycleKey(state))) return;
+    await this.deliverIfOwed(state).catch((error: unknown) => {
       logException(error, '[Lifecycle] Failed to publish terminal result', {
         runId: state.runId,
       });
@@ -192,9 +336,25 @@ export class RunLifecycleCore<
   }
 
   private async deliverIfOwed(state: TState): Promise<void> {
-    if (await this.releaseIfPublished(state)) return;
-    await this.options.deliverTerminal(state);
-    await this.terminalPublished(state);
+    const ownerAlive = captureAgentLiveness();
+    await this.deliverOwed([state], async (admission) => {
+      try {
+        if (!(await this.isPublished(state))) {
+          await this.options.deliverTerminal(state, admission);
+        }
+      } catch (error) {
+        if (ownerAlive()) throw error;
+        // An agent that ends mid-delivery leaves the result owed to the parent
+        // session's recovery, exactly as a process exit would.
+        logInfo('[Lifecycle] Left terminal result owed after its agent ended', {
+          runId: state.runId,
+          reason: 'owner-ended',
+          cause: error,
+        });
+        return [];
+      }
+      return [state];
+    });
   }
 
   /**
@@ -203,9 +363,15 @@ export class RunLifecycleCore<
    * delivery or an outer call holds it.
    */
   async releaseIfPublished(state: TState): Promise<boolean> {
-    if (this.foregroundLeases.has(lifecycleKey(state))) return false;
-    if (!(await this.options.isTerminalPublished(state))) return false;
+    if (!(await this.isPublished(state))) return false;
     await this.terminalPublished(state);
     return true;
+  }
+
+  private async isPublished(state: TState): Promise<boolean> {
+    return (
+      !this.publicationHolds.has(lifecycleKey(state)) &&
+      (await this.options.isTerminalPublished(state))
+    );
   }
 }

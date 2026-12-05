@@ -1,6 +1,7 @@
 import { EventEmitter } from 'eventemitter3';
 
-import { logInfo, logWarn, MetaError } from '../../deps';
+import { logInfo, logWarn } from '../../deps';
+import { MetaError } from '../../errors';
 
 import type {
   PendingPickOptionsRequest,
@@ -24,12 +25,14 @@ export class PickOptionsRequestHandler extends EventEmitter<PickOptionsRequestHa
   >();
 
   private static buildResolutionContext(
-    pending: PendingPickOptionsRequest
+    pending: PendingPickOptionsRequest,
+    isDecision: boolean
   ): PromptResolutionContext {
     return {
       sessionId: pending.sessionId,
       associatedSessionIds: [pending.sessionId],
       ...(pending.machineId ? { machineId: pending.machineId } : {}),
+      ...(isDecision && { decidedToolUseIds: [pending.toolCallId] }),
     };
   }
 
@@ -98,7 +101,7 @@ export class PickOptionsRequestHandler extends EventEmitter<PickOptionsRequestHa
       'pickOptionsResolved',
       id,
       result,
-      PickOptionsRequestHandler.buildResolutionContext(pending)
+      PickOptionsRequestHandler.buildResolutionContext(pending, true)
     );
   }
 
@@ -118,7 +121,7 @@ export class PickOptionsRequestHandler extends EventEmitter<PickOptionsRequestHa
         'pickOptionsResolved',
         id,
         undefined,
-        PickOptionsRequestHandler.buildResolutionContext(pending)
+        PickOptionsRequestHandler.buildResolutionContext(pending, false)
       );
     }
   }
@@ -131,13 +134,16 @@ export class PickOptionsRequestHandler extends EventEmitter<PickOptionsRequestHa
    * Replaces a session's local pickers with the snapshot `restore` rebuilds,
    * publishing a single store change so a still-pending picker never
    * disappears and reappears between the clear and the restore.
+   * `keepRequestIds` names pickers the worker issued live after the snapshot
+   * was captured; they are pending whatever that snapshot says.
    */
   async reconcileSessionPickOptionsRequests(
     sessionId: string,
-    restore: () => Promise<void>
+    restore: () => Promise<void>,
+    keepRequestIds: ReadonlySet<string>
   ): Promise<void> {
     await this.batchStoreChanges(sessionId, async () => {
-      this.clearSessionRequests(sessionId, false);
+      this.clearSessionRequests(sessionId, false, keepRequestIds);
       await restore();
     });
   }
@@ -146,9 +152,12 @@ export class PickOptionsRequestHandler extends EventEmitter<PickOptionsRequestHa
    * Throws when `result` does not fit the pending request (unknown rows, or
    * several rows for a single-select picker). Callers that forward the result
    * elsewhere should check before sending so a bad selection never leaves
-   * the client.
+   * the client. Returns the request it was checked against.
    */
-  assertValidPickOptionsResult(id: string, result: PickOptionsResult): void {
+  assertValidPickOptionsResult(
+    id: string,
+    result: PickOptionsResult
+  ): PendingPickOptionsRequest {
     const pending = this.pendingRequests.get(id);
     if (!pending) {
       throw new MetaError('No pending pick-options request found with ID', {
@@ -156,6 +165,7 @@ export class PickOptionsRequestHandler extends EventEmitter<PickOptionsRequestHa
       });
     }
     PickOptionsRequestHandler.assertValidResult(pending, result);
+    return pending;
   }
 
   cancelPickOptions(id: string): void {
@@ -197,11 +207,17 @@ export class PickOptionsRequestHandler extends EventEmitter<PickOptionsRequestHa
     this.removeAllListeners();
   }
 
-  private clearSessionRequests(sessionId: string, emitResolved: boolean): void {
+  private clearSessionRequests(
+    sessionId: string,
+    emitResolved: boolean,
+    keepRequestIds?: ReadonlySet<string>
+  ): void {
     for (const request of this.getPendingPickOptionsRequestsForSession(
       sessionId
     )) {
-      this.clearPickOptions(request.requestId, { emitResolved });
+      if (!keepRequestIds?.has(request.requestId)) {
+        this.clearPickOptions(request.requestId, { emitResolved });
+      }
     }
   }
 

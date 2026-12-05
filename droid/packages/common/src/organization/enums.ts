@@ -5,6 +5,22 @@ export enum WorkosMembershipRole {
   Owner = 'owner',
 }
 
+/**
+ * How far Droid answers chat messages that do not tag it. Each level covers
+ * the ones before it. The two channel levels only take effect where proactive
+ * replies are rolled out; elsewhere they behave as `Threads`.
+ */
+export enum AmbientRepliesLevel {
+  /** Droid answers only when tagged. */
+  Off = 'off',
+  /** Replies in threads Droid is already in. */
+  Threads = 'threads',
+  /** Threads, plus top-level messages in the channels an admin picked. */
+  SelectedChannels = 'selected_channels',
+  /** Threads, plus top-level messages in every channel Droid is in. */
+  AllChannels = 'all_channels',
+}
+
 export enum ExhaustiveSubscriptionStatus {
   ACTIVE = 'active',
   TRIAL = 'trial',
@@ -17,6 +33,12 @@ export enum FactoryTier {
   TEAM_ANNUAL = 'team_annual',
   PRO_PLUS = 'pro_plus',
   MAX = 'max',
+  /**
+   * @deprecated The Ultra plan was retired and can no longer be purchased.
+   * Kept so persisted `factoryTier: 'ultra'` values (Firestore orgs,
+   * promotions, cached settings) still parse. New orgs are never assigned
+   * this tier.
+   */
   ULTRA = 'ultra',
   /**
    * The multi-seat Teams plan. Distinct from `TEAM` above, which is the
@@ -106,8 +128,33 @@ export enum OrganizationFlagReason {
   ActivePaymentMethodDisputed = 'active-payment-method-disputed',
 }
 
+/** A support decision on an org's free compute guardrails. */
+export enum FreeComputeOverrideAction {
+  /** Lifts the automated guardrails (signup IP burst, identity rules). */
+  Allow = 'allow',
+  /** Removes the org members' free hours. */
+  Block = 'block',
+}
+
 export enum CertificationTierEnum {
   Essentials = 'essentials',
   Advanced = 'advanced',
   Masters = 'masters',
+}
+
+/** Why an organization keeps Missions 2.0 shared folders off Factory's servers. */
+export enum SharedFolderRefusal {
+  /** Factory's `cloudSyncDisabled` ban, which no organization setting lifts. */
+  ComplianceBan = 'compliance_ban',
+  /** Shared folders live on Prem, which can't encrypt them with the organization's keys. */
+  Cmek = 'cmek',
+  /** The organization turned session contents sync off without opting shared folders back in. */
+  OrganizationSetting = 'organization_setting',
+}
+
+/** Keys of the texts that explain a workstream kept to one machine. */
+export enum SharedFolderRefusalMessageKey {
+  OneMachine = 'oneMachine',
+  NoSharedWorkstreams = 'noSharedWorkstreams',
+  OneMachineTarget = 'oneMachineTarget',
 }

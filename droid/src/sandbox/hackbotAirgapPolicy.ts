@@ -9,6 +9,8 @@ import os from 'os';
 import path from 'path';
 
 import { MissionV2SessionKind } from '@factory/common/session';
+import { loopCommandNames } from '@factory/droid-core/tools/definitions/cli/constants';
+import { droidCommandToolNames } from '@factory/droid-core/tools/definitions/cli/droidCli';
 import { expandTilde } from '@factory/runtime/shell/path-expansion';
 
 export const HACKBOT_AIRGAP_PROFILE = 'hackbot-airgap';
@@ -91,6 +93,14 @@ export const AIRGAP_SUBAGENT_TOOL_IDS: readonly string[] = [
   'task-stop-cli',
 ];
 
+/**
+ * The lead's loop tools: Factory 1.27.0's `droid loop` command tools, which
+ * replace `loop-cli` (src/droid-commands/loop.ts).
+ */
+export const AIRGAP_LOOP_TOOL_IDS: readonly string[] = Object.values(
+  loopCommandNames
+).map((name) => droidCommandToolNames(name).id);
+
 /** A workstream lead's tools. */
 export const AIRGAP_LEAD_TOOL_IDS: readonly string[] = [
   'spawn-agent',
@@ -99,9 +109,8 @@ export const AIRGAP_LEAD_TOOL_IDS: readonly string[] = [
   'interrupt-agent',
   'archive-agent',
   'rename-agent',
-  // Offline local-disk listener + local watchdog loop (Hackbot v8 ADR-0018).
-  'create-listener',
-  'loop-cli',
+  // Local watchdog loop (Hackbot v8 ADR-0018).
+  ...AIRGAP_LOOP_TOOL_IDS,
 ];
 
 /** A workstream agent's tools: it only reports back to its lead. */

@@ -6,3 +6,6 @@
 export const LEGACY_FACTORY_API_VERSION = '1.0.0' as const;
 
 export const JSONRPC_VERSION = '2.0' as const;
+
+/** Authenticated external daemon ingress with no recognized product caller. Not a birth origin. */
+export const DIRECT_DAEMON_REQUEST_SURFACE = 'daemon-direct';

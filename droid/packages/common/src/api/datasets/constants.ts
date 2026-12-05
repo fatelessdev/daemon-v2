@@ -2,7 +2,7 @@ export const DATASET_SCHEMA_VERSION = 0;
 export const DATASET_SOURCE_KIND = 's3-git-bundle';
 export const DATASET_STORAGE_LAYOUT_VERSION = 'v0';
 export const DATASET_FORMAT = 'harbor';
-/** Selector prefix for org-private datasets: `factory:<name>@<version>`. */
+/** Optional selector prefix for organization datasets: `factory:<name>`. */
 export const FACTORY_DATASET_REF_PREFIX = 'factory:';
 /** Reserved name of the unpublished uploads that task verification runs; never publishable. */
 export const TASK_VERIFICATION_DATASET = 'factory-task-verification';
@@ -13,7 +13,6 @@ export const DATASET_NAME_MAX_LENGTH = 128;
 export const DATASET_VERSION_MAX_LENGTH = 128;
 export const DATASET_TASK_NAME_MAX_LENGTH = 128;
 export const DATASET_TASK_PATH_MAX_LENGTH = 2_048;
-export const DATASET_TASK_TOML_MAX_BYTES = 64 * 1_024;
 export const DATASET_TASK_FILE_MAX_BYTES = 64 * 1_024;
 export const DATASET_TASK_FILES_MAX_BYTES = 256 * 1_024;
 export const DATASET_TASK_FILES_MAX_COUNT = 1_000;
@@ -31,12 +30,27 @@ export const DATASET_BUNDLE_MAX_BYTES = 2 * 1_024 * 1_024 * 1_024;
 export const DATASET_BUNDLE_CONTENT_TYPE = 'application/x-git-bundle';
 export const DATASET_TASK_ARCHIVE_CONTENT_TYPE = 'application/gzip';
 
-export const DATASET_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+/** `<name>`, or Harbor's `<org>/<name>`. */
+export const DATASET_NAME_PATTERN =
+  /^[A-Za-z0-9][A-Za-z0-9._-]*(?:\/[A-Za-z0-9][A-Za-z0-9._-]*)?$/;
+/** Harbor's tag grammar; an all-digit ref is a Harbor revision, which Factory datasets do not have. */
+export const DATASET_TAG_PATTERN = /^(?!\d+$)[a-z0-9][a-z0-9.-]*$/;
+export const DATASET_TAG_MAX_LENGTH = 128;
+/** The tag every publish moves, and the one a reference without `@<ref>` selects. */
+export const DATASET_LATEST_TAG = 'latest';
+export const DATASET_LATEST_REF = { tag: DATASET_LATEST_TAG } as const;
 export const DATASET_VERSION_PATTERN = /^[^@]+$/;
-export const DATASET_TASK_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const DATASET_TASK_NAME_SEGMENT = '[A-Za-z0-9][A-Za-z0-9._-]*';
+export const DATASET_TASK_NAME_PATTERN = new RegExp(
+  `^${DATASET_TASK_NAME_SEGMENT}$`
+);
+/** Relative POSIX path of DATASET_TASK_NAME_PATTERN segments: no traversal or `.git`. */
+export const DATASET_TASK_PATH_PATTERN = new RegExp(
+  `^${DATASET_TASK_NAME_SEGMENT}(?:/${DATASET_TASK_NAME_SEGMENT})*$`
+);
 export const DATASET_GIT_COMMIT_SHA1_PATTERN = /^[0-9a-f]{40}$/;
-export const DATASET_GIT_COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 export const DATASET_SHA256_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
+export const DATASET_TASK_DIGEST_PATTERN = /^[0-9a-f]{64}$/;
 export const FACTORY_DATASET_S3_BUCKET_PATTERN =
   /^factory-datasets-(?:dev|prod)$/;
 export const FACTORY_DATASET_S3_GIT_PREFIX_PATTERN =

@@ -3,11 +3,11 @@ import {
   TOOL_LLM_ID_FETCH_URL,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import { FACTORY_DOCS_PAGES } from './constants';
-import { FetchUrlToolResultSchema, fetchUrlToolSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 import { MODEL_TEXT_BUDGET_BYTES } from '../../utils/constants';
+import { FACTORY_DOCS_PAGES } from './constants';
+import { FetchUrlToolResultSchema, fetchUrlToolSchema } from './schema';
 
 export function getFetchUrlDescription(factoryDocsOnly = false): string {
   const capabilities = factoryDocsOnly
@@ -26,6 +26,7 @@ ${scope}Do not call for localhost or loopback hosts; private or link-local IPs (
 export const fetchUrlTool = createTool({
   id: 'fetch_url',
   llmId: TOOL_LLM_ID_FETCH_URL,
+  backendOnly: true,
   uiGroupId: ToolUIGroupId.FetchUrl,
   displayName: 'Web Fetch',
   description: getFetchUrlDescription(),

@@ -17,19 +17,42 @@ import {
 } from '@factory/utils/file-suggestions';
 
 import { DEFAULTS } from '@/components/chat/constants';
-import type { ChatFileSearch, FileSuggestion } from '@/components/chat/types';
+import type {
+  ChatFileSearch,
+  FileSuggestion,
+  MentionDraft,
+  PathQuery,
+} from '@/components/chat/types';
+import { toDraftRange, toSentIndex } from '@/hooks/composerStore';
+import type { SentComposerText } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import {
   displayWidth as getDisplayWidth,
   padEndByDisplayWidth,
 } from '@/utils/displayWidth';
+import {
+  findTaggedFileSpans,
+  taggedPathFormatter,
+} from '@/utils/extractTaggedFiles';
 import { truncateMiddle } from '@/utils/truncate';
 
 const getDefaultFileDescription = () =>
   getI18n().t('common:fileSuggestions.file');
 
 const MAX_SEARCH_RESULTS = 100;
+
+/**
+ * How the composer spells a picked path: a draft read for @ tags gets a tag
+ * spelling that reads back whole in the draft around it, while one read as
+ * typed (a shell command, a built-in command's arguments) gets the path
+ * itself, since tag quotes would become part of it.
+ */
+const pickedPathSpeller = (
+  readsTags: boolean,
+  draft: MentionDraft
+): ((filePath: string) => string | undefined) =>
+  readsTags ? taggedPathFormatter(draft) : (filePath) => filePath;
 
 export class ChatFileSuggestions {
   private readonly workingDirectory: string;
@@ -140,19 +163,38 @@ export class ChatFileSuggestions {
   }
 
   /**
-   * Extract @path syntax from text and return the path part
+   * The @ mention around the cursor: the path to search for and the range a
+   * pick replaces. In a draft read for @ tags, typing extends a closed quoted
+   * tag only just before its closing quote, so that is the one place in it
+   * with a query (`closedTag`), and a pick there replaces the whole tag.
+   * Anywhere else in it the mention is finished: Enter sends, and nothing is
+   * spliced into it.
    */
-  static extractPathQuery({
-    text,
-    cursorPosition,
-  }: {
-    text: string;
-    cursorPosition: number;
-  }): {
-    pathQuery: string;
-    startIndex: number;
-    endIndex: number;
-  } | null {
+  private static findPathQuery(
+    text: string,
+    cursorPosition: number,
+    readsTags: boolean
+  ): Omit<PathQuery, 'draft'> | null {
+    const quotedTag = readsTags
+      ? findTaggedFileSpans(text).find(
+          ({ start, end }) =>
+            start < cursorPosition &&
+            cursorPosition < end &&
+            (text[start + 1] === '"' || text[start + 1] === "'")
+        )
+      : undefined;
+    if (quotedTag) {
+      const { start, end } = quotedTag;
+      return cursorPosition === end - 1
+        ? {
+            pathQuery: text.substring(start + 2, end - 1),
+            startIndex: start,
+            endIndex: end,
+            closedTag: true,
+          }
+        : null;
+    }
+
     const atIndex = findFileMentionStart(text, cursorPosition);
 
     if (atIndex === -1) {
@@ -170,10 +212,56 @@ export class ChatFileSuggestions {
       pathQuery: text.substring(atIndex + 1, pathEndIndex),
       startIndex: atIndex,
       endIndex: pathEndIndex,
+      closedTag: false,
     };
   }
 
-  async getSuggestions(pathQuery: string): Promise<FileSuggestion[]> {
+  /**
+   * The path query around the cursor in a composer draft, found in the text
+   * submission sends, where a quote inside a collapsed paste opens or closes
+   * a tag. A pick never rewrites a paste, so a mention that reaches into one
+   * has no query.
+   */
+  static extractPathQuery({
+    sent,
+    cursorPosition,
+    readsTags,
+  }: {
+    sent: SentComposerText;
+    cursorPosition: number;
+    readsTags: boolean;
+  }): PathQuery | null {
+    const sentCursor = toSentIndex(sent, cursorPosition);
+    if (sentCursor === undefined) return null;
+
+    const query = ChatFileSuggestions.findPathQuery(
+      sent.text,
+      sentCursor,
+      readsTags
+    );
+    if (!query) return null;
+    const { startIndex, endIndex } = query;
+    const shown = toDraftRange(sent, { start: startIndex, end: endIndex });
+    return shown &&
+      sent.draft.substring(shown.start, shown.end) ===
+        sent.text.substring(startIndex, endIndex)
+      ? {
+          ...query,
+          startIndex: shown.start,
+          endIndex: shown.end,
+          draft: {
+            before: sent.text.substring(0, startIndex),
+            after: ` ${sent.text.substring(endIndex)}`,
+          },
+        }
+      : null;
+  }
+
+  async getSuggestions(
+    pathQuery: string,
+    readsTags: boolean,
+    draft: MentionDraft
+  ): Promise<FileSuggestion[]> {
     try {
       const files = this.search
         ? await this.search({
@@ -190,8 +278,13 @@ export class ChatFileSuggestions {
               resolveRipgrepPath: ChatFileSuggestions.resolveRipgrepPath,
             })
           ).files;
+      const spell = pickedPathSpeller(readsTags, draft);
       return ChatFileSuggestions.formatSuggestions(
-        files.map((filePath) => this.createFileSuggestion(filePath))
+        files
+          // Only paths a pick can spell in this draft: any other tag would
+          // attach nothing, or a different file.
+          .filter((filePath) => spell(filePath) !== undefined)
+          .map((filePath) => this.createFileSuggestion(filePath))
       );
     } catch (error) {
       logException(error, 'Error occurred while fetching file suggestions');
@@ -203,47 +296,40 @@ export class ChatFileSuggestions {
    * Complete a file path by replacing the query with the selected suggestion
    */
   static completeFilePath({
-    text,
+    sent,
     cursorPosition,
     selectedSuggestion,
+    readsTags,
   }: {
-    text: string;
+    sent: SentComposerText;
     cursorPosition: number;
     selectedSuggestion: FileSuggestion;
+    readsTags: boolean;
   }): { newText: string; newCursorPosition: number } {
+    const text = sent.draft;
     const extraction = ChatFileSuggestions.extractPathQuery({
-      text,
+      sent,
       cursorPosition,
+      readsTags,
     });
 
     if (!extraction) {
       return { newText: text, newCursorPosition: cursorPosition };
     }
 
-    const { startIndex, endIndex } = extraction;
-    const beforePath = text.substring(0, startIndex + 1); // Include the @
-    const afterPath = text.substring(endIndex);
+    // Spelled in place: a quote that reads back whole on its own can still
+    // close an earlier unclosed quoted tag, which would attach another file.
+    const pickedPath = pickedPathSpeller(
+      readsTags,
+      extraction.draft
+    )(selectedSuggestion.value);
+    if (pickedPath === undefined) {
+      return { newText: text, newCursorPosition: cursorPosition };
+    }
 
-    // Add trailing space when user selects a suggestion (like Claude Code)
-    const newText = `${beforePath}${selectedSuggestion.value} ${afterPath}`;
-    const newCursorPosition =
-      startIndex + 1 + selectedSuggestion.value.length + 1;
+    const newText = `${text.substring(0, extraction.startIndex)}@${pickedPath} ${text.substring(extraction.endIndex)}`;
+    const newCursorPosition = extraction.startIndex + 1 + pickedPath.length + 1;
 
     return { newText, newCursorPosition };
-  }
-
-  /**
-   * Check if cursor is currently in a @path context
-   */
-  static isInPathContext({
-    text,
-    cursorPosition,
-  }: {
-    text: string;
-    cursorPosition: number;
-  }): boolean {
-    return (
-      ChatFileSuggestions.extractPathQuery({ text, cursorPosition }) !== null
-    );
   }
 }

@@ -2,8 +2,12 @@ import {
   SessionListingMessageEventSchema,
   SessionListingTextBlockSchema,
 } from '@factory/common/session';
-import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  isSystemNotice,
+  MessageRole,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 
+import { cleanMessage } from '../messages';
 import {
   MAX_SPAN_CHARS,
   MAX_SPAN_MESSAGES,
@@ -12,7 +16,6 @@ import {
 } from './constants';
 import { withoutSystemReminders } from './extract';
 import { MessageEventIdSchema } from './schemas';
-import { cleanMessage } from '../messages';
 
 import type { ComposedSpans, SessionSpanRow, SessionSpanTail } from './types';
 
@@ -76,7 +79,10 @@ export function utteranceOfEvent(
   const parsed = SessionListingMessageEventSchema.safeParse(event);
   if (!parsed.success) return undefined;
   const { role, content } = parsed.data.message;
-  if (role !== MessageRole.User && role !== MessageRole.Assistant) {
+  if (
+    isSystemNotice(parsed.data.message) ||
+    (role !== MessageRole.User && role !== MessageRole.Assistant)
+  ) {
     return undefined;
   }
 

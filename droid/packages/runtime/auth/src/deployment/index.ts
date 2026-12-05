@@ -10,16 +10,16 @@ import {
 } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
-import { AUTH_DEPLOYMENT_SELECTION_FILENAME } from './constants';
-import { AuthDeploymentSelectionError } from './errors';
-import { AuthDeploymentSchema, AuthDeploymentSelectionSchema } from './schemas';
+import { withFileLock } from '../../../file-lock/src';
 import { parseJsonResponse } from '../auth/common/parse-response';
 import { canonicalizePremOrigin } from '../auth/prem/config';
 import { resolveCredentialsBaseDir } from '../credentials/presence';
-import { withFileLock } from '../storage/common/fileLock';
+import { AUTH_DEPLOYMENT_SELECTION_FILENAME } from './constants';
+import { AuthDeploymentSelectionError } from './errors';
+import { AuthDeploymentSchema, AuthDeploymentSelectionSchema } from './schemas';
 
-import type { AuthDeployment } from './schemas';
 import type { CredentialsStorageConfig } from '../storage/common/types';
+import type { AuthDeployment } from './schemas';
 
 /** Local deployment preference, independent of whether credentials are saved. */
 export class AuthDeploymentSelectionStore {
@@ -47,10 +47,13 @@ export class AuthDeploymentSelectionStore {
         };
   }
 
-  /** A missing file means Factory; malformed or unreadable files never do. */
+  /** A missing or empty file means Factory; malformed or unreadable files never do. */
   load(): { deployment: AuthDeployment; revision?: string } {
     try {
       const text = readFileSync(this.filePath, 'utf8');
+      // The Linux sandbox write-denies this path; when it is missing, bubblewrap
+      // leaves an empty mount-point file that outlives an abnormal exit.
+      if (text.trim() === '') return { deployment: { kind: 'factory' } };
       const record = parseJsonResponse(
         text,
         AuthDeploymentSelectionSchema,

@@ -1,5 +1,5 @@
-import { WorktreeProfileTrustError } from './errors';
 import { getDaemonFolderTrust } from '../../../utils/folder-trust';
+import { WorktreeProfileTrustError } from './errors';
 
 import type { DaemonFolderTrust } from '../../../utils/folder-trust';
 import type { WorktreeSetupProfileFile } from '@factory/droid-sdk-core/protocol/daemon';

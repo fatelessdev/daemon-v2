@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { execFile, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -13,33 +14,40 @@ import { isMissingPathError } from '@factory/utils/errors/errorCode';
 import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 import { formatShellCommand } from '@factory/utils/git';
 
-import {
-  CHECKOUT_ROOT_LOOKUP_TIMEOUT_MS,
-  UNREACHABLE_ROOT_RETRY_MS,
-} from './constants';
-import { WorktreeCreationSnapshotState } from './enums';
-import { SetupOutputSnapshotSchema } from './schemas';
 import { getProcessEnvironment } from '../../environment/src';
-import { expandTilde, findGitRoot, wrapWorkloadCommand } from '../../shell/src';
+import {
+  expandTilde,
+  findGitRoot,
+  signalProcessGroup,
+  wrapWorkloadCommand,
+} from '../../shell/src';
 import {
   discoverGitRootAsync,
   discoverGitRootSync,
 } from '../../shell/src/git-discovery';
 import { isPathEqualOrDescendant } from '../../shell/src/path-comparison';
 import { getUserFactoryDir } from '../../spec-paths/src';
+import {
+  CHECKOUT_ROOT_LOOKUP_TIMEOUT_MS,
+  UNREACHABLE_ROOT_RETRY_MS,
+  WORKTREE_TRASH_DIRECTORY,
+} from './constants';
+import { WorktreeCreationSnapshotState } from './enums';
+import { SetupOutputSnapshotSchema } from './schemas';
 
+import type { GitRootDiscoveryResult } from '../../shell/src/types';
 import type {
   CheckoutHead,
   CreateWorktreeResult,
   EphemeralWorktreeSetupReceipt,
   SetupOutputSnapshot,
+  StoppableGitResult,
   WorktreeCheckoutControls,
   WorktreeInfo,
   WorktreeSessionInfo,
   WorktreeStatusEntries,
   WorktreeUserWorkState,
 } from './types';
-import type { GitRootDiscoveryResult } from '../../shell/src/types';
 import type { ChildProcess } from 'node:child_process';
 
 const execFileAsync = promisify(execFile);
@@ -48,7 +56,7 @@ const DIRECTORY_SIZE_STAT_BATCH = 64;
 /** How long a stopped checkout's processes get after each kill signal. */
 const STOPPED_CHECKOUT_EXIT_GRACE_MS = 5_000;
 /** Matches `execFile`'s default output buffer. */
-const STOPPABLE_GIT_OUTPUT_MAX_CHARS = 1024 * 1024;
+const STOPPABLE_GIT_OUTPUT_CAP = 1024 * 1024;
 
 function isUnknownRecord(
   value: unknown
@@ -101,7 +109,7 @@ function toGitCommandError(args: string[], error: unknown): MetaError {
  * matters (e.g., NUL-separated `git status -z` output where trimming would
  * corrupt status entries with leading spaces).
  */
-async function executeGitCommandRaw(
+export async function executeGitCommandRaw(
   args: string[],
   cwd?: string
 ): Promise<string> {
@@ -118,7 +126,7 @@ async function executeGitCommandRaw(
   }
 }
 
-async function executeGitCommand(
+export async function executeGitCommand(
   args: string[],
   cwd?: string
 ): Promise<string> {
@@ -127,9 +135,7 @@ async function executeGitCommand(
 
 /** Git's own output is small; a hook printing without end must not grow it. */
 function appendBoundedOutput(current: string, chunk: string): string {
-  return current.length >= STOPPABLE_GIT_OUTPUT_MAX_CHARS
-    ? current
-    : current + chunk;
+  return current.length >= STOPPABLE_GIT_OUTPUT_CAP ? current : current + chunk;
 }
 
 /** Resolves once `child` has exited, or after `timeoutMs` if it has not. */
@@ -146,19 +152,16 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
   });
 }
 
-function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
+function signalStoppedGit(child: ChildProcess, signal: NodeJS.Signals): void {
   if (child.pid !== undefined && process.platform !== 'win32') {
     try {
-      process.kill(-child.pid, signal);
+      signalProcessGroup(child.pid, signal);
     } catch (error) {
-      // ESRCH: every process in the group has already exited.
-      const code = getErrorCode(error);
-      if (code !== 'ESRCH') {
-        logWarn('[Daemon] Worktree failed to signal a stopped checkout', {
-          code,
-          errorName: getErrorName(error),
-        });
-      }
+      logWarn('[Daemon] Worktree failed to signal a stopped checkout', {
+        code: getErrorCode(error),
+        errorName: getErrorName(error),
+        signal,
+      });
     }
   }
   // Windows has no process groups; elsewhere this is a no-op once the group
@@ -171,39 +174,62 @@ function signalProcessGroup(child: ChildProcess, signal: NodeJS.Signals): void {
  * SIGKILL for anything in the group that outlived the grace period.
  */
 async function stopProcessGroup(child: ChildProcess): Promise<void> {
-  signalProcessGroup(child, 'SIGTERM');
+  signalStoppedGit(child, 'SIGTERM');
   await waitForExit(child, STOPPED_CHECKOUT_EXIT_GRACE_MS);
-  signalProcessGroup(child, 'SIGKILL');
+  signalStoppedGit(child, 'SIGKILL');
   await waitForExit(child, STOPPED_CHECKOUT_EXIT_GRACE_MS);
 }
 
 /**
- * `executeGitCommandRaw` for a command the caller can stop. The child leads
- * its own process group (`execFile` does not pass `detached` through, hence
- * `spawn`), so stopping it also stops what git started under it: checkout
- * filters such as Git LFS, and hooks, which killing git alone would leave
- * running. A stopped command rejects with the signal's reason once its
- * processes are gone.
+ * Runs git as the leader of its own process group (`execFile` does not pass
+ * `detached` through, hence `spawn`), so stopping it also stops what git
+ * started under it: filters such as Git LFS, remote helpers, and hooks,
+ * which killing git alone would leave running. Aborting `signal` stops the
+ * group and rejects with the signal's reason once the group has been killed;
+ * a process in it can take a moment more to exit. stdout past `maxBytes`
+ * stops the group too and reports `overflow`; without `maxBytes`, output
+ * past the default cap is dropped. Otherwise rejects only when git cannot be
+ * started.
  */
-function executeStoppableGitCommand(
+export function runStoppableGitCommand(
   args: string[],
   cwd: string,
-  { signal, env }: WorktreeCheckoutControls
-): Promise<void> {
+  {
+    signal,
+    env,
+    input,
+    maxBytes,
+  }: {
+    signal?: AbortSignal;
+    /** Set over the inherited environment; `undefined` unsets a variable. */
+    env?: Readonly<Record<string, string | undefined>>;
+    input?: Buffer;
+    maxBytes?: number;
+  } = {}
+): Promise<StoppableGitResult> {
   return new Promise((resolve, reject) => {
-    const workload = wrapWorkloadCommand('git', args);
+    signal?.throwIfAborted();
+    const childEnv = { ...getProcessEnvironment(), ...env, LC_ALL: 'C' };
+    const workload = wrapWorkloadCommand('git', args, { cwd, env: childEnv });
     const child = spawn(workload.command, workload.args, {
       cwd,
-      env: { ...getProcessEnvironment(), ...env, LC_ALL: 'C' },
+      env: childEnv,
       detached: process.platform !== 'win32',
-      // Nothing answers a prompt here, so a read gets end-of-file instead of
-      // waiting forever.
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    let stdout = '';
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let overflow = false;
     let stderr = '';
-    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
-      stdout = appendBoundedOutput(stdout, chunk);
+    child.stdout.on('data', (chunk: Buffer) => {
+      if (overflow) return;
+      size += chunk.length;
+      if (size <= (maxBytes ?? STOPPABLE_GIT_OUTPUT_CAP)) {
+        chunks.push(chunk);
+      } else if (maxBytes !== undefined) {
+        overflow = true;
+        void stopProcessGroup(child);
+      }
     });
     child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
       stderr = appendBoundedOutput(stderr, chunk);
@@ -214,46 +240,73 @@ function executeStoppableGitCommand(
     signal?.addEventListener('abort', onAbort, { once: true });
     child.once('error', (error) => {
       signal?.removeEventListener('abort', onAbort);
-      reject(toGitCommandError(args, error));
+      reject(error);
     });
     child.once('close', (code, exitSignal) => {
       signal?.removeEventListener('abort', onAbort);
       if (signal?.aborted) {
         return;
       }
-      if (code === 0) {
-        resolve();
-        return;
-      }
-      const exitError = new MetaError('git exited with an error', {
+      resolve({
         exitCode: code,
-        signal: exitSignal,
+        exitSignal,
+        stdout: Buffer.concat(chunks),
+        stderr,
+        overflow,
       });
-      reject(
-        toGitCommandError(args, Object.assign(exitError, { stdout, stderr }))
-      );
     });
+    // git may exit before reading all of its input. Past the input, nothing
+    // answers a prompt, so a read gets end-of-file instead of waiting forever.
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
   });
 }
 
+/**
+ * `executeGitCommandRaw` for a command the caller can stop; see
+ * `runStoppableGitCommand`.
+ */
+async function executeStoppableGitCommand(
+  args: string[],
+  cwd: string,
+  controls: WorktreeCheckoutControls
+): Promise<void> {
+  let result: StoppableGitResult;
+  try {
+    result = await runStoppableGitCommand(args, cwd, controls);
+  } catch (error) {
+    if (controls.signal?.aborted) throw error;
+    throw toGitCommandError(args, error);
+  }
+  if (result.exitCode === 0) return;
+  const exitError = new MetaError('git exited with an error', {
+    exitCode: result.exitCode,
+    signal: result.exitSignal,
+  });
+  throw toGitCommandError(
+    args,
+    Object.assign(exitError, {
+      stdout: result.stdout.toString('utf8'),
+      stderr: result.stderr,
+    })
+  );
+}
+
 export async function listWorktrees(repoRoot: string): Promise<WorktreeInfo[]> {
-  const output = await executeGitCommand(
-    ['worktree', 'list', '--porcelain'],
+  // NUL-terminated, because a path may hold a newline, which the line format
+  // prints as it is.
+  const output = await executeGitCommandRaw(
+    ['worktree', 'list', '--porcelain', '-z'],
     repoRoot
   );
 
-  if (!output) {
-    return [];
-  }
-
   const worktrees: WorktreeInfo[] = [];
-  const blocks = output.split(/\n\s*\n/);
-
-  for (const block of blocks) {
-    const lines = block.split('\n').filter(Boolean);
+  for (const block of output.split('\0\0')) {
+    const lines = block.split('\0').filter(Boolean);
     let wtPath = '';
     let branch = '';
     let head = '';
+    let locked = false;
 
     for (const line of lines) {
       if (line.startsWith('worktree ')) {
@@ -262,11 +315,18 @@ export async function listWorktrees(repoRoot: string): Promise<WorktreeInfo[]> {
         head = line.slice('HEAD '.length);
       } else if (line.startsWith('branch ')) {
         branch = line.slice('branch '.length);
+      } else if (line === 'locked' || line.startsWith('locked ')) {
+        locked = true;
       }
     }
 
     if (wtPath) {
-      worktrees.push({ path: wtPath, branch, head });
+      worktrees.push({
+        path: wtPath,
+        branch,
+        head,
+        ...(locked ? { locked } : {}),
+      });
     }
   }
 
@@ -337,30 +397,18 @@ async function isWorktreeStillRegistered(
 }
 
 /**
- * Remove what a stopped `git worktree add` left behind: the checkout
- * directory when the add created it, the checkout's registration, and the
- * branch the add created. Best-effort, because the stop is the error that
- * matters.
+ * Remove a checkout that was never marked Factory's, which the removal of
+ * marked checkouts (`cleanupWorktree`) refuses: one whose `git worktree add`
+ * was stopped, or whose mark could not be written. Drops the checkout's
+ * registration, with the files git checked out for it, then the branch the
+ * add created. Best-effort, because the failure that led here is the error
+ * that matters.
  */
-async function discardStoppedWorktreeAdd(
+export async function discardUnmarkedCheckout(
   repoRoot: string,
   worktreePath: string,
-  {
-    createdDirectory,
-    newBranch,
-  }: { createdDirectory: boolean; newBranch?: string }
+  newBranch?: string
 ): Promise<void> {
-  if (createdDirectory) {
-    try {
-      await fs.promises.rm(worktreePath, { recursive: true, force: true });
-    } catch (error) {
-      logWarn('[Daemon] Worktree failed to delete a stopped checkout', {
-        code: getErrorCode(error),
-        errorName: getErrorName(error),
-        state: 'stopped_checkout_cleanup_failed',
-      });
-    }
-  }
   // Each step fails harmlessly when git's own SIGTERM cleanup, or an early
   // stop, got there first, so only a failure that left its target behind is
   // reported. Forced twice because a checkout stopped mid-add is still locked
@@ -373,10 +421,10 @@ async function discardStoppedWorktreeAdd(
     );
   } catch (error) {
     if (await isWorktreeStillRegistered(repoRoot, worktreePath)) {
-      logWarn('[Daemon] Worktree failed to unregister a stopped checkout', {
+      logWarn('[Daemon] Worktree failed to unregister an unmarked checkout', {
         code: getErrorCode(error),
         errorName: getErrorName(error),
-        state: 'stopped_checkout_unregister_failed',
+        state: 'unmarked_checkout_unregister_failed',
       });
     }
   }
@@ -386,11 +434,11 @@ async function discardStoppedWorktreeAdd(
     } catch (error) {
       if (await branchExists(repoRoot, newBranch)) {
         logWarn(
-          '[Daemon] Worktree failed to delete a stopped checkout branch',
+          '[Daemon] Worktree failed to delete an unmarked checkout branch',
           {
             code: getErrorCode(error),
             errorName: getErrorName(error),
-            state: 'stopped_checkout_branch_cleanup_failed',
+            state: 'unmarked_checkout_branch_cleanup_failed',
           }
         );
       }
@@ -422,16 +470,34 @@ export function resolveWorktreesRoot(worktreeDirectory?: string): string {
 }
 
 /**
- * Sums file sizes under `directoryPath` without following symlinks. The walk
- * produces an estimate, so it degrades instead of failing: the deadline ends
- * it with whatever was counted so far, and an unreadable subdirectory or file
- * only removes itself from the total. Only the root directory's readdir
- * error propagates, because then there is nothing to estimate at all.
+ * What one file takes on disk: its allocated blocks, which is what `du`
+ * counts. Windows reports no block count, so there it is the file's length.
  */
-async function getDirectoryFileSizeBytes(
+export function fileDiskBytes(stat: fs.Stats): number {
+  return process.platform === 'win32' ? stat.size : stat.blocks * 512;
+}
+
+type FolderListener = (folderPath: string, bytes: number) => void;
+
+/**
+ * The arm of {@link measureFolders} that runs in this process, where `du` is
+ * not the one to ask. Reports each folder `level` levels below `directoryPath`
+ * at the sum of the files under it, each at {@link fileDiskBytes}, without
+ * following symlinks; a file above that level is in no folder's total and is
+ * not read. Gives what it summed, or undefined once `deadline` passes: a sum
+ * the deadline cuts is no size. It takes a directory's folders in the order
+ * of their names, so which folders a cut pass finished does not turn on the
+ * order the filesystem gives them in. It reads no device, so what is mounted
+ * below a folder is in that folder's total. An unreadable subdirectory or
+ * file only removes itself from the total. Only the directory's own readdir
+ * error propagates, because then there is nothing to total at all.
+ */
+async function sumFolders(
   directoryPath: string,
-  deadline: number
-): Promise<number> {
+  level: number,
+  deadline: number,
+  onFolder: FolderListener
+): Promise<number | undefined> {
   const entries = await fs.promises.readdir(directoryPath, {
     withFileTypes: true,
   });
@@ -441,7 +507,7 @@ async function getDirectoryFileSizeBytes(
   for (const entry of entries) {
     if (entry.isDirectory()) {
       directoryPaths.push(path.join(directoryPath, entry.name));
-    } else if (entry.isFile()) {
+    } else if (entry.isFile() && level <= 0) {
       filePaths.push(path.join(directoryPath, entry.name));
     }
   }
@@ -451,20 +517,20 @@ async function getDirectoryFileSizeBytes(
     start += DIRECTORY_SIZE_STAT_BATCH
   ) {
     if (Date.now() >= deadline) {
-      return sizeBytes;
+      return undefined;
     }
     const batchSizes = await Promise.all(
       filePaths
         .slice(start, start + DIRECTORY_SIZE_STAT_BATCH)
         .map(async (filePath) => {
           try {
-            return (await fs.promises.stat(filePath)).size;
+            return fileDiskBytes(await fs.promises.stat(filePath));
           } catch (error) {
             // An unreadable file only removes itself from the estimate.
             logWarnOnce(
               'worktree-size-stat-failed',
               '[Daemon] Worktree skipping an unreadable file in a size estimate',
-              { cause: error }
+              { errorName: getErrorName(error) }
             );
             return 0;
           }
@@ -474,69 +540,198 @@ async function getDirectoryFileSizeBytes(
       sizeBytes += batchSize;
     }
   }
-  for (const childPath of directoryPaths) {
+  for (const childPath of directoryPaths.sort()) {
     if (Date.now() >= deadline) {
-      return sizeBytes;
+      return undefined;
     }
     try {
-      sizeBytes += await getDirectoryFileSizeBytes(childPath, deadline);
+      const childBytes = await sumFolders(
+        childPath,
+        level - 1,
+        deadline,
+        onFolder
+      );
+      if (childBytes === undefined) {
+        return undefined;
+      }
+      sizeBytes += childBytes;
     } catch (error) {
       // An unreadable subdirectory only removes itself from the estimate.
       logWarnOnce(
         'worktree-size-readdir-failed',
         '[Daemon] Worktree skipping an unreadable directory in a size estimate',
-        { cause: error }
+        { errorName: getErrorName(error) }
       );
     }
+  }
+  if (level === 0) {
+    onFolder(directoryPath, sizeBytes);
   }
   return sizeBytes;
 }
 
-/** First whitespace-delimited field of `du -k` output, scaled to bytes. */
-function parseDuKilobytes(stdout: string): number | undefined {
-  const kilobytes = Number.parseInt(stdout.split(/\s+/, 1)[0] ?? '', 10);
-  return Number.isFinite(kilobytes) ? kilobytes * 1024 : undefined;
+/**
+ * The `du` arm of {@link measureFolders}: one process, whatever the tree holds.
+ * It is not told to stay on one filesystem: `-x` leaves out every file an
+ * overlay numbers apart from its folder, so what is mounted below a folder is
+ * in that folder's total, as in {@link sumFolders}. `-l` counts a file in
+ * every folder that holds a link to it, so a folder's total is the same
+ * whatever else the run visited. `-k` fixes the unit whatever the environment
+ * says. Its stderr is not read and its exit status is no verdict: `du` exits
+ * 1 when it could not read something and has still printed each folder at
+ * what it could. A `du` that ends without its root record, and not by the
+ * deadline, is logged once with how it ended.
+ *
+ * `du` prints names raw, as the bytes the filesystem holds, so a name can
+ * hold a line break, a tab, text shaped like another folder's record, or
+ * bytes that are no UTF-8. A record is therefore found in the bytes by what
+ * no name can spell: a tab followed by the operand. The operand, `<root>/.`,
+ * holds two separators at least, and after a tab the two names `du` prints
+ * below it can supply one. A record ends where the next begins, so the record
+ * in hand when `du` is cut is not reported. `du` prints the root last, once
+ * it has totalled everything below it: that record, ended by its line break,
+ * is the proof that the pass ran to its end.
+ */
+function measureFoldersWithDu(
+  root: string,
+  level: number,
+  deadline: number,
+  onFolder: FolderListener
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const operand = `${root}/.`;
+    const mark = Buffer.from(`\t${operand}`);
+    const child: ChildProcess = spawn(
+      'du',
+      ['-l', '-k', '-d', String(level), '--', operand],
+      { stdio: ['ignore', 'pipe', 'ignore'] }
+    );
+    let failure: unknown;
+    child.once('error', (error) => {
+      failure = error;
+    });
+    let cut = false;
+    const timer = setTimeout(() => {
+      cut = true;
+      child.kill();
+    }, deadline - Date.now());
+    // Joined once, not per folder: a path `path.join` returns keeps the
+    // pieces it was built from, four times its own memory, and a scan holds
+    // every folder's path.
+    const stem = path.join(root, '/');
+    const report = (kilobytes: string, below: Buffer): void => {
+      // Bytes that are no UTF-8 would decode to the string of another name:
+      // no string is that folder's path, so it is not reported.
+      if (!/^\d+$/.test(kilobytes) || !isUtf8(below)) {
+        return;
+      }
+      const names = below.toString();
+      // '' is the root and '/a/b' two levels below it: a name holds no '/'.
+      if (names.split('/').length - 1 === level) {
+        onFolder(
+          names === '' ? root : stem + names.slice(1),
+          Number(kilobytes) * 1024
+        );
+      }
+    };
+    // The size of the record in hand, and what `du` has printed since its mark.
+    let kilobytes = '';
+    let pending: Buffer = Buffer.alloc(0);
+    // A `du` that could not start for want of a descriptor has no stdout.
+    child.stdout?.on('data', (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk]);
+      for (
+        let at = pending.indexOf(mark);
+        at !== -1;
+        at = pending.indexOf(mark)
+      ) {
+        // Before a mark: the rest of the record in hand, then the next's size.
+        const before = pending.subarray(0, at);
+        const end = before.lastIndexOf('\n');
+        report(kilobytes, before.subarray(0, end));
+        kilobytes = before.subarray(end + 1).toString('latin1');
+        pending = pending.subarray(at + mark.length);
+      }
+    });
+    // A `du` that could not start closes too, having printed nothing.
+    child.once('close', (exitCode, signal) => {
+      clearTimeout(timer);
+      const whole = kilobytes !== '' && pending.toString('latin1') === '\n';
+      if (whole) {
+        report(kilobytes, Buffer.alloc(0));
+      } else if (!cut) {
+        logWarnOnce(
+          'folder-size-du-failed',
+          '[Daemon] du ended without totalling the folders it was asked for',
+          { errorName: getErrorName(failure), exitCode, signal }
+        );
+      }
+      resolve(whole);
+    });
+  });
 }
 
 /**
- * Estimates the disk footprint of a checkout without following symlinks.
- * POSIX `du` reports allocated blocks efficiently; Windows falls back to file
- * sizes because it has no equivalent system utility. The result is a lower
- * bound when the scan hit unreadable entries or its deadline.
+ * The one measurer of what folders hold on disk. Calls `onFolder` for each
+ * folder exactly `level` levels below `root` (`root` itself at level 0) once
+ * its total is whole, and resolves when nothing it started is still running:
+ * to true when it ran to its end, to false when `deadline` cut it or it could
+ * not start. Past its deadline it starts nothing. A folder it did not finish
+ * is never reported, and a folder holding something unreadable is reported at
+ * what could be read. It follows no symlink below `root` and never rejects.
+ * It is right for an absolute `root` and a `level` of at most 2, where no
+ * folder name can spell the mark the `du` arm finds a record by: its callers
+ * pass a resolved path and level 0 or 2.
+ */
+export async function measureFolders(
+  root: string,
+  level: number,
+  deadline: number,
+  onFolder: FolderListener
+): Promise<boolean> {
+  if (Date.now() >= deadline) {
+    return false;
+  }
+  // `du` wherever a cut loses nothing it had totalled. For the root alone it
+  // has one record to write, so any `du` will do, and Windows has none. For
+  // the folders below, a cut pass keeps those whose records had reached the
+  // pipe: GNU `du` writes each as its folder finishes, BSD `du` holds 16 KiB
+  // back, so only Linux asks it.
+  const byDu =
+    level === 0 ? process.platform !== 'win32' : process.platform === 'linux';
+  return byDu
+    ? measureFoldersWithDu(root, level, deadline, onFolder)
+    : sumFolders(root, level, deadline, onFolder).then(
+        (total) => total !== undefined,
+        (error: unknown) => {
+          logWarn('[Daemon] Could not measure a folder', {
+            errorName: getErrorName(error),
+          });
+          return false;
+        }
+      );
+}
+
+/**
+ * What a checkout holds on disk, as {@link measureFolders} counts it, or
+ * undefined when it was not totalled within the timeout.
  */
 export async function getDirectorySizeBytes(
   directoryPath: string
 ): Promise<number | undefined> {
-  try {
-    if (process.platform === 'win32') {
-      return await getDirectoryFileSizeBytes(
-        directoryPath,
-        Date.now() + DIRECTORY_SIZE_TIMEOUT_MS
-      );
+  let sizeBytes: number | undefined;
+  await measureFolders(
+    directoryPath,
+    0,
+    Date.now() + DIRECTORY_SIZE_TIMEOUT_MS,
+    (_folderPath, bytes) => {
+      sizeBytes = bytes;
     }
-    const { stdout } = await execFileAsync('du', ['-sk', '--', directoryPath], {
-      maxBuffer: 1024 * 1024,
-      timeout: DIRECTORY_SIZE_TIMEOUT_MS,
-    });
-    return parseDuKilobytes(stdout);
-  } catch (error) {
-    // `du` exits non-zero whenever any entry was unreadable, but the total it
-    // printed is still a usable lower bound; a failed run only counts as a
-    // failure when it produced no total at all (e.g. the timeout killed it).
-    const stdout =
-      error && typeof error === 'object' && 'stdout' in error
-        ? error.stdout
-        : undefined;
-    const sizeBytes =
-      typeof stdout === 'string' ? parseDuKilobytes(stdout) : undefined;
-    if (sizeBytes !== undefined) {
-      return sizeBytes;
-    }
-    logWarn('[Daemon] Worktree failed to estimate directory size', {
-      errorName: error instanceof Error ? error.name : 'UnknownError',
-    });
-    return undefined;
+  );
+  if (sizeBytes === undefined) {
+    logWarn('[Daemon] Worktree failed to estimate directory size');
   }
+  return sizeBytes;
 }
 
 /** The group directory name `getWorktreePath` files `worktreeName` under. */
@@ -598,10 +793,19 @@ async function addWorktreeAt(
     }
   } catch (error) {
     if (controls?.signal?.aborted) {
-      await discardStoppedWorktreeAdd(repoRoot, worktreePath, {
-        createdDirectory,
-        newBranch,
-      });
+      // A stopped add can leave files behind that git never registered.
+      if (createdDirectory) {
+        try {
+          await fs.promises.rm(worktreePath, { recursive: true, force: true });
+        } catch (cleanupError) {
+          logWarn('[Daemon] Worktree failed to delete a stopped checkout', {
+            code: getErrorCode(cleanupError),
+            errorName: getErrorName(cleanupError),
+            state: 'stopped_checkout_cleanup_failed',
+          });
+        }
+      }
+      await discardUnmarkedCheckout(repoRoot, worktreePath, newBranch);
     }
     try {
       // Non-recursive on purpose: ENOTEMPTY means the group holds a sibling
@@ -746,19 +950,6 @@ export async function createWorktreeWithNewBranch(
   return { worktreePath, branchName: branch, command };
 }
 
-export async function createDetachedWorktree(
-  repoRoot: string,
-  worktreePath: string,
-  ref = 'HEAD'
-): Promise<CreateWorktreeResult> {
-  const command = await addWorktreeAt(repoRoot, worktreePath, [
-    '--detach',
-    worktreePath,
-    ref,
-  ]);
-  return { worktreePath, branchName: ref, command };
-}
-
 /**
  * Create a worktree with a new branch based off an explicit start ref
  * (e.g. `refs/heads/main`). Used by the selected-base worktree flow to
@@ -821,25 +1012,6 @@ export function sanitizeBranchNamePart(input: string): string {
       .replace(/-+/g, '-')
       .replace(/^[-.]+|[-.]+$/g, '')
       .toLowerCase()
-  );
-}
-
-export async function removeWorktree(
-  repoRoot: string,
-  worktreePath: string,
-  options?: {
-    /** Remove even when the checkout holds modified or untracked files. */
-    force?: boolean;
-  }
-): Promise<void> {
-  await executeGitCommand(
-    [
-      'worktree',
-      'remove',
-      ...(options?.force ? ['--force'] : []),
-      worktreePath,
-    ],
-    repoRoot
   );
 }
 
@@ -1002,19 +1174,60 @@ export async function getDefaultBranch(
   return pickDefaultBranch(branches, remoteDefault);
 }
 
+/**
+ * The options that have git read the checkout at `worktreePath`. `gitDir` is
+ * as for {@link getWorktreeStatusEntries}.
+ */
+export function checkoutGitOptions(
+  worktreePath: string,
+  gitDir?: string
+): string[] {
+  return [
+    '-C',
+    worktreePath,
+    ...(gitDir === undefined
+      ? []
+      : ['--git-dir', gitDir, '--work-tree', worktreePath]),
+  ];
+}
+
+/**
+ * What `git status` lists in the checkout at `worktreePath`, read from the
+ * work tree as it is now: an unattended removal deletes a checkout this
+ * reads as clean. Untracked files are listed, a new directory as one entry,
+ * whatever `status.showUntrackedFiles` says and whatever an untracked cache
+ * holds. The mode does not reach the status git runs inside a submodule,
+ * which takes it from configuration: an untracked file there stays hidden
+ * under a `no` that status reads. `gitDir` names the checkout's Git
+ * directory for one that is off the path Git knows it at, where its own
+ * `.git` need not lead there: a relative pointer does not.
+ */
 export async function getWorktreeStatusEntries(
-  worktreePath: string
+  worktreePath: string,
+  gitDir?: string
 ): Promise<WorktreeStatusEntries> {
   // `-z` output is NUL-separated and unquoted, so paths with special
   // characters compare byte-for-byte against stored snapshot entries. The
   // untrimmed output matters: trimming would eat the leading space of a
   // first ` M <path>` entry.
+  // A checkout off its path is read where it is and whole: an inherited
+  // GIT_WORK_TREE names another checkout, and `diff.ignoreSubmodules` hides
+  // a submodule's work, which `git worktree remove` refuses to delete.
   const output = await executeGitCommandRaw([
-    '-C',
-    worktreePath,
+    ...checkoutGitOptions(worktreePath, gitDir),
+    // Git's untracked cache answers from the directory timestamps it
+    // recorded, in whichever mode last filled it, so it misses a file
+    // written without moving them. Status is told not to use it, and when
+    // it refreshes the index it writes it without one.
+    '-c',
+    'core.untrackedCache=false',
     'status',
     '--porcelain',
     '-z',
+    // The mode a setup-output snapshot is written and read in, so the two
+    // readings name the same entries.
+    '--untracked-files=normal',
+    ...(gitDir === undefined ? [] : ['--ignore-submodules=none']),
   ]);
   const tracked: string[] = [];
   const untracked: string[] = [];
@@ -1108,15 +1321,19 @@ function fingerprintSetupOutputEntry(
  * daemon restarts, and is deleted together with the checkout.
  */
 async function resolveSetupOutputSnapshotPath(
-  worktreePath: string
+  worktreePath: string,
+  gitDir?: string
 ): Promise<string> {
-  const gitDir = await executeGitCommand([
-    '-C',
-    worktreePath,
-    'rev-parse',
-    '--absolute-git-dir',
-  ]);
-  return path.join(gitDir, SETUP_OUTPUT_SNAPSHOT_FILENAME);
+  return path.join(
+    gitDir ??
+      (await executeGitCommand([
+        '-C',
+        worktreePath,
+        'rev-parse',
+        '--absolute-git-dir',
+      ])),
+    SETUP_OUTPUT_SNAPSHOT_FILENAME
+  );
 }
 
 /** The commit a checkout has checked out, or undefined when git would not say. */
@@ -1151,10 +1368,9 @@ type SetupOutputSnapshotRead =
       snapshot?: undefined;
     };
 
-async function inspectSetupOutputSnapshot(
-  worktreePath: string
+async function inspectSetupOutputSnapshotFile(
+  snapshotPath: string
 ): Promise<SetupOutputSnapshotRead> {
-  const snapshotPath = await resolveSetupOutputSnapshotPath(worktreePath);
   let raw: string;
   try {
     raw = fs.readFileSync(snapshotPath, 'utf8');
@@ -1207,9 +1423,14 @@ async function inspectSetupOutputSnapshot(
 }
 
 async function readSetupOutputSnapshot(
-  worktreePath: string
+  worktreePath: string,
+  gitDir?: string
 ): Promise<SetupOutputSnapshot | undefined> {
-  return (await inspectSetupOutputSnapshot(worktreePath)).snapshot;
+  return (
+    await inspectSetupOutputSnapshotFile(
+      await resolveSetupOutputSnapshotPath(worktreePath, gitDir)
+    )
+  ).snapshot;
 }
 
 async function writeSetupOutputSnapshotFile(
@@ -1286,17 +1507,6 @@ export async function readEphemeralWorktreeSetupReceipt(
   return { setupCompletedAt: snapshot.setupCompletedAt };
 }
 
-/**
- * Read what a checkout's Factory creation snapshot shows without changing it.
- * Only `Present` proves creation, and it does not prove an ephemeral
- * lifecycle or completed setup.
- */
-export async function readWorktreeCreationSnapshotState(
-  worktreePath: string
-): Promise<WorktreeCreationSnapshotState> {
-  return (await inspectSetupOutputSnapshot(worktreePath)).state;
-}
-
 /** Best-effort baseline for a new checkout before user work begins. */
 export async function writeWorktreeCreationSnapshot(
   worktreePath: string,
@@ -1323,16 +1533,23 @@ export async function writeWorktreeCreationSnapshot(
  * The entries are returned alongside the verdict so the deletion dialog can
  * report the same reading the cleanup passes decide on, rather than counting
  * `git status` lines itself and naming setup output as work at risk.
+ *
+ * `gitDir` is as for {@link getWorktreeStatusEntries}: with it, nothing is
+ * read through the checkout's `.git`.
  */
 export async function getWorktreeUserWorkState(
-  worktreePath: string
+  worktreePath: string,
+  gitDir?: string
 ): Promise<WorktreeUserWorkState> {
-  const { tracked, untracked } = await getWorktreeStatusEntries(worktreePath);
+  const { tracked, untracked } = await getWorktreeStatusEntries(
+    worktreePath,
+    gitDir
+  );
   // Nothing untracked leaves the snapshot with nothing to excuse, so it is
   // not read at all.
   const snapshot =
     untracked.length > 0
-      ? await readSetupOutputSnapshot(worktreePath)
+      ? await readSetupOutputSnapshot(worktreePath, gitDir)
       : undefined;
   const snapshotEntries = new Map(
     snapshot?.entries.map((entry) => [entry.path, entry.fingerprint]) ?? []
@@ -1365,7 +1582,6 @@ export async function getWorktreeUserWorkState(
     tracked,
     userUntracked,
     hasUserWork: tracked.length > 0 || userUntracked.length > 0,
-    hasSetupOutput: userUntracked.length < untracked.length,
   };
 }
 
@@ -1467,20 +1683,26 @@ async function countCommitsSince(
 }
 
 /**
- * Count the commits on HEAD beyond the first resolvable upstream, setup, or
- * base reference that no remote-tracking ref reaches. With none of those
- * references resolvable, count against the remote-tracking refs alone. That
- * can include commits other local branches also hold, but it never reads
- * unpublished work as none, which a checkout adopted from a branch that was
- * never pushed would otherwise do. Nothing is returned when HEAD itself
- * cannot be read.
+ * Count the commits on HEAD beyond the first resolvable merged head, upstream,
+ * setup, or base reference that no remote-tracking ref reaches. With none of
+ * those references resolvable, count against the remote-tracking refs alone.
+ * A zero count means no unpublished commits beyond that accepted baseline;
+ * setup snapshot ancestors are part of the baseline, even if never pushed.
+ * Nothing is returned when HEAD itself cannot be read.
  */
 export async function countWorktreeLocalCommits({
   baseRef,
+  mergedHeadSha,
   upstreamRef,
   worktreePath,
 }: {
   baseRef?: string;
+  /**
+   * The head commit of the branch's merged pull request. A squash merge
+   * shares no ancestry with the branch, and the remote branch is often
+   * deleted after it, so only this commit shows which commits the merge took.
+   */
+  mergedHeadSha?: string;
   upstreamRef?: string;
   worktreePath: string;
 }): Promise<number | undefined> {
@@ -1495,7 +1717,7 @@ export async function countWorktreeLocalCommits({
     });
   }
 
-  for (const ref of [upstreamRef, snapshotHeadSha, baseRef]) {
+  for (const ref of [mergedHeadSha, upstreamRef, snapshotHeadSha, baseRef]) {
     if (!ref) continue;
 
     const count = await countCommitsSince(worktreePath, ref);
@@ -1518,13 +1740,18 @@ export function isInWorktree(dir?: string): boolean {
 
 /**
  * Parse the `gitdir: <path>` pointer a linked worktree's `.git` file holds.
- * The pointer is relative to the worktree checkout when not absolute.
+ * The pointer is relative to the worktree checkout when not absolute, and
+ * it is everything after the label: Git writes a path whole, line breaks
+ * included.
  */
 function parseGitdirPointer(
   contents: string,
   worktreePath: string
 ): { gitdir: string; resolvedGitdir: string } | undefined {
-  const gitdir = contents.match(/^gitdir:\s*(.+)$/)?.[1]?.trim();
+  const label = 'gitdir:';
+  const gitdir = contents.startsWith(label)
+    ? contents.slice(label.length).trim()
+    : '';
   if (!gitdir) {
     return undefined;
   }
@@ -1537,8 +1764,31 @@ function parseGitdirPointer(
 }
 
 /**
+ * The `.git` file that `contents`, a registration's `gitdir` file, names,
+ * as {@link hasRegisteredBackLink} reads it.
+ */
+function resolveBackLink(adminDir: string, contents: string): string {
+  const backLink = contents.trim();
+  return path.isAbsolute(backLink)
+    ? backLink
+    : path.resolve(adminDir, backLink);
+}
+
+/**
+ * The checkout that `contents`, a registration's `gitdir` file, names, as
+ * {@link hasRegisteredCheckout} reads it: the directory of that `.git` file.
+ */
+function resolveRegisteredCheckout(adminDir: string, contents: string): string {
+  return path.dirname(path.resolve(adminDir, contents.trim()));
+}
+
+/**
  * True when the per-worktree git dir's `gitdir` file names this checkout's
- * `.git`. Compared via realpath so symlinked locations match.
+ * `.git`. Git writes its own spelling of the path there (on Windows the
+ * long name of a directory the caller reached by its 8.3 short name), so
+ * the two are compared as entries of their directories, each directory in
+ * the one spelling the platform gives it. Neither `.git` name is followed
+ * for that: a link there is not the entry it leads to.
  */
 function hasRegisteredBackLink(
   resolvedGitdir: string,
@@ -1546,12 +1796,17 @@ function hasRegisteredBackLink(
 ): boolean {
   const backLinkPath = path.join(resolvedGitdir, 'gitdir');
   if (!fs.existsSync(backLinkPath)) return false;
-  const backLink = fs.readFileSync(backLinkPath, 'utf8').trim();
-  const resolvedBackLink = path.isAbsolute(backLink)
-    ? backLink
-    : path.resolve(resolvedGitdir, backLink);
+  const resolvedBackLink = resolveBackLink(
+    resolvedGitdir,
+    fs.readFileSync(backLinkPath, 'utf8')
+  );
   if (!fs.existsSync(resolvedBackLink)) return false;
-  return fs.realpathSync(resolvedBackLink) === fs.realpathSync(expectedGitFile);
+  const entry = (gitFile: string): string =>
+    path.join(
+      canonicalizePathForComparison(path.dirname(gitFile)),
+      path.basename(gitFile)
+    );
+  return entry(resolvedBackLink) === entry(expectedGitFile);
 }
 
 export function getMainRepoRoot(worktreePath: string): string {
@@ -1574,12 +1829,13 @@ export function getMainRepoRoot(worktreePath: string): string {
     });
   }
 
-  // The `.git` pointer is plain text an untrusted folder can ship, and
-  // folder trust resolves through this function: honouring the pointer
-  // verbatim would let any directory claim a trusted repository as its
-  // root and skip the trust prompt. git registers every linked worktree
-  // bidirectionally, so only a per-worktree git dir whose `gitdir` file
-  // names this checkout is followed.
+  // The `.git` pointer is plain text an untrusted folder can ship, or a
+  // link to a registered checkout's, and folder trust resolves through
+  // this function: honouring the pointer verbatim would let any directory
+  // claim a trusted repository as its root and skip the trust prompt. git
+  // registers every linked worktree bidirectionally, so only a
+  // per-worktree git dir whose `gitdir` file names the `.git` this
+  // directory itself holds is followed.
   if (!hasRegisteredBackLink(pointer.resolvedGitdir, gitPath)) {
     throw new MetaError(
       'Worktree gitdir pointer is not registered to this checkout',
@@ -1965,9 +2221,9 @@ export async function resolveCheckoutRootAsync(
 }
 
 /** Resolve metadata storage, never repository/folder-trust identity. */
-async function resolveWorktreeGitDirectory(
+export async function resolveWorktreeGitDirectory(
   worktreePath: string,
-  allowOrdinaryPointers = false
+  allowOrdinaryPointers: boolean
 ): Promise<string | undefined> {
   const gitPath = path.join(worktreePath, '.git');
   const stats = await fs.promises.stat(gitPath);
@@ -1993,6 +2249,83 @@ async function resolveWorktreeGitDirectory(
     fs.promises.stat(path.join(gitDir, 'refs')),
   ]);
   return objects.isDirectory() && refs.isDirectory() ? gitDir : undefined;
+}
+
+/**
+ * The Git admin directory the `.git` file in `directory` names, as the
+ * linked worktree at `worktreePath` names its own. Nothing asks that
+ * directory to name `directory` back, so this also reads a worktree a rename
+ * has taken off `worktreePath`, the path Git knows it at, which
+ * {@link resolveLinkedWorktreeAdminDir} cannot. A copy of the worktree reads
+ * the same. So does a `.git` file that is no linked worktree's: for a
+ * submodule, or a repository whose git directory is kept apart from its
+ * work tree, this gives the git directory the file names.
+ */
+export function readLinkedWorktreePointer(
+  directory: string,
+  worktreePath: string = directory
+): string | undefined {
+  const gitFile = path.join(directory, '.git');
+  if (!fs.statSync(gitFile, { throwIfNoEntry: false })?.isFile()) {
+    return undefined;
+  }
+  return parseGitdirPointer(
+    fs.readFileSync(gitFile, 'utf8').trim(),
+    worktreePath
+  )?.resolvedGitdir;
+}
+/**
+ * The Git admin directory (`<repo>/.git/worktrees/<id>`) of the linked
+ * worktree at `worktreePath`: the one its `.git` file names and whose
+ * `gitdir` names that file back. Undefined for every other directory,
+ * including a main checkout, a copy of a linked one, and one whose
+ * registration Git has dropped.
+ */
+export function resolveLinkedWorktreeAdminDir(
+  worktreePath: string
+): string | undefined {
+  const adminDir = readLinkedWorktreePointer(worktreePath);
+  return adminDir !== undefined &&
+    hasRegisteredBackLink(adminDir, path.join(worktreePath, '.git'))
+    ? adminDir
+    : undefined;
+}
+
+/**
+ * Whether a checkout is registered in the Git admin directory `adminDir`:
+ * the `.git` file its `gitdir` names is there and names it back. False once
+ * the checkout has left the path Git knows it at.
+ */
+export function hasRegisteredCheckout(adminDir: string): boolean {
+  const backLinkPath = path.join(adminDir, 'gitdir');
+  if (!fs.existsSync(backLinkPath)) return false;
+  const registered = resolveLinkedWorktreeAdminDir(
+    resolveRegisteredCheckout(adminDir, fs.readFileSync(backLinkPath, 'utf8'))
+  );
+  return (
+    registered !== undefined &&
+    canonicalizePathForComparison(registered) ===
+      canonicalizePathForComparison(adminDir)
+  );
+}
+
+/**
+ * Read what a checkout's Factory creation snapshot shows without changing it,
+ * from the admin directory its own `.git` names and that names it back, so
+ * neither a copy of a checkout nor a directory that is no linked worktree is
+ * read as one. Only `Present` proves creation, and it does not prove an
+ * ephemeral lifecycle or completed setup.
+ */
+export async function readWorktreeCreationSnapshotState(
+  worktreePath: string
+): Promise<WorktreeCreationSnapshotState> {
+  const adminDir = resolveLinkedWorktreeAdminDir(worktreePath);
+  if (adminDir === undefined) return WorktreeCreationSnapshotState.Missing;
+  return (
+    await inspectSetupOutputSnapshotFile(
+      path.join(adminDir, SETUP_OUTPUT_SNAPSHOT_FILENAME)
+    )
+  ).state;
 }
 
 /**
@@ -2034,13 +2367,15 @@ async function readHead(
       allowOrdinaryPointers
     );
     if (!gitDir) return { branchKnown: false };
-    const head = await fs.promises.readFile(path.join(gitDir, 'HEAD'), 'utf-8');
-    const match = /^ref:\s*refs\/heads\/(.+)$/.exec(head.trim());
+    const head = (
+      await fs.promises.readFile(path.join(gitDir, 'HEAD'), 'utf-8')
+    ).trim();
+    const match = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
     const branch = match?.[1]?.trim();
     if (branch) return { branchKnown: true, branch };
-    return {
-      branchKnown: /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(head.trim()),
-    };
+    return /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(head)
+      ? { branchKnown: true, detachedSha: head.toLowerCase() }
+      : { branchKnown: false };
   } catch (error) {
     // A checkout removed outside Factory is read on every session list, so
     // only unexpected failures are worth a line in the log.
@@ -2127,8 +2462,208 @@ export async function getExistingWorktreeSessionInfo(
     isNewlyCreated: false,
   };
 }
-/** Worktree checkouts (`<root>/<group>/<repo>`) directly under one root. */
-function collectWorktreeCheckouts(worktreesRoot: string): string[] {
+/**
+ * What the filesystem `device` names says of `target`: `file` or `directory`
+ * when `target` is one on it, and `absent` when nothing has its name and the
+ * nearest directory above it is on it. Nothing has a name when `lstat` says
+ * so, and no other failure says it. Undefined when another filesystem
+ * answers for `target`, or none did, so nothing is removed, or read without
+ * yielding, on a guess; and for whatever else is there, a pipe for one,
+ * which a read would wait on. The answer is the one a lookup got: it follows
+ * links, it says nothing of the directories it passed through, and a mount
+ * that answered it can stop answering.
+ *
+ * A filesystem is told by the device number of its directories: an overlay
+ * over two filesystems numbers the files in them apart. So what is no
+ * directory is taken to be on the filesystem of the directory holding it,
+ * which a filesystem mounted on that one file belies. A name that is a link
+ * to a file, or to nothing, leads wherever it says and is undefined here.
+ *
+ * Undefined too for a `target` not spelled as `path.resolve` spells it. A
+ * reader joins names onto a path and so drops its `..` by name, where the
+ * lookup follows each link before it: only a resolved spelling leads both
+ * to one place.
+ */
+export async function lookUpOnDevice(
+  target: string,
+  device: number
+): Promise<'file' | 'directory' | 'absent' | undefined> {
+  if (path.resolve(target) !== target.replaceAll('/', path.sep)) {
+    return undefined;
+  }
+  for (let current = target; ; current = path.dirname(current)) {
+    try {
+      const named = await fs.promises.lstat(current).catch((error: unknown) => {
+        const code = getErrorCode(error);
+        if (
+          (code !== 'ENOENT' && code !== 'ENOTDIR') ||
+          path.dirname(current) === current
+        ) {
+          throw error;
+        }
+        return undefined;
+      });
+      if (named === undefined) {
+        // Nothing has the name: the directory above it answers.
+        continue;
+      }
+      const found = named.isSymbolicLink()
+        ? await fs.promises.stat(current)
+        : named;
+      if (
+        found.isDirectory()
+          ? found.dev !== device
+          : named.isSymbolicLink() ||
+            (await fs.promises.stat(path.dirname(current))).dev !== device
+      ) {
+        return undefined;
+      }
+      if (current !== target) {
+        return 'absent';
+      }
+      if (found.isFile()) {
+        return 'file';
+      }
+      return found.isDirectory() ? 'directory' : undefined;
+    } catch (error) {
+      logWarn('[Daemon] Could not read the filesystem of a worktree', {
+        code: getErrorCode(error),
+        errorName: getErrorName(error),
+      });
+      return undefined;
+    }
+  }
+}
+
+/**
+ * Whether the filesystem `device` names answers for every path a reader of
+ * the linked-worktree registration in `adminDir` follows: the directory, the
+ * path its `gitdir` names, and the `.git` file of the checkout that names.
+ * The readers' own functions say which those are. What follows ends where a
+ * reader's does: at a registration, a `gitdir` or a `.git` that is gone or
+ * is no file, at a `.git` that names no registration, and at one that names
+ * `adminDir` back. It names it back as a reader tells: by where the path
+ * leads, which Git's real path and one reached through a link spell apart;
+ * a reader then reads on through that spelling, so what `gitdir` names from
+ * it is looked up too. A `.git` that names another registration leads a
+ * reader on to it, which is not followed: that one is not this filesystem's
+ * to answer for. Only a file is read here, as a reader reads a `.git`.
+ *
+ * The answer owes a reader safety and no more: a true never leads it off
+ * this filesystem or to a wait on these paths, and a false, given too for
+ * a registration a reader would take, leaves it to a pass with no device.
+ */
+export async function isRegistrationOnDevice(
+  adminDir: string,
+  device: number
+): Promise<boolean> {
+  const registration = await lookUpOnDevice(adminDir, device);
+  if (registration !== 'directory') {
+    return registration !== undefined;
+  }
+  try {
+    const backLinkFile = path.join(adminDir, 'gitdir');
+    const recorded = await lookUpOnDevice(backLinkFile, device);
+    if (recorded !== 'file') {
+      return recorded !== undefined;
+    }
+    const backLink = await fs.promises.readFile(backLinkFile, 'utf8');
+    if (
+      (await lookUpOnDevice(resolveBackLink(adminDir, backLink), device)) ===
+      undefined
+    ) {
+      return false;
+    }
+    const worktreePath = resolveRegisteredCheckout(adminDir, backLink);
+    const gitFile = path.join(worktreePath, '.git');
+    const checkout = await lookUpOnDevice(gitFile, device);
+    if (checkout !== 'file') {
+      return checkout !== undefined;
+    }
+    const pointer = parseGitdirPointer(
+      (await fs.promises.readFile(gitFile, 'utf8')).trim(),
+      worktreePath
+    );
+    if (pointer === undefined || pointer.resolvedGitdir === adminDir) {
+      return true;
+    }
+    const named = pointer.resolvedGitdir;
+    return (
+      (await lookUpOnDevice(named, device)) === 'directory' &&
+      (await fs.promises.realpath(named)) ===
+        (await fs.promises.realpath(adminDir)) &&
+      (await lookUpOnDevice(resolveBackLink(named, backLink), device)) !==
+        undefined
+    );
+  } catch (error) {
+    const code = getErrorCode(error);
+    // Gone since its lookup: nothing left to follow.
+    if (code === 'ENOENT') {
+      return true;
+    }
+    logWarn('[Daemon] Could not read the registration of a worktree', {
+      code,
+      errorName: getErrorName(error),
+    });
+    return false;
+  }
+}
+
+/**
+ * Whether the filesystem `device` names answers for every path Git records
+ * for the linked worktree at `worktreePath`: the checkout, its `.git` file,
+ * and the registration that file names ({@link isRegistrationOnDevice}).
+ */
+async function isCheckoutOnDevice(
+  worktreePath: string,
+  device: number
+): Promise<boolean> {
+  const gitFile = path.join(worktreePath, '.git');
+  if (
+    (await lookUpOnDevice(worktreePath, device)) !== 'directory' ||
+    (await lookUpOnDevice(gitFile, device)) !== 'file'
+  ) {
+    return false;
+  }
+  try {
+    const pointer = parseGitdirPointer(
+      (await fs.promises.readFile(gitFile, 'utf8')).trim(),
+      worktreePath
+    );
+    return (
+      pointer !== undefined &&
+      (await isRegistrationOnDevice(pointer.resolvedGitdir, device))
+    );
+  } catch (error) {
+    // Nothing there by now is no linked worktree's `.git`.
+    const code = getErrorCode(error);
+    if (code !== 'ENOENT') {
+      logWarn('[Daemon] Could not read the `.git` file of a worktree', {
+        code,
+        errorName: getErrorName(error),
+      });
+    }
+    return false;
+  }
+}
+
+/**
+ * Worktree checkouts (`<root>/<group>/<repo>`) directly under one root. With
+ * a `device`, only those whose recorded paths that filesystem answers for:
+ * the root, the group and the trash beside its checkouts, and each checkout
+ * ({@link isCheckoutOnDevice}), every one looked up before anything reads it
+ * without yielding.
+ */
+async function collectWorktreeCheckouts(
+  worktreesRoot: string,
+  device?: number
+): Promise<string[]> {
+  if (
+    device !== undefined &&
+    (await lookUpOnDevice(worktreesRoot, device)) !== 'directory'
+  ) {
+    return [];
+  }
   let worktreeGroups: fs.Dirent[];
   try {
     worktreeGroups = fs.readdirSync(worktreesRoot, { withFileTypes: true });
@@ -2151,10 +2686,18 @@ function collectWorktreeCheckouts(worktreesRoot: string): string[] {
 
   const worktreePaths: string[] = [];
   for (const group of worktreeGroups) {
-    if (!group.isDirectory()) {
+    const groupPath = path.join(worktreesRoot, group.name);
+    if (
+      !group.isDirectory() ||
+      (device !== undefined &&
+        ((await lookUpOnDevice(groupPath, device)) !== 'directory' ||
+          (await lookUpOnDevice(
+            path.join(groupPath, WORKTREE_TRASH_DIRECTORY),
+            device
+          )) === undefined))
+    ) {
       continue;
     }
-    const groupPath = path.join(worktreesRoot, group.name);
     try {
       for (const entry of fs.readdirSync(groupPath, {
         withFileTypes: true,
@@ -2162,6 +2705,8 @@ function collectWorktreeCheckouts(worktreesRoot: string): string[] {
         const worktreePath = path.join(groupPath, entry.name);
         if (
           entry.isDirectory() &&
+          (device === undefined ||
+            (await isCheckoutOnDevice(worktreePath, device))) &&
           fs
             .statSync(path.join(worktreePath, '.git'), {
               throwIfNoEntry: false,
@@ -2182,11 +2727,16 @@ function collectWorktreeCheckouts(worktreesRoot: string): string[] {
   return worktreePaths;
 }
 
+/**
+ * The linked worktrees under `worktreesRoot`. With a `device`, only those on
+ * that filesystem, registration included ({@link collectWorktreeCheckouts}).
+ */
 export async function listFactoryManagedWorktrees(
-  worktreesRoot: string = resolveWorktreesRoot()
+  worktreesRoot: string = resolveWorktreesRoot(),
+  device: number | undefined = undefined
 ): Promise<WorktreeSessionInfo[]> {
   const worktrees = await Promise.all(
-    collectWorktreeCheckouts(path.resolve(worktreesRoot)).map(
+    (await collectWorktreeCheckouts(path.resolve(worktreesRoot), device)).map(
       async (worktreePath) => {
         try {
           return await getExistingWorktreeSessionInfo(worktreePath);

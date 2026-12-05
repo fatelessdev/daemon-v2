@@ -1,97 +1,88 @@
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
+import type { JsonListRow } from '@/utils/types';
 
-type JsonDisplayContainer = Record<string, unknown> | unknown[];
+type JsonContainer = Record<string, unknown> | unknown[];
 
-function isJsonDisplayContainer(value: unknown): value is JsonDisplayContainer {
-  return (
-    Array.isArray(value) ||
-    (value !== null && typeof value === 'object' && !Array.isArray(value))
-  );
-}
-
-function formatJsonScalarForMarkdown(value: unknown): string {
-  if (typeof value === 'string') {
-    const normalized = value.replaceAll('\r\n', '\n');
-    return normalized.includes('\n')
-      ? normalized.replaceAll('\n', '\\n')
-      : normalized;
-  }
-
-  if (value === null) {
-    return 'null';
-  }
-
-  if (typeof value === 'number' || typeof value === 'boolean') {
-    return String(value);
-  }
-
-  return JSON.stringify(value) ?? String(value);
-}
-
-function indentMarkdownLines(value: string): string {
-  return value
-    .split('\n')
-    .map((line) => `  ${line}`)
-    .join('\n');
-}
-
-function formatJsonValueAsMarkdown(value: JsonDisplayContainer): string {
-  if (Array.isArray(value)) {
-    if (value.length === 0) {
-      return '[]';
-    }
-
-    return value
-      .map((item, index) =>
-        isJsonDisplayContainer(item)
-          ? `* ${index + 1}:\n${indentMarkdownLines(formatJsonValueAsMarkdown(item))}`
-          : `* ${formatJsonScalarForMarkdown(item)}`
-      )
-      .join('\n');
-  }
-
-  const entries = Object.entries(value);
-  if (entries.length === 0) {
-    return '{}';
-  }
-
-  return entries
-    .map(([key, nestedValue]) =>
-      isJsonDisplayContainer(nestedValue)
-        ? `* ${key}:\n${indentMarkdownLines(formatJsonValueAsMarkdown(nestedValue))}`
-        : `* ${key}: ${formatJsonScalarForMarkdown(nestedValue)}`
-    )
-    .join('\n');
+function isJsonContainer(value: unknown): value is JsonContainer {
+  return value !== null && typeof value === 'object';
 }
 
 /**
- * Convert a JSON object/array result string into a markdown bullet list for UI
- * rendering. Returns `undefined` when the value is not a JSON object/array (so
- * callers fall back to the raw text path). String scalars keep newlines inline
- * as literal `\n` so multi-line values do not break the bullet structure.
- *
- * The rendered markdown is sanitized before return: `JSON.parse` turns escaped
- * terminal-control text (e.g. `\u001b]52;…`) back into real OSC/CSI bytes, so
- * sanitizing only the raw input upstream is not enough to keep them out of the
- * Ink-rendered output. Connector/MCP JSON values are untrusted display content,
- * so SGR sequences are also stripped (`stripSgr`) to defeat conceal-based
- * spoofing (e.g. `\x1b[8m...`) that the default sanitizer would preserve.
+ * JSON text, or a key or value decoded from it, without terminal controls.
+ * `JSON.parse` turns escaped controls (e.g. `\u001b]52;…`) back into real
+ * OSC/CSI bytes, so each key and value is sanitized on its own: an
+ * unterminated sequence then cannot swallow the fields after it. Any tool's
+ * result can carry text it did not write (MCP servers, connectors, remote
+ * APIs behind droid commands), so SGR is stripped too, defeating
+ * conceal-based spoofing (`\x1b[8m…`, or 8-bit CSI written literally) that
+ * the default sanitizer keeps.
  */
-export function formatJsonResultAsMarkdown(value: string): string | undefined {
+export function terminalSafe(text: string): string {
+  return sanitizeTerminalDisplayText(text.replaceAll('\r\n', '\n'), {
+    stripSgr: true,
+  });
+}
+
+/** Text as one display line: newlines stay inline as a literal `\n`. */
+function inline(text: string): string {
+  return text.replaceAll('\n', '\\n');
+}
+
+function listRows(container: JsonContainer, depth: number): JsonListRow[] {
+  const entries: [string | undefined, unknown][] = Array.isArray(container)
+    ? container.map((item, index) => [
+        isJsonContainer(item) ? String(index + 1) : undefined,
+        item,
+      ])
+    : Object.entries(container);
+
+  return entries.flatMap(([key, item]): JsonListRow[] => {
+    const name = key === undefined ? undefined : inline(terminalSafe(key));
+    if (isJsonContainer(item) && Object.keys(item).length > 0) {
+      return [
+        { depth, label: `${name}:`, value: '' },
+        ...listRows(item, depth + 1),
+      ];
+    }
+    return [
+      {
+        depth,
+        label: name === undefined ? '' : `${name}: `,
+        value:
+          typeof item === 'string'
+            ? inline(terminalSafe(item))
+            : isJsonContainer(item)
+              ? JSON.stringify(item)
+              : String(item),
+      },
+    ];
+  });
+}
+
+/**
+ * The rows of a JSON object or array result, or `undefined` when the text is
+ * not a non-empty JSON object or array (callers then show the text as is).
+ * Numbers keep the digits written in the source, since a JavaScript number
+ * would round an id such as `9007199254740993`.
+ */
+export function formatJsonResultAsList(
+  value: string
+): JsonListRow[] | undefined {
   const trimmedValue = value.trim();
   if (!trimmedValue.startsWith('{') && !trimmedValue.startsWith('[')) {
     return undefined;
   }
 
   try {
-    const parsed: unknown = JSON.parse(trimmedValue);
-    if (!isJsonDisplayContainer(parsed)) {
+    const parsed: unknown = JSON.parse(
+      trimmedValue,
+      (_key, item: unknown, context?: { source: string }) =>
+        typeof item === 'number' && context ? context.source : item
+    );
+    if (!isJsonContainer(parsed) || Object.keys(parsed).length === 0) {
       return undefined;
     }
-
-    return sanitizeTerminalDisplayText(formatJsonValueAsMarkdown(parsed), {
-      stripSgr: true,
-    });
+    return listRows(parsed, 0);
   } catch {
     return undefined;
   }

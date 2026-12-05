@@ -45,15 +45,17 @@ import {
 function renderPlaceholder(
   placeholder: string,
   showCursor: boolean,
-  focus: boolean
+  focus: boolean,
+  color: string | undefined
 ): string | undefined {
+  const paint = color ? chalk.hex(color).bold : chalk.grey;
   if (!showCursor || !focus) {
-    return placeholder ? chalk.grey(placeholder) : undefined;
+    return placeholder ? paint(placeholder) : undefined;
   }
   if (!placeholder) {
     return chalk.inverse(' ');
   }
-  return chalk.inverse(placeholder[0]) + chalk.grey(placeholder.slice(1));
+  return chalk.inverse(placeholder[0]) + paint(placeholder.slice(1));
 }
 
 function getBoundedLineWidth(
@@ -68,6 +70,7 @@ export function TextInput({
   onChange,
   onSubmit,
   placeholder = '',
+  placeholderColor,
   focus = true,
   showCursor = true,
   mask,
@@ -142,9 +145,16 @@ export function TextInput({
 
       // --- Vertical movement: wrapped rows, then the parent at an edge ---
       if (isKey(event, NamedKey.UpArrow) || isKey(event, NamedKey.DownArrow)) {
-        // Modified arrows are parent chords (e.g. transcript scroll).
+        // Modified arrows are parent chords (e.g. transcript scroll). A wheel
+        // step is for the list around the field: the caret never follows it.
         const { ctrl, shift } = event.modifiers;
-        if (!multiline || ctrl || shift || hasAltFamily(event.modifiers)) {
+        if (
+          !multiline ||
+          ctrl ||
+          shift ||
+          hasAltFamily(event.modifiers) ||
+          keypressProvider?.getArrival?.().wheel
+        ) {
           return false;
         }
         const rowOffset = moveTextInputCursorRow(
@@ -235,6 +245,7 @@ export function TextInput({
     [
       applyEdit,
       focus,
+      keypressProvider,
       moveCursor,
       multiline,
       onDownArrowAtBottom,
@@ -256,7 +267,10 @@ export function TextInput({
   useLayoutEffect(() => {
     if (!keypressProvider || !focus) return undefined;
 
-    keypressProvider.subscribe(stableHandler, { layer: KeypressLayer.Input });
+    keypressProvider.subscribe(stableHandler, {
+      layer: KeypressLayer.Input,
+      editsText: true,
+    });
     return () => {
       keypressProvider.unsubscribe(stableHandler);
     };
@@ -320,7 +334,12 @@ export function TextInput({
           if (displayValue.length === 0 && index === 0) {
             return (
               <Text key={key}>
-                {renderPlaceholder(placeholderSlice, showCursor, focus)}
+                {renderPlaceholder(
+                  placeholderSlice,
+                  showCursor,
+                  focus,
+                  placeholderColor
+                )}
               </Text>
             );
           }
@@ -345,7 +364,12 @@ export function TextInput({
   }
 
   let renderedValue = displayValue;
-  const renderedPlaceholder = renderPlaceholder(placeholder, showCursor, focus);
+  const renderedPlaceholder = renderPlaceholder(
+    placeholder,
+    showCursor,
+    focus,
+    placeholderColor
+  );
 
   if (showCursor && focus) {
     if (displayValue.length > 0) {

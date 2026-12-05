@@ -7,6 +7,22 @@ export enum SessionArtifactProvider {
   Notion = 'notion',
   /** Any other public web page, recognized by its URL alone. */
   Web = 'web',
+  /**
+   * The machine the session runs on, which holds the documents and images
+   * the session wrote. Addressed by `file://` URL.
+   */
+  Local = 'local',
+  /**
+   * Any other connected app. The artifact's `connector` names which one, and
+   * its URL is the page the app gave for the record.
+   */
+  Connector = 'connector',
+}
+
+/** What a file the session wrote is, when its type alone does not say. */
+export enum SessionArtifactFileRole {
+  /** A spec the user approved in spec mode, saved by ExitSpecMode. */
+  Spec = 'spec',
 }
 
 /** What kind of resource a session artifact points at. */
@@ -14,6 +30,16 @@ export enum SessionArtifactKind {
   PullRequest = 'pull_request',
   Issue = 'issue',
   Document = 'document',
+  /**
+   * A record in a connected app outside the supported integrations (a
+   * message, a deployment, an incident), reached through its connector.
+   */
+  Record = 'record',
+  /**
+   * A document or image the session wrote on its machine (PDF, Word, Excel,
+   * PowerPoint, or an image, including the specs rendered to those formats).
+   */
+  File = 'file',
   /**
    * A web page outside the supported integrations. Recorded only as a
    * `view`, when the session fetched the page or the user linked it.
@@ -37,6 +63,9 @@ export enum SessionArtifactKind {
  * Creation outranks everything so a PR the session opened and later merged
  * stays attributed as its creation; the terminal transitions outrank
  * `update` because they are the most consequential thing short of creating.
+ * A file is the exception: it holds the state its latest write or removal
+ * left it, so a document the session wrote and later deleted or moved away
+ * is recorded as `delete`, until the session writes that path again.
  */
 export enum SessionArtifactAction {
   /** The session brought the artifact into existence. */
@@ -51,7 +80,8 @@ export enum SessionArtifactAction {
   Update = 'update',
   /**
    * The session removed the artifact itself (trashed page, deleted issue or
-   * PR). A closed PR or issue still exists and is `close`, not `delete`.
+   * PR, a file deleted or moved to another path). A closed PR or issue still
+   * exists and is `close`, not `delete`.
    */
   Delete = 'delete',
   /**

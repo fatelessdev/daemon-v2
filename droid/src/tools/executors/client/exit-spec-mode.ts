@@ -40,6 +40,9 @@ const METRICS = {
   SPEC_SAVE_FAILED: 'spec_save_failed',
 } as const;
 
+const AUTHORITATIVE_SPEC_INSTRUCTION =
+  'It is the authoritative plan. Re-read it before continuing implementation.';
+
 interface ExitSpecModeParameters {
   plan: string;
   title?: string;
@@ -173,6 +176,7 @@ export class ExitSpecModeExecutor implements ClientToolExecutor<
           ...(title ? { title } : {}),
         },
         requestPermissionFn: dependencies.requestPermissionFn,
+        abortSignal: dependencies.abortSignal,
       };
       const fileSandboxDenial = await enforceSandboxFileAccess(
         checkedSpecFilePath,
@@ -205,9 +209,12 @@ export class ExitSpecModeExecutor implements ClientToolExecutor<
       } else {
         Metrics.addToCounter(METRICS.SPEC_SAVE_FAILED, 1);
       }
-    } catch (_error) {
+    } catch (error) {
+      if (error instanceof ToolAbortError) {
+        throw error;
+      }
       // Log error but continue
-      logError('[Tool] Failed to save spec file', { error: _error });
+      logError('[Tool] Failed to save spec file', { error });
       Metrics.addToCounter(METRICS.SPEC_SAVE_FAILED, 1);
     }
 
@@ -217,7 +224,7 @@ export class ExitSpecModeExecutor implements ClientToolExecutor<
 
     if (hasEditedSpecContent) {
       message = specSaveSucceeded
-        ? 'The plan has been saved and edited. Read the updated specification from disk before proceeding.'
+        ? `The plan has been edited and saved at ${filePath}. Read the updated specification from that file before proceeding. ${AUTHORITATIVE_SPEC_INSTRUCTION}`
         : 'The plan was edited and approved, but it could not be saved. Continue using unsavedEditedSpecContent from this result.';
     } else {
       const userComment = dependencies.exitSpecModeComment;
@@ -232,8 +239,8 @@ export class ExitSpecModeExecutor implements ClientToolExecutor<
       } else {
         message = specSaveSucceeded
           ? userComment
-            ? `Specification was approved but the user has left a required comment to address in the plan. Continue with the implementation.\n\nUser comment: ${userComment}`
-            : 'Spec mode exited. The user approved the plan. Continue with the implementation.'
+            ? `Specification was approved and saved at ${filePath}, but the user has left a required comment to address in the plan. ${AUTHORITATIVE_SPEC_INSTRUCTION} Continue with the implementation.\n\nUser comment: ${userComment}`
+            : `Spec mode exited. The user approved the plan, saved at ${filePath}. ${AUTHORITATIVE_SPEC_INSTRUCTION} Continue with the implementation.`
           : userComment
             ? `Specification was approved but could not be saved. The user has left a required comment to address in the plan. Continue with the implementation.\n\nUser comment: ${userComment}`
             : 'Spec mode exited. The user approved the plan, but it could not be saved. Continue with the implementation.';

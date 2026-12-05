@@ -3,14 +3,16 @@ import { math } from 'micromark-extension-math-extended';
 
 import {
   isLatexFenceLanguage,
+  isUnclosedFence,
   parseMarkdown as parseGfm,
   prepareMathMarkdown,
+  replaceMarkdownVideoTags,
   unwrapMathDelimiters,
 } from '@factory/utils/text';
 
 import type { ParsedMarkdown } from '@/utils/markdown/types';
 
-import type { Nodes, Parents } from 'mdast';
+import type { Definition, Nodes, Parents, RootContent } from 'mdast';
 
 const MATH_EXTENSIONS = {
   extensions: [math()],
@@ -39,10 +41,26 @@ export function walkMarkdown(
   }
 }
 
+/** Link reference definitions by identifier; the first definition wins. */
+export function collectDefinitions(
+  nodes: readonly RootContent[]
+): ReadonlyMap<string, Definition> {
+  const definitions = new Map<string, Definition>();
+  for (const node of nodes) {
+    walkMarkdown(node, (child) => {
+      if (child.type === 'definition' && !definitions.has(child.identifier)) {
+        definitions.set(child.identifier, child);
+      }
+    });
+  }
+  return definitions;
+}
+
 /**
  * Parses chat Markdown into a standard mdast tree: GFM plus `$…$`, `$$…$$`,
  * `\(…\)`, and `\[…\]` math, with the shared currency and completion policy
- * applied. Completed `latex`/`tex`/`math` fences become display math nodes.
+ * applied. Completed `latex`/`tex`/`math` fences and paragraphs holding only
+ * a `$$…$$` formula become display math nodes.
  */
 export function parseMarkdown(markdown: string): ParsedMarkdown {
   const {
@@ -53,8 +71,22 @@ export function parseMarkdown(markdown: string): ParsedMarkdown {
   } = prepareMathMarkdown(markdown);
 
   const root = parseGfm(markdownSource, MATH_EXTENSIONS);
+  replaceMarkdownVideoTags(root);
+  let unfinishedFenceLine: number | undefined;
 
   walkMarkdown(root, (node, parent, index) => {
+    // An unclosed fence runs to the end of the document.
+    if (
+      node.type === 'code' &&
+      node.position?.end.offset === markdownSource.length &&
+      node.position.start.offset !== undefined &&
+      isUnclosedFence(
+        markdownSource.slice(node.position.start.offset),
+        node.value
+      )
+    ) {
+      unfinishedFenceLine = node.position.start.line;
+    }
     if (dollarPlaceholder) {
       if ('value' in node) {
         node.value = restoreDollars(node.value, dollarPlaceholder);
@@ -69,6 +101,21 @@ export function parseMarkdown(markdown: string): ParsedMarkdown {
       if ('label' in node && node.label) {
         node.label = restoreDollars(node.label, dollarPlaceholder);
       }
+    }
+    // `$$…$$` alone in a paragraph is display math, as `\[…\]` already is.
+    if (
+      node.type === 'paragraph' &&
+      node.children.length === 1 &&
+      node.children[0]?.type === 'inlineMath' &&
+      node.children[0].position?.start.offset !== undefined &&
+      markdownSource.startsWith('$$', node.children[0].position.start.offset) &&
+      parent
+    ) {
+      parent.children[index] = {
+        type: 'math',
+        value: node.children[0].value,
+        position: node.position,
+      };
     }
     if (
       node.type === 'code' &&
@@ -86,10 +133,9 @@ export function parseMarkdown(markdown: string): ParsedMarkdown {
     }
   });
 
-  if (unfinishedDisplayOffset === undefined) return { root };
-  let unfinishedDisplayLine = 1;
-  for (let offset = 0; offset < unfinishedDisplayOffset; offset++) {
-    if (markdown[offset] === '\n') unfinishedDisplayLine++;
-  }
-  return { root, unfinishedDisplayLine };
+  return {
+    root,
+    unfinishedDisplayOffset,
+    ...(unfinishedFenceLine !== undefined && { unfinishedFenceLine }),
+  };
 }

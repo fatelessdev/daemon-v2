@@ -1,14 +1,17 @@
 import { once } from 'lodash-es';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import { AutonomyLevel } from '@factory/droid-sdk-core/protocol/shared';
 import { getFlag } from '@factory/runtime/feature-flags';
+import { clampAutonomyLevelToMax } from '@factory/utils/autonomy';
 import { ShellSearchDialect } from '@factory/utils/shell';
+import { isStreamingPossibleExecuteSearch } from '@factory/utils/toolCallGrouping';
 
 import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 
 import type { OutputFormat } from '@factory/droid-sdk-core/protocol/droid';
-import type { AutonomyMode } from '@factory/droid-sdk-core/protocol/shared';
+import type { ClientRequestAttribution } from '@factory/droid-sdk-core/protocol/shared';
 import type { WorktreeSessionInfo } from '@factory/runtime/git';
 
 type AllowedToolIdsProvider = () => ReadonlySet<string> | null;
@@ -25,8 +28,6 @@ export class ExecRuntimeConfigService {
 
   private skipAllConfirmations = false;
 
-  private subagentsRemoteExecutionEnabled = false;
-
   // Recursion depth for subagent spawning (0 = top-level, 1 = first subagent, etc.)
   private depth = 0;
 
@@ -36,9 +37,20 @@ export class ExecRuntimeConfigService {
 
   private structuredOutputFormat: OutputFormat | null = null;
 
-  private targetAutonomyMode: AutonomyMode | null = null;
-
   private closesSessionAtInputEnd = false;
+
+  /** The caller this process is when it is itself an origin; a daemon-spawned worker has none. */
+  private originAttribution: ClientRequestAttribution | undefined;
+
+  setOriginAttribution(
+    attribution: ClientRequestAttribution | undefined
+  ): void {
+    this.originAttribution = attribution;
+  }
+
+  getOriginAttribution(): ClientRequestAttribution | undefined {
+    return this.originAttribution;
+  }
 
   setAllowedToolIds(ids: string[] | null): void {
     this.allowedToolIdsProvider = null;
@@ -64,14 +76,6 @@ export class ExecRuntimeConfigService {
 
   getSkipAllConfirmations(): boolean {
     return this.skipAllConfirmations;
-  }
-
-  setSubagentsRemoteExecutionEnabled(enabled: boolean): void {
-    this.subagentsRemoteExecutionEnabled = enabled;
-  }
-
-  isSubagentsRemoteExecutionEnabled(): boolean {
-    return this.subagentsRemoteExecutionEnabled;
   }
 
   setDepth(depth: number): void {
@@ -107,21 +111,6 @@ export class ExecRuntimeConfigService {
   }
 
   /**
-   * Autonomy the run adopts when the model exits Spec mode without a
-   * permission channel. Held here rather than in `process.env`: credential
-   * warmup keys its cache on the environment it captured, so an env write
-   * between the bootstrap warmup and the agent loop's join would re-run the
-   * provider credential hooks.
-   */
-  setTargetAutonomyMode(mode: AutonomyMode | null): void {
-    this.targetAutonomyMode = mode;
-  }
-
-  getTargetAutonomyMode(): AutonomyMode | null {
-    return this.targetAutonomyMode;
-  }
-
-  /**
    * Marks a host that keeps the session open across input messages and
    * exits when its input stream closes, without waiting on Script runs.
    */
@@ -134,15 +123,14 @@ export class ExecRuntimeConfigService {
   }
 
   reset(): void {
+    this.originAttribution = undefined;
     this.allowedToolIds = null;
     this.allowedToolIdsProvider = null;
     this.skipAllConfirmations = false;
-    this.subagentsRemoteExecutionEnabled = false;
     this.depth = 0;
     this.worktreeInfo = null;
     this.appendSystemPrompt = null;
     this.structuredOutputFormat = null;
-    this.targetAutonomyMode = null;
     this.closesSessionAtInputEnd = false;
   }
 }
@@ -161,16 +149,63 @@ export function getExecRuntimeConfig(): ExecRuntimeConfigService {
   );
 }
 
+/**
+ * The level confirmations run at for a session whose own level is
+ * `sessionLevel`: High while the host bypasses confirmations, and never above
+ * the organization's maximum. The bypass and the maximum can both change
+ * while a program runs, so a level or mode captured earlier is passed
+ * through here when it is used, not when it is captured.
+ */
+export function resolveAutonomyLevelInForce(
+  sessionLevel: AutonomyLevel,
+  current: {
+    bypassesConfirmations: boolean;
+    maxAutonomyLevel: AutonomyLevel | undefined;
+  }
+): AutonomyLevel {
+  return clampAutonomyLevelToMax(
+    current.bypassesConfirmations ? AutonomyLevel.High : sessionLevel,
+    current.maxAutonomyLevel
+  );
+}
+
 export function areSearchToolsRolledIntoExecute(): boolean {
   return getFlag(FactoryFeatureFlags.RollSearchIntoExecute);
 }
 
 /**
- * Dialect Execute commands run in: PowerShell on native Windows, a POSIX shell
- * everywhere else (WSL reports `linux` and runs bash).
+ * Dialect Execute commands run in on a machine of the given Node platform:
+ * PowerShell on native Windows, a POSIX shell everywhere else (WSL reports
+ * `linux` and runs bash).
  */
-export function getExecuteShellSearchDialect(): ShellSearchDialect {
-  return process.platform === 'win32'
+export function getShellSearchDialectForPlatform(
+  platform: string | undefined
+): ShellSearchDialect {
+  return platform === 'win32'
     ? ShellSearchDialect.PowerShell
     : ShellSearchDialect.Posix;
+}
+
+/** Dialect Execute commands run in on this machine. */
+export function getExecuteShellSearchDialect(): ShellSearchDialect {
+  return getShellSearchDialectForPlatform(process.platform);
+}
+
+/**
+ * Whether an Execute call's input is still streaming and may yet become a
+ * search the transcript draws as Grep, Glob or LS, so nothing should name it
+ * Execute yet: the shared rule, in the shell its session runs commands in
+ * (this machine's unless given), under the rollout.
+ */
+export function isExecuteStreamingPossibleSearch(
+  tool: Omit<
+    Parameters<typeof isStreamingPossibleExecuteSearch>[0],
+    'shellSearchDialect'
+  >,
+  shellSearchDialect: ShellSearchDialect = getExecuteShellSearchDialect()
+): boolean {
+  return (
+    isStreamingPossibleExecuteSearch({ ...tool, shellSearchDialect }) &&
+    areSearchToolsRolledIntoExecute()
+  );
 }

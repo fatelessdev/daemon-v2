@@ -3,29 +3,38 @@ import { StringDecoder } from 'string_decoder';
 
 import { StatusLineConfig } from '@factory/common/cli';
 import { logException, logInfo, logWarn } from '@factory/logging';
+import { raceWithAbort } from '@factory/utils/function';
 import { isRouterModel } from '@factory/utils/llm';
 
 import { getTuiModelConfig } from '@/models/config';
+import { getFusionDisplayName, isFusionActive } from '@/models/fusion';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import { StatusLineFailureReason } from '@/services/enums';
 import { getFolderTrustService } from '@/services/FolderTrustService';
+import { getLocalComputerRecord } from '@/services/machines/utils';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import {
+  StatusLineComputer,
   StatusLineContext,
   StatusLineContextUsage,
   StatusLineDisplay,
   StatusLineFailure,
   StatusLineProbeOutcome,
+  StatusLineRemoteSession,
   StatusLineRunResult,
   StatusLineRuntimeSnapshot,
 } from '@/services/types';
 import { SYSTEM_PROMPT_TOKENS } from '@/utils/constants';
-import { computeContextPercentage } from '@/utils/contextUsage';
+import {
+  computeContextPercentage,
+  contextPercentageFromRatio,
+} from '@/utils/contextUsage';
 
 const THROTTLE_MS = 300;
 const COMMAND_TIMEOUT_MS = 5000;
+const COMPUTER_LOOKUP_TIMEOUT_MS = 5_000;
 
 /**
  * Cap on captured stdout/stderr per run. The renderer wraps to at most three
@@ -40,26 +49,30 @@ const MAX_UTF8_BYTES_PER_CHAR = 4;
 
 function buildContextUsage(
   lastTokenUsage: number | null,
-  tokenLimit: number
+  tokenLimit: number,
+  contextUsageRatio: number | null = null
 ): StatusLineContextUsage | null {
-  if (lastTokenUsage === null || lastTokenUsage <= 0) {
-    return null;
-  }
+  const tokens =
+    lastTokenUsage !== null && lastTokenUsage > 0 ? lastTokenUsage : 0;
+  if (tokens === 0 && contextUsageRatio === null) return null;
 
   const { adjustedUsage, adjustedLimit, percentage, display } =
     computeContextPercentage({
-      lastTokenUsage,
+      lastTokenUsage: tokens,
       tokenLimit,
       systemPromptTokens: SYSTEM_PROMPT_TOKENS,
     });
 
   return {
-    last_call_compaction_tokens: lastTokenUsage,
+    last_call_compaction_tokens: tokens,
     token_limit: tokenLimit,
     adjusted_tokens: adjustedUsage,
     adjusted_limit: adjustedLimit,
-    percentage,
-    display,
+    // Token counts the viewer may not see stay zero; the ratio still sizes
+    // the meter.
+    ...(tokens > 0 || contextUsageRatio === null
+      ? { percentage, display }
+      : contextPercentageFromRatio(contextUsageRatio)),
   };
 }
 
@@ -85,7 +98,53 @@ function buildProbeContext(): StatusLineContext {
       display_name: 'Probe',
       reasoning_effort: 'medium',
     },
+    computer: { id: 'statusline-probe-computer', name: 'probe-computer' },
     context: buildContextUsage(lastTokenUsage, tokenLimit),
+    version: process.env.CLI_VERSION || 'unknown',
+  };
+}
+
+/**
+ * This machine's computer record, as one session looked it up. A login or
+ * organization change inside the session does not look it up again; the next
+ * session does, as it does for a rename.
+ */
+interface SessionComputer {
+  /**
+   * `getCurrentSessionGeneration()` of the session service when the lookup
+   * started. A session made current again gets a new generation, so its
+   * earlier lookup is not taken for this one.
+   */
+  sessionGeneration: number;
+  lookup: AbortController;
+  /** Absent until the lookup returns a record, and for good when it misses. */
+  record?: StatusLineComputer;
+}
+
+/**
+ * From the row's description alone: this machine's copy of a session another
+ * machine runs can differ from it, and its transcript and settings are there.
+ */
+function buildRemoteContext(
+  remote: StatusLineRemoteSession,
+  lastTokenUsage: number | null,
+  contextUsageRatio: number | null | undefined
+): StatusLineContext {
+  return {
+    session_id: remote.sessionId,
+    transcript_path: '',
+    session_settings_path: '',
+    cwd: remote.cwd,
+    workspace: {
+      current_dir: remote.cwd,
+    },
+    model: remote.model,
+    computer: remote.computer,
+    context: buildContextUsage(
+      lastTokenUsage,
+      remote.tokenLimit,
+      contextUsageRatio
+    ),
     version: process.env.CLI_VERSION || 'unknown',
   };
 }
@@ -119,6 +178,8 @@ export class StatusLineService {
 
   private lastLoggedFailure: StatusLineFailure | null = null;
 
+  private computer: SessionComputer | null = null;
+
   async execute(
     snapshot: StatusLineRuntimeSnapshot
   ): Promise<StatusLineDisplay | null> {
@@ -135,6 +196,12 @@ export class StatusLineService {
     }
 
     const snapshotKey = this.buildSnapshotKey(snapshot, config);
+    // Ahead of the cache: until the running command ends, the cache holds
+    // the result of the one before it.
+    if (this.pendingExecution && snapshotKey === this.pendingSnapshotKey) {
+      return this.pendingExecution;
+    }
+
     const now = this.now();
     if (
       now - this.lastExecutionTime < THROTTLE_MS &&
@@ -144,9 +211,6 @@ export class StatusLineService {
     }
 
     if (this.pendingExecution) {
-      if (snapshotKey === this.pendingSnapshotKey) {
-        return this.pendingExecution;
-      }
       this.queuedSnapshot = snapshot;
       this.queuedExecution ??= this.pendingExecution.then(() =>
         this.executeQueuedSnapshot()
@@ -164,9 +228,20 @@ export class StatusLineService {
   ): Promise<StatusLineDisplay | null> {
     this.lastExecutionTime = this.now();
     this.cachedSnapshotKey = snapshotKey;
+    const { remote } = snapshot;
+    const context = remote
+      ? buildRemoteContext(
+          remote,
+          snapshot.lastTokenUsage,
+          snapshot.contextUsageRatio
+        )
+      : this.buildContext(snapshot);
     this.pendingExecution = this.runCommand(
       config,
-      this.buildContext(snapshot)
+      context,
+      // The folder a remote session reports is on the other machine, where
+      // no process here can start.
+      remote ? getAgentWorkingDirectory() : context.cwd
     ).then((result) => this.toDisplay(result));
     this.pendingSnapshotKey = snapshotKey;
 
@@ -226,9 +301,10 @@ export class StatusLineService {
       return { kind: 'untrustedFolder', trustRoot: trust.getTrustRoot() };
     }
 
+    const context = buildProbeContext();
     return {
       kind: 'ran',
-      result: await this.runCommand(config, buildProbeContext()),
+      result: await this.runCommand(config, context, context.cwd),
     };
   }
 
@@ -316,7 +392,8 @@ export class StatusLineService {
 
   private runCommand(
     config: StatusLineConfig,
-    context: StatusLineContext
+    context: StatusLineContext,
+    folder: string
   ): Promise<StatusLineRunResult> {
     return new Promise((resolve) => {
       const startedAt = this.now();
@@ -328,13 +405,13 @@ export class StatusLineService {
         : ['-c', config.command];
 
       const child = this.spawnCommand(shell, shellArgs, {
-        // The context reports this directory to the command, so the command has
-        // to actually run there. Otherwise a script using git or a relative path
-        // reads one directory and is told about another.
-        cwd: context.cwd,
+        // For a session this machine runs, the directory the context reports:
+        // otherwise a script using git or a relative path reads one directory
+        // and is told about another.
+        cwd: folder,
         env: stripWholeProcessSandboxBridgeEnv({
           ...process.env,
-          FACTORY_PROJECT_DIR: context.cwd,
+          FACTORY_PROJECT_DIR: folder,
         }),
         timeout: COMMAND_TIMEOUT_MS,
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -478,18 +555,87 @@ export class StatusLineService {
       },
       model: {
         id: modelId,
-        display_name: modelConfig.shortDisplayName || modelConfig.displayName,
+        display_name: isFusionActive(sessionService)
+          ? getFusionDisplayName()
+          : modelConfig.shortDisplayName || modelConfig.displayName,
         reasoning_effort: reasoningEffort,
       },
-      context: buildContextUsage(snapshot.lastTokenUsage, tokenLimit),
+      computer: this.sessionComputer(sessionId),
+      context: buildContextUsage(
+        snapshot.lastTokenUsage,
+        tokenLimit,
+        snapshot.contextUsageRatio
+      ),
       version: process.env.CLI_VERSION || 'unknown',
     };
+  }
+
+  /**
+   * The record for a command starting now in `sessionId`. A session looks it
+   * up once per time it is current, when its first command starts, and hands
+   * it to every command that starts after the lookup returns; none of them
+   * waits for it. Starting a command in another session, or in this one made
+   * current again, retires the previous lookup. Retiring a lookup, or its
+   * five-second deadline, ends the wait; an answer that arrives later is
+   * dropped and assigned nowhere. After a cancel or the deadline the lookup
+   * starts no credential check and no request; a request whose setup shared
+   * transport has already begun finishes that setup and is not sent.
+   *
+   * The record describes this machine, so a command started while the session
+   * is viewed remotely, or while the folder is untrusted, gets none and starts
+   * no lookup. Such a command can still start: a queued run drains without
+   * dev's runner checking either again.
+   */
+  private sessionComputer(sessionId: string): StatusLineComputer | undefined {
+    const sessionService = getSessionService();
+    if (
+      !sessionId ||
+      sessionService.isViewingRemoteSession() ||
+      getFolderTrustService().isTrustGateActive()
+    ) {
+      return undefined;
+    }
+    const sessionGeneration = sessionService.getCurrentSessionGeneration();
+    if (this.computer?.sessionGeneration === sessionGeneration) {
+      return this.computer.record;
+    }
+    this.computer?.lookup.abort();
+    const computer: SessionComputer = {
+      sessionGeneration,
+      lookup: new AbortController(),
+    };
+    this.computer = computer;
+    const signal = AbortSignal.any([
+      computer.lookup.signal,
+      AbortSignal.timeout(COMPUTER_LOOKUP_TIMEOUT_MS),
+    ]);
+    raceWithAbort(getLocalComputerRecord(signal), signal).then(
+      (record) => {
+        computer.record = record;
+      },
+      (error: unknown) => {
+        if (computer.lookup.signal.aborted) return;
+        logWarn("[StatusLine] Failed to read this machine's computer record", {
+          errorName: error instanceof Error ? error.name : 'UnknownError',
+        });
+      }
+    );
+    return undefined;
   }
 
   private buildSnapshotKey(
     snapshot: StatusLineRuntimeSnapshot,
     config: StatusLineConfig
   ): string {
+    if (snapshot.remote) {
+      return JSON.stringify({
+        config,
+        remote: snapshot.remote,
+        tokens: snapshot.lastTokenUsage,
+        ratio: snapshot.contextUsageRatio,
+        pr: snapshot.prState,
+      });
+    }
     const sessionService = getSessionService();
     const cwd = snapshot.cwd ?? getAgentWorkingDirectory();
     return JSON.stringify({
@@ -503,8 +649,10 @@ export class StatusLineService {
       // re-render on every Auto Model → concrete re-resolution.
       model: sessionService.getDisplayModel(),
       reasoningEffort: sessionService.getReasoningEffort(),
+      fusion: isFusionActive(sessionService),
       cwd,
       tokens: snapshot.lastTokenUsage,
+      contextUsageRatio: snapshot.contextUsageRatio,
       pr: snapshot.prState,
     });
   }

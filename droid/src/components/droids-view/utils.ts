@@ -1,31 +1,38 @@
 import path from 'path';
 
-import { MissionV2SessionKind } from '@factory/common/session';
-import { SlashCommandName } from '@factory/common/slash-commands';
-import { JsonRpcRequestError } from '@factory/daemon-sdk';
+import {
+  MissionAgentArchive,
+  MissionV2SessionKind,
+} from '@factory/common/session';
+import { DaemonClient } from '@factory/daemon-sdk';
 import { taskOutputCliTool } from '@factory/droid-core/tools/definitions';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
-import { WorktreeLifecycle } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  DroidIdleActivity,
+  WorktreeLifecycle,
+} from '@factory/droid-sdk-core/protocol/droid';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
 import {
   AutonomyLevel,
   DroidInteractionMode,
-  JsonRpcErrorCode,
 } from '@factory/droid-sdk-core/protocol/shared';
 import { TOOL_LLM_ID_TASK } from '@factory/droid-sdk-core/protocol/tools';
 import { findGitRoot } from '@factory/runtime/shell';
+import { getAskUserContextLead } from '@factory/utils/askUser';
 import { getComputerTemplateId } from '@factory/utils/computers';
 import { assertNever } from '@factory/utils/errors';
+import { isRouterModel } from '@factory/utils/llm';
 import { formatSubagentTypeForTitle } from '@factory/utils/session';
 
+import { REMOTE_DROID_HIDDEN_COMMANDS } from '@/commands/constants';
 import { getCustomCommandDescription } from '@/commands/custom/CustomCommandsLoader';
 import { SlashCommandMenuGroup, SlashCommandSource } from '@/commands/enums';
-import { resolveSlashCommandSourceLayers } from '@/commands/registry';
+import {
+  commandRegistry,
+  resolveSlashCommandSourceLayers,
+} from '@/commands/registry';
 import { getSkillSlashCommandMenuGroup } from '@/commands/slashCommandMenuGroups';
 import type { SlashCommandPresentation } from '@/commands/types';
-import {
-  getRemoteDroidHiddenCommands,
-  isHiddenOnRemoteDroid,
-} from '@/commands/visibility';
 import {
   DROIDS_FOOTER_BRANCH_MAX_WIDTH,
   DROIDS_HEADER_TABS_GAP,
@@ -41,9 +48,16 @@ import {
   DROIDS_LIST_SUBAGENT_INDENT,
   DROIDS_LIST_SUMMARY_GAP,
   DROIDS_LIST_SUMMARY_SEPARATOR,
+  DROIDS_LIST_TABLE_CREDITS_WIDTH,
+  DROIDS_LIST_TABLE_GAP,
+  DROIDS_LIST_TABLE_MACHINE_WIDTH,
+  DROIDS_LIST_TABLE_MIN_TITLE_WIDTH,
+  DROIDS_LIST_TABLE_PULL_REQUEST_MIN_TITLE_WIDTH,
+  DROIDS_LIST_TABLE_PULL_REQUEST_WIDTH,
   DROIDS_LIST_TEMPLATE_GROUP_PREFIX,
   DROIDS_MACHINE_GLYPH_SLOT,
   DROIDS_VIEW_BRANCH_PREFIX,
+  DROIDS_VIEW_CREATE_ROWS,
   DROIDS_VIEW_HIDDEN_COMMANDS,
   DROIDS_VIEW_NERD_FONT_BRANCH_PREFIX,
   DROIDS_VIEW_PICKER_MIN_ROWS,
@@ -52,17 +66,21 @@ import {
   NO_UNSEEN_DROIDS,
 } from '@/components/droids-view/constants';
 import {
+  ArchiveComputerEffect,
   DroidsListGrouping,
   DroidsListItemKind,
   DroidsListKeyActionKind,
   DroidsListLineKind,
   FolderPickerItemKind,
   MachineHeadingAction,
+  MachinePickerCreateKind,
+  MachinePickerRowKind,
   FolderPickerStatus,
   DroidsSearchStatus,
   DroidsWorktreeSupport,
 } from '@/components/droids-view/enums';
 import type {
+  ArchiveDialogComputer,
   DroidsFooterHint,
   DroidsListActionHandlers,
   DroidsListColumnsShown,
@@ -71,6 +89,8 @@ import type {
   DroidsListByMachineOptions,
   DroidsListItemOf,
   DroidsListSharedLocation,
+  DroidsListTableColumns,
+  DroidsListTablePullRequestHit,
   DroidsListKeyAction,
   DroidsListLine,
   DroidsListPaging,
@@ -81,6 +101,7 @@ import type {
   FilteredDroidSections,
   FolderPickerDialog,
   FolderPickerItem,
+  MachinePickerEntry,
   NewDroidContext,
   NewDroidWorktree,
   PickerWindow,
@@ -89,14 +110,17 @@ import type {
   ResolvedFolder,
   TargetSlashCommands,
 } from '@/components/droids-view/types';
+import { getEnv } from '@/environment';
 import { getI18n } from '@/i18n';
 import { KeyEventKind, NamedKey } from '@/keyboard/enums';
+import { getKeyboardChords } from '@/keyboard/keyboardChords';
 import { isChar, isKey, plainChar } from '@/keyboard/keyEventMatcher';
 import type { KeyEvent } from '@/keyboard/types';
 import {
   getReasoningEffortDisplayName,
   getTuiModelDisplayInfo,
 } from '@/models/config';
+import type { SessionSettingsStoreSnapshot } from '@/services/daemon/types';
 import {
   DROIDS_VIEW_IDLE_DISPLAY_LIMIT,
   DROIDS_VIEW_SHOW_MORE_STEP,
@@ -111,9 +135,11 @@ import {
   getUnreachableMachines,
   isActiveDroidGroup,
   isDroidBusy,
+  isDroidInTurn,
   isTemplateLaunchMachineId,
 } from '@/services/droids-view/droidState';
 import {
+  ArchivedComputerOutcome,
   DroidGroup,
   DroidOpenPhase,
   DroidPromptKind,
@@ -123,6 +149,7 @@ import {
 } from '@/services/droids-view/enums';
 import { isPreInitFor } from '@/services/droids-view/PreInitSession';
 import type {
+  ArchivedComputer,
   CatalogOlderState,
   Droid,
   DroidComparator,
@@ -144,8 +171,13 @@ import type {
   MachineEntry,
   MachineModelDefaults,
 } from '@/services/machines/types';
-import { isByomDialPending, isMachineFailed } from '@/services/machines/utils';
+import {
+  isByomDialPending,
+  isMachineFailed,
+  isTaskTemplateMachine,
+} from '@/services/machines/utils';
 import { getSettingsService } from '@/services/SettingsService';
+import type { StatusLineRemoteSession } from '@/services/types';
 import { displayWidth } from '@/utils/displayWidth';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 import { renderTerminalLine, textSegment } from '@/utils/terminalSegments';
@@ -237,10 +269,7 @@ export async function checkRemoteWorktree(
       ? DroidsWorktreeSupport.Available
       : DroidsWorktreeSupport.NotGit;
   } catch (error) {
-    if (
-      error instanceof JsonRpcRequestError &&
-      error.error.code === JsonRpcErrorCode.METHOD_NOT_FOUND
-    ) {
+    if (DaemonClient.isUnsupportedMethodFailure(error)) {
       return DroidsWorktreeSupport.Unsupported;
     }
     throw error;
@@ -355,6 +384,96 @@ export function getDroidMachineName(
 }
 
 /**
+ * The muted note naming the daemon version a remote machine reported, shown
+ * after its name. Undefined when no version is known, so the name stands alone.
+ */
+export function getMachineDaemonVersionLabel(
+  daemonVersion: string | undefined
+): string | undefined {
+  const version = safeDroidText(daemonVersion ?? '')
+    .trim()
+    .replace(/^v/i, '')
+    .trim();
+  return version
+    ? getI18n().t('common:droidsView.machineDaemonVersion', { version })
+    : undefined;
+}
+
+/**
+ * The width of a machine picker's version column, its leading space
+ * included. The versions give way first: none while the column would leave
+ * less than `trailingWidth` of the `room` the name column leaves.
+ */
+export function getPickerVersionColumnWidth({
+  versionLabels,
+  room,
+  trailingWidth,
+}: {
+  versionLabels: readonly (string | undefined)[];
+  room: number;
+  /** The widest column after the version. */
+  trailingWidth: number;
+}): number {
+  const versionWidth = Math.max(
+    0,
+    ...versionLabels.map((label) => displayWidth(label ?? ''))
+  );
+  return versionWidth > 0 && room - (1 + versionWidth) >= trailingWidth
+    ? 1 + versionWidth
+    : 0;
+}
+
+/** The question asked before stopping a droid or, `isSubagent`, one of its subagents. */
+export function getStopConfirmMessage(
+  title: string,
+  isSubagent: boolean,
+  machineName?: string
+): string {
+  const key = isSubagent ? 'stopSubagentConfirm' : 'stopConfirm';
+  return machineName
+    ? getI18n().t(`common:droidsView.${key}On`, { title, machine: machineName })
+    : getI18n().t(`common:droidsView.${key}`, { title });
+}
+
+/** What archiving a droid on `machine` does to that computer. */
+export function getArchiveComputerEffect(
+  machine: MachineEntry | undefined
+): ArchiveDialogComputer {
+  if (machine?.state === MachineState.Deleted) {
+    return { effect: ArchiveComputerEffect.ComputerDeleted };
+  }
+  if (isTaskTemplateMachine(machine)) {
+    return {
+      effect: ArchiveComputerEffect.DeletesComputer,
+      name: safeDroidText(machine.name),
+    };
+  }
+  return { effect: ArchiveComputerEffect.None };
+}
+
+/** An archive question `confirm`, naming what it does to the droid's computer. */
+export function withArchiveComputerEffect(
+  confirm: string,
+  title: string,
+  computer: ArchiveDialogComputer
+): string {
+  const t = getI18n().t;
+  switch (computer.effect) {
+    case ArchiveComputerEffect.None:
+      return confirm;
+    case ArchiveComputerEffect.ComputerDeleted:
+      return t('common:droidsView.archiveDeletedComputerConfirm', { title });
+    case ArchiveComputerEffect.DeletesComputer:
+      return t('common:droidsView.archiveDeletesComputer', {
+        confirm,
+        computer: computer.name,
+      });
+    default:
+      return assertNever(computer);
+  }
+}
+
+/**
  * {@link getDroidMachineName} for a list cell, which holds "…" instead of a
  * template computer's generated name while its template's name may still load.
  */
@@ -391,29 +510,80 @@ export function getDroidComputerName(
 export function getRemoteDroidLocation({
   machine,
   cwd,
+  daemonVersion,
 }: {
   machine: string;
   cwd: string | undefined;
+  daemonVersion?: string;
 }): RemoteDroidLocation {
-  return cwd
-    ? { machine, folder: getDroidFolder({ cwd, worktree: null }) }
-    : { machine };
+  return {
+    machine,
+    ...(daemonVersion && { daemonVersion }),
+    ...(cwd && { folder: getDroidFolder({ cwd, worktree: null }) }),
+  };
 }
 
 /**
- * A remote droid's location in `width` columns: the folder gives way first,
- * then the machine name is cut. Empty when no column is left.
+ * What the status line command is told of an open droid on another machine:
+ * the main model, as a local session's stdin reports, with the routed pick's
+ * effort while the footer shows a pick.
+ */
+export function getRemoteDroidStatusLine({
+  sessionId,
+  machine,
+  cwd,
+  model,
+  reasoningEffort,
+  routedReasoningEffort,
+}: {
+  sessionId: string;
+  machine: MachineEntry | undefined;
+  cwd: string | undefined;
+  model: string;
+  reasoningEffort: string | null;
+  routedReasoningEffort: string | null;
+}): Omit<StatusLineRemoteSession, 'tokenLimit'> {
+  const computer = machine?.computer;
+  return {
+    sessionId,
+    cwd: cwd ?? '',
+    model: {
+      id: model,
+      display_name: getTuiModelDisplayInfo(model).displayName,
+      reasoning_effort:
+        (isRouterModel(model) ? routedReasoningEffort : null) ??
+        reasoningEffort ??
+        '',
+    },
+    ...(computer && { computer: { id: computer.id, name: computer.name } }),
+  };
+}
+
+/**
+ * A remote droid's location in `width` columns: the daemon version gives
+ * way first, then the folder, then the machine name is cut. Empty when no
+ * column is left.
  */
 export function fitRemoteDroidLocation(
-  { machine, folder }: RemoteDroidLocation,
+  { machine, folder, daemonVersion }: RemoteDroidLocation,
   width: number
 ): string {
   if (width < 1) return '';
-  const full =
+  const version = getMachineDaemonVersionLabel(daemonVersion);
+  const withFolder = (name: string) =>
     folder === undefined
-      ? machine
-      : getI18n().t('common:droidsView.remoteLocation', { machine, folder });
-  if (displayWidth(full) <= width) return full;
+      ? name
+      : getI18n().t('common:droidsView.remoteLocation', {
+          machine: name,
+          folder,
+        });
+  for (const candidate of [
+    ...(version ? [withFolder(`${machine} ${version}`)] : []),
+    withFolder(machine),
+    machine,
+  ]) {
+    if (displayWidth(candidate) <= width) return candidate;
+  }
   return renderTerminalLine([textSegment(machine)], width);
 }
 
@@ -425,6 +595,15 @@ export function getRemoteDroidBranchLabel(branch: string | null): string {
         [textSegment(safeDroidText(branch))],
         DROIDS_FOOTER_BRANCH_MAX_WIDTH
       );
+}
+
+/**
+ * Whether `name` is a command of this TUI other than a skill, which a remote
+ * droid's skill of the same name gives way to.
+ */
+export function isLocalNonSkillCommand(name: string): boolean {
+  const command = commandRegistry.getCommand(name);
+  return command !== undefined && command.source !== SlashCommandSource.Skill;
 }
 
 /**
@@ -466,43 +645,21 @@ function getRemoteCustomCommands(
     }));
 }
 
-function withRemoteTargetHiddenCommands(
-  remoteDroidHidden: readonly string[]
-): readonly string[] {
-  return [
-    ...DROIDS_VIEW_HIDDEN_COMMANDS,
-    ...remoteDroidHidden.filter(
-      (name) =>
-        !DROIDS_VIEW_HIDDEN_COMMANDS.includes(name) &&
-        !DROIDS_VIEW_REMOTE_TARGET_KEPT_COMMANDS.includes(name)
-    ),
-  ];
-}
+const REMOTE_TARGET_HIDDEN_COMMANDS: readonly string[] = [
+  ...DROIDS_VIEW_HIDDEN_COMMANDS,
+  ...REMOTE_DROID_HIDDEN_COMMANDS.filter(
+    (name) =>
+      !DROIDS_VIEW_HIDDEN_COMMANDS.includes(name) &&
+      !DROIDS_VIEW_REMOTE_TARGET_KEPT_COMMANDS.includes(name)
+  ),
+];
 
-const REMOTE_TARGET_HIDDEN_COMMANDS = withRemoteTargetHiddenCommands(
-  getRemoteDroidHiddenCommands(MachineKind.Byom)
-);
-const REMOTE_TARGET_HIDDEN_COMMANDS_WITH_LOOP = withRemoteTargetHiddenCommands(
-  getRemoteDroidHiddenCommands()
-);
-
-/**
- * What the composer neither suggests nor runs for a new droid on its target.
- * Loops follow a remote droid's rule: a template computer, like a machine of
- * unknown kind, counts as managed.
- */
+/** What the composer neither suggests nor runs for a new droid on its target. */
 export function getNewDroidHiddenCommands(
-  context: Pick<NewDroidContext, 'machineId' | 'template'>,
-  machineKind: MachineKind | undefined
+  context: Pick<NewDroidContext, 'machineId' | 'template'>
 ): readonly string[] {
-  if (!context.template && context.machineId === LOCAL_MACHINE_ID) {
-    return DROIDS_VIEW_HIDDEN_COMMANDS;
-  }
-  return isHiddenOnRemoteDroid(
-    SlashCommandName.Loop,
-    context.template ? undefined : machineKind
-  )
-    ? REMOTE_TARGET_HIDDEN_COMMANDS_WITH_LOOP
+  return !context.template && context.machineId === LOCAL_MACHINE_ID
+    ? DROIDS_VIEW_HIDDEN_COMMANDS
     : REMOTE_TARGET_HIDDEN_COMMANDS;
 }
 
@@ -594,14 +751,16 @@ export function getDroidsGroupLabel(group: DroidGroup): string {
       return t('common:droidsView.groupReady');
     case DroidGroup.Unavailable:
       return t('common:droidsView.groupUnavailable');
+    case DroidGroup.Archived:
+      return t('common:droidsView.groupArchived');
     default:
       return assertNever(group);
   }
 }
 
-/** A Missions 2.0 mission's lead. */
+/** A Missions 2.0 mission's lead, or a top-level session leading agents. */
 export function isMissionLeadNode(node: DroidNode): boolean {
-  return node.droid.mission?.kind === MissionV2SessionKind.Orchestrator;
+  return isMissionV2Lead(node.droid.mission);
 }
 
 /**
@@ -744,7 +903,8 @@ export function buildDroidsSearchItems(
   return items;
 }
 
-function pushDroidItems(
+/** Appends `node`'s row, then its subagents' rows while it is expanded. */
+export function pushDroidItems(
   items: DroidsListItem[],
   node: DroidNode,
   depth: number,
@@ -904,11 +1064,12 @@ export function getMachineHeadingError(
  * subagent has one only while it is focused or waits on the user. A blank
  * line separates headings and top-level droids, so each droid's subagents
  * stay with it. Never right under a heading or the error line a machine
- * heading carries.
+ * heading carries. `dense` keeps only the blank lines above headings.
  */
 export function buildDroidsListLines(
   items: readonly DroidsListItem[],
-  focusedIndex = -1
+  focusedIndex = -1,
+  { dense = false }: { dense?: boolean } = {}
 ): DroidsListLine[] {
   const lines: DroidsListLine[] = [];
   let afterHeading = false;
@@ -986,7 +1147,13 @@ export function buildDroidsListLines(
       });
     }
   });
-  return lines;
+  return dense
+    ? lines.filter(
+        (line, index) =>
+          line.kind !== DroidsListLineKind.Gap ||
+          lines[index + 1]?.kind === DroidsListLineKind.Heading
+      )
+    : lines;
 }
 
 type MachineHeadingItem = DroidsListItemOf<DroidsListItemKind.MachineHeading>;
@@ -1125,6 +1292,22 @@ export function findListedRoot(
 }
 
 /**
+ * Whether the Droids view opens with Idle folded: it lists no unseen droid
+ * (every one in `unseenIds` is idle), nor the droid the user came from.
+ */
+export function foldsIdleGroup(
+  sections: readonly DroidGroupSection[],
+  unseenIds: ReadonlySet<string>,
+  fromSessionId: string | null
+): boolean {
+  return (
+    unseenIds.size === 0 &&
+    (fromSessionId === null ||
+      findListedRoot(sections, fromSessionId)?.group !== DroidGroup.Ready)
+  );
+}
+
+/**
  * How many idle droids each grouping must reveal for `sessionId`'s
  * top-level droid to be listed, by group or machine heading id. Droids of
  * one template share their template's heading. `compare` orders a
@@ -1192,7 +1375,7 @@ function withSetMember<T>(
   return next;
 }
 
-function withGroupCollapsed<S extends DroidsListState>(
+export function withGroupCollapsed<S extends DroidsListState>(
   state: S,
   group: DroidGroup,
   collapsed: boolean
@@ -1641,6 +1824,33 @@ export function resolveDroidsListSelection(
 }
 
 /**
+ * What Enter does on an item of a droid list: reveal or load more droids,
+ * fold a heading (or connect its machine), or open a droid that started.
+ * An archived session's daemon refuses it, so Enter leaves it unopened.
+ */
+export function getDroidsListEnterAction(
+  item: DroidsListItem
+): DroidsListKeyAction {
+  switch (item.kind) {
+    case DroidsListItemKind.ShowMore:
+      return { kind: DroidsListKeyActionKind.RevealMore, item };
+    case DroidsListItemKind.LoadOlder:
+      return { kind: DroidsListKeyActionKind.LoadOlder, item };
+    case DroidsListItemKind.SearchOlder:
+      return { kind: DroidsListKeyActionKind.SearchOlder };
+    case DroidsListItemKind.Heading:
+    case DroidsListItemKind.MachineHeading:
+      return { kind: DroidsListKeyActionKind.Activate, item };
+    case DroidsListItemKind.Droid:
+      return item.node.droid.startFailure || item.node.droid.archived
+        ? { kind: DroidsListKeyActionKind.Unhandled }
+        : { kind: DroidsListKeyActionKind.Open, item };
+    default:
+      return assertNever(item);
+  }
+}
+
+/**
  * What a navigation key does on the selected item of a droid list. Escape,
  * actions on droids and typing are left to the list's owner, and so is a
  * droid that didn't start.
@@ -1670,23 +1880,14 @@ export function resolveDroidsListKey(
         : DroidsListKeyActionKind.Ignored,
     };
   }
+  if (isKey(event, NamedKey.Return)) return getDroidsListEnterAction(item);
   switch (item.kind) {
     case DroidsListItemKind.ShowMore:
-      return isKey(event, NamedKey.Return)
-        ? { kind: DroidsListKeyActionKind.RevealMore, item }
-        : { kind: DroidsListKeyActionKind.Unhandled };
     case DroidsListItemKind.LoadOlder:
-      return isKey(event, NamedKey.Return)
-        ? { kind: DroidsListKeyActionKind.LoadOlder, item }
-        : { kind: DroidsListKeyActionKind.Unhandled };
     case DroidsListItemKind.SearchOlder:
-      return isKey(event, NamedKey.Return)
-        ? { kind: DroidsListKeyActionKind.SearchOlder }
-        : { kind: DroidsListKeyActionKind.Unhandled };
+      return { kind: DroidsListKeyActionKind.Unhandled };
     case DroidsListItemKind.Heading:
     case DroidsListItemKind.MachineHeading:
-      if (isKey(event, NamedKey.Return))
-        return { kind: DroidsListKeyActionKind.Activate, item };
       if (isKey(event, NamedKey.RightArrow))
         return { kind: DroidsListKeyActionKind.Expand, item };
       if (isKey(event, NamedKey.LeftArrow))
@@ -1696,8 +1897,6 @@ export function resolveDroidsListKey(
       if (item.node.droid.startFailure) {
         return { kind: DroidsListKeyActionKind.Unhandled };
       }
-      if (isKey(event, NamedKey.Return))
-        return { kind: DroidsListKeyActionKind.Open, item };
       if (
         item.olderMatch &&
         (isKey(event, NamedKey.LeftArrow) || isKey(event, NamedKey.RightArrow))
@@ -1898,13 +2097,30 @@ export function formatElapsed(
 
 /**
  * Compact time since a droid's last activity: `now`, `2m ago`, `1h ago`,
- * `3d ago`. A running droid is always `now`.
+ * `3d ago`, or without `ago` `2m` and so on. A running droid is always `now`.
  */
-export function formatDroidAge(droid: Droid, now: number): string {
+export function formatDroidAge(
+  droid: Droid,
+  now: number,
+  { ago = true }: { ago?: boolean } = {}
+): string {
   if (isDroidBusy(droid)) return getI18n().t('common:droidsView.ageNow');
   // A mission lead this TUI hasn't loaded has no known activity time.
   if (droid.lastActivityAt <= 0) return '';
-  return formatElapsed(droid.lastActivityAt, now, { ago: true });
+  return formatElapsed(droid.lastActivityAt, now, { ago });
+}
+
+/** Why an archived mission agent is Unavailable, as the web app labels it. */
+function getArchivedAgentText(archived: MissionAgentArchive): string {
+  const t = getI18n().t;
+  switch (archived) {
+    case MissionAgentArchive.ComputerDeleted:
+      return t('common:missionRoster.agentArchived.computerDeleted');
+    case MissionAgentArchive.ComputerKept:
+      return t('common:missionRoster.agentArchived.computerKept');
+    default:
+      return assertNever(archived);
+  }
 }
 
 /** Why a droid on an unreachable machine is Unavailable. */
@@ -2012,7 +2228,8 @@ function getElsewherePromptText(kind: DroidPromptKind): string {
   }
 }
 
-const NO_TEMPLATE_NAMES: ReadonlyMap<string, string> = new Map();
+/** For a caller that hasn't listed the templates: a template computer goes by its own name. */
+export const NO_TEMPLATE_NAMES: ReadonlyMap<string, string> = new Map();
 
 /**
  * Whether a droid's machine heading names its machine and why it can't be
@@ -2049,9 +2266,31 @@ export function showsDroidLatestMessage(
   machineOnHeading: boolean
 ): boolean {
   const { droid } = node;
-  if (droid.startFailure) return false;
+  if (droid.startFailure || droid.archived) return false;
   if (node.group === DroidGroup.Unavailable) return machineOnHeading;
   return node.prompt !== null || !isElsewhereMachineStarting(droid, machine);
+}
+
+/**
+ * "Waiting for N subagents" when the droid's latest step is a Task call, or a
+ * TaskOutput call waiting on one, and some of its subagents still run, which
+ * means it is blocked on them.
+ */
+function getWaitingSubagentsText(
+  node: Readonly<DroidNode>
+): string | undefined {
+  const { toolName } = node.droid.preview;
+  if (toolName !== TOOL_LLM_ID_TASK && toolName !== taskOutputCliTool.llmId) {
+    return undefined;
+  }
+  const running = node.children.filter((child) =>
+    isActiveDroidGroup(child.group)
+  ).length;
+  return running > 0
+    ? getI18n().t('common:droidsView.previewWaitingSubagents', {
+        count: running,
+      })
+    : undefined;
 }
 
 /**
@@ -2059,7 +2298,8 @@ export function showsDroidLatestMessage(
  * it, else that its machine is starting or its latest output. An expanded
  * parent leaves a subagent's prompt to the subagent's row. `machine` is the
  * droid's machine, when known; with `machineOnHeading`, its heading says why
- * it can't be reached, so the row keeps its latest output.
+ * it can't be reached, so the row keeps its latest output. Waiting on
+ * background work replaces a tool preview and prefixes the latest reply.
  */
 export function getDroidPreviewText(
   node: DroidNode,
@@ -2071,6 +2311,7 @@ export function getDroidPreviewText(
 ): string {
   const t = getI18n().t;
   const { prompt, droid } = node;
+  if (droid.archived) return getArchivedAgentText(droid.archived);
   if (droid.startFailure) {
     return t('common:droidsView.previewStartFailed', {
       reason:
@@ -2096,7 +2337,13 @@ export function getDroidPreviewText(
     );
   }
   if (prompt && !(expanded && node.promptFrom !== null)) {
-    const text = safeDroidText(prompt.text);
+    // A question's Markdown reads as plain text on one line, as the form
+    // reads the lead of a context.
+    const text = safeDroidText(
+      prompt.kind === DroidPromptKind.AskUser
+        ? getAskUserContextLead(prompt.text)
+        : prompt.text
+    );
     const body = !text
       ? getElsewherePromptText(prompt.kind)
       : prompt.kind === DroidPromptKind.Permission
@@ -2116,6 +2363,14 @@ export function getDroidPreviewText(
   const toolName = droid.preview.toolName
     ? safeDroidText(droid.preview.toolName)
     : '';
+  const waitingSubagents = getWaitingSubagentsText(node);
+  if (droid.workingState === DroidIdleActivity.AwaitingBackgroundWork) {
+    const waiting = t('common:droidsView.previewWaitingBackgroundWork');
+    return (
+      waitingSubagents ??
+      (text ? `${waiting}${DROIDS_LIST_SUMMARY_SEPARATOR}${text}` : waiting)
+    );
+  }
   if (droid.starting && !text) return getStartingText(machine, templateNames);
   if (droid.preview.awaitingFirstStep && isDroidBusy(droid)) {
     return t('common:status.thinking');
@@ -2131,20 +2386,12 @@ export function getDroidPreviewText(
     });
   }
   if (toolName && isDroidBusy(droid)) {
-    // A Task call, or a TaskOutput call waiting on one, as the latest step
-    // means the droid is blocked on subagents.
-    const running =
-      droid.preview.toolName === TOOL_LLM_ID_TASK ||
-      droid.preview.toolName === taskOutputCliTool.llmId
-        ? node.children.filter((child) => child.group !== DroidGroup.Ready)
-            .length
-        : 0;
-    if (running > 0) {
-      return t('common:droidsView.previewWaitingSubagents', { count: running });
-    }
-    return text
-      ? t('common:droidsView.previewTool', { tool: toolName, text })
-      : toolName;
+    return (
+      waitingSubagents ??
+      (text
+        ? t('common:droidsView.previewTool', { tool: toolName, text })
+        : toolName)
+    );
   }
   if (text) return text;
   const lastDone = node.children.reduce<DroidNode | undefined>(
@@ -2203,7 +2450,7 @@ export function getDroidSubagentSummaries(
   }
   const counts = countDroidGroups(node.children);
   const states = getBusyCountParts(counts);
-  if (counts[DroidGroup.Ready] === count) {
+  if (counts[DroidGroup.Ready] + counts[DroidGroup.Archived] === count) {
     states.push({
       text: t('common:droidsView.subagentsDone'),
       attention: false,
@@ -2275,6 +2522,8 @@ export function getDroidsListColumns(
   title: number;
   folder: number;
   machine: number;
+  /** The machines' daemon versions after the machine column, 0 when hidden. */
+  machineVersion: number;
   branch: number;
   /** Whether rows show their pull request in the branch column. */
   pullRequests: boolean;
@@ -2288,15 +2537,23 @@ export function getDroidsListColumns(
     ? DROIDS_LIST_MACHINE_WIDTH + DROIDS_LIST_GLYPH_WIDTH
     : 0;
   const machineRoom = machine > 0 ? machine + 2 : 0;
+  // The versions give way first: they take only room the title and the
+  // location columns would not miss.
+  const versionWidth = machine > 0 ? (widest?.machineVersion ?? 0) : 0;
+  const versionRoom = versionWidth > 0 ? versionWidth + 2 : 0;
   const locationShown =
     (shown.folder || branchShown) &&
     (machine === 0 || width >= DROIDS_LIST_FOLDER_MIN_TERMINAL_WIDTH);
   if (!locationShown) {
+    const title = Math.max(12, width - fixed - machineRoom);
+    // 44 is the most the title gets beside location columns.
+    const versionShown = versionRoom > 0 && title - versionRoom >= 44;
     return {
-      title: Math.max(12, width - fixed - machineRoom),
+      title: versionShown ? title - versionRoom : title,
       folder: 0,
       branch: 0,
       machine,
+      machineVersion: versionShown ? versionWidth : 0,
       pullRequests: false,
       age: DROIDS_LIST_AGE_WIDTH,
     };
@@ -2344,15 +2601,103 @@ export function getDroidsListColumns(
     branch + Math.max(0, folder - folderNeed),
     branchNeed
   );
-  title += folder + branch - fittedFolder - fittedBranch;
+  const spare = folder + branch - fittedFolder - fittedBranch;
+  const versionShown = versionRoom > 0 && spare >= versionRoom;
+  title += versionShown ? spare - versionRoom : spare;
   return {
     title,
     folder: fittedFolder,
     branch: fittedBranch,
     machine,
+    machineVersion: versionShown ? versionWidth : 0,
     pullRequests: pr > 0 && fittedBranch > 0,
     age: DROIDS_LIST_AGE_WIDTH,
   };
+}
+
+/**
+ * A droid table's columns in `width`: the machine, credits and age columns
+ * at fixed widths, the pull request column as wide as the widest label it
+ * shows, the machines' daemon versions as wide as the widest, and the title
+ * the rest. While the title would get fewer than
+ * {@link DROIDS_LIST_TABLE_MIN_TITLE_WIDTH} columns after its glyph, the
+ * versions hide, then the credits column, then the machine column; under
+ * {@link DROIDS_LIST_TABLE_PULL_REQUEST_MIN_TITLE_WIDTH}, the pull request
+ * column too. The age column always shows.
+ */
+export function getDroidsListTableColumns(
+  width: number,
+  shown: { machine: boolean; credits: boolean },
+  widestPullRequest: number,
+  widestMachineVersion = 0
+): DroidsListTableColumns {
+  const t = getI18n().t;
+  // Sized for the language in use: some put a space and a two-character unit
+  // after the count, as in `5 分钟`.
+  const age = Math.max(
+    ...[
+      t('common:droidsView.ageNow'),
+      t(ELAPSED_KEYS.minutes, { count: 59 }),
+      t(ELAPSED_KEYS.hours, { count: 23 }),
+      t(ELAPSED_KEYS.days, { count: 999 }),
+    ].map(displayWidth)
+  );
+  let machine = shown.machine ? DROIDS_LIST_TABLE_MACHINE_WIDTH : 0;
+  let machineVersion = shown.machine ? widestMachineVersion : 0;
+  let pullRequest = Math.max(
+    DROIDS_LIST_TABLE_PULL_REQUEST_WIDTH,
+    widestPullRequest
+  );
+  let credits = shown.credits ? DROIDS_LIST_TABLE_CREDITS_WIDTH : 0;
+  const titleText = () =>
+    width -
+    DROIDS_LIST_GUTTER_WIDTH -
+    DROIDS_LIST_GLYPH_WIDTH -
+    [machine, machineVersion, pullRequest, credits, age]
+      .filter((column) => column > 0)
+      .reduce((sum, column) => sum + DROIDS_LIST_TABLE_GAP + column, 0);
+  if (titleText() < DROIDS_LIST_TABLE_MIN_TITLE_WIDTH) machineVersion = 0;
+  if (titleText() < DROIDS_LIST_TABLE_MIN_TITLE_WIDTH) credits = 0;
+  if (titleText() < DROIDS_LIST_TABLE_MIN_TITLE_WIDTH) machine = 0;
+  if (titleText() < DROIDS_LIST_TABLE_PULL_REQUEST_MIN_TITLE_WIDTH) {
+    pullRequest = 0;
+  }
+  return {
+    title: DROIDS_LIST_GLYPH_WIDTH + Math.max(1, titleText()),
+    machine,
+    machineVersion,
+    pullRequest,
+    credits,
+    age,
+  };
+}
+
+/**
+ * The pull request whose label a droid table's row shows at `column`,
+ * counted from the row's first column, and the label's columns. Only a
+ * top-level droid's row shows one, after its title, machine and version.
+ */
+export function getDroidsListTablePullRequestAt(
+  item: DroidsListItem | undefined,
+  columns: DroidsListTableColumns,
+  column: number
+): DroidsListTablePullRequestHit | null {
+  if (item?.kind !== DroidsListItemKind.Droid || item.depth > 0) return null;
+  const { pullRequest } = item.node.droid;
+  if (!pullRequest) return null;
+  const start =
+    DROIDS_LIST_GUTTER_WIDTH +
+    columns.title +
+    (columns.machine > 0 ? DROIDS_LIST_TABLE_GAP + columns.machine : 0) +
+    (columns.machineVersion > 0
+      ? DROIDS_LIST_TABLE_GAP + columns.machineVersion
+      : 0) +
+    DROIDS_LIST_TABLE_GAP;
+  const end =
+    start + Math.min(displayWidth(pullRequest.label), columns.pullRequest);
+  return column >= start && column < end
+    ? { pullRequest, columns: { start, end: end - 1 } }
+    : null;
 }
 
 /** Prefix for the title row's shared branch, per the Nerd Font setting. */
@@ -2477,6 +2822,7 @@ export function getDroidsListLocation(
     ? getSharedValue(droids.map((droid) => droid.machineId))
     : undefined;
   const machine = machineId === undefined ? undefined : machines.get(machineId);
+  const machineShown = showMachine && machineId === undefined;
   const widestBranch = (listed: readonly Droid[]) =>
     listed.reduce((widest, droid) => {
       const name = getDroidBranch(droid);
@@ -2487,7 +2833,7 @@ export function getDroidsListLocation(
       folder: folder === undefined,
       branch:
         branch === undefined && droids.some((droid) => droid.worktree !== null),
-      machine: showMachine && machineId === undefined,
+      machine: machineShown,
     },
     shared: {
       folder,
@@ -2521,6 +2867,20 @@ export function getDroidsListLocation(
           Math.max(widest, displayWidth(droid.pullRequest?.label ?? '')),
         0
       ),
+      machineVersion: machineShown
+        ? droids.reduce(
+            (widest, droid) =>
+              Math.max(
+                widest,
+                displayWidth(
+                  getMachineDaemonVersionLabel(
+                    machines.get(droid.machineId)?.daemonVersion
+                  ) ?? ''
+                )
+              ),
+            0
+          )
+        : 0,
     },
   };
 }
@@ -2540,7 +2900,8 @@ function truncateDroidTextStart(text: string, width: number): string {
  * switch. The description goes first when the row is short; the location
  * then loses its start. The tabs and the switch always show. The machine is
  * measured behind a blank slot for its state glyph, and split off the
- * location only while its name shows whole.
+ * location only while its name shows whole. Its daemon version goes before
+ * anything else, so it shows only while the whole row fits.
  */
 export function layoutDroidsHeader({
   title,
@@ -2548,6 +2909,7 @@ export function layoutDroidsHeader({
   tabs = '',
   location,
   machine = '',
+  machineVersion,
   grouping = '',
   width,
 }: {
@@ -2559,6 +2921,8 @@ export function layoutDroidsHeader({
   location: string;
   /** The shared machine's name, or empty when droids don't share one. */
   machine?: string;
+  /** The shared machine's daemon version label, shown a column after it. */
+  machineVersion?: string;
   /** The grouping switch as plain text, or empty without one. */
   grouping?: string;
   width: number;
@@ -2570,6 +2934,8 @@ export function layoutDroidsHeader({
    */
   location: string;
   machineShown: boolean;
+  /** The machine's daemon version label, while it fits. */
+  version?: string;
 } {
   const machineSlot = machine ? `${DROIDS_MACHINE_GLYPH_SLOT}${machine}` : '';
   const measured = [location, machineSlot]
@@ -2600,7 +2966,16 @@ export function layoutDroidsHeader({
     (tabs ? DROIDS_HEADER_TABS_GAP.length + displayWidth(tabs) : 0);
   const descriptionWidth = description ? displayWidth(description) + 2 : 0;
   if (descriptionWidth + displayWidth(right) <= room) {
-    return splitOffMachine({ description, location: measured });
+    const fitted = splitOffMachine({ description, location: measured });
+    return machineSlot &&
+      machineVersion &&
+      descriptionWidth +
+        displayWidth(right) +
+        1 +
+        displayWidth(machineVersion) <=
+        room
+      ? { ...fitted, version: machineVersion }
+      : fitted;
   }
   const locationRoom = grouping ? room - displayWidth(grouping) - 2 : room;
   return splitOffMachine({
@@ -2615,17 +2990,73 @@ export function getDroidTargetKey(target: DroidTarget): string {
     : `machine:${target.machineId}`;
 }
 
-/** The machine picker's rows: favorites first, each part in catalog order. */
-export function orderFavoriteTargets(
+export function getMachinePickerEntryKey(entry: MachinePickerEntry): string {
+  return entry.kind === MachinePickerRowKind.Target
+    ? getDroidTargetKey(entry.target)
+    : `create:${entry.create}`;
+}
+
+/**
+ * The machine picker's entries: favorites first, then machines and templates
+ * in catalog order, each followed by its row in `creates`.
+ */
+export function getMachinePickerEntries(
   targets: readonly DroidTarget[],
-  favoriteKeys: ReadonlySet<string>
-): DroidTarget[] {
+  favoriteKeys: ReadonlySet<string>,
+  creates: readonly MachinePickerCreateKind[]
+): MachinePickerEntry[] {
   const isFavorite = (target: DroidTarget) =>
     favoriteKeys.has(getDroidTargetKey(target));
-  return [
-    ...targets.filter(isFavorite),
-    ...targets.filter((target) => !isFavorite(target)),
+  const toEntry = (target: DroidTarget): MachinePickerEntry => ({
+    kind: MachinePickerRowKind.Target,
+    target,
+  });
+  const section = (kind: DroidTarget['kind']): MachinePickerEntry[] => [
+    ...targets
+      .filter((target) => target.kind === kind && !isFavorite(target))
+      .map(toEntry),
+    ...creates
+      .filter((create) => DROIDS_VIEW_CREATE_ROWS[create].section === kind)
+      .map((create): MachinePickerEntry => ({
+        kind: MachinePickerRowKind.Create,
+        create,
+      })),
   ];
+  return [
+    ...targets.filter(isFavorite).map(toEntry),
+    ...section('machine'),
+    ...section('template'),
+  ];
+}
+
+/** The web app page a machine picker create row opens. */
+export function getMachinePickerCreateUrl(
+  create: MachinePickerCreateKind
+): string {
+  return `${getEnv().appBaseUrl}${DROIDS_VIEW_CREATE_ROWS[create].path}`;
+}
+
+/**
+ * The web app's host, which create rows name. A base URL overridden without a
+ * scheme does not parse, so it is shown as given.
+ */
+export function getMachinePickerCreateHost(): string {
+  const { appBaseUrl } = getEnv();
+  return URL.canParse(appBaseUrl) ? new URL(appBaseUrl).host : appBaseUrl;
+}
+
+export function getMachinePickerCreateLabel(
+  create: MachinePickerCreateKind
+): string {
+  const t = getI18n().t;
+  switch (create) {
+    case MachinePickerCreateKind.Computer:
+      return t('common:droidsView.createComputer');
+    case MachinePickerCreateKind.Environment:
+      return t('common:droidsView.createEnvironment');
+    default:
+      return assertNever(create);
+  }
 }
 
 export function getMachineKindLabel(machine: MachineEntry): string {
@@ -2930,19 +3361,77 @@ export function withoutFolding(
   }
 }
 
-/** Working or waiting on the user, so it has something to stop. */
+/** The group whose heading `action` folds or unfolds, if any. */
+export function getFoldedGroup(
+  action: DroidsListKeyAction
+): DroidGroup | undefined {
+  switch (action.kind) {
+    case DroidsListKeyActionKind.Activate:
+    case DroidsListKeyActionKind.Expand:
+    case DroidsListKeyActionKind.Collapse:
+      return action.item.kind === DroidsListItemKind.Heading
+        ? action.item.group
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Whether the droid has a turn to stop: it runs one or waits on the user, or
+ * a subagent listed as working or waiting on the user does. One that only
+ * waits on background work is listed under Working, yet runs no turn, and
+ * the last report of an archived or unreachable subagent is no turn a stop
+ * reaches.
+ */
 export function isDroidRunning(node: DroidNode): boolean {
-  return isDroidBusy(node.droid) || isActiveDroidGroup(node.group);
+  return (
+    isDroidInTurn(node.droid) ||
+    node.group === DroidGroup.NeedsAttention ||
+    (node.group === DroidGroup.Working &&
+      node.children.some(
+        (child) => isActiveDroidGroup(child.group) && isDroidRunning(child)
+      ))
+  );
 }
 
 export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** The feedback once a droid is archived, with what became of its computer. */
+export function getArchivedFeedback(
+  title: string,
+  computer: ArchivedComputer
+): string {
+  const t = getI18n().t;
+  if (computer.outcome === ArchivedComputerOutcome.None) {
+    return t('common:droidsView.archived', { title });
+  }
+  const on = { title, computer: safeDroidText(computer.computerName) };
+  switch (computer.outcome) {
+    case ArchivedComputerOutcome.Deleted:
+      return t('common:droidsView.archivedComputerDeleted', on);
+    case ArchivedComputerOutcome.Kept:
+      return t('common:droidsView.archivedComputerKept', on);
+    case ArchivedComputerOutcome.Unsynced:
+      return t('common:droidsView.archivedComputerUnsynced', on);
+    case ArchivedComputerOutcome.Running:
+      return t('common:droidsView.archivedComputerRunning', on);
+    case ArchivedComputerOutcome.DeleteFailed:
+      return t('common:droidsView.archivedComputerDeleteFailed', {
+        ...on,
+        error: errorMessage(computer.error),
+      });
+    default:
+      return assertNever(computer);
+  }
+}
+
 /**
  * A droid row's key hints. Expanding, marking read and stopping show only
  * when they act on the droid: it has subagents or a mission's agents, it is
- * new, or it works or waits.
+ * new, or it has a turn to stop.
  */
 export function getDroidHints(node: DroidNode, unseen: boolean): string {
   const t = getI18n().t;
@@ -3025,7 +3514,7 @@ export function getDroidRowTitleOffset(
 }
 
 /** The model and reasoning level the next droid runs with in its mode. */
-export function getNewDroidModel(context: NewDroidContext): {
+export function getNewDroidModel(context: SessionSettingsStoreSnapshot): {
   model: string;
   reasoning: ReasoningEffort | undefined;
   specMode: boolean;
@@ -3112,8 +3601,22 @@ export function toNewDroidModelSettings(
   };
 }
 
+/**
+ * An autonomy label's level and the description after its ` · ` or ` - `,
+ * which narrow rows drop first.
+ */
+export function splitAutonomyLabel(text: string): {
+  label: string;
+  description: string | undefined;
+} {
+  const [label = text, description] = text.split(/\s[·-]\s/, 2);
+  return { label, description };
+}
+
 /** The status row above the composer: autonomy on the left, model on the right. */
-export function getNewDroidStatusLabels(context: NewDroidContext): {
+export function getNewDroidStatusLabels(
+  context: SessionSettingsStoreSnapshot
+): {
   autonomy: string;
   model: string;
 } {
@@ -3248,4 +3751,17 @@ export function getDroidsFooterHint({
 }): DroidsFooterHint | undefined {
   if (!droidsViewEnabled || missionHoldsScreen) return undefined;
   return { canOpen: canOpenDroidsView, attentionCount, unseenCount };
+}
+
+/**
+ * The key a footer names for the Droids view: ← opens it only from an
+ * untouched draft, while Alt/Option+S also does with text.
+ */
+export function getDroidsViewHintKey(
+  draftUntouched: boolean,
+  formatChordLabel: (label: string) => string
+): string {
+  return draftUntouched
+    ? '←'
+    : formatChordLabel(getKeyboardChords().droidsViewToggle.label);
 }

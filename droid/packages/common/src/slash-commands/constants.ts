@@ -29,6 +29,11 @@ export const SLASH_COMMAND_METADATA: Record<
       'Generate an org-level agent effectiveness report from Factory usage, PRs, and work items',
     category: SlashCommandCategory.Tools,
   },
+  [SlashCommandName.Answer]: {
+    name: SlashCommandName.Answer,
+    description: 'Answer pending questions',
+    category: SlashCommandCategory.Session,
+  },
   [SlashCommandName.Archive]: {
     name: SlashCommandName.Archive,
     description:
@@ -72,10 +77,16 @@ export const SLASH_COMMAND_METADATA: Record<
     description: 'Manage custom slash commands',
     category: SlashCommandCategory.Config,
   },
+  [SlashCommandName.Compact]: {
+    name: SlashCommandName.Compact,
+    description: 'Compact the current session',
+    category: SlashCommandCategory.Session,
+  },
   [SlashCommandName.Compress]: {
     name: SlashCommandName.Compress,
-    description: 'Compress the current session',
+    description: 'Alias for /compact',
     category: SlashCommandCategory.Session,
+    aliasOf: SlashCommandName.Compact,
   },
   [SlashCommandName.Connectors]: {
     name: SlashCommandName.Connectors,
@@ -122,11 +133,6 @@ export const SLASH_COMMAND_METADATA: Record<
     description: 'Alias for /quit',
     category: SlashCommandCategory.Meta,
     aliasOf: SlashCommandName.Quit,
-  },
-  [SlashCommandName.Experiments]: {
-    name: SlashCommandName.Experiments,
-    description: 'List your experiments',
-    category: SlashCommandCategory.Tools,
   },
   [SlashCommandName.Fast]: {
     name: SlashCommandName.Fast,
@@ -293,6 +299,12 @@ export const SLASH_COMMAND_METADATA: Record<
     description: 'Share this session with your organization',
     category: SlashCommandCategory.Session,
   },
+  [SlashCommandName.Side]: {
+    name: SlashCommandName.Side,
+    description: 'Ask in Side Chat without polluting the main transcript',
+    category: SlashCommandCategory.Session,
+    aliasOf: SlashCommandName.Btw,
+  },
   [SlashCommandName.Skills]: {
     name: SlashCommandName.Skills,
     description: 'Open skills settings',
@@ -327,6 +339,11 @@ export const SLASH_COMMAND_METADATA: Record<
     name: SlashCommandName.Tree,
     description: 'Navigate the session fork tree',
     category: SlashCommandCategory.Session,
+  },
+  [SlashCommandName.Tui]: {
+    name: SlashCommandName.Tui,
+    description: 'Switch between scrollback and fullscreen display',
+    category: SlashCommandCategory.Config,
   },
   [SlashCommandName.Vim]: {
     name: SlashCommandName.Vim,

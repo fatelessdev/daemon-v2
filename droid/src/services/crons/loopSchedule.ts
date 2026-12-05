@@ -76,20 +76,6 @@ export function intervalToCron(
   return `${minute} ${anchor.getUTCHours()} * * *`;
 }
 
-/**
- * Returns whether a cron expression is a pure relative step cadence.
- *
- * Use before re-anchoring model-provided cron syntax to loop creation.
- */
-export function isRelativeCronStepExpression(expression: string): boolean {
-  const normalized = expression.trim().replace(/\s+/g, ' ');
-  return (
-    normalized === '* * * * *' ||
-    /^\*\/\d+ \* \* \* \*$/.test(normalized) ||
-    /^0 \*\/\d+ \* \* \*$/.test(normalized)
-  );
-}
-
 export function splitLeadingInterval(input: string): {
   intervalMs: number | null;
   prompt: string;

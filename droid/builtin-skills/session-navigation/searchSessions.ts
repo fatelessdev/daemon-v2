@@ -1,6 +1,6 @@
 const SESSION_NAVIGATION_SEARCH_SESSIONS = {
   searchByContent:
-    'Use the SearchSessions tool. It searches local and synced cloud sessions and returns ranked, short quotes with line anchors such as `L42`. Use distinctive words and join alternatives with `|`, for example `login|oauth`. To read more around a local hit, find its file with `ls ~/.factory/sessions/*/<uuid>.jsonl` and read from the anchored line. Cloud-only hits have no local file; the quote is all you get.',
+    'Use the SearchSessions tool. It searches local and synced cloud sessions and returns ranked, short quotes with line anchors such as `L42`. Use distinctive words and join alternatives with `|`, for example `login|oauth`. To read more around a local hit, find its file with `ls ~/.factory/sessions/*/<uuid>.jsonl` and read from the anchored line. Cloud-only hits have no local file; read them with ReadSession and the session ID when you have that tool, and otherwise the quote is all you get.',
   loginSituation:
     'Use SearchSessions with `login|oauth`. Once you find it, read the conversation.',
 };

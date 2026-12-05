@@ -35,7 +35,7 @@ import { ANTHROPIC_DIAGNOSTIC_MODEL } from '@factory/utils/llm';
 import { DoctorCategory, WorkerCleanup } from '@/entrypoints/doctor/enums';
 import { monotonicMillis } from '@/entrypoints/doctor/probe';
 import { ExecWorker } from '@/entrypoints/doctor/services';
-import type { DiagnosticWorker, WorkerEvent } from '@/entrypoints/doctor/types';
+import type { DiagnosticWorker } from '@/entrypoints/doctor/types';
 
 type ExecPhase =
   | 'spawn'
@@ -52,16 +52,6 @@ const failed = (detail: string): ExecVerdict => ({
   status: DiagnosticStatus.Fail,
   detail,
 });
-
-const WORKER_FAILURE_DETAIL: Record<
-  Extract<WorkerEvent, { type: 'failed' }>['source'],
-  string
-> = {
-  process: 'Worker failed',
-  stdin: 'Worker stdin failed',
-  stdout: 'Worker stdout failed',
-  stderr: 'Worker stderr failed',
-};
 
 function withCleanup(
   verdict: ExecVerdict,
@@ -254,9 +244,7 @@ export const probeExecWorker = Effect.fnUntraced(function* (timeoutMs: number) {
             `Worker exited during ${state.phase} (code ${event.code ?? 'none'}, signal ${event.signal ?? 'none'}).`
           );
         case 'failed':
-          return failed(
-            `${WORKER_FAILURE_DETAIL[event.source]} during ${state.phase}.`
-          );
+          return failed(`Worker failed during ${state.phase}.`);
         case 'output-limit':
           return failed('Worker exceeded the diagnostic output limit.');
         case 'line': {

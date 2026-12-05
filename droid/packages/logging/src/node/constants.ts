@@ -1,3 +1,15 @@
+/** Replaces a value the fail-safe projection could not make safe to export. */
+export const OMITTED = '[omitted]';
+
+export const PROJECTION_LIMITS = {
+  /** Attributes kept per record; the rest are dropped. */
+  maxAttributes: 128,
+  /** Longer text is omitted whole: truncating could split a credential. */
+  maxStringLength: 8192,
+  /** Array elements kept per attribute; the rest are dropped. */
+  maxArrayLength: 128,
+} as const;
+
 /**
  * Default size cap (bytes) for a single log fragment. When the active
  * log file crosses this threshold within a day it is rotated to a new
@@ -50,12 +62,22 @@ export const DEFAULT_MAX_TOTAL_LOG_BYTES = 1024 * 1024 * 1024;
  * - Join keys / identity: sessionId, messageId, assistantMessageId,
  *   parentMessageId, requestId, traceId, spanId, hostId, machineId,
  *   computerId, sandboxId, toolId, workspaceId, missionId,
- *   missionWorkerSessionId, droidInstallationId, logGroupId, sessionTags,
+ *   missionWorkerSessionId, taskId, droidInstallationId, logGroupId,
  *   userId, orgId, turnId. Unbounded, and userId/orgId ride on the OTel
- *   resource.
+ *   resource. `missionV2Id` is the one join key that is allowlisted:
+ *   analytics needs it to attribute model calls to workstreams, and it is
+ *   constant for a session, so it multiplies a process's series only by the
+ *   number of workstreams that process serves in one export interval.
  * - Numeric measurements: toolCallCount, directToolCallCount,
  *   scriptToolCallCount, elicitationDurationMs, totalDurationMs, count,
- *   inProcessSessionCount, subprocessSessionCount. These stay Axiom-only (the ingest schema excludes numeric measurements
+ *   inProcessSessionCount, subprocessSessionCount, the plugin sync
+ *   counts (missingMarketplaceCount, installedMarketplaceCount,
+ *   missingPluginCount, installedPluginCount), the deferred tool search
+ *   measurements (exposedToolCount, hiddenToolCount,
+ *   loadedDeferredToolCount, deferredReminderTokens,
+ *   estimatedNetToolContextTokens, estimatedTokensSaved), and the diff and
+ *   retry sizes (fileCount, diffSize, and attempts, a stringified poll
+ *   count). These stay Axiom-only (the ingest schema excludes numeric measurements
  *   by policy too); a bucketed companion (toolCallCountBucket) or a
  *   dedicated metric (daemon_agent_*_session_count) carries the aggregated
  *   dimension instead.
@@ -70,8 +92,18 @@ export const DEFAULT_MAX_TOTAL_LOG_BYTES = 1024 * 1024 * 1024;
  * - `reason` / `failureReason` / `skippedReason` / `refusalCategory`:
  *   free-text by policy, even though today's values happen to be bounded.
  *   (`skipReason` and `holdReason` are the exceptions: the plugin sync
- *   stamp's outcome and the readiness gate's cause, each bounded to a
- *   literal union at the type level, so they are allowlisted.)
+ *   stamp's outcome or the connector catalog's skipped-request cause, and
+ *   the readiness gate's cause, each bounded to a literal union at the type
+ *   level, so they are allowlisted.)
+ *
+ * Also excluded, and absent from the ingest schema too:
+ * - `baseUrl` / `errorMessage` / `routerModelId` / `identifier`: a BYOK
+ *   endpoint, free text, a per-event router diagnostic, and a per-operation
+ *   id (a tool call or announcement id).
+ * - `mcpToolSearchEnabled`, `toolSearchPhase`,
+ *   `midConversationToolChangesActive`, `messageCallType`, `hasOrgGuidance`,
+ *   `artifact`: bounded, but allowlisting them would give the aggregated
+ *   cohort dimensions the per-event cohort lacks.
  *
  * Extend deliberately; every addition multiplies series cardinality.
  */
@@ -91,9 +123,11 @@ export const PRODUCT_METRIC_ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
   'autoAcceptRiskLevel',
   'autonomyLevel',
   'binaryKind',
+  'bucket',
   'cached',
   'cacheStatus',
   'cancelled',
+  'ci',
   'ciStatus',
   'classification',
   'clientMode',
@@ -114,15 +148,19 @@ export const PRODUCT_METRIC_ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
   'environment',
   'errorCode',
   'errorType',
+  'evaluation',
   'executionLocation',
   'exitMethod',
   'factoryTier',
   'forced',
+  'gate',
   'gpuBackend',
   'hasError',
   'hasPR',
   'hiddenRowsBucket',
   'holdReason',
+  'inScreen',
+  'inTmux',
   'incrementalRendering',
   'incrementalRenderingReason',
   'infraError',
@@ -136,7 +174,9 @@ export const PRODUCT_METRIC_ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
   'isInteractiveTty',
   'isRefresh',
   'isSpecMode',
+  'isSsh',
   'isTimeout',
+  'isWsl',
   'itemType',
   'kind',
   'layoutRowsBucket',
@@ -146,22 +186,30 @@ export const PRODUCT_METRIC_ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
   'method',
   'milestone',
   'missionRole',
+  'missionV2Id',
+  'missionV2Role',
   'missionState',
   'model',
   'modelId',
   'modelProvider',
+  'openedSessionsBucket',
   'operation',
   'orgRegion',
   'os',
   'outcome',
+  'outerTerminal',
   'phase',
   'platform',
   'principalKind',
+  'priorMutations',
   'processCountBucket',
   'processSource',
+  'protocolVersion',
   'providerRotated',
   'providerType',
   'queryLengthBucket',
+  'rateLimitCategory',
+  'rateLimitScope',
   'reasoningEffort',
   'renderedRowsBucket',
   'requestMode',
@@ -170,6 +218,7 @@ export const PRODUCT_METRIC_ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
   'resumeIdleBucket',
   'resultCountBucket',
   'retried',
+  'retryBucket',
   'riskLevel',
   'runtime',
   'route',
@@ -196,21 +245,27 @@ export const PRODUCT_METRIC_ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
   'tokenKind',
   'toolCallCountBucket',
   'toolName',
+  'toolOutputDisplay',
   'transport',
   'triggerSource',
   'tryNumber',
+  'tuiDisplay',
   'type',
+  'undefinedOutputs',
   'usedFallback',
   'version',
   'viewported',
+  'visibleSessionsBucket',
   'workRole',
   'worktree',
 ]);
 
 /**
- * Labels that ride the per-event leg (Axiom logs + OTLP per-event export)
- * but are deliberately excluded from the aggregated datapoint attributes:
- * the documented exclusions from the allowlist comment above.
+ * Labels retained on per-event Axiom records but deliberately excluded from
+ * the aggregated datapoint attributes: the documented exclusions from the
+ * allowlist comment above. The OTLP per-event export separately allows only
+ * the keys in `OtlpMetricAttributesSchema`
+ * (apps/functions/src/otlpMetricsExport.ts).
  * `ProductOtelClient` strips these silently; the stripped-key warning still
  * fires for any label absent from both sets, so an undocumented new label
  * gets triaged deliberately instead of leaking series cardinality.
@@ -218,6 +273,7 @@ export const PRODUCT_METRIC_ALLOWED_ATTRIBUTES: ReadonlySet<string> = new Set([
 export const PRODUCT_METRIC_PER_EVENT_ONLY_ATTRIBUTES: ReadonlySet<string> =
   new Set([
     // Join keys / identity
+    'attemptId',
     'sessionId',
     'messageId',
     'assistantMessageId',
@@ -228,14 +284,15 @@ export const PRODUCT_METRIC_PER_EVENT_ONLY_ATTRIBUTES: ReadonlySet<string> =
     'hostId',
     'machineId',
     'computerId',
+    'deploymentId',
     'sandboxId',
     'toolId',
     'workspaceId',
     'missionId',
     'missionWorkerSessionId',
+    'taskId',
     'droidInstallationId',
     'logGroupId',
-    'sessionTags',
     'userId',
     'orgId',
     'turnId',
@@ -245,13 +302,34 @@ export const PRODUCT_METRIC_PER_EVENT_ONLY_ATTRIBUTES: ReadonlySet<string> =
     'skillName',
     // Unbounded request metadata
     'sdkVersion',
-    // Axiom-only LLM failure diagnostic
+    'baseUrl',
+    'routerModelId',
+    'identifier',
+    // Bounded, but absent from the ingest schema
+    'mcpToolSearchEnabled',
+    'toolSearchPhase',
+    'midConversationToolChangesActive',
+    'messageCallType',
+    'hasOrgGuidance',
+    'artifact',
+    // Axiom-only LLM failure diagnostics
     'upstreamErrorHeader',
+    'failureDetail',
+    'failureErrorCode',
+    'failureNetworkCause',
+    'failureOrigin',
+    'failureRoute',
+    'failureStatus',
+    // Axiom-only managed-inference attribution
+    'inferenceRegion',
     // Free-text by policy
     'reason',
+    'errorMessage',
     'failureReason',
     'skippedReason',
     'refusalCategory',
+    // Earlier agent-turn outcomes a later step replaced
+    'originalOutcome',
     // Per-event measurements
     'toolCallCount',
     'directToolCallCount',
@@ -277,4 +355,24 @@ export const PRODUCT_METRIC_PER_EVENT_ONLY_ATTRIBUTES: ReadonlySet<string> =
     'intervalActivityCount',
     'intervalCloseCount',
     'intervalFailedCloseCount',
+    'missingMarketplaceCount',
+    'installedMarketplaceCount',
+    'missingPluginCount',
+    'installedPluginCount',
+    'exposedToolCount',
+    'hiddenToolCount',
+    'loadedDeferredToolCount',
+    'deferredReminderTokens',
+    'estimatedNetToolContextTokens',
+    'estimatedTokensSaved',
+    'fileCount',
+    'diffSize',
+    'attempts',
+    // How an agent turn ended; bounded, but detail of the per-turn record
+    'turnEnding',
+    'stopHookDecision',
+    'noApproverSource',
+    'stopCause',
+    // Nested per-event detail
+    'data',
   ]);

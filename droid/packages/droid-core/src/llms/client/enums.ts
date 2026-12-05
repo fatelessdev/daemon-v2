@@ -1,3 +1,18 @@
+/** Why a tool call's final arguments could not be parsed into a JSON object. */
+export enum ToolInputParseFailureKind {
+  /** The JSON stopped before it was complete: an open string or bracket. */
+  Incomplete = 'incomplete',
+  /** The JSON was complete but syntactically invalid. */
+  Malformed = 'malformed',
+  /** Valid JSON, but not an object. */
+  NotObject = 'not_object',
+  /**
+   * Restored from disk with its placeholder `{}` input; the reason was not
+   * persisted.
+   */
+  Restored = 'restored',
+}
+
 export enum StreamingContentBlockType {
   Text = 'text',
   Thinking = 'thinking',
@@ -14,6 +29,12 @@ export enum StreamingContentBlockType {
  */
 export enum OpenAIMessageStatus {
   InProgress = 'in_progress',
+  Completed = 'completed',
+  Incomplete = 'incomplete',
+}
+
+/** Terminal `response.status` of an OpenAI Responses stream. */
+export enum OpenAIResponseStatus {
   Completed = 'completed',
   Incomplete = 'incomplete',
 }
@@ -141,4 +162,14 @@ export enum AmbientBedrockAuthReason {
 export enum CrossOriginRedirectStatus {
   Warned = 'warned',
   Blocked = 'blocked',
+}
+
+/** How a read of streamed JSON string content stopped. */
+export enum StringReadStatus {
+  /** The closing quote was consumed. */
+  Closed,
+  /** The value reached its cap or an escape is invalid; nothing more is read. */
+  Frozen,
+  /** The text ended inside a token that later text may complete. */
+  NeedsMore,
 }

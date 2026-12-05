@@ -17,6 +17,18 @@ export const PREPROD_FACTORY_PREM_EU_BASE_URL =
 export const PROD_FACTORY_PREM_BASE_URL = 'https://prem.factory.ai';
 export const PROD_FACTORY_PREM_EU_BASE_URL = 'https://prem.eu.factory.ai';
 
+/** Every Factory-hosted Prem origin: one per environment and region. */
+export const FACTORY_PREM_BASE_URLS = [
+  DEV_FACTORY_PREM_BASE_URL,
+  DEV_FACTORY_PREM_EU_BASE_URL,
+  STAGING_FACTORY_PREM_BASE_URL,
+  STAGING_FACTORY_PREM_EU_BASE_URL,
+  PREPROD_FACTORY_PREM_BASE_URL,
+  PREPROD_FACTORY_PREM_EU_BASE_URL,
+  PROD_FACTORY_PREM_BASE_URL,
+  PROD_FACTORY_PREM_EU_BASE_URL,
+] as const;
+
 // Relay Configuration
 export const DEV_FACTORY_RELAY_BASE_URL = 'wss://relay-dev.factory.ai';
 export const PROD_FACTORY_RELAY_BASE_URL = 'wss://relay.factory.ai';
@@ -30,3 +42,13 @@ export const PROCESS_MEMORY_SAMPLE_REQUEST_CHANNEL =
 
 /** Desktop IPC channel on which the preload answers main's memory sample request. */
 export const PROCESS_MEMORY_SAMPLE_REPLY_CHANNEL = 'processMemory:sample';
+
+/** Desktop IPC channel on which a window's preload asks main for the current telemetry consent. */
+export const TELEMETRY_CONSENT_REQUEST_CHANNEL = 'telemetry:getConsent';
+
+/** Desktop IPC channel on which main sends every window a telemetry consent change. */
+export const TELEMETRY_CONSENT_CHANGED_CHANNEL = 'telemetry:consentChanged';
+
+/** A UUID in its canonical lowercase form. */
+export const LOWERCASE_UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;

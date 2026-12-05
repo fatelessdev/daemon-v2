@@ -13,9 +13,22 @@ import {
   SESSION_TAG_SOFTWARE_FACTORY_REVIEW,
   SESSION_TAG_SOFTWARE_FACTORY_WORKER,
 } from '@factory/common/session';
+import {
+  MISSION_MACHINE_SIDECAR_TAG_KEYS,
+  SessionOrigin,
+} from '@factory/droid-sdk-core/protocol/session';
 
 export const MALFORMED_JSONL_LINE_WARNING =
   'Skipping malformed JSONL line in session file';
+
+/** Metadata owned by typed mission machine edits, not whole-tag replacements. */
+export const MISSION_V2_MACHINE_METADATA_KEYS: readonly string[] = [
+  'machines',
+  'defaultMachineLabel',
+  'removedMachines',
+  'machinesSeeded',
+  ...MISSION_MACHINE_SIDECAR_TAG_KEYS,
+];
 
 /**
  * Launch operations in the order they run, used to sequence the optimistic
@@ -35,6 +48,27 @@ export const SESSION_LAUNCH_OPERATION_ID_PREFIX = 'session-launch:';
  * harvesting must not treat it as a session's final assistant text.
  */
 export const TODO_PLAN_UP_TO_DATE_REPLY = 'Plan is up-to-date.';
+
+/**
+ * Id prefix of the rows the CLI writes as harness context: its system
+ * reminders, and context a compaction's SessionStart hook returned. Client
+ * ingress refuses message ids under it, so a row under it is CLI-authored:
+ * compaction trusts the reminders it carries, and no reader takes it for a
+ * prompt. The prefix survives model-facing visibility filtering.
+ */
+export const SYSTEM_REMINDER_MESSAGE_ID_PREFIX =
+  '__internal__system-reminder__';
+
+/**
+ * Id prefix, inside {@link SYSTEM_REMINDER_MESSAGE_ID_PREFIX}, of the reminder
+ * rows whose text the harness wrote in full: fixed wording and values it
+ * computed itself, with no file content, tool or hook output, or text a user,
+ * repository, client or integration supplied. Its producers opt in by filing
+ * a row here, and providers with a developer role receive only these rows in
+ * that role; every other reminder row keeps the user role. Client ingress
+ * refuses it with the enclosing prefix.
+ */
+export const HARNESS_AUTHORED_REMINDER_MESSAGE_ID_PREFIX = `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}harness__`;
 
 /**
  * How many trailing messages to scan when deriving a session's latest
@@ -57,11 +91,21 @@ export const TASK_INVOCATION_PROMPT_HEADING = '# Task Tool Invocation';
 export const TASK_PROMPT_BEGIN_MARKER = '---BEGIN TASK FROM PARENT AGENT---';
 export const TASK_PROMPT_END_MARKER = '---END TASK FROM PARENT AGENT---';
 
+/** Lines that frame the lead's brief inside a Fusion worker's prompt. */
+export const FUSION_BRIEF_BEGIN_MARKER = '---BEGIN BRIEF FROM LEAD---';
+export const FUSION_BRIEF_END_MARKER = '---END BRIEF FROM LEAD---';
+
 /**
  * Start of a foreground Task result's first line, which names the child
  * session so the parent can resume it.
  */
 export const TASK_RESULT_SESSION_ID_PREFIX = 'session_id: ';
+
+/**
+ * Start of the line after `session_id:` that a Fusion-format Task result
+ * carries, giving the child's elapsed time.
+ */
+export const TASK_RESULT_ELAPSED_PREFIX = 'elapsed: ';
 
 /**
  * Line a foreground Task result carries between its `session_id:` line and
@@ -82,14 +126,28 @@ export const SPACE_MIRROR_DIR_NAMES = {
   sessions: 'sessions',
 } as const;
 
-/** The All Sessions Type each Missions 2.0 role adds on top of its bucket. */
+/**
+ * Directory names of a workstream's local shared folder on its machine,
+ * `<factory dir>/workstreams/<orchestrator session id>/shared-folder`; a
+ * cited path is read back by them.
+ */
+export const WORKSTREAM_SHARED_FOLDER_DIR_NAMES = {
+  workstreams: 'workstreams',
+  sharedFolder: 'shared-folder',
+} as const;
+
+/**
+ * The All Sessions Type each Missions 2.0 role adds on top of its bucket. A
+ * top-level session has no Type of its own and stays in its bucket.
+ */
 export const SESSIONS_TABLE_MISSION_ROLE_TYPES: Record<
   MissionV2SessionKind,
-  SessionsTableTypeFilter
+  SessionsTableTypeFilter | undefined
 > = {
   [MissionV2SessionKind.Orchestrator]:
     SessionsTableTypeFilter.MissionOrchestrator,
   [MissionV2SessionKind.Agent]: SessionsTableTypeFilter.MissionAgent,
+  [MissionV2SessionKind.TopLevel]: undefined,
 };
 
 const DATASET_SESSION_TAG_NAMES: ReadonlySet<string> = new Set([
@@ -146,3 +204,41 @@ export const SESSION_SIDEBAR_KIND_TAGS: readonly {
   },
   { kind: SessionSidebarKind.Exec, tagNames: new Set([SESSION_TAG_EXEC]) },
 ];
+
+/**
+ * User-message sources where the session owner's own connection typed the
+ * message. Chat relays are absent: their messages may be another person's.
+ */
+export const OWNER_TYPED_USER_MESSAGE_SOURCES: ReadonlySet<string> = new Set([
+  SessionOrigin.Web,
+  SessionOrigin.Desktop,
+  SessionOrigin.Ios,
+  SessionOrigin.CliTui,
+  SessionOrigin.CliExec,
+  SessionOrigin.CliAcp,
+  SessionOrigin.SessionsApi,
+  SessionOrigin.Api,
+  SessionOrigin.Sdk,
+]);
+
+/**
+ * Session origins and platforms whose opening prompts are generated on a
+ * person's behalf rather than typed by a human. `SessionOrigin` and
+ * `SessionPlatform` share these exact wire values.
+ */
+export const GENERATED_SESSION_SOURCES: ReadonlySet<string> = new Set([
+  SessionOrigin.Automation,
+  SessionOrigin.ReadinessRemediation,
+  SessionOrigin.ReadinessEvaluation,
+  SessionOrigin.WikiGeneration,
+  SessionOrigin.WikiCiSetup,
+]);
+
+/**
+ * The key a top-level session's `mission-v2` tag carries beside its kind. A
+ * CLI from before the top-level kind cannot read the tag and rewrites `kind`
+ * to orchestrator on load, but it keeps metadata keys it does not know, so
+ * this marker survives and lets `restoreTopLevelMissionV2Kind` put the
+ * kind back.
+ */
+export const TOP_LEVEL_MISSION_V2_MARKER = 'topLevel';

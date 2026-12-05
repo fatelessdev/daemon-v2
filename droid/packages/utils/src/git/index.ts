@@ -13,18 +13,31 @@ import type {
   GitRemoteHost,
   PullRequestReference,
   PullRequestRemote,
+  ResolvedPullRequest,
 } from './types';
 
 export { GitProvider } from '@factory/droid-sdk-core/protocol/daemon';
 export {
+  AZURE_DEVOPS_CLOUD_HOST,
   GENERATED_BRANCH_PREFIX,
+  GIT_GLOBAL_VALUE_OPTIONS,
   GIT_REMOTE_HOSTS,
   MAX_GENERATED_BRANCH_NAME_LENGTH,
+  SHORT_COMMIT_SHA_LENGTH,
 } from './constants';
+export {
+  addMissingScmUrlScheme,
+  getScmInstanceBaseUrl,
+  isGitlabSHPersonalConnectionRequired,
+  isGitProxyIntegration,
+  isValidGitProxyAddress,
+  normalizeScmBaseUrl,
+  parseScmInstanceUrl,
+} from './scm';
 export type {
-  GitRemoteHost,
   PullRequestReference,
   PullRequestRemote,
+  ResolvedPullRequest,
 } from './types';
 
 const REMOTE_HOST_PATTERN = GIT_REMOTE_HOSTS.map((host) =>
@@ -59,8 +72,9 @@ const PULL_REQUEST_PATH_PATTERNS: Record<GitProvider, RegExp> = {
 const GITLAB_MERGE_REQUEST_PATH_PATTERN =
   /^\/([^/]+(?:\/[^/]+)+)\/-\/merge_requests\/(\d+)$/;
 
+/** `|` ends a URL so Slack's `<url|label>` link syntax yields the bare URL. */
 const PULL_REQUEST_URL_PATTERN = new RegExp(
-  `https:\\/\\/(?:${REMOTE_HOST_PATTERN})\\/[^\\s)\\]"'<>\`]+`,
+  `https:\\/\\/(?:${REMOTE_HOST_PATTERN})\\/[^\\s)\\]"'<>|\`]+`,
   'gi'
 );
 
@@ -332,7 +346,7 @@ export function parsePullRequestRemote(
   const repositoryPath = split.path
     .replace(/^\/+/, '')
     .replace(/\/+$/, '')
-    .replace(/\.git$/, '');
+    .replace(/\.git$/i, '');
   const pathSegments = repositoryPath.split('/');
   // GitHub repositories are always `owner/repo`; GitLab allows nested groups.
   const hasValidPath =
@@ -489,7 +503,7 @@ export function validatePullRequestUrl(
 export function resolveSupportedPullRequest(
   rawUrl: string | null | undefined,
   remote?: { provider: GitProvider; host: string } | null
-): { provider: GitProvider; host: string; url: string } | null {
+): ResolvedPullRequest | null {
   if (!rawUrl) return null;
 
   // The session's own remote first, and only that one: an enterprise host is
@@ -508,13 +522,37 @@ export function resolveSupportedPullRequest(
   return null;
 }
 
-/** Provider, repository, and request number for a supported PR URL. */
-export function parseSupportedPullRequest(
-  rawUrl: string | null | undefined,
-  remote?: { provider: GitProvider; host: string } | null
+/**
+ * Parsing a request URL builds several `URL`s for each known host, and list
+ * views parse the same few URLs for every row on every render. A parse
+ * depends only on its input, so results are kept, up to a bound because
+ * servers parse URLs from arbitrary input.
+ */
+const PULL_REQUEST_PARSE_CACHE_SIZE = 500;
+
+function memoizeUrlParse<T>(
+  parse: (rawUrl: string) => T
+): (rawUrl: string) => T {
+  const cache = new Map<string, { value: T }>();
+  return (rawUrl) => {
+    const cached = cache.get(rawUrl);
+    if (cached) return cached.value;
+    const value = parse(rawUrl);
+    if (cache.size >= PULL_REQUEST_PARSE_CACHE_SIZE) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+    cache.set(rawUrl, { value });
+    return value;
+  };
+}
+
+function parsePullRequestReference(
+  rawUrl: string,
+  remote?: { provider: GitProvider; host: string }
 ): PullRequestReference | null {
   const pullRequest = resolveSupportedPullRequest(rawUrl, remote);
-  if (!pullRequest || !rawUrl) return null;
+  if (!pullRequest) return null;
 
   const pathSegments = new URL(pullRequest.url).pathname
     .split('/')
@@ -547,6 +585,42 @@ export function parseSupportedPullRequest(
   };
 }
 
+// Frozen because every caller shares the kept reference.
+const parseKnownHostPullRequest = memoizeUrlParse((rawUrl) => {
+  const reference = parsePullRequestReference(rawUrl);
+  return reference && Object.freeze(reference);
+});
+
+/** Provider, repository, and request number for a supported PR URL. */
+export function parseSupportedPullRequest(
+  rawUrl: string | null | undefined,
+  remote?: { provider: GitProvider; host: string } | null
+): PullRequestReference | null {
+  if (!rawUrl) return null;
+  // Only the parse against the well-known hosts is kept; one against a
+  // session's remote would also need the remote in its key.
+  return remote
+    ? parsePullRequestReference(rawUrl, remote)
+    : parseKnownHostPullRequest(rawUrl);
+}
+
+/**
+ * A supported PR URL, or else a merge request on any other host read as
+ * GitLab's on that host. It trusts the URL's own host, so use it only for a
+ * URL already matched to the organization's instance, or for display and
+ * path arithmetic.
+ */
+export function parseSupportedOrSelfHostedPullRequest(
+  rawUrl: string
+): PullRequestReference | null {
+  const pullRequest = parseSupportedPullRequest(rawUrl);
+  if (pullRequest || !URL.canParse(rawUrl)) return pullRequest;
+  return parseSupportedPullRequest(rawUrl, {
+    provider: GitProvider.GitLab,
+    host: new URL(rawUrl).hostname,
+  });
+}
+
 /**
  * The provider's own short reference for a request. GitHub numbers issues
  * and pull requests from one sequence, so `#12` is unambiguous; GitLab
@@ -560,17 +634,46 @@ export function formatPullRequestReference(
   return `${sigil}${reference.number}`;
 }
 
-/** Case-insensitive comparison identity; never replaces a provider or persisted URL. */
-export function getPullRequestIdentityKey(
-  rawUrl: string | null | undefined,
-  remote?: { provider: GitProvider; host: string } | null
+/** {@link getPullRequestIdentityKey} of a request already parsed. */
+export function toPullRequestIdentityKey(
+  reference: PullRequestReference | null
 ): string | undefined {
-  const reference = parseSupportedPullRequest(rawUrl, remote);
   // The URL's authority keeps a non-default port, so self-hosted instances
   // that share a hostname stay distinct.
   return reference
     ? `${reference.provider}:${new URL(reference.url).host}/${reference.repositoryPath.toLowerCase()}#${reference.number}`
     : undefined;
+}
+
+const getKnownHostPullRequestIdentityKey = memoizeUrlParse((rawUrl) =>
+  toPullRequestIdentityKey(parseSupportedPullRequest(rawUrl))
+);
+
+/** Case-insensitive comparison identity; never replaces a provider or persisted URL. */
+export function getPullRequestIdentityKey(
+  rawUrl: string | null | undefined,
+  remote?: { provider: GitProvider; host: string } | null
+): string | undefined {
+  if (!rawUrl) return undefined;
+  return remote
+    ? toPullRequestIdentityKey(parseSupportedPullRequest(rawUrl, remote))
+    : getKnownHostPullRequestIdentityKey(rawUrl);
+}
+
+const getSupportedOrSelfHostedIdentityKey = memoizeUrlParse((rawUrl) =>
+  toPullRequestIdentityKey(parseSupportedOrSelfHostedPullRequest(rawUrl))
+);
+
+/**
+ * {@link getPullRequestIdentityKey} of a request
+ * {@link parseSupportedOrSelfHostedPullRequest} reads, so it trusts a
+ * self-hosted request's own host the same way: only for a URL already known
+ * to name a request, such as a session's record or its daemon's read.
+ */
+export function getSupportedOrSelfHostedPullRequestIdentityKey(
+  rawUrl: string | null | undefined
+): string | undefined {
+  return rawUrl ? getSupportedOrSelfHostedIdentityKey(rawUrl) : undefined;
 }
 
 export function resolveSupportedPullRequestUrl(
@@ -622,13 +725,18 @@ export function findSupportedPullRequestUrls(text: string): string[] {
 }
 
 /**
- * Quotes a shell word so a value containing metacharacters stays a single
- * literal argument instead of running as its own command.
+ * Quotes a value as one literal POSIX shell word. Single quotes prevent all
+ * expansion; an embedded single quote becomes `'\''`.
  */
+export function shellSingleQuote(value: string): string {
+  return `'${value.replaceAll("'", `'\\''`)}'`;
+}
+
+/** Leaves a word bare when quoting would not change its meaning. */
 function quoteShellArgument(value: string): string {
   return SHELL_SAFE_ARGUMENT_PATTERN.test(value)
     ? value
-    : `'${value.replaceAll("'", `'\\''`)}'`;
+    : shellSingleQuote(value);
 }
 
 /** Renders an argument list as a shell command line that is safe to paste. */
@@ -641,10 +749,12 @@ function getGitHubPullRequestFields({
   includeTitle,
   includeDraft,
   includeBaseBranch,
+  includeHeadSha = false,
 }: {
   includeTitle: boolean;
   includeDraft: boolean;
   includeBaseBranch: boolean;
+  includeHeadSha?: boolean;
 }): string {
   return [
     'state',
@@ -652,6 +762,7 @@ function getGitHubPullRequestFields({
     'url',
     ...(includeDraft ? ['isDraft'] : []),
     ...(includeBaseBranch ? ['baseRefName'] : []),
+    ...(includeHeadSha ? ['headRefOid'] : []),
   ].join(',');
 }
 
@@ -666,6 +777,7 @@ export function getPullRequestLookupCommand({
   includeTitle = false,
   includeDraft = false,
   includeBaseBranch = false,
+  includeHeadSha = false,
   states = 'open',
 }: {
   branch: string;
@@ -678,6 +790,11 @@ export function getPullRequestLookupCommand({
   includeTitle?: boolean;
   includeDraft?: boolean;
   includeBaseBranch?: boolean;
+  /**
+   * Whether the commit the request's head points at is needed. `glab`
+   * answers with it either way.
+   */
+  includeHeadSha?: boolean;
   /**
    * Which request states answer the question. `open` asks for the single
    * request that could still take changes; `all` also surfaces a merged or
@@ -711,6 +828,7 @@ export function getPullRequestLookupCommand({
           includeTitle,
           includeDraft,
           includeBaseBranch,
+          includeHeadSha,
         }),
         '--limit',
         limit,
@@ -718,9 +836,11 @@ export function getPullRequestLookupCommand({
 }
 
 /**
- * Command that reads one pull/merge request by number, as JSON, with every
- * field the list command can ask for. The repository is named with its host,
- * so the answer never depends on which remote the working directory tracks.
+ * Command that reads one pull/merge request by number, as JSON, with the
+ * title, draft, and base-branch fields the list command can ask for. It never
+ * asks for the head commit (`headRefOid`), which only the list command
+ * requests. The repository is named with its host, so the answer never
+ * depends on which remote the working directory tracks.
  */
 export function getPullRequestViewCommand({
   number,

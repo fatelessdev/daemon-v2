@@ -8,6 +8,10 @@ import {
   truncateExecuteErrorForDisplay,
 } from '@/utils/executeOutputDisplay';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
+import {
+  getOverflowHintKey,
+  useTranscriptViewLevel,
+} from '@/utils/transcriptView';
 import { truncateLongLine } from '@/utils/truncate';
 
 interface BashResult {
@@ -47,6 +51,7 @@ export function BashResultDisplay({
   isDetailedView = false,
 }: BashResultDisplayProps) {
   const { t } = useTranslation();
+  const viewLevel = useTranscriptViewLevel();
   const safeContent = sanitizeTerminalDisplayText(content);
   const previewMaxLines = 8;
   const previewCommandLines = 8;
@@ -113,7 +118,9 @@ export function BashResultDisplay({
     .filter((line) => line.trim() !== '');
 
   const getPreviewHint = (hiddenLineCount: number): string =>
-    t('common:toolDisplay.moreCtrlOToView', { count: hiddenLineCount });
+    t(getOverflowHintKey('common:toolDisplay.moreCtrlOToView', viewLevel), {
+      count: hiddenLineCount,
+    });
 
   return (
     <Box flexDirection="column" width={maxWidth}>
@@ -202,16 +209,4 @@ export function BashResultDisplay({
       )}
     </Box>
   );
-}
-
-/**
- * Check if content is a bash result
- */
-export function isBashResult(content: string): boolean {
-  try {
-    const parsed = JSON.parse(content);
-    return parsed.type === 'bash_result';
-  } catch {
-    return false;
-  }
 }

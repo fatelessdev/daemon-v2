@@ -13,24 +13,46 @@ import * as yaml from 'js-yaml';
 
 import {
   AUTOMATION_HEARTBEAT_FILE,
+  AUTOMATION_SCAFFOLD_BUILD_DIR_PREFIX,
   AUTOMATION_VISUAL_FILE,
+  AUTOMATION_VISUAL_PLACEHOLDER_TEXT,
   AUTOMATION_MEMORY_DIR,
   AUTOMATION_REPORTS_DIR,
   AUTOMATION_SECRETS_FILE,
+  AUTOMATION_SKILL_FILE,
   AUTOMATION_SKILLS_DIR,
+  AUTOMATION_STATE_FILE,
   AutomationsHeartbeatSchema,
   type AutomationDescriptor,
   type AutomationDiscoveryResult,
   type AutomationsHeartbeat,
   type ValidAutomationDescriptor,
 } from '@factory/common/automations';
-import { getAutomationsPath } from '@factory/droid-core/automations';
+import {
+  getAutomationsPath,
+  parseAutomationIdFromState,
+} from '@factory/droid-core/automations';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { isPathEqualOrDescendant } from '@factory/runtime/shell/path-comparison';
+import {
+  buildAutomationSlug,
+  buildDisambiguatedAutomationSlug,
+} from '@factory/utils/automations';
 import { isErrnoException } from '@factory/utils/errors';
+import { getErrorCode } from '@factory/utils/errors/errorCode';
 
-import { writeAutomationState } from './automation-state';
+import {
+  setAutomationStateTemplateMark,
+  writeAutomationState,
+  writeAutomationStateIdentity,
+} from './automation-state';
+import {
+  ensureRegularDirectoryChain,
+  lstatIfExists,
+  sha256Hex,
+  writeTextFileAtomic,
+} from './memory-files';
 
 import type {
   CreateAutomationScaffoldOptions,
@@ -50,7 +72,6 @@ async function ensureDirectory(dirPath: string): Promise<void> {
   await fs.promises.mkdir(dirPath, { recursive: true });
 }
 
-const AUTOMATION_SKILL_FILE = 'SKILL.md';
 const EXCLUDED_MIRRORED_FILE_BASENAMES = new Set([AUTOMATION_SECRETS_FILE]);
 
 /**
@@ -76,62 +97,27 @@ function resolveContainedPath(
 }
 
 function fingerprintMatches(content: string, fingerprint: string): boolean {
-  const actual = crypto
-    .createHash('sha256')
-    .update(Buffer.from(content, 'utf-8'))
-    .digest('hex');
-  return actual === fingerprint;
+  return sha256Hex(content) === fingerprint;
 }
 
-async function writeMirroredFile(
+/**
+ * Restore one mirrored file under `rootDir` through the memory store's
+ * writer: the directories from `rootDir` down to the file are created as
+ * needed and refused through a symlink or a non-directory at any level, and
+ * the file lands atomically without following a symlink at its own path
+ * (the rename replaces a link at `filePath` rather than writing through
+ * it). Every file of a scaffold is written this way.
+ */
+function writeMirroredFile(
   rootDir: string,
   filePath: string,
   content: string
-): Promise<void> {
-  await ensureDirectory(rootDir);
-  const rootStat = await fs.promises.lstat(rootDir);
-  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new MetaError('Refusing to restore through unsafe directory', {
-      path: rootDir,
-    });
-  }
-
-  const parentDir = path.dirname(filePath);
-  await ensureDirectory(parentDir);
-  const [realRoot, realParent] = await Promise.all([
-    fs.promises.realpath(rootDir),
-    fs.promises.realpath(parentDir),
-  ]);
-  if (!isPathEqualOrDescendant(realParent, realRoot)) {
-    throw new MetaError('Refusing to restore through symlinked directory', {
-      path: parentDir,
-    });
-  }
-
-  const tempPath = `${filePath}.${crypto.randomUUID()}.tmp`;
-  const constants: Record<string, number> = fs.constants;
-  const noFollow =
-    typeof constants.O_NOFOLLOW === 'number' ? constants.O_NOFOLLOW : 0;
-  const flags =
-    fs.constants.O_WRONLY +
-    fs.constants.O_CREAT +
-    fs.constants.O_EXCL +
-    noFollow;
-  const handle = await fs.promises.open(tempPath, flags, 0o644);
-  try {
-    await handle.writeFile(content, 'utf-8');
-  } finally {
-    await handle.close();
-  }
-  try {
-    await fs.promises.rename(tempPath, filePath);
-  } catch (error) {
-    await fs.promises.unlink(tempPath).catch(() => {});
-    throw error;
-  }
+): void {
+  ensureRegularDirectoryChain(rootDir, path.dirname(filePath));
+  writeTextFileAtomic(filePath, content);
 }
 
-async function writeMirroredFiles({
+function writeMirroredFiles({
   rootDir,
   files,
   label,
@@ -141,7 +127,7 @@ async function writeMirroredFiles({
   files: AutomationScaffoldSkillFile[];
   label: string;
   excludedBasenames?: ReadonlySet<string>;
-}): Promise<void> {
+}): void {
   for (const file of files) {
     if (file.content === undefined) {
       logWarn(
@@ -203,7 +189,7 @@ async function writeMirroredFiles({
       );
       continue;
     }
-    await writeMirroredFile(rootDir, filePath, file.content);
+    writeMirroredFile(rootDir, filePath, file.content);
   }
 }
 
@@ -214,10 +200,10 @@ async function writeMirroredFiles({
  * skill directory, or when the payload bytes do not match the mirrored
  * fingerprint.
  */
-async function writeAutomationSkill(
+function writeAutomationSkill(
   skillsRoot: string,
   skill: AutomationScaffoldSkill
-): Promise<void> {
+): void {
   if (skill.content === undefined) {
     logWarn('[Automation] Skipping automation skill without synced content', {
       name: skill.name,
@@ -257,13 +243,13 @@ async function writeAutomationSkill(
     return;
   }
 
-  await writeMirroredFile(
+  writeMirroredFile(
     skillsRoot,
     path.join(skillDir, AUTOMATION_SKILL_FILE),
     skill.content
   );
 
-  await writeMirroredFiles({
+  writeMirroredFiles({
     rootDir: skillDir,
     files: skill.supportingFiles ?? [],
     label: 'automation skill file',
@@ -284,7 +270,7 @@ export async function writeAutomationSkills(
   const skillsRoot = path.join(automationPath, AUTOMATION_SKILLS_DIR);
   for (const skill of skills) {
     try {
-      await writeAutomationSkill(skillsRoot, skill);
+      writeAutomationSkill(skillsRoot, skill);
     } catch (cause) {
       logWarn('[Automation] Failed to write automation skill', {
         name: skill.name,
@@ -295,26 +281,56 @@ export async function writeAutomationSkills(
 }
 
 /**
- * Create the directory scaffold for a new automation.
- *
- * Creates the following structure:
- * ```
- * .factory/automations/<id>/
- * ├── HEARTBEAT.md      # With provided config as frontmatter
- * ├── VISUAL.html       # Empty placeholder
- * ├── memory/           # Empty or restored from mirrored files
- * ├── reports/          # Empty directory
- * └── skills/<name>/    # Only when mirrored skills are provided
- * ```
- *
- * @throws Error if automation directory already exists
- * @throws Error if write would occur outside target automation directory
+ * The directory a scaffold is built in: inside `automations/` itself, the
+ * one place known to be on the filesystem the rename into place ends on
+ * (`automations/` may be a link or a mount point, and a rename across
+ * filesystems fails with EXDEV), under a name discovery skips, so a build
+ * under way is never listed. A build the process did not live to finish
+ * leaves its directory behind, inert, skipped the same way.
  */
-export async function createAutomationScaffold(
-  options: CreateAutomationScaffoldOptions
-): Promise<string> {
+function newScaffoldBuildDir(automationsPath: string): string {
+  return path.join(
+    automationsPath,
+    `${AUTOMATION_SCAFFOLD_BUILD_DIR_PREFIX}${crypto.randomUUID()}`
+  );
+}
+
+/**
+ * Publish the scaffold built in `buildDir` at `automationPath` by renaming
+ * it there. Whatever stands at the path when the rename fails names the
+ * refusal: a directory is an automation (another build of the same one
+ * published since this build looked), anything else is in the way; the
+ * rename's own error is kept when the path turned out free.
+ */
+async function publishScaffold(
+  buildDir: string,
+  automationPath: string,
+  record: { automationId?: string }
+): Promise<void> {
+  try {
+    await fs.promises.rename(buildDir, automationPath);
+  } catch (error) {
+    const existing = lstatIfExists(automationPath);
+    if (existing === undefined) throw error;
+    throw new MetaError(
+      existing.isDirectory()
+        ? 'Automation already exists'
+        : 'Automation path already exists and is not a directory',
+      record
+    );
+  }
+}
+
+/**
+ * Build the scaffold from `options` in `buildDir`; see
+ * `createAutomationScaffold` for what is built.
+ */
+async function buildAutomationScaffold(
+  buildDir: string,
+  options: CreateAutomationScaffoldOptions,
+  record: { automationId?: string }
+): Promise<void> {
   const {
-    id,
     uuid,
     name,
     description,
@@ -322,66 +338,24 @@ export async function createAutomationScaffold(
     schedule,
     model,
     reasoningEffort,
-    basePath,
-    factoryDirName = '.factory',
     visualDescription,
     memoryStrategy,
     paused,
     workstreamId,
     creationSource,
+    creationSessionId,
     skills,
     memoryFiles,
     sessionPrivacy,
     tags,
     privacyLevel,
     targetSessionId,
+    hostedOnExecutionTemplate,
   } = options;
 
-  // Validate ID (no path traversal)
-  if (id.includes('/') || id.includes('\\') || id === '.' || id === '..') {
-    throw new MetaError('Invalid automation ID', { name: id });
-  }
-  if (
-    factoryDirName.includes('/') ||
-    factoryDirName.includes('\\') ||
-    factoryDirName === '.' ||
-    factoryDirName === '..'
-  ) {
-    throw new MetaError('Invalid Factory directory name', {
-      name: factoryDirName,
-    });
-  }
-
-  const automationsPath = getAutomationsPath(basePath, factoryDirName);
-  const automationPath = path.join(automationsPath, id);
-
-  // Security: Verify we're writing to the correct location
-  const resolvedAutomationPath = path.resolve(automationPath);
-  const resolvedAutomationsPath = path.resolve(automationsPath);
-  if (
-    resolvedAutomationPath === resolvedAutomationsPath ||
-    !isPathEqualOrDescendant(resolvedAutomationPath, resolvedAutomationsPath)
-  ) {
-    throw new MetaError(
-      'Security violation: Attempted write outside automation directory'
-    );
-  }
-
-  // Check if automation already exists
-  try {
-    await fs.promises.stat(automationPath);
-    throw new MetaError('Automation already exists', { name: id });
-  } catch (error) {
-    if (!(isErrnoException(error) && error.code === 'ENOENT')) {
-      logWarn('[Automation] Failed to check automation path', { cause: error });
-      throw error;
-    }
-    // Directory doesn't exist, which is what we want
-  }
-
-  // Create automation directory
-  await ensureDirectory(automationPath);
-
+  // Not recursive: the name is fresh, and a directory already there is not
+  // this build's.
+  await fs.promises.mkdir(buildDir);
   // Create HEARTBEAT.md with frontmatter. Emit it with js-yaml (the same
   // library the read/update path uses) so values like cron schedules starting
   // with `*` or names containing quotes round-trip safely.
@@ -392,6 +366,7 @@ export async function createAutomationScaffold(
     ...(model ? { model } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(creationSource ? { creationSource } : {}),
+    ...(creationSessionId ? { creationSessionId } : {}),
     ...(paused ? { paused: true } : {}),
     ...(sessionPrivacy ? { sessionPrivacy } : {}),
     // Both fields round-trip through the daemon sync, which reports what the
@@ -437,11 +412,6 @@ export async function createAutomationScaffold(
       : []),
   ].join('\n');
 
-  await fs.promises.writeFile(
-    path.join(automationPath, AUTOMATION_HEARTBEAT_FILE),
-    frontmatter
-  );
-
   // Create empty VISUAL.html placeholder
   const visualPlaceholder = [
     '<!DOCTYPE html>',
@@ -451,23 +421,24 @@ export async function createAutomationScaffold(
     `  <title>${name}</title>`,
     '</head>',
     '<body>',
-    '  <p>No visual output yet. Run the automation to generate output.</p>',
+    `  <p>${AUTOMATION_VISUAL_PLACEHOLDER_TEXT}</p>`,
     '</body>',
     '</html>',
   ].join('\n');
 
-  await fs.promises.writeFile(
-    path.join(automationPath, AUTOMATION_VISUAL_FILE),
+  writeMirroredFile(
+    buildDir,
+    path.join(buildDir, AUTOMATION_VISUAL_FILE),
     visualPlaceholder
   );
 
   // Create empty directories
-  await ensureDirectory(path.join(automationPath, AUTOMATION_MEMORY_DIR));
-  await ensureDirectory(path.join(automationPath, AUTOMATION_REPORTS_DIR));
+  await ensureDirectory(path.join(buildDir, AUTOMATION_MEMORY_DIR));
+  await ensureDirectory(path.join(buildDir, AUTOMATION_REPORTS_DIR));
 
   if (memoryFiles && memoryFiles.length > 0) {
-    await writeMirroredFiles({
-      rootDir: path.join(automationPath, AUTOMATION_MEMORY_DIR),
+    writeMirroredFiles({
+      rootDir: path.join(buildDir, AUTOMATION_MEMORY_DIR),
       files: memoryFiles,
       label: 'automation memory file',
       excludedBasenames: EXCLUDED_MIRRORED_FILE_BASENAMES,
@@ -475,23 +446,226 @@ export async function createAutomationScaffold(
   }
 
   if (skills && skills.length > 0) {
-    await writeAutomationSkills(automationPath, skills);
+    await writeAutomationSkills(buildDir, skills);
+  }
+
+  // A restored state.json that is not a JSON object takes neither the mark
+  // nor the identity below (they are refused rather than written over it);
+  // a scaffold published without them would run as a local automation and
+  // lose the run's edits of the cloud-owned sections with the Computer, so
+  // the build fails here, unpublished, and the next dispatch builds it again.
+  if (hostedOnExecutionTemplate !== undefined) {
+    // The mark goes in on the file as it is: a restored mark that is not a
+    // boolean is repaired by it, where a write that reads the file as state
+    // (`writeAutomationState`) is dropped over it.
+    if (!setAutomationStateTemplateMark(buildDir, hostedOnExecutionTemplate)) {
+      throw new MetaError(
+        'Automation scaffold could not record its template mark: the restored state file is unreadable',
+        record
+      );
+    }
   }
 
   // Persist backend-owned identifiers into memory/state.json (never HEARTBEAT.md
   // frontmatter, so the file stays shareable across orgs): the stable backend
-  // UUID so the local id matches its Firestore record instead of a freshly
-  // minted one on first load (remote scaffolds always pass this; local ones
-  // mint lazily), and the Software Factory workstream linkage.
-  if (uuid || workstreamId) {
-    writeAutomationState(automationPath, {
-      ...(uuid ? { id: uuid } : {}),
-      ...(workstreamId ? { workstreamId } : {}),
-      ...(workstreamId && paused ? { workstreamLifecyclePaused: true } : {}),
+  // UUID so the local id matches its Firestore record (remote scaffolds
+  // always pass this), or a freshly minted one for a local scaffold, so it is
+  // addressable by id before its first load; and the Software Factory
+  // workstream linkage. Written on the file as it is, like the mark: a
+  // restored state.json with one malformed bookkeeping field would otherwise
+  // keep the id it carries, and the scaffold would publish under that id,
+  // where the dispatched one never finds it.
+  const recorded = writeAutomationStateIdentity(buildDir, {
+    id: uuid || crypto.randomUUID(),
+    ...(workstreamId ? { workstreamId } : {}),
+    ...(workstreamId && paused ? { workstreamLifecyclePaused: true } : {}),
+  });
+  if (!recorded) {
+    throw new MetaError(
+      'Automation scaffold could not record its identity: the restored state file is unreadable',
+      record
+    );
+  }
+
+  // HEARTBEAT.md last: the sync service discovers an automation by it, and
+  // must find the restored content, the identity, and the template mark in
+  // place when it does. The build directory is never discovered, but the
+  // order keeps the published directory one that was never without them,
+  // whatever reads it.
+  writeMirroredFile(
+    buildDir,
+    path.join(buildDir, AUTOMATION_HEARTBEAT_FILE),
+    frontmatter
+  );
+}
+
+/**
+ * Create the directory scaffold for a new automation.
+ *
+ * Creates the following structure:
+ * ```
+ * .factory/automations/<id>/
+ * ├── HEARTBEAT.md      # With provided config as frontmatter
+ * ├── VISUAL.html       # Empty placeholder
+ * ├── memory/           # Empty or restored from mirrored files
+ * ├── reports/          # Empty directory
+ * └── skills/<name>/    # Only when mirrored skills are provided
+ * ```
+ *
+ * The scaffold is built whole in a build directory inside `automations/`
+ * (one discovery skips) and renamed into place, so discovery never finds
+ * it half built, and a build that fails leaves nothing at the automation's
+ * path. Two builds of one automation each build their own; the rename of
+ * the second finds the first's published and is refused as an automation
+ * that exists, which the caller then discovers.
+ *
+ * @throws MetaError if the automation exists, or anything else stands at its
+ *   path
+ * @throws MetaError if the restored state file cannot take the identity or
+ *   the template mark; nothing is published
+ * @throws Error if write would occur outside target automation directory
+ */
+export async function createAutomationScaffold(
+  options: CreateAutomationScaffoldOptions
+): Promise<string> {
+  const { id, basePath, factoryDirName = '.factory' } = options;
+
+  // Validate ID (no path traversal)
+  if (id.includes('/') || id.includes('\\') || id === '.' || id === '..') {
+    throw new MetaError('Invalid automation ID', { name: id });
+  }
+  if (
+    factoryDirName.includes('/') ||
+    factoryDirName.includes('\\') ||
+    factoryDirName === '.' ||
+    factoryDirName === '..'
+  ) {
+    throw new MetaError('Invalid Factory directory name', {
+      name: factoryDirName,
     });
   }
 
+  const automationsPath = getAutomationsPath(basePath, factoryDirName);
+  const automationPath = path.join(automationsPath, id);
+
+  // Security: Verify we're writing to the correct location
+  const resolvedAutomationPath = path.resolve(automationPath);
+  const resolvedAutomationsPath = path.resolve(automationsPath);
+  if (
+    resolvedAutomationPath === resolvedAutomationsPath ||
+    !isPathEqualOrDescendant(resolvedAutomationPath, resolvedAutomationsPath)
+  ) {
+    throw new MetaError(
+      'Security violation: Attempted write outside automation directory'
+    );
+  }
+
+  // The directory name is the user's; the record id alone goes into an
+  // error's metadata or a log.
+  const record =
+    options.uuid === undefined ? {} : { automationId: options.uuid };
+  // Refused before the build rather than at the rename alone, since the
+  // build restores the automation's cloud copy. A link at the path is
+  // refused as not a directory, so the rename never replaces it.
+  const existing = lstatIfExists(automationPath);
+  if (existing !== undefined) {
+    throw new MetaError(
+      existing.isDirectory()
+        ? 'Automation already exists'
+        : 'Automation path already exists and is not a directory',
+      record
+    );
+  }
+
+  await ensureDirectory(automationsPath);
+  const buildDir = newScaffoldBuildDir(automationsPath);
+  try {
+    await buildAutomationScaffold(buildDir, options, record);
+    await publishScaffold(buildDir, automationPath, record);
+  } catch (error) {
+    // The build's failure is the one to report; a build directory left
+    // behind is skipped by discovery. The removal's error names the file it
+    // stopped at, a mirrored path the telemetry must not carry, so only its
+    // code is logged.
+    await fs.promises
+      .rm(buildDir, { recursive: true, force: true })
+      .catch((removeError: unknown) => {
+        logWarn(
+          '[Automation] Could not remove the build directory a failed scaffold build left',
+          { ...record, errnoCode: getErrorCode(removeError) }
+        );
+      });
+    throw error;
+  }
   return automationPath;
+}
+
+/**
+ * Who holds an automation folder, read from its `memory/state.json` the way
+ * discovery reads identity (`parseAutomationIdFromState`), so a malformed
+ * bookkeeping field elsewhere in the file does not hide the id.
+ */
+function readAutomationFolderHolder(
+  folderPath: string
+): { kind: 'vacant' } | { kind: 'id'; id: string } | { kind: 'unidentified' } {
+  if (!fs.existsSync(folderPath)) {
+    return { kind: 'vacant' };
+  }
+  let content: string;
+  try {
+    content = fs.readFileSync(
+      path.join(folderPath, AUTOMATION_MEMORY_DIR, AUTOMATION_STATE_FILE),
+      'utf-8'
+    );
+  } catch (error) {
+    if (isErrnoException(error) && error.code === 'ENOENT') {
+      return { kind: 'unidentified' };
+    }
+    throw error;
+  }
+  const parsed = parseAutomationIdFromState(content);
+  return parsed.kind === 'id'
+    ? { kind: 'id', id: parsed.id }
+    : { kind: 'unidentified' };
+}
+
+/**
+ * The folder an automation should be written to in the automations directory
+ * of `basePath` (resolved like {@link createAutomationScaffold}).
+ * Folder names derive from the mutable name, so another automation can
+ * already hold the name-derived one; the automation then takes the id-suffixed
+ * folder. A folder holding this automation's own id stays the answer, so the
+ * caller's write refuses it instead of duplicating it. `unidentifiedHolder`
+ * decides a folder whose state carries no readable id: `foreign` for a new
+ * automation (its id was just minted, so the folder cannot be its own),
+ * `possibly-own` for a rebuild, where it may be this automation's damaged copy.
+ * The returned folder can itself exist; callers whose write does not refuse
+ * an existing folder must check.
+ */
+export function chooseAutomationDirName({
+  basePath,
+  factoryDirName = '.factory',
+  name,
+  automationId,
+  unidentifiedHolder,
+}: {
+  basePath: string;
+  factoryDirName?: string;
+  name: string;
+  automationId: string;
+  unidentifiedHolder: 'foreign' | 'possibly-own';
+}): string {
+  const preferred = buildAutomationSlug(name, automationId);
+  const holder = readAutomationFolderHolder(
+    path.join(getAutomationsPath(basePath, factoryDirName), preferred)
+  );
+  const keepsPreferred =
+    holder.kind === 'vacant' ||
+    (holder.kind === 'id' && holder.id === automationId) ||
+    (holder.kind === 'unidentified' && unidentifiedHolder === 'possibly-own');
+  return keepsPreferred
+    ? preferred
+    : buildDisambiguatedAutomationSlug(name, automationId);
 }
 
 /**

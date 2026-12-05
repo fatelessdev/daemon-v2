@@ -2,7 +2,7 @@ import { logException, logInfo } from '@factory/logging';
 import { isSentryEnabled, setSentryAdapter } from '@factory/logging/sentry';
 
 import packageJson from '../package.json';
-import { isAirgapEnabled } from '@/environment';
+import { getEnv, isAirgapEnabled, isCustomerPremSelected } from '@/environment';
 import { getTerminalInfo } from '@/utils/terminalInfo';
 
 const PROXY_ENV_KEYS = [
@@ -70,11 +70,15 @@ export function getSentry(): Pick<
 export async function initSentry(): Promise<void> {
   if (!isSentryEnabled()) return;
 
-  // Airgap Mode: Sentry ships crash reports over its own HTTP transport,
-  // which bypasses the airgap fetch gate entirely. The only reliable gate
-  // is to never initialize it.
+  // Sentry uses its own HTTP transport, bypassing the airgap fetch gate and
+  // customer deployment routing. Never initialize it in either mode.
   if (isAirgapEnabled()) {
     logInfo('[sentry] Airgap Mode is enabled; skipping Sentry init');
+    return;
+  }
+
+  if (isCustomerPremSelected()) {
+    logInfo('[sentry] Customer-hosted deployment; skipping Sentry init');
     return;
   }
 
@@ -86,7 +90,9 @@ export async function initSentry(): Promise<void> {
 
     Sentry.init({
       dsn: 'https://91034003099b711f41abe709be6767c8@o4508485941854208.ingest.us.sentry.io/4509731857039361',
-      environment: process.env.FACTORY_ENV ?? 'local',
+      // The deployment, not FACTORY_ENV's tier, so staging and preprod
+      // builds do not report as production.
+      environment: getEnv().deploymentEnv,
       sendDefaultPii: true,
       enabled: true,
       integrations: [

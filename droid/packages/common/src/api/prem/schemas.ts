@@ -7,6 +7,8 @@ import {
 } from '@factory/droid-sdk-core/protocol/daemon';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
+  GoogleChatSpaceTypeSchema,
+  MicrosoftTeamsConversationTypeSchema,
   MissionV2SessionKind,
   SESSION_ARTIFACTS_MAX,
   MISSION_V2_SESSION_TAG,
@@ -20,9 +22,11 @@ import {
   SessionTagSchema,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
+  DocCommentThreadRefSchema,
   DocumentBlockSchema,
   FactoryDroidMessageSchema,
   ImageBlockSchema,
+  MessageReactionSchema,
   MessageRole,
   MessageRoleNoSystem,
   RedactedThinkingBlockSchema,
@@ -31,33 +35,15 @@ import {
   ToolResultContentSchema,
   ToolResultSchema,
   ToolUseSchema,
+  WORK_UPDATE_SENDER_KIND,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   filterInvalidArrayEntries,
+  isPostgresText,
   readableListSchema,
   tolerantPinnedOptional,
 } from '@factory/droid-sdk-core/protocol/shared';
 
-import {
-  CLOUD_SYNC_CURSOR_MAX_LENGTH,
-  CLOUD_SYNC_BATCH_MAX_MESSAGES,
-  CLOUD_SYNC_BATCH_MAX_MESSAGES_PER_OPERATION,
-  CLOUD_SYNC_BATCH_MAX_OPERATIONS,
-  CLOUD_SYNC_SESSION_METADATA_MAX_TAGS,
-  CLOUD_SYNC_SESSION_METADATA_MAX_TAGS_BYTES,
-  PREM_AUTH_ENDPOINT_PATHS,
-  PREM_FEDERATED_AUTH_PROTOCOL_VERSION,
-  USER_PREFERENCES_REQUEST_MAX_BYTES,
-  USER_PREFERENCES_SCHEMA_VERSION,
-} from './constants';
-import {
-  CloudSessionSearchCoverageReason,
-  CloudSessionSemanticSearchStatus,
-  CloudSyncBatchOperationStatus,
-  CloudSyncBatchOperationType,
-  PremDeploymentMode,
-  PremUserAuthProvider,
-} from './enums';
 import { DeploymentEnv } from '../../environment/enums';
 import { ApiKeyExpiresAtSchema } from '../../factoryApiKeys/schemas';
 import { ProxyModelIdSchema } from '../../llm/schemas';
@@ -74,6 +60,7 @@ import {
   SessionCreatedLocation,
   SessionPrivacyLevel,
   SessionUsageSummarySchema,
+  TranscriptMessageIdSchema,
 } from '../../session';
 import { SessionSettingsSchema } from '../../session/settings';
 import {
@@ -95,6 +82,7 @@ import {
   BulkSessionFilterSchema,
   DEFAULT_SESSIONS_INITIAL_LIMIT,
   MAX_SESSION_ARCHIVE_STATE_IDS,
+  MAX_SESSION_LIST_ITEMS_BY_IDS,
   MAX_SESSIONS_PAGE_SIZE,
   SESSION_TITLE_MAX_LENGTH,
   SessionFilterParamsSchema,
@@ -104,6 +92,28 @@ import {
 } from '../sessions';
 import { RequestExecutionMode } from '../shared/enums';
 import { PaginationMetaSchema } from '../v0/pagination/schemas';
+import {
+  CLOUD_SYNC_CURSOR_MAX_LENGTH,
+  CLOUD_SYNC_BATCH_MAX_MESSAGES,
+  CLOUD_SYNC_BATCH_MAX_MESSAGES_PER_OPERATION,
+  CLOUD_SYNC_BATCH_MAX_OPERATIONS,
+  CLOUD_SYNC_MESSAGE_REACTIONS_MAX,
+  CLOUD_SYNC_SESSION_METADATA_MAX_TAGS,
+  CLOUD_SYNC_SESSION_METADATA_MAX_TAGS_BYTES,
+  CLOUD_SYNC_SESSION_TAG_METADATA_VALUE_MAX_LENGTH,
+  PREM_AUTH_ENDPOINT_PATHS,
+  PREM_FEDERATED_AUTH_PROTOCOL_VERSION,
+  USER_PREFERENCES_REQUEST_MAX_BYTES,
+  USER_PREFERENCES_SCHEMA_VERSION,
+} from './constants';
+import {
+  CloudSessionSearchCoverageReason,
+  CloudSessionSemanticSearchStatus,
+  CloudSyncBatchOperationStatus,
+  CloudSyncBatchOperationType,
+  PremDeploymentMode,
+  PremUserAuthProvider,
+} from './enums';
 
 const PREM_ID_MAX_LENGTH = 128;
 const CLOUD_SYNC_QUERY_MAX_LENGTH = 500;
@@ -118,6 +128,12 @@ const USER_PREFERENCES_MODEL_ID_MAX_LENGTH = 512;
 const USER_PREFERENCES_COMPACTION_TOKEN_LIMIT_MAX = 2_000_000;
 const USER_PREFERENCES_TIMEOUT_MS_MAX = 2_147_483_647;
 const USER_PREFERENCES_MODEL_MAP_MAX_ENTRIES = 256;
+
+export const OrganizationHomeStateResponseSchema = z.object({
+  organizationId: z.string(),
+  eligible: z.boolean(),
+  actions: z.array(z.string()),
+});
 
 /** Hosted-compatible work-item mutation; null explicitly clears the link. */
 export const CloudSyncUpdateWorkItemRequestSchema = z
@@ -180,6 +196,28 @@ export const PremCreditsConfigSchema = z
   .object({ defaultToPostgres: z.boolean() })
   .strict();
 
+/** Query of the Prem health endpoint. `error` and `silence` are diagnostic controls. */
+export const HealthQuerySchema = z.object({
+  error: z
+    .enum(['400', '500'])
+    .optional()
+    .describe(
+      'Diagnostic control: answers this error status, to verify error tracking.'
+    ),
+  silence: z
+    .enum(['true', 'false'])
+    .optional()
+    .describe(
+      'Diagnostic control: with `error=500`, logs the error and answers the normal health response.'
+    ),
+  providerConfiguration: z
+    .string()
+    .optional()
+    .describe(
+      'On Factory Private, a provider configuration revision whose availability the response reports.'
+    ),
+});
+
 /** Full diagnostic response returned by the Prem health endpoint. */
 export const HealthResponseSchema = z.object({
   timestamp: z.string(),
@@ -213,7 +251,7 @@ export const HealthResponseSchema = z.object({
   managedSettingsDocument: z.number().optional(),
 });
 
-const premIdSchema = z.string().min(1).max(PREM_ID_MAX_LENGTH);
+export const premIdSchema = z.string().min(1).max(PREM_ID_MAX_LENGTH);
 const premAuthTokenSchema = z.string().min(1).max(PREM_AUTH_TOKEN_MAX_LENGTH);
 const premAuthUuidSchema = z.string().uuid();
 const premAuthEpochMillisecondsSchema = z
@@ -243,6 +281,17 @@ export const PremOrganizationGrantSchema = z
 export const PremWhoamiResponseSchema = z
   .object({
     activeOrganization: PremOrganizationGrantSchema.optional(),
+    /** Missing on older Private servers; never grants access when absent. */
+    canReadUsers: z.boolean().optional(),
+    /** Missing on Private servers without the Groups routes; never grants access when absent. */
+    canManageDirectoryGroups: z.boolean().optional(),
+    /**
+     * The deployment's `PREM_HIDE_API_KEY_LAST_USED` kill switch, reported so
+     * customer-hosted clients hide the API-key last-use area alongside the
+     * key-list responses that omit `lastAuthenticatedAt`. Missing on older
+     * Private servers, whose lists always show the timestamp.
+     */
+    hideApiKeyLastUsed: z.boolean().optional(),
     /** IdP-asserted email, when the ID token carried one. */
     email: z.string().optional(),
     idpIssuer: z.string().url(),
@@ -255,6 +304,13 @@ export const PremWhoamiResponseSchema = z
     name: z.string().optional(),
     organizationGrants: z.array(PremOrganizationGrantSchema).min(1),
     protocolVersion: premFederatedAuthProtocolVersionSchema,
+    /**
+     * Integration types whose SCM routes this deployment serves, reported only
+     * by WHOAMI. Plain strings, so a provider unknown to this reader still
+     * parses. Missing on older Private servers, which serve
+     * `PREM_LEGACY_SCM_INTEGRATIONS`.
+     */
+    scmIntegrations: z.array(z.string()).optional(),
     sessionId: premAuthUuidSchema,
     userId: premIdSchema,
   })
@@ -283,7 +339,10 @@ export const PremApiKeyVerificationResponseSchema = z.object({
   }),
   apiKey: z.object({
     id: z.string(),
-    expiresAt: z.number().optional(),
+    expiresAt: z
+      .number()
+      .optional()
+      .describe('Unix timestamp, in milliseconds, when the API key expires.'),
   }),
   capabilities: z.object({ canManageServiceAccounts: z.boolean() }),
 });
@@ -298,6 +357,8 @@ export const CreatedPersonalApiKeySchema = z.object({
   value: z.string(),
   fingerprint: z.string(),
   name: z.string(),
+  /** Epoch-ms expiry the key was stored with, including one the org's lifetime cap supplied. */
+  expiresAt: z.number().optional(),
 });
 
 export const PersonalApiKeyListSchema = z.array(
@@ -309,6 +370,19 @@ export const PersonalApiKeyListSchema = z.array(
     expiresAt: z.number().optional(),
     isRevoked: z.boolean(),
     revokedAt: z.number().optional(),
+    /**
+     * Epoch milliseconds of the most recent observed successful validation of
+     * this key's credential. Absent on keys never observed since tracking
+     * began: absent means unknown, not never used.
+     */
+    lastAuthenticatedAt: z.number().optional(),
+    /**
+     * Creation-context marker: true only when this key was minted by a
+     * tracking-enabled backend on a selected personal or service-account
+     * path. Absent on legacy rows and keys with unknown history - it is
+     * creation context, not tracking capability.
+     */
+    createdWithAuthTracking: z.boolean().optional(),
   })
 );
 
@@ -369,11 +443,15 @@ export const PremAuthExchangeRequestSchema = z
 
 const premAuthCredentialResponseFields = {
   accessToken: premAuthTokenSchema,
-  accessTokenExpiresAt: premAuthEpochMillisecondsSchema,
+  accessTokenExpiresAt: premAuthEpochMillisecondsSchema.describe(
+    'Unix timestamp, in milliseconds, when the access token expires.'
+  ),
   identity: PremWhoamiResponseSchema,
   protocolVersion: premFederatedAuthProtocolVersionSchema,
   refreshToken: premAuthTokenSchema,
-  sessionExpiresAt: premAuthEpochMillisecondsSchema,
+  sessionExpiresAt: premAuthEpochMillisecondsSchema.describe(
+    'Unix timestamp, in milliseconds, when the refresh session expires.'
+  ),
   tokenType: z.literal('Bearer'),
 };
 
@@ -407,6 +485,19 @@ export const PremAuthLogoutResponseSchema = z
 
 /** Path parameter used by every session-scoped Cloud Sync endpoint. */
 export const CloudSyncSessionIdSchema = z.string().uuid();
+// Public query validators must return strings: next-rest-framework rewrites
+// the URL from their output before invoking the handler.
+export const CloudSyncSessionIdsQuerySchema = z
+  .string()
+  .min(1)
+  .max(MAX_SESSION_LIST_ITEMS_BY_IDS * 37 - 1)
+  .refine((value) => {
+    const ids = value.split(',');
+    return (
+      ids.length <= MAX_SESSION_LIST_ITEMS_BY_IDS &&
+      ids.every((id) => CloudSyncSessionIdSchema.safeParse(id).success)
+    );
+  }, 'Must contain 1 to 100 comma-separated UUIDs without whitespace');
 const cloudSyncUuidSchema = CloudSyncSessionIdSchema;
 const finiteEpochMillisecondsSchema = z
   .number()
@@ -432,8 +523,8 @@ const optionalQueryBooleanSchema = z
   .or(z.boolean());
 
 /**
- * Opaque session-list cursor. Its `(updatedAt, id)` encoding is owned by the
- * server; callers may only retain and replay this bounded token.
+ * Opaque cursor envelope. The server owns its payload and encoding; callers
+ * may only retain and replay this bounded token.
  */
 export const CloudSyncCursorSchema = z
   .string()
@@ -483,6 +574,9 @@ export const CloudSyncSessionListQuerySchema = SessionFilterParamsSchema.omit({
     cursor: CloudSyncCursorSchema.optional(),
     // Compatibility for the public v0 API's session-ID pagination.
     cursorSessionId: z.string().optional(),
+    sessionIds: CloudSyncSessionIdsQuerySchema.transform((value) => [
+      ...new Set(value.toLowerCase().split(',')),
+    ]).optional(),
     updatedBefore: z.coerce
       .number()
       .pipe(finiteEpochMillisecondsSchema)
@@ -500,6 +594,10 @@ export const CloudSyncSessionListQuerySchema = SessionFilterParamsSchema.omit({
     includeLocalSessions: optionalQueryBooleanSchema.optional(),
     shownSessionKinds: cloudSyncSessionKindsSchema.optional(),
     hiddenSessionKinds: cloudSyncSessionKindsSchema.optional(),
+    // A top-level session id: keeps the sessions on its watch list. An older
+    // build strips it and lists everything, so lite pages echo
+    // `watchedByApplied` and callers refuse a page without it.
+    watchedBy: z.string().uuid().optional(),
     lite: optionalQueryBooleanSchema.default(false),
     // Opt-in because readers that parse rows with the strict
     // FactoryDroidSessionListItemSchema would reject the extra field.
@@ -649,6 +747,12 @@ export const CloudSyncSessionSearchPostRequestSchema = z.union([
   CloudSyncSessionSearchRequestSchema,
 ]);
 
+/** Why search coverage is partial; readers drop a reason they do not know. */
+const cloudSyncSessionSearchCoverageReasonSchema = z
+  .nativeEnum(CloudSessionSearchCoverageReason)
+  .optional()
+  .catch(undefined);
+
 /** `complete` once every event of the window is marked; until then the
  * call has started or joined marking that continues after it returns. */
 export const CloudSyncSessionSearchPrewarmResponseSchema = z.object({
@@ -657,6 +761,8 @@ export const CloudSyncSessionSearchPrewarmResponseSchema = z.object({
   window: z
     .object({ updatedAfterMs: z.number(), updatedBeforeMs: z.number() })
     .optional(),
+  /** Why the window was not marked, when the server refused to mark it. */
+  reason: cloudSyncSessionSearchCoverageReasonSchema,
 });
 
 /** Whether one search arm saw every eligible session. Unknown reasons are ignored. */
@@ -667,10 +773,7 @@ export const CloudSyncSessionSearchCoverageSchema = z
     searchedBackTo: z.number().optional(),
     /** When the search started reading, epoch ms; present only for complete results. */
     completeAsOf: z.number().optional(),
-    reason: z
-      .nativeEnum(CloudSessionSearchCoverageReason)
-      .optional()
-      .catch(undefined),
+    reason: cloudSyncSessionSearchCoverageReasonSchema,
   })
   .describe(
     'Whether the arm exhausted its defined searchable scope. Exact search covers a 32,768-character serialized prefix. completeAsOf is when the search started reading, not an atomic snapshot, and does not prove that older events were indexed.'
@@ -783,7 +886,6 @@ const cloudSyncSessionListItemOverrides = {
   messagesCount: z.number().int().nonnegative().optional(),
   createdAt: finiteEpochMillisecondsSchema,
   updatedAt: finiteEpochMillisecondsSchema,
-  archivedAt: z.string().datetime().optional(),
 };
 const CloudSyncSessionListItemSchema = FactoryDroidSessionListItemSchema.extend(
   cloudSyncSessionListItemOverrides
@@ -884,24 +986,24 @@ export const CloudSyncAutomationRunSessionsReadSchema = z
   .strip();
 
 /**
- * Query contract for listing the caller's live sessions that hang off one
- * parent session (a mission's agents). Bounded and unpaginated: a parent has
- * at most a handful of children, and the hosted backend needs the full set
- * to answer idempotent spawns.
+ * Query contract for listing the caller's sessions that hang off one parent
+ * session (a mission's agents): live ones by default, archived ones too with
+ * `includeArchived`. The whole roster comes back in one response, oldest
+ * first by `(createdAt, id)`; the hosted children route forwards it as is.
  */
 export const CloudSyncChildSessionsQuerySchema = z
   .object({
     callingSessionId: cloudSyncUuidSchema,
-    limit: z.coerce
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_SESSIONS_PAGE_SIZE)
-      .default(DEFAULT_SESSIONS_INITIAL_LIMIT),
     // Archived children too, each with its archivedAt; the response's
     // archivedIncluded acknowledges it. A Prem that predates it rejected the
-    // query, which was strict then.
+    // query, which was strict then. Stripping also drops the `limit` an older
+    // backend still sends.
     includeArchived: z.enum(['true', 'false']).optional(),
+    // `member`: the children of a service account's parent that a human
+    // caller inherits membership of, instead of the caller's own. A Prem that
+    // predates it strips it, or rejects it if it predates includeArchived too,
+    // and the hosted backend then lists the caller's own, which are none.
+    access: z.enum(['member']).optional(),
   })
   .strip();
 
@@ -916,8 +1018,9 @@ const cloudSyncSessionWorktreeReadSchema = SessionWorktreeMetadataSchema.extend(
 ).optional();
 
 /**
- * Child sessions of one parent, oldest first. Rows also carry what each
- * mission agent is waiting on and its usage rolled up with its Task subagents.
+ * Every child session of a parent, oldest first by `(createdAt, id)`. Rows
+ * also carry what each mission agent is waiting on and its usage rolled up
+ * with its Task subagents.
  */
 export const CloudSyncChildSessionsResponseSchema = z
   .object({
@@ -933,17 +1036,9 @@ export const CloudSyncChildSessionsResponseSchema = z
   })
   .strict();
 
-/**
- * Persisted transcript message identifier. User and assistant ids are UUIDs,
- * but the CLI also derives sideband ids from them (`context-<uuid>`,
- * `context-<uuid>-spec-mode`, `synthetic-tool-result:<uuid>`,
- * `injected-summary-<epoch>`), and hosted persists those verbatim. Requiring
- * a UUID here silently drops real transcript turns — the context message and
- * the user message chained to it. Historical ids can exceed the generic
- * 128-character Prem id limit, so messages and their parent references have
- * their own 256-character bound.
- */
-const cloudSyncMessageIdSchema = z.string().min(1).max(MESSAGE_ID_MAX_LENGTH);
+const cloudSyncMessageIdSchema = TranscriptMessageIdSchema.max(
+  MESSAGE_ID_MAX_LENGTH
+);
 
 const CloudSyncMessageParentIdSchema = z.union([
   z.literal(ROOT_MESSAGE_ID),
@@ -977,6 +1072,11 @@ const cloudSyncMessageWriteIdSchema = z
 export const CloudSyncV2MessageWriteSchema = CloudSyncV2MessageSchema.extend({
   id: cloudSyncMessageWriteIdSchema,
   parentId: cloudSyncMessageWriteIdSchema.optional(),
+  // Strict, unlike the read: storing the `unknown` variant would lose the
+  // doc a newer client named, so an unreadable thread is dropped instead.
+  docCommentThread: tolerantPinnedOptional(
+    DocCommentThreadRefSchema.optional()
+  ),
 });
 
 export const CloudSyncSessionSchema = FactoryDroidSessionSchema.extend({
@@ -984,11 +1084,25 @@ export const CloudSyncSessionSchema = FactoryDroidSessionSchema.extend({
   messages: z.array(CloudSyncV2MessageSchema),
 });
 
-export const CloudSyncCreateSessionResponseSchema = z
-  .object({
-    session: CloudSyncSessionSchema,
-  })
-  .strict();
+/**
+ * A session version (`updated_at` in epoch milliseconds) an answer reports;
+ * 0 is the version of a session that does not exist yet.
+ */
+const cloudSyncSessionVersionSchema = tolerantPinnedOptional(
+  z.number().finite().int().nonnegative().optional()
+);
+
+/**
+ * The created session, and for a caller that opts in the versions the create
+ * moved it between: `previousUpdatedAtMs` is 0 when the create inserted the
+ * session, the replaced record's version when it replaced one registered
+ * with sync off, and absent when the create cannot tell what it found.
+ */
+export const CloudSyncCreateSessionResponseSchema = z.object({
+  session: CloudSyncSessionSchema,
+  previousUpdatedAtMs: cloudSyncSessionVersionSchema,
+  updatedAtMs: cloudSyncSessionVersionSchema,
+});
 
 const cloudSyncSessionArtifactReadSchema = SessionArtifactSchema.extend({
   id: z.string(),
@@ -1013,6 +1127,10 @@ const CloudSyncPaginationSchema = SessionPaginationSchema.extend({
   nextBefore: CloudSyncCursorSchema.nullable(),
   /** Lets public-list adapters fail closed when an older Prem ignores session-ID cursors. */
   sessionIdCursorSupported: z.boolean().optional(),
+  /** Opt-in proof that an older peer did not silently ignore the ID filter. */
+  sessionIdsFilterSupported: z.boolean().optional(),
+  /** Set on a lite page the `watchedBy` filter narrowed. */
+  watchedByApplied: z.boolean().optional(),
 });
 
 /**
@@ -1061,6 +1179,79 @@ export const CloudSyncPaginatedSessionListResponseSchema =
   }).strip();
 
 /**
+ * The session version a status, title or settings write was made against:
+ * the `updatedAtMs` its sender last read from an answer for the session,
+ * or 0 when it had read none. Every write that lands moves the version
+ * strictly forward, so the write is refused once the session has moved past
+ * it, unless the sender's own earlier writes in the same request moved it. A
+ * write without a fence applies as it arrives.
+ */
+export const CloudSyncWriteFenceSchema = z.object({
+  updatedAtMs: finiteEpochMillisecondsSchema,
+});
+
+/**
+ * The value a session state lane holds, named by the write type that sets
+ * it. Values read whole, so a reader comparing one with a value it sent
+ * cannot mistake a newer peer's value for its own: a status as its string,
+ * known to this build or not, and settings with their unknown keys.
+ */
+export const CloudSyncLaneValueSchema = z.discriminatedUnion('type', [
+  z.object({
+    type: z.literal(CloudSyncBatchOperationType.UpdateDroidStatus),
+    droidStatus: z.string().nullable(),
+    droidProcessId: z.number().finite().int().nonnegative().nullable(),
+  }),
+  z.object({
+    type: z.literal(CloudSyncBatchOperationType.UpdateTitle),
+    title: z.string().nullable(),
+    isManuallySet: z.boolean(),
+  }),
+  z.object({
+    type: z.literal(CloudSyncBatchOperationType.UpdateSettings),
+    sessionSettings: z.record(z.string(), z.unknown()).nullable(),
+  }),
+]);
+
+/**
+ * A fenced state write refused because the session had moved past the
+ * version it was made against: the value the write's lane holds. A held
+ * value this build cannot read reads as absent, a value the writer cannot
+ * know.
+ */
+export const CloudSyncSupersededSchema = z.object({
+  held: tolerantPinnedOptional(CloudSyncLaneValueSchema.optional()),
+});
+
+/**
+ * The answer to a title or settings write: the session's `updatedAtMs` as
+ * the write found it and afterwards, and `superseded` when the write was
+ * refused. One this build cannot read reads as absent. Create, message and
+ * status answers carry the same fields, so a writer reads its versions from
+ * any of them with this schema.
+ */
+export const CloudSyncLaneWriteResponseSchema = z.object({
+  previousUpdatedAtMs: cloudSyncSessionVersionSchema,
+  updatedAtMs: cloudSyncSessionVersionSchema,
+  superseded: tolerantPinnedOptional(CloudSyncSupersededSchema.optional()),
+});
+
+/**
+ * Text Prem can store: PostgreSQL jsonb rejects NUL characters and unpaired
+ * surrogates, which would fail the write on every retry.
+ */
+function jsonbText(schema: z.ZodString) {
+  return schema.refine(
+    isPostgresText,
+    'Must not contain NUL characters or unpaired surrogates'
+  );
+}
+
+const cloudSyncSessionTitleSchema = jsonbText(
+  z.string().min(1).max(SESSION_TITLE_MAX_LENGTH)
+);
+
+/**
  * Idempotent create projection emitted by the current CLI CloudSyncService.
  *
  * Not `.strict()`: same forward-compatibility rationale as
@@ -1069,7 +1260,9 @@ export const CloudSyncPaginatedSessionListResponseSchema =
  */
 export const CloudSyncCreateSessionRequestSchema = z.object({
   id: cloudSyncUuidSchema,
-  title: z.string().max(SESSION_TITLE_MAX_LENGTH),
+  title: jsonbText(z.string().max(SESSION_TITLE_MAX_LENGTH)),
+  /** Whether a person set `title`. */
+  titleManuallySet: z.boolean().optional(),
   isStarted: z.literal(false),
   version: z.literal(2),
   machineConnectionType: z.nativeEnum(MachineConnectionType),
@@ -1093,27 +1286,39 @@ export const CloudSyncUpdateDroidStatusRequestSchema = z.object({
   droidProcessId: z.number().finite().int().nonnegative().nullable(),
   droidRequestId: premIdSchema.optional(),
   attention: MissionAgentAttentionSchema.nullable().optional(),
+  fence: CloudSyncWriteFenceSchema.optional(),
 });
 
-export const CloudSyncUpdateDroidStatusResponseSchema = z
-  .object({
-    sessionId: cloudSyncUuidSchema,
-    droidStatus: z.nativeEnum(DroidExecutionStatus),
-    droidProcessId: z.number().finite().int().nonnegative().nullable(),
-  })
-  .strict();
+/**
+ * The status the session holds after the write; `superseded` when the write
+ * was refused and changed nothing. A status this build does not know reads as
+ * absent, so a newer peer's answer still reads; a reader acting on the status
+ * must then do nothing.
+ */
+export const CloudSyncUpdateDroidStatusResponseSchema = z.object({
+  sessionId: cloudSyncUuidSchema,
+  droidStatus: tolerantPinnedOptional(
+    z.nativeEnum(DroidExecutionStatus).nullable().optional()
+  ),
+  droidProcessId: z.number().finite().int().nonnegative().nullable(),
+  previousUpdatedAtMs: cloudSyncSessionVersionSchema,
+  updatedAtMs: cloudSyncSessionVersionSchema,
+  superseded: tolerantPinnedOptional(CloudSyncSupersededSchema.optional()),
+});
 
 export const CloudSyncUpdateTitleRequestSchema = z.object({
-  title: z.string().min(1).max(SESSION_TITLE_MAX_LENGTH),
+  title: cloudSyncSessionTitleSchema,
   /**
    * Sticky when true: later automatic title updates must not clear an
    * explicit user rename.
    */
   isManuallySet: z.boolean().optional(),
+  fence: CloudSyncWriteFenceSchema.optional(),
 });
 
 export const CloudSyncUpdateSettingsRequestSchema = z.object({
   sessionSettings: SessionSettingsSchema,
+  fence: CloudSyncWriteFenceSchema.optional(),
 });
 
 export const CloudSyncUpdateMissionRequestSchema = z.object({
@@ -1139,6 +1344,24 @@ export const CloudSyncUpdateArtifactsRequestSchema = z
   })
   .strict();
 
+/**
+ * Every reaction on every message of the session, replacing the stored list:
+ * the newest snapshot wins, and an empty one clears it. Entries this build
+ * cannot read (such as an emoji form a newer writer admits) are dropped before
+ * the cap applies, so one of them never fails the whole snapshot.
+ */
+export const CloudSyncUpdateMessageReactionsRequestSchema = z.object({
+  messageReactions: z.preprocess(
+    (value) =>
+      Array.isArray(value)
+        ? value.filter(
+            (entry) => MessageReactionSchema.safeParse(entry).success
+          )
+        : value,
+    z.array(MessageReactionSchema).max(CLOUD_SYNC_MESSAGE_REACTIONS_MAX)
+  ),
+});
+
 export const CloudSyncUpdatePrivacyRequestSchema = z.object({
   privacyLevel: z.nativeEnum(SessionPrivacyLevel),
 });
@@ -1151,10 +1374,15 @@ export const CloudSyncMutationResponseSchema = z
   .object({ success: z.literal(true) })
   .strict();
 
-/** Message write result; Prem sends `created` only to readers that opt in. */
+/**
+ * Message write result. Prem sends `created` and the session versions only
+ * to readers that opt in to each.
+ */
 export const PremSessionMessageResponseSchema = z.object({
   success: z.literal(true),
   created: z.boolean().optional(),
+  previousUpdatedAtMs: cloudSyncSessionVersionSchema,
+  updatedAtMs: cloudSyncSessionVersionSchema,
 });
 
 export const CloudSyncPinnedSessionIdSchema = z
@@ -1195,20 +1423,27 @@ const pinnedSessionReadSchema = FactoryDroidSessionListItemSchema.extend({
   artifacts: CloudSyncSessionArtifactsReadSchema.optional(),
 }).strip();
 
+const pinnedSessionRowsReadSchema = z
+  .preprocess(
+    (value) =>
+      Array.isArray(value)
+        ? value.filter(
+            (item) => pinnedSessionReadSchema.safeParse(item).success
+          )
+        : value,
+    z.array(pinnedSessionReadSchema)
+  )
+  .optional();
+
 /** Retain every saved ID and isolate malformed or unsupported metadata rows. */
 export const CloudSyncPinnedSessionsResponseSchema = z.object({
   sessionIds: z.array(z.string()),
-  sessions: z
-    .preprocess(
-      (value) =>
-        Array.isArray(value)
-          ? value.filter(
-              (item) => pinnedSessionReadSchema.safeParse(item).success
-            )
-          : value,
-      z.array(pinnedSessionReadSchema)
-    )
-    .optional(),
+  sessions: pinnedSessionRowsReadSchema,
+  /**
+   * Pinned sessions shared with the caller that their Shared list shows,
+   * never in `sessions`. Absent on servers that let only owners pin.
+   */
+  sharedSessions: pinnedSessionRowsReadSchema,
 });
 
 /** Direct GET reads saved metadata without changing mutation or transcript contracts. */
@@ -1223,7 +1458,6 @@ export const CloudSyncSessionReadResponseSchema = CloudSyncSessionSchema.extend(
     ),
     // Keep the control signal so older enum-strict backends fail closed.
     droidStatus: z.string().nullish(),
-    archivedAt: FactoryDroidSessionListItemSchema.shape.archivedAt,
     mission: pinnedSessionReadSchema.shape.mission,
     artifacts: CloudSyncSessionArtifactsReadSchema.optional(),
   }
@@ -1270,6 +1504,22 @@ const savedMessageSenderSchema = z
         kind: z.literal(MissionV2SessionKind.Agent),
         title: z.string(),
         sessionId: z.string(),
+      })
+      .passthrough(),
+    z
+      .object({
+        kind: z.literal(MissionV2SessionKind.TopLevel),
+        sessionId: z.string(),
+      })
+      .passthrough(),
+    z
+      .object({
+        kind: z.literal(WORK_UPDATE_SENDER_KIND),
+        sessions: z
+          .array(
+            z.object({ sessionId: z.string(), title: z.string() }).passthrough()
+          )
+          .min(1),
       })
       .passthrough(),
   ])
@@ -1475,6 +1725,9 @@ export const CloudSyncSessionOwnershipResponseSchema = z.union([
     ownerCheckedBeforeLifecycle: z.boolean().optional().catch(undefined),
     parent: z.string().nullable(),
     computerId: z.string().optional(),
+    // The machine the session runs on. It outlives the computers registered
+    // on it, so it places a session a stale or absent computerId cannot.
+    hostId: z.string().optional(),
     machineConnectionType:
       CloudSyncSessionReadResponseSchema.shape.machineConnectionType,
     callingSessionId: z.string().optional(),
@@ -1631,10 +1884,15 @@ export const CloudSyncMessagesResponseSchema = z
   .object({ messages: z.array(CloudSyncV2MessageSchema) })
   .strict();
 
+/**
+ * `organizationAccess` also admits sessions shared with the caller or their
+ * organization, as the session read does; without it only the owner reads.
+ */
 export const CloudSyncMessagePageQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
   cursor: z.string().optional(),
   role: z.nativeEnum(MessageRoleNoSystem).optional(),
+  organizationAccess: optionalQueryBooleanSchema.optional(),
 });
 
 export const CloudSyncMessageReadParamsSchema = z.object({
@@ -1690,37 +1948,27 @@ export const CloudSyncCreateMessageRequestSchema = z.object({
   message: CloudSyncV2MessageWriteSchema,
 });
 
-// The shared artifact schema is strict, so its list filter would drop a newer
-// writer's whole artifact over one unknown field. Batch requests strip unknown
-// fields first and drop only entries this build cannot read.
-const cloudSyncBatchArtifactSchema = SessionArtifactSchema.strip();
+// Batch requests drop only the entries this build cannot read.
 const cloudSyncBatchArtifactsSchema = z.preprocess((value) => {
   if (!Array.isArray(value)) return value;
   // Same empty-snapshot rule as CloudSyncUpdateArtifactsRequestSchema.
   if (value.length === 0) return null;
   return value.filter(
-    (entry) => cloudSyncBatchArtifactSchema.safeParse(entry).success
+    (entry) => SessionArtifactSchema.safeParse(entry).success
   );
-}, z.array(cloudSyncBatchArtifactSchema).max(SESSION_ARTIFACTS_MAX));
+}, z.array(SessionArtifactSchema).max(SESSION_ARTIFACTS_MAX));
 
 const CLOUD_SYNC_SESSION_TAG_TEXT_MAX_LENGTH = 256;
 const CLOUD_SYNC_SESSION_TAG_METADATA_MAX_ENTRIES = 32;
-const CLOUD_SYNC_SESSION_TAG_METADATA_VALUE_MAX_LENGTH = 4096;
-const UNPAIRED_SURROGATE =
-  /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
-
-/**
- * Registration text Prem can store: PostgreSQL jsonb rejects NUL characters
- * and unpaired surrogates, which would fail the record on every retry.
- */
-function jsonbText(schema: z.ZodString) {
-  return schema.refine(
-    (value) => !value.includes('\u0000') && !UNPAIRED_SURROGATE.test(value),
-    'Must not contain NUL characters or unpaired surrogates'
-  );
-}
 
 const cloudSyncMetadataIdSchema = jsonbText(premIdSchema);
+// Teams personal-chat conversation ids, and the thread keys built from them,
+// can run past the 128-character Prem id limit.
+const CLOUD_SYNC_SESSION_SOURCE_ID_MAX_LENGTH = 512;
+const cloudSyncSourceIdSchema = jsonbText(
+  z.string().min(1).max(CLOUD_SYNC_SESSION_SOURCE_ID_MAX_LENGTH)
+);
+const optionalCloudSyncSourceIdSchema = cloudSyncSourceIdSchema.nullish();
 
 export const CloudSyncSessionMetadataTagSchema = SessionTagSchema.extend({
   name: jsonbText(
@@ -1743,19 +1991,84 @@ export const CloudSyncSessionMetadataTagSchema = SessionTagSchema.extend({
 });
 
 /**
- * Session sources a sync-off record may carry: those naming only their
- * surface. Delegated sources hold thread, issue, user and repository
- * identifiers, and narrowing one to its platform would not parse as a
- * session source on read, so a registration leaves those out.
+ * Session sources a sync-off record may carry: surface-only sources, automation
+ * runs reduced to their automation and computer ids, and delegated sources
+ * reduced to the opaque ids that identify their thread, issue, or (for
+ * iMessage) Factory user. These client claims are not authoritative routing bindings.
+ * Readable fields such as issue URLs, identifiers and keys are stripped.
+ * Every field a session source requires is kept, so the stored source still
+ * parses as one on read.
  */
-export const CloudSyncSessionMetadataSourceSchema = z.object({
-  platform: z.enum([
-    SessionPlatform.Tui,
-    SessionPlatform.Desktop,
-    SessionPlatform.Acp,
-    SessionPlatform.Unknown,
-  ]),
-});
+export const CloudSyncSessionMetadataSourceSchema = z.discriminatedUnion(
+  'platform',
+  [
+    z.object({ platform: z.literal(SessionPlatform.Tui) }),
+    z.object({ platform: z.literal(SessionPlatform.Desktop) }),
+    z.object({ platform: z.literal(SessionPlatform.Acp) }),
+    z.object({ platform: z.literal(SessionPlatform.Unknown) }),
+    z.object({
+      platform: z.literal(SessionPlatform.Automation),
+      automationId: cloudSyncSourceIdSchema,
+      // Locally scheduled runs have no computer and send an empty id.
+      computerId: cloudSyncSourceIdSchema.or(z.literal('')),
+    }),
+    z.object({
+      platform: z.literal(SessionPlatform.Api),
+      delegationSessionId: cloudSyncSourceIdSchema,
+    }),
+    z.object({
+      platform: z.literal(SessionPlatform.Slack),
+      delegationSessionId: cloudSyncSourceIdSchema,
+      teamId: optionalCloudSyncSourceIdSchema,
+      channel: optionalCloudSyncSourceIdSchema,
+      threadTs: optionalCloudSyncSourceIdSchema,
+      userId: optionalCloudSyncSourceIdSchema,
+      automationId: optionalCloudSyncSourceIdSchema,
+    }),
+    z.object({
+      platform: z.literal(SessionPlatform.Linear),
+      delegationSessionId: cloudSyncSourceIdSchema,
+      agentSessionId: cloudSyncSourceIdSchema,
+      issueId: optionalCloudSyncSourceIdSchema,
+      organizationId: optionalCloudSyncSourceIdSchema,
+      userId: optionalCloudSyncSourceIdSchema,
+    }),
+    z.object({
+      platform: z.literal(SessionPlatform.Jira),
+      delegationSessionId: cloudSyncSourceIdSchema,
+      cloudId: cloudSyncSourceIdSchema,
+      issueId: cloudSyncSourceIdSchema,
+      userId: optionalCloudSyncSourceIdSchema,
+    }),
+    z.object({
+      platform: z.literal(SessionPlatform.MicrosoftTeams),
+      delegationSessionId: cloudSyncSourceIdSchema,
+      tenantId: cloudSyncSourceIdSchema,
+      conversationId: cloudSyncSourceIdSchema,
+      // Regional Bot Connector endpoint; replies cannot be addressed without it.
+      serviceUrl: cloudSyncSourceIdSchema,
+      conversationType: MicrosoftTeamsConversationTypeSchema.nullish(),
+      rootMessageId: optionalCloudSyncSourceIdSchema,
+      teamId: optionalCloudSyncSourceIdSchema,
+      channelId: optionalCloudSyncSourceIdSchema,
+      userId: optionalCloudSyncSourceIdSchema,
+      aadObjectId: optionalCloudSyncSourceIdSchema,
+    }),
+    z.object({
+      platform: z.literal(SessionPlatform.GoogleChat),
+      delegationSessionId: cloudSyncSourceIdSchema,
+      customerId: cloudSyncSourceIdSchema,
+      spaceName: cloudSyncSourceIdSchema,
+      spaceType: GoogleChatSpaceTypeSchema.nullish(),
+      threadName: optionalCloudSyncSourceIdSchema,
+      userId: optionalCloudSyncSourceIdSchema,
+    }),
+    z.object({
+      platform: z.literal(SessionPlatform.IMessage),
+      delegationSessionId: cloudSyncSourceIdSchema,
+    }),
+  ]
+);
 
 /**
  * Content-free record of a session whose owner has cloud sync off: enough to
@@ -1790,9 +2103,11 @@ export const CloudSyncSessionMetadataSchema = z
         `Tags must not exceed ${CLOUD_SYNC_SESSION_METADATA_MAX_TAGS_BYTES} serialized bytes`
       )
       .optional(),
-    title: jsonbText(
-      z.string().min(1).max(SESSION_TITLE_MAX_LENGTH)
-    ).optional(),
+    title: cloudSyncSessionTitleSchema.optional(),
+    /** Whether a person set `title`; kept and cleared with it. */
+    titleManuallySet: z.boolean().optional(),
+    /** When a person set `title`; a newer one replaces an older one. */
+    titleUpdatedAt: sessionMetadataTimestampSchema.optional(),
   })
   .refine(({ createdAt, updatedAt }) => updatedAt >= createdAt, {
     message: 'updatedAt must not precede createdAt',
@@ -1899,8 +2214,19 @@ export const CloudSyncBatchOperationSchema = z
     }),
     z.object({
       ...cloudSyncBatchOperationBaseShape,
+      type: z.literal(CloudSyncBatchOperationType.UpdatePullRequestLinks),
+      ...CloudSyncUpdateArtifactsRequestSchema.shape,
+      artifacts: cloudSyncBatchArtifactsSchema,
+    }),
+    z.object({
+      ...cloudSyncBatchOperationBaseShape,
       type: z.literal(CloudSyncBatchOperationType.UpdateMissionMetadata),
       ...CloudSyncUpdateMissionRequestSchema.shape,
+    }),
+    z.object({
+      ...cloudSyncBatchOperationBaseShape,
+      type: z.literal(CloudSyncBatchOperationType.UpdateMessageReactions),
+      ...CloudSyncUpdateMessageReactionsRequestSchema.shape,
     }),
     z.object({
       ...cloudSyncBatchOperationBaseShape,
@@ -2013,6 +2339,12 @@ export const CloudSyncBatchOperationResultSchema = z.object({
   /** HTTP status the equivalent single-operation route would have returned. */
   httpStatus: tolerantPinnedOptional(z.number().int().optional()),
   errorCode: tolerantPinnedOptional(z.string().optional()),
+  /** The session's `updatedAtMs` as the operation found it, when known. */
+  previousUpdatedAtMs: cloudSyncSessionVersionSchema,
+  /** The session's `updatedAtMs` after the operation, when it read the session. */
+  updatedAtMs: cloudSyncSessionVersionSchema,
+  /** What a `superseded` status write, title or settings write found. */
+  superseded: tolerantPinnedOptional(CloudSyncSupersededSchema.optional()),
 });
 
 /**
@@ -2258,12 +2590,73 @@ export const CapacitySweepResponseSchema = CapacitySweepResultSchema.extend({
   status: z.literal('success'),
 }).strict();
 
+/**
+ * Outcome of one prem-eu trigger of an EU backend cron. Strings rather than
+ * enums: only the cron log reads this, and a value added later must not fail
+ * an older reader's parse.
+ */
+export const EuBackendCronResponseSchema = z.object({
+  /** `triggered` or `skipped`. */
+  status: z.string(),
+  job: z.string(),
+  /** Why a run was skipped: `disabled` or `not_live`. */
+  reason: z.string().optional(),
+  timedOut: z.boolean().optional(),
+  statusCode: z.number().int().optional(),
+});
+
 /** Outcome of one sweep of expired shared-folder uploads. */
 export const ContextFileSweepResponseSchema = z.object({
   status: z.string(),
   liveRun: z.boolean(),
   /** Expired pending uploads retired by this run. */
   retired: z.number(),
+});
+
+/**
+ * One page of the workstream folder backfill. `liveRun=true` writes; any
+ * other value previews the page. `cursor` is the previous page's
+ * `nextCursor`; `limit` caps the workstreams read.
+ */
+export const WorkstreamFolderGrantsBackfillQuerySchema = z.object({
+  liveRun: z.string().optional(),
+  cursor: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+/** Outcome of one page of the workstream folder backfill. */
+export const WorkstreamFolderGrantsBackfillResponseSchema = z.object({
+  status: z.string(),
+  liveRun: z.boolean(),
+  /** Live shared workstreams in the page whose tag names a folder. */
+  workstreams: z.number(),
+  /** Folder memberships created or raised to editor, or that would be. */
+  granted: z.number(),
+  /** Pass as `cursor` for the next page; null after the last one. */
+  nextCursor: z.string().nullable(),
+});
+
+/**
+ * One page of the shared session owner backfill. `liveRun=true` writes; any
+ * other value previews the page. `cursor` is the previous page's
+ * `nextCursor`; `limit` caps the sessions read.
+ */
+export const SessionOwnerBackfillQuerySchema = z.object({
+  liveRun: z.string().optional(),
+  cursor: z.string().optional(),
+  limit: z.coerce.number().int().min(1).max(100).optional(),
+});
+
+/** Outcome of one page of the shared session owner backfill. */
+export const SessionOwnerBackfillResponseSchema = z.object({
+  status: z.string(),
+  liveRun: z.boolean(),
+  /** Shared sessions in the page that had collaborators and no owner. */
+  sessions: z.number(),
+  /** Collaborators made the owner of their session, or that would be. */
+  promoted: z.number(),
+  /** Pass as `cursor` for the next page; null after the last one. */
+  nextCursor: z.string().nullable(),
 });
 
 /**
@@ -2287,21 +2680,36 @@ export const HungRunWatchdogSweepQuerySchema =
     backfill: z.string().optional(),
   });
 
-/** One sweep of the automation missed-run watchdog, as its cron route and CronJob report it. */
+/** One pass of a missed-run sweep: rows visited, and whether it reached its end before the deadline. */
+const MissedRunSweepPassSchema = z.object({
+  visited: z.number(),
+  complete: z.boolean(),
+});
+
+/**
+ * One sweep of the automation missed-run watchdog, as its cron route and
+ * CronJob report it: the fresh and ring passes, what each finished visit
+ * decided (`done`), and why each unfinished one is left for a later sweep
+ * (`held`).
+ */
 export const MissedRunWatchdogSweepSummarySchema = z.object({
   status: z.string(),
   liveRun: z.boolean(),
-  scanned: z.number(),
-  overdue: z.number(),
-  opened: z.number(),
-  refreshed: z.number(),
-  selfHealed: z.number(),
-  dueRepaired: z.number(),
-  snoozed: z.number(),
-  autoPaused: z.number(),
-  skippedForDeadline: z.number(),
-  skippedForStaleStamp: z.number(),
-  scanTruncated: z.boolean(),
+  fresh: MissedRunSweepPassSchema,
+  ring: MissedRunSweepPassSchema,
+  done: z.object({
+    skip: z.number(),
+    clear: z.number(),
+    repair: z.number(),
+    report: z.number(),
+    pause: z.number(),
+  }),
+  held: z.object({
+    unreachable: z.number(),
+    unknown: z.number(),
+    alert: z.number(),
+    write: z.number(),
+  }),
 });
 
 /** One sweep of the automation hung-run watchdog, as its cron route and CronJob report it. */

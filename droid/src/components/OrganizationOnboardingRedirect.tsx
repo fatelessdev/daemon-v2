@@ -10,9 +10,9 @@ import {
   OnboardingEventStatus,
   OnboardingStage,
 } from '@factory/common/organization-onboarding';
+import { FactoryTelemetryConsent } from '@factory/common/shared';
 import { logException, logWarn } from '@factory/logging';
-import { getAuthedUser, logout, type AuthedUser } from '@factory/runtime/auth';
-import { clearFeatureFlagDiskCache } from '@factory/runtime/feature-flags';
+import { getAuthedUser, type AuthedUser } from '@factory/runtime/auth';
 
 import { BackendClient } from '@/api/BackendClient';
 import { COLORS } from '@/components/chat/themedColors';
@@ -23,7 +23,9 @@ import { getRuntimeAuthConfig, getEnv } from '@/environment';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey } from '@/keyboard/keyEventMatcher';
-import { exitWithCodeSync } from '@/utils/exitWithCode';
+import { signOut } from '@/services/auth/deployment';
+import { waitForFactoryTelemetryConsent } from '@/telemetry/consent';
+import { exitByUser } from '@/utils/exitWithCode';
 import {
   sanitizeHyperlinkUrl,
   supportsTerminalHyperlinks,
@@ -32,6 +34,12 @@ import {
 const MENU_OPTIONS = 4;
 
 async function recordReturnToCli(): Promise<void> {
+  // Onboarding events are product analytics, so they follow telemetry consent.
+  if (
+    (await waitForFactoryTelemetryConsent()) !== FactoryTelemetryConsent.Allowed
+  ) {
+    return;
+  }
   try {
     const response = await new BackendClient().request({
       route: BackendRoute.RecordOnboardingEvent,
@@ -122,10 +130,9 @@ function FactoryOrganizationOnboarding({
             }
           })();
         } else if (selectedOption === 2) {
-          exitWithCodeSync(0);
+          exitByUser(0);
         } else if (selectedOption === 3) {
-          clearFeatureFlagDiskCache();
-          void logout(getRuntimeAuthConfig()).then(() => exitWithCodeSync(0));
+          void signOut(getRuntimeAuthConfig()).then(() => exitByUser(0));
         } else if (selectedOption === 4) {
           setChoosingDeployment(true);
         }
@@ -209,7 +216,7 @@ export function OrganizationOnboardingRedirect({
         origin={deployment.origin}
         onboarding
         organizationRequired
-        onClose={() => exitWithCodeSync(0)}
+        onClose={() => exitByUser(0)}
         onSuccess={onCheckComplete}
       />
     </Box>

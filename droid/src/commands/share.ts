@@ -7,10 +7,10 @@ import { getFactoryAppBaseUrl } from '@factory/utils/environment';
 
 import { BackendClient } from '@/api/BackendClient';
 import { isSessionInBackend } from '@/api/sessions';
+import { getCommandSessionId } from '@/commands/_helpers/commandSession';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
-import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { copyToClipboard } from '@/utils/clipboard';
 
@@ -25,8 +25,7 @@ export const shareCommand: SlashCommand = {
     const { addEphemeralSystemMessage } = context;
 
     try {
-      const sessionService = getSessionService();
-      const currentSessionId = sessionService.getCurrentSessionId();
+      const currentSessionId = getCommandSessionId(context);
 
       if (!currentSessionId) {
         addEphemeralSystemMessage(

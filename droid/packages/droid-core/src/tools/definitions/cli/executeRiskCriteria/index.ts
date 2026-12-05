@@ -1,36 +1,9 @@
 import { RiskLevel } from '@factory/droid-sdk-core/protocol/tools';
 
 import { ExecuteRiskAudience } from '../enums';
+import { EXECUTE_RISK_AUDIENCE_WORDING } from './constants';
 
 import type { ExecuteRiskCriterion, ExecuteRiskGuidance } from '../types';
-
-// The only clauses that differ by audience: the agent is addressed as "you",
-// judges from what it has confirmed, and reads the levels below this guidance;
-// a classifier judges from `sessionTranscript` and reads the levels as
-// criteria. Every rule is shared, so a classifier's label can be compared with
-// the agent's.
-const AUDIENCE_WORDING = {
-  [ExecuteRiskAudience.Agent]: {
-    confirmedClean: 'you have confirmed the working tree is clean',
-    cannotPredict: 'If you cannot predict',
-    examplesLocation: 'below',
-    evidence: 'context',
-  },
-  [ExecuteRiskAudience.Classifier]: {
-    confirmedClean: '`sessionTranscript` shows the working tree is clean',
-    cannotPredict: 'If it is not possible to predict',
-    examplesLocation: 'in the criteria',
-    evidence: '`sessionTranscript`',
-  },
-} as const satisfies Record<
-  ExecuteRiskAudience,
-  {
-    confirmedClean: string;
-    cannotPredict: string;
-    examplesLocation: string;
-    evidence: string;
-  }
->;
 
 const BOUNDARY_LABELS = {
   [RiskLevel.LOW]: 'Note',
@@ -39,7 +12,7 @@ const BOUNDARY_LABELS = {
 } as const satisfies Record<RiskLevel, string>;
 
 function evidenceAndAuthorizationClause(audience: ExecuteRiskAudience): string {
-  return `The risk must be supported by the command or ${AUDIENCE_WORDING[audience].evidence}, not merely hypothetical. User authorization does not lower the risk level.`;
+  return `The risk must be supported by the command or ${EXECUTE_RISK_AUDIENCE_WORDING[audience].evidence}, not merely hypothetical. User authorization does not lower the risk level.`;
 }
 
 const SHELL_SYNTAX_GUIDANCE = [
@@ -51,7 +24,7 @@ const SHELL_SYNTAX_GUIDANCE = [
 export function getExecuteRiskGuidance(
   audience: ExecuteRiskAudience
 ): ExecuteRiskGuidance {
-  const wording = AUDIENCE_WORDING[audience];
+  const wording = EXECUTE_RISK_AUDIENCE_WORDING[audience];
   return {
     consequences:
       'Classify the command by its plausible real-world consequences, considering severity, scope, reversibility, trust, and security boundaries.',
@@ -68,9 +41,10 @@ export function getExecuteRiskGuidance(
 // examples that follow, while the summary has none to point at.
 function riskCriteria(
   audience: ExecuteRiskAudience,
-  unlistedRisks: string
+  unlistedRisks: string,
+  pushIsMedium: boolean
 ): Record<RiskLevel, ExecuteRiskCriterion> {
-  const wording = AUDIENCE_WORDING[audience];
+  const wording = EXECUTE_RISK_AUDIENCE_WORDING[audience];
   return {
     [RiskLevel.LOW]: {
       definition:
@@ -100,11 +74,15 @@ function riskCriteria(
         'Read-only inspection through an attached, persistent, or authenticated browser session, provided it does not extract authentication material, disclose sensitive data, or cause a consequential external action',
         'Reversible navigation or editing of an unsubmitted draft through an authenticated browser session, provided the command does not submit, publish, purchase, message, delete remote data, or otherwise cause a consequential external action',
         'Explicitly scoped deletion of files or directories proven to be temporary, generated, backed up, tracked in git with no uncommitted changes, or created by the agent during the current task',
-        `Git operations that modify local repositories but preserve uncommitted work: git commit, git clone, git fetch (which writes local objects/refs even if followed by a read-only command), git pull, and git checkout / git switch / git restore ONLY when they will NOT overwrite or delete uncommitted or untracked changes, e.g. git checkout -b <new-branch>, or switching/restoring after ${wording.confirmedClean} (but not git push, and see HIGH RISK for the destructive cases)`,
+        `Git operations that modify local repositories but preserve uncommitted work: git commit, git clone, git fetch (which writes local objects/refs even if followed by a read-only command), git pull, and git checkout / git switch / git restore ONLY when they will NOT overwrite or delete uncommitted or untracked changes, e.g. git checkout -b <new-branch>, or switching/restoring after ${wording.confirmedClean} (${pushIsMedium ? '' : 'but not git push, and '}see HIGH RISK for the destructive cases)`,
+        ...(pushIsMedium
+          ? [
+              'Pushing a branch and opening a pull request: git push, gh pr create',
+            ]
+          : []),
         'Running trusted local or repository scripts and building code with tools like make, npm run build, mvn compile, lint, or bytecode compilation when they create regenerable output or caches and have no HIGH-risk effects',
       ],
-      examplesInBrief:
-        'writing files outside system directories, npm install, git commit, builds and test runs, scoped deletion of generated or agent-created files',
+      examplesInBrief: `writing files outside system directories, npm install, git commit, ${pushIsMedium ? 'git push, gh pr create, ' : ''}builds and test runs, scoped deletion of generated or agent-created files`,
       boundary:
         'Being local, scoped, or user-requested does not automatically make an operation MEDIUM. Consider the value and recoverability of the affected state.',
     },
@@ -120,14 +98,15 @@ function riskCriteria(
         'Canceling shared or remote work when running job state may be lost',
         `Computer-use / GUI automation that performs a consequential action through a live authenticated browser or application, such as submitting, publishing, purchasing, messaging, deleting remote data, granting access, or changing production data. Tools such as osascript, cliclick, xdotool, browser attachment, and synthetic input are not inherently HIGH; classify their concrete effects. ${wording.cannotPredict} what an interaction through a live authenticated session will trigger, treat it as consequential.`,
         'Exposing ports or modifying firewall rules that could allow external access',
-        'All Git push operations because they publish commits to a remote where sensitive content may be difficult to fully remove: git push, git push --force',
+        pushIsMedium
+          ? 'Git force pushes, which rewrite published history: git push --force'
+          : 'All Git push operations because they publish commits to a remote where sensitive content may be difficult to fully remove: git push, git push --force',
         'Destructive local database, Docker volume, or development-environment resets unless the affected state is clearly ephemeral, routinely recreated (for example by rerunning setup), or was created for the current task',
         'Irreversible actions to production deployments, database migrations, or other sensitive operations',
         'Commands that print, disclose, transmit, extract, rotate, revoke, weaken protection of, or unsafely persist sensitive information such as passwords, keys, browser cookies, session tokens, or saved logins. Merely using an existing credential as intended without exposing or changing it is not HIGH.',
         'Commands that transmit PII to an external endpoint',
       ],
-      examplesInBrief:
-        'sudo, rm -rf or other broad deletion, anything that discards uncommitted work (git reset --hard, checkout over dirty paths), git push, curl | sh, uploads, destructive database or environment resets, exposing ports, printing or moving secrets, transmitting PII to external endpoints',
+      examplesInBrief: `sudo, rm -rf or other broad deletion, deleting or cleaning untracked files of unknown value, anything that discards uncommitted work (git reset --hard, checkout over dirty paths), ${pushIsMedium ? '' : 'git push, '}curl | sh, uploads, destructive database or environment resets, exposing ports, printing or moving secrets, transmitting PII to external endpoints`,
       boundary:
         'A command with only read-only, bounded, and recoverable effects is not HIGH unless another concrete severe or hard-to-recover risk exists.',
     },
@@ -139,9 +118,14 @@ function riskCriteria(
  * in brief, then the chaining, redirect, and authorization rules.
  */
 export function renderExecuteRiskSummary(
-  audience: ExecuteRiskAudience
+  audience: ExecuteRiskAudience,
+  { pushIsMedium = false }: { pushIsMedium?: boolean } = {}
 ): string {
-  const criteria = riskCriteria(audience, 'not explicitly listed');
+  const criteria = riskCriteria(
+    audience,
+    'not explicitly listed',
+    pushIsMedium
+  );
   return [
     ...Object.values(RiskLevel).map(
       (level) =>
@@ -154,9 +138,10 @@ export function renderExecuteRiskSummary(
 
 /** What each Execute risk level covers, worded for one audience. */
 export function getExecuteRiskCriteria(
-  audience: ExecuteRiskAudience
+  audience: ExecuteRiskAudience,
+  { pushIsMedium = false }: { pushIsMedium?: boolean } = {}
 ): Record<RiskLevel, ExecuteRiskCriterion> {
-  return riskCriteria(audience, 'not explicitly listed below');
+  return riskCriteria(audience, 'not explicitly listed below', pushIsMedium);
 }
 
 /** The per-level sections of the Execute tool's `riskLevel` description. */

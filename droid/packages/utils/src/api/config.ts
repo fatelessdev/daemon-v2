@@ -1,8 +1,15 @@
 import { MetaError } from '@factory/logging/errors';
 
+import { FactoryApiUrlError } from './errors';
 import { FactoryApiConfig } from './types';
 
 let globalConfig: FactoryApiConfig | null = null;
+
+export function isFactoryApiUrlError(
+  error: unknown
+): error is FactoryApiUrlError {
+  return error instanceof FactoryApiUrlError;
+}
 
 function validateConfig(config: FactoryApiConfig): void {
   if (config.baseUrl !== undefined) {
@@ -17,13 +24,13 @@ function validateConfig(config: FactoryApiConfig): void {
     }
 
     if (config.baseUrl === '') {
-      throw new MetaError(
+      throw new FactoryApiUrlError(
         'FactoryApiConfig.baseUrl cannot be empty string. Use undefined for relative URLs.'
       );
     }
 
     if (config.baseUrl.endsWith('/')) {
-      throw new MetaError(
+      throw new FactoryApiUrlError(
         'FactoryApiConfig.baseUrl must not have trailing slash',
         { url: config.baseUrl }
       );
@@ -33,7 +40,7 @@ function validateConfig(config: FactoryApiConfig): void {
       !config.baseUrl.startsWith('http://') &&
       !config.baseUrl.startsWith('https://')
     ) {
-      throw new MetaError(
+      throw new FactoryApiUrlError(
         'FactoryApiConfig.baseUrl must start with http:// or https://',
         { url: config.baseUrl }
       );

@@ -12,6 +12,11 @@ interface ReasoningEffortSelectorProps {
   /** Undefined when the default option is current. */
   currentEffort: ReasoningEffort | undefined;
   supportedEfforts: ReasoningEffort[];
+  /**
+   * Supported efforts an organization admin turned off. They stay listed,
+   * muted and marked, but cannot be highlighted or selected.
+   */
+  disabledEfforts?: readonly ReasoningEffort[];
   onSelect: (effort: ReasoningEffort) => void;
   onCancel: () => void;
   title?: string;
@@ -25,12 +30,14 @@ interface EffortRow {
   key: string;
   label: string;
   isCurrent: boolean;
+  isDisabled: boolean;
   select: () => void;
 }
 
 export function ReasoningEffortSelector({
   currentEffort,
   supportedEfforts,
+  disabledEfforts = [],
   onSelect,
   onCancel,
   title,
@@ -44,6 +51,7 @@ export function ReasoningEffortSelector({
             key: DEFAULT_ROW_KEY,
             label: defaultOption.label,
             isCurrent: currentEffort === undefined,
+            isDisabled: false,
             select: defaultOption.onSelect,
           },
         ]
@@ -52,6 +60,7 @@ export function ReasoningEffortSelector({
       key: effort,
       label: getReasoningEffortDisplayName(effort),
       isCurrent: effort === currentEffort,
+      isDisabled: disabledEfforts.includes(effort),
       select: () => onSelect(effort),
     })),
   ];
@@ -59,6 +68,7 @@ export function ReasoningEffortSelector({
   const { selectedIndex } = useMenuListSelection({
     rows,
     rowKey: (row) => row.key,
+    isSelectable: (row) => !row.isDisabled,
     anchorKey: (rows.find((row) => row.isCurrent) ?? rows[0])?.key ?? null,
     onSelect: (row) => row.select(),
     onCancel,
@@ -66,11 +76,13 @@ export function ReasoningEffortSelector({
 
   return (
     <MenuContainer title={title ?? t('common:reasoningEffort.title')}>
-      {rows.map(({ key, label, isCurrent }, index) => {
+      {rows.map(({ key, label, isCurrent, isDisabled }, index) => {
         const isSelected = index === selectedIndex;
-        const color: string | undefined = isSelected
-          ? COLORS.primary
-          : undefined;
+        const color: string | undefined = isDisabled
+          ? COLORS.text.muted
+          : isSelected
+            ? COLORS.primary
+            : undefined;
 
         return (
           <Text key={key} color={color}>
@@ -80,6 +92,12 @@ export function ReasoningEffortSelector({
               <Text color={COLORS.text.secondary}>
                 {' '}
                 {t('common:reasoningEffort.current')}
+              </Text>
+            )}
+            {isDisabled && (
+              <Text color={COLORS.text.muted}>
+                {' '}
+                {t('common:modelSelector.disabledByAdmin')}
               </Text>
             )}
           </Text>

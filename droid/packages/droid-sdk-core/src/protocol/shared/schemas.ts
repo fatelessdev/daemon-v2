@@ -1,17 +1,71 @@
 import z from 'zod';
 
-import { JSONRPC_VERSION, LEGACY_FACTORY_API_VERSION } from './constants';
+import { SessionOrigin } from '../session/sources/enums';
+import {
+  DIRECT_DAEMON_REQUEST_SURFACE,
+  JSONRPC_VERSION,
+  LEGACY_FACTORY_API_VERSION,
+} from './constants';
 import {
   ClientType,
   DaemonAuthenticateFailureReason,
   DroidInteractionMode,
+  ExecOutputFormat,
+  ExecInputFormat,
   JsonRpcErrorCode,
   JsonRpcInternalErrorReason,
   JsonRpcMessageType,
   ToolExecutionMode,
 } from './enums';
+import { wireRole } from './wire-role';
 
 import type { SandboxEnvironmentTargetAliases } from './types';
+
+/** Compare config manifest and binding paths without changing the spelling stored on disk. */
+export function configPathKey(path: string): string {
+  return path.normalize('NFC').toUpperCase().toLowerCase();
+}
+
+/** Both spellings of the session startup-load gate that a sender may still use. */
+interface StartupLoadAliases {
+  blockOnStartupLoad?: boolean;
+  blockOnMcpLoad?: boolean;
+}
+
+/**
+ * Normalize the deprecated blockOnMcpLoad input at session-creation boundaries;
+ * downstream code uses only blockOnStartupLoad.
+ *
+ * Precedence: `blockOnStartupLoad` wins whenever it is set, so an explicit
+ * `false` overrides a legacy `blockOnMcpLoad: true`. `blockOnMcpLoad` is read
+ * only when `blockOnStartupLoad` is absent. When neither is set, the result
+ * leaves `blockOnStartupLoad` unset rather than defaulting it.
+ */
+export function normalizeStartupLoadOptions<T extends StartupLoadAliases>({
+  blockOnMcpLoad,
+  ...params
+}: T): Omit<T, 'blockOnMcpLoad'> {
+  const blockOnStartupLoad = params.blockOnStartupLoad ?? blockOnMcpLoad;
+  return blockOnStartupLoad === undefined
+    ? params
+    : { ...params, blockOnStartupLoad };
+}
+
+/**
+ * LEGACY_STARTUP_LOAD_WIRE(SBX-1785): daemons and CLIs built before the rename
+ * read only blockOnMcpLoad and strip blockOnStartupLoad. Mirror the canonical
+ * value before serialization until the supported peer floor reads the new key.
+ * Conflicting inputs resolve as in {@link normalizeStartupLoadOptions}; both
+ * wire keys then carry that one value.
+ */
+export function encodeLegacyStartupLoadOptions<T extends StartupLoadAliases>(
+  input: T
+) {
+  const params = normalizeStartupLoadOptions(input);
+  return params.blockOnStartupLoad === undefined
+    ? params
+    : { ...params, blockOnMcpLoad: params.blockOnStartupLoad };
+}
 
 /**
  * LEGACY_TEMPLATE_WIRE(SBX-1533): compatibility removal is blocked pending
@@ -80,19 +134,37 @@ export function filterInvalidArrayEntries<T extends z.ZodTypeAny>(
   );
 }
 
+class ReadableListSchema<Item extends z.ZodTypeAny> extends z.ZodArray<Item> {
+  override _parse(input: z.ParseInput): z.ParseReturnType<z.output<Item>[]> {
+    if (!Array.isArray(input.data)) return super._parse(input);
+    const items: z.output<Item>[] = [];
+    for (const value of input.data) {
+      const parsed = this.element.safeParse(value);
+      if (parsed.success) items.push(parsed.data);
+    }
+    return z.OK(items);
+  }
+}
+
 /**
  * A response list that keeps every item it can read and skips the rest, so
  * one item from a newer server never fails the whole response. Unlike
  * {@link filterInvalidArrayEntries}, it skips malformed items too, not just
- * ones with unknown enum values.
+ * ones with unknown enum values. It is a `ZodArray` of the item, so the
+ * generated protocol and OpenAPI schemas project the item type, and each item
+ * is parsed once, so nested readable lists do not parse a leaf once per
+ * enclosing list.
  */
-export function readableListSchema<Item extends z.ZodTypeAny>(item: Item) {
-  return z.array(z.unknown()).transform((values): z.output<Item>[] =>
-    values.flatMap((value) => {
-      const parsed = item.safeParse(value);
-      return parsed.success ? [parsed.data] : [];
-    })
-  );
+export function readableListSchema<Item extends z.ZodTypeAny>(
+  item: Item
+): z.ZodArray<Item> {
+  return new ReadableListSchema({
+    type: item,
+    minLength: null,
+    maxLength: null,
+    exactLength: null,
+    typeName: z.ZodFirstPartyTypeKind.ZodArray,
+  });
 }
 
 /**
@@ -109,21 +181,72 @@ export function tolerantPinnedOptional<T extends z.ZodTypeAny>(schema: T) {
 }
 
 /**
+ * What a reader of a `kind`-tagged union answers for a payload it cannot
+ * interpret: a kind a newer writer added, or a known kind in a shape this
+ * reader does not read. `reportedKind` is the kind the writer sent, when it
+ * sent one, so the reader can name it.
+ */
+export const UnknownKindVariantSchema = z.object({
+  kind: z.literal('unknown'),
+  reportedKind: z.string().optional(),
+});
+
+const ReportedKindSchema = z.object({ kind: z.string() });
+
+/** The `UnknownKindVariantSchema` value for a payload the reader could not interpret. */
+export function unknownKindVariant(
+  input: unknown
+): z.infer<typeof UnknownKindVariantSchema> {
+  const reported = ReportedKindSchema.safeParse(input);
+  return {
+    kind: 'unknown',
+    ...(reported.success ? { reportedKind: reported.data.kind } : {}),
+  };
+}
+
+/**
+ * A read schema for a tagged union that may gain variants: a payload the
+ * `known` variants parse reads as is; any other reads as the `unknown`
+ * variant `toUnknown` builds from it, instead of failing the whole parse
+ * (docs/api-compatibility.md). A preprocess rather than `.catch()`, which
+ * the OpenAPI generator does not support, and so that the unknown variant
+ * is part of the schema's own type.
+ */
+export function withUnknownVariant<
+  Known extends z.ZodTypeAny,
+  Unknown extends z.ZodTypeAny,
+>(
+  known: Known,
+  unknown: Unknown,
+  toUnknown: (input: unknown) => z.input<Unknown>
+) {
+  return z.preprocess(
+    (value) => (known.safeParse(value).success ? value : toUnknown(value)),
+    z.union([known, unknown])
+  );
+}
+
+/**
+ * The `major.minor.patch` components of a protocol version, or `undefined`
+ * when it is not three runs of digits.
+ */
+export function readProtocolVersion(value: string): number[] | undefined {
+  return /^\d+\.\d+\.\d+$/.test(value)
+    ? value.split('.').map(Number)
+    : undefined;
+}
+
+/**
  * Whether a peer's `major.minor.patch` protocol version is at least
- * `minimum`. An absent or unreadable version is not.
+ * `minimum`. A version is three runs of digits: an absent or unreadable
+ * version is not at least any minimum, and none is at least an unreadable one.
  */
 export function isProtocolVersionAtLeast(
   version: string | undefined,
   minimum: string
 ): boolean {
-  const parse = (value: string) => {
-    const parts = value.split('.').map(Number);
-    return parts.length === 3 && parts.every(Number.isInteger)
-      ? parts
-      : undefined;
-  };
-  const have = version === undefined ? undefined : parse(version);
-  const need = parse(minimum);
+  const have = version === undefined ? undefined : readProtocolVersion(version);
+  const need = readProtocolVersion(minimum);
   if (!have || !need) return false;
   for (let index = 0; index < need.length; index += 1) {
     const part = have[index] ?? 0;
@@ -158,6 +281,12 @@ export const SdkClientMetadataSchema = z.object({
     .min(1)
     .max(64)
     .regex(/^[A-Za-z0-9.+-]+$/),
+  /**
+   * The lowest protocol version a worker must report to serve this caller's
+   * requests. Unbounded: a value this reader rejected would fail the whole
+   * attribution and leave the caller without a floor.
+   */
+  minimumProtocolVersion: z.string().optional(),
 });
 
 type SdkClientMetadata = z.infer<typeof SdkClientMetadataSchema>;
@@ -180,10 +309,28 @@ export function parseSdkClientMetadata(
   return parsed.success ? parsed.data : undefined;
 }
 
-export const ClientRequestAttributionSchema = z.discriminatedUnion('client', [
+export const ExecOutputFormatSchema = z.nativeEnum(ExecOutputFormat);
+export const ExecInputFormatSchema = z.nativeEnum(ExecInputFormat);
+
+/** Current request initiation, deliberately independent of session birth origin. */
+export const RequestSurfaceSchema = z.union([
+  z.nativeEnum(SessionOrigin),
+  z.literal(DIRECT_DAEMON_REQUEST_SURFACE),
+  // Read the pre-canonical spelling, but never write it back as new attribution.
+  z
+    .literal('daemon.direct')
+    .transform(
+      (): typeof DIRECT_DAEMON_REQUEST_SURFACE => DIRECT_DAEMON_REQUEST_SURFACE
+    ),
+]);
+
+const clientRequestAttributionOptions = [
   z.object({
     client: z.literal(ClientType.SDK),
     sdk: SdkClientMetadataSchema,
+    requestSurface: RequestSurfaceSchema.optional().catch(undefined),
+    execOutputFormat: ExecOutputFormatSchema.optional().catch(undefined),
+    execInputFormat: ExecInputFormatSchema.optional().catch(undefined),
   }),
   z.object({
     client: z.enum([
@@ -194,8 +341,55 @@ export const ClientRequestAttributionSchema = z.discriminatedUnion('client', [
       ClientType.CLI,
       ClientType.Backend,
     ]),
+    requestSurface: RequestSurfaceSchema.optional().catch(undefined),
+    execOutputFormat: ExecOutputFormatSchema.optional().catch(undefined),
+    execInputFormat: ExecInputFormatSchema.optional().catch(undefined),
   }),
-]);
+  // Its own option so the enum above stays unchanged for the wire-schema check.
+  // Older readers that reject `ios` drop it via `.optional().catch(undefined)`.
+  z.object({
+    client: z.literal(ClientType.Ios),
+    requestSurface: RequestSurfaceSchema.optional().catch(undefined),
+    execOutputFormat: ExecOutputFormatSchema.optional().catch(undefined),
+    execInputFormat: ExecInputFormatSchema.optional().catch(undefined),
+  }),
+] satisfies [
+  z.ZodDiscriminatedUnionOption<'client'>,
+  ...z.ZodDiscriminatedUnionOption<'client'>[],
+];
+
+// Name the complete validator so declaration emit does not expand it in every RPC.
+// Derive its options from the runtime schema to retain exact input/output and .options.
+export interface ClientRequestAttributionValidator extends z.ZodDiscriminatedUnion<
+  'client',
+  typeof clientRequestAttributionOptions
+> {
+  readonly options: typeof clientRequestAttributionOptions;
+}
+
+export const ClientRequestAttributionSchema: ClientRequestAttributionValidator =
+  z.discriminatedUnion('client', clientRequestAttributionOptions);
+
+/** The protocol version a worker must report to serve `caller`, when it names one. */
+export function minimumProtocolVersionOf(
+  caller: z.infer<ClientRequestAttributionValidator> | undefined
+): string | undefined {
+  return caller?.client === ClientType.SDK
+    ? caller.sdk.minimumProtocolVersion
+    : undefined;
+}
+
+/**
+ * `caller` naming no minimum protocol version, and otherwise as it is: who a
+ * request is from when no worker is too old to serve it.
+ */
+export function withoutMinimumProtocolVersion(
+  caller: z.infer<ClientRequestAttributionValidator> | undefined
+): z.infer<ClientRequestAttributionValidator> | undefined {
+  if (caller?.client !== ClientType.SDK) return caller;
+  const { minimumProtocolVersion: _minimum, ...sdk } = caller.sdk;
+  return { ...caller, sdk };
+}
 
 /**
  * Trace context metadata for distributed tracing propagation.
@@ -207,11 +401,11 @@ export const TraceContextMetaSchema = z.object({
   traceparent: z.string().optional(),
   /** W3C tracestate header value for vendor-specific trace data */
   tracestate: z.string().optional(),
-  /** Authenticated caller attribution injected by a daemon before worker dispatch. */
-  requestAttribution: ClientRequestAttributionSchema.optional(),
-});
-
-const TolerantTraceContextMetaSchema = TraceContextMetaSchema.extend({
+  /**
+   * The caller of this unit of work. Omitted is unknown; a value this reader
+   * cannot parse (a newer peer's vocabulary) reads as omitted and never fails
+   * the envelope.
+   */
   requestAttribution:
     ClientRequestAttributionSchema.optional().catch(undefined),
 });
@@ -235,7 +429,7 @@ export const JsonRpcEnvelopeSchema = z.object({
 const JsonRpcResponseEnvelopeSchema = z.object({
   ...JsonRpcEnvelopeFields,
   /** Response metadata is tolerant of fields introduced by newer peers. */
-  _meta: TolerantTraceContextMetaSchema.optional().catch(undefined),
+  _meta: TraceContextMetaSchema.optional().catch(undefined),
 });
 
 export const JsonRpcProtocolVersionMismatchErrorDataSchema = z.object({
@@ -245,6 +439,20 @@ export const JsonRpcProtocolVersionMismatchErrorDataSchema = z.object({
   method: z.string().optional(),
   requestId: z.string().nullable().optional(),
 });
+
+/**
+ * `error.data` on the `INVALID_REQUEST` that refuses a caller whose worker
+ * reports a protocol below the caller's minimum, or none.
+ */
+export const PeerProtocolTooOldErrorDataSchema = wireRole(
+  z.object({
+    minimumFactoryProtocolVersion: z.string(),
+    peerFactoryProtocolVersion: z.string().optional(),
+    /** The executable the worker was spawned from, as that spawn resolved it. */
+    droidPath: z.string().optional(),
+  }),
+  'read'
+);
 
 /** `error.data` on a failed `daemon.authenticate` response. */
 export const DaemonAuthenticateErrorDataSchema = z.object({
@@ -369,22 +577,6 @@ export function isPostgresText(value: string): boolean {
 export const PostgresTextSchema = z.string().refine(isPostgresText, {
   message: 'String cannot be stored by PostgreSQL',
 });
-
-/**
- * LEGACY_TEMPLATE_WIRE(SBX-1533): project retained targets until canonical daemon
- * read outputs are established; do not change shipped fields or stored identities.
- */
-export function toPublicWorkstream<
-  T extends {
-    id: string;
-    executionTemplateId?: string;
-    environmentId?: string;
-  },
->(workstream: T): Omit<T, 'environmentId'> & { environmentId?: string } {
-  return workstream.executionTemplateId === undefined
-    ? workstream
-    : { ...workstream, environmentId: workstream.executionTemplateId };
-}
 
 /** Resolve canonical selectors and retained aliases without changing unrelated fields. */
 export function normalizeSandboxEnvironmentTarget<

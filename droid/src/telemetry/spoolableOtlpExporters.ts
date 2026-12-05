@@ -24,11 +24,8 @@ import {
 import { MetaError } from '@factory/logging/errors';
 import { toError } from '@factory/utils/errors';
 
-import {
-  ExitEnvelopeKind,
-  type ExitDestination,
-} from '@/services/exitCourier/enums';
 import { getExitSpool, type ExitSpool } from '@/services/exitCourier/ExitSpool';
+import type { HttpEnvelopeAddress } from '@/services/exitCourier/types';
 
 import type { PushMetricExporter } from '@opentelemetry/sdk-metrics';
 import type { SpanExporter } from '@opentelemetry/sdk-trace-node';
@@ -47,14 +44,14 @@ type OtlpSignal<Internal> = {
  * The OTLP/HTTP JSON export the SDK's own exporters perform, except that
  * while an exit spool is open each batch is serialized into the spool
  * instead of sent, so an exiting process never waits on the collector. The
- * spooled batch names only its `destination`: the courier resolves the URL
+ * spooled batch carries only its `address`: the courier resolves the URL
  * and headers itself, as the configured ones can carry credentials.
  */
 function createSpoolableDelegate<Internal>(
   config: OTLPExporterNodeConfigBase,
   signal: OtlpSignal<Internal>,
   serializer: ISerializer<Internal, unknown>,
-  destination: ExitDestination
+  address: HttpEnvelopeAddress
 ): IOtlpExportDelegate<Internal> {
   const http = convertLegacyHttpOptions(
     config,
@@ -73,8 +70,7 @@ function createSpoolableDelegate<Internal>(
     const body = serializer.serializeRequest(items);
     if (!body) throw new MetaError('OTLP batch did not serialize');
     spool.append({
-      kind: ExitEnvelopeKind.Http,
-      destination,
+      ...address,
       bodyBase64: Buffer.from(body).toString('base64'),
     });
   };
@@ -107,7 +103,7 @@ function createSpoolableDelegate<Internal>(
 
 export function createSpoolableTraceExporter(
   config: OTLPExporterNodeConfigBase,
-  destination: ExitDestination
+  address: HttpEnvelopeAddress
 ): SpanExporter {
   return new OTLPExporterBase(
     createSpoolableDelegate(
@@ -119,14 +115,14 @@ export function createSpoolableTraceExporter(
         metricsHelper: TraceExporterMetricsHelper,
       },
       JsonTraceSerializer,
-      destination
+      address
     )
   );
 }
 
 export function createSpoolableMetricExporter(
   config: OTLPMetricExporterOptions,
-  destination: ExitDestination
+  address: HttpEnvelopeAddress
 ): PushMetricExporter {
   return new OTLPMetricExporterBase(
     createSpoolableDelegate(
@@ -138,7 +134,7 @@ export function createSpoolableMetricExporter(
         metricsHelper: MetricsExporterMetricsHelper,
       },
       JsonMetricsSerializer,
-      destination
+      address
     ),
     config
   );

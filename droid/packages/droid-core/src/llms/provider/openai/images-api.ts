@@ -8,8 +8,20 @@ import {
   MessageRole,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 
-import { OPENAI_IMAGE_EDITS_PATH } from '../../client/constants';
+import { normalizeImageMediaType } from '../../../messages/utils';
+import {
+  OPENAI_IMAGE_EDITS_PATH,
+  OPENAI_IMAGE_GENERATIONS_PATH,
+  SVG_MEDIA_TYPE,
+} from '../../client/constants';
 
+import type { GeneratedImage } from '../../client/types';
+import type {
+  OpenAIImageEditRequest,
+  OpenAIImageGenerateRequest,
+  OpenAIImageResponse,
+} from './types';
+import type { ImageControls } from '@factory/common/api/image-models';
 import type {
   OpenAIImageEditInputImage,
   OpenAIImageEditProxyRequest,
@@ -24,13 +36,11 @@ export async function sendImagesApiRequest({
   onRequestBody,
 }: {
   client: OpenAI;
-  request:
-    | (OpenAI.ImageGenerateParamsNonStreaming & { instructions: string })
-    | OpenAIImageEditProxyRequest;
+  request: OpenAIImageGenerateRequest | OpenAIImageEditProxyRequest;
   inlineImageEdits: boolean;
   options: OpenAI.RequestOptions;
   onRequestBody?: (body: unknown) => void;
-}): Promise<OpenAI.ImagesResponse> {
+}): Promise<OpenAIImageResponse> {
   const { instructions: _instructions, ...direct } = request;
   if ('input_images' in request) {
     if (inlineImageEdits) {
@@ -40,10 +50,18 @@ export async function sendImagesApiRequest({
         body: request,
       });
     }
-    const editRequest = {
+    const editRequest: OpenAIImageEditRequest = {
       model: request.model,
       prompt: request.prompt,
       n: request.n,
+      ...(request.complexity && { complexity: request.complexity }),
+      ...(request.output_format && { output_format: request.output_format }),
+      ...(request.frame_count !== undefined && {
+        frame_count: request.frame_count,
+      }),
+      ...(request.frame_duration_ms !== undefined && {
+        frame_duration_ms: request.frame_duration_ms,
+      }),
       image: await Promise.all(
         request.input_images.map(({ data, media_type: mediaType }, index) =>
           toFile(
@@ -55,11 +73,55 @@ export async function sendImagesApiRequest({
       ),
     };
     onRequestBody?.(editRequest);
-    return await client.images.edit(editRequest, options);
+    // The SDK sends every body key as a multipart field; only its param
+    // types lag the provider.
+    return await client.images.edit(
+      editRequest as OpenAI.ImageEditParamsNonStreaming,
+      options
+    );
   }
   const generateRequest = inlineImageEdits ? request : direct;
   onRequestBody?.(generateRequest);
-  return await client.images.generate(generateRequest, options);
+  return await client.post(OPENAI_IMAGE_GENERATIONS_PATH, {
+    ...options,
+    body: generateRequest,
+  });
+}
+
+/**
+ * Media type of the images in an Images API response. SVG output is UTF-8
+ * XML rather than a raster image, so it maps outside the raster set the
+ * ImageBlock schema accepts.
+ */
+export function getImagesApiOutputMediaType(
+  outputFormat: string | null | undefined
+): GeneratedImage['mediaType'] {
+  if (outputFormat === 'svg') return SVG_MEDIA_TYPE;
+  return (
+    normalizeImageMediaType(
+      outputFormat ? `image/${outputFormat}` : undefined
+    ) ?? 'image/png'
+  );
+}
+
+/** The one mapping from shared image controls to provider wire fields. */
+function imageRequestFields({
+  complexity,
+  animation,
+  svg,
+}: ImageControls = {}): Pick<
+  OpenAIImageGenerateRequest,
+  'complexity' | 'output_format' | 'frame_count' | 'frame_duration_ms' | 'svg'
+> {
+  return {
+    ...(complexity && { complexity }),
+    ...(animation && {
+      output_format: 'gif',
+      frame_count: animation.frames,
+      frame_duration_ms: animation.frame_ms,
+    }),
+    ...(svg && { output_format: 'svg', svg }),
+  };
 }
 
 /**
@@ -117,12 +179,14 @@ export function extractImageApiInputImages(
  */
 export function buildImageGenerateParams(
   model: string,
-  conversationHistory: readonly FactoryDroidMessage[]
-): OpenAI.ImageGenerateParamsNonStreaming & { instructions: string } {
+  conversationHistory: readonly FactoryDroidMessage[],
+  options?: ImageControls
+): OpenAIImageGenerateRequest {
   return {
     model,
     prompt: extractPrompt(conversationHistory),
     n: 1,
+    ...imageRequestFields(options),
     instructions: YOU_ARE_DROID_SYSTEM_PROMPT,
   };
 }
@@ -130,17 +194,24 @@ export function buildImageGenerateParams(
 /**
  * Build the request body for the OpenAI Images edits operation
  * (`/v1/images/edits`), which applies the prompt to the turn's reference
- * images. `input_fidelity` is deliberately not sent: GPT Image 2 processes
- * every reference image at high fidelity and rejects the parameter.
+ * images, or animates them when the controls ask for a GIF. `input_fidelity`
+ * is deliberately not sent: GPT Image 2 processes every reference image at
+ * high fidelity and rejects the parameter.
  */
 export function buildImageEditParams(
   model: string,
-  conversationHistory: readonly FactoryDroidMessage[]
+  conversationHistory: readonly FactoryDroidMessage[],
+  options?: ImageControls
 ): OpenAIImageEditProxyRequest {
   return {
     model,
     prompt: extractPrompt(conversationHistory),
     n: 1,
+    // SVG output cannot edit an image, so its author never rides on edits.
+    ...imageRequestFields({
+      complexity: options?.complexity,
+      animation: options?.animation,
+    }),
     instructions: YOU_ARE_DROID_SYSTEM_PROMPT,
     input_images: extractImageApiInputImages(conversationHistory),
   };

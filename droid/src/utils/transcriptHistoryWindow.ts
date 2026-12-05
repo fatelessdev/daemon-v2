@@ -171,7 +171,10 @@ function getUserTurnPositions(window: TranscriptHistoryWindow): number[] {
   return positions.toSorted((a, b) => a - b);
 }
 
-function hasOlderPages(window: TranscriptHistoryWindow): boolean {
+/** Whether the session has history older than the window's loaded pages. */
+export function hasOlderTranscriptHistoryPages(
+  window: TranscriptHistoryWindow
+): boolean {
   return (
     window.prefetched !== undefined || (window.pages.at(-1)?.hasMore ?? false)
   );
@@ -188,7 +191,8 @@ function getViewportBottom(
   maxRows: number
 ): number {
   const top = getWindowTop(window);
-  if (top === undefined || hasOlderPages(window)) return window.rowsFromEnd;
+  if (top === undefined || hasOlderTranscriptHistoryPages(window))
+    return window.rowsFromEnd;
   return Math.min(
     window.rowsFromEnd,
     Math.max(getWindowBottom(window), top - maxRows)
@@ -285,7 +289,7 @@ function stepOlder(
     };
   }
 
-  if (hasOlderPages(window)) {
+  if (hasOlderTranscriptHistoryPages(window)) {
     return {
       window: {
         ...window,
@@ -461,7 +465,7 @@ function stepOlderUserTurn(
       start
     );
   }
-  if (hasOlderPages(window)) {
+  if (hasOlderTranscriptHistoryPages(window)) {
     return {
       window: { ...window, rowsFromEnd: windowTopRows, pendingStep },
       effect: TranscriptHistoryEffect.Wait,
@@ -784,7 +788,7 @@ export function hasOlderTranscriptHistoryRows(
   window: TranscriptHistoryWindow,
   maxRows: number
 ): boolean {
-  if (hasOlderPages(window)) return true;
+  if (hasOlderTranscriptHistoryPages(window)) return true;
   const top = getWindowTop(window);
   return top === undefined || window.rowsFromEnd + maxRows < top;
 }

@@ -1,7 +1,7 @@
+import { getCommandSessionId } from '@/commands/_helpers/commandSession';
 import { defineCommand } from '@/commands/defineCommand';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { getI18n } from '@/i18n';
-import { getSessionService } from '@/services/SessionService';
 import { ShutdownTrigger } from '@/utils/enums';
 
 function performQuit(
@@ -18,7 +18,7 @@ export const quitCommand: SlashCommand = {
   description: 'Exit from the Droid CLI',
   execute: async (_args: string[], context): Promise<CommandResult> => {
     const quitStartedAtMs = performance.now();
-    const sessionId = getSessionService().getCurrentSessionId();
+    const sessionId = getCommandSessionId(context);
     // The loop warning asks the user to quit again, so it comes before the
     // droids confirmation, which would otherwise be asked twice. It counts
     // the loops the TUI already lists rather than asking the daemon, which

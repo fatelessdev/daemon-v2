@@ -3,6 +3,7 @@ import semver from 'semver';
 import {
   AutomationRunConfig,
   AutomationSetupState,
+  AutomationStatus,
 } from '@factory/common/api/v0/automations';
 
 import {
@@ -201,19 +202,59 @@ export function isSetupTimedOut(automation: SetupTimeoutFields): boolean {
 }
 
 /**
- * The auto-pause bookkeeping every Paused -> Active resume clears, so a
- * resumed automation starts clean and a stale `pausedReason` cannot survive
- * a later manual pause. `deleteField` is the storage's field deletion.
+ * The pause bookkeeping every Paused -> Active resume clears, so a resumed
+ * automation starts clean: a stale `pausedReason` cannot survive a later
+ * manual pause, and a workstream move's or archive's hold
+ * (`workstreamMovePausedFor`, `workstreamArchivePausedFor`) cannot make the
+ * move or the unarchive resume a pause the owner makes after this resume.
+ * `deleteField` is the storage's field deletion.
  */
 export function autoPauseClearUpdates<TDelete>(
   deleteField: TDelete
 ): Record<
-  'pausedReason' | 'consecutiveFailureCount' | 'daemonPausePending',
+  | 'pausedReason'
+  | 'consecutiveFailureCount'
+  | 'daemonPausePending'
+  | 'workstreamMovePausedFor'
+  | 'workstreamArchivePausedFor',
   TDelete
 > {
   return {
     pausedReason: deleteField,
     consecutiveFailureCount: deleteField,
     daemonPausePending: deleteField,
+    workstreamMovePausedFor: deleteField,
+    workstreamArchivePausedFor: deleteField,
   };
+}
+
+/**
+ * The field a `workstream_archived` pause writes beside its reason: the
+ * workstream (its orchestrator session id) whose archive paused the
+ * automation, so unarchiving that workstream resumes it and nothing else.
+ * Any resume clears it (`autoPauseClearUpdates`).
+ */
+export function workstreamArchivePauseUpdate(orchestratorSessionId: string): {
+  workstreamArchivePausedFor: string;
+} {
+  return { workstreamArchivePausedFor: orchestratorSessionId };
+}
+
+/**
+ * The field an owner's resume writes beside `autoPauseClearUpdates` on an
+ * automation an agent of a workstream created: the owner chose to keep it
+ * running, so an archive of that workstream made before this resume no
+ * longer pauses it, and the next archive does (`judgeWorkstreamArchive`).
+ * `stored` is the automation as the resuming write reads it. An unarchive's
+ * own resume does not write it.
+ */
+export function workstreamArchiveResumeUpdate(
+  stored: { status?: unknown; creationWorkstreamId?: unknown },
+  nowMs: number
+): { workstreamArchiveResumedAt?: number } {
+  return stored.status === AutomationStatus.Paused &&
+    typeof stored.creationWorkstreamId === 'string' &&
+    stored.creationWorkstreamId.trim() !== ''
+    ? { workstreamArchiveResumedAt: nowMs }
+    : {};
 }

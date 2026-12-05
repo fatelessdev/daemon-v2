@@ -8,9 +8,9 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 
-import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException } from '@factory/logging';
+import { describeHookCommand } from '@factory/utils/settings';
 
 import { COLORS } from '@/components/chat/themedColors';
 import {
@@ -24,12 +24,15 @@ import {
 } from '@/components/common/getWindowedListSlice';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { sanitizeHookDisplayText } from '@/components/hooks/sanitizeHookDisplayText';
-import { MessageType } from '@/hooks/enums';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey } from '@/keyboard/keyEventMatcher';
-import { getHooksManagerService } from '@/services/HooksManagerService';
+import { HookAvailability } from '@/services/enums';
+import {
+  describeHooksSaveError,
+  getHooksManagerService,
+} from '@/services/HooksManagerService';
 import type {
   EditableHooksScope,
   HookCommandRecord,
@@ -38,27 +41,25 @@ import type {
 } from '@/services/types';
 import { cleanPastedText } from '@/utils/pasteHandler';
 
+const AVAILABILITY_LABELS = {
+  [HookAvailability.Enabled]: 'common:settings.on',
+  [HookAvailability.Disabled]: 'common:settings.off',
+  [HookAvailability.OrganizationOnly]:
+    'common:hooksManager.organizationHooksOnly',
+} as const satisfies Record<HookAvailability, string>;
+
 interface HooksManagerMenuProps {
   activeScope: HooksManagerScope;
   onScopeChange: Dispatch<SetStateAction<HooksManagerScope>>;
   onSelectHook: (record: HookCommandRecord) => void;
   onAddHook: (scope: EditableHooksScope) => void;
+  /** Receipts of the last save, shown above the list. */
+  notices?: readonly string[];
   onClose: () => void;
   refreshKey: number;
   onRefresh: () => void;
   /** Effective pane height budget from PaneHost; sizes the visible-row count. */
   paneHeight?: number;
-  /**
-   * Ephemeral system-message sink threaded from the pane wiring. Used to drop a
-   * user-only "takes effect next turn" safe-apply receipt when the global hooks
-   * enable/disable preference is flipped in-manager.
-   */
-  addEphemeralSystemMessage?: (
-    content: string,
-    options?: { messageType?: MessageType; visibility?: MessageVisibility }
-  ) => void;
-  /** A setting changed how committed transcript rows render; redraw them. */
-  onTranscriptRenderChanged?: () => void;
 }
 
 // Rows the MenuContainer frame consumes outside the content box (margin +
@@ -114,12 +115,11 @@ export function HooksManagerMenu({
   onScopeChange,
   onSelectHook,
   onAddHook,
+  notices = [],
   onClose,
   refreshKey,
   onRefresh,
   paneHeight,
-  addEphemeralSystemMessage,
-  onTranscriptRenderChanged,
 }: HooksManagerMenuProps) {
   const { t } = useTranslation();
   const { width } = useTerminalDimensions();
@@ -196,7 +196,10 @@ export function HooksManagerMenu({
         entry.record.matcher,
         entry.record.commandRegex,
         entry.record.command,
+        ...(entry.record.args ?? []),
+        describeHookCommand(entry.record),
         entry.record.sourceLabel,
+        entry.record.settingsFile,
       ]
         .filter(Boolean)
         .some((value) => value!.toLowerCase().includes(query));
@@ -211,25 +214,10 @@ export function HooksManagerMenu({
       setSavingPreference(true);
       await getHooksManagerService().setPreferences(updates);
       onRefresh();
-      if (updates.showHookOutput !== undefined) {
-        onTranscriptRenderChanged?.();
-      }
-      if (updates.hooksDisabled !== undefined) {
-        addEphemeralSystemMessage?.(
-          t(
-            updates.hooksDisabled
-              ? 'common:hooksManager.disabledReceipt'
-              : 'common:hooksManager.enabledReceipt'
-          ),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
-      }
     } catch (saveError) {
-      logException(saveError, 'Failed to update hook preference');
-      setError(t('common:hooksManager.failedToSave'));
+      setError(
+        describeHooksSaveError(saveError, t, 'Failed to update hook preference')
+      );
     } finally {
       setSavingPreference(false);
     }
@@ -248,7 +236,8 @@ export function HooksManagerMenu({
         onSelectHook(entry.record);
       } else if (entry.kind === 'toggleEnabled' && activeData?.preferences) {
         void updatePreference({
-          hooksDisabled: !activeData.preferences.hooksDisabled,
+          hooksDisabled:
+            activeData.preferences.availability !== HookAvailability.Disabled,
         });
       } else if (entry.kind === 'toggleOutput' && activeData?.preferences) {
         void updatePreference({
@@ -267,13 +256,15 @@ export function HooksManagerMenu({
   const descriptionRows =
     activeScope === 'effective' || activeScope === 'plugins' ? 2 : 0;
   const preferencesRows = activeScope === 'effective' ? 3 : 0;
+  const noticeRows = notices.length > 0 ? notices.length + 1 : 0;
   const visibleCount = getBudgetedVisibleRowCount({
     paneHeight,
     chromeRows:
       HOOKS_MENU_OUTER_CHROME_ROWS +
       HOOKS_MENU_SEARCH_ROWS +
       descriptionRows +
-      preferencesRows,
+      preferencesRows +
+      noticeRows,
     fallbackRows: STANDARD_MENU_VISIBLE_ROW_COUNT,
     minRows: MIN_HOOKS_MENU_ROWS,
   });
@@ -338,9 +329,7 @@ export function HooksManagerMenu({
           <Box marginBottom={1} flexDirection="column">
             <Text color={COLORS.text.muted}>
               {t('common:hooksManager.hooksEnabled')}:{' '}
-              {!activeData.preferences.hooksDisabled
-                ? t('common:settings.on')
-                : t('common:settings.off')}
+              {t(AVAILABILITY_LABELS[activeData.preferences.availability])}
               {activeData.preferences.hooksDisabledSourceLabel
                 ? ` · ${sanitizeHookDisplayText(activeData.preferences.hooksDisabledSourceLabel)}`
                 : ''}
@@ -356,6 +345,15 @@ export function HooksManagerMenu({
             </Text>
           </Box>
         )}
+      {notices.length > 0 && (
+        <Box marginBottom={1} flexDirection="column">
+          {notices.map((notice) => (
+            <Text key={notice} color={COLORS.text.muted}>
+              {notice}
+            </Text>
+          ))}
+        </Box>
+      )}
       {loading ? (
         <Text color={COLORS.text.muted}>
           {t('common:hooksManager.loading')}
@@ -391,7 +389,9 @@ export function HooksManagerMenu({
               );
             }
             if (entry.kind === 'toggleEnabled') {
-              const enabled = !activeData?.preferences?.hooksDisabled;
+              const enabled =
+                activeData?.preferences?.availability !==
+                HookAvailability.Disabled;
               return (
                 <Text key={entry.id} color={color}>
                   {selected ? '> ' : '  '}
@@ -416,10 +416,16 @@ export function HooksManagerMenu({
                 {selected ? '> ' : '  '}
                 {record.eventName} · {matcherSummary(record)} ·{' '}
                 <Text color={COLORS.text.muted}>
-                  {summarizeCommand(record.command)}
+                  {summarizeCommand(describeHookCommand(record))}
                   {record.timeout !== undefined ? ` · ${record.timeout}s` : ''}
                   {activeScope === 'effective' || activeScope === 'plugins'
                     ? ` · ${sanitizeHookDisplayText(record.sourceLabel)}`
+                    : ''}
+                  {record.settingsFile
+                    ? ` · ${sanitizeHookDisplayText(record.settingsFile)}`
+                    : ''}
+                  {record.readOnly && record.shadowed
+                    ? ` · ${t('common:hooksManager.notRunning')}`
                     : ''}
                 </Text>
               </Text>

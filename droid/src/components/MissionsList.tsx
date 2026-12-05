@@ -1,5 +1,5 @@
 import { Box, Text } from 'ink';
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { MissionState } from '@factory/droid-sdk-core/protocol/droid';
@@ -22,10 +22,11 @@ import {
   getDroidsGroupLabel,
   safeDroidText,
 } from '@/components/droids-view/utils';
-import { MissionsListStartRow } from '@/components/enums';
+import { MissionsListStartRow, MissionsListTab } from '@/components/enums';
 import { shortenHomePath } from '@/components/plugin/pluginDisplay';
 import { Spinner } from '@/components/Spinner';
 import { KeypressLayer } from '@/contexts/enums';
+import { areMissionsHidden } from '@/feature-flags/service';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 import { getI18n } from '@/i18n/index';
@@ -43,17 +44,19 @@ import { getMachineInventory } from '@/services/machines/MachineInventory';
 import {
   MissionErrorType,
   MissionV2EntryAvailability,
-  MissionVersion,
 } from '@/services/mission/enums';
 import { MissionMetadata } from '@/services/mission/types';
 import type {
   MissionV2Opening,
   MissionV2SessionMetadata,
 } from '@/services/mission/types';
+import { missionComputerPresence } from '@/services/mission-v2/machines';
 import { usePacedStore } from '@/utils/changeSignal';
 import { displayWidth as getDisplayWidth } from '@/utils/displayWidth';
 import { formatRelativeTime } from '@/utils/formatRelativeTime';
 import { cleanPastedText } from '@/utils/pasteHandler';
+
+import type { ReactElement } from 'react';
 
 // Fallback visible-row count when the list is rendered outside a pane (no
 // height budget threaded in), e.g. in isolation tests.
@@ -85,6 +88,18 @@ const MIN_FOLDER_PATH_AREA_WIDTH = 26;
 const OTHER_MACHINE_HOME_PATTERN =
   /^(?:\/home\/[^/]+|\/Users\/[^/]+|\/root)(?=\/|$)/;
 
+/** Tab cycles the views in this order; the legacy tab trails. */
+const TAB_ORDER = [
+  MissionsListTab.Active,
+  MissionsListTab.Archived,
+  MissionsListTab.Legacy,
+] as const;
+const TAB_LABEL_KEYS = {
+  [MissionsListTab.Active]: 'missions.views.active',
+  [MissionsListTab.Archived]: 'missions.views.archived',
+  [MissionsListTab.Legacy]: 'missions.views.legacy',
+} as const;
+
 type MissionsListMode = 'browse' | 'rename';
 
 /**
@@ -100,6 +115,47 @@ type MissionDataRow = Exclude<
   MissionListRow,
   { kind: 'action' } | { kind: 'defaults' }
 >;
+
+/**
+ * The confirmation a mission's archive state change waits on, in place of the
+ * search field. One prompt covers both directions: an archived mission is
+ * restored, a live one is archived, and a live one still running says that
+ * archiving stops it. Its color marks the direction: restoring is the
+ * affirmative one.
+ */
+function MissionConfirmPrompt({
+  mission,
+  workingAgentCount,
+}: {
+  mission: MissionV2SessionMetadata;
+  workingAgentCount: number;
+}): ReactElement {
+  const { t } = useTranslation('common');
+  const restoring = mission.archivedAt !== undefined;
+  return (
+    <Box flexDirection="column">
+      <Text
+        bold
+        color={restoring ? COLORS.primary : COLORS.highlightDanger}
+        wrap="truncate-end"
+      >
+        {t(
+          restoring
+            ? 'missions.restoreConfirmPrompt'
+            : mission.orchestratorWorking
+              ? 'missions.archiveStopConfirmPrompt'
+              : 'missions.archiveConfirmPrompt',
+          { title: safeDroidText(mission.title) || t('missions.untitled') }
+        )}
+      </Text>
+      {workingAgentCount > 0 && (
+        <Text color={COLORS.text.muted} wrap="truncate-end">
+          {t('missions.archiveAgentsKeepWorking', { count: workingAgentCount })}
+        </Text>
+      )}
+    </Box>
+  );
+}
 
 interface MissionsListProps {
   missions: MissionMetadata[];
@@ -133,16 +189,21 @@ interface MissionsListProps {
   onRenameV2?: (sessionId: string, newTitle: string) => Promise<void>;
   /** The rename prompt opened or closed; the host sizes the pane to fit it. */
   onRenamingChange?: (renaming: boolean) => void;
-  /** Archives a Missions 2.0 mission once confirmed; the host drops its row. */
+  /** Archives a Missions 2.0 mission once confirmed; the host moves its row to Archived. */
   onArchiveV2?: (mission: MissionV2SessionMetadata) => Promise<void>;
+  /**
+   * Restores an archived Missions 2.0 mission once confirmed; the host moves
+   * its row to Active and resolves to whether the lead is live again.
+   */
+  onRestoreV2?: (mission: MissionV2SessionMetadata) => Promise<boolean>;
   onCancel: () => void;
   /** Effective pane height budget from PaneHost; sizes the visible-row count. */
   paneHeight?: number;
   /**
-   * The tab shown first, such as Missions 2.0 after leaving New Mission.
-   * Defaults to the tab of the mission on screen.
+   * The tab shown first, such as Active after leaving New Mission. Defaults
+   * to the tab of the mission on screen.
    */
-  initialVersion?: MissionVersion;
+  initialTab?: MissionsListTab;
   /** The search text shown first, such as the one typed before New Mission. */
   initialSearchQuery?: string;
   onSearchQueryChange?: (query: string) => void;
@@ -152,8 +213,8 @@ interface MissionsListProps {
    * The tab picked with Tab when the list was last open. It applies when no
    * mission is on screen.
    */
-  pickedVersion?: MissionVersion;
-  onVersionPicked?: (version: MissionVersion) => void;
+  pickedTab?: MissionsListTab;
+  onTabPicked?: (tab: MissionsListTab) => void;
 }
 
 function getMissionStateDisplay(state: MissionState | null): {
@@ -236,31 +297,51 @@ export function MissionsList({
   onRenameV2,
   onRenamingChange,
   onArchiveV2,
+  onRestoreV2,
   onCancel,
   paneHeight,
-  initialVersion,
+  initialTab,
   initialSearchQuery = '',
   onSearchQueryChange,
   startOn,
-  pickedVersion: previouslyPickedVersion,
-  onVersionPicked,
+  pickedTab: previouslyPickedTab,
+  onTabPicked,
 }: MissionsListProps) {
   const isInMission = currentMissionId !== null && onExitMission !== undefined;
   const isInMissionV2 = currentMissionV2Id !== null;
-  const canShowMissionV2 =
+  const canStartMissionV2 =
     missionsV2Availability === MissionV2EntryAvailability.Allowed;
+  // Users left out by Workstream Access get no Workstreams tabs. Users whose
+  // org access settings can't be verified still see and open their
+  // Workstreams, with the reason in place of New Workstream.
+  const canShowMissionV2 =
+    canStartMissionV2 ||
+    missionsV2Availability === MissionV2EntryAvailability.Unverified;
+  const missionsHidden = areMissionsHidden();
+  const tabs = TAB_ORDER.filter((view) =>
+    view === MissionsListTab.Legacy ? !missionsHidden : canShowMissionV2
+  );
   const { t } = useTranslation('common');
   const { width: terminalWidth } = useTerminalDimensions();
-  const [pickedVersion, setPickedVersion] = useState(initialVersion);
+  const [pickedTab, setPickedTab] = useState(initialTab);
   // Missions 2.0 is the default when it is allowed, unless a tab was picked.
-  const missionVersion =
-    pickedVersion ??
+  const rememberedTab =
+    pickedTab ??
     (currentMissionId !== null
-      ? MissionVersion.V1
+      ? MissionsListTab.Legacy
       : isInMissionV2
-        ? MissionVersion.V2
-        : (previouslyPickedVersion ??
-          (canShowMissionV2 ? MissionVersion.V2 : MissionVersion.V1)));
+        ? MissionsListTab.Active
+        : (previouslyPickedTab ??
+          (canShowMissionV2
+            ? MissionsListTab.Active
+            : MissionsListTab.Legacy)));
+  // The view everything reads, so the header, rows and empty state can't
+  // disagree: a remembered Missions 2.0 tab falls back to the legacy view
+  // while Missions 2.0 is unavailable.
+  const tab = tabs.includes(rememberedTab)
+    ? rememberedTab
+    : (tabs[0] ?? MissionsListTab.Active);
+  const isArchivedView = tab === MissionsListTab.Archived;
   const [mode, setMode] = useState<MissionsListMode>('browse');
   const [searchQuery, setSearchQuery] = useState(initialSearchQuery);
   // Coming back from New Mission keeps its row selected until the search
@@ -270,9 +351,10 @@ export function MissionsList({
   const [renamePlaceholder, setRenamePlaceholder] = useState('');
   const [renameMissionId, setRenameMissionId] = useState<string | null>(null);
   const [isRenaming, setIsRenaming] = useState(false);
-  // The mission the archive confirm is about, read from the live list so a
-  // refresh shows its current state, and the confirm closes if it leaves.
-  const [archiveSessionId, setArchiveSessionId] = useState<string | null>(null);
+  // The mission the archive or restore confirm is about, read from the live
+  // list so a refresh shows its current state, and the confirm closes if it
+  // leaves.
+  const [missionConfirmId, setMissionConfirmId] = useState<string | null>(null);
 
   const displayMissions = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -322,9 +404,12 @@ export function MissionsList({
   }, [openingV2, machines, t]);
 
   const displayMissionsV2 = useMemo(() => {
+    const inView = missionsV2.filter(
+      (mission) => Boolean(mission.archivedAt) === isArchivedView
+    );
     const query = searchQuery.trim().toLowerCase();
-    if (!query) return missionsV2;
-    return missionsV2.filter((mission) => {
+    if (!query) return inView;
+    return inView.filter((mission) => {
       const title = mission.title.toLowerCase();
       const directory = (mission.workingDirectory ?? '').toLowerCase();
       // The Path column shows home as ~, so a search can name it that way.
@@ -340,19 +425,29 @@ export function MissionsList({
         computer.includes(query)
       );
     });
-  }, [missionsV2, searchQuery, getComputerLabel]);
-  const isMissionV2 = missionVersion === MissionVersion.V2 && canShowMissionV2;
+  }, [missionsV2, searchQuery, getComputerLabel, isArchivedView]);
+  // `tab` already fell back to the legacy view while Missions 2.0 can't show.
+  const isMissionV2 = tab !== MissionsListTab.Legacy;
   // Missions 2.0 lists every machine's missions, so only the Missions 1.0 tab
   // is on the remote droid's machine.
   const isRemote = remoteMachine !== undefined && !isMissionV2;
-  const canRename = Boolean(isMissionV2 ? onRenameV2 : onRename);
-  const canArchive = isMissionV2 && onArchiveV2 !== undefined;
+  // An archived lead's daemon refuses it, so it is restored before anything else.
+  const canRename = isMissionV2
+    ? !isArchivedView && onRenameV2 !== undefined
+    : onRename !== undefined;
+  const canArchive =
+    isMissionV2 && !isArchivedView && onArchiveV2 !== undefined;
+  const canRestore = isMissionV2 && isArchivedView && onRestoreV2 !== undefined;
   const listCopyKeys = isMissionV2
     ? ({
         title: 'missions.workstreamsTitle',
         searchPlaceholder: 'missions.workstreamsSearchPlaceholder',
         noMatchSearch: 'missions.workstreamsNoMatchSearch',
-        emptyState: 'missions.workstreamsEmptyState',
+        emptyState: isArchivedView
+          ? 'missions.emptyArchived'
+          : canStartMissionV2
+            ? 'missions.workstreamsEmptyState'
+            : 'missions.workstreamsEmptyStateNoStart',
         renameLabel: 'missions.workstreamRenameLabel',
       } as const)
     : ({
@@ -362,16 +457,25 @@ export function MissionsList({
         emptyState: 'missions.emptyState',
         renameLabel: 'missions.renameLabel',
       } as const);
-  const archiveMission = useMemo(
+  const missionConfirm = useMemo(
     () =>
-      archiveSessionId === null
+      missionConfirmId === null
         ? null
-        : (missionsV2.find(({ sessionId }) => sessionId === archiveSessionId) ??
+        : (missionsV2.find(({ sessionId }) => sessionId === missionConfirmId) ??
           null),
-    [archiveSessionId, missionsV2]
+    [missionConfirmId, missionsV2]
   );
+  // Whether archived leads' computers still exist, read for the selected row
+  // alone: the list may hold many archived missions, few of which are looked at.
+  const computerPresence = usePacedStore(
+    missionComputerPresence.subscribe,
+    missionComputerPresence.getSnapshot
+  );
+  // Defaults only shape new workstreams, so they show only to users who can
+  // start one; the pane budgets the row on the same condition.
   const showDefaultsRow =
     isMissionV2 &&
+    canStartMissionV2 &&
     missionDefaultsSummary !== undefined &&
     onOpenMissionDefaults !== undefined;
 
@@ -440,19 +544,27 @@ export function MissionsList({
   const stateWidth = 15;
   const featuresWidth = 8;
   const featuresGap = 2;
-  // Measured, as other languages' labels run wider than English ones.
+  // Measured, as other languages' labels run wider than English ones. Each
+  // view fits its own labels, so the Active view's path keeps its room.
   const statusWidth = useMemo(
     () =>
       Math.max(
         getDisplayWidth(t('missions.columns.status')),
-        ...Object.values(DroidGroup).map((group) =>
-          getDisplayWidth(getDroidsGroupLabel(group))
-        ),
-        ...OPENING_STATUS_KEYS.map(
-          (key) => OPENING_SPINNER_WIDTH + getDisplayWidth(t(key))
-        )
+        ...(isArchivedView
+          ? [
+              getDisplayWidth(t('missions.status.archived')),
+              getDisplayWidth(t('missions.status.computerDeleted')),
+            ]
+          : [
+              ...Object.values(DroidGroup).map((group) =>
+                getDisplayWidth(getDroidsGroupLabel(group))
+              ),
+              ...OPENING_STATUS_KEYS.map(
+                (key) => OPENING_SPINNER_WIDTH + getDisplayWidth(t(key))
+              ),
+            ])
       ) + 2,
-    [t]
+    [isArchivedView, t]
   );
   const agentsWidth = useMemo(() => {
     const mostAgents = Math.max(
@@ -472,7 +584,7 @@ export function MissionsList({
     for (const row of missionRows) {
       const timestamp =
         row.kind === 'mission-v2'
-          ? row.mission.updatedAt
+          ? (row.mission.archivedAt ?? row.mission.updatedAt)
           : (row.mission.updatedAt ?? row.mission.createdAt);
       const timeStr = formatRelativeTime(timestamp);
       const width = getDisplayWidth(timeStr);
@@ -541,7 +653,7 @@ export function MissionsList({
   });
 
   const handleCtrlR = useCallback(() => {
-    if (mode !== 'browse') return;
+    if (mode !== 'browse' || !canRename) return;
     // Only mission rows can be renamed — not the action rows above them.
     if (
       !selectedRow ||
@@ -550,11 +662,9 @@ export function MissionsList({
     ) {
       return;
     }
-    if (!(selectedRow.kind === 'mission-v2' ? onRenameV2 : onRename)) return;
     const { mission } = selectedRow;
-    // Pinned so the availability check completing mid-rename cannot move the
-    // list to the other tab and send the new title to the wrong rename.
-    setPickedVersion(missionVersion);
+    // Keep the rename's destination even if a flag refresh hides this tab.
+    setPickedTab(tab);
     setRenamePlaceholder(
       safeDroidText(mission.title ?? '') || t('missions.untitled')
     );
@@ -566,15 +676,7 @@ export function MissionsList({
     );
     setMode('rename');
     onRenamingChange?.(true);
-  }, [
-    mode,
-    selectedRow,
-    missionVersion,
-    onRename,
-    onRenameV2,
-    onRenamingChange,
-    t,
-  ]);
+  }, [mode, canRename, selectedRow, tab, onRenamingChange, t]);
 
   const exitRenameMode = useCallback(() => {
     setMode('browse');
@@ -586,7 +688,7 @@ export function MissionsList({
   }, [onRenamingChange]);
 
   const handleRenameSubmit = useCallback(async () => {
-    const rename = isMissionV2 ? onRenameV2 : onRename;
+    const rename = pickedTab === MissionsListTab.Legacy ? onRename : onRenameV2;
     if (!renameMissionId || isRenaming || !rename) {
       exitRenameMode();
       return;
@@ -605,7 +707,7 @@ export function MissionsList({
     }
   }, [
     renameMissionId,
-    isMissionV2,
+    pickedTab,
     onRename,
     onRenameV2,
     isRenaming,
@@ -614,10 +716,27 @@ export function MissionsList({
   ]);
 
   const handleCtrlX = useCallback(() => {
-    if (mode !== 'browse' || selectedRow?.kind !== 'mission-v2' || !canArchive)
+    if (
+      mode !== 'browse' ||
+      selectedRow?.kind !== 'mission-v2' ||
+      !(canArchive || canRestore)
+    ) {
       return;
-    setArchiveSessionId(selectedRow.mission.sessionId);
-  }, [mode, selectedRow, canArchive]);
+    }
+    setMissionConfirmId(selectedRow.mission.sessionId);
+  }, [mode, selectedRow, canArchive, canRestore]);
+
+  // The selected archived row's computer is looked up once, to say whether
+  // the mission can still be restored.
+  const selectedArchivedMachineId =
+    selectedRow?.kind === 'mission-v2' && selectedRow.mission.archivedAt
+      ? selectedRow.mission.machineId
+      : undefined;
+  useEffect(() => {
+    if (selectedArchivedMachineId) {
+      missionComputerPresence.ensure(selectedArchivedMachineId);
+    }
+  }, [selectedArchivedMachineId]);
 
   useKeypressHandler(
     (event) => {
@@ -629,14 +748,17 @@ export function MissionsList({
         return false;
       }
 
-      if (archiveMission) {
+      if (missionConfirm) {
         if (matchKeyboardChord(event, 'escape')) {
-          setArchiveSessionId(null);
+          setMissionConfirmId(null);
           return true;
         }
         if (matchKeyboardChord(event, 'enter')) {
-          void onArchiveV2?.(archiveMission);
-          setArchiveSessionId(null);
+          // The row decides: a refresh can move it between views mid-confirm.
+          void (missionConfirm.archivedAt ? onRestoreV2 : onArchiveV2)?.(
+            missionConfirm
+          );
+          setMissionConfirmId(null);
           return true;
         }
         return false;
@@ -650,13 +772,10 @@ export function MissionsList({
         return true;
       }
 
-      if (isKey(event, NamedKey.Tab) && canShowMissionV2) {
-        const next =
-          missionVersion === MissionVersion.V1
-            ? MissionVersion.V2
-            : MissionVersion.V1;
-        setPickedVersion(next);
-        onVersionPicked?.(next);
+      if (isKey(event, NamedKey.Tab) && tabs.length > 1) {
+        const next = tabs[(tabs.indexOf(tab) + 1) % tabs.length]!;
+        setPickedTab(next);
+        onTabPicked?.(next);
         return true;
       }
 
@@ -680,7 +799,7 @@ export function MissionsList({
             return true;
           }
           if (isMissionV2) {
-            onNewMissionV2();
+            if (canStartMissionV2) onNewMissionV2();
           } else if (isInMissionV2) {
             return true;
           } else if (isInMission) {
@@ -717,7 +836,9 @@ export function MissionsList({
     { layer: KeypressLayer.Navigation }
   );
 
-  const workingAgentCount = archiveMission?.workingAgentCount ?? 0;
+  const workingAgentCount = missionConfirm?.archivedAt
+    ? 0
+    : (missionConfirm?.workingAgentCount ?? 0);
   // Cap the visible rows to the pane's height budget so the manager scrolls
   // internally instead of overflowing the terminal (falls back to the fixed
   // count when rendered outside a pane). The archive confirm's warning about
@@ -766,59 +887,46 @@ export function MissionsList({
       helpText={
         mode === 'rename'
           ? t('missions.helpRename')
-          : archiveMission
-            ? t('missions.helpArchiveConfirm')
+          : missionConfirm
+            ? t(
+                missionConfirm.archivedAt
+                  ? 'missions.helpRestoreConfirm'
+                  : 'missions.helpArchiveConfirm'
+              )
             : openingStatus
               ? t('missions.helpOpening')
-              : `${t(selectedRow?.kind === 'defaults' ? 'missions.helpDefaults' : canArchive && canRename ? 'missions.helpBrowseArchive' : isRemote && !canRename ? 'missions.helpBrowseRemote' : 'missions.helpBrowse')}${canShowMissionV2 ? `  ${t('missions.switchVersion')}` : ''}`
+              : `${t(selectedRow?.kind === 'defaults' ? 'missions.helpDefaults' : canRestore ? 'missions.helpBrowseRestore' : canArchive && canRename ? 'missions.helpBrowseArchive' : isRemote && !canRename ? 'missions.helpBrowseRemote' : 'missions.helpBrowse')}${canShowMissionV2 ? `  ${t('missions.switchView')}` : ''}`
       }
       helpRight={rangeText}
       showDefaultHelp={false}
     >
       <Box marginBottom={1}>
-        <Text
-          bold={!isMissionV2}
-          color={!isMissionV2 ? COLORS.primary : COLORS.text.muted}
-        >
-          {t('missions.versions.v1')}
-        </Text>
-        {canShowMissionV2 && (
-          <>
-            <Text color={COLORS.text.muted}> | </Text>
-            <Text
-              bold={isMissionV2}
-              color={isMissionV2 ? COLORS.primary : COLORS.text.muted}
-            >
-              {t('missions.versions.v2')}
-            </Text>
-          </>
-        )}
+        {tabs.map((view, index) => {
+          const shown =
+            view === MissionsListTab.Legacy
+              ? !isMissionV2
+              : isMissionV2 && view === tab;
+          return (
+            <Box key={view}>
+              {index > 0 && <Text color={COLORS.text.muted}> | </Text>}
+              <Text
+                bold={shown}
+                color={shown ? COLORS.primary : COLORS.text.muted}
+              >
+                {t(TAB_LABEL_KEYS[view])}
+              </Text>
+            </Box>
+          );
+        })}
       </Box>
 
       {/* Search input */}
       <Box marginBottom={1}>
-        {archiveMission ? (
-          <Box flexDirection="column">
-            <Text bold color={COLORS.highlightDanger} wrap="truncate-end">
-              {t(
-                archiveMission.orchestratorWorking
-                  ? 'missions.archiveStopConfirmPrompt'
-                  : 'missions.archiveConfirmPrompt',
-                {
-                  title:
-                    safeDroidText(archiveMission.title) ||
-                    t('missions.untitled'),
-                }
-              )}
-            </Text>
-            {workingAgentCount > 0 && (
-              <Text color={COLORS.text.muted} wrap="truncate-end">
-                {t('missions.archiveAgentsKeepWorking', {
-                  count: workingAgentCount,
-                })}
-              </Text>
-            )}
-          </Box>
+        {missionConfirm ? (
+          <MissionConfirmPrompt
+            mission={missionConfirm}
+            workingAgentCount={workingAgentCount}
+          />
         ) : mode === 'browse' ? (
           <TextInput
             value={searchQuery}
@@ -849,7 +957,9 @@ export function MissionsList({
               ? isRemote
                 ? COLORS.text.muted
                 : isMissionV2
-                  ? COLORS.success
+                  ? canStartMissionV2
+                    ? COLORS.success
+                    : COLORS.text.muted
                   : isInMission
                     ? COLORS.warning
                     : isInMissionV2
@@ -862,7 +972,12 @@ export function MissionsList({
           {isRemote
             ? t('missions.remoteActionUnavailable', { machine: remoteMachine })
             : isMissionV2
-              ? t('missions.newMissionV2')
+              ? canStartMissionV2
+                ? t('missions.newMissionV2')
+                : missionsV2Availability ===
+                    MissionV2EntryAvailability.Unverified
+                  ? t('missions.missionV2Unverified')
+                  : t('missions.missionV2Restricted')
               : isInMissionV2
                 ? t('missions.missionV2Active')
                 : isInMission
@@ -1000,7 +1115,7 @@ export function MissionsList({
             hasError && !isSelected ? errorDisplay?.color : color;
           const updatedAt =
             row.kind === 'mission-v2'
-              ? mission.updatedAt
+              ? (row.mission.archivedAt ?? row.mission.updatedAt)
               : (mission.updatedAt ?? mission.createdAt);
 
           return (
@@ -1030,10 +1145,18 @@ export function MissionsList({
                     </Text>
                   ) : (
                     <Text bold={isSelected} color={color}>
-                      {missionV2.agentCount === undefined &&
-                      missionV2.status === DroidGroup.Ready
-                        ? STATUS_COUNTING
-                        : getDroidsGroupLabel(missionV2.status)}
+                      {missionV2.archivedAt
+                        ? t(
+                            missionV2.machineId &&
+                              computerPresence.get(missionV2.machineId) ===
+                                false
+                              ? 'missions.status.computerDeleted'
+                              : 'missions.status.archived'
+                          )
+                        : missionV2.agentCount === undefined &&
+                            missionV2.status === DroidGroup.Ready
+                          ? STATUS_COUNTING
+                          : getDroidsGroupLabel(missionV2.status)}
                     </Text>
                   )}
                 </Box>

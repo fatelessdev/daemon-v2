@@ -3,17 +3,21 @@ import {
   TOOL_RESULT_ERROR_PREFIX,
 } from '@factory/common/sessionV2';
 import { EXIT_SPEC_MODE_REJECTED_MESSAGE } from '@factory/droid-sdk-core/protocol/droid';
+import { SYSTEM_REMINDER_MESSAGE_ID_PREFIX } from '@factory/utils/session';
+
+import { HookEventName } from '@/hooks/enums';
 
 /**
  * Constants for error messages used throughout the application
  */
 
 // Spec mode related error messages
-const SPEC_MODE_ERROR_PREFIX = 'Tool cancelled:';
-export const SPEC_MODE_ERROR_MESSAGE =
+const SPEC_MODE_ERROR_MESSAGE =
   'Spec mode is active - file edits and other state mutations are not allowed until the spec is approved';
-export const SPEC_MODE_FULL_ERROR = `${SPEC_MODE_ERROR_PREFIX} ${SPEC_MODE_ERROR_MESSAGE}`;
-export const SPEC_MODE_FULL_ERROR_WITH_PREFIX = `Error: ${SPEC_MODE_FULL_ERROR}`;
+export const SPEC_MODE_FULL_ERROR = `${TOOL_RESULT_CANCELLED_PREFIX} ${SPEC_MODE_ERROR_MESSAGE}`;
+
+/** The answer a call is healed with once its claim to still be running can no longer be true. */
+export const UNANSWERED_TOOL_RESULT = `${TOOL_RESULT_CANCELLED_PREFIX} no result was received for this tool call`;
 
 // Exit spec mode messages
 export const EXIT_SPEC_MODE_REJECTED = EXIT_SPEC_MODE_REJECTED_MESSAGE;
@@ -45,7 +49,24 @@ export const HOOK_INVALID_TOOL_INPUT_REJECTION_PREFIX =
  * JSON object. The UI shows the generic unknown-error text for it instead.
  */
 export const INVALID_TOOL_ARGUMENTS_REJECTION =
-  'Tool call rejected: arguments were not a valid JSON object. Re-send the call with complete, valid JSON arguments.';
+  'Tool call rejected, nothing was run: its arguments were not a valid JSON object. Re-send the call with complete, valid JSON arguments.';
+
+/**
+ * Correction for arguments that stopped mid-value. Short arguments can also
+ * stop early, so the size advice is conditional. Splitting is limited to
+ * appends because a create or whole-field update sent in parts duplicates
+ * records or keeps only the last part.
+ */
+export const INCOMPLETE_TOOL_ARGUMENTS_GUIDANCE =
+  'Long arguments can be cut off in transit, so the same call will fail again. If it was long, shorten its text or move long content to a follow-up call that appends to what this one creates, such as a comment; never split a create or a whole-field update. If it was short, re-send it complete.';
+
+/** Correction for arguments that were complete but not valid JSON. */
+export const MALFORMED_TOOL_ARGUMENTS_GUIDANCE =
+  'Re-send the call as one JSON object, with quotes, backslashes and line breaks inside string values escaped.';
+
+/** Correction for arguments that parsed as JSON but not as an object. */
+export const NON_OBJECT_TOOL_ARGUMENTS_GUIDANCE =
+  'Re-send the call with its arguments as one JSON object of named parameters.';
 
 /**
  * Id prefix of the per-turn context messages AgentLoop assembles ahead of
@@ -56,17 +77,47 @@ export const INVALID_TOOL_ARGUMENTS_REJECTION =
 export const CONTEXT_MESSAGE_ID_PREFIX = 'context-';
 
 /**
- * Id prefix for standalone system reminders authored by the CLI. The prefix
- * survives model-facing visibility filtering, so compaction can distinguish
- * trusted internal context from user-authored reminder-shaped text.
+ * Hook events whose additional context precedes a prompt as its own
+ * transcript row, one row per event; the row ids come from
+ * `hookContextMessageId`.
  */
-export const SYSTEM_REMINDER_MESSAGE_ID_PREFIX =
-  '__internal__system-reminder__';
+export const HOOK_CONTEXT_EVENTS = [
+  HookEventName.SessionStart,
+  HookEventName.UserPromptSubmit,
+] as const;
+
+/**
+ * Id prefix of the reminder holding a compaction's SessionStart context; the
+ * summary id follows it.
+ */
+export const COMPACTION_SESSION_START_MESSAGE_ID_PREFIX = `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}compact-session-start__`;
+
+/**
+ * Id prefix of the compaction or provider-switch summary injected into an
+ * assembled request. Request assembly and transcript budgeting trust a row
+ * under it as the summary boundary, so client ingress refuses the prefix.
+ */
+export const INJECTED_SUMMARY_MESSAGE_ID_PREFIX = 'injected-summary-';
+
+/**
+ * Message ids of the hidden notice that wakes an orchestrator after a machine
+ * removal; the rest of the id keys the removals, so a repeat is deduplicated.
+ */
+export const MACHINE_REMOVAL_WAKE_ID_PREFIX = 'mission-machines-removed:';
+
+/**
+ * Message ids of the reminder that tells an orchestrator machines were added
+ * back over their removals; the rest of the id keys the removals one edit
+ * cancelled, so a repeat is deduplicated.
+ */
+export const MACHINES_ADDED_BACK_NOTICE_ID_PREFIX = `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}mission-machines-added-back:`;
 
 /** Session-routing header attached to every proxied LLM request. */
 export const LLM_PROXY_SESSION_ID_HEADER = 'x-session-id';
 
 export const PROXY_ENV_VAR_NAMES = {
+  AllProxy: 'ALL_PROXY',
+  AllProxyLowercase: 'all_proxy',
   HttpProxy: 'HTTP_PROXY',
   HttpProxyLowercase: 'http_proxy',
   HttpsProxy: 'HTTPS_PROXY',
@@ -81,7 +132,7 @@ export const PROXY_ENV_VAR_NAMES = {
  * The replay CI gate reads this exact source path and declaration via
  * `git show`; keep the constant name and file stable.
  */
-export const REPLAY_PROTOCOL_VERSION = 1;
+export const REPLAY_PROTOCOL_VERSION = 2;
 
 /** Braille spinner frames shared by terminal progress output. */
 export const SPINNER_FRAMES = [
@@ -96,3 +147,7 @@ export const SPINNER_FRAMES = [
   '⠇',
   '⠏',
 ];
+
+/** What a watch call reports when this deployment has no Prem to keep watch lists. */
+export const SESSION_WATCHES_UNAVAILABLE =
+  'Watching sessions is not available on this deployment; tell the user.';

@@ -12,8 +12,18 @@ import {
   segmentDefinesShellFunction,
   segmentHasUnsafeOutputRedirect,
 } from '../shell';
+import {
+  hasCurrentShellSubstitution,
+  namedGrantSegments,
+  segmentAssignsVariables,
+} from '../shell/commandExtraction';
 
-import type { CompiledLegacyPolicy, LegacyCommandLists } from './types';
+import type {
+  CompiledLegacyPolicy,
+  LegacyCommandLists,
+  NamedCommandSegment,
+  ReadonlyLegacyAllowlist,
+} from './types';
 
 type LegacyPatternOverride = (pattern: string, invocation: string) => boolean;
 
@@ -29,50 +39,85 @@ type InvocationOverride = (
 ) => boolean;
 
 /**
- * Load a raw deny/block pattern list into `target` and remove any overlapping
- * commands from the allowlist, so a denied/blocked command can never auto-run.
+ * Legacy allowlist entry coverage for built-in defaults and session approvals.
+ * A segment reached through `sudo` is covered only by an entry that also
+ * reached that command through `sudo`; a `sudo` entry also covers plain use of
+ * the same command.
+ *
+ * Represents legacy entry coverage, not a complete permission decision; callers
+ * authorizing commands must use `CommandPolicyEngine`.
+ */
+export class LegacyAllowlist implements ReadonlyLegacyAllowlist {
+  private readonly names = new Set<string>();
+
+  private readonly sudoNames = new Set<string>();
+
+  constructor(entries: readonly string[] = []) {
+    for (const entry of entries) this.addEntry(entry);
+  }
+
+  addEntry(command: string): void {
+    for (const segment of extractCommandSegments(command)) {
+      if (segment.normalized === null) continue;
+      this.names.add(segment.normalized);
+      if (segment.viaSudo) this.sudoNames.add(segment.normalized);
+    }
+  }
+
+  covers({ normalized, viaSudo }: NamedCommandSegment): boolean {
+    return (viaSudo ? this.sudoNames : this.names).has(normalized);
+  }
+}
+
+/**
+ * Load a raw deny/block pattern list into `target` and record any overlapping
+ * command names in `prunedNames`, so denied or blocked commands are covered
+ * neither plainly nor through `sudo`.
  */
 function loadPatternList(
   rawList: string[],
   target: string[],
-  allowSet: Set<string>
+  prunedNames: Set<string>
 ): void {
   rawList
     .map((cmd) => cmd?.trim())
     .filter((cmd): cmd is string => !!cmd)
     .forEach((cmd) => {
       target.push(cmd);
-
-      extractNormalizedCommands(cmd).forEach((extracted) => {
-        allowSet.delete(extracted);
-      });
+      for (const name of extractNormalizedCommands(cmd)) {
+        prunedNames.add(name);
+      }
     });
 }
 
 export function compileLegacyPolicy(
   lists: LegacyCommandLists
 ): CompiledLegacyPolicy {
-  const allowSet = new Set<string>();
+  const allowlist = new LegacyAllowlist();
   const denyPatterns: string[] = [];
   const blockPatterns: string[] = [];
+  const prunedNames = new Set<string>();
 
   // Process allowlist
   lists.allowlist
     .map((cmd) => cmd?.trim())
     .filter((cmd): cmd is string => !!cmd)
-    .forEach((cmd) => {
-      extractNormalizedCommands(cmd).forEach((extracted) => {
-        allowSet.add(extracted);
-      });
-    });
+    .forEach((cmd) => allowlist.addEntry(cmd));
 
   // Process denylist (always require confirmation) and blocklist (can never
   // run or be approved). Both store their raw patterns for regex matching and
-  // strip any overlapping allowlist entries so they can't auto-run.
-  loadPatternList(lists.denylist, denyPatterns, allowSet);
-  loadPatternList(lists.blocklist, blockPatterns, allowSet);
+  // prune any overlapping allowlist names so they can't auto-run.
+  loadPatternList(lists.denylist, denyPatterns, prunedNames);
+  loadPatternList(lists.blocklist, blockPatterns, prunedNames);
 
-  return { allowSet, denyPatterns, blockPatterns };
+  return {
+    allowlist: {
+      covers: (segment) =>
+        !prunedNames.has(segment.normalized) && allowlist.covers(segment),
+    },
+    denyPatterns,
+    blockPatterns,
+  };
 }
 
 const LITERAL_ASSIGNMENT =
@@ -320,6 +365,11 @@ function getMatchingListedPattern(
   );
   // Shared across patterns; computed on first use.
   let rawCandidates: string[] | undefined;
+  // Only a parser knows which `}` closes a `${ cmd; }`, so the commands inside
+  // one are not listed. A line that holds one is also matched as text, the way
+  // an incomplete extraction is.
+  const holdsUnlistedCode = hasCurrentShellSubstitution(command);
+  let textCandidates: string[] | undefined;
 
   for (const listedPattern of patterns) {
     // Skip empty or whitespace-only patterns
@@ -360,6 +410,14 @@ function getMatchingListedPattern(
       )
     ) {
       return listedPattern.trim();
+    }
+
+    if (holdsUnlistedCode) {
+      const text = buildPatternRegex(tokens, { anchored: false });
+      textCandidates ??= getMatchCandidates(command, true);
+      if (text && textCandidates.some((candidate) => text.test(candidate))) {
+        return listedPattern.trim();
+      }
     }
   }
 
@@ -423,18 +481,23 @@ export function getLegacyDeniedPattern(
 }
 
 /**
- * Matched allowlist anchors, or undefined when the command is not allowed.
- * Every segment that does real work must be allowlisted; neutral filter
- * segments are ignored so a `| head` cannot defeat an allowlisted build command.
+ * Matched allowlist names, or undefined when the command is not covered.
+ * Every non-neutral segment must be covered; plain neutral filter segments are
+ * ignored behind an anchor so `| head` cannot defeat an allowlisted command.
  *
  * The leniency needs a non-neutral segment to anchor it: a command made only
- * of filters (`cat ~/.ssh/id_rsa`) keeps the strict every-segment rule. Once
- * an anchor is present, neutral filter segments are not checked at all, so
- * they may read files the allowlist never mentions.
+ * of filters (`cat ~/.ssh/id_rsa`) keeps the strict every-segment rule. A
+ * neutral filter reached through `sudo` never acts as an anchor, still requires
+ * explicit `sudo` coverage behind an anchor, and contributes its normalized
+ * name to the returned list. Plain neutral filters behind an anchor are not
+ * checked, so they may read files the allowlist never mentions.
+ *
+ * Checks legacy allowlist entry coverage only; callers authorizing commands
+ * must use `CommandPolicyEngine`.
  */
 export function getLegacyAllowedPatterns(
   command: string,
-  allowSet: ReadonlySet<string>,
+  allowlist: ReadonlyLegacyAllowlist,
   neutralFilterCommands: ReadonlySet<string>
 ): string[] | undefined {
   // Substitution bodies execute but are never parsed into segments, so
@@ -445,31 +508,34 @@ export function getLegacyAllowedPatterns(
 
   const segments = extractCommandSegments(command);
 
-  if (segments.some((segment) => segmentDefinesShellFunction(segment.raw))) {
+  const targets = namedGrantSegments(segments);
+  if (
+    !targets ||
+    segments.some((segment) => segmentDefinesShellFunction(segment.raw))
+  ) {
     return undefined;
   }
 
-  const anchorCommands: string[] = [];
-  const allCommands: string[] = [];
-  for (const { raw, normalized } of segments) {
-    if (normalized === null) continue;
-
-    allCommands.push(normalized);
+  const anchors: typeof targets = [];
+  for (const segment of targets) {
+    if (segmentAssignsVariables(segment.raw)) return undefined;
 
     // A filter that writes a file is no longer neutral. Anchor segments are
     // exempt: an allowlisted command redirecting its own output already
     // auto-runs today, and tightening that is a separate decision.
     const isNeutral =
-      neutralFilterCommands.has(normalized) &&
-      !segmentHasUnsafeOutputRedirect(raw);
+      neutralFilterCommands.has(segment.normalized) &&
+      !segmentHasUnsafeOutputRedirect(segment.raw);
 
-    if (!isNeutral) {
-      anchorCommands.push(normalized);
-    }
+    if (!isNeutral) anchors.push(segment);
   }
 
-  const toCheck = anchorCommands.length > 0 ? anchorCommands : allCommands;
-  return toCheck.every((cmd) => allowSet.has(cmd))
-    ? [...new Set(toCheck)]
+  // A filter run through sudo is checked behind an anchor too, and is not one.
+  const toCheck = [
+    ...(anchors.length > 0 ? anchors : targets),
+    ...targets.filter(({ viaSudo }) => viaSudo),
+  ];
+  return toCheck.every((segment) => allowlist.covers(segment))
+    ? [...new Set(toCheck.map(({ normalized }) => normalized))]
     : undefined;
 }

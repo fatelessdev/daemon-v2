@@ -9,7 +9,11 @@ import {
   LOCAL_MACHINE_ID,
   SessionLoadState,
 } from '@factory/droid-sdk-core/protocol/daemon';
-import { DroidWorkingState } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  DroidWorkingState,
+  toTurnState,
+  type DroidDisplayState,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { MessageContentBlockType } from '@factory/droid-sdk-core/protocol/sessionV2';
 import {
   TOOL_LLM_ID_ARCHIVE_AGENT,
@@ -25,6 +29,7 @@ import {
   isToolResultError,
   toolResultText,
 } from '@factory/utils/messages';
+import { getMissionToolReachedSessionId } from '@factory/utils/mission';
 import {
   isSessionPlaceholderTitle,
   rollUpChildWorkingState,
@@ -59,6 +64,7 @@ import type {
   DroidPrompt,
   LiveRemoteSession,
 } from '@/services/droids-view/types';
+import { isLocalOnlyDeployment } from '@/services/mission-v2/mode';
 import type {
   ListedMissionV2Session,
   MissionAgentRosterEntry,
@@ -97,7 +103,9 @@ const SpawnedAgentSchema = z.object({ sessionId: z.string().min(1) });
  * computer, or on the computer of the session that started it, runs in that
  * session's daemon, `spawnerMachineId`. On any other computer it runs in
  * the daemon serving that computer over the relay: on this host's computer,
- * the host's Remote Control daemon, never this TUI's own daemon.
+ * the host's Remote Control daemon, never this TUI's own daemon. Where
+ * nothing beyond this machine is reachable there is no relay, so every
+ * participant runs in `spawnerMachineId`, whatever computer its tag names.
  */
 export function getMissionMachineId(
   computerId: string | null | undefined,
@@ -106,7 +114,13 @@ export function getMissionMachineId(
 ): string {
   const spawnerComputerId =
     spawnerMachineId === LOCAL_MACHINE_ID ? localComputerId : spawnerMachineId;
-  if (!computerId || computerId === spawnerComputerId) return spawnerMachineId;
+  if (
+    !computerId ||
+    computerId === spawnerComputerId ||
+    isLocalOnlyDeployment()
+  ) {
+    return spawnerMachineId;
+  }
   return computerId;
 }
 
@@ -149,6 +163,17 @@ export function pickMissionSessionTitle(
     : preferred;
 }
 
+/** The working state of a session this TUI has loaded; undefined otherwise. */
+function readLoadedWorkingState(
+  ssm: MultiSessionStateManager,
+  sessionId: string
+): DroidDisplayState | undefined {
+  return ssm.getSessionManager(sessionId)?.getLoadState() ===
+    SessionLoadState.Loaded
+    ? ssm.getActivityStore().get(sessionId)?.state
+    : undefined;
+}
+
 /**
  * The working state and prompt of a mission session this TUI has loaded, or
  * null. With `rollUpChildren`, as for an agent, its direct Task children
@@ -161,22 +186,16 @@ function readMissionSessionActivity(
   sessionId: string,
   rollUpChildren: boolean
 ): Pick<MissionLiveSession, 'workingState' | 'prompt'> | null {
-  const manager = ssm.getSessionManager(sessionId);
-  if (manager?.getLoadState() !== SessionLoadState.Loaded) return null;
-  const ownState = manager.getDroidWorkingState();
+  const ownState = readLoadedWorkingState(ssm, sessionId);
+  if (ownState === undefined) return null;
   const ownPrompt = getPendingDroidPrompt(ssm, sessionId);
   const children = rollUpChildren
     ? [...ssm.getSubagentSessionIdsForParent(sessionId).values()].flatMap(
         (childId) => {
-          const child = ssm.getSessionManager(childId);
-          return child?.getLoadState() === SessionLoadState.Loaded
-            ? [
-                {
-                  sessionId: childId,
-                  workingState: child.getDroidWorkingState(),
-                },
-              ]
-            : [];
+          const workingState = readLoadedWorkingState(ssm, childId);
+          return workingState === undefined
+            ? []
+            : [{ sessionId: childId, workingState }];
         }
       )
     : [];
@@ -251,8 +270,9 @@ export function remotePrompt(session: LiveRemoteSession): DroidPrompt | null {
     : null;
 }
 
-function listedWorkingState(entry: MissionAgentRosterEntry): DroidWorkingState {
+function listedWorkingState(entry: MissionAgentRosterEntry): DroidDisplayState {
   if (listedPrompt(entry)) return DroidWorkingState.WaitingForToolConfirmation;
+  if (entry.workingState !== undefined) return entry.workingState;
   return entry.status === null || entry.status === DroidExecutionStatus.Idle
     ? DroidWorkingState.Idle
     : DroidWorkingState.ExecutingTool;
@@ -265,10 +285,46 @@ export function isListedMissionAgentActive(
   return listedWorkingState(entry) !== DroidWorkingState.Idle;
 }
 
+/**
+ * A listed agent is in a turn, or waits on the user. Unlike
+ * {@link isListedMissionAgentActive}, an agent Idle but awaiting background
+ * work reads as idle: its worker's background work count reports that work.
+ */
+export function isListedMissionAgentInTurn(
+  entry: Readonly<MissionAgentRosterEntry>
+): boolean {
+  return toTurnState(listedWorkingState(entry)) !== DroidWorkingState.Idle;
+}
+
+/** What a participant does and asks, as the TUI shows it. */
+interface ShownActivity {
+  workingState: DroidDisplayState;
+  prompt: DroidPrompt | null;
+}
+
+/**
+ * The activity the TUI shows for a participant. An archived agent runs
+ * nothing and waits on no one, whatever its listing, its daemon's last
+ * report or the session this TUI has loaded say: read as work or as a
+ * question, it would mark its lead as needing an answer the user cannot give.
+ */
+function shownActivity(
+  entry: MissionAgentRosterEntry,
+  activity: ShownActivity
+): ShownActivity {
+  return entry.archived
+    ? { workingState: DroidWorkingState.Idle, prompt: null }
+    : activity;
+}
+
 /** The group a listed session reads as before this TUI loads it. */
 function getListedMissionGroup(entry: MissionAgentRosterEntry): DroidGroup {
-  if (listedPrompt(entry)) return DroidGroup.NeedsAttention;
-  return listedWorkingState(entry) === DroidWorkingState.Idle
+  const { workingState, prompt } = shownActivity(entry, {
+    workingState: listedWorkingState(entry),
+    prompt: listedPrompt(entry),
+  });
+  if (prompt) return DroidGroup.NeedsAttention;
+  return workingState === DroidWorkingState.Idle
     ? DroidGroup.Ready
     : DroidGroup.Working;
 }
@@ -316,6 +372,7 @@ function missionDroid(
     | 'prompt'
     | 'preview'
     | 'mission'
+    | 'archived'
   > & {
     cwd: string | null;
     /** The listing's and the live session's, together. */
@@ -421,7 +478,7 @@ function buildMissionAgents({
   previews,
   activityAt,
   machines,
-}: Omit<MissionRosterInput, 'lead'> & {
+}: Omit<MissionRosterInput, 'lead' | 'subagents'> & {
   lead: Pick<MissionRosterInput['lead'], 'sessionId' | 'machineId'>;
 }): MissionParticipant[] {
   const paused = getPausedMachines(machines);
@@ -429,9 +486,15 @@ function buildMissionAgents({
     (left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0)
   );
   return ordered.map((entry, index) => {
+    // An archived agent's daemon report and loaded session read as nothing,
+    // like its listing in `shownActivity`.
     // A daemon's report is fresher than the listing.
-    const reported = remote.get(entry.sessionId);
-    const liveSession = live.get(entry.sessionId);
+    const reported = entry.archived ? undefined : remote.get(entry.sessionId);
+    const liveSession = entry.archived ? undefined : live.get(entry.sessionId);
+    const { workingState, prompt } = shownActivity(entry, {
+      workingState: reported?.workingState ?? listedWorkingState(entry),
+      prompt: reported ? remotePrompt(reported) : listedPrompt(entry),
+    });
     const pullRequestArtifacts = participantPullRequestArtifacts(
       entry.pullRequestArtifacts,
       liveSession
@@ -448,14 +511,15 @@ function buildMissionAgents({
           entry.updatedAt ?? entry.createdAt ?? 0,
           activityAt.get(entry.sessionId) ?? 0
         ),
-        workingState: reported?.workingState ?? listedWorkingState(entry),
-        prompt: reported ? remotePrompt(reported) : listedPrompt(entry),
+        workingState,
+        prompt,
         pullRequestArtifacts,
         preview: previews.get(entry.sessionId) ?? EMPTY_PREVIEW,
         mission: {
           kind: MissionV2SessionKind.Agent,
           missionId: lead.sessionId,
         },
+        ...(entry.archived && { archived: entry.archived }),
       },
       liveSession
     );
@@ -465,7 +529,7 @@ function buildMissionAgents({
       droid: onPausedMachine(
         droid,
         paused,
-        reported ? waitsOnUser(reported) : listedPrompt(entry) !== null
+        reported ? waitsOnUser(reported) : prompt !== null
       ),
       pullRequestArtifacts,
     };
@@ -480,12 +544,51 @@ export function buildMissionAgentDroids(
 }
 
 /**
+ * A session roster's Task subagents, each under the session it pins as its
+ * lead, as subagents rather than agents of a mission.
+ */
+export function listTaskSubagents({ lead, sections }: MissionRoster): Droid[] {
+  const parentSessionId = lead.droid.sessionId;
+  return sections.flatMap(({ nodes }) =>
+    nodes.map(({ droid }) => ({ ...droid, parentSessionId, mission: null }))
+  );
+}
+
+/**
+ * Lists Task subagents under the participant that started them, replacing
+ * only its `children`. The node keeps the group and prompt its activity
+ * gave it, so the rows listed here, the session on screen's alone, never
+ * reclassify the participant. That activity is not free of Task subagents:
+ * `readMissionSessionActivity` still rolls an agent's loaded Task children
+ * into its working state and prompt.
+ */
+function nestSubagents(
+  nodes: readonly DroidNode[],
+  subagents: readonly Droid[],
+  unreachable: ReadonlySet<string>
+): DroidNode[] {
+  if (subagents.length === 0) return [...nodes];
+  // The tree drops the subagents whose parent it doesn't list.
+  const nested = new Map(
+    buildDroidTree(
+      [...nodes.map(({ droid }) => droid), ...subagents],
+      unreachable
+    ).map(({ droid, children }) => [droid.sessionId, children])
+  );
+  return nodes.map((node) => ({
+    ...node,
+    children: nested.get(node.droid.sessionId) ?? node.children,
+  }));
+}
+
+/**
  * The lead and the agents as droid list nodes. Agents are roots grouped by
  * what they need from the user; the Ready group is not capped, since agents
- * are never closed for being idle.
+ * are never closed for being idle. Task subagents nest under the lead or
+ * agent that started them.
  */
 export function buildMissionRoster(input: MissionRosterInput): MissionRoster {
-  const { lead, live, remote, machines } = input;
+  const { lead, live, remote, machines, subagents } = input;
   const unreachable = getUnreachableMachines(machines);
   const paused = getPausedMachines(machines);
   const remoteLead = remote.get(lead.sessionId);
@@ -520,26 +623,32 @@ export function buildMissionRoster(input: MissionRosterInput): MissionRoster {
   const agents = buildMissionAgents(input);
   // The roster applies paused machines itself, so a daemon's last report
   // isn't read as stale.
-  const [leadNode] = buildDroidTree([leadDroid], unreachable);
-  if (!leadNode) throw new MetaError('The mission lead has no roster node');
-  return {
-    lead: leadNode,
-    sections: groupDroidNodes(
-      buildDroidTree(
+  const [leadNode, ...agentNodes] = nestSubagents(
+    [
+      ...buildDroidTree([leadDroid], unreachable),
+      ...buildDroidTree(
         agents.map(({ droid }) => droid),
         unreachable
       ),
-      Number.POSITIVE_INFINITY
-    ),
+    ],
+    subagents,
+    unreachable
+  );
+  if (!leadNode) throw new MetaError('The mission lead has no roster node');
+  return {
+    lead: leadNode,
+    sections: groupDroidNodes(agentNodes, Number.POSITIVE_INFINITY),
     // The lead mostly touches its agents' requests, so a request shows
     // under the oldest agent that acted on it, and under the lead only when
     // none did.
     pullRequestSessions: [
       ...agents.map(({ droid, pullRequestArtifacts }) => ({
+        sessionId: droid.sessionId,
         title: getDroidTitle(droid),
         pullRequestArtifacts,
       })),
       {
+        sessionId: lead.sessionId,
         title: getI18n().t('common:missionRoster.lead'),
         pullRequestArtifacts: leadPullRequestArtifacts,
       },
@@ -577,7 +686,8 @@ export function sameMissionRoster(
 /**
  * The agents, the session on screen included, by group, and the total the
  * roster lists. A mission's total counts its lead too, while a session's
- * counts only its subagents; the groups never count a lead.
+ * counts only its subagents; the groups never count a lead. Unreachable
+ * agents count as idle, and archived ones in no group: they are done.
  */
 export function getMissionRosterCounts(
   roster: MissionRoster,
@@ -589,8 +699,7 @@ export function getMissionRosterCounts(
     total: agents.length + (countsLead ? 1 : 0),
     needsYou: counts[DroidGroup.NeedsAttention],
     working: counts[DroidGroup.Working],
-    ready: counts[DroidGroup.Ready],
-    unavailable: counts[DroidGroup.Unavailable],
+    ready: counts[DroidGroup.Ready] + counts[DroidGroup.Unavailable],
   };
 }
 
@@ -610,8 +719,7 @@ function readReachedAgent(
 ): string | null {
   if (isToolResultError(result)) return null;
   if (use.name !== TOOL_LLM_ID_SPAWN_AGENT) {
-    const { sessionId } = use.input;
-    return typeof sessionId === 'string' && sessionId ? sessionId : null;
+    return getMissionToolReachedSessionId(use.input, result.content) ?? null;
   }
   try {
     const parsed = SpawnedAgentSchema.safeParse(

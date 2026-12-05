@@ -1,11 +1,18 @@
-import { UsageSource } from './enums';
 import { LLMMessageCallType } from '../../llm/enums';
+import {
+  BugAttributionExclusionReason,
+  BugAttributionExclusionSource,
+  UsageSource,
+} from './enums';
 
 /** Keep usage trends readable while retaining remaining usage in Others. */
 export const TOOL_USAGE_TREND_TOP_LIMIT = 7;
 
 /** Bound each user's detail payload while retaining totals over every item. */
 export const TOOL_USAGE_PER_USER_LIMIT = 5;
+
+/** Hard page ceiling for a selected user's named items. */
+export const TOOL_USAGE_USER_ITEMS_MAX_LIMIT = 1000;
 
 /** Display bound for ranked usage breakdowns. */
 export const TOOL_USAGE_BREAKDOWN_LIMIT = 6;
@@ -18,6 +25,33 @@ export const TOOL_USAGE_INACTIVE_DAYS = 30;
 
 export const BUG_ATTRIBUTION_HIGH_CONFIDENCE_THRESHOLD = 0.8;
 export const BUG_ATTRIBUTION_MODERATE_CONFIDENCE_THRESHOLD = 0.65;
+/**
+ * The dashboard's confidence bands, highest first. A confidence falls in the
+ * first band whose floor it reaches, or else in the last, which has none.
+ * Readers add up bands from several stores by label, so every store bands
+ * confidences with this list.
+ */
+export const BUG_ATTRIBUTION_CONFIDENCE_BANDS: readonly {
+  band: string;
+  floor: number | null;
+}[] = [
+  { band: '0.95 - 1.00', floor: 0.95 },
+  {
+    band: `${BUG_ATTRIBUTION_HIGH_CONFIDENCE_THRESHOLD.toFixed(2)} - 0.95`,
+    floor: BUG_ATTRIBUTION_HIGH_CONFIDENCE_THRESHOLD,
+  },
+  {
+    band: `${BUG_ATTRIBUTION_MODERATE_CONFIDENCE_THRESHOLD.toFixed(2)} - ${BUG_ATTRIBUTION_HIGH_CONFIDENCE_THRESHOLD.toFixed(2)}`,
+    floor: BUG_ATTRIBUTION_MODERATE_CONFIDENCE_THRESHOLD,
+  },
+  {
+    band: `0.50 - ${BUG_ATTRIBUTION_MODERATE_CONFIDENCE_THRESHOLD.toFixed(2)}`,
+    floor: 0.5,
+  },
+  { band: '< 0.50', floor: null },
+];
+/** Sources one dashboard row lists; its source count still covers the rest. */
+export const BUG_ATTRIBUTION_SOURCES_LIMIT = 5;
 export const BUG_ATTRIBUTION_METHODS = [
   'revert',
   'explicit_ref',
@@ -29,6 +63,26 @@ export const BUG_ATTRIBUTION_METHODS = [
   'llm',
   'llm_last_resort',
 ] as const;
+/** Most repositories one bug attribution request may filter on. */
+export const BUG_ATTRIBUTION_MAX_REPOS = 50;
+
+export const BUG_ATTRIBUTION_EXCLUSION_SOURCES = {
+  [BugAttributionExclusionReason.Redetection]:
+    BugAttributionExclusionSource.Rule,
+  [BugAttributionExclusionReason.NoFix]: BugAttributionExclusionSource.Rule,
+  [BugAttributionExclusionReason.NonDefect]: BugAttributionExclusionSource.Rule,
+  [BugAttributionExclusionReason.PreRelease]:
+    BugAttributionExclusionSource.Rule,
+  [BugAttributionExclusionReason.FixPrNotAFix]:
+    BugAttributionExclusionSource.Rule,
+  [BugAttributionExclusionReason.LlmNotDefect]:
+    BugAttributionExclusionSource.LlmPick,
+  [BugAttributionExclusionReason.ExternalCause]:
+    BugAttributionExclusionSource.LlmPick,
+} as const satisfies Record<
+  BugAttributionExclusionReason,
+  BugAttributionExclusionSource
+>;
 
 /**
  * Filter value for members the analytics marts carry no `work_role` for.
@@ -79,19 +133,23 @@ export const ANALYTICS_USAGE_SOURCES = [
  */
 export const ROUTER_REASON_UNATTRIBUTED = 'unattributed';
 
-/** Hard cap on `limit` for the session attribution export. */
-export const SESSION_ATTRIBUTION_EXPORT_MAX_LIMIT = 500;
+/** Hard cap on `limit` for the sessions export. */
+export const SESSIONS_EXPORT_MAX_LIMIT = 500;
 /** Page size when `limit` is omitted. */
-export const SESSION_ATTRIBUTION_EXPORT_DEFAULT_LIMIT = 100;
+export const SESSIONS_EXPORT_DEFAULT_LIMIT = 100;
 /** Longest date window a single request may cover, in days. */
-export const SESSION_ATTRIBUTION_EXPORT_MAX_RANGE_DAYS = 366;
+export const SESSIONS_EXPORT_MAX_RANGE_DAYS = 366;
 /** Upper bound on ids accepted in `user_ids` and `session_ids`. */
-export const SESSION_ATTRIBUTION_EXPORT_MAX_IDS = 200;
+export const SESSIONS_EXPORT_MAX_IDS = 200;
 
 /** Hard cap on `limit` for the PR attribution export. */
 export const PRS_EXPORT_MAX_LIMIT = 500;
 /** Page size when `limit` is omitted. */
 export const PRS_EXPORT_DEFAULT_LIMIT = 100;
+/** The `state` set a PR export lists when the caller names none: PRs that finished in the window. */
+export const PRS_EXPORT_DEFAULT_STATE = 'merged,closed';
+/** The `state` set an aggregate (`group_by`) PR request counts when the caller names none: a merged-PR series. */
+export const PRS_EXPORT_GROUPED_DEFAULT_STATE = 'merged';
 /** Longest date window a single request may cover, in days. */
 export const PRS_EXPORT_MAX_RANGE_DAYS = 366;
 /** Upper bound on values accepted in `user_ids`. */
@@ -110,18 +168,16 @@ export const PROJECTS_EXPORT_MAX_LIMIT = 500;
 export const PROJECTS_EXPORT_DEFAULT_LIMIT = 100;
 /** Longest date window a single request may cover, in days. */
 export const PROJECTS_EXPORT_MAX_RANGE_DAYS = 366;
+/** Upper bound on ids accepted in `user_ids`. */
+export const PROJECTS_EXPORT_MAX_IDS = 200;
+/** Upper bound on container URLs accepted in `project`. */
+export const PROJECTS_EXPORT_MAX_URLS = 50;
 /**
  * Most root session ids the mart keeps per container (newest first). The
  * array is the attribution, so this is also the floor of the served
  * `session_count`.
  */
 export const PROJECTS_EXPORT_ROOT_SESSION_IDS_CAP = 500;
-/**
- * How a container's FSC is computed: the sum over the DISTINCT root sessions
- * that linked the container or any work item under it, never the sum of its
- * tickets' FSC. Echoed in `meta.project_cost_rule`.
- */
-export const PROJECTS_EXPORT_COST_RULE = 'distinct_linked_roots';
 
 /** Hard cap on `limit` for the ticket attribution export. */
 export const TICKETS_EXPORT_MAX_LIMIT = 500;

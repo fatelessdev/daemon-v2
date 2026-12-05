@@ -3,10 +3,13 @@ import { RoutedModelVisibilityPolicy } from '@factory/common/settings';
 import { assertNever } from '../errors';
 import {
   FACTORY_ROUTER_CANDIDATE_MODEL_IDS,
+  getFactoryModelCard,
+  getFactoryModelCardOwner,
   getFactoryRouterCandidateSlot,
   getFactoryRouterCandidateSlotHead,
   isCustomModelID,
   parseBuiltInModelID,
+  resolveCustomModelBuiltInId,
 } from '../llm';
 
 import type {
@@ -17,6 +20,7 @@ import type {
 import type {
   FactoryRouterCandidateOverride,
   FactoryRouterRule,
+  GroupOverrides,
 } from '@factory/common/settings';
 import type {
   BuiltInModelID,
@@ -49,6 +53,50 @@ export function resolveRoutedModelVisibility({
     default:
       return assertNever(organization);
   }
+}
+
+/** Narrows a stored or received value to a policy this release knows. */
+export function isRoutedModelVisibilityPolicy(
+  value: unknown
+): value is RoutedModelVisibilityPolicy {
+  return Object.values(RoutedModelVisibilityPolicy).some(
+    (policy) => policy === value
+  );
+}
+
+const ROUTED_MODEL_VISIBILITY_PERMISSIVENESS = {
+  [RoutedModelVisibilityPolicy.OffForEveryone]: 0,
+  [RoutedModelVisibilityPolicy.UsersChoose]: 1,
+  [RoutedModelVisibilityPolicy.OnForEveryone]: 2,
+} satisfies Record<RoutedModelVisibilityPolicy, number>;
+
+/**
+ * The Auto Model visibility policy the caller's directory groups set, which
+ * replaces the organization's for the caller. Across several groups the most
+ * permissive value wins, matching group model access, which grants what any
+ * of the caller's groups grants. `undefined` when none of the caller's
+ * groups sets one, so the organization's policy stands.
+ */
+export function resolveGroupRoutedModelVisibilityPolicy(
+  groupOverrides: GroupOverrides | undefined,
+  directoryGroups: readonly string[] | undefined
+): RoutedModelVisibilityPolicy | undefined {
+  if (!groupOverrides) return undefined;
+  let resolved: RoutedModelVisibilityPolicy | undefined;
+  for (const groupId of directoryGroups ?? []) {
+    const policy = Object.hasOwn(groupOverrides, groupId)
+      ? groupOverrides[groupId]?.routedModelVisibilityPolicy
+      : undefined;
+    if (
+      isRoutedModelVisibilityPolicy(policy) &&
+      (resolved === undefined ||
+        ROUTED_MODEL_VISIBILITY_PERMISSIVENESS[policy] >
+          ROUTED_MODEL_VISIBILITY_PERMISSIVENESS[resolved])
+    ) {
+      resolved = policy;
+    }
+  }
+  return resolved;
 }
 
 export function normalizeFactoryRouterRules(
@@ -122,14 +170,16 @@ function normalizeAutoModelCandidateOverride(
  * only when every generation in it is.
  *
  * Organization custom models (`custom:...` keys) follow the built-in
- * candidates in the organization's order. Like any model outside the pool,
- * one is on only when turned on with a card; `isModelAllowed` judges it by
- * its own id, since a custom model has no slot.
+ * candidates in the organization's order, each mapped once to the built-in
+ * it behaves like. Like any model outside the pool, one is on only when
+ * turned on with a card, its own or that built-in's Factory card;
+ * `isModelAllowed` judges it by its own id, since a custom model has no slot.
  */
 export function resolveAutoModelCandidates({
   poolModelIds,
   organizationCandidates,
   isModelAllowed = () => true,
+  findCustomModel,
 }: ResolveAutoModelCandidatesInput): ResolvedAutoModelCandidate[] {
   const overrides = new Map<BuiltInModelID, FactoryRouterCandidateOverride>();
   const customOverrides = new Map<
@@ -180,16 +230,45 @@ export function resolveAutoModelCandidates({
   }
   for (const [modelId, organizationOverride] of customOverrides) {
     const blockedByPolicy = !isModelAllowed(modelId);
+    const capabilityModelId = resolveCustomModelBuiltInId(
+      findCustomModel(modelId)
+    );
+    const factoryCardModelId =
+      capabilityModelId && getFactoryModelCardOwner(capabilityModelId);
+    const factoryCard =
+      factoryCardModelId && getFactoryModelCard(factoryCardModelId);
     resolved.push({
       modelId,
       inDefaultPool: false,
       enabled:
         !blockedByPolicy &&
         organizationOverride.enabled === true &&
-        organizationOverride.card !== undefined,
+        (organizationOverride.card !== undefined || factoryCard !== undefined),
       ...(blockedByPolicy && { blockedByPolicy }),
       organizationOverride,
+      ...(capabilityModelId !== undefined && { capabilityModelId }),
+      ...(factoryCard !== undefined && { factoryCard, factoryCardModelId }),
     });
   }
   return resolved;
+}
+
+/**
+ * The enabled custom model candidates that run as candidates of their own.
+ * One that `slotEndpointIds` names, because an admitted slot already
+ * dispatches to it as its Served by, is that slot: listing it again would
+ * give the classifier two cards for one endpoint and let a fallback retry the
+ * endpoint that just failed.
+ */
+export function getIndependentCustomCandidates(
+  resolved: readonly ResolvedAutoModelCandidate[],
+  slotEndpointIds: Iterable<string | undefined>
+): ResolvedAutoModelCandidate[] {
+  const servedBySlot = new Set(slotEndpointIds);
+  return resolved.filter(
+    (candidate) =>
+      candidate.enabled &&
+      isCustomModelID(candidate.modelId) &&
+      !servedBySlot.has(candidate.modelId)
+  );
 }

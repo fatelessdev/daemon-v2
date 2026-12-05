@@ -14,6 +14,8 @@ import {
   ReasoningEffort,
   BuiltInModelID,
   ConcreteModelID,
+  FACTORY_ROUTER_MODEL_ID,
+  CustomModelID,
   isCustomModelID,
   RouterID,
   ROUTER_MODEL_IDS,
@@ -32,8 +34,13 @@ import {
   DEFAULT_OPENAI_MODEL_CANDIDATES as _DEFAULT_OPENAI_MODEL_CANDIDATES,
   FACTORY_ROUTER_CANDIDATE_FALLBACKS,
   FACTORY_ROUTER_CANDIDATE_MODEL_IDS,
+  GITHUB_COPILOT_MODEL_ROUTES,
+  OPENROUTER_BYOK_MODEL_IDS,
   SESSION_MODEL_UPGRADE_TARGETS,
+  VERCEL_AI_GATEWAY_MODEL_IDS,
 } from './constants';
+import { MODEL_CARDS } from './model-cards';
+import { resolveCustomModelCapabilityId } from './model-matching';
 import {
   CLI_MODEL_ORDER,
   getAvailableSuccessorModelId,
@@ -41,6 +48,7 @@ import {
   resolveModelId,
   resolvePreferredModels,
 } from './model-registry';
+import { getModelRegistryEntry } from './model-registry-accessor';
 import {
   getActiveModelPromotion,
   getEffectiveTokenMultiplier,
@@ -49,12 +57,16 @@ import {
 import { resolveContextLimitsForRegion } from './provider-regions';
 import {
   getProviderPublicBaseUrl,
+  getProviderRegionalPricing,
   providerUsesRegistryModelIds,
+  resolveCustomEndpointApiProvider,
 } from './provider-registry';
 
 import type {
+  AirgapStartingModelOptions,
   ByokUpstream,
   ClassifierModelCandidate,
+  FirstAllowedModelOptions,
   LegacyModelSelectionResolution,
   LLMModelConfig,
   ModelCapabilities,
@@ -62,7 +74,9 @@ import type {
   ResolvedModelCapabilitiesInput,
   ResolveLegacyModelAutoUpgradeParams,
   ResolveLegacyModelSelectionCoreParams,
+  RouterModelFallbackOptions,
   RoutingConfigKey,
+  ResolvedProviderModelPricing,
   StandaloneModelCapabilitiesInput,
 } from './types';
 import type { FactoryFeatureFlag } from '@factory/common/feature-flags';
@@ -71,11 +85,27 @@ import type { InferenceRegion } from '@factory/common/shared';
 
 export {
   getAvailableSuccessorModelId,
+  getCompiledModelRegistryEntry,
   getLatestModelAliasCandidates,
   getLegacyModelStatus,
   getNewestAvailableGenerationId,
+  isRetiredDatabricksFlashRoute,
   usesWebSearchToolSelectionGuidance,
 } from './model-registry';
+export {
+  applyModelRegistryExtensions,
+  applyClientModelRegistryExtensions,
+  captureModelRegistryAdmissionSnapshot,
+  getModelRegistryExtensions,
+  isRegisteredModelId,
+  parseModelRegistryExtensions,
+  projectModelRegistryExtensions,
+} from './model-registry-extensions';
+export type {
+  ModelRegistryExtensionInstallResult,
+  ModelRegistryAdmissionSnapshot,
+  ParsedModelRegistryExtensions,
+} from './types';
 export {
   getActiveModelPromotion,
   getEffectiveTokenMultiplier,
@@ -85,13 +115,21 @@ export {
   resolveProviderRoutingProviders,
   getProviderFamilyKey,
 } from './provider-routing';
-export { providerSupportsCrossSessionPromptCache } from './provider-registry';
 export {
+  providerSupportsCrossSessionPromptCache,
+  getCrossSessionPromptCacheTtl,
+  getRequestPromptCacheTtl,
+} from './provider-registry';
+export type { PromptCacheTtl } from './provider-registry/types';
+export {
+  CODE_WALKTHROUGH_CHEAP_MODEL_ALIAS,
   CODE_WALKTHROUGH_MODEL_ALIAS,
+  CODE_WALKTHROUGH_MODEL_ALIASES,
+  COMPOSER_CURATED_MODEL_LINES,
+  COMPOSER_PINNED_RECENT_MODEL_ID,
   LATEST_MODEL_TIER_PICKS,
   PULL_REQUEST_WALKTHROUGH_MODEL_PREFERENCE,
   SANDBOX_ENVIRONMENT_REPAIR_MODEL,
-  SOFTWARE_FACTORY_MODEL,
 } from './constants';
 
 // ============ TYPE EXPORTS ============
@@ -99,23 +137,53 @@ export {
 
 export type {
   ApiProviderModelConfig,
-  ByokUpstream,
   ChatCompletionRequestConfig,
   IsFeatureFlagEnabled,
   LatestModelTierPick,
-  LegacyModelSelectionResolution,
   LLMModelConfig,
   ModelCapabilities,
   ModelInputWindow,
-  ModelPromotion,
   ResponsesWebSocketApiProvider,
-  ResolveLegacyModelAutoUpgradeParams,
-  ResolveLegacyModelSelectionCoreParams,
-  RoutingConfigKey,
 } from './types';
 export { hasReasoningEnabled } from './providers/completions';
-export { OPENROUTER_BYOK_MODEL_IDS } from './constants';
+export {
+  GITHUB_COPILOT_INTEGRATION_ID,
+  GITHUB_COPILOT_MODEL_ROUTES,
+  OPENROUTER_BYOK_MODEL_IDS,
+  VERCEL_AI_GATEWAY_MAX_OUTPUT_TOKENS,
+  VERCEL_AI_GATEWAY_MODEL_IDS,
+  SVG_AUTHOR_FALLBACK_MODEL,
+  AGENT_PROFILE_DEFAULT_MODEL,
+  ANTHROPIC_LATEST_PREMIUM_MODEL,
+} from './constants';
 export { getProviderPublicBaseUrl } from './provider-registry';
+export { PromptCacheRetention } from './enums';
+export { withEndpointMediaLimits } from './model-cards';
+
+/**
+ * Current FSC list prices for an exact served model/provider. No alias, variant,
+ * or cross-provider fallback: those can have different prices. Historical
+ * callers must retain the resolved snapshot rather than re-reading this.
+ */
+export function getModelProviderPricing(
+  modelId: ModelID,
+  apiProvider: ApiProvider
+): ResolvedProviderModelPricing | undefined {
+  const model = MODEL_REGISTRY[modelId];
+  const pricing = model?.apiProviderConfig?.[apiProvider]?.pricing;
+  if (!pricing || !model.apiProviders.includes(apiProvider)) {
+    return undefined;
+  }
+  const defaults = getProviderRegionalPricing(apiProvider);
+  return structuredClone({
+    ...pricing,
+    regionalMultipliers: {
+      ...defaults?.multipliers,
+      ...pricing.regionalMultipliers,
+    },
+    regionalPricingSource: defaults?.source,
+  });
+}
 
 // ============ MODEL UTILITIES (from model-utils.ts) ============
 
@@ -123,7 +191,7 @@ export { getProviderPublicBaseUrl } from './provider-registry';
  * Get a model config by ID. Supports model aliases for backwards compatibility.
  */
 export function getModel(modelId: ModelID | string): LLMModelConfig {
-  const exactModel = MODEL_REGISTRY[modelId as ModelID];
+  const exactModel = getModelRegistryEntry(modelId);
   if (exactModel) {
     return exactModel;
   }
@@ -296,7 +364,12 @@ export function resolveDisclosableModelId(
 ): ModelID | undefined {
   const config = modelId ? MODEL_REGISTRY[modelId as ModelID] : undefined;
 
-  if (!config || config.unreleased || config.kind === ModelKind.Router) {
+  if (
+    !config ||
+    config.unreleased ||
+    config.managedInferenceOnly ||
+    config.kind === ModelKind.Router
+  ) {
     return undefined;
   }
 
@@ -326,6 +399,7 @@ export function resolveApiProviderModelId(
 
   const explicit = config.apiProviderConfig?.[apiProvider]?.modelId;
   if (explicit !== undefined) return explicit;
+  if (config.managedInferenceOnly) return undefined;
   if (!providerUsesRegistryModelIds(apiProvider)) return undefined;
 
   return config.baseVariant
@@ -380,7 +454,12 @@ export function resolveByokUpstream(
   wireProvider: ModelProvider
 ): ByokUpstream | undefined {
   const config = MODEL_REGISTRY[modelId];
-  if (!config || config.kind === ModelKind.Router) return undefined;
+  if (
+    !config ||
+    config.managedInferenceOnly ||
+    config.kind === ModelKind.Router
+  )
+    return undefined;
   for (const apiProvider of config.apiProviders) {
     if (!isServedOnPublicEndpoint(modelId, apiProvider)) continue;
     const baseUrl = getProviderPublicBaseUrl(apiProvider, wireProvider);
@@ -443,10 +522,6 @@ export function getModelConfig(modelId: ModelID | string): TuiModelConfig {
   };
 }
 
-function isRegisteredModelId(modelId: string): modelId is ModelID {
-  return Object.hasOwn(MODEL_REGISTRY, modelId);
-}
-
 /**
  * Resolve endpoint media support without inheriting a matched built-in's
  * capabilities for a customer-owned endpoint. Callers with an already
@@ -456,10 +531,9 @@ export function resolveModelCapabilities(
   options: ResolvedModelCapabilitiesInput | StandaloneModelCapabilitiesInput
 ): ModelCapabilities {
   if ('modelId' in options) {
-    const config =
-      options.modelId && isRegisteredModelId(options.modelId)
-        ? MODEL_REGISTRY[options.modelId]
-        : undefined;
+    const config = options.modelId
+      ? getModelRegistryEntry(options.modelId)
+      : undefined;
     if (!config && options.modelId) {
       logWarn('[LLM] Unknown model, defaulting to no media support');
     }
@@ -473,6 +547,16 @@ export function resolveModelCapabilities(
     };
   }
 
+  // Without a configured limit, a customer endpoint stays under its
+  // provider's per-model output quota (e.g. Databricks GLM).
+  const endpointProvider =
+    options.customModel?.maxOutputTokens === undefined
+      ? resolveCustomEndpointApiProvider(options.customModel?.baseUrl)
+      : undefined;
+  const endpointCap =
+    endpointProvider &&
+    options.config?.apiProviderConfig?.[endpointProvider]
+      ?.customEndpointMaxOutputTokens;
   return {
     supportsImages: options.customModel
       ? options.customModel.noImageSupport === false
@@ -482,12 +566,19 @@ export function resolveModelCapabilities(
       const limits = [
         options.customModel?.maxOutputTokens,
         options.config?.contextLimits(effort).maxOutputTokens,
+        endpointCap,
       ].filter((limit): limit is number => limit !== undefined);
       return limits.length > 0 ? Math.min(...limits) : undefined;
     },
-    defaultMaxOutputTokens: (effort) =>
-      options.customModel?.maxOutputTokens ??
-      options.config?.contextLimits(effort).maxOutputTokens,
+    defaultMaxOutputTokens: (effort) => {
+      const recognized = options.config?.contextLimits(effort).maxOutputTokens;
+      return (
+        options.customModel?.maxOutputTokens ??
+        (recognized !== undefined && endpointCap
+          ? Math.min(recognized, endpointCap)
+          : recognized)
+      );
+    },
   };
 }
 
@@ -558,15 +649,14 @@ export function resolveLegacyModelAutoUpgrade({
   return getAvailableSuccessorModelId(modelId, isReplacementSelectable);
 }
 
-const CLI_MODEL_DISPLAY_NAMES = new Set(
-  CLI_MODEL_ORDER.flatMap((modelId) => {
-    const config = getModelConfig(modelId);
-    return [config.displayName, config.shortDisplayName];
-  })
-);
-
 export function isCliModelDisplayName(displayName: string): boolean {
-  return CLI_MODEL_DISPLAY_NAMES.has(displayName);
+  return CLI_MODEL_ORDER.some((modelId) => {
+    const config = getModelConfig(modelId);
+    return (
+      config.displayName === displayName ||
+      config.shortDisplayName === displayName
+    );
+  });
 }
 
 export function getAllModels(): LLMModelConfig[] {
@@ -604,15 +694,17 @@ export function getPromoLabel(modelId: ModelID): string | undefined {
 // Re-export constants
 export {
   ANTHROPIC_DIAGNOSTIC_MODEL,
-  ANTHROPIC_EFFORT_BETA_FLAG,
   ANTHROPIC_MAX_INPUT_TOKENS_WITHOUT_LONG_CONTEXT,
   DEFAULT_ANTHROPIC_MODEL,
   DEFAULT_ANTHROPIC_MODEL_CANDIDATES,
   DEFAULT_CORE_MODEL,
   DEFAULT_DROID_GENERATOR_MODEL,
+  DEFAULT_OPENAI_MODEL,
   DROID_CORE_CONTEXT_LIMIT_COMPACTION_MODEL,
   FACTORY_ROUTER_CANDIDATE_MODEL_IDS,
   FACTORY_ROUTER_CLASSIFIER_MODEL_PREFERENCE,
+  FUSION_PRESET,
+  FUSION_PRESET_MODEL_IDS,
   LOCAL_SIGNALS_CLASSIFIER_MODEL_PREFERENCE,
   SIGNALS_ASYNC_CLASSIFIER_MODEL_PREFERENCE,
   MAX_CUSTOM_MODEL_ID_LENGTH,
@@ -622,6 +714,7 @@ export {
   MISSION_ORCHESTRATOR_MODEL,
   MISSION_ORCHESTRATOR_REASONING_EFFORT,
   MISSION_ORCHESTRATOR_RECOMMENDED_MODELS,
+  REASONING_EFFORT_LABELS,
   SESSION_TITLE_MODEL_PREFERENCE,
   UNDER_THE_HOOD_MODEL_IDS,
 } from './constants';
@@ -749,6 +842,7 @@ export {
   findClosestModelId,
   findClosestProxyModelId,
   isOpenAIModelString,
+  resolveByokModelProfile,
   resolveCustomModelCapabilityId,
   resolveFileEditToolProfile,
 } from './model-matching';
@@ -757,6 +851,7 @@ export {
 export {
   getExplicitOptInRequiredModelIds,
   isLatestModelAlias,
+  listModelIdAliases,
   resolveLatestModelAlias,
   resolveModelId,
 } from './model-registry';
@@ -767,13 +862,71 @@ export {
  * External consumers should use @factory/utils/models helpers
  * (filterModelsByFlags, etc.)
  */
-// eslint-disable-next-line factory/constants-file-organization -- Re-exporting from registry
-export const CLI_MODELS: ModelID[] = [...CLI_MODEL_ORDER];
+export { CLI_MODEL_ORDER as CLI_MODELS } from './model-registry';
 
-// Memoize once at module load — CLI_MODEL_ORDER is static.
-const CLI_MODEL_DISPLAY_INDEX: ReadonlyMap<string, number> = new Map(
-  CLI_MODEL_ORDER.map((id, i) => [id as string, i])
-);
+/**
+ * Pick the CLI's policy fallback: org default, Factory default, the other
+ * default candidates, other concrete built-ins, configured custom models, then
+ * a router (Auto) only when nothing else is allowed. Hosts supply their
+ * current admission check.
+ */
+export function resolveFirstAllowedModel({
+  orgDefaultModelId,
+  factoryDefaultModelId,
+  customModels,
+  isAllowed,
+}: FirstAllowedModelOptions): string | undefined {
+  if (orgDefaultModelId && isAllowed(orgDefaultModelId)) {
+    return orgDefaultModelId;
+  }
+  if (isAllowed(factoryDefaultModelId)) return factoryDefaultModelId;
+  return (
+    _DEFAULT_FACTORY_MODEL_CANDIDATES.find(isAllowed) ??
+    CLI_MODEL_ORDER.find((id) => !isRouterModel(id) && isAllowed(id)) ??
+    customModels.find((model) => isAllowed(model.id))?.id ??
+    CLI_MODEL_ORDER.find(isAllowed)
+  );
+}
+
+/**
+ * The model a router id runs on: the router while it is selectable, `auto`
+ * when only the fast tier is unavailable, else the host's concrete fallback.
+ * Non-router ids pass through.
+ */
+export function resolveRouterModelFallback(
+  modelId: string,
+  { isRouterSelectable, resolveConcreteFallback }: RouterModelFallbackOptions
+): string {
+  if (!isRouterModel(modelId)) return modelId;
+  if (isRouterSelectable(modelId)) return modelId;
+  if (
+    modelId !== FACTORY_ROUTER_MODEL_ID &&
+    isRouterSelectable(FACTORY_ROUTER_MODEL_ID)
+  ) {
+    return FACTORY_ROUTER_MODEL_ID;
+  }
+  return resolveConcreteFallback();
+}
+
+/**
+ * Airgap sessions run only custom models, directly or through a router. A
+ * configured custom or router model is kept (undefined); anything else
+ * would be refused, so a new session starts on the first allowed custom
+ * model instead.
+ */
+export function resolveAirgapStartingModel({
+  configuredModelId,
+  customModels,
+  isAllowed,
+}: AirgapStartingModelOptions): string | undefined {
+  if (
+    configuredModelId !== undefined &&
+    (isCustomModelID(configuredModelId) || isRouterModel(configuredModelId))
+  ) {
+    return undefined;
+  }
+  return customModels.find((model) => isAllowed(model.id))?.id;
+}
 
 /**
  * Display index of a model in the canonical CLI_MODEL_ORDER (newest-first per
@@ -782,8 +935,8 @@ const CLI_MODEL_DISPLAY_INDEX: ReadonlyMap<string, number> = new Map(
  * that want the same ordering as the CLI model selector.
  */
 export function getCliModelDisplayIndex(modelId: ModelID | string): number {
-  const index = CLI_MODEL_DISPLAY_INDEX.get(modelId);
-  return index ?? Number.POSITIVE_INFINITY;
+  const index = CLI_MODEL_ORDER.findIndex((id) => id === modelId);
+  return index < 0 ? Number.POSITIVE_INFINITY : index;
 }
 
 /**
@@ -797,28 +950,19 @@ export function getModelsForApiProvider(apiProvider: ApiProvider): ModelID[] {
 }
 
 /**
- * Cached model routing config keys computed once at module load.
- * Since MODEL_REGISTRY is static, we can compute this once instead of per-request.
- */
-const MODEL_ROUTING_CONFIG_KEYS = (() => {
-  const keys = new Map<ModelID, RoutingConfigKey>();
-  for (const model of Object.values(MODEL_REGISTRY)) {
-    if (!model.routingConfig) {
-      continue;
-    }
-    keys.set(model.id, model.routingConfig);
-  }
-  return keys;
-})();
-
-/**
  * Get model-specific routing config keys from the registry, mapping each model
  * that pins its providers to its Statsig dynamic config key. The server
  * resolves the key and falls back through the provider-family config before
  * the model's own apiProviders when the config is empty.
  */
 export function getModelRoutingConfigKeys(): Map<ModelID, RoutingConfigKey> {
-  return MODEL_ROUTING_CONFIG_KEYS;
+  const keys = new Map<ModelID, RoutingConfigKey>();
+  for (const model of Object.values(MODEL_REGISTRY)) {
+    // This legacy map feeds a shared response, not a caller-authorized catalog.
+    if (!model.managedInferenceOnly && model.routingConfig)
+      keys.set(model.id, model.routingConfig);
+  }
+  return keys;
 }
 
 // Re-export Gemini-specific utilities
@@ -865,10 +1009,11 @@ export {
 
 // Re-export the registry/proxy routing preflight used to validate QA matrices
 export { checkCases, collectProviderModels } from './provider-models';
-export type { CaseCheck, ProviderModels } from './types';
 
-// Re-export the shared LLM-proxy upstream header filters
+// Re-export the shared LLM-proxy header filters and decoders
 export {
+  getUsageTurnAttributionHeaderValues,
+  getUsageClientAttributionFromHeaders,
   parseStreamDeadlineHeader,
   prepareAnthropicUpstreamHeaders,
   prepareOpenAICompatibleUpstreamHeaders,
@@ -879,6 +1024,7 @@ export {
 // Re-export Vertex AI location brand and region resolution
 export { resolveVertexHost, resolveVertexLocation } from './vertex';
 export type { VertexLocation, ProviderFamilyKey } from './types';
+export type { FusionModelSelection, FusionPreset } from './types';
 
 // ============ GENERAL UTILITIES ============
 
@@ -1062,22 +1208,33 @@ function willModelSwitchLoseImageSupport({
 function willModelSwitchRequireCompaction({
   currentModelId,
   newModelId,
+  getCustomModelProvider,
 }: {
   currentModelId: ConcreteModelID;
   newModelId: ConcreteModelID;
+  getCustomModelProvider?: (modelId: CustomModelID) => ModelProvider;
 }): boolean {
-  return getModelProvider(currentModelId) !== getModelProvider(newModelId);
+  if (getModelProvider(currentModelId) !== getModelProvider(newModelId)) {
+    return true;
+  }
+  if (getCustomModelProvider === undefined) return false;
+  const wireProvider = (modelId: ConcreteModelID) =>
+    isCustomModelID(modelId)
+      ? getCustomModelProvider(modelId)
+      : getModelProvider(modelId);
+  return wireProvider(currentModelId) !== wireProvider(newModelId);
 }
 
 // ============ FAST MODE UTILITIES ============
 
-const FAST_VARIANT_BY_BASE = new Map<ModelID, ModelID>(
-  Object.values(MODEL_REGISTRY)
-    .filter((model): model is LLMModelConfig & { baseVariant: ModelID } =>
-      Boolean(model.baseVariant)
-    )
-    .map((model) => [model.baseVariant, model.id] as const)
-);
+const FAST_VARIANT_BY_BASE = new Map<ModelID, ModelID>();
+for (const model of Object.values(MODEL_REGISTRY)) {
+  // The first registered variant is the /fast default. Additional tiers,
+  // including explicitly selected Ultrafast models, must not replace it.
+  if (model.baseVariant && !FAST_VARIANT_BY_BASE.has(model.baseVariant)) {
+    FAST_VARIANT_BY_BASE.set(model.baseVariant, model.id);
+  }
+}
 
 export function getFastVariant(modelId: string): string | undefined {
   const resolvedId = resolveModelId(modelId);
@@ -1087,6 +1244,70 @@ export function getFastVariant(modelId: string): string | undefined {
 export function getBaseVariant(modelId: string): string | undefined {
   const resolvedId = resolveModelId(modelId);
   return resolvedId ? MODEL_REGISTRY[resolvedId]?.baseVariant : undefined;
+}
+
+/**
+ * The standard service-tier model a fast or flex variant belongs to, or the
+ * model itself. A caller that cannot request a service tier, such as the
+ * Images API running an SVG author, runs and bills the standard model.
+ */
+export function getStandardTierModelId(modelId: ModelID): ModelID {
+  const { baseVariant, inheritsPolicyFrom } = MODEL_REGISTRY[modelId];
+  return baseVariant ?? inheritsPolicyFrom ?? modelId;
+}
+
+let modelIdsByProviderModelName: ReadonlyMap<string, ModelID[]> | undefined;
+
+/**
+ * Every name an API provider or connected account (OpenRouter, Vercel AI
+ * Gateway, GitHub Copilot) addresses a registry model by, lowercased, with the
+ * models it names. Built on first use; the registry does not change at runtime.
+ */
+function getModelIdsByProviderModelName(): ReadonlyMap<string, ModelID[]> {
+  if (modelIdsByProviderModelName) return modelIdsByProviderModelName;
+  const index = new Map<string, ModelID[]>();
+  const add = (name: string | undefined, modelId: ModelID) => {
+    if (name === undefined) return;
+    const key = name.toLowerCase();
+    const models = index.get(key);
+    if (!models) index.set(key, [modelId]);
+    else if (!models.includes(modelId)) models.push(modelId);
+  };
+  for (const { id } of Object.values(MODEL_REGISTRY)) {
+    for (const apiProvider of Object.values(ApiProvider)) {
+      add(resolveApiProviderModelId(id, apiProvider), id);
+    }
+    add(OPENROUTER_BYOK_MODEL_IDS[id], id);
+    add(VERCEL_AI_GATEWAY_MODEL_IDS[id], id);
+    add(GITHUB_COPILOT_MODEL_ROUTES[id]?.upstreamModelId, id);
+  }
+  modelIdsByProviderModelName = index;
+  return index;
+}
+
+/**
+ * The registry model an API provider or connected account serves under
+ * `name`, whichever provider that is, compared case-insensitively. Fast and
+ * flex variants share their standard model's name, and retired models can be
+ * redirected onto a successor's, so those resolve to the live standard model.
+ * Undefined when no provider uses the name, or when it names more than one
+ * model.
+ */
+export function resolveModelIdForProviderModelName(
+  name: string
+): ModelID | undefined {
+  const named =
+    getModelIdsByProviderModelName().get(name.trim().toLowerCase()) ?? [];
+  const live = named.filter(
+    (modelId) => MODEL_REGISTRY[modelId].deprecation === undefined
+  );
+  const standards = (live.length > 0 ? live : named).map(
+    getStandardTierModelId
+  );
+  const [standard] = standards;
+  return standards.every((modelId) => modelId === standard)
+    ? standard
+    : undefined;
 }
 
 /**
@@ -1155,13 +1376,70 @@ export function parseBuiltInModelID(raw: unknown): BuiltInModelID | undefined {
 }
 
 /**
+ * The built-in an already-found custom model behaves like (see
+ * {@link resolveCustomModelCapabilityId}), or `undefined` when it has none.
+ */
+export function resolveCustomModelBuiltInId(
+  customModel: Pick<CustomModel, 'model' | 'baseModelId'> | null | undefined
+): BuiltInModelID | undefined {
+  return parseBuiltInModelID(
+    customModel && resolveCustomModelCapabilityId(customModel)
+  );
+}
+
+/**
+ * The model whose card a model uses: its own, else its slot's main model, so
+ * a slot fallback without a card inherits the card of the model it stands in
+ * for.
+ */
+function getModelCardOwner(modelId: ModelID): BuiltInModelID | undefined {
+  const builtInModelId = parseBuiltInModelID(modelId);
+  if (builtInModelId === undefined) return undefined;
+  if (MODEL_CARDS[builtInModelId] !== undefined) return builtInModelId;
+  const slotHead = getFactoryRouterCandidateSlotHead(builtInModelId);
+  return MODEL_CARDS[slotHead] !== undefined ? slotHead : undefined;
+}
+
+/**
+ * The built-in whose Factory card {@link getFactoryModelCard} returns for a
+ * model, which is not the model itself when it borrows a card.
+ */
+export function getFactoryModelCardOwner(
+  modelId: BuiltInModelID
+): BuiltInModelID | undefined {
+  const { baseVariant } = getLLMConfig({ modelId });
+  return (
+    getModelCardOwner(modelId) ??
+    (baseVariant !== undefined ? getModelCardOwner(baseVariant) : undefined)
+  );
+}
+
+/**
+ * Factory's capability card for a model. Fast variants share their base
+ * model's card: capabilities are identical, only speed and cost differ.
+ */
+export function getFactoryModelCard(
+  modelId: BuiltInModelID
+): string | undefined {
+  const owner = getFactoryModelCardOwner(modelId);
+  return owner === undefined ? undefined : MODEL_CARDS[owner];
+}
+
+/**
  * Switch-effect prediction for two raw (possibly router/unknown) selections.
  * A side that can't narrow to a concrete id forces compaction (its provider
  * can't be compared statically) and makes no image-loss claim.
+ *
+ * A custom model counts as chat completions, so a switch between it and a
+ * built-in Anthropic or OpenAI model always compacts. Only the caller's
+ * settings know the API a custom model is configured with:
+ * `getCustomModelProvider` returns it, and a switch whose sides then speak
+ * different APIs compacts too.
  */
 export function predictSelectionSwitchEffects(
   currentModelId: string,
-  newModelId: string
+  newModelId: string,
+  getCustomModelProvider?: (modelId: CustomModelID) => ModelProvider
 ): { requiresCompaction: boolean; losingImageSupport: boolean } {
   const current = parseConcreteModelID(currentModelId);
   const next = parseConcreteModelID(newModelId);
@@ -1172,6 +1450,7 @@ export function predictSelectionSwitchEffects(
     requiresCompaction: willModelSwitchRequireCompaction({
       currentModelId: current,
       newModelId: next,
+      getCustomModelProvider,
     }),
     losingImageSupport: willModelSwitchLoseImageSupport({
       currentModelId: current,
@@ -1196,6 +1475,10 @@ export function selectClassifierModel<T extends ClassifierModelCandidate>(
 
 /** Provider for a raw selection; unknown/router falls back to generic chat. */
 export function resolveProviderForSelection(modelId: string): ModelProvider {
+  const managedModel = getModelRegistryEntry(modelId);
+  if (managedModel?.managedInferenceOnly) {
+    return managedModel.apiModelProvider ?? managedModel.provider;
+  }
   const concrete = parseConcreteModelID(modelId);
   return concrete !== undefined
     ? getModelProvider(concrete)

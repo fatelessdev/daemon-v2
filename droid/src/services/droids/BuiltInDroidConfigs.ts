@@ -1,7 +1,14 @@
 import { ComplexityTier } from '@factory/droid-core/tools/enums';
 import { DroidLocation } from '@factory/droid-sdk-core/protocol/settings';
 
+import { isDroidAvailableInSession } from '@/services/mission/sessionTags';
+import {
+  SCRUTINY_FEATURE_REVIEWER_PROMPT,
+  USER_TESTING_FLOW_VALIDATOR_PROMPT,
+} from '@/skills/builtin/constants';
+
 import type { CustomDroid, DroidToolConfig } from '@factory/common/settings';
+import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 // eslint-disable-next-line factory/types-file-organization
 export interface BuiltInDroidConfig {
@@ -9,7 +16,11 @@ export interface BuiltInDroidConfig {
   description: string;
   systemPrompt: string;
   tools: DroidToolConfig | undefined;
-  defaultComplexity: ComplexityTier;
+  /**
+   * Undefined means the droid inherits the parent's model and reasoning, like
+   * a `model: inherit` custom droid, and ignores a caller-supplied tier.
+   */
+  defaultComplexity: ComplexityTier | undefined;
 }
 
 const WORKER_SYSTEM_PROMPT =
@@ -34,26 +45,47 @@ const ALL_BUILT_IN_DROID_CONFIGS: BuiltInDroidConfig[] = [
     tools: 'read-only',
     defaultComplexity: ComplexityTier.Light,
   },
+  {
+    name: 'scrutiny-feature-reviewer',
+    description:
+      'Code review for a single feature during mission validation. Used only within missions.',
+    systemPrompt: SCRUTINY_FEATURE_REVIEWER_PROMPT,
+    tools: undefined,
+    defaultComplexity: undefined,
+  },
+  {
+    name: 'user-testing-flow-validator',
+    description:
+      'Test validation contract assertions through designated contract surfaces during mission validation. Used only within missions.',
+    systemPrompt: USER_TESTING_FLOW_VALIDATOR_PROMPT,
+    tools: undefined,
+    defaultComplexity: undefined,
+  },
 ];
 
 /**
- * On-disk custom droids take precedence over same-named built-ins (mirroring
- * runtime resolution in TaskCliExecutor), so callers can pass the custom droid
- * names via excludeNames to hide shadowed built-ins.
+ * Built-ins available to a session with the given tags (mission-validation
+ * droids surface only in missions v1 worker sessions). On-disk custom droids
+ * take precedence over same-named built-ins (mirroring runtime resolution in
+ * TaskCliExecutor), so callers can pass the custom droid names via
+ * excludeNames to hide shadowed built-ins.
  */
 export function getBuiltInDroidConfigs(
+  sessionTags: SessionTag[] | undefined,
   excludeNames?: ReadonlySet<string>
 ): BuiltInDroidConfig[] {
-  if (!excludeNames || excludeNames.size === 0) {
-    return ALL_BUILT_IN_DROID_CONFIGS;
-  }
-  return ALL_BUILT_IN_DROID_CONFIGS.filter((d) => !excludeNames.has(d.name));
+  return ALL_BUILT_IN_DROID_CONFIGS.filter(
+    (d) =>
+      isDroidAvailableInSession(d.name, sessionTags) &&
+      !excludeNames?.has(d.name)
+  );
 }
 
 export function getBuiltInDroidConfig(
-  name: string
+  name: string,
+  sessionTags: SessionTag[] | undefined
 ): BuiltInDroidConfig | undefined {
-  return getBuiltInDroidConfigs().find((d) => d.name === name);
+  return getBuiltInDroidConfigs(sessionTags).find((d) => d.name === name);
 }
 
 export function builtInDroidConfigToCustomDroid(
@@ -75,9 +107,10 @@ export function builtInDroidConfigToCustomDroid(
 }
 
 export function buildBuiltInDroidsDescriptionSection(
+  sessionTags: SessionTag[] | undefined,
   excludeNames?: ReadonlySet<string>
 ): string {
-  const configs = getBuiltInDroidConfigs(excludeNames);
+  const configs = getBuiltInDroidConfigs(sessionTags, excludeNames);
   if (configs.length === 0) {
     return '';
   }
@@ -85,9 +118,10 @@ export function buildBuiltInDroidsDescriptionSection(
   const lines: string[] = ['', '', 'Built-in subagent types:'];
 
   for (const droid of configs) {
-    lines.push(
-      `- ${droid.name}: ${droid.description} (default complexity: ${droid.defaultComplexity})`
-    );
+    const complexity = droid.defaultComplexity
+      ? ` (default complexity: ${droid.defaultComplexity})`
+      : '';
+    lines.push(`- ${droid.name}: ${droid.description}${complexity}`);
   }
 
   return lines.join('\n');

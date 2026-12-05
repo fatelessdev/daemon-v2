@@ -4,6 +4,19 @@
 
 import { truncateForDisplay } from '@/utils/truncateForDisplay';
 
+/** Whether a transcript row's content is a stored bash result. */
+export function isBashResult(content: string): boolean {
+  // Checked for every row on every derivation; prose would only fail the
+  // parse by throwing.
+  if (!content.trimStart().startsWith('{')) return false;
+  try {
+    const parsed = JSON.parse(content);
+    return parsed.type === 'bash_result';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Prepare bash result for storage, with optional truncation
  */

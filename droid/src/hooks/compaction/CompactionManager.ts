@@ -1,7 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { imageSize } from 'image-size';
 
-import { findLastAnthropicSignedMessageIndex } from '@factory/droid-core/llms/client/message-preparation';
+import { findLastPreservedThinkingMessageIndex } from '@factory/droid-core/llms/client/message-preparation';
+import { isOpaqueBadRequestError } from '@factory/droid-core/llms/errors';
 import { parseTodos } from '@factory/droid-core/tools/definitions/todo';
 import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 import {
@@ -9,10 +10,12 @@ import {
   DocumentBlock,
   FactoryDroidMessage,
   ImageBlock,
+  isVisibleProgressUpdate,
   MessageContentBlockType,
   MessageRole,
   TextBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 import { logInfo, logException } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import {
@@ -25,6 +28,7 @@ import {
 import { shouldBeVisibleToLLM, toolResultText } from '@factory/utils/messages';
 import { findCustomModel } from '@factory/utils/models';
 
+import { INJECTED_SUMMARY_MESSAGE_ID_PREFIX } from '@/constants/constants';
 import {
   estimateDocumentTextTokens,
   estimateDocumentTokens,
@@ -44,15 +48,28 @@ import type {
   SummaryAnchorRef,
 } from '@/hooks/compaction/types';
 import { HookEventName } from '@/hooks/enums';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import type { PreCompactInput } from '@/hooks/types';
+import { getEffectiveToolExecutionMode } from '@/repl/settings';
+import {
+  isSyntheticMessage,
+  projectScriptRunsAsDirectToolCalls,
+} from '@/repl/toolExecutionMode';
+import {
+  getAgentScopedService,
+  getAgentWorkingDirectory,
+} from '@/runtime/agent/AgentRuntimeScope';
+import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { findLatestCorrelatedSuccessfulToolPair } from '@/services/deferredTools/reconstructLoadedTools';
 import {
   convertAutonomyModeToPermissionMode,
   executeHooksWithDisplay,
 } from '@/services/hook-utils';
+import { findRequestAnchor } from '@/services/requestHistory';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 import { sanitizeSystemRemindersForCompaction } from '@/utils/dynamicContextReminderSanitizer';
+import { isPromptOwnedRow, promptOwnedRowIds } from '@/utils/messageUtils';
+import { isVisibleUserMessage } from '@/utils/sessionTitleSource';
 import { formatSystemReminder } from '@/utils/systemInfo';
 import { isTodoWriteEnabledForSession } from '@/utils/toolAvailability';
 import { SystemInfo } from '@/utils/types';
@@ -147,7 +164,8 @@ interface MessageUsageOptions {
   documentTextOnly?: boolean;
   /**
    * Count thinking the way the summary transcript renders it (a short
-   * excerpt, or a redaction marker) instead of at full length.
+   * excerpt, or a redaction marker; progress updates in full) instead of at
+   * full length.
    */
   summarySerialization?: boolean;
   /** Count thinking (default) or skip it, since providers may drop it. */
@@ -160,7 +178,7 @@ interface MessageUsageOptions {
  * - Never counts base64 image data as text
  */
 function estimateMessageUsage(
-  message: FactoryDroidMessage,
+  message: Pick<FactoryDroidMessage, 'content'>,
   model: Pick<CompactParams, 'modelProvider' | 'modelId'> = {},
   options: MessageUsageOptions = {}
 ): { tokens: number; imageBytes: number } {
@@ -191,7 +209,7 @@ function estimateMessageUsage(
           break;
         case 'thinking':
           if (options.includeThinking === false) break;
-          if (options.summarySerialization) {
+          if (options.summarySerialization && !isVisibleProgressUpdate(block)) {
             const thinking = block.thinking ?? '';
             const excerpt = thinking.slice(0, 500);
             charCount += tokenWeightedLength(
@@ -321,13 +339,162 @@ function estimateSystemToolsTokens(
 }
 
 /**
+ * Tokens a message adds to a request as the pre-send window check counts
+ * them. Thinking and media count nothing, because providers may drop earlier
+ * thinking and resize media.
+ */
+function estimateRequestMessageTokens(
+  message: Pick<FactoryDroidMessage, 'content'>
+): number {
+  return estimateMessageUsage(
+    message,
+    {},
+    { includeImages: false, includeDocuments: false, includeThinking: false }
+  ).tokens;
+}
+
+/**
+ * Lower bound on a request's input tokens: system prompt, tools and message
+ * text, counted as the pre-send window check counts them.
+ */
+export function estimateRequestInputTokens(params: {
+  messages: ReadonlyArray<Pick<FactoryDroidMessage, 'content'>>;
+  system: TextBlock[];
+  tools: Anthropic.Tool[];
+}): number {
+  let tokens = estimateSystemToolsTokens(params.system, params.tools);
+  for (const message of params.messages) {
+    tokens += estimateRequestMessageTokens(message);
+  }
+  return tokens;
+}
+
+/** Prompt tokens a provider reported for the request an assistant message answered. */
+interface ReportedPromptUsage {
+  modelId: string;
+  promptTokens: number;
+  /** The pre-send estimate of that request's messages. */
+  requestMessageTokens: number;
+}
+
+/**
+ * Reported usage keyed by the assistant message it came with. Agent-scoped
+ * because a daemon hosts agents in-process; module-level outside a scope.
+ */
+type ReportedPromptUsageStore = Map<string, ReportedPromptUsage>;
+
+const reportedPromptUsageDescriptor = createAgentServiceDescriptor({
+  name: 'ReportedPromptUsage',
+  lifecycle: 'agent',
+  create: (): ReportedPromptUsageStore => new Map(),
+});
+
+const moduleReportedPromptUsage: ReportedPromptUsageStore = new Map();
+
+/** Only the latest response anchors the estimate; a few spare cover concurrent sessions. */
+const MAX_REPORTED_PROMPT_USAGE_ENTRIES = 32;
+
+function reportedPromptUsage(): ReportedPromptUsageStore {
+  return (
+    getAgentScopedService(reportedPromptUsageDescriptor) ??
+    moduleReportedPromptUsage
+  );
+}
+
+/**
+ * A prefix estimated this far below the recorded request no longer holds
+ * the history the usage measured: a compaction removed it.
+ */
+const REPORTED_USAGE_PREFIX_MIN_RATIO = 0.9;
+
+/**
+ * Records a custom model's reported prompt tokens against the assistant
+ * message they came with. A chars/4 estimate undercounts code and JSON on
+ * an unknown tokenizer, so the next window check counts this usage plus
+ * what was appended after the message instead of the estimate alone.
+ */
+export function recordReportedPromptUsage(params: {
+  assistantMessageId: string;
+  modelId: string | undefined;
+  promptTokens: number;
+  requestMessages: readonly FactoryDroidMessage[];
+}): void {
+  const { assistantMessageId, modelId, promptTokens } = params;
+  if (!modelId || !(promptTokens > 0)) return;
+  if (!findCustomModel(modelId, getSettingsService().getCustomModels())) return;
+  let requestMessageTokens = 0;
+  for (const message of params.requestMessages) {
+    requestMessageTokens += estimateRequestMessageTokens(message);
+  }
+  const store = reportedPromptUsage();
+  store.delete(assistantMessageId);
+  store.set(assistantMessageId, {
+    modelId,
+    promptTokens,
+    requestMessageTokens,
+  });
+  for (const key of store.keys()) {
+    if (store.size <= MAX_REPORTED_PROMPT_USAGE_ENTRIES) break;
+    store.delete(key);
+  }
+}
+
+/**
+ * The latest reported usage in `messages` plus the estimate of the messages
+ * from its assistant message on: the tool results and prompts the provider
+ * has not counted yet. Undefined when no usage applies.
+ */
+function estimateFromReportedUsage(
+  messages: readonly FactoryDroidMessage[],
+  messageTokens: readonly number[],
+  modelId: string
+): number | undefined {
+  const store = reportedPromptUsage();
+  if (store.size === 0) return undefined;
+  let tail = 0;
+  for (let index = messages.length - 1; index >= 0; index--) {
+    tail += messageTokens[index] ?? 0;
+    const usage = store.get(messages[index]!.id);
+    if (!usage) continue;
+    if (usage.modelId !== modelId) return undefined;
+    let prefix = 0;
+    for (let before = 0; before < index; before++) {
+      prefix += messageTokens[before] ?? 0;
+    }
+    if (prefix < usage.requestMessageTokens * REPORTED_USAGE_PREFIX_MIN_RATIO) {
+      return undefined;
+    }
+    return usage.promptTokens + tail;
+  }
+  return undefined;
+}
+
+/** The latest window check of a turn, for classifying its refusals. */
+interface TurnWindowCheck {
+  modelId: string;
+  tokens: number;
+  maxInputTokens: number;
+}
+
+/** Keyed by an object unique to the turn, so it ends with the turn. */
+const turnWindowChecks = new WeakMap<object, TurnWindowCheck>();
+
+/**
+ * Share of the input window at which an opaque 400 from a custom model is
+ * read as a context overflow. Below it the estimate would have to be off by
+ * more than chars/4 plausibly is.
+ */
+const OPAQUE_OVERFLOW_WINDOW_FRACTION = 0.85;
+
+/**
  * Whether a request is over the model's input window before it is sent. The
  * threshold check reads the previous response's usage, so it misses growth
  * since then: a resumed session, a large tool result, a provider-switch
- * serialization. Thinking and media count nothing, because providers may drop
- * earlier thinking and resize media. Off with auto-compaction, because a model
- * with no declared window is checked against a 250K guess that can sit below
- * its real window.
+ * serialization. A custom model's request counts at least its last reported
+ * usage plus what was appended since. Off with auto-compaction, because a
+ * model with no declared window is checked against a 250K guess that can sit
+ * below its real window. `turn` keeps the result for
+ * {@link claimOpaqueContextOverflowRetry}.
  */
 export function isOverModelInputWindow(params: {
   messages: FactoryDroidMessage[];
@@ -335,24 +502,35 @@ export function isOverModelInputWindow(params: {
   tools: Anthropic.Tool[];
   modelId: string;
   reasoningEffort?: ReasoningEffort;
+  turn?: object;
 }): boolean {
   if (!getSessionService().getCompactionThresholdCheckEnabled()) return false;
   const { maxInputTokens } = getSettingsService().getModelInputWindow({
     modelId: params.modelId,
     reasoningEffort: params.reasoningEffort,
   });
-  let tokens = estimateSystemToolsTokens(params.system, params.tools);
-  for (const message of params.messages) {
-    tokens += estimateMessageUsage(
-      message,
-      {},
-      { includeImages: false, includeDocuments: false, includeThinking: false }
-    ).tokens;
+  const messageTokens = params.messages.map(estimateRequestMessageTokens);
+  let estimatedTokens = estimateSystemToolsTokens(params.system, params.tools);
+  for (const count of messageTokens) estimatedTokens += count;
+  const reportedTokens = estimateFromReportedUsage(
+    params.messages,
+    messageTokens,
+    params.modelId
+  );
+  const tokens = Math.max(estimatedTokens, reportedTokens ?? 0);
+  if (params.turn) {
+    turnWindowChecks.set(params.turn, {
+      modelId: params.modelId,
+      tokens,
+      maxInputTokens,
+    });
   }
   if (tokens <= maxInputTokens) return false;
   logInfo('[Compaction] Request exceeds the model input window', {
     modelId: params.modelId,
     tokens,
+    totalEstimatedTokens: estimatedTokens,
+    inputTokens: reportedTokens,
     maxInputTokens,
   });
   return true;
@@ -381,6 +559,40 @@ export function capOutputTokensToModelWindow(params: {
 }
 
 /**
+ * Whether to recover from `error` as a context overflow. Gateways in front
+ * of self-hosted models (LiteLLM over vLLM) can strip the provider's
+ * overflow text and answer a bare `400 "request failed"`, which otherwise
+ * fails every later turn the same way. Claimed only for a custom model whose
+ * latest checked request in `turn` (see {@link isOverModelInputWindow}) is
+ * near its input window, and only for a 400 that names no cause, so a
+ * guardrail, schema or auth refusal is never compacted. Only while `turn`
+ * has not compacted for a context limit since its last successful send: the
+ * loop resets `compactions` after each one, so consecutive opaque 400s
+ * compact once and a later overflow in a long run recovers again.
+ */
+export function claimOpaqueContextOverflowRetry(
+  error: unknown,
+  turn: { readonly compactions: number }
+): boolean {
+  const check = turnWindowChecks.get(turn);
+  if (!check || turn.compactions > 0 || !isOpaqueBadRequestError(error)) {
+    return false;
+  }
+  if (!findCustomModel(check.modelId, getSettingsService().getCustomModels())) {
+    return false;
+  }
+  const nearWindow =
+    check.tokens >= check.maxInputTokens * OPAQUE_OVERFLOW_WINDOW_FRACTION;
+  logInfo('[Compaction] Opaque 400 from a custom model', {
+    modelId: check.modelId,
+    tokens: check.tokens,
+    maxInputTokens: check.maxInputTokens,
+    state: nearWindow ? 'near' : 'under',
+  });
+  return nearWindow;
+}
+
+/**
  * Render a summary's embedded environment block. Reads live tags/origin/date
  * on top of the frozen `systemInfo`, so callers holding a summary across
  * turns must render once and reuse the string: the block is message 0, and a
@@ -401,13 +613,29 @@ type InjectableSummary = RetainedLists & {
   /** The environment block already rendered; wins over `systemInfo`. */
   systemInfoText?: string;
   summaryKind?: CompactionSummaryKind;
+  /**
+   * Who the wrapper says wrote the summary. Defaults to `self`: a summary
+   * written in this session reads as the model's own earlier work.
+   */
+  author?: 'self' | 'previous-instance';
 };
+
+/** The text of the environment block {@link injectedSummary} embeds, if any. */
+export function summaryEnvironmentText(
+  summary: Pick<InjectableSummary, 'systemInfo' | 'systemInfoText'>
+): string | undefined {
+  const { systemInfo, systemInfoText } = summary;
+  return (
+    systemInfoText ??
+    (systemInfo ? renderSummaryEnvironmentText(systemInfo) : undefined)
+  );
+}
 
 /** The request-time message that stands in for the summarized history. */
 export function injectedSummary(
   summary: InjectableSummary
 ): FactoryDroidMessage {
-  const { text, systemInfo, systemInfoText } = summary;
+  const { text } = summary;
   const kind = summary.summaryKind ?? CompactionSummaryKind.LlmSummary;
   // Code-built lists follow the summary rather than living in its text, so
   // they appear once and the summarizer never reads them back.
@@ -416,9 +644,7 @@ export function injectedSummary(
   // The embedded environment block rides in its own text block so it stays
   // classifiable by isStandaloneSystemInfoReminder and a later refresh can
   // supersede it, instead of staying fused to the summary text forever.
-  const environmentText =
-    systemInfoText ??
-    (systemInfo ? renderSummaryEnvironmentText(systemInfo) : undefined);
+  const environmentText = summaryEnvironmentText(summary);
   const environmentBlocks: ContentBlock[] = environmentText
     ? [
         {
@@ -442,7 +668,7 @@ export function injectedSummary(
     const serialization = `The following prefix of this conversation has been serialized to maintain compatibility across model providers.\n\n${transcript}\n\n${listsSection}${toolCallReminder}`;
 
     return {
-      id: `injected-summary-${Date.now()}`,
+      id: `${INJECTED_SUMMARY_MESSAGE_ID_PREFIX}${Date.now()}`,
       role: MessageRole.User,
       content: [
         ...environmentBlocks,
@@ -457,16 +683,26 @@ export function injectedSummary(
     };
   }
 
-  const base = `A previous instance of Droid has summarized the conversation thus far as follows:
+  const [header, authorship] =
+    (summary.author ?? 'self') === 'self'
+      ? [
+          'You summarized the conversation thus far earlier in this session, as follows:',
+          'You wrote this summary earlier in this session.',
+        ]
+      : [
+          'A previous instance of Droid has summarized the conversation thus far as follows:',
+          'This summary was created by a previous instance of Droid.',
+        ];
+  const base = `${header}
 
 <summary>
 ${text}
 </summary>
 
-${listsSection}IMPORTANT: This summary was created by a previous instance of Droid. Files referenced in the summary may not be available until you explicitly view them again.`;
+${listsSection}IMPORTANT: ${authorship} Files referenced in the summary may not be available until you explicitly view them again.`;
 
   return {
-    id: `injected-summary-${Date.now()}`,
+    id: `${INJECTED_SUMMARY_MESSAGE_ID_PREFIX}${Date.now()}`,
     role: MessageRole.User,
     content: [
       {
@@ -481,16 +717,31 @@ ${listsSection}IMPORTANT: This summary was created by a previous instance of Dro
   };
 }
 
+/** The summary message for a stored summary boundary, credited to whoever wrote it. */
+export function attachedSummaryMessage(
+  summary: InjectableSummary & SummaryAnchorRef
+): FactoryDroidMessage {
+  // /handoff saves its summary into the child session with no anchor, so a
+  // different instance wrote it; every in-place compaction anchors to a
+  // message of this session.
+  const summarizedHere =
+    summary.anchorId !== undefined || summary.anchorIndex >= 0;
+  return injectedSummary({
+    ...summary,
+    author: summarizedHere ? 'self' : 'previous-instance',
+  });
+}
+
 /**
  * Whether a message is the request-time injected compaction/provider-switch
  * summary from {@link injectedSummary}. Summary messages exist only in
- * assembled requests, never the persisted transcript, so the id prefix is a
- * reliable discriminator.
+ * assembled requests, never the persisted transcript, and client ingress
+ * refuses the prefix, so it is a reliable discriminator.
  */
 export function isInjectedSummaryMessage(
   message: FactoryDroidMessage
 ): boolean {
-  return message.id.startsWith('injected-summary-');
+  return message.id.startsWith(INJECTED_SUMMARY_MESSAGE_ID_PREFIX);
 }
 
 const TODO_SUMMARY_BLOCK_HEADER = 'Current TODO List:';
@@ -554,23 +805,25 @@ export function takePendingPreCompactReminder(
 }
 
 /**
- * Runs PreCompact hooks. Only a manual compaction can be blocked (exit code
- * 2 or 3); an automatic one is needed to continue the turn, so its hooks
- * report through the hook display and compaction proceeds. Returns whether
- * the compaction was blocked. Hook failures never break compaction.
+ * Runs PreCompact hooks and returns the summarizer's instructions: the
+ * user's, then each hook's context (its plain stdout at exit 0) in
+ * configuration order. Only a manual compaction can be refused (exit code 2,
+ * `decision: "block"`, or `continue: false`); an automatic one is needed to
+ * continue the turn, so its hooks report through the hook display and
+ * compaction proceeds. Hook failures never break compaction.
  */
 async function runPreCompactHooks(params: {
   sessionId: string;
-  trigger: 'auto' | 'manual';
+  trigger: PreCompactInput['trigger'];
   messages: FactoryDroidMessage[];
   estimatedTokens: number;
   customInstructions?: string;
   /** Stops a running hook command when the compaction is aborted. */
   signal: AbortSignal | undefined;
-}): Promise<boolean> {
-  const { sessionId, trigger, messages, signal } = params;
+}): Promise<{ refused: boolean; customInstructions: string | undefined }> {
+  const { sessionId, trigger, messages, signal, customInstructions } = params;
   try {
-    const hookResults = await executeHooksWithDisplay(
+    const outcome = await executeHooksWithDisplay(
       HookEventName.PreCompact,
       {
         session_id: sessionId,
@@ -581,38 +834,43 @@ async function runPreCompactHooks(params: {
         ),
         hook_event_name: HookEventName.PreCompact,
         trigger,
-        custom_instructions: params.customInstructions,
+        custom_instructions: customInstructions,
         message_count: messages.length,
         estimated_tokens: params.estimatedTokens,
         message_id: messages.at(-1)?.id,
       },
-      undefined,
       { sessionId, ...(signal && { abortSignal: signal }) }
     );
-    const stdoutChunks = hookResults
-      .filter((result) => result.exitCode === 0 && typeof result.stdout === 'string')
-      .map((result) => result.stdout.trim())
+    // Daemon (Hackbot v8): the hooks' contexts also reach the agent itself,
+    // injected after the compaction (AgentLoop), not only the summarizer.
+    const contexts = outcome.contexts
+      .map((text) => text.trim())
       .filter((text) => text.length > 0);
-    if (stdoutChunks.length > 0) {
+    if (contexts.length > 0) {
       pendingPreCompactReminders.set(
         sessionId,
-        `<system-reminder>\n${stdoutChunks.join('\n\n')}\n</system-reminder>`
+        `<system-reminder>\n${contexts.join('\n\n')}\n</system-reminder>`
       );
     }
-    const blocking = hookResults.find(
-      (result) => result.exitCode === 2 || result.exitCode === 3
-    );
-    if (!blocking) return false;
-    logInfo(
-      trigger === 'manual'
-        ? '[Compaction] PreCompact hook blocked compaction'
-        : '[Compaction] PreCompact hook cannot block automatic compaction',
-      { exitCode: blocking.exitCode, stderr: blocking.stderr }
-    );
-    return trigger === 'manual';
+    const blocks = outcome.kind === 'block' || outcome.kind === 'stop';
+    if (blocks) {
+      logInfo(
+        trigger === 'manual'
+          ? '[Compaction] PreCompact hook blocked compaction'
+          : '[Compaction] PreCompact hook cannot block automatic compaction',
+        { outcome: outcome.kind }
+      );
+    }
+    return {
+      refused: blocks && trigger === 'manual',
+      customInstructions:
+        [customInstructions, ...outcome.contexts]
+          .filter(Boolean)
+          .join('\n\n') || undefined,
+    };
   } catch (error) {
     logException(error, '[Compaction] Error executing PreCompact hooks');
-    return false;
+    return { refused: false, customInstructions };
   }
 }
 
@@ -725,6 +983,28 @@ function findVisibleScriptOwnedTodoIndex(
 }
 
 /**
+ * Start of the newest prompt's turn: the latest user-visible user message,
+ * plus, with `withInput`, its own input rows directly ahead (context message
+ * and hook context, keyed to its id), walked back no further than `floor`;
+ * -1 without a visible prompt.
+ */
+function latestPromptTurnStart(
+  messages: readonly FactoryDroidMessage[],
+  floor: number,
+  withInput: boolean
+): number {
+  let index = messages.length - 1;
+  while (index >= 0 && !isVisibleUserMessage(messages[index]!)) index--;
+  if (index < 0 || !withInput) return index;
+  const promptId = messages[index]!.id;
+  const ownedIds = promptOwnedRowIds(promptId);
+  while (index > floor && isPromptOwnedRow(messages[index - 1]!, ownedIds)) {
+    index--;
+  }
+  return index;
+}
+
+/**
  * Checks if a message is a tool result message
  * @param message The message to check
  * @returns True if the message is a tool result
@@ -739,7 +1019,7 @@ export function isToolResultMessage(message: FactoryDroidMessage): boolean {
 }
 
 function resolveSummaryAnchorIndex(
-  messages: FactoryDroidMessage[],
+  messages: readonly FactoryDroidMessage[],
   summary: SummaryAnchorRef
 ): number {
   if (summary.anchorId) {
@@ -771,15 +1051,40 @@ function resolveSummaryAnchorIndex(
 }
 
 /**
+ * For each row of `messages`, the index of the row a summary ending after it
+ * anchors at, or -1 when no summary can end there. A summary ends only
+ * before a stored row or at the end: a synthetic row (see
+ * {@link isSyntheticMessage}) belongs with the stored row before it, which is
+ * the anchor. Every view of the transcript, with or without the request
+ * projection, then starts the suffix at the same stored row, and a Script
+ * run's projected batches, which sit after its outer result but come from
+ * rows stored before it, are never split from it. A view that drops the
+ * anchor row itself, as the direct-tools projection drops a WaitForScript-only
+ * exchange, still cannot resolve it and keeps the whole history.
+ */
+export function summaryAnchorIndices(
+  messages: readonly Pick<FactoryDroidMessage, 'id'>[]
+): number[] {
+  let anchor = -1;
+  return messages.map((message, index) => {
+    if (!isSyntheticMessage(message)) anchor = index;
+    const next = messages[index + 1];
+    return next === undefined || !isSyntheticMessage(next) ? anchor : -1;
+  });
+}
+
+/**
  * Resolve where the post-summary suffix of `messages` begins: one past the
- * summary anchor, skipping any leading tool_result messages. Single boundary
- * shared by request assembly ({@link attachExistingSummary}) and the reminder
- * planners' retained-history slice, so the two views cannot disagree. An
- * unresolvable anchor fails open to 0 (keep everything), the benign
- * direction: re-read and over-announce rather than silently diverge.
+ * summary anchor and the synthetic rows that belong with it (see
+ * {@link summaryAnchorIndices}), skipping any leading tool_result messages.
+ * Single boundary shared by request assembly ({@link attachExistingSummary}),
+ * the reminder planners' retained-history slice, and the delta a later
+ * compaction summarizes, so the views cannot disagree. An unresolvable anchor
+ * fails open to 0 (keep everything), the benign direction: re-read and
+ * over-announce rather than silently diverge.
  */
 export function resolveSummarySuffixStart(
-  messages: FactoryDroidMessage[],
+  messages: readonly FactoryDroidMessage[],
   lastSummary: SummaryAnchorRef | null | undefined
 ): number {
   if (!lastSummary) {
@@ -787,6 +1092,12 @@ export function resolveSummarySuffixStart(
   }
   const resolvedIndex = resolveSummaryAnchorIndex(messages, lastSummary);
   let suffixStart = Math.max(0, resolvedIndex + 1);
+  while (
+    suffixStart < messages.length &&
+    isSyntheticMessage(messages[suffixStart])
+  ) {
+    suffixStart++;
+  }
 
   // Harden against starting the suffix at a tool_result: can happen when the
   // conversation prefix changed since compaction. Root cause unclear; handle
@@ -880,7 +1191,7 @@ export async function compactAfterContextLimit(
     totalHistoryTokens,
   });
 
-  await runPreCompactHooks({
+  const { customInstructions } = await runPreCompactHooks({
     sessionId: params.sessionId,
     trigger: 'auto',
     messages,
@@ -923,6 +1234,7 @@ export async function compactAfterContextLimit(
       }
     }
   });
+  const anchorIndices = summaryAnchorIndices(messages);
   let lastCrossingToolResult = -1;
   const safeSuffixStarts = messages.map((message, index) => {
     for (const block of message.content) {
@@ -934,6 +1246,7 @@ export async function compactAfterContextLimit(
       }
     }
     return (
+      anchorIndices[index] !== -1 &&
       index >= lastCrossingToolResult &&
       (index + 1 === N || !isToolResultMessage(messages[index + 1]))
     );
@@ -1023,10 +1336,10 @@ export async function compactAfterContextLimit(
   }
 
   if (params.compactThroughLatestSignedThinking) {
-    const lastSignedMessageIndex =
-      findLastAnthropicSignedMessageIndex(messages);
-    if (lastSignedMessageIndex >= suffixStart) {
-      suffixStart = safeSuffixStartFrom(lastSignedMessageIndex + 1);
+    const lastPreservedThinkingMessageIndex =
+      findLastPreservedThinkingMessageIndex(messages);
+    if (lastPreservedThinkingMessageIndex >= suffixStart) {
+      suffixStart = safeSuffixStartFrom(lastPreservedThinkingMessageIndex + 1);
       suffixTokens = sumRange(suffixStart, N);
     }
   }
@@ -1039,9 +1352,9 @@ export async function compactAfterContextLimit(
       lastSummaryKind === CompactionSummaryKind.ProviderSwitchSerialization)
       ? lastSummary
       : undefined;
-  const deltaStart = usableLastSummary
-    ? Math.max(0, resolveSummaryAnchorIndex(messages, usableLastSummary) + 1)
-    : 0;
+  // The same boundary request assembly uses, so the delta covers exactly what
+  // followed the summary in the model's view.
+  const deltaStart = resolveSummarySuffixStart(messages, usableLastSummary);
   // A serialization is a verbatim transcript and can outgrow the
   // summarizer's window, which a previous summary must fit whole. As the
   // leading transcript message it is clamped to the window like any other,
@@ -1055,13 +1368,17 @@ export async function compactAfterContextLimit(
         SUMMARY_RESERVE_DEFAULT + todoTokens + listTokens);
 
   // When the retained suffix already fits the budget, the selection above can
-  // land at or before the previous anchor. The retried request would then be
-  // the same summary plus the same suffix the provider just refused, so move
-  // the anchor past at least one post-anchor message. The refusal means the
-  // real window is well below the assumed one, and a new LLM summary comes
-  // back about as long as the last, so keep only the last safe suffix. A
-  // transcript shrinks when it is summarized, so one message is enough.
-  if (params.requireProgress && suffixStart <= deltaStart) {
+  // land at or before the previous anchor: the summarizer would get nothing
+  // new, the anchor would move back, and messages the previous summary covers
+  // would return verbatim. After a length refusal, the retried request would
+  // also be the one just refused. So move the anchor past at least one
+  // post-anchor message. A new LLM summary comes back about as long as the
+  // last, so keep only the last safe suffix that still holds the newest
+  // prompt: a reminder appended after it is a safe start too, and starting
+  // there would summarize the question itself. The prompt's hook and context
+  // rows stay with it unless the caller summarizes them. A transcript shrinks
+  // when summarized, so one message is enough.
+  if (suffixStart <= deltaStart) {
     if (deltaStart >= N && !summarizeAsTranscript) {
       logInfo('[Compaction] No messages after the previous anchor', {
         index: deltaStart - 1,
@@ -1075,7 +1392,15 @@ export async function compactAfterContextLimit(
     }
     suffixStart = safeSuffixStartFrom(Math.min(deltaStart + 1, N));
     if (!summarizeAsTranscript) {
-      for (let index = N - 1; index > suffixStart; index--) {
+      // Owned rows up to the boundary are progress; a prompt before it cannot stay.
+      const promptTurnStart = latestPromptTurnStart(
+        messages,
+        suffixStart,
+        !params.summarizePromptInput
+      );
+      const latestStart =
+        promptTurnStart >= suffixStart ? promptTurnStart : N - 1;
+      for (let index = latestStart; index > suffixStart; index--) {
         if (safeSuffixStarts[index - 1]) {
           suffixStart = index;
           break;
@@ -1118,6 +1443,10 @@ export async function compactAfterContextLimit(
   }
 
   let summaryText: string;
+  let summaryInputTokens: number | undefined;
+  const onInputTokens = (inputTokens: number | undefined) => {
+    summaryInputTokens = inputTokens;
+  };
 
   if (lastSummary && !usableLastSummary) {
     logInfo(
@@ -1145,9 +1474,11 @@ export async function compactAfterContextLimit(
     summaryText = await summarize({
       messages: summarizeAsTranscript
         ? [
-            injectedSummary({
+            attachedSummaryMessage({
               text: previousSummary,
               summaryKind: lastSummaryKind,
+              anchorId: usableLastSummary.anchorId,
+              anchorIndex: usableLastSummary.anchorIndex,
             }),
             ...segment,
           ]
@@ -1163,6 +1494,8 @@ export async function compactAfterContextLimit(
       summaryReserve: effectiveSummaryReserve,
       latestTodos: latestTodosForSummary,
       signal,
+      customInstructions,
+      onInputTokens,
     });
   } else {
     const prefix = messages.slice(0, suffixStart);
@@ -1177,12 +1510,10 @@ export async function compactAfterContextLimit(
       summaryReserve: effectiveSummaryReserve,
       latestTodos: latestTodosForSummary,
       signal,
+      customInstructions,
+      onInputTokens,
     });
   }
-  // A summarizer can reproduce a legacy block it saw in the transcript; the
-  // retained skills list is the only copy.
-  summaryText = stripLegacySkillsBlocks(summaryText);
-
   const summaryMessage = injectedSummary({
     text: summaryText,
     systemInfo,
@@ -1194,12 +1525,12 @@ export async function compactAfterContextLimit(
   const suffix = messages.slice(suffixStart);
   const compactedHistory = [summaryMessage, ...suffix];
 
-  const anchorIndex = suffixStart - 1;
+  const anchorIndex = anchorIndices[suffixStart - 1];
   const anchorId = messages[anchorIndex].id;
 
   logInfo('[Compaction] New summary created', {
     summaryOutputTokens: summaryTokens,
-    index: suffixStart - 1,
+    index: anchorIndex,
     messageId: anchorId,
     numMessagesRemoved: suffixStart,
   });
@@ -1211,6 +1542,7 @@ export async function compactAfterContextLimit(
     newSummaryAnchorIndex: anchorIndex,
     newSummaryAnchorId: anchorId,
     newSummaryTokens: summaryTokens,
+    summaryInputTokens,
     retainedLists,
   };
 }
@@ -1226,8 +1558,7 @@ export function attachExistingSummary(params: {
   const { messages, lastSummary } = params;
   if (!lastSummary) return messages;
   const suffixStart = resolveSummarySuffixStart(messages, lastSummary);
-
-  const summaryMessage = injectedSummary(lastSummary);
+  const summaryMessage = attachedSummaryMessage(lastSummary);
   const suffix = messages.slice(suffixStart);
   logInfo('[Compaction] Attaching existing summary', {
     index: suffixStart - 1,
@@ -1238,13 +1569,14 @@ export function attachExistingSummary(params: {
 }
 
 /**
- * Force-compacts the entire conversation by summarizing up to the last message,
- * and uses that last message as the anchor. The resulting candidate contains only
- * the injected summary (no suffix). Serves manual compaction.
+ * Force-compacts the entire conversation by summarizing up to the last message
+ * the model sees, and uses that message as the anchor. The resulting candidate
+ * contains only the injected summary (no suffix). Serves manual compaction,
+ * which a PreCompact hook can refuse before anything is summarized.
  */
 export async function compactAnchoredAtLastMessage(
   params: CompactAnchoredAtLastMessageParams
-): Promise<CompactResult> {
+): Promise<CompactResult | 'refused'> {
   const {
     messages: rawMessages,
     sessionId,
@@ -1256,14 +1588,14 @@ export async function compactAnchoredAtLastMessage(
     customInstructions,
   } = params;
   // Raw rows, so the anchor and TODO, skill and image discovery see the whole
-  // transcript; only rows the model sees are summarized.
+  // transcript; only the model's view of them is summarized.
   const messages = sanitizeSystemRemindersForCompaction(rawMessages);
 
   let estimatedTokens = 0;
   for (const msg of messages) {
     estimatedTokens += estimateMessageUsage(msg).tokens;
   }
-  const blocked = await runPreCompactHooks({
+  const preCompact = await runPreCompactHooks({
     sessionId,
     trigger,
     messages,
@@ -1271,16 +1603,17 @@ export async function compactAnchoredAtLastMessage(
     customInstructions,
     signal,
   });
-  if (blocked) {
-    return {
-      compacted: messages,
-      removedCount: 0,
-      reusedSummary: false,
-    };
-  }
+  if (preCompact.refused) return 'refused';
 
-  const N = messages.length;
-  if (N === 0) {
+  const toolExecutionMode = getEffectiveToolExecutionMode(
+    getSessionService().getToolExecutionModeForNextTurn()
+  );
+  // Request assembly resolves the anchor in the next turn's request history,
+  // which drops rows the transcript keeps (Stop hook output, notices,
+  // thinking-only replies); an anchor on one fails open and the summarized
+  // rows stay.
+  const anchor = findRequestAnchor(messages, toolExecutionMode);
+  if (!anchor) {
     return {
       compacted: messages,
       removedCount: 0,
@@ -1316,25 +1649,37 @@ export async function compactAnchoredAtLastMessage(
     );
   }
 
-  const deltaStart = usableLastSummary
-    ? Math.max(0, resolveSummaryAnchorIndex(messages, usableLastSummary) + 1)
-    : 0;
-  const segment = messages.slice(deltaStart).filter(shouldBeVisibleToLLM);
-  const summaryText = stripLegacySkillsBlocks(
-    await summarize({
-      messages: segment,
-      sessionId,
-      previousSummary: usableLastSummary
-        ? cleanPreviousSummaryForSummarizer(usableLastSummary.text)
-        : undefined,
-      previousSummaryTokens: usableLastSummary?.tokens,
-      summarySoftCap: SUMMARY_SOFT_CAP_DEFAULT,
-      summaryReserve: SUMMARY_RESERVE_DEFAULT,
-      latestTodos: todoData?.todos,
-      signal,
-      customInstructions,
-    })
+  // In direct-tools mode the model sees a Script run as its nested calls,
+  // whose stored rows are hidden. Summarize the view the next turn sends,
+  // which follows a model switch made since the last turn, from the boundary
+  // request assembly resolves on that same visible view, so the delta covers
+  // exactly what followed the summary in it. Left in, hidden source rows
+  // would split an interrupted run's projected batches from their anchor.
+  const modelView = (
+    toolExecutionMode === ToolExecutionMode.DirectOnly
+      ? projectScriptRunsAsDirectToolCalls(messages)
+      : messages
+  ).filter(shouldBeVisibleToLLM);
+  const segment = modelView.slice(
+    resolveSummarySuffixStart(modelView, usableLastSummary)
   );
+  let summaryInputTokens: number | undefined;
+  const summaryText = await summarize({
+    messages: segment,
+    sessionId,
+    previousSummary: usableLastSummary
+      ? cleanPreviousSummaryForSummarizer(usableLastSummary.text)
+      : undefined,
+    previousSummaryTokens: usableLastSummary?.tokens,
+    summarySoftCap: SUMMARY_SOFT_CAP_DEFAULT,
+    summaryReserve: SUMMARY_RESERVE_DEFAULT,
+    latestTodos: todoData?.todos,
+    signal,
+    customInstructions: preCompact.customInstructions,
+    onInputTokens: (tokens) => {
+      summaryInputTokens = tokens;
+    },
+  });
 
   const summaryTokens = estimateTextTokens(summaryText);
   const summaryMessage = injectedSummary({
@@ -1343,27 +1688,21 @@ export async function compactAnchoredAtLastMessage(
     ...retainedLists,
   });
 
-  const anchor = N - 1;
-  const anchorId = anchor >= 0 ? messages[anchor].id : undefined;
-
-  // Detailed anchor selection log for provider-switch compaction debugging
-  if (anchor >= 0) {
-    const anchorMsg = messages[anchor];
-    logInfo('[Compaction] Provider switch anchor selected', {
-      index: anchor,
-      messageId: anchorMsg.id,
-      role: anchorMsg.role,
-    });
-  }
+  logInfo('[Compaction] Manual anchor selected', {
+    index: anchor.index,
+    messageId: anchor.id,
+    role: messages[anchor.index].role,
+  });
 
   return {
     compacted: [summaryMessage],
-    removedCount: N,
+    removedCount: anchor.sentCount,
     reusedSummary: false,
     newSummaryText: summaryText,
-    newSummaryAnchorIndex: anchor,
-    newSummaryAnchorId: anchorId,
+    newSummaryAnchorIndex: anchor.index,
+    newSummaryAnchorId: anchor.id,
     newSummaryTokens: summaryTokens,
+    summaryInputTokens,
     retainedLists,
   };
 }

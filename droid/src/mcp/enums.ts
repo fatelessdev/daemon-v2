@@ -26,6 +26,38 @@ export enum ClosedStdioTransportPhase {
   NotSent = 'not_sent',
 }
 
+/** A persisted catalog's freshness scope; the values match the SDK's `CacheScope`. */
+export enum McpPersistedCacheScope {
+  Public = 'public',
+  Private = 'private',
+}
+
+/** Whether {@link McpCatalogStore.write} left the catalog on disk. */
+export enum McpCatalogWriteResult {
+  Persisted = 'persisted',
+  /** The catalog was ineligible or too large, or the save failed. */
+  NotPersisted = 'not_persisted',
+}
+
+/** The protocol era a persisted catalog records; a record without one predates the field. */
+export enum McpPersistedProtocolEra {
+  Legacy = 'legacy',
+  Modern = 'modern',
+}
+
+/**
+ * How an admission `tools/list` failed, as
+ * `mcp_tool_admission_listing_failed_latency_ms` reports it (`outcome`).
+ */
+export enum McpAdmissionListingFailure {
+  /** The invocation's budget expired before the listing settled. */
+  Timeout = 'timeout',
+  /** The server answered with a result the client rejected (see `reason`). */
+  InvalidResult = 'invalid_result',
+  /** Any other failure, such as a closed connection or a missing server. */
+  Error = 'error',
+}
+
 /**
  * Why a server's tools/list response was rejected as invalid, derived only
  * from the SDK's error code and violation tag, never from its message.
@@ -60,6 +92,8 @@ export enum McpCatalogPrewarmServerSkipReason {
   FolderUntrusted = 'folder_untrusted',
   /** The store already holds this principal's catalog for this server. */
   AlreadyPersisted = 'already_persisted',
+  /** The fetched catalog was private, uncacheable, expired, or could not be saved. */
+  NotPersisted = 'not_persisted',
   /** The step's deadline passed before this server's turn. */
   Deadline = 'deadline',
   /** A process-wide gate (sandbox, org policy, trust) flipped while earlier servers were read. */
@@ -118,15 +152,6 @@ export enum McpEraPlanSource {
   ModernRescue = 'modern_rescue',
 }
 
-/**
- * Which stdio child a started-process notification is about: the disposable
- * process that answers the era probe, or the process that serves the session.
- */
-export enum McpStdioProcessRole {
-  Probe = 'probe',
-  Session = 'session',
-}
-
 /** The kind of transport an era probe runs over; decides its time budget. */
 export enum McpProbeTransport {
   Stdio = 'stdio',
@@ -164,8 +189,24 @@ export enum McpInputKind {
   Roots = 'roots',
 }
 
+/**
+ * The roles of a value in a tool input schema's walk: a schema, a map whose
+ * keys name properties, or data.
+ */
+export enum McpSchemaRole {
+  Schema = 'schema',
+  Map = 'map',
+  Data = 'data',
+}
+
 export enum McpCatalogPrewarmServerOutcome {
   Warmed = 'warmed',
   Skipped = 'skipped',
   Failed = 'failed',
+}
+
+/** Allowlisted startup failure reason for stdio MCP servers. */
+export enum McpStdioStartupFailureReason {
+  /** The configured command could not be resolved to an executable before spawn. */
+  MissingExecutable = 'missing_executable',
 }

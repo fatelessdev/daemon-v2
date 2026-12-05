@@ -1,3 +1,4 @@
+import { SESSION_REQUEST_TIMEOUT } from '@factory/daemon-sdk';
 import { DelegationSession } from '@factory/daemon-sdk/delegation';
 import { MetaError } from '@factory/logging/errors';
 import { getAuthTokenOrThrow } from '@factory/runtime/auth';
@@ -95,13 +96,9 @@ export class DelegationCore implements ChildRunnerAdapter {
     await this.session.disconnect();
   }
 
-  private async getRemoteController(): Promise<DaemonSessionController> {
-    return await this.session.connect();
-  }
-
   async initializeSession(
     params: Parameters<typeof this.adapter.initializeSession>[0]
-  ): Promise<string> {
+  ): ReturnType<typeof this.adapter.initializeSession> {
     if (!this.target) return await this.adapter.initializeSession(params);
     try {
       return await this.session.run((controller) =>
@@ -116,7 +113,7 @@ export class DelegationCore implements ChildRunnerAdapter {
   private async initializeOnController(
     params: Parameters<typeof this.adapter.initializeSession>[0],
     controller: DaemonSessionController
-  ): Promise<string> {
+  ): ReturnType<typeof this.adapter.initializeSession> {
     const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
     const sessionId = params.sessionId ?? generateUUID();
     const state = controller.getSessionStateManager();
@@ -129,13 +126,12 @@ export class DelegationCore implements ChildRunnerAdapter {
     }
     state.markSessionLoading(sessionId, machineId);
     try {
-      const result = await controller.initializeSession({
+      return await controller.initializeSession({
         ...params,
         token,
         machineId,
         sessionId,
       });
-      return result.sessionId;
     } catch (error) {
       state.removeSession(sessionId);
       throw error;
@@ -186,6 +182,7 @@ export class DelegationCore implements ChildRunnerAdapter {
       imagePaths,
       images: attachments,
       requestId,
+      beforeDispatch,
       ...message
     } = params;
     const images = params.content?.length
@@ -198,11 +195,12 @@ export class DelegationCore implements ChildRunnerAdapter {
       ...message,
       ...(images?.length && { images }),
     };
-    if (requestId) {
-      await controller.addUserMessage(sessionId, remoteMessage, requestId);
-    } else {
-      await controller.addUserMessage(sessionId, remoteMessage);
-    }
+    // The daemon answers a message for a session with no running worker only
+    // after it starts one, so the message gets the time a session load gets.
+    await controller.addUserMessage(sessionId, remoteMessage, requestId, {
+      ...(beforeDispatch && { beforeDispatch }),
+      timeout: SESSION_REQUEST_TIMEOUT,
+    });
   }
 
   async updateSessionSettings(
@@ -268,20 +266,6 @@ export class DelegationCore implements ChildRunnerAdapter {
         await this.adapter.closeSession(sessionId, this.machineId);
       }
     });
-  }
-
-  async listOpenedSessionIds(): Promise<string[]> {
-    if (this.target) {
-      if (this.connectionLifetime === 'dispatch') {
-        return await this.session.run(async (controller) => {
-          const sessions = await controller.listOpenedSessions();
-          return sessions.map((session) => session.sessionId);
-        });
-      }
-      await this.getRemoteController();
-      return await this.adapter.listOpenedSessionIds(this.machineId);
-    }
-    return await this.adapter.listOpenedSessionIds();
   }
 
   getSessionStateManager(): ReturnType<

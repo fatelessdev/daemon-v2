@@ -7,8 +7,8 @@ import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
-const CLAUDE_PLUGIN_DIR = '.claude-plugin';
-const FACTORY_PLUGIN_DIR = '.factory-plugin';
+import { CLAUDE_PLUGIN_DIR, FACTORY_PLUGIN_DIR } from './constants';
+
 const CLAUDE_AGENTS_DIR = 'agents';
 const FACTORY_DROIDS_DIR = 'droids';
 const CLAUDE_MCP_FILE = '.mcp.json';
@@ -27,7 +27,9 @@ async function directoryExists(dirPath: string): Promise<boolean> {
     const stats = await fs.promises.stat(dirPath);
     return stats.isDirectory();
   } catch (err) {
-    logWarn('Failed to stat plugin directory while copying', { cause: err });
+    if (getErrorCode(err) !== 'ENOENT') {
+      logWarn('Failed to stat plugin directory while copying', { cause: err });
+    }
     return false;
   }
 }
@@ -37,7 +39,9 @@ async function fileExists(filePath: string): Promise<boolean> {
     const stats = await fs.promises.stat(filePath);
     return stats.isFile();
   } catch (err) {
-    logWarn('Failed to check plugin file existence', { cause: err });
+    if (getErrorCode(err) !== 'ENOENT') {
+      logWarn('Failed to check plugin file existence', { cause: err });
+    }
     return false;
   }
 }
@@ -66,15 +70,20 @@ async function detectPluginFormat(pluginPath: string): Promise<PluginFormat> {
   return 'unknown';
 }
 
-/** A plugin directory's entries that the cache copies; symlinks never enter it. */
+/**
+ * A plugin directory's entries that the cache copies: symlinks never enter
+ * it, nor does the repository a plugin root was cloned into.
+ */
 async function readCopyableEntries(
   dirPath: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isPluginRoot = false
 ): Promise<fs.Dirent[]> {
   signal?.throwIfAborted();
   const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
   signal?.throwIfAborted();
   return entries.filter((entry) => {
+    if (isPluginRoot && entry.name === '.git') return false;
     if (!entry.isSymbolicLink()) return true;
     logWarn('Skipping symlink in plugin');
     return false;
@@ -86,12 +95,13 @@ async function copyEntry(
   entry: fs.Dirent | fs.Stats,
   srcPath: string,
   dstPath: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  isPluginRoot = false
 ): Promise<void> {
   signal?.throwIfAborted();
   if (entry.isDirectory()) {
     await fs.promises.mkdir(dstPath, { recursive: true });
-    const children = await readCopyableEntries(srcPath, signal);
+    const children = await readCopyableEntries(srcPath, signal, isPluginRoot);
     const results = await Promise.allSettled(
       children.map((child) =>
         copyEntry(
@@ -188,7 +198,7 @@ async function copyWithTranslation(
   destPath: string,
   signal?: AbortSignal
 ): Promise<void> {
-  const entries = await readCopyableEntries(sourcePath, signal);
+  const entries = await readCopyableEntries(sourcePath, signal, true);
   const hasDirectory = (name: string) =>
     entries.some((entry) => entry.isDirectory() && entry.name === name);
   // A Claude name translates only onto a path the plugin does not author
@@ -264,7 +274,8 @@ export async function copyToCache(
       await fs.promises.stat(sourcePath),
       sourcePath,
       destPath,
-      signal
+      signal,
+      true
     );
   }
   signal?.throwIfAborted();

@@ -1,10 +1,20 @@
 import sodium from 'libsodium-wrappers-sumo';
 
 import { SECURE_CHANNEL_CONTEXT } from './constants';
+import {
+  buildNativeErrorDetails,
+  classifySecureChannelNativeError,
+  isLocalResourceErrorClass,
+} from './diagnostics';
 import { SecureChannelFailureCode } from './enums';
 import { SecureChannelError } from './errors';
 
-import type { EncryptedRecord, SessionKeys } from './types';
+import type {
+  EncryptedRecord,
+  SecureChannelCleanupErrorDetails,
+  SecureChannelNativeErrorDetails,
+  SessionKeys,
+} from './types';
 import type { StateAddress } from 'libsodium-wrappers-sumo';
 
 interface NativeSecretstreamMemory {
@@ -29,24 +39,34 @@ function isNativeSecretstreamMemory(
   );
 }
 
+function findNativeSecretstreamMemory(): NativeSecretstreamMemory | undefined {
+  const wrapper: unknown = sodium;
+  if (
+    typeof wrapper !== 'object' ||
+    wrapper === null ||
+    !('libsodium' in wrapper) ||
+    !isNativeSecretstreamMemory(wrapper.libsodium)
+  ) {
+    return undefined;
+  }
+  return wrapper.libsodium;
+}
+
 /**
  * libsodium-wrappers-sumo 0.8.4 returns raw WASM addresses for secretstream
  * states, despite declaring StateAddress as an object. Its init wrappers
  * transfer allocation ownership to the caller; neither FINAL nor GC frees it.
  */
 function getNativeSecretstreamMemory(): NativeSecretstreamMemory {
-  const wrapper: unknown = sodium;
-  if (
-    typeof wrapper !== 'object' ||
-    wrapper === null ||
-    !('libsodium' in wrapper)
-  ) {
+  const memory = findNativeSecretstreamMemory();
+  if (!memory) {
     throw new SecureChannelError('Native secretstream memory is unavailable');
   }
-  if (!isNativeSecretstreamMemory(wrapper.libsodium)) {
-    throw new SecureChannelError('Native secretstream memory is unavailable');
-  }
-  return wrapper.libsodium;
+  return memory;
+}
+
+function getWasmHeapByteLength(): number | undefined {
+  return findNativeSecretstreamMemory()?.HEAPU8.byteLength;
 }
 
 function destroyState(state: unknown): void {
@@ -120,6 +140,7 @@ export class SecureChannel {
         SecureChannelFailureCode.AlreadyFinalized
       );
     }
+    const heapBefore = getWasmHeapByteLength();
     try {
       if (!this.transmitState) {
         const initialized =
@@ -153,8 +174,31 @@ export class SecureChannel {
         ciphertext: sodium.to_base64(ciphertext),
       };
     } catch (error) {
-      this.destroy();
-      throw error;
+      const heapAfter = getWasmHeapByteLength();
+      const nativeError =
+        error instanceof SecureChannelError
+          ? error.nativeError
+          : buildNativeErrorDetails({
+              error,
+              recordSizeBytes: message.byteLength,
+              heapBefore,
+              heapAfter,
+            });
+      try {
+        this.destroy();
+      } catch (cleanupCause) {
+        throw this.buildOperationFailure({
+          error,
+          fallbackMessage: 'Secure channel seal failed',
+          nativeError,
+          cleanupError: classifySecureChannelNativeError(cleanupCause),
+        });
+      }
+      throw this.buildOperationFailure({
+        error,
+        fallbackMessage: 'Secure channel seal failed',
+        nativeError,
+      });
     }
   }
 
@@ -172,6 +216,9 @@ export class SecureChannel {
         SecureChannelFailureCode.AlreadyFinalized
       );
     }
+    const recordSizeBytes =
+      record.ciphertext.length + (record.header?.length ?? 0);
+    const heapBefore = getWasmHeapByteLength();
     try {
       if (!this.receiveState) {
         if (!record.header) {
@@ -180,9 +227,23 @@ export class SecureChannel {
             SecureChannelFailureCode.MissingHeader
           );
         }
+        const header = this.decodeRecordField(
+          record.header,
+          recordSizeBytes,
+          heapBefore
+        );
+        if (
+          header.byteLength !==
+          sodium.crypto_secretstream_xchacha20poly1305_HEADERBYTES
+        ) {
+          throw new SecureChannelError(
+            'Invalid encrypted stream header size',
+            SecureChannelFailureCode.InvalidRecordSize
+          );
+        }
         this.receiveState =
           sodium.crypto_secretstream_xchacha20poly1305_init_pull(
-            this.decodeRecordField(record.header),
+            header,
             this.keys.receive
           );
         sodium.memzero(this.keys.receive);
@@ -193,7 +254,11 @@ export class SecureChannel {
         );
       }
 
-      const ciphertext = this.decodeRecordField(record.ciphertext);
+      const ciphertext = this.decodeRecordField(
+        record.ciphertext,
+        recordSizeBytes,
+        heapBefore
+      );
       if (
         ciphertext.byteLength <
         sodium.crypto_secretstream_xchacha20poly1305_ABYTES
@@ -225,8 +290,31 @@ export class SecureChannel {
       }
       return { message: opened.message, final };
     } catch (error) {
-      this.destroy();
-      throw error;
+      const heapAfter = getWasmHeapByteLength();
+      const nativeError =
+        error instanceof SecureChannelError
+          ? error.nativeError
+          : buildNativeErrorDetails({
+              error,
+              recordSizeBytes,
+              heapBefore,
+              heapAfter,
+            });
+      try {
+        this.destroy();
+      } catch (cleanupCause) {
+        throw this.buildOperationFailure({
+          error,
+          fallbackMessage: 'Secure channel open failed',
+          nativeError,
+          cleanupError: classifySecureChannelNativeError(cleanupCause),
+        });
+      }
+      throw this.buildOperationFailure({
+        error,
+        fallbackMessage: 'Secure channel open failed',
+        nativeError,
+      });
     }
   }
 
@@ -243,13 +331,47 @@ export class SecureChannel {
     this.transmitHeader = undefined;
     this.receiveFinalized = true;
     this.transmitFinalized = true;
-    sodium.memzero(this.keys.receive);
-    sodium.memzero(this.keys.transmit);
     try {
-      destroyState(receiveState);
+      sodium.memzero(this.keys.receive);
     } finally {
-      destroyState(transmitState);
+      try {
+        sodium.memzero(this.keys.transmit);
+      } finally {
+        try {
+          destroyState(receiveState);
+        } finally {
+          destroyState(transmitState);
+        }
+      }
     }
+  }
+
+  private buildOperationFailure(params: {
+    error: unknown;
+    fallbackMessage: string;
+    nativeError?: SecureChannelNativeErrorDetails;
+    cleanupError?: SecureChannelCleanupErrorDetails;
+  }): SecureChannelError {
+    if (params.error instanceof SecureChannelError) {
+      if (!params.cleanupError) {
+        return params.error;
+      }
+      return new SecureChannelError(params.error.message, params.error.code, {
+        cause: params.error.cause ?? params.error,
+        nativeError: params.error.nativeError,
+        cleanupError: params.cleanupError,
+      });
+    }
+    const code =
+      params.nativeError &&
+      isLocalResourceErrorClass(params.nativeError.errorClass)
+        ? SecureChannelFailureCode.LocalResourceFailure
+        : SecureChannelFailureCode.InternalFailure;
+    return new SecureChannelError(params.fallbackMessage, code, {
+      cause: params.error,
+      nativeError: params.nativeError,
+      cleanupError: params.cleanupError,
+    });
   }
 
   private assertActive(): void {
@@ -261,14 +383,31 @@ export class SecureChannel {
     }
   }
 
-  private decodeRecordField(encoded: string): Uint8Array {
+  private decodeRecordField(
+    encoded: string,
+    recordSizeBytes: number,
+    heapBefore: number | undefined
+  ): Uint8Array {
     try {
       return sodium.from_base64(encoded);
     } catch (cause) {
+      const nativeError = buildNativeErrorDetails({
+        error: cause,
+        recordSizeBytes,
+        heapBefore,
+        heapAfter: getWasmHeapByteLength(),
+      });
+      if (isLocalResourceErrorClass(nativeError.errorClass)) {
+        throw new SecureChannelError(
+          'Failed to allocate memory while decoding encrypted record',
+          SecureChannelFailureCode.LocalResourceFailure,
+          { cause, nativeError }
+        );
+      }
       throw new SecureChannelError(
         'Invalid encrypted record encoding',
         SecureChannelFailureCode.InvalidRecordEncoding,
-        { cause }
+        { cause, nativeError }
       );
     }
   }

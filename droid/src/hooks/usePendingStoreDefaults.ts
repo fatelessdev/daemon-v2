@@ -19,13 +19,18 @@ export function usePendingStoreDefaults(activeSessionId: string | null): void {
   const initializedRef = useRef(false);
   const prevSessionIdRef = useRef<string | null>(activeSessionId);
 
+  const previousSessionId = prevSessionIdRef.current;
+  prevSessionIdRef.current = activeSessionId;
+  // A session receiving its first id is not a switch: the first-render seed
+  // already covers it, and the pending store may since hold a change the user
+  // made before the id existed, which SessionService never sees.
   const needsPopulation =
-    !initializedRef.current || prevSessionIdRef.current !== activeSessionId;
+    !initializedRef.current ||
+    (previousSessionId !== null && previousSessionId !== activeSessionId);
 
   if (!needsPopulation) return;
 
   initializedRef.current = true;
-  prevSessionIdRef.current = activeSessionId;
 
   try {
     const adapter = getTuiDaemonAdapter();

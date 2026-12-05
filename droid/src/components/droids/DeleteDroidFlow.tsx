@@ -6,6 +6,7 @@ import { logException } from '@factory/logging';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
+import { useMeasuredPaneContent } from '@/panes/PaneContentReportContext';
 import { getDroidLoaderSingleton } from '@/services/droids/CustomDroidRegistry';
 import { DroidStorageService } from '@/services/droids/DroidStorageService';
 import { DroidConfig } from '@/services/droids/types';
@@ -123,9 +124,13 @@ export function DeleteDroidFlow({
     },
   });
 
+  const contentRef = useMeasuredPaneContent();
+
   if (loading) {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -139,6 +144,8 @@ export function DeleteDroidFlow({
   if (currentStep === 'select' && droids.length === 0) {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -157,6 +164,8 @@ export function DeleteDroidFlow({
   if (currentStep === 'select') {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -200,6 +209,8 @@ export function DeleteDroidFlow({
   // Confirmation step
   return (
     <Box
+      ref={contentRef}
+      flexShrink={0}
       borderStyle="round"
       borderColor={COLORS.border}
       paddingX={2}

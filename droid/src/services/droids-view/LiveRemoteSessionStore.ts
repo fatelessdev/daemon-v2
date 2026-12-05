@@ -1,8 +1,11 @@
 import { DroidEvent } from '@factory/daemon-sdk';
+import { ActivitySource } from '@factory/daemon-sdk/activity';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
 import {
+  decodeWorkingState,
   DroidWorkingState,
   SessionNotificationType,
+  toTurnState,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn } from '@factory/logging';
 import {
@@ -35,12 +38,11 @@ import type { RemoteSessionWarmerHold } from '@/services/droids-view/RemoteSessi
 import type {
   CatalogSessionNotification,
   DaemonListing,
-  LiveDroidState,
+  HeardTitle,
   LiveRemoteMachineWatch,
   LiveRemoteSession,
   LiveRemoteSessionStoreDeps,
   LiveRemoteSessionWatch,
-  LiveRemoteWorkingStateChange,
   WarmCandidate,
 } from '@/services/droids-view/types';
 import { MachineKind, MachineState } from '@/services/machines/enums';
@@ -49,6 +51,7 @@ import type { MachineEntry } from '@/services/machines/types';
 import { getRoutableMachines } from '@/services/machines/utils';
 import { createChangeSignal } from '@/utils/changeSignal';
 
+import type { ActivitySnapshot } from '@factory/daemon-sdk/activity';
 import type { DaemonOpenedSessionInfo } from '@factory/droid-sdk-core/protocol/daemon';
 
 /**
@@ -87,30 +90,21 @@ export function getRelistIntervalMs(
 interface ListingInFlight {
   /** Why to list the machine once more after it; null not to. */
   again: LiveSessionsCallReason | null;
+  /** The answer is stale for good: the machine dropped while it was in flight. */
+  stale: boolean;
   done: Promise<void>;
 }
 
 interface MachineListing extends DaemonListing {
+  opened: Map<string, DaemonOpenedSessionInfo>;
   /** The notification count when the listing started; it reflects those before. */
   startedAfter: number;
 }
 
-/** What a session's notifications reported since its machine was listed. */
-interface NotifiedState {
-  machineId: string;
-  /** The latest working state that changed what the store shows. */
-  workingState?: DroidWorkingState;
-  title?: string;
-  /** Orders notifications against listings; see {@link LiveRemoteSessionStore.sequence}. */
+/** The latest title a session's notifications reported. */
+interface NotifiedTitle extends HeardTitle {
+  /** Orders the title against listings; see {@link LiveRemoteSessionStore.sequence}. */
   sequence: number;
-  /** The latest working state reported, repeats included. */
-  heard?: { workingState: DroidWorkingState; sequence: number };
-  titleSequence?: number;
-  /**
-   * When the latest working state other than Idle arrived, in epoch
-   * milliseconds.
-   */
-  at?: number;
 }
 
 /**
@@ -124,11 +118,13 @@ interface NotifiedState {
  *   when this machine or a BYOM machine runs it, a watched session there is
  *   active, or a wake dialed it. A computer whose watched sessions are all
  *   idle gets no call otherwise.
- * - After that, the daemon's pushed working-state and title notifications
- *   keep it current. It lists the machine again only on a notification: for
- *   a session it doesn't know, or that its listing doesn't name as opened,
- *   such as one just started, or one that waits on the user, so the listing
- *   names the prompt.
+ * - After that, the activity store, which hears the daemon's pushed working
+ *   states, and the daemon's title notifications keep it current. It lists
+ *   the machine again only on a working state: for a session it doesn't
+ *   know, or that its listing doesn't name as opened, such as one just
+ *   started, one that waits on the user, or a workstream turn that ended,
+ *   so the listing names its prompts. Resolving an idle question on a
+ *   watched machine refreshes the count even if the prior read is in flight.
  * It never lists a machine on a timer.
  * A machine watch, such as the Droids view's, follows machines whatever
  * their sessions, and may have them listed as they connect; the relists
@@ -138,10 +134,6 @@ export class LiveRemoteSessionStore {
   private readonly deps: LiveRemoteSessionStoreDeps;
 
   private readonly changes = createChangeSignal('LiveRemoteSessionStore');
-
-  private readonly workingStateListeners = new Set<
-    (change: LiveRemoteWorkingStateChange) => void
-  >();
 
   private readonly watches = new Map<
     LiveRemoteSessionWatch,
@@ -176,18 +168,12 @@ export class LiveRemoteSessionStore {
   /** Machines being listed, and whether to list them again after. */
   private readonly listingsInFlight = new Map<string, ListingInFlight>();
 
-  /**
-   * Counts each machine's connections, so a listing that answers after its
-   * machine dropped is dropped.
-   */
-  private readonly connections = new Map<string, number>();
-
-  /** Notified state newer than each session's listing. */
-  private readonly notified = new Map<string, NotifiedState>();
+  /** Each session's latest title, while its machine stays connected. */
+  private readonly titles = new Map<string, NotifiedTitle>();
 
   /**
-   * Counts notifications, so a listing drops the ones that arrived before
-   * it started, which it already reflects.
+   * Counts title notifications, so a listing marks the ones that arrived
+   * before it started as older than it.
    */
   private sequence = 0;
 
@@ -200,20 +186,6 @@ export class LiveRemoteSessionStore {
   }
 
   readonly subscribe = this.changes.subscribe;
-
-  /**
-   * Hears each working state a connected machine's daemon reports for one
-   * of its own sessions, as it arrives; a state that repeats is reported
-   * again, as each step a session saves is.
-   */
-  readonly subscribeWorkingStates = (
-    listener: (change: LiveRemoteWorkingStateChange) => void
-  ): (() => void) => {
-    this.workingStateListeners.add(listener);
-    return () => {
-      this.workingStateListeners.delete(listener);
-    };
-  };
 
   /** Follows sessions until the watch is released. */
   hold(): LiveRemoteSessionWatch {
@@ -266,26 +238,16 @@ export class LiveRemoteSessionStore {
   }
 
   /**
-   * What each session's notifications reported since its machine was last
-   * listed: the latest working state, even one that repeats, and the latest
-   * title.
+   * The latest title each session's notifications reported since its
+   * machine was last listed.
    */
-  getHeardStates(): ReadonlyMap<string, LiveDroidState> {
-    const states = new Map<string, LiveDroidState>();
-    for (const [sessionId, state] of this.notified) {
-      const listedAfter =
-        this.listings.get(state.machineId)?.startedAfter ?? -1;
-      const title =
-        (state.titleSequence ?? -1) > listedAfter ? state.title : undefined;
-      if (state.heard === undefined && title === undefined) continue;
-      states.set(sessionId, {
-        machineId: state.machineId,
-        workingState: state.heard?.workingState,
-        title,
-        at: state.at,
-      });
+  getHeardTitles(): ReadonlyMap<string, HeardTitle> {
+    const titles = new Map<string, HeardTitle>();
+    for (const [sessionId, { machineId, title, sequence }] of this.titles) {
+      const listedAfter = this.listings.get(machineId)?.startedAfter ?? -1;
+      if (sequence > listedAfter) titles.set(sessionId, { machineId, title });
     }
-    return states;
+    return titles;
   }
 
   /**
@@ -342,19 +304,11 @@ export class LiveRemoteSessionStore {
       return undefined;
     }
     const listing = this.listings.get(machineId);
-    const notified = this.notified.get(sessionId);
-    const fromMachine =
-      notified?.machineId === machineId ? notified : undefined;
-    if (!listing && fromMachine?.workingState === undefined) return undefined;
+    const reported = this.readState(sessionId, machineId);
+    if (!listing && !reported) return undefined;
     const opened = listing?.opened.get(sessionId);
     // A connected daemon that doesn't hold the session open runs no turn.
-    const ownState =
-      fromMachine?.workingState ??
-      opened?.workingState ??
-      DroidWorkingState.Idle;
-    // The counts come from a listing older than a notified state, so they
-    // may name a prompt that was answered.
-    const counted = fromMachine?.workingState === undefined;
+    const ownState = reported?.state ?? DroidWorkingState.Idle;
     const childStates = listing
       ? [...listing.opened.values()]
           // A lead's mission agents name it as their caller but report
@@ -366,16 +320,13 @@ export class LiveRemoteSessionStore {
           )
           .map(
             (child) =>
-              this.readState(machineId, child.sessionId) ?? child.workingState
+              this.readState(child.sessionId, machineId)?.state ??
+              DroidWorkingState.Idle
           )
       : [];
     const ownPrompt = getListedPromptKind({
-      pendingPermissions: counted
-        ? opened?.pendingPermissionRequestCount
-        : undefined,
-      pendingQuestions: counted
-        ? opened?.pendingAskUserRequestCount
-        : undefined,
+      pendingPermissions: opened?.pendingPermissionRequestCount,
+      pendingQuestions: opened?.pendingAskUserRequestCount,
       workingState: ownState,
     });
     // A subagent's permission wait outranks the session's own question.
@@ -384,12 +335,13 @@ export class LiveRemoteSessionStore {
     )
       ? DroidPromptKind.Permission
       : ownPrompt;
+    const titled = this.titles.get(sessionId);
     return {
       sessionId,
       machineId,
       workingState: rollUpChildWorkingState(ownState, childStates) ?? ownState,
       promptKind,
-      title: fromMachine?.title ?? null,
+      title: titled?.machineId === machineId ? titled.title : null,
       tags: opened?.tags,
     };
   }
@@ -443,6 +395,16 @@ export class LiveRemoteSessionStore {
           this.handleNotification(machineId, params);
         } catch (error) {
           logWarn('[LiveRemoteSessions] Could not apply a notification', {
+            machineId,
+            cause: error,
+          });
+        }
+      }),
+      this.deps.activity.subscribe((machineId, changed, source) => {
+        try {
+          this.handleActivity(machineId, changed, source);
+        } catch (error) {
+          logWarn('[LiveRemoteSessions] Could not apply a working state', {
             machineId,
             cause: error,
           });
@@ -567,18 +529,83 @@ export class LiveRemoteSessionStore {
 
   private dropMachine(machineId: string): void {
     this.listings.delete(machineId);
-    this.connections.set(machineId, (this.connections.get(machineId) ?? 0) + 1);
-    for (const [sessionId, state] of this.notified) {
-      if (state.machineId === machineId) this.notified.delete(sessionId);
+    const inFlight = this.listingsInFlight.get(machineId);
+    if (inFlight) inFlight.stale = true;
+    for (const [sessionId, { machineId: titled }] of this.titles) {
+      if (titled === machineId) this.titles.delete(sessionId);
     }
   }
 
+  /**
+   * Keeps each session's latest title and refreshes an idle session's
+   * questions when one is answered without another turn.
+   */
   private handleNotification(
     machineId: string,
     { sessionId, notification }: CatalogSessionNotification
   ): void {
-    // A followed machine's notifications count even before the inventory
-    // has it connected.
+    if (notification.type === SessionNotificationType.ASK_USER_RESOLVED) {
+      if (
+        !this.watchedMachines.has(machineId) ||
+        !this.connected.has(machineId)
+      )
+        return;
+      const opened = this.getListing(machineId)?.opened.get(sessionId);
+      // A resolution can overtake the first listing carrying the question.
+      // Its previous row may still say running or have no counts yet.
+      const state =
+        this.readState(sessionId, machineId)?.state ?? opened?.workingState;
+      if (
+        (state === undefined ||
+          toTurnState(state) === DroidWorkingState.Idle) &&
+        ((opened?.pendingAskUserRequestCount ?? 0) > 0 ||
+          (this.listingsInFlight.has(machineId) &&
+            (opened !== undefined ||
+              this.watched.get(sessionId)?.machineId === machineId)))
+      ) {
+        void this.listMachine(machineId, LiveSessionsCallReason.Waiting);
+      }
+      return;
+    }
+    if (
+      notification.type !== SessionNotificationType.SESSION_TITLE_UPDATED ||
+      (!this.connected.has(machineId) && !this.followedMachines.has(machineId))
+    ) {
+      return;
+    }
+    const titled = this.titles.get(sessionId);
+    if (
+      titled?.machineId === machineId &&
+      titled.title === notification.title
+    ) {
+      return;
+    }
+    this.titles.set(sessionId, {
+      machineId,
+      title: notification.title,
+      sequence: ++this.sequence,
+    });
+    this.changes.notify();
+  }
+
+  /**
+   * Applies what the activity store heard from a connected or followed
+   * machine; a followed machine's reports count before the inventory has it
+   * connected. A report that changes what {@link getSession} reads is told
+   * to subscribers. A repeat, as each step a session saves sends, changes
+   * nothing for a known session, one a watch names on that machine or its
+   * listing names; an unknown session's report never repeats. A connected
+   * watched machine is listed again for a session its listing doesn't name,
+   * and when a session starts waiting or a workstream turn ends, so the listing
+   * names the prompt. Only a current report that `source`, the writer, did
+   * not take from a listing requests a listing: the snapshot a session shows
+   * can be its loaded row while a listing is what changed it.
+   */
+  private handleActivity(
+    machineId: string,
+    changed: ReadonlyMap<string, ActivitySnapshot | undefined>,
+    source: ActivitySource
+  ): void {
     if (
       !this.connected.has(machineId) &&
       !this.followedMachines.has(machineId)
@@ -586,81 +613,51 @@ export class LiveRemoteSessionStore {
       return;
     }
     const listing = this.listings.get(machineId);
-    const listedOpened = listing?.opened.has(sessionId) === true;
-    const known =
-      this.watched.get(sessionId)?.machineId === machineId || listedOpened;
-    // A listed machine's listing must name a session that just started there,
-    // watched or not; an unlisted one is called only for a session nobody
-    // watches, so an idle computer can still pause. Only the machines of
-    // watched sessions are listed again for a notification.
     const relists =
       this.watchedMachines.has(machineId) && this.connected.has(machineId);
-    const unlisted = listing ? !listedOpened : !known;
-    if (
-      notification.type === SessionNotificationType.DROID_WORKING_STATE_CHANGED
-    ) {
+    let shown = false;
+    for (const [sessionId, previous] of changed) {
+      const next = this.readState(sessionId, machineId);
+      const before = previous?.current ? previous : undefined;
+      const listed = listing?.opened.has(sessionId) === true;
+      const known =
+        this.watched.get(sessionId)?.machineId === machineId || listed;
       // Each step a session saves, and a reconnect, repeat the state; the
-      // store already shows it, and a listing already named its prompt.
+      // view already shows it.
       const repeat =
-        known && this.readState(machineId, sessionId) === notification.newState;
-      const previous = this.notified.get(sessionId);
-      const kept = previous?.machineId === machineId ? previous : undefined;
-      const sequence = ++this.sequence;
-      this.notified.set(sessionId, {
-        ...previous,
-        machineId,
-        // A repeat leaves what the store shows as it was.
-        workingState: repeat ? kept?.workingState : notification.newState,
-        sequence: repeat ? (kept?.sequence ?? sequence) : sequence,
-        heard: { workingState: notification.newState, sequence },
-        // As in Desktop's session list, only a working state other than Idle
-        // is activity: a closing worker or a reconnect also sends Idle, and
-        // the daemon's own `updatedAt` moves only on new messages and
-        // completed turns.
-        at:
-          notification.newState === DroidWorkingState.Idle
-            ? kept?.at
-            : this.deps.now(),
-      });
-      if (!repeat && relists) {
-        if (unlisted) {
-          void this.listMachine(
-            machineId,
-            LiveSessionsCallReason.UnknownSession
-          );
-        } else if (
-          notification.newState === DroidWorkingState.WaitingForToolConfirmation
-        ) {
-          void this.listMachine(machineId, LiveSessionsCallReason.Waiting);
-        }
-      }
-      this.reportWorkingState({
-        sessionId,
-        machineId,
-        workingState: notification.newState,
-        storeChanged: !repeat,
-      });
-      if (!repeat) this.changes.notify();
-    } else if (
-      notification.type === SessionNotificationType.SESSION_TITLE_UPDATED
-    ) {
-      const notified = this.notified.get(sessionId);
+        known && before !== undefined && before.state === next?.state;
+      // Waiting and plain Idle are one turn state: moving between them
+      // answers no prompt, so the listing still names it.
       if (
-        notified?.machineId === machineId &&
-        notified.title === notification.title
+        listing &&
+        next !== undefined &&
+        (before === undefined ||
+          toTurnState(before.state) !== toTurnState(next.state))
       ) {
-        return;
+        this.voidListedPrompts(listing, sessionId);
       }
-      const titleSequence = ++this.sequence;
-      this.notified.set(sessionId, {
-        ...notified,
-        machineId,
-        title: notification.title,
-        titleSequence,
-        sequence: notified?.sequence ?? titleSequence,
-      });
-      this.changes.notify();
+      if (known && (before === next || repeat)) continue;
+      shown = true;
+      if (!relists || next === undefined || source === ActivitySource.Listing)
+        continue;
+      // A listed machine's listing must name a session that just started
+      // there, watched or not; an unlisted one is called only for a session
+      // nobody watches, so an idle computer can still pause.
+      if (listing ? !listed : !known) {
+        void this.listMachine(machineId, LiveSessionsCallReason.UnknownSession);
+      } else if (
+        next.state === DroidWorkingState.WaitingForToolConfirmation ||
+        // The daemon starts counting queued workstream questions when the
+        // participant finishes its turn, without a tool-confirmation wait.
+        (toTurnState(next.state) === DroidWorkingState.Idle &&
+          (before === undefined ||
+            toTurnState(before.state) !== DroidWorkingState.Idle) &&
+          hasMissionV2SessionTag(listing?.opened.get(sessionId)?.tags))
+      ) {
+        void this.listMachine(machineId, LiveSessionsCallReason.Waiting);
+      }
     }
+    if (shown) this.changes.notify();
   }
 
   /**
@@ -676,7 +673,11 @@ export class LiveRemoteSessionStore {
       inFlight.again = reason;
       return inFlight.done;
     }
-    const entry: ListingInFlight = { again: null, done: Promise.resolve() };
+    const entry: ListingInFlight = {
+      again: null,
+      stale: false,
+      done: Promise.resolve(),
+    };
     this.listingsInFlight.set(machineId, entry);
     entry.done = this.runListMachine(machineId, reason, entry);
     return entry.done;
@@ -687,7 +688,6 @@ export class LiveRemoteSessionStore {
     reason: LiveSessionsCallReason,
     entry: ListingInFlight
   ): Promise<void> {
-    const connection = this.connections.get(machineId) ?? 0;
     const startedAfter = this.sequence;
     logRemoteCall({
       source: RemoteCallSource.LiveSessions,
@@ -707,36 +707,26 @@ export class LiveRemoteSessionStore {
     } finally {
       this.listingsInFlight.delete(machineId);
     }
-    const current =
-      this.connected.has(machineId) &&
-      (this.connections.get(machineId) ?? 0) === connection;
+    const current = this.connected.has(machineId) && !entry.stale;
     if (opened && current) {
       this.woken.delete(machineId);
-      this.listings.set(machineId, {
+      const listing: MachineListing = {
         opened: new Map(opened.map((session) => [session.sessionId, session])),
         startedAfter,
-      });
-      // The listing's working states are fresher than those notified
-      // before it; it carries no titles.
-      for (const [sessionId, state] of this.notified) {
-        if (state.machineId !== machineId) continue;
-        const next = {
-          ...state,
-          workingState:
-            state.sequence > startedAfter ? state.workingState : undefined,
-          heard:
-            state.heard && state.heard.sequence > startedAfter
-              ? state.heard
-              : undefined,
-        };
+      };
+      this.listings.set(machineId, listing);
+      // The controller applied this listing to the store before answering,
+      // unless a newer listing had already voided it. A row in another turn
+      // state is a report or a listing that overtook it, and its counts no
+      // longer stand; one that reports the listed turn state leaves them.
+      for (const [sessionId, session] of listing.opened) {
+        const state = this.readState(sessionId, machineId);
         if (
-          next.workingState === undefined &&
-          next.title === undefined &&
-          next.heard === undefined
+          state !== undefined &&
+          toTurnState(state.state) !==
+            decodeWorkingState(session.workingState, session.activity)
         ) {
-          this.notified.delete(sessionId);
-        } else {
-          this.notified.set(sessionId, next);
+          this.voidListedPrompts(listing, sessionId);
         }
       }
       this.changes.notify();
@@ -759,18 +749,38 @@ export class LiveRemoteSessionStore {
   }
 
   /**
-   * The working state of a session on `machineId` as last notified, or as
-   * listed; undefined when neither reported it.
+   * The prompt counts a listing carried are void once a current report
+   * changes the turn state the store shows: the prompt may be answered.
+   * Repeats, a change of display state within one turn state, and
+   * connection loss leave the counts until the next listing or until the
+   * listing leaves with its machine.
+   */
+  private voidListedPrompts(listing: MachineListing, sessionId: string): void {
+    const session = listing.opened.get(sessionId);
+    if (
+      session?.pendingPermissionRequestCount === undefined &&
+      session?.pendingAskUserRequestCount === undefined
+    ) {
+      return;
+    }
+    const {
+      pendingPermissionRequestCount: _permissions,
+      pendingAskUserRequestCount: _questions,
+      ...uncounted
+    } = session;
+    listing.opened.set(sessionId, uncounted);
+  }
+
+  /**
+   * What the store shows for the session on `machineId`, while that stands:
+   * a report from before the machine dropped is no report.
    */
   private readState(
-    machineId: string,
-    sessionId: string
-  ): DroidWorkingState | undefined {
-    const notified = this.notified.get(sessionId);
-    return notified?.machineId === machineId &&
-      notified.workingState !== undefined
-      ? notified.workingState
-      : this.listings.get(machineId)?.opened.get(sessionId)?.workingState;
+    sessionId: string,
+    machineId: string
+  ): ActivitySnapshot | undefined {
+    const snapshot = this.deps.activity.get(sessionId, machineId);
+    return snapshot?.current ? snapshot : undefined;
   }
 
   private findListedMachine(sessionId: string): string | undefined {
@@ -778,18 +788,6 @@ export class LiveRemoteSessionStore {
       if (listing.opened.has(sessionId)) return machineId;
     }
     return undefined;
-  }
-
-  private reportWorkingState(change: LiveRemoteWorkingStateChange): void {
-    for (const listener of this.workingStateListeners) {
-      try {
-        listener(change);
-      } catch (error) {
-        logWarn('[LiveRemoteSessions] A working-state listener failed', {
-          cause: error,
-        });
-      }
-    }
   }
 }
 
@@ -819,8 +817,8 @@ const getAdapterStore = scopedToOwner(
           );
         return daemon ? await daemon.listOpenedSessions() : null;
       },
+      activity: adapter.getActivityStore(),
       warmer: getRemoteSessionWarmer(),
-      now: Date.now,
     });
   }
 );

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { wrapTextToPhysicalRows } from '@/components/chat/wrapText';
+import { InlineImageRows, planSvgPlacement } from '@/components/InlineImages';
 import { getI18n } from '@/i18n';
 import { getThemeEngine } from '@/theme/ThemeEngine';
 import {
@@ -17,6 +18,7 @@ import {
 } from '@/utils/mermaid/detectDiagramType';
 import {
   buildMermaidViewerUrl,
+  renderMermaidSvg,
   sanitizeMermaidSource,
 } from '@/utils/mermaid/encodeMermaidUrl';
 import { DetectedMermaidType } from '@/utils/mermaid/enums';
@@ -26,12 +28,15 @@ import {
   renderTerminalLine,
   textSegment,
 } from '@/utils/terminalSegments';
+import type { GraphicsCapability, InlineImagePlacement } from '@/utils/types';
 
 interface MermaidCodeBlockProps {
   source: string;
   maxWidth?: number;
   showCodeLanguage?: boolean;
   italic?: boolean;
+  /** The terminal cell size when the block may draw as an image. */
+  imageCells?: GraphicsCapability['cellPixels'];
 }
 
 type FallbackReason = 'tooWide' | 'unsupported' | 'renderError';
@@ -41,6 +46,12 @@ interface MermaidRenderResult {
   ascii?: string;
   reason?: FallbackReason;
   type: DetectedMermaidType;
+}
+
+interface MermaidImage {
+  kind: 'image';
+  placement: InlineImagePlacement;
+  cellPixels: GraphicsCapability['cellPixels'];
 }
 
 const ELLIPSIS = '...';
@@ -172,18 +183,41 @@ function getFallbackHelperText(
 }
 
 /**
- * The rows {@link MermaidCodeBlock} draws for `rawSource`. It writes the
- * diagram's image, as drawing the block does, to know whether a link shows.
+ * The image a sanitized Mermaid `source` draws as, fitted to `maxWidth`
+ * columns; `undefined` when it draws as text instead: no image cells, a
+ * diagram Pele cannot lay out, or one too large to draw readably.
+ */
+function planMermaidImage({
+  source,
+  maxWidth,
+  imageCells,
+}: Pick<MermaidCodeBlockProps, 'source' | 'maxWidth' | 'imageCells'>):
+  | MermaidImage
+  | undefined {
+  if (!imageCells || maxWidth === undefined) return undefined;
+  const svg = renderMermaidSvg(source);
+  const placement =
+    svg === undefined ? undefined : planSvgPlacement(svg, imageCells, maxWidth);
+  return placement && { kind: 'image', placement, cellPixels: imageCells };
+}
+
+/**
+ * The rows {@link MermaidCodeBlock} draws for `rawSource`. Drawn as text, it
+ * writes the diagram's image, as drawing the block does, to know whether a
+ * link shows.
  */
 export function measureMermaidCodeBlockRows({
   source: rawSource,
   maxWidth,
   showCodeLanguage,
+  imageCells,
 }: Pick<
   MermaidCodeBlockProps,
-  'source' | 'maxWidth' | 'showCodeLanguage'
+  'source' | 'maxWidth' | 'showCodeLanguage' | 'imageCells'
 >): number {
   const source = sanitizeMermaidSource(rawSource);
+  const image = planMermaidImage({ source, maxWidth, imageCells });
+  if (image) return (showCodeLanguage ? 1 : 0) + image.placement.rows;
   const result = renderAsciiOrFallback(source, maxWidth || 100);
   const linkRows = buildMermaidViewerUrl(source) ? FILE_LINK_ROWS : 0;
   if (result.kind === 'ascii' && result.ascii) {
@@ -285,19 +319,45 @@ function MermaidFallback({
   );
 }
 
+function MermaidLabel() {
+  return (
+    <Box>
+      {/* eslint-disable-next-line factory/no-untranslated-strings */}
+      <Text color={COLORS.text.muted} italic wrap="truncate-end">
+        mermaid
+      </Text>
+    </Box>
+  );
+}
+
 export function MermaidCodeBlock({
   source: rawSource,
   maxWidth,
   showCodeLanguage,
   italic,
+  imageCells,
 }: MermaidCodeBlockProps): React.ReactElement {
   const source = useMemo(() => sanitizeMermaidSource(rawSource), [rawSource]);
   const terminalWidth = maxWidth || 100;
   const activeThemeName = getThemeEngine().getActiveThemeName();
   const result = useMemo(
-    () => renderAsciiOrFallback(source, terminalWidth),
-    [activeThemeName, source, terminalWidth]
+    () =>
+      planMermaidImage({ source, maxWidth, imageCells }) ??
+      renderAsciiOrFallback(source, terminalWidth),
+    [activeThemeName, source, maxWidth, imageCells, terminalWidth]
   );
+
+  if (result.kind === 'image') {
+    return (
+      <Box flexDirection="column" width={maxWidth}>
+        {showCodeLanguage ? <MermaidLabel /> : null}
+        <InlineImageRows
+          placement={result.placement}
+          cellPixels={result.cellPixels}
+        />
+      </Box>
+    );
+  }
 
   if (result.kind === 'ascii' && result.ascii) {
     return (
@@ -307,14 +367,7 @@ export function MermaidCodeBlock({
         marginBottom={0}
         width={maxWidth}
       >
-        {showCodeLanguage ? (
-          <Box>
-            {/* eslint-disable-next-line factory/no-untranslated-strings */}
-            <Text color={COLORS.text.muted} italic>
-              mermaid
-            </Text>
-          </Box>
-        ) : null}
+        {showCodeLanguage ? <MermaidLabel /> : null}
         <Box flexDirection="column" width="100%">
           {result.ascii.split('\n').map((line, lineIdx) => {
             // Mermaid's foreground colors use full resets, which would clear inherited italics.

@@ -1,22 +1,23 @@
-import {
-  SYSTEM_REMINDER_START,
-  SYSTEM_REMINDER_END,
-} from '@factory/droid-sdk-core/protocol/droid';
+import { constants } from 'node:buffer';
 
 import {
-  formatDeferredToolLine,
-  getMcpServerName,
+  MessageContentBlockType,
+  type ContentBlock,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
+import { logWarnOnce } from '@factory/logging';
+
+import {
+  deferredToolLines,
   resolveEffectiveToolContext,
 } from '@/agent/deferredTools';
 import { generateToolsFromRegistry } from '@/agent/tools';
-import { escapeRegex } from '@/commands/contextUtils';
-import { buildSystemMessageBlocks } from '@/hooks/buildSystemMessageBlocks';
-import { previewSessionOutputStylePrompt } from '@/hooks/outputStyles';
-import { getEffectiveToolExecutionMode } from '@/repl/settings';
+import { splitSystemReminders } from '@/commands/contextUtils';
+import { getToolExecutionSurfacePolicy } from '@/repl/settings';
 import { getDeferredToolsService } from '@/services/deferredTools/DeferredToolsService';
 import { getSessionService } from '@/services/SessionService';
 import { formatSkillEntry } from '@/skills/skillListingRenderer';
-import type { McpServerStats, RawMessage } from '@/utils/types';
+import { ContextPartName } from '@/utils/enums';
+import type { MeasuredPart, MeasuredToolContext } from '@/utils/types';
 
 import type { CustomDroid, Skill } from '@factory/common/settings';
 import type {
@@ -24,9 +25,36 @@ import type {
   LLMToolSpec,
 } from '@factory/droid-core/tools/types';
 
-function safeJsonLength(value: unknown): number {
+// JSON.stringify rewrites quotes, backslashes, controls and lone surrogates.
+// `\p{Cc}` also covers U+007F-U+009F, which JSON.stringify leaves alone, so those
+// strings are copied where they could be elided: allocation only, same length.
+const MAY_ESCAPE = /["\\\p{Cc}\p{Cs}]/u;
+// Below this, eliding a string saves little over copying it.
+const MIN_ELIDED_LENGTH = 128;
+
+/**
+ * `JSON.stringify(value).length` without copying long strings that need no
+ * escaping, such as base64 payloads: they serialize as `""` and their length
+ * is added back. A value that cannot be serialized costs nothing.
+ */
+function countJsonLength(value: unknown): number {
+  let elided = 0;
   try {
-    return JSON.stringify(value)?.length ?? 0;
+    const json = JSON.stringify(value, (_key, item: unknown) => {
+      if (
+        typeof item !== 'string' ||
+        item.length < MIN_ELIDED_LENGTH ||
+        MAY_ESCAPE.test(item)
+      ) {
+        return item;
+      }
+      elided += item.length;
+      return '';
+    });
+    const length = (json?.length ?? 0) + elided;
+    // JSON.stringify throws rather than build a string longer than the runtime
+    // allows.
+    return length > constants.MAX_STRING_LENGTH ? 0 : length;
   } catch {
     return 0;
   }
@@ -36,7 +64,7 @@ function measureToolSpecChars(tool: LLMToolSpec): number {
   return (
     (tool.name ?? '').length +
     (tool.description ?? '').length +
-    safeJsonLength(tool.input_schema)
+    countJsonLength(tool.input_schema)
   );
 }
 
@@ -44,184 +72,111 @@ async function resolveMeasuredToolContext(): Promise<{
   tools: LLMToolSpec[];
   hidden: LLMToolDescriptor[];
   deferredToolsReminder: string;
+  /** The listing line of each deferred tool, as the reminder carries it. */
+  listingLines: ReadonlyMap<LLMToolDescriptor, string>;
+  /** The MCP server of each tool one serves, by the tool's spec. */
+  serverOf: ReadonlyMap<LLMToolSpec, string | undefined>;
 }> {
   const sessionId = getSessionService().getCurrentSessionId();
   const allTools = await generateToolsFromRegistry({ sessionId });
+  const surfacePolicy = getToolExecutionSurfacePolicy();
 
-  return resolveEffectiveToolContext({
-    allTools,
-    loaded: getDeferredToolsService().getLoaded(sessionId),
-    toolExecutionMode: getEffectiveToolExecutionMode(),
-  });
+  return {
+    ...resolveEffectiveToolContext({
+      allTools,
+      loaded: getDeferredToolsService().getLoaded(sessionId),
+      surfacePolicy,
+    }),
+    listingLines: deferredToolLines(allTools, surfacePolicy),
+    serverOf: new Map(
+      allTools.map((tool) => [tool.spec, tool.mcpIdentity?.serverName])
+    ),
+  };
 }
 
-function addMcpServerChars(
-  servers: Map<string, McpServerStats>,
-  serverName: string,
-  chars: number
-): void {
-  if (!serverName) return;
+const NO_TOOLS: Awaited<ReturnType<typeof resolveMeasuredToolContext>> = {
+  tools: [],
+  hidden: [],
+  deferredToolsReminder: '',
+  listingLines: new Map(),
+  serverOf: new Map(),
+};
 
-  const existing = servers.get(serverName);
-  if (existing) {
-    existing.toolCount += 1;
-    existing.chars += chars;
-    return;
-  }
-
-  servers.set(serverName, {
-    name: serverName,
-    toolCount: 1,
-    chars,
-  });
-}
-
-function measureHiddenMcpReminderChars(hidden: LLMToolDescriptor[]): number {
-  return hidden.reduce((sum, tool) => {
-    if (!getMcpServerName(tool.spec.name)) {
-      return sum;
-    }
-    return sum + formatDeferredToolLine(tool).length;
-  }, 0);
-}
-
-export function measureSystemPromptChars(
-  modelId: string,
-  modelProvider: string
-): number {
-  try {
-    const blocks = buildSystemMessageBlocks({
-      modelId: modelId as Parameters<
-        typeof buildSystemMessageBlocks
-      >[0]['modelId'],
-      modelProvider: modelProvider as Parameters<
-        typeof buildSystemMessageBlocks
-      >[0]['modelProvider'],
-      tools: [],
-      outputStylePrompt: previewSessionOutputStylePrompt(),
+/**
+ * What the next request's tools cost. Each exposed schema counts in full,
+ * an MCP tool's under its server. A hidden deferred tool costs only its line
+ * in the deferred-tools listing: an MCP tool's line counts under its server,
+ * and the rest of the listing is one first-party part. A tool inventory that
+ * fails to resolve measures as no tools and warns once per process, like the
+ * other inputs to the `/context` breakdown.
+ */
+export async function measureToolContext(): Promise<MeasuredToolContext> {
+  const { tools, hidden, deferredToolsReminder, listingLines, serverOf } =
+    await resolveMeasuredToolContext().catch((error: unknown) => {
+      logWarnOnce(
+        'contextBreakdown:toolContext',
+        '[contextBreakdown] Failed to resolve the tool context; measuring no tools',
+        { cause: error }
+      );
+      return NO_TOOLS;
     });
-    let chars = 0;
-    for (const block of blocks) {
-      chars += (block.text ?? '').length;
-    }
-    return chars;
-  } catch {
-    return 0;
+  const firstParty: MeasuredPart[] = [];
+  const servers = new Map<string, MeasuredPart[]>();
+  const addMcp = (server: string, part: MeasuredPart) => {
+    const parts = servers.get(server);
+    if (parts) parts.push(part);
+    else servers.set(server, [part]);
+  };
+
+  for (const tool of tools) {
+    const part = { name: tool.name, chars: measureToolSpecChars(tool) };
+    const server = serverOf.get(tool);
+    if (server) addMcp(server, part);
+    else firstParty.push(part);
   }
+
+  let hiddenMcpLineChars = 0;
+  for (const tool of hidden) {
+    const server = tool.mcpIdentity?.serverName;
+    if (!server) continue;
+    const chars = listingLines.get(tool)?.length ?? 0;
+    hiddenMcpLineChars += chars;
+    addMcp(server, { name: tool.spec.name, chars });
+  }
+  const listingChars = deferredToolsReminder.length - hiddenMcpLineChars;
+  if (listingChars > 0) {
+    firstParty.push({
+      name: ContextPartName.DeferredTools,
+      chars: listingChars,
+    });
+  }
+
+  return {
+    tools: firstParty,
+    mcpServers: [...servers].map(([name, parts]) => ({ name, tools: parts })),
+  };
 }
 
-export async function measureToolsChars(): Promise<number> {
-  try {
-    const { tools, hidden, deferredToolsReminder } =
-      await resolveMeasuredToolContext();
-    let chars = 0;
-    for (const tool of tools) {
-      if (getMcpServerName(tool.name)) {
-        continue;
-      }
-      chars += measureToolSpecChars(tool);
+/**
+ * Characters a conversation content block costs. System reminders inside
+ * text are excluded: callers measure them separately via
+ * splitSystemReminders.
+ */
+export function measureContentBlockChars(block: ContentBlock): number {
+  switch (block.type) {
+    case MessageContentBlockType.Text:
+      return splitSystemReminders(block.text).rest.length;
+    case MessageContentBlockType.Thinking:
+      return block.thinking.length;
+    case MessageContentBlockType.ToolResult: {
+      const c = block.modelContent ?? block.content;
+      return typeof c === 'string' ? c.length : countJsonLength(c);
     }
-    chars += Math.max(
-      0,
-      deferredToolsReminder.length - measureHiddenMcpReminderChars(hidden)
-    );
-    return chars;
-  } catch {
-    return 0;
+    case MessageContentBlockType.ToolUse:
+      return block.name.length + countJsonLength(block.input);
+    default:
+      return countJsonLength(block);
   }
-}
-
-export async function measureMcpToolsChars(): Promise<{
-  totalChars: number;
-  servers: McpServerStats[];
-}> {
-  try {
-    const { tools, hidden } = await resolveMeasuredToolContext();
-    const servers = new Map<string, McpServerStats>();
-    let totalChars = 0;
-
-    for (const tool of tools) {
-      const serverName = getMcpServerName(tool.name);
-      if (!serverName) continue;
-
-      const chars = measureToolSpecChars(tool);
-      totalChars += chars;
-      addMcpServerChars(servers, serverName, chars);
-    }
-
-    for (const tool of hidden) {
-      const serverName = getMcpServerName(tool.spec.name);
-      if (!serverName) continue;
-
-      const chars = formatDeferredToolLine(tool).length;
-      totalChars += chars;
-      addMcpServerChars(servers, serverName, chars);
-    }
-    return { totalChars, servers: [...servers.values()] };
-  } catch {
-    return { totalChars: 0, servers: [] };
-  }
-}
-
-export function measureMessagesChars(
-  conversationHistory: RawMessage[]
-): number {
-  let chars = 0;
-
-  for (const msg of conversationHistory) {
-    const content = Array.isArray(msg.content) ? msg.content : [];
-    for (const block of content) {
-      if (typeof block === 'string') {
-        chars += (block as string).length;
-        continue;
-      }
-      if (typeof block !== 'object' || block === null) continue;
-      const b = block as Record<string, unknown>;
-      switch (b.type) {
-        case 'text': {
-          const text = typeof b.text === 'string' ? b.text : '';
-          if (text.includes(SYSTEM_REMINDER_START)) {
-            const stripped = text.replace(
-              new RegExp(
-                `${escapeRegex(SYSTEM_REMINDER_START)}[\\s\\S]*?${escapeRegex(SYSTEM_REMINDER_END)}`,
-                'g'
-              ),
-              ''
-            );
-            chars += stripped.length;
-          } else {
-            chars += text.length;
-          }
-          break;
-        }
-        case 'thinking': {
-          const thinking = typeof b.thinking === 'string' ? b.thinking : '';
-          chars += thinking.length;
-          break;
-        }
-        case 'tool_result': {
-          const c = b.content !== undefined ? b.content : '';
-          if (typeof c === 'string') {
-            chars += c.length;
-          } else {
-            chars += safeJsonLength(c);
-          }
-          break;
-        }
-        case 'tool_use': {
-          const name = typeof b.name === 'string' ? b.name : '';
-          chars += name.length;
-          chars += safeJsonLength(b.input);
-          break;
-        }
-        default:
-          chars += safeJsonLength(b);
-          break;
-      }
-    }
-  }
-
-  return chars;
 }
 
 export function measureDroidDescriptionChars(droid: CustomDroid): number {

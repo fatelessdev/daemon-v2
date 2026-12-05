@@ -1,7 +1,10 @@
 import { z } from 'zod';
 
 import { SKILL_CLI_TOOL_ID } from '@factory/droid-sdk-core/protocol/droid';
-import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  DROID_TOOL_NAMES,
+  ToolExecutionLocation,
+} from '@factory/droid-sdk-core/protocol/tools';
 
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
@@ -13,7 +16,7 @@ const skillToolSchema = z.object({
 
 export const skillTool = createTool({
   id: SKILL_CLI_TOOL_ID,
-  llmId: 'Skill',
+  llmId: DROID_TOOL_NAMES.Skill,
   uiGroupId: ToolUIGroupId.ExecuteTerminalCommand,
   displayName: 'Skill',
   description: '',

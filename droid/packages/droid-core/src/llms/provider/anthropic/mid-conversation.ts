@@ -6,11 +6,11 @@
  * a schema is loaded, it replaces the placeholder in later tool arrays and a
  * ToolSearch result references it. Provider-specific references are derived
  * from the durable text transcript and are never persisted.
+ *
+ * System messages: harness-authored reminder rows go out as mid-conversation
+ * `system` messages, placed where Claude accepts them.
  */
 
-import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
-import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { isAnthropicReasoningEffort } from '@factory/utils/llm/providers/anthropic';
 import { toolResultText } from '@factory/utils/messages';
 
 import {
@@ -21,104 +21,22 @@ import {
   ANTHROPIC_TOOL_NAME_MAX_LENGTH,
   DEFERRED_TOOL_PLACEHOLDER_NAME,
 } from '../../client/constants';
-import { sanitizeAnthropicTools } from '../../client/converters';
+import {
+  claudeSystemReminderIndexes,
+  sanitizeAnthropicTools,
+} from '../../client/converters';
 import { sanitizeToolNameForProvider } from '../../client/tool-call-ids';
 
-import type {
-  AnthropicMessageParamWithSystem,
-  MidConversationToolChangesPlan,
-} from './types';
+import type { MidConversationToolChangesPlan } from './types';
 import type Anthropic from '@anthropic-ai/sdk';
-import type { FactoryDroidMessageWithCaching } from '@factory/droid-sdk-core/protocol/sessionV2';
-import type { AnthropicReasoningEffort } from '@factory/utils/llm/types';
-
-export function buildMidConversationEffortPlan({
-  sourceMessages,
-  messages,
-  modelId,
-  currentReasoningEffort,
-}: {
-  sourceMessages: readonly FactoryDroidMessageWithCaching[];
-  messages: readonly AnthropicMessageParamWithSystem[];
-  modelId: string;
-  currentReasoningEffort: ReasoningEffort;
-}):
-  | {
-      baseReasoningEffort: ReasoningEffort;
-      messages: AnthropicMessageParamWithSystem[];
-    }
-  | undefined {
-  if (!isAnthropicReasoningEffort(currentReasoningEffort)) {
-    return undefined;
-  }
-
-  let firstAssistantIndex: number | undefined;
-  let nextEffort = currentReasoningEffort;
-  let hasEffortTransition = false;
-  const effortByMessageIndex: Array<AnthropicReasoningEffort | undefined> = [];
-  for (let index = sourceMessages.length - 1; index >= 0; index -= 1) {
-    const sourceMessage = sourceMessages[index]!;
-    if (sourceMessage.role === MessageRole.Assistant) {
-      if (sourceMessage.modelId !== modelId) {
-        if (firstAssistantIndex === undefined) return undefined;
-        break;
-      }
-      if (!isAnthropicReasoningEffort(sourceMessage.reasoningEffort)) {
-        return undefined;
-      }
-      firstAssistantIndex = index;
-      hasEffortTransition ||= sourceMessage.reasoningEffort !== nextEffort;
-      nextEffort = sourceMessage.reasoningEffort;
-    } else {
-      effortByMessageIndex[index] = nextEffort;
-    }
-  }
-
-  if (firstAssistantIndex === undefined || !hasEffortTransition) {
-    return undefined;
-  }
-
-  const baseReasoningEffort = nextEffort;
-  let activeEffort = baseReasoningEffort;
-  const output: AnthropicMessageParamWithSystem[] = [];
-  let hasChanges = false;
-  let sourceIndex = 0;
-  for (const message of messages) {
-    if (message.role === 'system') {
-      output.push(message);
-      continue;
-    }
-    const sourceMessage = sourceMessages[sourceIndex];
-    if (!sourceMessage) return undefined;
-    const targetEffort = effortByMessageIndex[sourceIndex];
-    if (
-      sourceIndex > firstAssistantIndex &&
-      targetEffort &&
-      targetEffort !== activeEffort
-    ) {
-      output.push({
-        role: 'system',
-        content: [],
-        output_config: { effort: targetEffort },
-      });
-      activeEffort = targetEffort;
-      hasChanges = true;
-    }
-    output.push(message);
-    sourceIndex += 1;
-  }
-
-  return hasChanges && sourceIndex === sourceMessages.length
-    ? { baseReasoningEffort, messages: output }
-    : undefined;
-}
+import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 function normalizeToolName(name: string): string {
   return sanitizeToolNameForProvider(name, ANTHROPIC_TOOL_NAME_MAX_LENGTH);
 }
 
 function contentBlocks(
-  content: AnthropicMessageParamWithSystem['content']
+  content: Anthropic.MessageParam['content']
 ): readonly Anthropic.ContentBlockParam[] {
   return typeof content === 'string' ? [] : content;
 }
@@ -135,7 +53,7 @@ function containsOnlyLoadedToolLines(text: string): boolean {
 
 /** Collect deferred schemas evidenced by the transcript. */
 function collectTranscriptToolEvidence(
-  messages: readonly AnthropicMessageParamWithSystem[],
+  messages: readonly Anthropic.MessageParam[],
   deferredToolNames: ReadonlySet<string>
 ): {
   loaded: Set<string>;
@@ -178,9 +96,9 @@ function collectTranscriptToolEvidence(
  * results remain text and their loaded schemas use the regular eager path.
  */
 function injectDeferredToolReferences(
-  messages: readonly AnthropicMessageParamWithSystem[],
+  messages: readonly Anthropic.MessageParam[],
   referencableToolNames: ReadonlySet<string>
-): AnthropicMessageParamWithSystem[] {
+): Anthropic.MessageParam[] {
   const toolSearchUseIds = new Set<string>();
   for (const message of messages) {
     for (const block of contentBlocks(message.content)) {
@@ -254,7 +172,7 @@ export function buildMidConversationToolChangesPlan({
   deferredToolNames: readonly string[];
   /** Deferred tools the host has marked loaded for this session. */
   loadedToolNames: readonly string[];
-  messages: readonly AnthropicMessageParamWithSystem[];
+  messages: readonly Anthropic.MessageParam[];
 }): MidConversationToolChangesPlan {
   const sanitizedCatalog = sanitizeAnthropicTools(catalogTools).map((tool) => {
     const { cache_control: _cacheControl, ...toolWithoutCacheControl } = tool;
@@ -306,4 +224,49 @@ export function buildMidConversationToolChangesPlan({
     ],
     messages: injectDeferredToolReferences(messages, referencableToolNames),
   };
+}
+
+/**
+ * `messages` with the reminder rows {@link claudeSystemReminderIndexes} picks
+ * sent as mid-conversation `system` messages. Claude accepts one only right
+ * after a user turn and before the next assistant turn, so those rows move,
+ * in order, behind the other reminders that follow them in their run between
+ * two assistant turns. Each run is placed from its own rows
+ * alone, so a run an assistant turn already answered renders the same bytes
+ * on every later request, which keeps the cached prefix and the signed
+ * thinking after it valid.
+ *
+ * `sourceMessages` are the rows `messages` was converted from, one to one;
+ * any other pairing leaves `messages` as they are.
+ */
+export function placeHarnessRemindersAsSystemMessages(
+  sourceMessages: readonly Pick<
+    FactoryDroidMessage,
+    'id' | 'role' | 'visibility' | 'content'
+  >[],
+  messages: readonly Anthropic.MessageParam[]
+): Anthropic.MessageParam[] {
+  if (sourceMessages.length !== messages.length) return [...messages];
+  const system = claudeSystemReminderIndexes(sourceMessages);
+  const result: Anthropic.MessageParam[] = [];
+  let run: { message: Anthropic.MessageParam; system: boolean }[] = [];
+  const flushRun = () => {
+    for (const row of run) if (!row.system) result.push(row.message);
+    for (const row of run) {
+      if (row.system) {
+        result.push({ role: 'system', content: row.message.content });
+      }
+    }
+    run = [];
+  };
+  for (const [index, message] of messages.entries()) {
+    if (message.role === 'assistant') {
+      flushRun();
+      result.push(message);
+      continue;
+    }
+    run.push({ message, system: system.has(index) });
+  }
+  flushRun();
+  return result;
 }

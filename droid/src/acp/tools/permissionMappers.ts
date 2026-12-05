@@ -5,7 +5,7 @@ import {
 
 import { mapOutcomeToKind } from '@/acp/tools/mapOutcomeToKind';
 
-import type { PermissionOption } from '@agentclientprotocol/sdk';
+import type { PermissionOption } from '@agentclientprotocol/sdk/unstable';
 
 /**
  * Get the appropriate quantifier for batch labels based on tool count

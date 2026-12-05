@@ -1,15 +1,13 @@
-import { ModelID, ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import { ModelID } from '@factory/droid-sdk-core/protocol/llm';
 
 import {
   MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS,
   MISSION_ORCHESTRATOR_RECOMMENDED_MODELS,
+  REASONING_EFFORT_LABELS,
 } from './constants';
 import { MODEL_REGISTRY } from './model-registry';
 
-const REASONING_EFFORT_LABELS: Record<string, string> = {
-  [ReasoningEffort.High]: 'High',
-  [ReasoningEffort.ExtraHigh]: 'Extra High',
-};
+const effortLabels: Readonly<Record<string, string>> = REASONING_EFFORT_LABELS;
 
 function formatList(items: readonly string[]): string {
   if (items.length <= 1) return items[0] ?? '';
@@ -24,9 +22,7 @@ function buildMissionWarning(): string {
     )
   );
   const efforts = formatList(
-    MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS.map(
-      (e) => REASONING_EFFORT_LABELS[e] ?? e
-    )
+    MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS.map((e) => effortLabels[e] ?? e)
   );
   return `${models} with ${efforts} thinking are recommended for mission orchestration. Other models may not perform as well.`;
 }

@@ -1,4 +1,5 @@
 import { sumTokenUsage as sumTokenUsageImpl } from '@factory/daemon-sdk';
+import { TokenCountsScope } from '@factory/droid-sdk-core/protocol/droid';
 
 import type { SessionUsageSummary } from '@factory/common/session';
 import type {
@@ -38,6 +39,25 @@ export function normalizeSessionTokenUsage(
 }
 
 /**
+ * Whether usage may hold managed-inference token counts: it has counts and its
+ * writer did not mark them BYOK-only (untagged counts may predate the proxy
+ * withholding them).
+ */
+export function mayHoldManagedTokenCounts(usage: Partial<TokenUsage>): boolean {
+  if (usage.tokenCountsScope === TokenCountsScope.ByokOnly) return false;
+  const counts = normalizeSessionTokenUsage(usage);
+  // Checked one by one: some BYOK gateways report negative counts, which a
+  // sum would let cancel out positive managed ones.
+  return [
+    counts.inputTokens,
+    counts.outputTokens,
+    counts.cacheCreationTokens,
+    counts.cacheReadTokens,
+    counts.thinkingTokens,
+  ].some((count) => count > 0);
+}
+
+/**
  * Field-wise max of two token usages. Because a session's cumulative usage is
  * monotonically increasing, taking the max reconciles two snapshots of the
  * same counter (e.g. in-memory vs on-disk) without double counting.
@@ -61,20 +81,36 @@ export function mergeSessionTokenUsage(
       left.factoryCredits ?? 0,
       right.factoryCredits ?? 0
     ),
+    ...((left.tokenCountsScope === TokenCountsScope.ByokOnly ||
+      right.tokenCountsScope === TokenCountsScope.ByokOnly) &&
+      !mayHoldManagedTokenCounts(left) &&
+      !mayHoldManagedTokenCounts(right) && {
+        tokenCountsScope: TokenCountsScope.ByokOnly,
+      }),
   };
 }
 
-/** A session's own usage plus every child's rolled-up contribution. */
+/**
+ * A session's own usage plus every child's rolled-up contribution. The sum is
+ * BYOK-only when the session's own counts are and no child may hold managed
+ * counts, since a subagent can run a different model than its parent.
+ */
 export function computeSessionInclusiveTokenUsage(
   settings: Pick<
     SessionSettings,
     'tokenUsage' | 'childInclusiveTokenUsageBySessionId'
   >
 ): TokenUsage {
-  return sumTokenUsage([
-    settings.tokenUsage ?? {},
-    ...Object.values(settings.childInclusiveTokenUsageBySessionId ?? {}),
-  ]);
+  const children = Object.values(
+    settings.childInclusiveTokenUsageBySessionId ?? {}
+  );
+  const byokOnly =
+    settings.tokenUsage?.tokenCountsScope === TokenCountsScope.ByokOnly &&
+    !children.some(mayHoldManagedTokenCounts);
+  return {
+    ...sumTokenUsage([settings.tokenUsage ?? {}, ...children]),
+    ...(byokOnly && { tokenCountsScope: TokenCountsScope.ByokOnly }),
+  };
 }
 
 /**
@@ -123,5 +159,59 @@ export function getSessionUsageSummary(
     factoryCredits >= 0
       ? { factoryCredits }
       : {}),
+    ...(usage.tokenCountsScope && { tokenCountsScope: usage.tokenCountsScope }),
   };
+}
+
+/**
+ * The usage a viewer may see. A viewer that cannot see managed-inference token
+ * counts (see `canViewManagedTokenCounts`) keeps a usage's counts only when
+ * its writer marked them BYOK-only; older CLIs and historical sessions upload
+ * every call's counts untagged, so those read as zero. Credits are untouched,
+ * and the result is marked BYOK-only so a second projection is a no-op.
+ */
+export function toViewerTokenUsage<T extends Partial<TokenUsage>>(
+  usage: T,
+  { canViewManagedTokenCounts }: { canViewManagedTokenCounts: boolean }
+): T {
+  if (canViewManagedTokenCounts) return usage;
+  if (usage.tokenCountsScope === TokenCountsScope.ByokOnly) return usage;
+  return {
+    ...usage,
+    ...(usage.inputTokens !== undefined && { inputTokens: 0 }),
+    ...(usage.outputTokens !== undefined && { outputTokens: 0 }),
+    ...(usage.cacheCreationTokens !== undefined && { cacheCreationTokens: 0 }),
+    ...(usage.cacheReadTokens !== undefined && { cacheReadTokens: 0 }),
+    ...(usage.thinkingTokens !== undefined && { thinkingTokens: 0 }),
+    tokenCountsScope: TokenCountsScope.ByokOnly,
+  };
+}
+
+/**
+ * A loaded session's own figure is current. Once observation drops, the store
+ * keeps the last figure it heard while the backend listing catches up on a
+ * poll; both count up, so the field-wise max is the freshest reading.
+ */
+export function pickMissionSessionUsage({
+  canViewManagedTokenCounts,
+  isLoaded,
+  live: reportedLive,
+  listed: reportedListed,
+}: {
+  canViewManagedTokenCounts: boolean;
+  isLoaded: boolean;
+  live: Partial<TokenUsage> | undefined;
+  listed: Partial<TokenUsage> | null | undefined;
+}): Partial<TokenUsage> | undefined {
+  // Project both figures before the max, so an untagged figure holding
+  // managed-inference counts never outweighs a BYOK-only one.
+  const viewer = { canViewManagedTokenCounts };
+  const live = reportedLive && toViewerTokenUsage(reportedLive, viewer);
+  const listed = reportedListed && toViewerTokenUsage(reportedListed, viewer);
+  if (!listed || (live && isLoaded)) return live;
+  if (!live) return listed;
+  const merged = mergeSessionTokenUsage(live, listed);
+  return canViewManagedTokenCounts
+    ? merged
+    : { ...merged, tokenCountsScope: TokenCountsScope.ByokOnly };
 }

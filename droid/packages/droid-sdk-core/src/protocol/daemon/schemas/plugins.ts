@@ -1,9 +1,12 @@
 import z from 'zod';
 
-import { DaemonDroidMethod } from './enums';
 import { SettingsLevel } from '../../settings';
 import { JsonRpcBaseRequestSchema } from '../../shared';
-import { filterInvalidArrayEntries } from '../../shared/schemas';
+import {
+  filterInvalidArrayEntries,
+  readableListSchema,
+} from '../../shared/schemas';
+import { DaemonDroidMethod } from './enums';
 
 const GitRefSchema = z.string().trim().min(1);
 const GitShaSchema = z
@@ -90,6 +93,17 @@ export const DaemonListInstalledPluginsResultSchema = z.object({
         .catch(undefined),
     })
   ),
+  // Optional for back-compat with daemons that predate load warnings.
+  // `component` is a plain string so a component kind added later still shows.
+  loadWarnings: readableListSchema(
+    z.object({
+      pluginId: z.string(),
+      component: z.string(),
+      error: z.string(),
+    })
+  )
+    .optional()
+    .catch(undefined),
 });
 
 // ── INSTALL_PLUGIN ───────────────────────────────────────────────────

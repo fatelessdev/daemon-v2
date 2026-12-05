@@ -1,3 +1,4 @@
+import { canonicalizeDisabledReasoningEfforts } from '@factory/utils/policy';
 import {
   mergeSandboxSettings,
   unionMergeArrays,
@@ -24,6 +25,31 @@ function deepMergeObjects(
   }
 
   return result;
+}
+
+/**
+ * Per-model union of two layers' reasoning level rules: a level disabled at
+ * any layer stays disabled.
+ */
+export function unionDisabledReasoningEfforts(
+  higher: ModelPolicy['disabledReasoningEfforts'],
+  lower: ModelPolicy['disabledReasoningEfforts']
+): ModelPolicy['disabledReasoningEfforts'] {
+  return canonicalizeDisabledReasoningEfforts(
+    Object.fromEntries(
+      [
+        ...new Set([...Object.keys(higher ?? {}), ...Object.keys(lower ?? {})]),
+      ].map((modelId) => [
+        modelId,
+        [higher, lower]
+          // A key such as "constructor" owned by one layer only would
+          // otherwise read the other layer's inherited prototype member.
+          .flatMap((rules) =>
+            rules && Object.hasOwn(rules, modelId) ? (rules[modelId] ?? []) : []
+          ),
+      ])
+    )
+  );
 }
 
 function mergeModelPolicy(
@@ -56,6 +82,10 @@ function mergeModelPolicy(
       higher.allowFactoryRouterByok ?? lower.allowFactoryRouterByok,
     factoryRouterByokOnly:
       higher.factoryRouterByokOnly ?? lower.factoryRouterByokOnly,
+    disabledReasoningEfforts: unionDisabledReasoningEfforts(
+      higher.disabledReasoningEfforts,
+      lower.disabledReasoningEfforts
+    ),
   };
 }
 

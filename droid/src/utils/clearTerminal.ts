@@ -8,11 +8,11 @@ const ITERM_CLEAR_SCROLLBACK = `${ESC}]1337;ClearScrollback\x07`;
 
 type PassthroughWrapper = (sequence: string) => string;
 
-function wrapTmuxPassthrough(sequence: string): string {
+export function wrapTmuxPassthrough(sequence: string): string {
   return `${ESC}Ptmux;${sequence.replaceAll(ESC, `${ESC}${ESC}`)}${ESC}\\`;
 }
 
-function wrapScreenPassthrough(sequence: string): string {
+export function wrapScreenPassthrough(sequence: string): string {
   return `${ESC}P${sequence}${ESC}\\`;
 }
 

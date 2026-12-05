@@ -9,7 +9,6 @@ import {
 } from '@/components/tools/registry/types';
 import { getI18n } from '@/i18n';
 
-// eslint-disable-next-line factory/constants-file-organization
 export const IdeDiagnosticsTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const uri = input.uri as string;

@@ -24,23 +24,25 @@ import {
   waitForScriptCliTool,
   webSearchTool,
 } from '@factory/droid-core/tools/definitions';
-import {
-  ModelID,
-  ReasoningEffort as LlmReasoningEffort,
-} from '@factory/droid-sdk-core/protocol/llm';
+import { ReasoningEffort as LlmReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { logWarn } from '@factory/logging';
 import {
   isLatestModelAlias,
   isRouterModel,
   resolveFileEditToolProfile,
   resolveLatestModelAlias,
+  resolveModelId,
 } from '@factory/utils/llm';
 import { findCustomModel } from '@factory/utils/models';
 
 import { getReadOnlyModeToolIds } from '@/exec/tool-groups';
-import { selectMcpTools } from '@/mcp/utils';
+import {
+  formatMcpSelector,
+  isMcpSelector,
+  parseMcpSelector,
+  selectMcpTools,
+} from '@/mcp/utils';
 import { getTuiModelConfig } from '@/models/config';
-import { listCustomModelIds } from '@/models/modelRegistry';
 import { DroidConfig } from '@/services/droids/types';
 import { getSettingsService } from '@/services/SettingsService';
 import { getTUIToolRegistry } from '@/tools/registry';
@@ -51,17 +53,21 @@ import type {
   DroidToolConfig,
   DroidValidationResult,
 } from '@factory/common/settings';
+import type { FactoryTool } from '@factory/droid-core/tools/types';
 import type { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
-
-// Cache for available tools to avoid repeated registry access
-// Note: MCP tools are NOT cached since they change dynamically
-let cachedBuiltInTools: string[] | null = null;
-let cachedToolCategories: Record<string, string[]> | null = null;
 
 interface DroidToolSelectionOptions {
   tools?: DroidToolConfig;
   model?: DroidModel;
   mcpServers?: string[];
+}
+
+interface DroidToolNormalization {
+  resolved: string[];
+  selected: string[];
+  persisted: DroidToolConfig | undefined;
+  errors: string[];
+  warnings: string[];
 }
 
 const toolId = (definition: { llmId?: string; id: string }): string =>
@@ -96,20 +102,21 @@ const TOOL_IDS = {
 // Tool names droid configs may still use. The Slack tools used their registry
 // ids as model-facing names before taking PascalCase llmIds, so configs written
 // then name the ids; resolving them here keeps those configs valid.
-const LEGACY_TOOL_ALIASES: Readonly<Record<string, string>> = {
-  MultiEdit: TOOL_IDS.Edit,
-  ...Object.fromEntries(
-    [
-      slackPostFileTool,
-      slackPostMessageTool,
-      slackCreateOrUpdateCodeChannelTool,
-      slackArchiveCodeChannelTool,
-      slackListChannelsTool,
-    ]
-      .filter((tool) => tool.llmId && tool.llmId !== tool.id)
-      .map((tool) => [tool.id, toolId(tool)])
-  ),
-};
+// A `Map`, not an object literal: a droid config can name any string, and on
+// an object literal `constructor` or `toString` would resolve to an
+// `Object.prototype` member instead of to no alias.
+const LEGACY_TOOL_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['MultiEdit', TOOL_IDS.Edit],
+  ...[
+    slackPostFileTool,
+    slackPostMessageTool,
+    slackCreateOrUpdateCodeChannelTool,
+    slackArchiveCodeChannelTool,
+    slackListChannelsTool,
+  ]
+    .filter((tool) => tool.llmId && tool.llmId !== tool.id)
+    .map((tool): [string, string] => [tool.id, toolId(tool)]),
+]);
 
 // Script and WaitForScript are the execution-surface carrier, owned by the
 // session's toolExecutionMode rather than by a droid's allowlist: the allowlist
@@ -140,59 +147,60 @@ const USER_VISIBLE_TOOL_IDS = [
   TOOL_IDS.Task,
 ];
 /**
- * Get built-in tool names from the registry (cached)
+ * Get built-in tool names from the registry. Read live, never cached: the
+ * registry gains and loses tools during a session (feature-gated, connector,
+ * Task), and a Task launch refuses a droid naming a tool this list lacks.
  */
 function getBuiltInTools(): string[] {
-  if (cachedBuiltInTools) {
-    return cachedBuiltInTools;
-  }
-
-  const registry = getTUIToolRegistry();
-  const tools = registry.getAllTools();
-
   const unique = new Set<string>();
-  for (const tool of tools) {
+  for (const tool of getTUIToolRegistry().getAllTools()) {
     const id = tool.llmId || tool.id;
     if (FORBIDDEN_TOOL_IDS.has(id) || tool.isMcpTool) {
       continue;
     }
     unique.add(id);
   }
-
-  cachedBuiltInTools = Array.from(unique);
-  return cachedBuiltInTools;
+  return Array.from(unique);
 }
 
 /**
- * Get MCP tool names from the registry.
- * NOT cached - MCP tools can change dynamically as servers connect/disconnect.
+ * The name a droid's `tools` list gives `tool`. An MCP tool's llmId is
+ * allocated against every other connected tool, so it moves when another
+ * server joins or leaves; a droid names the server/tool pair instead, by its
+ * exact `mcp:<server>/<tool>` identity.
  */
+export function droidToolName(tool: FactoryTool): string {
+  return tool.mcpIdentity
+    ? formatMcpSelector(tool.mcpIdentity.serverName, tool.mcpIdentity.toolName)
+    : tool.llmId || tool.id;
+}
+
+/**
+ * Get the tools configured MCP servers serve, from the registry.
+ */
+function getMcpServerTools(): FactoryTool[] {
+  return getTUIToolRegistry()
+    .getAllTools()
+    .filter((tool) => tool.mcpIdentity);
+}
+
 function getMcpTools(): string[] {
-  const registry = getTUIToolRegistry();
-  const tools = registry.getAllTools();
-
-  const mcpTools: string[] = [];
-  for (const tool of tools) {
-    if (tool.isMcpTool) {
-      const id = tool.llmId || tool.id;
-      mcpTools.push(id);
-    }
-  }
-
-  return mcpTools;
+  return getMcpServerTools().map(droidToolName);
 }
 
 function getMcpToolsForServers(serverNames: string[]): string[] {
-  const registry = getTUIToolRegistry();
-
   return selectMcpTools(
-    registry.getAllTools(),
+    getMcpServerTools(),
     serverNames.map((serverName) => ({ serverName }))
-  ).map((tool) => tool.llmId || tool.id);
+  ).map(droidToolName);
 }
 
 /**
- * Get all available tool names from the registry (built-in + MCP)
+ * Get every tool name a droid can name: built-in tools plus MCP server tools.
+ * The editor's tools are in neither list: they speak the MCP protocol but no
+ * configured server serves them, and they exist only while an editor is
+ * attached, so a droid naming one would be valid or not depending on the
+ * attach.
  */
 function getAvailableTools(): string[] {
   return [...getBuiltInTools(), ...getMcpTools()];
@@ -201,11 +209,7 @@ function getAvailableTools(): string[] {
 /**
  * Tool categories for predefined tool configurations
  */
-function getToolCategories(): Record<string, string[]> {
-  if (cachedToolCategories) {
-    return cachedToolCategories;
-  }
-
+function getToolCategories(): ReadonlyMap<string, string[]> {
   const allTools = getAvailableTools();
 
   // Define tool categories based on the UI requirements
@@ -219,17 +223,17 @@ function getToolCategories(): Record<string, string[]> {
   const executeTools = [TOOL_IDS.Execute];
   const webTools = [TOOL_IDS.WebSearch, TOOL_IDS.FetchUrl];
 
-  cachedToolCategories = {
+  // Keyed by the droid's own `tools` string, so a `Map` for the same reason
+  // as LEGACY_TOOL_ALIASES.
+  return new Map([
     // Individual categories
-    'read-only': allTools.filter((t) => readOnlyTools.includes(t)),
-    edit: allTools.filter((t) => editTools.includes(t)),
-    execute: allTools.filter((t) => executeTools.includes(t)),
-    execution: allTools.filter((t) => executeTools.includes(t)), // Keep for backwards compatibility
-    web: allTools.filter((t) => webTools.includes(t)),
-    mcp: [], // MCP tools are dynamically registered
-  };
-
-  return cachedToolCategories;
+    ['read-only', allTools.filter((t) => readOnlyTools.includes(t))],
+    ['edit', allTools.filter((t) => editTools.includes(t))],
+    ['execute', allTools.filter((t) => executeTools.includes(t))],
+    ['execution', allTools.filter((t) => executeTools.includes(t))], // Keep for backwards compatibility
+    ['web', allTools.filter((t) => webTools.includes(t))],
+    ['mcp', []], // MCP tools are dynamically registered
+  ]);
 }
 
 /**
@@ -237,24 +241,14 @@ function getToolCategories(): Record<string, string[]> {
  */
 export class DroidValidator {
   /**
-   * Invalidate cached tool lists. Call this when MCP servers are reloaded.
-   * Note: MCP tools are not cached, so this only affects built-in tools cache.
-   */
-  static invalidateToolCaches(): void {
-    cachedBuiltInTools = null;
-    cachedToolCategories = null;
-  }
-
-  /**
    * Validate a complete droid configuration.
-   * Requires availableModels to validate against feature flags.
    *
    * @param config - The droid configuration to validate
-   * @param availableModels - Models available based on feature flags (required)
+   * @param availableModels - Every model the caller accepts, built-in and custom
    */
   static validate(
     config: DroidConfig,
-    availableModels: ModelID[]
+    availableModels: string[]
   ): DroidValidationResult {
     const errors: string[] = [];
     const warnings: string[] = [];
@@ -291,10 +285,9 @@ export class DroidValidator {
 
   /**
    * Validate droid metadata.
-   * Requires availableModels to validate model selection against feature flags.
    *
    * @param metadata - The droid metadata to validate
-   * @param availableModels - Models available based on feature flags (required)
+   * @param availableModels - Every model the caller accepts, built-in and custom
    */
   static validateMetadata(
     metadata: DroidMetadata,
@@ -402,25 +395,58 @@ export class DroidValidator {
     };
   }
 
+  /**
+   * `persisted` is the `tools` value a droid is saved with. A per-tool list
+   * is saved as `resolved`, hidden tools included: an older CLI that cannot
+   * resolve an entry, such as an `mcp:` selector or a disconnected server's
+   * tool, would otherwise find no selected tool and edit the droid as having
+   * every tool. Omitted tools and a policy or category name are saved as
+   * given.
+   */
   static normalizeTools(
     tools?: DroidToolConfig,
     model?: DroidModel
-  ): {
-    resolved: string[];
-    selected: string[];
-    errors: string[];
-    warnings: string[];
-  } {
+  ): DroidToolNormalization {
     const errors: string[] = [];
     const warnings: string[] = [];
     const available = getAvailableTools();
     const availableSet = new Set(available);
+    // Each name an entry can give a tool, mapped to the name the droid saves
+    // it under. An MCP tool is also named by its current llmId, the name its
+    // model sees; normalization keeps its identity instead.
+    const namedBy = new Map<string, string>([
+      ...getBuiltInTools().map((name): [string, string] => [name, name]),
+      ...getMcpServerTools().flatMap((tool): [string, string][] => {
+        const name = droidToolName(tool);
+        return [
+          [tool.llmId || tool.id, name],
+          [name, name],
+        ];
+      }),
+    ]);
+    // A saved identity names one pair and is read back exactly: the selection
+    // grammar folds a server's case when no live server spells it, so it would
+    // read `mcp:QA/x` as `qa/x` once `QA` leaves. A whole-server
+    // `mcp:<server>` names no one tool; `mcpServers` grants a server.
+    const nameOf = (value: string): string | undefined => {
+      if (!isMcpSelector(value)) {
+        return namedBy.get(value);
+      }
+      const selector = parseMcpSelector(value);
+      return selector?.toolName === undefined
+        ? undefined
+        : namedBy.get(
+            formatMcpSelector(selector.serverName, selector.toolName)
+          );
+    };
 
     let requested: string[] = [];
+    let savedAsGiven = false;
 
     if (tools === undefined) {
       warnings.push('No tools specified. Droid will have access to all tools');
       requested = [...available];
+      savedAsGiven = true;
     } else if (typeof tools === 'string') {
       if (tools.includes(',')) {
         requested = tools
@@ -432,15 +458,20 @@ export class DroidValidator {
           'The special value "all" is no longer supported. Omit the tools field to allow every tool.'
         );
       } else if (this.usesReadOnlyPolicy(tools)) {
+        savedAsGiven = true;
         const readOnlyToolIds = getReadOnlyModeToolIds();
+        // The registry also holds tools no droid can name, such as an
+        // attached editor's; the policy grants only the ones a droid can.
         requested = getTUIToolRegistry()
           .getAllTools()
           .filter((tool) => readOnlyToolIds.has(tool.id))
-          .map((tool) => tool.llmId || tool.id);
+          .map(droidToolName)
+          .filter((name) => availableSet.has(name));
       } else {
-        const category = getToolCategories()[tools];
+        const category = getToolCategories().get(tools);
         if (category) {
           requested = [...category];
+          savedAsGiven = true;
         } else {
           requested = [tools];
         }
@@ -468,9 +499,10 @@ export class DroidValidator {
         continue;
       }
 
-      const effectiveValue = LEGACY_TOOL_ALIASES[value] ?? value;
+      const alias = LEGACY_TOOL_ALIASES.get(value);
+      const effectiveValue = alias ?? value;
 
-      if (LEGACY_TOOL_ALIASES[value]) {
+      if (alias !== undefined) {
         warnings.push(
           `Tool ${value} is deprecated and will be replaced with ${effectiveValue}.`
         );
@@ -481,18 +513,19 @@ export class DroidValidator {
         continue;
       }
 
-      if (!availableSet.has(effectiveValue)) {
+      const name = nameOf(effectiveValue);
+      if (name === undefined) {
         invalidTools.add(effectiveValue);
         continue;
       }
 
-      if (seen.has(effectiveValue)) {
-        warnings.push(`Duplicate tool specified: ${effectiveValue}`);
+      if (seen.has(name)) {
+        warnings.push(`Duplicate tool specified: ${name}`);
         continue;
       }
 
-      seen.add(effectiveValue);
-      normalized.push(effectiveValue);
+      seen.add(name);
+      normalized.push(name);
     }
 
     if (invalidTools.size > 0) {
@@ -544,9 +577,11 @@ export class DroidValidator {
       );
     }
 
+    const resolvedTools = Array.from(finalSet);
     return {
-      resolved: Array.from(finalSet),
+      resolved: resolvedTools,
       selected,
+      persisted: savedAsGiven ? tools : resolvedTools,
       errors,
       warnings,
     };
@@ -565,30 +600,36 @@ export class DroidValidator {
   }
 
   /**
-   * Get expanded tool list from configuration
+   * The normalized tool selection with MCP access scoped to `mcpServers`:
+   * `resolved` is the tool list a droid runs with, and `errors` names what
+   * the selection asked for but cannot get.
    */
   static expandTools({
     tools,
     model,
     mcpServers,
-  }: DroidToolSelectionOptions): string[] {
-    const resolved = this.normalizeTools(tools, model).resolved;
+  }: DroidToolSelectionOptions): DroidToolNormalization {
+    const normalization = this.normalizeTools(tools, model);
     if (mcpServers === undefined) {
-      return resolved;
+      return normalization;
     }
 
     const mcpTools = new Set(getMcpTools());
-    return Array.from(
-      new Set([
-        ...resolved.filter((tool) => !mcpTools.has(tool)),
-        ...getMcpToolsForServers(mcpServers),
-      ])
-    );
+    return {
+      ...normalization,
+      resolved: Array.from(
+        new Set([
+          ...normalization.resolved.filter((tool) => !mcpTools.has(tool)),
+          ...getMcpToolsForServers(mcpServers),
+        ])
+      ),
+    };
   }
 
   /**
    * Restrictive complement of a subagent tool allowlist: every registered tool
-   * identifier (built-in, special, and MCP) that is NOT in `enabledToolIds`.
+   * (built-in, special, and MCP), by {@link droidToolName}, that is NOT in
+   * `enabledToolIds`.
    *
    * The Subagents V2 session path can only enforce tool scoping through
    * `disabledToolIds` (session `enabledToolIds` is additive opt-in, never a
@@ -599,30 +640,42 @@ export class DroidValidator {
     const allowSet = new Set(enabledToolIds);
     const complement = new Set<string>();
     for (const tool of getTUIToolRegistry().getAllTools()) {
-      const id = tool.llmId || tool.id;
-      if (!allowSet.has(id)) {
-        complement.add(id);
+      const name = droidToolName(tool);
+      if (!allowSet.has(name)) {
+        complement.add(name);
       }
     }
     return Array.from(complement);
   }
 
+  /**
+   * The ids in a session's opt-in grant whose tools a subagent allowlist
+   * names, so the subagent session can carry them in its `enabledToolIds`.
+   *
+   * The allowlist names each tool by {@link droidToolName}, while opt-in
+   * gates such as the native Slack tools' read the registry id that the grant
+   * stores. Tools whose id equals their model-facing name already match
+   * through the allowlist itself.
+   */
+  static getListedGrantedToolIds(
+    expandedTools: string[],
+    grantedToolIds: string[]
+  ): string[] {
+    const registry = getTUIToolRegistry();
+    return grantedToolIds.filter((id) => {
+      const tool = registry.getTool(id);
+      return tool !== undefined && expandedTools.includes(droidToolName(tool));
+    });
+  }
+
   static getUserSelectableToolIds(): string[] {
-    // Custom droids run as Task children, where depth-one policy strips Task;
-    // remote children disable it explicitly too. Keep the unusable option out
-    // of the picker while preserving already-persisted Task selections through
-    // deriveUserVisibleTools / expandTools.
+    // Custom droids run as Task children, where depth-one policy strips Task.
+    // Keep the unusable option out of the picker while preserving
+    // already-persisted Task selections through deriveUserVisibleTools /
+    // expandTools.
     return USER_VISIBLE_TOOL_IDS.filter(
       (visibleToolId) => visibleToolId !== TOOL_IDS.Task
     );
-  }
-
-  /**
-   * Get MCP tool IDs that can be selected by users.
-   * This is separate from getUserSelectableToolIds() since MCP tools change dynamically.
-   */
-  static getMcpToolIds(): string[] {
-    return getMcpTools();
   }
 
   static deriveUserVisibleTools(
@@ -682,23 +735,27 @@ export class DroidValidator {
     warnings: string[];
     errors: string[];
   } {
-    const normalization = this.normalizeTools(tools, model);
-    const resolved = this.expandTools({ tools, model, mcpServers });
+    const { resolved, selected, warnings, errors } = this.expandTools({
+      tools,
+      model,
+      mcpServers,
+    });
     const userTools = this.deriveUserVisibleTools(resolved, model);
 
-    // A server selection scopes MCP access even when built-in tools are unrestricted.
-    // We check 'selected' rather than 'resolved' because resolved includes hidden tools.
-    const isFullAccess: boolean =
-      mcpServers === undefined &&
-      (!tools || normalization.selected.length === 0);
+    // Only an omitted `tools` grants every tool. An explicit list that
+    // resolves to nothing, such as one naming a disconnected server's tool,
+    // runs with only the hidden tools; showing it as all tools would let
+    // Edit save it unrestricted. A server selection scopes MCP access even
+    // when built-in tools are unrestricted.
+    const isFullAccess = mcpServers === undefined && tools === undefined;
 
     return {
       isFullAccess,
       userTools,
       resolved,
-      selected: normalization.selected,
-      warnings: normalization.warnings,
-      errors: normalization.errors,
+      selected,
+      warnings,
+      errors,
     };
   }
 
@@ -714,22 +771,29 @@ export class DroidValidator {
   }
 
   /**
-   * The concrete model a droid's version wildcard or tier alias (e.g.
-   * `claude-opus-*`) names among `availableModels` right now; undefined
-   * when it names none. Any other value is returned unchanged.
+   * The concrete model a droid's `model` names right now. A version wildcard
+   * or tier alias (e.g. `claude-opus-*`) is the model it names among
+   * `availableModels`, undefined when it names none. An older spelling the
+   * registry still knows (e.g. `gemini-3-pro-preview`) is the id the registry
+   * runs it as. Any other value, a custom model id included, is returned
+   * unchanged: a custom id names only the model saved under exactly that id.
    */
   static resolveLatestModel(
     model: DroidModel | undefined,
     availableModels: string[]
   ): DroidModel | undefined {
-    if (!model || !isLatestModelAlias(model)) return model;
-    return resolveLatestModelAlias(model, (candidate) =>
-      availableModels.includes(candidate)
-    );
+    if (!model) return model;
+    if (isLatestModelAlias(model)) {
+      return resolveLatestModelAlias(model, (candidate) =>
+        availableModels.includes(candidate)
+      );
+    }
+    return resolveModelId(model) ?? model;
   }
 
   /**
-   * Validate a droid's configured model against the available model list.
+   * Whether the model a droid's `model` names is in `availableModels`: every
+   * model the caller accepts, built-in and custom.
    */
   static validateModel(
     model: DroidModel | undefined,
@@ -737,16 +801,10 @@ export class DroidValidator {
   ): DroidValidationResult {
     const errors: string[] = [];
     if (model && model !== 'inherit') {
-      const isBuiltIn = availableModels.includes(
-        this.resolveLatestModel(model, availableModels) ?? model
-      );
-      const isCustom =
-        !isBuiltIn &&
-        typeof model === 'string' &&
-        listCustomModelIds().includes(model);
-      if (!isBuiltIn && !isCustom) {
+      const resolved = this.resolveLatestModel(model, availableModels) ?? model;
+      if (!availableModels.includes(resolved)) {
         errors.push(
-          `Invalid model: ${model}. Will fall back to 'inherit' unless changed. Available models: ${['inherit', ...availableModels].join(', ')}`
+          `Invalid model: ${model}. Available models: ${['inherit', ...availableModels].join(', ')}`
         );
       }
     }

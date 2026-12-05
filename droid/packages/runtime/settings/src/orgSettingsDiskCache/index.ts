@@ -18,13 +18,15 @@
  * imports.
  */
 import * as fs from 'fs';
+import { isDeepStrictEqual } from 'node:util';
 import * as path from 'path';
 
 import { logWarn } from '@factory/logging';
-import { MetaError } from '@factory/logging/errors';
+import { CredentialAvailability } from '@factory/utils/api';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { getErrorKind } from '@factory/utils/errors/errorCode';
 
+import { IdentityAvailability } from '../../../auth/src/auth/common/enums';
 import { getFactoryHome } from '../../../cli/src';
 import {
   loadJsonFileWithBackup,
@@ -34,8 +36,10 @@ import {
   LEGACY_ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
   ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
 } from '../constants';
+import { PrincipalMatch } from '../enums';
 import { OrgSettingsDiskCacheSchema } from '../schemas';
 
+import type { IdentityResolution } from '../../../auth/src';
 import type {
   OrgSettingsDiskCachePayload,
   OrgSettingsDiskCacheWrite,
@@ -57,66 +61,48 @@ function resolveOrgSettingsDiskCachePaths(
   return [path.join(factoryDir, ...primary), path.join(factoryDir, ...backup)];
 }
 
-function adoptLegacyOrgSettingsDiskCache(factoryHome?: string): void {
-  const factoryDir = path.join(
-    factoryHome ?? getFactoryHome(),
-    getFactoryDirName()
-  );
-  const current = resolveOrgSettingsDiskCachePaths(factoryHome);
-  LEGACY_ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS.forEach((legacy, index) => {
-    const from = path.join(factoryDir, ...legacy);
-    const to = current[index];
-    if (to === undefined)
-      throw new MetaError(
-        'Missing org settings disk cache adoption destination'
-      );
-    if (fs.existsSync(to) || !fs.existsSync(from)) {
-      return;
-    }
-    try {
-      fs.renameSync(from, to);
-    } catch (error) {
-      // Read-only root (sealed child) or a concurrent adopt; the next read
-      // sees whichever copy landed.
-      logWarn('[SettingsManager] Org settings disk cache not adopted', {
-        reason: getErrorKind(error),
-      });
-    }
-  });
-}
-
 function readStoredOrgSettingsDiskCachePayload(
   factoryHome?: string
 ): OrgSettingsDiskCachePayload | null {
-  adoptLegacyOrgSettingsDiskCache(factoryHome);
   const [primary, backup] = resolveOrgSettingsDiskCachePaths(factoryHome);
+  // A repair here would put back what a clear in another process is removing.
   return loadJsonFileWithBackup<OrgSettingsDiskCachePayload | null>(
     primary,
     backup,
     (value): value is OrgSettingsDiskCachePayload | null =>
       OrgSettingsDiskCacheSchema.safeParse(value).success,
-    () => null
+    () => null,
+    { readOnly: true }
   );
 }
 
 function applyOrgSettingsDiskCacheWrite(
   write: OrgSettingsDiskCacheWrite
 ): void {
-  const [primary, backup] = resolveOrgSettingsDiskCachePaths();
   switch (write.op) {
     case 'persist':
-      saveJsonFileAtomic(primary, backup, write.cache);
+      saveJsonFileAtomic(...resolveOrgSettingsDiskCachePaths(), write.cache);
       return;
-    case 'clear':
-      try {
-        fs.rmSync(primary, { force: true });
-        fs.rmSync(backup, { force: true });
-      } catch (error) {
-        logWarn('[SettingsManager] Failed to clear org settings disk cache', {
-          reason: getErrorKind(error),
-        });
+    case 'clear': {
+      const factoryDir = path.join(getFactoryHome(), getFactoryDirName());
+      // An older build run on this home still adopts an old-location pair
+      // into the current paths on its next read, so that pair is removed too.
+      // It is removed first, so that whatever such a build adopts from that
+      // pair between the removals, the later removals take.
+      for (const relative of [
+        ...LEGACY_ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
+        ...ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
+      ]) {
+        try {
+          fs.rmSync(path.join(factoryDir, ...relative), { force: true });
+        } catch (error) {
+          logWarn('[SettingsManager] Failed to clear org settings disk cache', {
+            reason: getErrorKind(error),
+          });
+        }
       }
       return;
+    }
     default: {
       const exhaustive: never = write;
       return exhaustive;
@@ -132,7 +118,7 @@ let orgSettingsDiskCacheWriter: OrgSettingsDiskCacheWriter =
 /**
  * Register the provider resolving the current principal's org id (feature-
  * flags `setPrincipalProvider` precedent). The disk SWR snapshot is served and
- * persisted only under a resolved identity; hosts that never register one
+ * persisted only under a present identity; hosts that never register one
  * (tests, embedded consumers) run the bounded cold race instead.
  */
 export function setOrgSettingsIdentityProvider(
@@ -163,17 +149,48 @@ export function _resetOrgSettingsDiskCacheForTests(): void {
   orgSettingsDiskCacheWriter = applyOrgSettingsDiskCacheWrite;
 }
 
+/**
+ * The current principal as the registered provider answers it. A missing
+ * provider, or one that throws, answers unavailable: never absent, since
+ * nothing says the principal signed out, and not unreadable, so a load takes
+ * the unshared path as it does for an identity the backend has not answered
+ * for. Unavailable here therefore does not say the credential was read.
+ */
 export async function resolveOrgSettingsIdentity(): Promise<
-  OrgSettingsIdentity | undefined
+  IdentityResolution<OrgSettingsIdentity>
 > {
-  if (!orgSettingsIdentityProvider) return undefined;
+  if (!orgSettingsIdentityProvider) {
+    return { availability: CredentialAvailability.Unavailable };
+  }
   try {
     return await orgSettingsIdentityProvider();
   } catch (error) {
     logWarn('[SettingsManager] Failed to resolve org settings identity', {
       reason: getErrorKind(error),
     });
-    return undefined;
+    return { availability: CredentialAvailability.Unavailable };
+  }
+}
+
+/** Whether `resolved` is still `principal`; see {@link PrincipalMatch}. */
+export function matchPrincipal(
+  principal: OrgSettingsIdentity,
+  resolved: IdentityResolution<OrgSettingsIdentity>
+): PrincipalMatch {
+  switch (resolved.availability) {
+    case CredentialAvailability.Present:
+      return isDeepStrictEqual(principal, resolved.user)
+        ? PrincipalMatch.Same
+        : PrincipalMatch.Ended;
+    case CredentialAvailability.Absent:
+      return PrincipalMatch.Ended;
+    case CredentialAvailability.Unavailable:
+    case IdentityAvailability.Unreadable:
+      return PrincipalMatch.Unknown;
+    default: {
+      const exhaustive: never = resolved;
+      return exhaustive;
+    }
   }
 }
 
@@ -230,31 +247,19 @@ export function loadCachedOrgTelemetrySettings(): TelemetrySettings | null {
 }
 
 /**
- * The org `telemetry` block in the persisted snapshot when the snapshot is
- * `organizationId`'s, else `null`. For a process that resolves no
- * principal but already knows which organization its work belongs to.
- */
-export function loadCachedOrgTelemetrySettingsForOrganization(
-  organizationId: string
-): TelemetrySettings | null {
-  const stored = readStoredOrgSettingsDiskCachePayload();
-  return stored?.orgId === organizationId
-    ? (stored.managedSettings?.telemetry ?? {})
-    : null;
-}
-
-/**
  * The org `telemetry` block of the snapshot read under the current
  * principal's identity: `null` when no snapshot belongs to that principal,
- * and `undefined` while the principal cannot be resolved (no identity
- * provider registered yet, a failed lookup, or no org).
+ * and `undefined` while no principal is present (no identity provider
+ * registered yet, a failed lookup, or no org).
  */
 export async function loadCachedOrgTelemetrySettingsForCurrentPrincipal(): Promise<
   TelemetrySettings | null | undefined
 > {
   const identity = await resolveOrgSettingsIdentity();
-  if (!identity) return undefined;
-  const stored = loadOrgSettingsDiskCache(identity);
+  if (identity.availability !== CredentialAvailability.Present) {
+    return undefined;
+  }
+  const stored = loadOrgSettingsDiskCache(identity.user);
   return stored ? (stored.managedSettings?.telemetry ?? {}) : null;
 }
 

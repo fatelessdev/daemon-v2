@@ -4,11 +4,19 @@ import {
   TOOL_RESULT_CANCELLED_PREFIX,
   TOOL_RESULT_ERROR_PREFIX,
 } from '@factory/common/sessionV2';
-import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  AgentTurnCompletionReason,
+  AgentTurnStopReason,
+} from '@factory/droid-sdk-core/protocol/droid';
+import { assertNever } from '@factory/utils/errors';
 import { TASK_BACKGROUND_LAUNCH_MARKER } from '@factory/utils/session';
 
-import { TASK_INVOCATION_BACKGROUND_COMPLETION_VERSION } from '@/services/task-invocations/constants';
+import {
+  TASK_COMPLETION_USER_STOP_NOTE,
+  TASK_INVOCATION_BACKGROUND_COMPLETION_VERSION,
+} from '@/services/task-invocations/constants';
 import { TaskCompletionCategory } from '@/services/task-invocations/enums';
+import { formatTaskElapsedLine } from '@/services/task-invocations/timeLimit';
 import type { TaskInvocationState } from '@/services/task-invocations/types';
 
 export function isTaskCompletionEligibleFromAdmission(
@@ -114,9 +122,23 @@ export function describeAgentTurnCompletionReason(
       return 'The child prompt was rejected before the turn could run.';
     case AgentTurnCompletionReason.CompletionPersistenceFailed:
       return 'The child completion could not be persisted safely.';
+    case AgentTurnCompletionReason.NoApproverAvailable:
+      return 'No client was available to approve a permission or answer a question the child needed.';
+    case AgentTurnCompletionReason.HostResourcesExhausted:
+      return "The child's computer ran out of disk space, memory or another host resource.";
     case AgentTurnCompletionReason.Error:
     default:
       return 'The child turn failed unexpectedly.';
+  }
+}
+
+/** Why a turn's process stopped it, as a clause for the parent's text. */
+function describeAgentTurnStopReason(stopReason: AgentTurnStopReason): string {
+  switch (stopReason) {
+    case AgentTurnStopReason.Exit:
+      return 'the child process shut down before the turn ended';
+    default:
+      return assertNever(stopReason);
   }
 }
 
@@ -136,44 +158,91 @@ function getPromptStatus(reason: AgentTurnCompletionReason): string {
 }
 
 /**
+ * What a Task's parent reads about the Script calls its subagent's turn-end
+ * close stopped: how many. No tool of the parent takes a subagent's tool-use
+ * id, and the subagent's own transcript names the runs. Each is a call the
+ * close left cancelled.
+ */
+export function describeStoppedScriptCalls(
+  stoppedScriptCalls: readonly string[]
+): string {
+  return stoppedScriptCalls.length === 1
+    ? "The subagent ended its turn while one of its Script calls was still running: that call did not complete, its nested tool calls may have partially executed, and its result is not in the subagent's report."
+    : `The subagent ended its turn while ${stoppedScriptCalls.length} of its Script calls were still running: those calls did not complete, their nested tool calls may have partially executed, and their results are not in the subagent's report.`;
+}
+
+/**
  * Build the LLM-only completion prompt injected into the already-loaded
- * parent session when one of its background Task subagents finishes.
+ * parent session when one of its background Task subagents finishes. A stop
+ * the user asked for, and then the Script calls the child's close stopped,
+ * follow the closing line's opening sentence, which
+ * {@link parseBackgroundTaskCompletionPrompt} reads up to.
  */
 export function buildBackgroundTaskCompletionPrompt({
   invocation,
   reason,
+  stopReason,
+  stoppedScriptCalls,
   finalOutput,
+  fusionContext = false,
 }: {
   invocation: Pick<
     TaskInvocationState,
-    'childSessionId' | 'subagentType' | 'description'
-  >;
+    'childSessionId' | 'subagentType' | 'description' | 'stoppedByUserAt'
+  > &
+    Partial<Pick<TaskInvocationState, 'createdAt'>>;
   reason: AgentTurnCompletionReason;
+  /** Why the child's process stopped the turn, beside the reason it explains. */
+  stopReason?: AgentTurnStopReason;
+  stoppedScriptCalls?: readonly string[];
   finalOutput: string;
+  /** Whether the parent is in a Fusion context, the only one with an elapsed line. */
+  fusionContext?: boolean;
 }): string {
   const status = getPromptStatus(reason);
+  const category = getTaskCompletionCategoryFromReason(reason);
+  const userStop =
+    category === TaskCompletionCategory.Cancelled &&
+    invocation.stoppedByUserAt !== undefined
+      ? ` ${TASK_COMPLETION_USER_STOP_NOTE}`
+      : '';
+  const stoppedCalls = stoppedScriptCalls
+    ? ` ${describeStoppedScriptCalls(stoppedScriptCalls)}`
+    : '';
   const output = finalOutput || NO_OUTPUT_AVAILABLE;
   const lines = [
     `Background task ${status}.`,
     `task_id: ${invocation.childSessionId}`,
     `type: ${invocation.subagentType ?? DEFAULT_TASK_LABEL}`,
-    `reason: ${reason}`,
+    // A stop reason rides on the reason line, whose text every parser of
+    // this prompt, older builds included, accepts whole.
+    `reason: ${reason}${
+      stopReason
+        ? ` (stop_reason: ${stopReason}, ${describeAgentTurnStopReason(stopReason)})`
+        : ''
+    }`,
   ];
+  if (fusionContext && invocation.createdAt !== undefined) {
+    lines.push(
+      formatTaskElapsedLine({
+        elapsedMs: Date.now() - invocation.createdAt,
+        limitMinutes: undefined,
+        stoppedAtLimit: false,
+      })
+    );
+  }
 
   if (invocation.description) {
     lines.push(`description: ${invocation.description}`);
   }
 
-  if (
-    getTaskCompletionCategoryFromReason(reason) ===
-    TaskCompletionCategory.Failed
-  ) {
+  if (category === TaskCompletionCategory.Failed) {
     lines.push(`failure: ${describeAgentTurnCompletionReason(reason)}`);
   }
   lines.push(
     `${COMPLETION_OUTPUT_PREFIX}${output}`,
     '',
-    `${COMPLETION_CLOSING_START}${invocation.description || invocation.subagentType || DEFAULT_TASK_LABEL}" (${invocation.childSessionId}) just ${status}. This is a new asynchronous completion event, not a repeat of the launch request. Do not repeat the earlier launch acknowledgement. Briefly report this task's terminal outcome or use its result for any necessary follow-up.`
+    `${COMPLETION_CLOSING_START}${invocation.description || invocation.subagentType || DEFAULT_TASK_LABEL}" (${invocation.childSessionId}) just ${status}.${userStop}${stoppedCalls} This is a new asynchronous completion event, not a repeat of the launch request. Do not repeat the earlier launch acknowledgement. Briefly report this task's terminal outcome or use its result for any necessary follow-up.`
   );
 
   return lines.join('\n');
@@ -192,9 +261,9 @@ export function parseBackgroundTaskCompletionPrompt(text: string):
       finalOutput: string;
     }
   | undefined {
-  // Older prompts have no reason line.
+  // Older prompts have no reason line, and older or other builds no elapsed line.
   const header =
-    /^Background task (\w+)\.\ntask_id: (.+)\ntype: (.*)\n(?:reason: .*\n)?/.exec(
+    /^Background task (\w+)\.\ntask_id: (.+)\ntype: (.*)\n(?:reason: .*\n)?(?:elapsed: .*\n)?/.exec(
       text
     );
   const category = Object.values(TaskCompletionCategory).find(

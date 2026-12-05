@@ -1,25 +1,17 @@
-import { Box } from 'ink';
-
-import { AssociatedHooksSummary } from '@/components/AssociatedHooksSummary';
+import { ToolDisplayGroup } from '@/components/tools/ToolDisplayShell';
 import { UnifiedToolDisplay } from '@/components/UnifiedToolDisplay';
 import type { AssociatedHooksByPlacement, ToolExecution } from '@/types/types';
-
-import type { ReactNode } from 'react';
+import { drawsNoTranscriptRow } from '@/utils/transcriptLiveness';
 
 interface ToolExecutionItemProps {
   toolExecution: ToolExecution;
-  contentWidth?: number;
+  contentWidth: number;
   suppressProposalBody?: boolean;
   associatedHooks?: AssociatedHooksByPlacement;
   isAwaitingPermission?: boolean;
   hideHeader?: boolean;
   renderRegion?: 'static' | 'dynamic';
-}
-
-function hasAssociatedHooks(
-  hooks: AssociatedHooksByPlacement | undefined
-): boolean {
-  return Boolean(hooks && (hooks.before.length > 0 || hooks.after.length > 0));
+  drawProposalBody?: boolean;
 }
 
 export function ToolExecutionItem({
@@ -30,50 +22,27 @@ export function ToolExecutionItem({
   isAwaitingPermission = false,
   hideHeader = false,
   renderRegion,
+  drawProposalBody,
 }: ToolExecutionItemProps) {
-  const shouldHoistHookSummary =
-    hasAssociatedHooks(associatedHooks) &&
-    (toolExecution.toolName === 'Task' ||
-      toolExecution.toolName === 'TodoWrite');
-  const beforeHooks = shouldHoistHookSummary
-    ? (associatedHooks?.before ?? [])
-    : [];
-  const afterHooks = shouldHoistHookSummary
-    ? (associatedHooks?.after ?? [])
-    : [];
-  const hoistedBeforeHookSummary =
-    beforeHooks.length > 0 ? (
-      <AssociatedHooksSummary hooks={beforeHooks} contentWidth={contentWidth} />
-    ) : null;
-  const hoistedAfterHookSummary =
-    afterHooks.length > 0 ? (
-      <AssociatedHooksSummary hooks={afterHooks} contentWidth={contentWidth} />
-    ) : null;
-  const wrapWithHoistedHookSummary = (body: ReactNode) =>
-    hoistedBeforeHookSummary || hoistedAfterHookSummary ? (
-      <Box flexDirection="column">
-        {hoistedBeforeHookSummary}
-        {body}
-        {hoistedAfterHookSummary}
-      </Box>
-    ) : (
-      body
+  if (drawsNoTranscriptRow(toolExecution.toolName)) {
+    return (
+      <ToolDisplayGroup
+        associatedHooks={associatedHooks}
+        contentWidth={contentWidth}
+      >
+        {null}
+      </ToolDisplayGroup>
     );
-
-  if (toolExecution.toolName === 'TodoWrite') {
-    if (toolExecution.isError) {
-      return null;
-    }
-    return wrapWithHoistedHookSummary(null);
   }
 
-  const display = (
+  return (
     <UnifiedToolDisplay
       toolUseId={toolExecution.id}
       toolName={toolExecution.toolName}
       toolInput={toolExecution.toolInput}
       status={toolExecution.status}
       result={toolExecution.result}
+      images={toolExecution.images}
       isError={toolExecution.isError}
       executionPhase={toolExecution.executionPhase}
       _startTime={toolExecution.startTime}
@@ -81,24 +50,11 @@ export function ToolExecutionItem({
       progressUpdates={toolExecution.progressUpdates}
       contentWidth={contentWidth}
       suppressProposalBody={suppressProposalBody}
-      associatedHooks={
-        toolExecution.toolName === 'Task' ? undefined : associatedHooks
-      }
+      associatedHooks={associatedHooks}
       isAwaitingPermission={isAwaitingPermission}
       hideHeader={hideHeader}
       renderRegion={renderRegion}
+      drawProposalBody={drawProposalBody}
     />
   );
-
-  // Clamp Task (Worker) tool to exactly 2 lines (header + status) to prevent jitter
-  if (toolExecution.toolName === 'Task') {
-    const taskBody = (
-      <Box height={2} overflow="hidden">
-        {display}
-      </Box>
-    );
-    return wrapWithHoistedHookSummary(taskBody);
-  }
-
-  return display;
 }

@@ -2,6 +2,7 @@ import * as crypto from 'crypto';
 import fs from 'fs';
 import http from 'http';
 import https from 'https';
+import os from 'os';
 import path from 'path';
 import { Readable, Transform, type TransformCallback } from 'stream';
 import { pipeline } from 'stream/promises';
@@ -15,7 +16,12 @@ import {
 } from '@factory/common/agentReadiness';
 import { SharedSessionGrantMode } from '@factory/common/api/act-as-grants';
 import { BackendTargetType } from '@factory/common/api/backend';
-import { CloudSyncPinnedSessionsResponseSchema } from '@factory/common/api/prem';
+import { UsageTurnIdSchema } from '@factory/common/api/llm-proxy';
+import { PR_AUTOFIX_MESSAGE_ID_PREFIX } from '@factory/common/api/pr-autofix';
+import {
+  CloudSyncBatchErrorCode,
+  CloudSyncPinnedSessionsResponseSchema,
+} from '@factory/common/api/prem';
 import {
   AutomationSetupState,
   SlackAutomationSessionPrivacy,
@@ -33,18 +39,13 @@ import {
   AutomationChainSource,
 } from '@factory/common/automations';
 import { FactoryEnv } from '@factory/common/environment';
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import {
-  FactoryFeatureFlags,
-  NESTED_TASK_DELEGATION_DEFAULT_LIMITS,
-  NESTED_TASK_DELEGATION_LIMITS,
-} from '@factory/common/feature-flags';
-import { S3_FILE_TRANSFER_URLS } from '@factory/common/security';
-import {
-  SESSION_TAG_AUTOMATION,
+  DaemonSessionLimitRefusalSchema,
+  MissionV2SessionKind,
   MISSION_V2_SESSION_TAG,
   SESSION_TAG_BTW_FORK,
-  SESSION_TAG_SOFTWARE_FACTORY_SKILLS_REGENERATION,
-  SESSION_TAG_SOFTWARE_FACTORY_WORKER,
+  SESSION_TAG_READ_ONLY,
   SESSION_TAG_SUBAGENT,
   type FactoryMissionArtifactMetadata,
 } from '@factory/common/session';
@@ -63,17 +64,26 @@ import {
   ConnectionError,
   DroidClient,
   DroidClientEvent,
+  DroidConnectionEndedError,
   InvalidSessionCwdError,
-  isDroidClientSendFailure,
+  isDroidConnectionEnded,
+  PeerProtocolTooOldError,
   PickOptionsUnavailableError,
   ProcessExitError,
   ProcessTransport,
   ProtocolError,
+  RequestCancelledError,
   SessionNotFoundError,
   TimeoutError,
 } from '@factory/droid-sdk';
 import {
   DaemonAddUserMessageResult,
+  DaemonAdmitSessionEventRequest,
+  DaemonAdmitSessionEventResult,
+  DaemonAnswerElicitationOutcome,
+  DaemonAnswerElicitationRequestParams,
+  DaemonAnswerElicitationResult,
+  MachineType,
   DaemonInitializeSessionResult,
   DaemonInterruptSessionResult,
   DaemonCloseSessionResult,
@@ -87,7 +97,9 @@ import {
   DaemonChangeWorkingDirectoryResultSchema,
   DaemonDroidEvent,
   DaemonDroidMethod,
+  type DaemonRequest,
   DaemonRequestSchema,
+  DaemonInitializeSessionRequestSchema,
   DaemonPullRequestState,
   DaemonPullRequestSubjectKind,
   DaemonInitializeSessionRequest,
@@ -111,10 +123,15 @@ import {
   DaemonListModelsResult,
   DaemonGetSessionMessagesRequest,
   DaemonGetSessionMessagesResult,
+  DaemonGetMessageBlocksRequest,
+  DaemonGetMessageBlocksResult,
   DaemonGetSessionTurnOutcomeRequest,
   DaemonGetSessionTurnOutcomeResult,
   DaemonGetSessionTurnOutcomeResultSchema,
   DaemonGetSessionTurnOutcomeUnavailableReason,
+  DaemonSharedFolderRefusalReason,
+  DaemonArchiveRefusalReason,
+  DaemonSessionNotFoundReason,
   DaemonToggleMcpServerRequest,
   McpSuccessResult,
   DaemonAuthenticateMcpServerRequest,
@@ -124,6 +141,8 @@ import {
   DaemonListFilesResult,
   DaemonSearchFilesRequest,
   DaemonSearchFilesResult,
+  DaemonResolveFileLinksRequest,
+  DaemonResolveFileLinksResult,
   DaemonAddMcpServerRequest,
   DaemonRemoveMcpServerRequest,
   DaemonListMcpRegistryRequest,
@@ -190,7 +209,6 @@ import {
   DaemonSubmitBugReportResult,
   DaemonSubmitBugReportResultSchema,
   AutomationPendingSetup,
-  AutomationScaffoldSkill,
   DaemonListAutomationsRequest,
   DaemonListAutomationsResult,
   DaemonRunAutomationRequest,
@@ -225,10 +243,28 @@ import {
   DaemonApplyAutomationConfigResult,
   DaemonUpdateAutomationRequest,
   DaemonUpdateAutomationResult,
+  DaemonAutomationMemoryListRequest,
+  DaemonAutomationMemoryListResult,
+  DaemonAutomationMemoryReadRequest,
+  DaemonAutomationMemoryReadResult,
+  DaemonAutomationMemoryEditRequest,
+  DaemonAutomationMemoryEditResult,
+  DaemonAutomationRunOutcomeSetRequest,
+  DaemonAutomationRunOutcomeSetResult,
+  DaemonAutomationSkillsListRequest,
+  DaemonAutomationSkillsListResult,
+  DaemonAutomationFileReadRequest,
+  DaemonAutomationFileReadResult,
+  DaemonAutomationFileEditRequest,
+  DaemonAutomationFileEditResult,
   DaemonListCronsRequest,
   DaemonListCronsResult,
   DaemonCreateCronRequest,
   DaemonCreateCronResult,
+  DaemonCreateSessionGoalRequest,
+  DaemonCreateSessionGoalResult,
+  DaemonCancelSessionGoalRequest,
+  DaemonCancelSessionGoalResult,
   DaemonUpdateCronRequest,
   DaemonUpdateCronResult,
   DaemonDeleteCronRequest,
@@ -247,6 +283,10 @@ import {
   DaemonGetGitBranchDivergenceResult,
   DaemonGetFolderStarterSignalsRequest,
   DaemonGetFolderStarterSignalsResult,
+  DaemonGetMissionAgentRosterRequest,
+  DaemonGetMissionAgentRosterResult,
+  DaemonRecordMissionAgentTitleRequest,
+  DaemonRecordMissionAgentTitleResult,
   DaemonPullRequestLookup,
   DaemonPullRequestStatusResult,
   DaemonResolvePullRequestStatusesRequest,
@@ -290,6 +330,8 @@ import {
   DaemonGetProxyTokenResult,
   DaemonGetWorkspaceFileContentRequest,
   DaemonGetWorkspaceFileContentResult,
+  DaemonGetTranscriptMediaRequest,
+  DaemonGetTranscriptMediaResult,
   DaemonWriteWorkspaceFileContentRequest,
   DaemonWriteWorkspaceFileContentResult,
   DaemonGetGitDiffFileContentsRequest,
@@ -308,18 +350,36 @@ import {
   DaemonCompactSessionResult,
   DaemonCompactSessionResultSchema,
   DaemonForkSessionRequest,
+  DaemonCheckSessionCopyRequest,
+  DaemonCheckSessionCopyResult,
+  DaemonSendSessionRequest,
+  DaemonSendSessionResult,
+  DaemonImportSessionRequest,
+  DaemonImportSessionResult,
   DaemonForkSessionResult,
   DaemonForkSessionResultSchema,
   DaemonGetContextBreakdownRequest,
   DaemonGetContextBreakdownResult,
-  DaemonGetContextBreakdownResultSchema,
+  DaemonGetContextStatsRequest,
+  DaemonGetContextStatsResult,
+  DaemonListToolsRequest,
+  DaemonListToolsResult,
   DaemonKillBackgroundProcessRequest,
   DaemonKillBackgroundProcessResult,
+  DaemonClearAttentionRequestRequest,
+  DaemonClearAttentionRequestResult,
+  DaemonAddMessageReactionRequest,
+  DaemonRemoveMessageReactionRequest,
+  DaemonMessageReactionResult,
   DaemonWarmupCacheRequest,
   DaemonSpecificNotificationType,
+  DAEMON_WORKSPACE_FILE_READ_MAX_BYTES,
+  DaemonFileLinkKind,
   LOCAL_MACHINE_ID,
   McpSuccessResultSchema,
   type WorktreeSetupProfileFile,
+  canMachineScheduleCrons,
+  DaemonCronAdmissionFailureReason,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   ACTIVE_ORGANIZATION_HEADER,
@@ -327,24 +387,28 @@ import {
   AgentTurnCompletionReason,
   AskUserResultSchema,
   PickOptionsResultSchema,
-  CliRequestOrNotificationSchema,
   DecompSessionType,
+  DROID_RUNNING_STATES,
   DroidClientMethod,
   DroidErrorType,
   DroidWorkingState,
   FACTORY_PROTOCOL_VERSION,
+  GetHandoffSummaryResultSchema,
   InitializeSessionResultSchema,
   InterruptSessionResultSchema,
   KillWorkerSessionResultSchema,
   LEGACY_FACTORY_API_VERSION,
   JSONRPC_VERSION,
   KillBackgroundProcessResultSchema,
-  LoadSessionResultSchema,
+  ClearAttentionRequestResultSchema,
+  MessageReactionResultSchema,
   RequestPermissionResultSchema,
   ResolveQueuedUserMessageAction,
   ResolveQueuedUserMessageResultSchema,
+  SessionNotificationSchema,
   SessionNotificationType,
   SessionTitleUpdateType,
+  SummarizeForMembersResultSchema,
   McpServerStatus,
   ToolConfirmationOutcome,
   SYSTEM_REMINDER_START,
@@ -355,24 +419,24 @@ import {
   WorktreeLifecycle,
   type AppendMessagesParams,
   type AskUserResult,
+  type ClientCapabilities,
   type PickOptionsResult,
   type DroidClientOptions,
+  type LoadSessionParams,
   type OutputFormat,
   type SessionNotificationEvent,
   type RequestPermissionResult,
   type McpServerStatusInfo,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
-  SESSION_TAG_TASK_SUBAGENT_PROCESS,
+  applySessionTagPatch,
   SessionOrigin,
   SessionPlatform,
-  PullRequestLayerManifestActor,
-  SESSION_TAG_PULL_REQUEST_LAYER_MANIFEST,
-  type SessionLocation,
-  type SessionSource,
   type SessionTag,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
+  formatMessageAuthorName,
+  MessageContentBlockType,
   MessageRole,
   MessageVisibility,
   type MessageAuthor,
@@ -381,6 +445,7 @@ import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import {
   AutonomyLevel,
   DroidInteractionMode,
+  JsonRpcBaseNotification,
   JsonRpcBaseRequest,
   JsonRpcBaseResponseFailure,
   JsonRpcBaseResponseSuccess,
@@ -403,31 +468,43 @@ import {
 import { HttpStatusCode, MetaError } from '@factory/logging/errors';
 import {
   ClientUiSurface,
+  DaemonLoadSessionWorker,
+  DaemonRpcPhase,
   deriveSessionAttributionFromPlatform,
   isMeaningfulSessionSource,
   OtelTracing,
   SpanAttribute,
   SpanName,
+  type Span,
 } from '@factory/logging/tracing';
 import {
   type ActiveOrgVisibility,
+  getAuthedUser,
   getAuthToken,
+  getFreshCredentialSnapshot,
   getPremBaseHost,
   getCustomerPremOrigin,
   resolveActiveOrgVisibility,
   type RuntimeAuthConfig,
 } from '@factory/runtime/auth';
 import { getFactoryHome } from '@factory/runtime/cli';
+import {
+  getFactoryHomeOperationalPath,
+  resolveWorkstreamSharedFolder,
+} from '@factory/runtime/cli/home';
 import { getProcessEnvironment } from '@factory/runtime/environment';
-import { getFlag, readDynamicConfig } from '@factory/runtime/feature-flags';
+import { getFlag } from '@factory/runtime/feature-flags';
 import {
   addRemoteBranchFetchMapping,
+  type CheckoutHold,
+  CheckoutRemovalInProgressError,
+  claimCheckout,
   countWorktreeLocalCommits,
+  deleteWorktreeBranch,
   getDefaultBranch,
   getExistingWorktreeSessionInfo,
   getRemoteDefaultBranch,
   getWorktreeUserWorkState,
-  isFactoryManagedWorktreePath,
   isUnmappedTrackingStartPointError,
   listWorktrees,
   normalizeWorktreePath,
@@ -441,28 +518,39 @@ import {
 } from '@factory/runtime/git';
 import {
   isCanonicalMissionRuntimeSettingsPath,
+  readMissionAgentRoster,
   readMissionArtifactMetadataForSession,
+  recordMissionAgentUserTitle,
   readMissionReadinessWarningShownFolders,
   recordMissionReadinessWarningShown,
 } from '@factory/runtime/mission';
+import { PluginFailureReason } from '@factory/runtime/plugins/enums';
 import { noteSessionIndexSettingsMutation } from '@factory/runtime/session-index';
 import {
   findSessionFilePath,
   readFirstJsonlLine,
   readValidatedSessionOrganizationId,
+  readValidatedSessionOrganizationIdSync,
+  readValidatedSessionSummary,
   SessionPathReadError,
   SessionTranscriptDeadlineError,
   sessionFilePathsForProjectKey,
   sessionProjectKey,
 } from '@factory/runtime/session-paths';
-import { rewriteSessionSummaryLine } from '@factory/runtime/session-paths/summary';
+import { rewriteSessionSummaryLineAsync } from '@factory/runtime/session-paths/summary';
 import { readSessionTurnFromTail } from '@factory/runtime/session-paths/turn';
 import { mutateSessionSettingsAtomicSync } from '@factory/runtime/session-settings';
 import {
+  loadRuntimeSettingsOverlay,
   PluginMarketplaceManager,
   waitForConnectedModelProvidersSync,
 } from '@factory/runtime/settings';
-import { expandTilde, wrapWorkloadCommand } from '@factory/runtime/shell';
+import {
+  expandTilde,
+  resolveUserPath,
+  wrapWorkloadCommand,
+} from '@factory/runtime/shell';
+import { arePathsEqual } from '@factory/runtime/shell/path-comparison';
 import {
   evaluateMissionReadinessGate,
   inspectMissionRepo,
@@ -478,7 +566,12 @@ import {
   type AutomationRunTriggerSource,
 } from '@factory/utils/automations';
 import { getFactoryDirName } from '@factory/utils/environment';
-import { isErrnoException } from '@factory/utils/errors';
+import {
+  findErrorCause,
+  getErrorCode,
+  getErrorKind,
+  isErrnoException,
+} from '@factory/utils/errors';
 import { parseFrontmatter } from '@factory/utils/frontmatter';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import {
@@ -495,23 +588,29 @@ import { escapeSystemTags } from '@factory/utils/messages';
 import { tryExtractSessionId } from '@factory/utils/protocol';
 import { projectPullRequestStatus } from '@factory/utils/pull-requests';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { isAllowedFileTransferUrl } from '@factory/utils/security';
 import {
+  buildAutomationRunTag,
   buildUserOnlyExecuteToolResultMessage,
   buildUserOnlyExecuteToolUseMessage,
   getSubagentCallingMetadata,
   getSessionLaunchOperationIdentity,
   getMissionSessionRoleFromTags,
   getMissionSessionTagMetadata,
+  getMissionV2CloudSync,
+  getMissionV2SessionKind,
+  getMissionV2SpaceId,
+  hasBtwForkSessionTag,
   hasTaskSubagentSessionTag,
+  hasTopLevelMissionV2Marker,
   isAutomationRunSession,
   isMissionSessionOrDescendant,
   isMissionSessionMetadata,
   isMissionSessionMetadataForVersion,
   isMissionV2SessionMetadata,
-  isSessionCloudSyncExcluded,
+  isOwnMissionV2Orchestrator,
   isSessionVisibleForActiveOrg,
-  sanitizeSessionTitle,
-  withAutomationTemplateMetadata,
+  sanitizeManualSessionTitle,
 } from '@factory/utils/session';
 import {
   getCloudSessionSettings,
@@ -519,59 +618,7 @@ import {
   toClassifiedError,
   toRedactedGitError,
 } from '@factory/utils/settings';
-import { NON_INTERACTIVE_ENV } from '@factory/utils/shell';
 
-import { BaseRequestHandler } from './base-request-handler';
-import {
-  assertCanonicalPathInsideCwd,
-  isCanonicalPathOutsideCwd,
-  safeErrorCause,
-} from './canonical-path-safety';
-import { validateCLIValue, validateGitRef } from './command-sanitization';
-import {
-  CloudSessionSyncOutcome,
-  MissionRuntimeAuthorityDeclineReason,
-  PendingDaemonRequestDispatchResult,
-  PendingDaemonRequestRejectReason,
-} from './enums';
-import {
-  AutomationRunInProgressError,
-  ForwardedDroidRpcError,
-  ManagedWorktreeBranchConflictError,
-  SharedSessionAlreadyExistsError,
-} from './errors';
-import { BoundedExpiringMap } from './expiring-map';
-import { collectFolderStarterSignals } from './folder-starter-signals';
-import { buildGitDiffData } from './git-diff-data-builder';
-import { GitDiffFileContentsReader } from './git-diff-file-contents-reader';
-import { retryOnGitIndexLock } from './git-index-lock';
-import { GitProviderCache } from './git-provider-cache';
-import {
-  fetchMissionReadinessLevel,
-  listLocalMissionSessionsPage,
-  shouldIncludeMissionSession,
-} from './mission-session-listing';
-import { PendingDaemonRequestStore } from './pending-daemon-request-store';
-import {
-  parsePullRequestLookupList,
-  PullRequestStatusCache,
-} from './pull-request-status-cache';
-import {
-  BackendAutomationListEntrySchema,
-  BackendAutomationListResponseSchema,
-} from './schemas';
-import {
-  deleteSessionIfEmptyDraft,
-  sessionIndexCache,
-} from './session-index-cache';
-import { readSessionMessagesPage } from './session-messages-page';
-import { unarchiveSessionWithRecovery } from './session-unarchive-recovery';
-import {
-  WorktreeBranchTracker,
-  WorktreeLaunchPhase,
-  WorktreeLifecycleManager,
-} from './worktree';
-import { listProfiles, saveProfile, deleteProfile } from './worktree-profiles';
 import { ATTENTION_FLUSH_TIMEOUT_MS } from '../../attention/constants';
 import { isRetryableStatus } from '../../attention/utils';
 import {
@@ -585,6 +632,8 @@ import {
 } from '../../automations';
 import { applyAutomationModelFallback } from '../../automations/apply-model-fallback';
 import {
+  readAutomationStateId,
+  setAutomationStateTemplateMark,
   recordRunModelFallback,
   writeAutomationState,
 } from '../../automations/automation-state';
@@ -592,6 +641,15 @@ import {
   buildAutomationRunReminderLines,
   buildAutomationRunVisualReminder,
 } from '../../automations/buildAutomationVisualBrandReminder';
+import {
+  serveAutomationFileEdit,
+  serveAutomationFileRead,
+  serveAutomationMemoryEdit,
+  serveAutomationMemoryList,
+  serveAutomationMemoryRead,
+  serveAutomationRunOutcomeSet,
+  serveAutomationSkillsList,
+} from '../../automations/memory-rpc';
 import { resolveAutomationRunModel } from '../../automations/resolve-run-model';
 import {
   readAutomationRunPrompt,
@@ -609,20 +667,28 @@ import {
   SessionCronPromptRunner,
 } from '../../crons';
 import { DroidRegistry } from '../../droid/droid-registry';
-import { ActiveListenerLifecycleEventType } from '../../droid/enums';
+import {
+  ActiveListenerLifecycleEventType,
+  SessionStartKind,
+} from '../../droid/enums';
 import { listModels } from '../../models/catalog';
-import { getApiClient, getApiErrorStatusCode } from '../../services/ApiClient';
-import { setupSoftwareFactoryReviewWorkspace } from '../../software-factory/reviewWorkspace';
+import {
+  getApiClient,
+  getApiErrorCode,
+  getApiErrorStatusCode,
+  getCredentialScope,
+} from '../../services/ApiClient';
 // Keep the upstream relay-import insertion point clear while this stack is pinned.
 // eslint-disable-next-line import/order
 import { startPullRequestLayerManifestGeneration } from '../../pull-requests/layerManifestGeneration';
 import { enforceMissionPolicyForDaemon } from '../../utils/enforce-mission-policy';
+import { normalizeWorkspaceRelativePath } from '../../utils/file-listing-utils';
 import { searchFiles } from '../../utils/file-search';
+import { resolveSessionFileLinks } from '../../utils/file-search/file-links';
 import { getDaemonFolderTrust } from '../../utils/folder-trust';
 import {
   getSessionVisibleOrganizationIds,
   getWorktreeDefaults,
-  isCloudSessionSyncEnabled,
 } from '../../utils/settings';
 import {
   assertSessionCwdUsable,
@@ -632,12 +698,132 @@ import {
 } from '../../utils/validate-working-directory';
 import { getOrCreateDaemonProxyToken } from '../auth/proxy-token';
 import {
+  admitSharedSessionRequest,
   getConnectionAuthor,
+  getConnectionPerson,
+  getConnectionResolver,
+  getMemberSideChatForkTags,
   getSharedSessionScope,
-  restrictSharedSessionParams,
+  getSharedSessionTarget,
+  isMemberSideChat,
+  isSessionVisibleToConnection,
+  isSharedSessionViewer,
+  withoutPendingMcpSignIn,
   withoutSharedSessionScope,
 } from '../auth/shared-session';
 import { getDaemonUserAuthEnv } from '../auth/utils';
+import {
+  FILES_TAB_LIST_MAX_BYTES,
+  FILES_TAB_LIST_MAX_ENTRIES,
+  FORWARDED_SESSION_ORIGINS_FILE_NAME,
+  SESSION_ADMISSION_WAIT_MS,
+} from '../constants/constants';
+import { SharedSessionTarget } from '../enums';
+import {
+  BaseRequestHandler,
+  TRUSTED_EXPLICIT_USER_MESSAGE_SOURCE_CALLERS,
+} from './base-request-handler';
+import {
+  assertCanonicalPathInsideCwd,
+  fingerprintFileBytes,
+  getOpenNoFollowFlag,
+  holdsAnyDirectory,
+  isPathOutsideCwd,
+  safeErrorCause,
+  writeFully,
+} from './canonical-path-safety';
+import { resolveCloudSessionSyncIneligibility } from './cloud-session-sync';
+import { validateCLIValue, validateGitRef } from './command-sanitization';
+import { PREVIEW_MIME_BY_EXTENSION } from './constants';
+import { MAX_DIFF_SIZE } from './droid/git/constants';
+import { GitProcess } from './droid/git/process';
+import {
+  CloudSessionSyncIneligibility,
+  CloudSessionSyncOutcome,
+  MissionRuntimeAuthorityDeclineReason,
+  PendingDaemonRequestDispatchResult,
+  PendingDaemonRequestRejectReason,
+  SharedSessionViewerRefusal,
+} from './enums';
+import {
+  ForwardedDroidRpcError,
+  InvalidSessionListLimitError,
+  ManagedWorktreeBranchConflictError,
+  RuntimeSettingsRefusalError,
+  SessionClosingError,
+  SessionLoadNotDispatchedError,
+  SessionTransferRefusalError,
+  SharedFolderRefusalError,
+  SharedSessionAlreadyExistsError,
+  SharedSessionSettingsRefusedError,
+  SharedSessionViewerRefusalError,
+  TranscriptMediaRefusalError,
+} from './errors';
+import { BoundedExpiringMap } from './expiring-map';
+import { collectFolderStarterSignals } from './folder-starter-signals';
+import { ForwardedSessionClients } from './forwarded-session-clients';
+import { buildGitDiffData, readFsmonitorConfig } from './git-diff-data-builder';
+import { GitDiffFileContentsReader } from './git-diff-file-contents-reader';
+import { retryOnGitIndexLock } from './git-index-lock';
+import { GitProviderCache } from './git-provider-cache';
+import {
+  fetchMissionReadinessLevel,
+  listLocalMissionSessionsPage,
+  shouldIncludeMissionSession,
+} from './mission-session-listing';
+import { PendingDaemonRequestStore } from './pending-daemon-request-store';
+import {
+  parsePullRequestLookupList,
+  PullRequestStatusCache,
+} from './pull-request-status-cache';
+import {
+  BackendAutomationListEntrySchema,
+  BackendAutomationListResponseSchema,
+} from './schemas';
+import { admitSessionEvent } from './session-admission';
+import {
+  findSessionCodeClone,
+  prepareSessionCode,
+  reserveSharedBranchName,
+} from './session-code';
+import { createSessionGoalRunner } from './session-goals';
+import {
+  deleteBtwForkSessionFiles,
+  deleteSessionIfEmptyDraft,
+  sessionIndexCache,
+} from './session-index-cache';
+import { SessionLoadCoordinator } from './session-load-coordinator';
+import {
+  readSessionMediaPaths,
+  readSessionMessageBlocks,
+  readSessionMessagesPage,
+} from './session-messages-page';
+import {
+  relaySessionPresenceReport,
+  SessionPresenceRateLimiter,
+} from './session-presence';
+import { SessionSender } from './session-send';
+import {
+  SessionImports,
+  connectionPrincipal,
+  isSamePrincipal,
+} from './session-transfer';
+import { unarchiveSessionWithRecovery } from './session-unarchive-recovery';
+import {
+  deleteSharedFolderEntry,
+  getModifiedAtMs,
+  listSharedFolder,
+  refuseSharedFolderRequest,
+  writeSharedFolderFile,
+} from './shared-folder';
+import { readTranscriptMedia } from './transcript-media';
+import {
+  WORKTREE_DELETION_ANSWER_WAIT_MS,
+  WorktreeBranchTracker,
+  WorktreeLaunchPhase,
+  WorktreeLifecycleManager,
+} from './worktree';
+import { listProfiles, saveProfile, deleteProfile } from './worktree-profiles';
 
 import type { AttentionProducer } from '../../attention/AttentionProducer';
 import type {
@@ -649,33 +835,45 @@ import type {
   DroidAgentHostFactory,
   DroidAgentHostOptions,
 } from '../../capabilities/droid/types';
+import type { CheckInTimers } from '../../check-ins/CheckInTimers';
 import type {
   DaemonSessionState,
   FetchedWorktreeBase,
   OriginPullOutcome,
   QueuedLaunchOperation,
   SessionCleanup,
+  SessionLifetime,
+  SessionRuntimeSettings,
 } from '../../droid/types';
-import type { SfWorkerRunParams } from '../../software-factory/types';
+import type { CredentialScope } from '../../services/types';
 import type { ChildIpcAttacher, DroidChildLaunchPreparer } from '../core/types';
 import type {
   DaemonSharedSessionScope,
   DaemonUser,
   IAuthedDaemonConnection,
 } from '../types';
+import type { GitCommandOptions } from './droid/git/types';
 import type {
   BaseResponse,
+  ImportedSession,
+  ImportedSessionCode,
   DroidRequestHandlerDeps,
   MissionSessionIndexEntry,
+  PendingDaemonRequestResolver,
+  PendingInitializeOperation,
   ProcessResult,
+  ForwardedSessionClient,
   PullRequestRecordEntry,
+  SessionCodeSource,
   SessionIndexEntry,
+  SessionSummarySource,
 } from './types';
 import type {
+  BranchPullRequestLookup,
   PrepareWorktreeProgressEvent,
-  WorktreeReservation,
   WorktreeSetupRunInfo,
 } from './worktree';
+import type { CloudSyncUpdateTitleRequest } from '@factory/common/api/prem';
 import type { ProcessTransportSpawnOptions } from '@factory/droid-sdk';
 import type { TrustedRuntimeSettingsSource } from '@factory/environment';
 import type { MissionArtifactReadError } from '@factory/utils/mission';
@@ -686,6 +884,10 @@ const TOOL_CONFIRMATION_OUTCOMES = new Set<string>(
 );
 
 type ConnectableDroidTransport = DroidAgentHost;
+
+type PushedAvailableModels = NonNullable<
+  DaemonLoadSessionResult['availableModels']
+>;
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -712,14 +914,25 @@ const ORIGIN_PULL_FETCH_TIMEOUT_MS = 60_000;
  */
 const ORIGIN_PULL_UPDATE_TIMEOUT_MS = 30_000;
 /**
- * How long a command killed at its deadline gets to exit on SIGTERM before it
- * is sent SIGKILL, and how long its output is waited on after that.
+ * The ages at which an identical request joins a diff read in flight. Joining
+ * is for a client that gave up at its 30s request timeout and asked again: a
+ * fresh read would not beat one already that old, so its snapshot is the
+ * better answer even if an edit has landed since. A younger read still has its
+ * caller waiting and is not joined, so a second caller, such as another window
+ * refreshing after an edit, gets a read that starts after its own request. The
+ * margin under 30s absorbs transport delay. A read past the upper bound is
+ * taken to be stuck, on a hung fsmonitor hook for one, and is no longer joined.
  */
-const PROCESS_KILL_GRACE_MS = 2_000;
+const GIT_DIFF_READ_JOIN_AGE_MS = { min: 20_000, max: 5 * 60_000 };
 /** Avoid another network fetch while a recently completed branch list is fresh. */
 const ORIGIN_BRANCH_CACHE_TTL_MS = 30_000;
 const ORIGIN_BRANCH_CACHE_MAX_ENTRIES = 50;
 const SESSION_SUMMARY_MAX_BYTES = 64 * 1024;
+/**
+ * The most sessions one `daemon.list_available_sessions` page holds. Daemon
+ * policy kept out of the wire schema, so raising it changes no client.
+ */
+const SESSION_LIST_MAX_LIMIT = 1_000;
 /**
  * Cap on the git output quoted in an origin-pull failure. The text is stored
  * in the transcript and handed to the model, and a conflicted pull can list
@@ -735,19 +948,6 @@ const CHECKOUT_METADATA = {
   remoteTtlMs: 5 * 60_000,
 } as const;
 
-interface GitCommandOptions {
-  /**
-   * Extra environment for the child. Lets a caller point git at a scratch
-   * index via GIT_INDEX_FILE without disturbing the repository's own.
-   */
-  env?: Record<string, string>;
-  /** Strips credential/editor prompts so the command cannot block on a TTY. */
-  nonInteractive?: boolean;
-  /** Skips stdout trimming when trailing whitespace is meaningful. */
-  preserveWhitespace?: boolean;
-  timeoutMs?: number;
-}
-
 /** The remote and branch a local branch tracks. */
 interface GitBranchUpstream {
   remote: string;
@@ -762,45 +962,33 @@ function isToolConfirmationOutcome(
   return typeof value === 'string' && TOOL_CONFIRMATION_OUTCOMES.has(value);
 }
 
-function isDroidClientTransportFailure(error: unknown): boolean {
-  return (
-    error instanceof TimeoutError ||
-    error instanceof ConnectionError ||
-    error instanceof ProcessExitError
-  );
-}
-
-/** Whether `pending` settles, either way, within `ms`. */
-function settlesWithin(
-  pending: Promise<unknown>,
-  ms: number
-): Promise<boolean> {
-  return withTimeout(
-    pending.then(
-      () => true,
-      () => true
-    ),
-    ms
-  ).catch(() => false);
-}
-
 /**
  * The methods whose handlers are allowed to pick the JSON-RPC error code the
  * client sees, by setting `metadata.code` on the `MetaError` they throw.
  *
  * Kept to an allowlist rather than honouring any handler's `metadata.code`:
  * every other failure is classified centrally, so an internal fault cannot
- * reach a client wearing a code the client is expected to act on — and a
- * failure forwarded from a droid keeps being reported as a daemon fault.
+ * reach a client wearing a code the client is expected to act on. A droid's
+ * own answer travels as a `ForwardedDroidRpcError` instead. A
+ * `SharedFolderRefusalError` carries its code from any method, such as a read
+ * of a file missing from a workstream's shared folder, a
+ * `TranscriptMediaRefusalError` from `get_transcript_media`, and a
+ * `RuntimeSettingsRefusalError` from every method that opens a session.
  */
 const METHODS_WITH_DECLARED_ERROR_CODES = new Set<string>([
+  DaemonDroidMethod.CREATE_CRON,
+  DaemonDroidMethod.CREATE_SESSION_GOAL,
   DaemonDroidMethod.PUSH_CWD_FILE_TO_URL,
   DaemonDroidMethod.PULL_URL_TO_CWD_FILE,
   DaemonDroidMethod.ARCHIVE_SESSION,
   DaemonDroidMethod.UNARCHIVE_SESSION,
   DaemonDroidMethod.WRITE_WORKSPACE_FILE_CONTENT,
+  DaemonDroidMethod.LIST_SHARED_FOLDER,
+  DaemonDroidMethod.WRITE_SHARED_FOLDER_FILE,
+  DaemonDroidMethod.DELETE_SHARED_FOLDER_ENTRY,
   DaemonDroidMethod.CLEANUP_WORKTREE,
   DaemonDroidMethod.INSPECT_WORKTREE_DELETION,
+  DaemonDroidMethod.RENAME_SESSION,
 ]);
 
 function resolveJsonRpcErrorCode(value: unknown): JsonRpcErrorCode | undefined {
@@ -808,6 +996,37 @@ function resolveJsonRpcErrorCode(value: unknown): JsonRpcErrorCode | undefined {
     (code): code is JsonRpcErrorCode =>
       typeof code === 'number' && code === value
   );
+}
+
+/**
+ * Re-throws a coded `ProtocolError` from the droid as a
+ * `ForwardedDroidRpcError` so callers receive the droid's own JSON-RPC code
+ * and message instead of a generic daemon wrapper. A `ProtocolError` without
+ * a numeric code means the daemon failed to reach the droid and stays a daemon
+ * fault.
+ */
+function rethrowCodedDroidProtocolError(
+  error: unknown,
+  wrapperMessage: string,
+  sessionId: string,
+  options?: { includeData?: boolean }
+): void {
+  if (
+    error instanceof ProtocolError &&
+    typeof error.metadata?.code === 'number'
+  ) {
+    throw new ForwardedDroidRpcError(wrapperMessage, {
+      code:
+        resolveJsonRpcErrorCode(error.metadata.code) ??
+        JsonRpcErrorCode.INTERNAL_ERROR,
+      droidMessage:
+        typeof error.metadata.message === 'string'
+          ? error.metadata.message
+          : error.message,
+      sessionId,
+      ...(options?.includeData ? { data: error.metadata.data } : {}),
+    });
+  }
 }
 
 function withoutJsonRpcErrorCodeMetadata(
@@ -833,11 +1052,8 @@ const CLIENT_UI_SURFACE_TO_SESSION_ORIGIN: ReadonlyMap<string, SessionOrigin> =
     [ClientUiSurface.CliTui, SessionOrigin.CliTui],
     [ClientUiSurface.CliExec, SessionOrigin.CliExec],
     [ClientUiSurface.CliAcp, SessionOrigin.CliAcp],
+    [ClientUiSurface.Ios, SessionOrigin.Ios],
   ]);
-
-const TRUSTED_EXPLICIT_USER_MESSAGE_SOURCE_CALLERS = new Set<string>([
-  ClientType.Backend,
-]);
 
 /**
  * Grace period before a headless automation run session is torn down after the
@@ -879,7 +1095,7 @@ const PROMPT_REJECTED_WITHOUT_REASON_DETAIL =
   "The prompt was rejected before the agent started and no hook reported a reason; the prompt may exceed the model's context window.";
 
 /**
- * Session-init timeout for headless automation/SF-worker dispatch. Cold CLI
+ * Session-init timeout for headless automation dispatch. Cold CLI
  * starts on loaded or just-woken machines routinely exceed the default 60s
  * SESSION_INIT_TIMEOUT; when that fires the poller records a terminal
  * dispatch_exception and kills a child that would usually have completed
@@ -945,33 +1161,21 @@ const AutomationSessionTagMetadataSchema = z
     triggerSource: automationTagStringField,
     sourceAutomationId: automationTagStringField,
     sourceRunId: automationTagStringField,
+    reservationId: automationTagStringField,
   })
   .passthrough();
 
 /**
- * Retry cadence for a cloud archive that finds no session record yet, and for
- * a cloud restore the backend failed to take. Doubling from the base, it
- * outlasts the creating process's own create retries.
+ * Retry cadence for a cloud archive or title write that finds no session
+ * record yet, and for a cloud restore the backend failed to take. Doubling
+ * from the base, it outlasts the creating process's own create retries.
  */
-const CLOUD_ARCHIVE_RETRY_MAX_ATTEMPTS = 6;
-const CLOUD_ARCHIVE_RETRY_BASE_DELAY_MS = 500;
+const CLOUD_SYNC_RETRY_MAX_ATTEMPTS = 6;
+const CLOUD_SYNC_RETRY_BASE_DELAY_MS = 500;
 const MISSING_CLOUD_SESSION_STATUS_CODES = new Set<number>([
   HttpStatusCode.NotFound,
   HttpStatusCode.Gone,
 ]);
-
-const PREVIEW_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
-  '.pdf': 'application/pdf',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.avif': 'image/avif',
-  '.svg': 'image/svg+xml',
-  '.bmp': 'image/bmp',
-  '.ico': 'image/x-icon',
-};
 
 const FILE_TRANSFER_REQUEST_TIMEOUT_MS =
   FILE_TRANSFER_URL_EXPIRY_SECONDS * 1000;
@@ -979,62 +1183,60 @@ const FILE_TRANSFER_REQUEST_TIMEOUT_MS =
 const CHECKOUT_BLOCKED_BY_LOCAL_CHANGES_PATTERN =
   /(?:local changes|untracked working tree files)[\s\S]+would be (?:overwritten|removed)/i;
 
-function parseFileTransferS3Url(url: string): {
-  bucket?: string;
-  origin: string;
-  pathStyleOrigin?: string;
-} {
-  const parsed = new URL(url);
-  const s3Marker = '.s3.';
-  const markerIndex = parsed.hostname.indexOf(s3Marker);
-  if (markerIndex === -1) {
-    return { origin: parsed.origin };
-  }
-  return {
-    bucket: parsed.hostname.slice(0, markerIndex),
-    origin: parsed.origin,
-    pathStyleOrigin: `${parsed.protocol}//${parsed.hostname.slice(
-      markerIndex + 1
-    )}`,
-  };
+interface SessionLoadRecovery {
+  failedClient?: DroidClient;
+  state: ReturnType<DroidRegistry['getSessionState']>;
 }
 
-const FILE_TRANSFER_S3_URLS = S3_FILE_TRANSFER_URLS.map(parseFileTransferS3Url);
-const ALLOWED_FILE_TRANSFER_ORIGINS = new Set(
-  FILE_TRANSFER_S3_URLS.map(({ origin }) => origin)
-);
-const ALLOWED_FILE_TRANSFER_BUCKETS = new Set(
-  FILE_TRANSFER_S3_URLS.flatMap(({ bucket }) =>
-    bucket === undefined ? [] : [bucket]
-  )
-);
-const ALLOWED_FILE_TRANSFER_PATH_STYLE_ORIGINS = new Set(
-  FILE_TRANSFER_S3_URLS.flatMap(({ pathStyleOrigin }) =>
-    pathStyleOrigin === undefined ? [] : [pathStyleOrigin]
-  )
-);
+interface LoadSessionOptions {
+  recovery?: SessionLoadRecovery;
+  /**
+   * The pending initialize this load runs on behalf of, which the load must
+   * not wait for.
+   */
+  joiningInitialize?: PendingInitializeOperation;
+  /** The lifetime a retry's load goes out in, if it goes out at all. */
+  within?: SessionLifetime;
+  /**
+   * Records how a `daemon.load_session` RPC obtained its worker. Omitted for
+   * internal loads run on behalf of other RPCs.
+   */
+  onWorkerDisposition?: (worker: DaemonLoadSessionWorker) => void;
+}
+
+/** What a create or load tells the session's worker about the session's clients. */
+interface ToldSessionClient {
+  client: ForwardedSessionClient;
+  /** All of it came from the file, which then has nothing new to save. */
+  replayed: boolean;
+}
 
 interface CreateDroidClientForLoadSessionParams {
-  sessionId: string;
-  agentTurnOutcomeTurnId?: string;
-  mcpServers: DaemonLoadSessionRequest['params']['mcpServers'];
-  loadAllMessages?: boolean;
-  messageLimit?: number;
-  mcpOAuthCallbackUri?: string;
-  sessionOriginHint?: SessionOrigin;
+  /** The worker's load request. */
+  load: LoadSessionParams;
+  told: ToldSessionClient;
+  /** What the loading connection declares for the session, if it declares. */
+  declared: ClientCapabilities | undefined;
   skipPermissionsUnsafe?: boolean;
   inactivityTimeoutMs?: number;
   disableInactivityTimeout?: boolean;
   runtimeSettingsPath?: string;
   runtimeSettingsSource?: TrustedRuntimeSettingsSource;
   runtimeSettingsSha256?: string;
-  structuredOutputFormat: OutputFormat | null;
   context: IAuthedDaemonConnection;
-  _meta?: TraceContextMeta;
   cwd?: string;
-  sessionSource?: SessionSource;
-  sessionLocation?: SessionLocation;
-  taskSubagentProcess?: true;
+  onWorkerDisposition?: (worker: DaemonLoadSessionWorker) => void;
+}
+
+/**
+ * The runtime settings file a request runs under: its admitted real path,
+ * which is compared and recorded, the name it was selected by, and what the
+ * lifetime's last accepted open ran that file as.
+ */
+interface SelectedRuntimeSettings {
+  file: string;
+  named: string;
+  held?: SessionLifetime['runtimeSettings'];
 }
 
 interface RuntimeSettingsSpawnConfig {
@@ -1066,14 +1268,19 @@ interface SessionWorktree {
   cwd: string;
   worktreeInfo: WorktreeSessionInfo | undefined;
   lifecycle: WorktreeLifecycle | undefined;
-  /** Creation hold, released once the launch has registered or failed. */
-  reservation?: WorktreeReservation;
+  /**
+   * Claim on a checkout this launch created, released once the worker holds
+   * the checkout itself or the launch has failed.
+   */
+  reservation?: CheckoutHold;
   /** What the setup profile ran, reported in the first turn's transcript. */
   setup?: WorktreeSetupRunInfo;
   /** The profile whose setup script ran, so a failed launch can clean up. */
   setupProfile?: WorktreeSetupProfileFile;
   /** The base branch as fetched from origin before the checkout was cut. */
   baseOriginPull?: FetchedWorktreeBase;
+  /** The checkout the worktree was cut from, when it is not the request's cwd. */
+  sourceCwd?: string;
   /** The existing branch's pull from origin after checkout. */
   originPullOutcome?: OriginPullOutcome;
 }
@@ -1109,31 +1316,17 @@ function structuredOutputFormatRpcFields(
  */
 interface WorkspaceAccessScope {
   isSharedSessionMember: boolean;
+  /** A member held to reading the session; see `isSharedSessionViewer`. */
+  isSharedSessionViewer: boolean;
 }
 
-interface TaskSubagentSlotTransfer {
-  transfer?: () => void;
-  releaseIfPending: () => void;
-}
-
-function createTaskSubagentSlotTransfer(
-  release?: () => void
-): TaskSubagentSlotTransfer {
-  let didTransfer = false;
+function getWorkspaceAccessScope(
+  sharedSession: DaemonSharedSessionScope | undefined
+): WorkspaceAccessScope {
   return {
-    ...(release
-      ? {
-          transfer: () => {
-            didTransfer = true;
-            release();
-          },
-        }
-      : {}),
-    releaseIfPending: () => {
-      if (!didTransfer) {
-        release?.();
-      }
-    },
+    isSharedSessionMember: sharedSession !== undefined,
+    isSharedSessionViewer:
+      sharedSession !== undefined && isSharedSessionViewer(sharedSession),
   };
 }
 
@@ -1151,6 +1344,25 @@ function sanitizeDirName(name: string): string {
 
 function getErrorName(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
+}
+
+/**
+ * A scaffold rebuild failure as telemetry may carry it: the error's name,
+ * a filesystem error's code, and a MetaError's message, which is fixed text
+ * by contract (its variable parts live in its metadata). Any other message,
+ * and every stack, is left out, since they name paths on this machine.
+ */
+function classifyRebuildFailure(error: unknown): {
+  errorName: string;
+  errorMessage?: string;
+  errnoCode?: string;
+} {
+  const code = getErrorCode(error);
+  return {
+    errorName: getErrorName(error),
+    ...(error instanceof MetaError ? { errorMessage: error.message } : {}),
+    ...(code === undefined ? {} : { errnoCode: code }),
+  };
 }
 
 function logMissionArtifactReadError(error: MissionArtifactReadError): void {
@@ -1213,6 +1425,16 @@ function redactUrl(url: string): string {
       '[Daemon] redactUrl could not parse the URL, falling back to regex scrub'
     )
   );
+}
+
+/**
+ * A git remote as a response may carry it. Git reports a remote with its
+ * `url.<base>.insteadOf` rewrites applied, and a computer's managed SCM setup
+ * rewrites a token into the URL that way, so the raw value stays inside the
+ * daemon for its own git and provider calls.
+ */
+function redactRemoteUrl(remoteUrl: string | null): string | null {
+  return remoteUrl === null ? null : redactUrl(remoteUrl);
 }
 
 /**
@@ -1538,6 +1760,8 @@ function withRunnerMissionV2Tag(
  * Client-provided tags cannot establish session lineage. Replace every
  * subagent tag with metadata derived from child IPC, a daemon-verified parent
  * listener, or a trusted same-process connection owned by the parent worker.
+ * The tag's root turn id is a usage analytics hint rather than lineage, so an
+ * id-shaped one is kept beside a caller the tag established.
  */
 function canonicalizeInitializeSessionLineage({
   tags,
@@ -1608,6 +1832,9 @@ function canonicalizeInitializeSessionLineage({
   const nonLineageTags = tags?.filter(
     (tag) => tag.name !== SESSION_TAG_SUBAGENT
   );
+  const rootTurnId = UsageTurnIdSchema.safeParse(
+    tags?.find((tag) => tag.name === SESSION_TAG_SUBAGENT)?.metadata?.rootTurnId
+  ).data;
 
   const canonicalTags = tagLineage
     ? [
@@ -1617,6 +1844,7 @@ function canonicalizeInitializeSessionLineage({
           metadata: {
             callingSessionId: tagLineage.callingSessionId,
             callingToolUseId: tagLineage.callingToolUseId,
+            ...(rootTurnId && { rootTurnId }),
           },
         },
       ]
@@ -1644,10 +1872,11 @@ function isUserAutomationCwd(cwd: string): boolean {
   return resolved.startsWith(`${userAutomationsDir}${path.sep}`);
 }
 
-async function ensureAutomationVisualFile(
-  automationPath: string,
-  automationName: string
-): Promise<void> {
+/**
+ * The path of the automation's visual file. A filesystem root fails the
+ * containment test and is refused: it is not an automation directory.
+ */
+function resolveAutomationVisualPath(automationPath: string): string {
   const resolvedAutomationPath = path.resolve(automationPath);
   const visualPath = path.resolve(
     resolvedAutomationPath,
@@ -1658,9 +1887,17 @@ async function ensureAutomationVisualFile(
       'Security violation: Attempted visual write outside automation directory'
     );
   }
+  return visualPath;
+}
+
+async function ensureAutomationVisualFile(
+  automationPath: string,
+  automationName: string
+): Promise<void> {
+  const visualPath = resolveAutomationVisualPath(automationPath);
 
   try {
-    await fs.promises.mkdir(resolvedAutomationPath, { recursive: true });
+    await fs.promises.mkdir(path.dirname(visualPath), { recursive: true });
     await fs.promises.writeFile(
       visualPath,
       buildAutomationVisualScaffold(automationName),
@@ -1686,8 +1923,40 @@ async function ensureAutomationVisualFile(
   }
 }
 
+type AgentNotice = NonNullable<QueuedLaunchOperation['agentNotice']>;
+
+/**
+ * What the agent is told about a failed session-start pull. The user sees
+ * the failed Execute result; the agent does not, so the failure is restated
+ * rather than left to be discovered mid-task.
+ */
+export function originPullFailureNotice(failure: string): AgentNotice {
+  return {
+    instruction:
+      'This session was started with "pull from origin" enabled, but the pull failed. The user cannot see this notice. If you do not need to make code changes immediately, or the failed pull does not affect your immediate work, ignore the pull error and continue with their request. Otherwise, after you acknowledge their request, tell them the pull failed, what git reported, and ask them if they would like you to fix the pull failure first. Do not attempt any repair until they answer. If they say yes, fix it before proceeding. If they say no, continue with their request.',
+    detail: failure,
+  };
+}
+
+/** The text of the LLM-only message that hands the agent a notice. */
+export function formatAgentNotice(notice: AgentNotice): string {
+  return [
+    SYSTEM_REMINDER_START,
+    notice.instruction,
+    // The detail quotes values the notice's author controls (a remote's
+    // operator, a setup script, a branch name); a reminder tag in one would
+    // close this notice and leave whatever follows looking like trusted
+    // instructions.
+    escapeSystemTags(notice.detail),
+    SYSTEM_REMINDER_END,
+  ].join('\n');
+}
+
 export class DroidRequestHandler extends BaseRequestHandler {
   private droidRegistry: DroidRegistry;
+
+  private readonly sessionPresenceRateLimiter =
+    new SessionPresenceRateLimiter();
 
   private droidExecPath?: string;
 
@@ -1695,6 +1964,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   /** Global Inbox attention producer; absent only in handler unit tests. */
   private readonly attentionProducer: AttentionProducer | undefined;
+
+  /** Workstream check-in timers; absent only in handler unit tests. */
+  private readonly checkInTimers: CheckInTimers | undefined;
 
   /** Owning machine id for this daemon (LOCAL_MACHINE_ID or the computer id). */
   private readonly machineId: string;
@@ -1711,37 +1983,84 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   private readonly originBranchFetches = new Map<string, Promise<void>>();
 
-  /**
-   * Maps session ID to a pending load session operation.
-   * Used to serialize load session requests and prevent race conditions.
-   */
-  private pendingLoadOperations: Map<string, Promise<DaemonLoadSessionResult>> =
-    new Map();
+  private readonly forwardedSessionClients = new ForwardedSessionClients(
+    getFactoryHomeOperationalPath('state', FORWARDED_SESSION_ORIGINS_FILE_NAME)
+  );
+
+  private readonly sessionLoads = new SessionLoadCoordinator({
+    assertSessionNotArchived: (sessionId) =>
+      DroidRequestHandler.assertSessionNotArchived(sessionId),
+    getDroidClient: (sessionId) => this.droidRegistry.getDroidClient(sessionId),
+    addConnectionToSession: (sessionId, connection) =>
+      this.droidRegistry.addConnectionToSession(sessionId, connection),
+    forwardedOrigin: (sessionId) =>
+      this.forwardedSessionClients.recall(sessionId).sessionOriginHint,
+    sessionLifetime: (sessionId) =>
+      this.droidRegistry.sessionLifetime(sessionId),
+    withSessionLifetime: (sessionId, work) =>
+      this.droidRegistry.withSessionLifetime(sessionId, work),
+  });
 
   /**
-   * Tail of each session's queue of cloud archive-state syncs. Archive and
-   * restore syncs await auth and host lookups before posting, so without a
-   * queue a sync that started first can reach the backend last.
+   * Tail of each session's queue of daemon-owned cloud syncs. Archive,
+   * restore and title syncs await auth and host lookups before posting, so
+   * without a queue a sync that started first can reach the backend last.
    */
-  private readonly cloudArchiveStateSyncs = new Map<string, Promise<void>>();
+  private readonly cloudSessionSyncs = new Map<string, Promise<void>>();
 
   /**
-   * Maps session ID to an in-flight session initialization, so a client that
-   * gives up on a slow init and retries it with the same session id joins the
-   * attempt already running instead of starting a second one. The initiator's
-   * principal is stored alongside the promise because joining attaches the
-   * caller as a session listener without the access checks a fresh initialize
-   * performs, so only the principal that started the attempt may join it.
+   * The latest admission of each session's requests. A request is admitted
+   * (its handler starts, or it joins its lane) once its access check has
+   * passed or failed and every earlier request for its session was admitted,
+   * so a check that answers late cannot let a later request overtake it.
+   * Admission never waits for a handler to finish. `abandon` fails the
+   * request's access check if it has not settled yet.
    */
-  private pendingInitializeOperations: Map<
+  private readonly sessionAdmissions = new Map<
     string,
-    {
-      initiator: { userId: string; orgId: string; operatorUserId?: string };
-      operation: Promise<DaemonInitializeSessionResult>;
-    }
-  > = new Map();
+    { admitted: Promise<void>; abandon: () => void }
+  >();
+
+  /**
+   * Lanes that hold a session's request until its handler finishes, for
+   * handlers that await before they write: admission orders when requests are
+   * admitted, not when their handlers write. The lanes are separate so an
+   * archive waiting on its index invalidation never holds a settings update.
+   */
+  private readonly sessionRequestLanes = {
+    // Mission Access is checked before the update reaches the worker.
+    settings: new Map<string, Promise<void>>(),
+    // An archive holds its lane through the session index invalidation it
+    // awaits before it broadcasts: a restore let in sooner would broadcast
+    // first, and clients would end on the stale archive broadcast.
+    archive: new Map<string, Promise<void>>(),
+    // The registry cwd and its broadcast wait for the worker's answer, and
+    // the worker finishes concurrent cwd changes in either order.
+    cwd: new Map<string, Promise<void>>(),
+    // A rename holds its lane across sharing-violation retries and index
+    // invalidation so an earlier rename retrying after a reader closes cannot
+    // overwrite a later rename's title or broadcast last.
+    rename: new Map<string, Promise<void>>(),
+  };
+
+  private readonly sessionCodeSource: SessionCodeSource = {
+    resolveCwd: (sessionId) => this.resolveSessionCwdWithoutLoading(sessionId),
+    // Another process on this machine, such as an SSH TUI's daemon, may be
+    // running a turn this daemon's registry knows nothing about.
+    isIdle: (sessionId) =>
+      this.isSessionIdle(sessionId) &&
+      !this.droidRegistry.isSessionHostedElsewhere(sessionId),
+  };
+
+  /** Pieces of sessions other daemons are copying onto this machine. */
+  private readonly sessionImports = new SessionImports();
+
+  /** Copies of this machine's sessions sent to other daemons. */
+  private readonly sessionSender: SessionSender;
 
   private isDevelopment: boolean;
+
+  private readonly machineType: MachineType;
 
   private apiBaseUrl: string;
 
@@ -1757,12 +2076,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   private cronPromptRunner: SessionCronPromptRunner;
 
+  private readonly sessionGoals: ReturnType<typeof createSessionGoalRunner>;
+
   private readonly interruptsInFlight = new Map<
     string,
     Promise<DaemonInterruptSessionResult>
   >();
-
-  private supportsRootPromptCrons: boolean;
 
   private readonly unsubscribeActiveListenerLifecycle: () => void;
 
@@ -1781,8 +2100,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * delivered into its target session. Valued by the automation's directory
    * slug and the session the run lands in. Registration is the earliest point
    * a run appears in the sync service's active runs, and session
-   * initialization can take minutes on a cold host, so the duplicate guards
-   * (the remote run RPC and the scheduler) read these too.
+   * initialization can take minutes on a cold host, so the scheduler's
+   * concurrency cap counts these too.
    */
   private readonly pendingAutomationDispatches = new Map<
     string,
@@ -1827,6 +2146,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         this.droidRegistry.broadcastWorktreeBranchChanged(params),
     });
     this.machineId = deps.env.machineId;
+    this.machineType = deps.env.machineType;
     this.droidExecPath = deps.env.droidExecPath;
     this.isDevelopment = deps.env.isDevelopment;
     this.apiBaseUrl = deps.env.apiBaseUrl;
@@ -1836,17 +2156,64 @@ export class DroidRequestHandler extends BaseRequestHandler {
     this.cronRegistry = deps.cronRegistry;
     this.cronRuntime = deps.cronRuntime;
     this.cronPromptRunner = deps.cronPromptRunner;
-    this.supportsRootPromptCrons = deps.supportsRootPromptCrons ?? false;
+    this.sessionGoals = createSessionGoalRunner({
+      getWorker: (sessionId) => this.droidRegistry.getDroidClient(sessionId),
+      hasPendingLoad: (sessionId) => this.isSessionLoadPending(sessionId),
+      isHostedElsewhere: (sessionId) =>
+        this.droidRegistry.isSessionHostedElsewhere(sessionId),
+      isArchived: (sessionId) =>
+        DroidRequestHandler.isSessionArchived(sessionId),
+      onChange: ({ sessionId, reason, goalId }) => {
+        this.droidRegistry.broadcastCronStateChanged(
+          {
+            reason,
+            cronIds: [goalId],
+            sessionId,
+          },
+          (connection) =>
+            connection.sourceSessionId === undefined ||
+            connection.sourceSessionId === sessionId
+        );
+      },
+    });
     this.attachChildIpc = deps.attachChildIpc;
     this.prepareDroidChildLaunch = deps.prepareDroidChildLaunch;
     this.agentHostFactory =
-      deps.agentHostFactory ?? ((options) => options.createProcessHost());
+      deps.agentHostFactory ??
+      ((options) => {
+        const host = options.createProcessHost();
+        const connectHost = options.connectProcessHost;
+        if (!connectHost) {
+          return host;
+        }
+        return {
+          get isConnected() {
+            return host.isConnected;
+          },
+          connect: () => connectHost(host),
+          send: (message) => host.send(message),
+          onMessage: (handler) => host.onMessage(handler),
+          onError: (handler) => host.onError(handler),
+          close: () => host.close(),
+          getManagedProcess: () => host.getManagedProcess?.() ?? null,
+        };
+      });
     this.getConnectionHandler = deps.getConnectionHandler;
+    this.sessionSender = new SessionSender({
+      codeSource: this.sessionCodeSource,
+      getApiClient,
+      connectPeer: deps.connectSharedSessionPeer,
+      broadcast: (message) =>
+        this.getConnectionHandler?.().broadcastToAuthenticatedConnections(
+          message
+        ),
+    });
     this.resolveRipgrepPath = deps.env.resolveRipgrepPath;
     this.loginShellEnv = deps.env.loginShellEnv;
     this.getChildEnvironment = deps.env.getChildEnvironment;
     this.pendingDaemonRequests = deps.pendingRequests;
     this.attentionProducer = deps.attentionProducer;
+    this.checkInTimers = deps.checkInTimers;
 
     this.worktrees = new WorktreeLifecycleManager({
       registry: this.droidRegistry,
@@ -1860,14 +2227,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
       buildProfileEnv: (context) =>
         this.buildSpawnEnv(context.user, undefined, context.caller),
       buildNonInteractiveGitEnv: (cwd) =>
-        DroidRequestHandler.buildNonInteractiveGitEnv(cwd),
+        GitProcess.buildNonInteractiveGitEnv(cwd),
       resolveLoginPath: async () => (await deps.env.loginShellEnv)?.PATH,
       lookUpBranchPullRequest: ({ cwd, branch, remote }) =>
         DroidRequestHandler.lookUpWorktreeBranchPullRequest(
           cwd,
           branch,
           remote,
-          { resolveEnvironment: () => this.getScmLaunchEnvironment() }
+          {
+            includeHeadSha: true,
+            resolveEnvironment: () => this.getScmLaunchEnvironment(),
+          }
         ),
       lookUpPinnedSessionIds: (organizationId) =>
         DroidRequestHandler.lookUpPinnedSessionIds(organizationId),
@@ -1884,7 +2254,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
           // timeout, process crash, registry shutdown): the session's cron
           // jobs are unregistered here rather than at individual call sites.
           this.cronPromptRunner.forgetSession(event.sessionId);
-          this.cronRuntime.sessionClosed(event.sessionId);
+          this.sessionGoals.endIfUnhosted(event.sessionId);
+          this.cronRuntime.sync();
           this.headlessRunDurationCaps.get(event.sessionId)?.();
           this.headlessRunDurationCaps.delete(event.sessionId);
           return;
@@ -1893,10 +2264,27 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return;
         }
 
-        this.dispatchPendingRequestsForListener(
-          event.sessionId,
-          event.listener
-        );
+        // A registration connects its listener before it commits the worker,
+        // so the dispatch waits for that worker, and a connection attached to
+        // a hosted session waits for its host the same way. By then the
+        // listener may have disconnected, or lost sight of the session under
+        // the tags registration records; a send to it would be lost or would
+        // spend a retry attempt of every prompt it carries.
+        const worker =
+          event.registering ??
+          this.droidRegistry.getDroidClient(event.sessionId);
+        this.droidRegistry.afterRegistration(worker, () => {
+          if (
+            this.droidRegistry
+              .getListenersForSession(event.sessionId)
+              .includes(event.listener)
+          ) {
+            this.dispatchPendingRequestsForListener(
+              event.sessionId,
+              event.listener
+            );
+          }
+        });
       });
   }
 
@@ -1908,8 +2296,18 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
     this.headlessRunDurationCaps.clear();
     this.cronRuntime.stop();
+    this.checkInTimers?.stop();
     this.automationSyncService.dispose();
     this.attentionProducer?.dispose();
+  }
+
+  /** Remove one idle ephemeral worktree under disk pressure; see {@link WorktreeLifecycleManager.reclaimIdleWorktree}. */
+  reclaimIdleWorktree(
+    context: IAuthedDaemonConnection,
+    device: number,
+    isPressured: () => boolean
+  ): Promise<void> {
+    return this.worktrees.reclaimIdleWorktree(context, device, isPressured);
   }
 
   /**
@@ -1920,6 +2318,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * teardown.
    */
   notifyShutdownBegin(): void {
+    this.cronRuntime.stop();
+    this.checkInTimers?.stop();
     this.automationSyncService.noteDaemonShutdown();
   }
 
@@ -1942,16 +2342,16 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   /**
    * Surfaces the automation sync service's registered run sessions, plus the
-   * dispatches still initializing theirs, to request core for scheduler
-   * duplicate and concurrency enforcement.
+   * dispatches still initializing theirs, to request core for the
+   * scheduler's concurrency cap.
    */
   getActiveAutomationRuns(): ActiveAutomationRun[] {
     const registeredRuns = this.automationSyncService.getActiveAutomationRuns();
     const pendingRuns: ActiveAutomationRun[] = [];
     for (const pending of this.pendingAutomationDispatches.values()) {
       // Matched on the automation too: several shared-session automations
-      // can target one session, and each pending run must stay visible to
-      // its own automation's duplicate guard.
+      // can target one session, and a registered run of one must not hide a
+      // pending run of another.
       const registered = registeredRuns.some(
         (run) =>
           run.automationId === pending.automationId &&
@@ -1990,6 +2390,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return this.automationSyncService.getResumeSettleRemainingMs();
   }
 
+  /** Whether a load of this session has started and not yet settled. */
+  isSessionLoadPending(sessionId: string): boolean {
+    return this.sessionLoads.pendingLoad(sessionId) !== undefined;
+  }
+
   /** The kernel's wake type, for the same schedulers; see the sync service. */
   probeForDarkWake(): Promise<boolean> {
     return this.automationSyncService.probeForDarkWake();
@@ -2009,6 +2414,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return new DroidClient({
       ...options,
       getRequestAttribution: () => getRequestStore()?.requestAttribution,
+      answersQueuedAskUser: true,
     });
   }
 
@@ -2030,8 +2436,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
       droidExecPath: this.droidExecPath,
       isDevelopment: this.isDevelopment,
       enableIpc,
-      env: { ...environment, ...this.getChildEnvironment?.(environment) },
-      trustedEnv: launch?.trustedEnv,
+      env: {
+        ...environment,
+        ...this.getChildEnvironment?.(environment),
+        [EnvironmentVariable.FACTORY_EXEC_ORIGINAL_INVOCATION]: '0',
+      },
+      trustedEnv: {
+        ...launch?.trustedEnv,
+        [EnvironmentVariable.FACTORY_EXEC_ORIGINAL_INVOCATION]: '0',
+      },
       stdio: launch?.stdio,
       onSpawned: launch?.onSpawned,
     });
@@ -2043,13 +2456,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
     caller?: string
   ): Record<string, string> {
     // Forward packaged-dependency override env vars so spawned droid processes
-    // also resolve rg / agent-browser / keytar from the admin-provided paths.
+    // also resolve rg / agent-browser / keytar / the Windows sandbox runtime
+    // from the admin-provided paths.
     const depOverrides: Record<string, string> = {};
     for (const key of [
       EnvironmentVariable.FACTORY_NPM_MODULES_DIR,
       EnvironmentVariable.FACTORY_RIPGREP_PATH,
       EnvironmentVariable.FACTORY_AGENT_BROWSER_PATH,
       EnvironmentVariable.FACTORY_KEYTAR_PATH,
+      EnvironmentVariable.FACTORY_MXC_BIN_DIR,
     ] as const) {
       const val = resolveEnv({ name: key });
       if (val) depOverrides[key] = val;
@@ -2195,6 +2610,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
         },
         context.caller
       ),
+      // Applies to embedded and subprocess hosts, regardless of ancestor SDK
+      // identity or an inherited original SDK invocation.
+      [EnvironmentVariable.FACTORY_EXEC_ORIGINAL_INVOCATION]: '0',
     };
     const processOptions: ConstructorParameters<typeof ProcessTransport>[0] = {
       ...(cwd ? { cwd } : {}),
@@ -2217,7 +2635,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
       context.sourceSessionId === undefined
         ? { useSharedIdeContext: true }
         : {}),
-      ...(context.sourceSessionId !== undefined ? { isDescendant: true } : {}),
       ...(this.getConnectionHandler
         ? {
             daemonConnection: {
@@ -2228,7 +2645,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
               caller: context.caller,
               sourceSessionId,
               tracingMetadata: context.tracingMetadata,
-              requestAttribution: context.requestAttribution,
               interactive: context.interactive,
             },
           }
@@ -2237,8 +2653,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
       ...(traceProcessConnect
         ? {
             connectProcessHost: (processHost) =>
-              OtelTracing.trace(SpanName.DAEMON_DROID_SPAWN, () =>
-                processHost.connect()
+              OtelTracing.trace(
+                SpanName.DAEMON_DROID_SPAWN,
+                () => processHost.connect(),
+                { sanitizeErrors: true }
               ),
           }
         : {}),
@@ -2251,17 +2669,133 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return this.agentHostFactory(launch);
   }
 
+  /**
+   * Admits a worker's start, before the worker is spawned: claims every
+   * checkout containing the folder it will run in, then takes its place in
+   * the session pool. A checkout a removal has closed refuses the start
+   * instead of disappearing under the worker.
+   *
+   * Returns the start's end, which its starter calls however the start
+   * finishes: it ends the registry's start, closing a worker that never
+   * registered, and only then lets go of the claim, which by that point the
+   * worker holds itself or has exited from.
+   */
+  private async admitAgentStart(
+    cwd: string | undefined,
+    ...start: Parameters<DroidRegistry['admitSessionStart']>
+  ): Promise<() => Promise<void>> {
+    const hold =
+      cwd === undefined ? undefined : await claimCheckout(expandTilde(cwd));
+    let endStart: () => Promise<void>;
+    try {
+      endStart = await this.droidRegistry.admitSessionStart(...start);
+    } catch (error) {
+      hold?.release();
+      throw error;
+    }
+    return async () => {
+      await endStart();
+      hold?.release();
+    };
+  }
+
   private async bindRuntimeSettingsContent(
     config: RuntimeSettingsSpawnConfig
   ): Promise<RuntimeSettingsSpawnConfig> {
-    if (!config.path || !config.source || config.sha256) {
-      return config;
+    if (config.path === undefined || config.sha256) return config;
+    const file = await DroidRequestHandler.admitRuntimeSettingsFile(
+      config.path
+    );
+    try {
+      if (!config.source) {
+        // Both hosts start without an overlay they cannot read or parse, so
+        // the file is read here, where the launch can still be refused.
+        await loadRuntimeSettingsOverlay(file, {});
+        return { ...config, path: file };
+      }
+      const content = await fs.promises.readFile(file);
+      return {
+        ...config,
+        path: file,
+        sha256: fingerprintFileBytes(content),
+      };
+    } catch (error) {
+      throw DroidRequestHandler.runtimeSettingsRefusal(config.path, error);
     }
-    const content = await fs.promises.readFile(config.path);
-    return {
-      ...config,
-      sha256: DroidRequestHandler.fingerprintFileBytes(content),
-    };
+  }
+
+  /**
+   * The file `named` names, as its real path, so every name of one file is
+   * the same path, and the path every worker host is handed. Each host
+   * trims the path it reads, so a real path that trimming changes is
+   * refused: the worker would open another file, or none. Checked to be a
+   * regular file before anything reads it, as the worker checks it, so a
+   * pipe or device refuses the open instead of leaving its read waiting.
+   */
+  private static async admitRuntimeSettingsFile(
+    named: string
+  ): Promise<string> {
+    try {
+      const file = await fs.promises.realpath(named).catch((cause) => {
+        throw new MetaError('Failed to read runtime settings file', { cause });
+      });
+      if (file !== file.trim()) {
+        throw new MetaError('Its real path ends in whitespace');
+      }
+      if (!(await fs.promises.stat(file)).isFile()) {
+        throw new MetaError('Not a regular file');
+      }
+      return file;
+    } catch (error) {
+      throw DroidRequestHandler.runtimeSettingsRefusal(named, error);
+    }
+  }
+
+  private static runtimeSettingsRefusal(
+    named: string,
+    error: unknown
+  ): RuntimeSettingsRefusalError {
+    const errno = findErrorCause(error, isErrnoException);
+    return new RuntimeSettingsRefusalError(
+      `Cannot use runtime settings file ${named}: ${
+        error instanceof Error ? error.message : String(error)
+      }${isErrnoException(errno) ? ` (${errno.code})` : ''}`,
+      { code: JsonRpcErrorCode.INVALID_PARAMS, cause: error }
+    );
+  }
+
+  /**
+   * The one spelling of the file a request names: trimmed, as the CLI trims
+   * every runtime settings path it reads, then absolute, `~` the daemon
+   * user's home, a relative path under the session's folder. Every worker
+   * host reads it, and two requests naming one file compare equal. An empty
+   * name is the folder itself, which no worker can read, so an unset
+   * variable refuses the open instead of opening it without a file.
+   */
+  private static runtimeSettingsPathIn(
+    cwd: string | undefined,
+    requested: string | undefined
+  ): string | undefined {
+    return requested === undefined
+      ? undefined
+      : resolveUserPath(requested.trim(), expandTilde(cwd ?? process.cwd()));
+  }
+
+  /**
+   * The file a request runs under: the one it names, or else the one its
+   * lifetime's last accepted open named or started a worker under. Either
+   * comes with what that open ran the file as, so the authority a worker
+   * ran it under outlives that worker's state.
+   */
+  private static selectedRuntimeSettings(
+    lifetime: SessionLifetime,
+    named: SelectedRuntimeSettings | undefined
+  ): SelectedRuntimeSettings | undefined {
+    const held = lifetime.runtimeSettings;
+    const selected = named ?? (held && { file: held.path, named: held.path });
+    return selected && held?.path === selected.file
+      ? { ...selected, held }
+      : selected;
   }
 
   private isAuthenticatedSessionCaller(
@@ -2351,12 +2885,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   private async resolveRuntimeSettingsForInitialize({
     context,
-    requestedPath,
+    selected,
     tags,
     lineageParentSessionId,
   }: {
     context: IAuthedDaemonConnection;
-    requestedPath: string | undefined;
+    selected: SelectedRuntimeSettings | undefined;
     tags: SessionTag[] | undefined;
     lineageParentSessionId: string | undefined;
   }): Promise<RuntimeSettingsSpawnConfig> {
@@ -2365,65 +2899,78 @@ export class DroidRequestHandler extends BaseRequestHandler {
       sourceSessionId
         ? this.droidRegistry.getSessionState(sourceSessionId)
         : undefined,
-      requestedPath,
+      selected?.file,
       RuntimeSettingsOrigin.Inherited
     );
     if (inherited) return inherited;
-    if (!requestedPath) return {};
+    if (!selected) return {};
     return (
       (await this.mintGeneratedRuntimeSettings(
         context,
         tags,
-        requestedPath
-      )) ?? {
-        path: requestedPath,
-      }
+        selected.named
+      )) ??
+      selected.held ?? { path: selected.file }
     );
   }
 
   private async resolveRuntimeSettingsForLoad({
     context,
     sessionId,
-    requestedPath,
+    selected,
     preservedState,
   }: {
     context: IAuthedDaemonConnection;
     sessionId: string;
-    requestedPath: string | undefined;
+    selected: SelectedRuntimeSettings | undefined;
     preservedState?: DaemonSessionState;
   }): Promise<RuntimeSettingsSpawnConfig> {
-    const reused = DroidRequestHandler.reuseTrustedRuntimeSettings(
-      this.droidRegistry.getSessionState(sessionId) ?? preservedState,
-      requestedPath
-    );
+    // The session's own worker state only vouches for the file selected: it
+    // never selects one, so a lifetime starts no worker under a file only an
+    // earlier lifetime named.
+    const reused =
+      selected &&
+      DroidRequestHandler.reuseTrustedRuntimeSettings(
+        this.droidRegistry.getSessionState(sessionId) ?? preservedState,
+        selected.file
+      );
     if (reused) return reused;
 
     const settingsPath = DroidRequestHandler.getSessionSettingsPath(sessionId);
     const persistedSettings = settingsPath
       ? DroidRequestHandler.readSessionSettings(settingsPath)
       : null;
-    const parentSessionId = getSubagentCallingMetadata(
+    const subagentParentId = getSubagentCallingMetadata(
       persistedSettings?.tags
     ).callingSessionId;
-    if (
-      typeof parentSessionId === 'string' &&
-      this.isAuthenticatedSessionCaller(context, parentSessionId)
-    ) {
+    // A side chat forked from a Task subagent keeps the subagent tag, so its
+    // direct source goes first and the subagent's own caller is the fallback.
+    for (const parentSessionId of [
+      persistedSettings?.btwSource?.sessionId,
+      typeof subagentParentId === 'string' ? subagentParentId : undefined,
+    ]) {
+      if (
+        typeof parentSessionId !== 'string' ||
+        !this.isAuthenticatedSessionCaller(context, parentSessionId)
+      ) {
+        continue;
+      }
       const inherited = DroidRequestHandler.reuseTrustedRuntimeSettings(
         this.droidRegistry.getSessionState(parentSessionId),
-        requestedPath,
+        selected?.file,
         RuntimeSettingsOrigin.Inherited
       );
       if (inherited) return inherited;
     }
 
-    if (!requestedPath) return {};
+    if (!selected) return {};
     return (
       (await this.mintGeneratedRuntimeSettings(
         context,
         persistedSettings?.tags,
-        requestedPath
-      )) ?? { path: requestedPath }
+        selected.named
+      )) ??
+      selected.held ?? { path: selected.file }
     );
   }
 
@@ -2431,14 +2978,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
     transport,
     context,
     sourceSessionId,
-    connect,
   }: {
     transport: ConnectableDroidTransport;
     context: IAuthedDaemonConnection;
     sourceSessionId?: string;
-    connect?: () => Promise<void>;
   }): Promise<void> {
-    await (connect?.() ?? transport.connect());
+    await transport.connect();
 
     if (!this.attachChildIpc) {
       return;
@@ -2484,6 +3029,100 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
+   * What the worker of `sessionId` is told about its clients by a create or
+   * load over `context` that names `namedOrigin` and declares `declared`:
+   * what every connected client declared for the session, this request's
+   * connection included. When none has declared, what the file last saved, so
+   * a restart, a loop tick or an agent's message after every window closed
+   * does not read as a client that cannot hold a non-blocking (async) AskUser
+   * set. A request that names no client and no origin replays the saved
+   * origin too.
+   */
+  private sessionClientToldToWorker(
+    sessionId: string,
+    context: IAuthedDaemonConnection,
+    namedOrigin: SessionOrigin | undefined,
+    declared: ClientCapabilities | undefined
+  ): ToldSessionClient {
+    const connected = this.droidRegistry.getSessionClientCapabilities(
+      sessionId,
+      declared === undefined
+        ? undefined
+        : { connection: context, clientCapabilities: declared }
+    );
+    const replaysOrigin =
+      namedOrigin === undefined && DroidRequestHandler.namesNoClient(context);
+    const saved =
+      replaysOrigin || connected === undefined
+        ? this.forwardedSessionClients.recall(sessionId)
+        : undefined;
+    return {
+      client: {
+        sessionOriginHint: replaysOrigin
+          ? saved?.sessionOriginHint
+          : namedOrigin,
+        clientCapabilities: connected ?? saved?.clientCapabilities,
+      },
+      replayed: replaysOrigin && connected === undefined,
+    };
+  }
+
+  /**
+   * Saves what a create or load told the worker, for one made later while no
+   * connected client has declared. Called once the request's connection is
+   * attached, so a create or load that attaches nobody saves nothing.
+   */
+  private async saveSessionClient(
+    sessionId: string,
+    { client, replayed }: ToldSessionClient
+  ): Promise<void> {
+    if (!replayed) {
+      await this.forwardedSessionClients.remember(sessionId, client);
+    }
+  }
+
+  /**
+   * Whether a request over the connection names no client of the session:
+   * the Factory backend's own connection (Sessions API, Slack, workstream
+   * moves), the daemon's scheduler opening a loop's session, or a worker
+   * relaying for an agent (its connection has a source session, and inherits
+   * the caller of whatever started that worker). None of them holds a
+   * non-blocking (async) AskUser set, so a request of theirs that carries no
+   * origin or no declaration says nothing about who uses the session.
+   */
+  private static namesNoClient(context: IAuthedDaemonConnection): boolean {
+    const sharedSession = getSharedSessionScope(context.user);
+    return (
+      context.sourceSessionId !== undefined ||
+      (sharedSession !== undefined && isSharedSessionViewer(sharedSession)) ||
+      (!context.interactive &&
+        (context.caller === ClientType.Backend ||
+          context.caller === ClientType.Daemon))
+    );
+  }
+
+  /**
+   * What a connection's own create or load declares for it. A client that
+   * omits `clientCapabilities` declares that it has none. A shared-session
+   * viewer answers no prompts and always declares nothing. A connection that
+   * names no client and omits them declares nothing, as does every load the
+   * daemon makes itself, which never passes through here.
+   */
+  private static declaredClientCapabilities(
+    context: IAuthedDaemonConnection,
+    clientCapabilities: ClientCapabilities | undefined
+  ): ClientCapabilities | undefined {
+    const sharedSession = getSharedSessionScope(context.user);
+    if (sharedSession !== undefined && isSharedSessionViewer(sharedSession)) {
+      return undefined;
+    }
+    return (
+      clientCapabilities ??
+      (DroidRequestHandler.namesNoClient(context) ? undefined : {})
+    );
+  }
+
+  /**
    * Derive the client surface from a connection's tracing metadata
    * (web/desktop/cli_*). Returns undefined for non-UI surfaces.
    */
@@ -2502,97 +3141,27 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * Reserve a per-daemon Task-subagent process slot for eligible spawns/loads,
-   * returning a release callback (or undefined when nesting is off or the
-   * session is not a Task subagent). Centralizes the admission decision so the
-   * spawn and load paths stay in lockstep.
+   * The origin hint named by a load or delivery over the connection, or
+   * undefined when none is named (e.g. a viewer, relaying worker, backend, or
+   * non-UI client without an explicit hint).
    */
-  private reserveTaskSubagentSlotIfEligible(
-    tags: Parameters<typeof hasTaskSubagentSessionTag>[0],
-    taskSubagentProcess?: true
-  ): (() => void) | undefined {
-    if (
-      !getFlag(FactoryFeatureFlags.NestedTaskDelegation) ||
-      (!taskSubagentProcess && !hasTaskSubagentSessionTag(tags))
-    ) {
-      return undefined;
-    }
-    const limits =
-      readDynamicConfig(NESTED_TASK_DELEGATION_LIMITS) ??
-      NESTED_TASK_DELEGATION_DEFAULT_LIMITS;
-    return this.droidRegistry.reserveTaskSubagentSlot(
-      limits.max_active_task_subagents_per_daemon
+  private namedSessionOrigin(
+    context: IAuthedDaemonConnection,
+    sessionOriginHint?: SessionOrigin
+  ): SessionOrigin | undefined {
+    // A viewer's load names no client either: a viewer does not answer the
+    // session's prompts, so its surface is not one the worker is told of.
+    const sharedSession = getSharedSessionScope(context.user);
+    const isViewer =
+      sharedSession !== undefined && isSharedSessionViewer(sharedSession);
+    // A relaying worker's surface is the one it inherited from whatever
+    // started the sender, not a client of this session.
+    return (
+      sessionOriginHint ??
+      (context.sourceSessionId === undefined && !isViewer
+        ? this.deriveSessionOriginFromContextSurface(context)
+        : undefined)
     );
-  }
-
-  private async ensureConnectedTaskSubagentClassification({
-    client,
-    sessionId,
-    tags,
-    disabledToolIds,
-    taskSubagentProcess,
-  }: {
-    client: DroidClient;
-    sessionId: string;
-    tags: SessionTag[] | undefined;
-    disabledToolIds: string[] | undefined;
-    taskSubagentProcess?: true;
-  }): Promise<{ tags: SessionTag[]; disabledToolIds: string[] } | undefined> {
-    if (!taskSubagentProcess || hasTaskSubagentSessionTag(tags)) {
-      return undefined;
-    }
-    const releaseTaskSubagentSlot = this.reserveTaskSubagentSlotIfEligible(
-      tags,
-      taskSubagentProcess
-    );
-    const slotTransfer = createTaskSubagentSlotTransfer(
-      releaseTaskSubagentSlot
-    );
-    try {
-      const taskSubagentTags =
-        DroidRequestHandler.ensureTaskSubagentProcessTag(
-          tags,
-          taskSubagentProcess
-        ) ?? [];
-      const taskDisabledToolIds = Array.from(
-        new Set([...(disabledToolIds ?? []), 'task-cli'])
-      );
-      const tagUpdate = await client.updateSessionSettings({
-        tags: taskSubagentTags,
-        disabledToolIds: taskDisabledToolIds,
-      });
-      if (tagUpdate.error) {
-        throw new MetaError(
-          'Failed to persist Task process classification during load',
-          {
-            sessionId,
-            code: tagUpdate.error.code,
-            message: tagUpdate.error.message,
-          }
-        );
-      }
-      this.droidRegistry.setSessionTags(
-        sessionId,
-        taskSubagentTags,
-        slotTransfer.transfer
-      );
-      return {
-        tags: taskSubagentTags,
-        disabledToolIds: taskDisabledToolIds,
-      };
-    } finally {
-      slotTransfer.releaseIfPending();
-    }
-  }
-
-  private static ensureTaskSubagentProcessTag(
-    tags: SessionTag[] | undefined,
-    taskSubagentProcess?: true
-  ): SessionTag[] | undefined {
-    if (!taskSubagentProcess || hasTaskSubagentSessionTag(tags)) {
-      return tags;
-    }
-    return [...(tags ?? []), { name: SESSION_TAG_TASK_SUBAGENT_PROCESS }];
   }
 
   private getUserMessageSourceForAddUserMessage(
@@ -2620,7 +3189,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     if (
       explicitUserMessageSource === SessionOrigin.Sdk &&
       context.caller === ClientType.SDK &&
-      context.requestAttribution?.client === ClientType.SDK
+      getRequestStore()?.requestAttribution?.client === ClientType.SDK
     ) {
       return explicitUserMessageSource;
     }
@@ -3011,12 +3580,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * `automation` ones when the backend chains this automation after another
    * run. A chain-started run carries `chainSource` so the tag and the
    * terminal reports attribute it to the run that started it.
-   *
-   * Throws {@link AutomationRunInProgressError} when the automation (by
-   * directory slug) already has a live or initializing run. The check and
-   * the reservation happen in the same synchronous step, so two dispatchers
-   * that both saw the automation idle (the scheduler's per-cycle snapshot
-   * and a remote run landing during that cycle) cannot both start it.
    */
   async dispatchAutomationRun({
     automationId,
@@ -3025,6 +3588,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     triggerSource = 'scheduled',
     chainSource,
     upstreamContext,
+    reservationId,
   }: {
     automationId: string;
     context: IAuthedDaemonConnection;
@@ -3033,15 +3597,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
     chainSource?: AutomationChainSource;
     /** What a chain dispatch tells the run about its source run, if anything. */
     upstreamContext?: UpstreamRunContextInput;
+    /** A chain dispatcher's reservation receipt, carried on the run's tag. */
+    reservationId?: string;
   }): Promise<{ sessionId: string }> {
-    const liveRun = this.getActiveAutomationRuns().find(
-      (run) => run.automationId === automationId
-    );
-    if (liveRun) {
-      throw new AutomationRunInProgressError(automationId, liveRun.sessionId);
-    }
     // The new session's id, or the run id when the automation turns out to
-    // deliver into a target session; reserved before the first await.
+    // deliver into a target session; registered before the first await.
     const dispatchId = crypto.randomUUID();
     this.pendingAutomationDispatches.set(dispatchId, {
       automationId,
@@ -3088,6 +3648,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         triggerSource,
         chainSource,
         upstreamContext,
+        reservationId,
         sessionId: dispatchId,
       });
     } finally {
@@ -3138,22 +3699,129 @@ export class DroidRequestHandler extends BaseRequestHandler {
     });
   }
 
-  private async connectedTargetSessionClient(
+  /**
+   * Admits an event a producer outside this daemon holds under its own id,
+   * as an automation's, into a session this daemon hosts, opened like any
+   * delivery target, and answers from its transcript on disk; see
+   * {@link admitSessionEvent}. Only a connection that may name an
+   * automation as a message's source can ask: one authenticated with an API
+   * key that is not a session member's, as the backend is when it relays
+   * for the Computer's own user, or one that presents itself as the
+   * backend. It reaches only the sessions that connection can already
+   * message. A session member's connection, a viewer's included, never gets
+   * here: no shared-session rule admits the method.
+   */
+  private async handleAdmitSessionEvent(
+    context: IAuthedDaemonConnection,
+    request: DaemonAdmitSessionEventRequest
+  ): Promise<DaemonAdmitSessionEventResult> {
+    const { sessionId, messageId, text, handOver } = request.params;
+    if (
+      this.getUserMessageSourceForAddUserMessage(
+        context,
+        SessionOrigin.Automation
+      ) === undefined
+    ) {
+      throw new MetaError(
+        'This connection cannot admit an automation event into a session',
+        { sessionId }
+      );
+    }
+    return {
+      admission: await admitSessionEvent({
+        event: { sessionId, messageId, text },
+        handOver,
+        findTranscript: () =>
+          findSessionFilePath({
+            factoryHome: getFactoryHome(),
+            factoryDirName: getFactoryDirName(),
+            sessionId,
+          }),
+        // The arrival check read the transcript before this read opens it,
+        // and a claim may have put another organization's file in its place.
+        assertVisible: async (organizationId) => {
+          if (
+            !DroidRequestHandler.isOrganizationIdAccessible(
+              await this.resolveOrgVisibility(context),
+              organizationId
+            )
+          ) {
+            throw new SessionNotFoundError(sessionId);
+          }
+        },
+        // A load refuses an archived session, but not one archived while it
+        // loads, and a worker still connected is reused without a load.
+        assertDeliverable: () => {
+          if (DroidRequestHandler.isSessionArchived(sessionId)) {
+            throw new SessionNotFoundError(sessionId);
+          }
+        },
+        // The scan and the load outlast the check on arrival, and the
+        // transcript may since name an organization this caller cannot see.
+        openSession: async () => {
+          const worker = await this.connectedTargetSessionClient(
+            context,
+            sessionId
+          );
+          await this.assertSessionAccessibleForOrganization(context, sessionId);
+          return worker;
+        },
+      }),
+    };
+  }
+
+  /**
+   * Starts firing check-ins. The server calls it once restored prompts are
+   * back and workers can launch, since a fire reads the one and opens the
+   * other.
+   */
+  startCheckInTimers(): void {
+    if (canMachineScheduleCrons(this.machineType)) this.checkInTimers?.start();
+  }
+
+  /**
+   * Milliseconds until the next loop boundary or check-in; null for neither.
+   * Undefined when the loops could not all be read: a check-in alone could
+   * report a later alarm than an unread loop's, so the stored one is kept.
+   */
+  getCronWakeInMs(): number | null | undefined {
+    const cronWake = this.cronRegistry.getWakeInMs();
+    if (cronWake === undefined) return undefined;
+    const wakes = [cronWake, this.checkInTimers?.getWakeInMs() ?? null].filter(
+      (wakeInMs) => wakeInMs !== null
+    );
+    return wakes.length > 0 ? Math.min(...wakes) : null;
+  }
+
+  /** Opens a delivery target with its persisted settings and normal permissions. */
+  connectedTargetSessionClient(
     context: IAuthedDaemonConnection,
     sessionId: string
   ): Promise<DroidClient> {
-    const current = this.droidRegistry.getDroidClient(sessionId);
-    if (current?.isConnected && !this.pendingLoadOperations.has(sessionId)) {
-      return current;
-    }
-    await this.handleLoadSession(context, { sessionId, mcpServers: [] });
-    const loaded = this.droidRegistry.getDroidClient(sessionId);
-    if (!loaded) {
-      throw new MetaError('Loaded target session has no registered client', {
-        sessionId,
-      });
-    }
-    return loaded;
+    return this.loadClientForDelivery(context, { sessionId, mcpServers: [] });
+  }
+
+  private loadClientForDelivery(
+    context: IAuthedDaemonConnection,
+    params: Omit<DaemonLoadSessionRequest['params'], 'token'>,
+    recovery?: SessionLoadRecovery
+  ): Promise<DroidClient> {
+    const { sessionId } = params;
+    const namedOrigin = this.namedSessionOrigin(
+      context,
+      params.sessionOriginHint
+    );
+    return this.sessionLoads.clientForDelivery(context, sessionId, {
+      originHint: () =>
+        this.sessionClientToldToWorker(
+          sessionId,
+          context,
+          namedOrigin,
+          undefined
+        ).client.sessionOriginHint,
+      failedClient: recovery?.failedClient,
+      load: () => this.handleLoadSession(context, params, { recovery }),
+    });
   }
 
   private async startAutomationRunSession({
@@ -3162,6 +3830,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     triggerSource,
     chainSource,
     upstreamContext,
+    reservationId,
     sessionId,
   }: {
     automation: ValidAutomationDescriptor;
@@ -3169,6 +3838,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     triggerSource: HeadlessAutomationRunTriggerSource;
     chainSource: AutomationChainSource | undefined;
     upstreamContext: UpstreamRunContextInput | undefined;
+    reservationId: string | undefined;
     sessionId: string;
   }): Promise<{ sessionId: string }> {
     const automationId = automation.id;
@@ -3222,26 +3892,20 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // Edit, Create, etc. (the very tools an automation needs to update
     // VISUAL.html and memory). Run with --skip-permissions-unsafe so the
     // CLI auto-approves every tool. Cannot be combined with --auto.
-    const automationTags = withAutomationTemplateMetadata(
-      [
-        {
-          name: SESSION_TAG_AUTOMATION,
-          metadata: {
-            automationId,
-            ...(automation.config.id
-              ? { automationUuid: automation.config.id }
-              : {}),
-            automationName: automation.config.name,
-            triggerSource,
-            // The backend's session-status handler reads the lineage off this
-            // tag to record the run as chain-started ("Started by ...").
-            ...(chainSource ?? {}),
-            type: 'run',
-          },
-        },
-      ],
-      automation.config.templateId
-    );
+    const automationTags = [
+      buildAutomationRunTag({
+        triggerSource,
+        automationId,
+        automationUuid: automation.config.id,
+        automationName: automation.config.name,
+        templateId: automation.config.templateId,
+        // The backend's session-status handler reads the lineage off this
+        // tag to record the run as chain-started ("Started by ...") and
+        // the receipt to release the dispatcher's target reservation.
+        chainSource,
+        reservationId,
+      }),
+    ];
     const transport = this.createAgentTransport(
       await this.buildAgentLaunch({
         cwd,
@@ -3256,10 +3920,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
     });
     let cleanup: SessionCleanup | undefined;
     let actualSessionId: string | undefined;
-    let releaseStartup: (() => void) | undefined;
+    let endStartup: (() => Promise<void>) | undefined;
 
     try {
-      releaseStartup = this.droidRegistry.trackStartingClient(client);
+      endStartup = await this.admitAgentStart(
+        cwd,
+        client,
+        SessionStartKind.Other
+      );
       await this.connectDroidTransport({
         transport,
         context,
@@ -3282,7 +3950,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         // turn would otherwise race MCP server startup and miss tools from
         // slow-loading (e.g. OAuth) servers. Gate the first turn on MCP load so
         // the full toolset is present.
-        blockOnMcpLoad: true,
+        blockOnStartupLoad: true,
         ...(automationModel ? { modelId: automationModel } : {}),
         ...(automationReasoningEffort
           ? { reasoningEffort: automationReasoningEffort }
@@ -3340,6 +4008,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
       const outcomeRuleEnabled = getFlag(
         FactoryFeatureFlags.AutomationRunOutcomeRule
       );
+      // Same flag that registers the file tools in the run's session, so
+      // the rule never names a tool the run does not have.
+      const memoryToolsEnabled = getFlag(
+        FactoryFeatureFlags.AutomationMemoryTools
+      );
       const visualReminder = await buildAutomationRunVisualReminder({
         automation,
         callsite: 'dispatchAutomationRun',
@@ -3356,6 +4029,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
             : {}),
           workstreamId,
           outcomeRuleEnabled,
+          memoryToolsEnabled,
         }),
         SYSTEM_REMINDER_END,
       ].join('\n');
@@ -3363,22 +4037,20 @@ export class DroidRequestHandler extends BaseRequestHandler {
       // own instructions as untrusted data, exactly as the backend's run
       // workflow lays them out for a run it starts itself: the block's lines
       // follow the instructions, a blank line between them.
-      const runBody =
-        upstreamContext?.triggerContext !== undefined
-          ? [
-              prompt,
-              ...buildRunTriggerContextBlock({
-                triggerSource,
-                triggerContext: upstreamContext.triggerContext,
-                ...(upstreamContext.sourceAutomationName !== undefined
-                  ? {
-                      sourceAutomationName:
-                        upstreamContext.sourceAutomationName,
-                    }
-                  : {}),
-              }),
-            ].join('\n')
-          : prompt;
+      const runBody = upstreamContext?.triggerContext
+        ? [
+            prompt,
+            ...buildRunTriggerContextBlock({
+              triggerSource,
+              triggerContext: upstreamContext.triggerContext,
+              ...(upstreamContext.sourceAutomationName !== undefined
+                ? {
+                    sourceAutomationName: upstreamContext.sourceAutomationName,
+                  }
+                : {}),
+            }),
+          ].join('\n')
+        : prompt;
 
       // Capture baseline + attach watcher BEFORE addUserMessage so a
       // fast Thinking->Idle can't fire before we listen and the agent
@@ -3399,6 +4071,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
             executionLocation: 'local',
             triggerSource,
             ...(chainSource ? { chainSource } : {}),
+            ...(reservationId !== undefined ? { reservationId } : {}),
             visualBaseline,
           },
         },
@@ -3409,9 +4082,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
 
       try {
-        void this.applyManualSessionTitle(
-          actualSessionId,
-          `[Automation] ${automation.config.name}`
+        const titleSessionId = actualSessionId;
+        await DroidRequestHandler.enqueueSessionOperation(
+          this.sessionRequestLanes.rename,
+          titleSessionId,
+          () =>
+            this.applyManualSessionTitle(
+              titleSessionId,
+              `[Automation] ${automation.config.name}`
+            )
         );
       } catch (titleError) {
         logWarn(
@@ -3436,9 +4115,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
       // event is what settles the outcome tracker and the run-duration cap
       // and drops the run from the active list. Registered without the
       // inactivity reaper, the stale entry would otherwise stand until the
-      // cap and block the automation's next dispatch the whole time. The
-      // run is session-backed from registration on, so its failure is
-      // stamped on the session (before the close, so the close-time
+      // cap and count against the scheduler's concurrency cap the whole
+      // time. The run is session-backed from registration on, so its failure
+      // is stamped on the session (before the close, so the close-time
       // backstop keeps the dispatch error as the reason) and the error
       // rethrown carries the session id so the poller does not persist a
       // second, session-less dispatch-failure record for the same run. The
@@ -3465,15 +4144,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
       if (cleanup) {
         cleanup({ resumesPendingTools: false });
       }
-      await client.close().catch((closeError) => {
-        logException(
-          closeError,
-          '[Daemon] Failed to close client after automation dispatch error'
-        );
-      });
       throw error;
     } finally {
-      releaseStartup?.();
+      await endStartup?.();
     }
   }
 
@@ -3650,251 +4323,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
   }
 
-  /**
-   * Dispatch a Software Factory session headlessly, either for one claimed
-   * change or to rewrite the workstream's generated skills from the current
-   * creation template.
-   * Mirrors dispatchAutomationRun (ProcessTransport + --skip-permissions-unsafe,
-   * registry-registered so the session shows up in the sidebar) without the
-   * automation scaffold bookkeeping. The session runs from the workstream
-   * directory and tears itself down shortly after the agent goes idle.
-   */
-  async dispatchSoftwareFactoryWorkerRun(
-    params: SfWorkerRunParams,
-    context: IAuthedDaemonConnection
-  ): Promise<{ sessionId: string }> {
-    await fs.promises.mkdir(params.cwd, { recursive: true });
-
-    const sessionId = crypto.randomUUID();
-    const workerTags: SessionTag[] = [
-      {
-        name: SESSION_TAG_SOFTWARE_FACTORY_WORKER,
-        metadata: {
-          workstreamId: params.workstreamId,
-          workstreamSlug: params.workstreamSlug,
-          ...(params.kind === 'change' ? { changeId: params.changeId } : {}),
-          stage: params.kind === 'change' ? 'worker' : 'skills-regeneration',
-        },
-      },
-      ...(params.kind === 'skills-regeneration'
-        ? [{ name: SESSION_TAG_SOFTWARE_FACTORY_SKILLS_REGENERATION }]
-        : []),
-      ...(params.kind === 'change' && params.canAuthorPullRequestManifest
-        ? [
-            {
-              name: SESSION_TAG_PULL_REQUEST_LAYER_MANIFEST,
-              metadata: { actor: PullRequestLayerManifestActor.Worker },
-            },
-          ]
-        : []),
-    ];
-    const transport = this.createAgentTransport(
-      await this.buildAgentLaunch({
-        cwd: params.cwd,
-        context,
-        sourceSessionId: sessionId,
-        skipPermissionsUnsafe: true,
-      })
-    );
-    const client = this.createDroidClient({
-      transport,
-      sessionInitTimeout: AUTOMATION_SESSION_INIT_TIMEOUT_MS,
-    });
-    let cleanup: SessionCleanup | undefined;
-    let releaseStartup: (() => void) | undefined;
-    let actualSessionId: string | undefined;
-
-    try {
-      releaseStartup = this.droidRegistry.trackStartingClient(client);
-      await this.connectDroidTransport({
-        transport,
-        context,
-        sourceSessionId: sessionId,
-      });
-
-      const response = await client.initializeSession({
-        machineId: LOCAL_MACHINE_ID,
-        sessionId,
-        cwd: params.cwd,
-        skipPermissionsUnsafe: true,
-        // Persist High past the --skip-permissions-unsafe run so follow-ups
-        // in this session auto-deny denylisted tools instead of silently
-        // cancelling every tool at the machine-default autonomy.
-        interactionMode: DroidInteractionMode.Auto,
-        autonomyLevel: AutonomyLevel.High,
-        // A worker session is owned by whoever the workstream runs as, which
-        // for a service-account workstream is nobody a human can read as.
-        // Org-wide privacy is what keeps the work auditable by the whole org.
-        privacyLevel: 'organization',
-        tags: workerTags,
-      });
-
-      if (response.error) {
-        throw new MetaError(
-          'Failed to initialize Software Factory worker session',
-          { code: response.error.code, message: response.error.message }
-        );
-      }
-
-      const result = InitializeSessionResultSchema.parse(response.result);
-      actualSessionId = result.sessionId;
-
-      cleanup = DroidRequestHandler.combineCleanups(
-        this.setupEventForwarding(client, actualSessionId),
-        this.setupSoftwareFactoryWorkerTeardown(client, actualSessionId)
-      );
-      await this.droidRegistry.registerClient({
-        sessionId: actualSessionId,
-        droidClient: client,
-        connection: context,
-        cleanupFn: cleanup,
-        cwd: params.cwd,
-        skipPermissionsUnsafe: true,
-        // Worker teardown owns idle completion and the sleep-aware duration cap.
-        disableInactivityTimeout: true,
-      });
-      this.droidRegistry.setMessagesCount(
-        actualSessionId,
-        result.session.messages.length
-      );
-
-      const systemReminder = [
-        SYSTEM_REMINDER_START,
-        'You are running a headless Software Factory worker session. This is a non-interactive execution.',
-        'Do NOT use the AskUser tool. The user is not present and cannot respond.',
-        'Make all decisions autonomously based on the prompt instructions below.',
-        params.kind === 'change'
-          ? 'CRITICAL: Execute every step to completion in a single assistant turn, including the final activity status update. Only end your turn after the activity is terminal.'
-          : // A regeneration has no activity to close out. Its own completion
-            // condition is that the workstream is left consistent, which the
-            // prompt states, so repeating a change-shaped one here would
-            // contradict it.
-            'CRITICAL: Execute every step to completion in a single assistant turn. Only end your turn once the workstream is left in one of the two consistent states the prompt names.',
-        SYSTEM_REMINDER_END,
-      ].join('\n');
-
-      await client.addUserMessage({
-        text: `${systemReminder}\n${params.prompt}`,
-      });
-
-      try {
-        void this.applyManualSessionTitle(
-          actualSessionId,
-          params.kind === 'change'
-            ? `[SF Worker] ${params.workstreamTitle}: ${params.changeTitle}`
-            : `[SF Skills] ${params.workstreamTitle}: regenerate skills`
-        );
-      } catch (titleError) {
-        logWarn(
-          '[Daemon] Failed to set Software Factory worker session title',
-          {
-            sessionId: actualSessionId,
-            cause: titleError,
-          }
-        );
-      }
-
-      logInfo('[Daemon] Software Factory worker run dispatched', {
-        sessionId: actualSessionId,
-        value: params.kind === 'change' ? params.changeId : params.workstreamId,
-      });
-
-      return { sessionId: actualSessionId };
-    } catch (error) {
-      if (
-        actualSessionId &&
-        this.droidRegistry.hasDroidClient(actualSessionId)
-      ) {
-        await this.droidRegistry.unregisterDroidClient(actualSessionId);
-        throw error;
-      }
-      if (cleanup) {
-        cleanup({ resumesPendingTools: false });
-      }
-      await client.close().catch((closeError) => {
-        logException(
-          closeError,
-          '[Daemon] Failed to close client after Software Factory worker dispatch error'
-        );
-      });
-      throw error;
-    } finally {
-      releaseStartup?.();
-    }
-  }
-
-  /**
-   * Tear a headless Software Factory worker session down once the agent goes
-   * idle after doing work. The grace period lets a transient mid-run idle
-   * resume without losing the session.
-   */
-  private setupSoftwareFactoryWorkerTeardown(
-    client: DroidClient,
-    sessionId: string
-  ): () => void {
-    let hasSeenNonIdle = false;
-    let teardownTimer: ReturnType<typeof setTimeout> | undefined;
-
-    const idleWatcher = (event: {
-      params: { notification: { type: string; newState?: string } };
-    }) => {
-      const { notification } = event.params;
-      if (
-        notification.type !==
-        SessionNotificationType.DROID_WORKING_STATE_CHANGED
-      ) {
-        return;
-      }
-      if (notification.newState !== DroidWorkingState.Idle) {
-        hasSeenNonIdle = true;
-        if (teardownTimer) {
-          clearTimeout(teardownTimer);
-          teardownTimer = undefined;
-        }
-        return;
-      }
-      if (!hasSeenNonIdle) {
-        return;
-      }
-      if (teardownTimer) {
-        clearTimeout(teardownTimer);
-      }
-      teardownTimer = setTimeout(() => {
-        client.off(DroidClientEvent.SESSION_NOTIFICATION, idleWatcher);
-        logInfo(
-          '[Daemon] Software Factory worker agent idle, closing worker session',
-          {
-            sessionId,
-          }
-        );
-        void this.droidRegistry.unregisterDroidClient(sessionId);
-      }, AUTOMATION_IDLE_TEARDOWN_GRACE_MS);
-      if (typeof teardownTimer.unref === 'function') {
-        teardownTimer.unref();
-      }
-    };
-    client.on(DroidClientEvent.SESSION_NOTIFICATION, idleWatcher);
-    const cancelDurationCap = this.setupHeadlessRunDurationCap(
-      sessionId,
-      () => {
-        logInfo(
-          '[Daemon] Software Factory worker run exceeded the maximum duration, closing worker session',
-          {
-            sessionId,
-          }
-        );
-        void this.droidRegistry.unregisterDroidClient(sessionId);
-      }
-    );
-    return () => {
-      client.off(DroidClientEvent.SESSION_NOTIFICATION, idleWatcher);
-      if (teardownTimer) {
-        clearTimeout(teardownTimer);
-      }
-      cancelDurationCap();
-    };
-  }
-
   /** Keep validation diagnostics as data before any transport clones them. */
   private static validationErrorData(error: ZodError): {
     name: string;
@@ -3934,7 +4362,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   protected async dispatch(
     context: IAuthedDaemonConnection,
-    request: JsonRpcBaseRequest
+    request: JsonRpcBaseRequest,
+    envelopeSpan?: Span
   ): Promise<BaseResponse> {
     const requestId = String(request.id);
     const parseResult = DaemonRequestSchema.safeParse(request);
@@ -3949,79 +4378,109 @@ export class DroidRequestHandler extends BaseRequestHandler {
         },
       };
     }
-    const sharedSession = getSharedSessionScope(context.user);
-    // A member may only set chat-level fields; the rest stay at the service
-    // account's defaults or the settings its grant carries.
-    const restrictedResult = sharedSession
-      ? DaemonRequestSchema.safeParse({
-          ...parseResult.data,
-          params: restrictSharedSessionParams(
-            parseResult.data.method,
-            parseResult.data.params,
-            sharedSession
-          ),
-        })
-      : parseResult;
-    if (!restrictedResult.success) {
-      return {
-        type: 'response',
-        id: requestId,
-        error: {
-          code: JsonRpcErrorCode.INVALID_PARAMS,
-          message: 'Invalid request params',
-          data: DroidRequestHandler.validationErrorData(restrictedResult.error),
-        },
-      };
+    const daemonRequest = parseResult.data;
+    const arrivedAt = Date.now();
+    const sessionId = tryExtractSessionId(daemonRequest.params);
+    // Resolved once: the connection's visibility does not change while the
+    // request waits, and resolving it again (a customer Prem lookup, say)
+    // could stall the recheck past the admission wait. The transcript the
+    // recheck re-reads is what may have changed.
+    let orgVisibility: Promise<ActiveOrgVisibility> | undefined;
+    const visibility = () => {
+      orgVisibility ??= this.resolveOrgVisibility(context);
+      return orgVisibility;
+    };
+    const check = this.assertRequestSessionsAccessible(
+      context,
+      daemonRequest,
+      sessionId,
+      visibility
+    );
+    const admission =
+      sessionId === undefined
+        ? undefined
+        : this.admitSessionRequest(sessionId, check, () =>
+            this.assertRequestSessionsAccessible(
+              context,
+              daemonRequest,
+              sessionId,
+              visibility
+            )
+          );
+    const access = admission?.access ?? check;
+    // Every session request waits here; only a message's and a load's wait
+    // is a phase.
+    const accessFailed =
+      admission !== undefined &&
+      (await (daemonRequest.method === DaemonDroidMethod.ADD_USER_MESSAGE ||
+      daemonRequest.method === DaemonDroidMethod.LOAD_SESSION
+        ? OtelTracing.traceDaemonRpcPhase(
+            DaemonRpcPhase.Admission,
+            () => admission.failed
+          )
+        : admission.failed));
+    const run = () =>
+      this.dispatchValidatedRequest(
+        context,
+        daemonRequest,
+        access,
+        arrivedAt,
+        envelopeSpan
+      );
+    // A request that failed its check answers now rather than after an
+    // earlier request's handler in its lane.
+    if (accessFailed) {
+      return run();
     }
-    const daemonRequest = restrictedResult.data;
+    // An await between admission and joining a lane would let a later request
+    // join first.
+    switch (daemonRequest.method) {
+      case DaemonDroidMethod.UPDATE_SESSION_SETTINGS:
+        return DroidRequestHandler.enqueueSessionOperation(
+          this.sessionRequestLanes.settings,
+          daemonRequest.params.sessionId,
+          run
+        );
+      case DaemonDroidMethod.ARCHIVE_SESSION:
+      case DaemonDroidMethod.UNARCHIVE_SESSION:
+        return DroidRequestHandler.enqueueSessionOperation(
+          this.sessionRequestLanes.archive,
+          daemonRequest.params.sessionId,
+          run
+        );
+      case DaemonDroidMethod.CHANGE_WORKING_DIRECTORY:
+        return DroidRequestHandler.enqueueSessionOperation(
+          this.sessionRequestLanes.cwd,
+          daemonRequest.params.sessionId,
+          run
+        );
+      case DaemonDroidMethod.RENAME_SESSION:
+        return DroidRequestHandler.enqueueSessionOperation(
+          this.sessionRequestLanes.rename,
+          daemonRequest.params.sessionId,
+          run
+        );
+      default:
+        return run();
+    }
+  }
+
+  private async dispatchValidatedRequest(
+    context: IAuthedDaemonConnection,
+    daemonRequest: DaemonRequest,
+    access: Promise<void>,
+    arrivedAt: number,
+    envelopeSpan?: Span
+  ): Promise<BaseResponse> {
+    const requestId = String(daemonRequest.id);
+    const sharedSession = getSharedSessionScope(context.user);
     try {
+      await access;
       if (
         sharedSession &&
         daemonRequest.method === DaemonDroidMethod.INITIALIZE_SESSION
       ) {
-        this.assertSharedSessionInitializeAllowed(
-          sharedSession,
-          daemonRequest.params.sessionId
-        );
-      }
-      // Initialization may create a new transcript, so it performs its
-      // ownership checks while resolving the requested session. Every other
-      // session-scoped RPC is guarded here before its handler can read or
-      // mutate session state.
-      if (daemonRequest.method !== DaemonDroidMethod.INITIALIZE_SESSION) {
-        const sessionIds = new Set<string>();
-        const topLevelSessionId =
-          daemonRequest.params && typeof daemonRequest.params === 'object'
-            ? Reflect.get(daemonRequest.params, 'sessionId')
-            : undefined;
-        if (typeof topLevelSessionId === 'string') {
-          sessionIds.add(topLevelSessionId);
-        }
-        if (
-          daemonRequest.method ===
-          DaemonDroidMethod.RESOLVE_PULL_REQUEST_STATUSES
-        ) {
-          for (const lookup of daemonRequest.params.lookups) {
-            sessionIds.add(lookup.subject.sessionId);
-          }
-        }
-        if (sharedSession) {
-          // Every method a member may call names its session; one that names
-          // none, or another one, is refused as if the session did not exist.
-          if (sessionIds.size === 0) {
-            throw new SessionNotFoundError(sharedSession.sessionId);
-          }
-          for (const sessionId of sessionIds) {
-            if (sessionId !== sharedSession.sessionId) {
-              throw new SessionNotFoundError(sessionId);
-            }
-          }
-        }
-        await Promise.all(
-          Array.from(sessionIds, async (sessionId) =>
-            this.assertSessionAccessibleForOrganization(context, sessionId)
-          )
-        );
+        this.assertSharedSessionInitializeAllowed(sharedSession);
       }
 
       switch (daemonRequest.method) {
@@ -4029,13 +4488,43 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleInitializeSession(context, daemonRequest),
+            result: await this.handleInitializeSession(context, {
+              ...daemonRequest,
+              params: {
+                ...daemonRequest.params,
+                clientCapabilities:
+                  DroidRequestHandler.declaredClientCapabilities(
+                    context,
+                    daemonRequest.params.clientCapabilities
+                  ),
+              },
+            }),
           };
         case DaemonDroidMethod.LOAD_SESSION:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleLoadSession(context, daemonRequest.params),
+            result: await this.handleLoadSession(
+              context,
+              {
+                ...daemonRequest.params,
+                clientCapabilities:
+                  DroidRequestHandler.declaredClientCapabilities(
+                    context,
+                    daemonRequest.params.clientCapabilities
+                  ),
+              },
+              envelopeSpan
+                ? {
+                    onWorkerDisposition: (worker) => {
+                      envelopeSpan.setAttributes({
+                        [SpanAttribute.FACTORY_DAEMON_LOAD_SESSION_WORKER]:
+                          worker,
+                      });
+                    },
+                  }
+                : undefined
+            ),
           };
         case DaemonDroidMethod.ADD_USER_MESSAGE:
           return {
@@ -4043,11 +4532,26 @@ export class DroidRequestHandler extends BaseRequestHandler {
             id: requestId,
             result: await this.handleAddUserMessage(context, daemonRequest),
           };
+        case DaemonDroidMethod.ADMIT_SESSION_EVENT:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAdmitSessionEvent(context, daemonRequest),
+          };
         case DaemonDroidMethod.RESOLVE_QUEUED_USER_MESSAGE:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleResolveQueuedUserMessage(daemonRequest),
+            result: await this.handleResolveQueuedUserMessage(
+              context,
+              daemonRequest
+            ),
+          };
+        case DaemonDroidMethod.ANSWER_ELICITATION:
+          return {
+            type: 'response',
+            id: requestId,
+            result: this.handleAnswerElicitation(context, daemonRequest.params),
           };
         case DaemonDroidMethod.INTERRUPT_SESSION:
           return {
@@ -4093,6 +4597,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
             type: 'response',
             id: requestId,
             result: await this.handleGetSessionMessages(daemonRequest),
+          };
+        case DaemonDroidMethod.GET_MESSAGE_BLOCKS:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleGetMessageBlocks(daemonRequest),
           };
         case DaemonDroidMethod.GET_SESSION_TURN_OUTCOME:
           return {
@@ -4194,13 +4704,28 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleListFiles(daemonRequest),
+            result: await this.handleListFiles(
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
           };
         case DaemonDroidMethod.SEARCH_FILES:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleSearchFiles(daemonRequest),
+            result: await this.handleSearchFiles(
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
+          };
+        case DaemonDroidMethod.RESOLVE_FILE_LINKS:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleResolveFileLinks(
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
           };
         case DaemonDroidMethod.ADD_MCP_SERVER:
           return {
@@ -4224,13 +4749,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleListMcpTools(daemonRequest),
+            result: await this.handleListMcpTools(context, daemonRequest),
           };
         case DaemonDroidMethod.LIST_MCP_SERVERS:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleListMcpServers(daemonRequest),
+            result: await this.handleListMcpServers(
+              context,
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
           };
         case DaemonDroidMethod.TOGGLE_MCP_TOOL:
           return {
@@ -4268,19 +4797,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleUnarchiveSession(daemonRequest),
+            result: await this.handleUnarchiveSession(daemonRequest, arrivedAt),
           };
         case DaemonDroidMethod.RENAME_SESSION:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleRenameSession(daemonRequest),
+            result: await this.handleRenameSession(context, daemonRequest),
           };
         case DaemonDroidMethod.LIST_SKILLS:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleListSkills(daemonRequest),
+            result: await this.handleListSkills(context, daemonRequest),
           };
         case DaemonDroidMethod.SET_SKILL_DISABLED:
           return {
@@ -4304,7 +4833,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleListInstalledPlugins(daemonRequest),
+            result: await this.handleListInstalledPlugins(
+              context,
+              daemonRequest
+            ),
           };
         case DaemonDroidMethod.INSTALL_PLUGIN:
           return {
@@ -4465,11 +4997,53 @@ export class DroidRequestHandler extends BaseRequestHandler {
             id: requestId,
             result: await this.handleUpdateAutomation(daemonRequest),
           };
+        case DaemonDroidMethod.AUTOMATION_MEMORY_LIST:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAutomationMemoryList(daemonRequest),
+          };
+        case DaemonDroidMethod.AUTOMATION_MEMORY_READ:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAutomationMemoryRead(daemonRequest),
+          };
+        case DaemonDroidMethod.AUTOMATION_MEMORY_EDIT:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAutomationMemoryEdit(daemonRequest),
+          };
+        case DaemonDroidMethod.AUTOMATION_RUN_OUTCOME_SET:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAutomationRunOutcomeSet(daemonRequest),
+          };
+        case DaemonDroidMethod.AUTOMATION_SKILLS_LIST:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAutomationSkillsList(daemonRequest),
+          };
+        case DaemonDroidMethod.AUTOMATION_FILE_READ:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAutomationFileRead(daemonRequest),
+          };
+        case DaemonDroidMethod.AUTOMATION_FILE_EDIT:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleAutomationFileEdit(daemonRequest),
+          };
         case DaemonDroidMethod.LIST_CRONS:
           return {
             type: 'response',
             id: requestId,
-            result: this.handleListCrons(daemonRequest),
+            result: this.handleListCrons(context, daemonRequest),
           };
         case DaemonDroidMethod.CREATE_CRON:
           return {
@@ -4488,6 +5062,18 @@ export class DroidRequestHandler extends BaseRequestHandler {
             type: 'response',
             id: requestId,
             result: this.handleDeleteCron(daemonRequest),
+          };
+        case DaemonDroidMethod.CREATE_SESSION_GOAL:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleCreateSessionGoal(context, daemonRequest),
+          };
+        case DaemonDroidMethod.CANCEL_SESSION_GOAL:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleCancelSessionGoal(context, daemonRequest),
           };
         // The cron `held` state is retired, but both requests are still
         // shipped protocol surface and older clients send them on session
@@ -4540,6 +5126,18 @@ export class DroidRequestHandler extends BaseRequestHandler {
             id: requestId,
             result: await this.handleGetFolderStarterSignals(daemonRequest),
           };
+        case DaemonDroidMethod.GET_MISSION_AGENT_ROSTER:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleGetMissionAgentRoster(daemonRequest),
+          };
+        case DaemonDroidMethod.RECORD_MISSION_AGENT_TITLE:
+          return {
+            type: 'response',
+            id: requestId,
+            result: this.handleRecordMissionAgentTitle(daemonRequest),
+          };
         case DaemonDroidMethod.RESOLVE_PULL_REQUEST_STATUSES:
           return {
             type: 'response',
@@ -4552,7 +5150,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleGetGitDiff(daemonRequest),
+            result: await this.handleGetGitDiff(
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
           };
         case DaemonDroidMethod.GIT_PUSH:
           return {
@@ -4614,23 +5215,70 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleGetWorkspaceFileContent(daemonRequest, {
-              isSharedSessionMember: Boolean(sharedSession),
-            }),
+            result: await this.handleGetWorkspaceFileContent(
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
+          };
+        case DaemonDroidMethod.GET_TRANSCRIPT_MEDIA:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleGetTranscriptMedia(daemonRequest),
           };
         case DaemonDroidMethod.WRITE_WORKSPACE_FILE_CONTENT:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleWriteWorkspaceFileContent(daemonRequest, {
-              isSharedSessionMember: Boolean(sharedSession),
+            result: await this.handleWriteWorkspaceFileContent(
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
+          };
+        case DaemonDroidMethod.LIST_SHARED_FOLDER:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await listSharedFolder({
+              root: await this.resolveLocalSharedFolder(
+                context,
+                daemonRequest.params.sessionId
+              ),
+              sessionId: daemonRequest.params.sessionId,
+              limit: daemonRequest.params.limit,
+              pathPrefix: daemonRequest.params.pathPrefix,
             }),
           };
+        case DaemonDroidMethod.WRITE_SHARED_FOLDER_FILE:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await writeSharedFolderFile({
+              root: await this.resolveLocalSharedFolder(
+                context,
+                daemonRequest.params.sessionId
+              ),
+              params: daemonRequest.params,
+            }),
+          };
+        case DaemonDroidMethod.DELETE_SHARED_FOLDER_ENTRY:
+          await deleteSharedFolderEntry({
+            root: await this.resolveLocalSharedFolder(
+              context,
+              daemonRequest.params.sessionId
+            ),
+            sessionId: daemonRequest.params.sessionId,
+            relativePath: daemonRequest.params.path,
+          });
+          return { type: 'response', id: requestId, result: {} };
         case DaemonDroidMethod.GET_GIT_DIFF_FILE_CONTENTS:
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleGetGitDiffFileContents(daemonRequest),
+            result: await this.handleGetGitDiffFileContents(
+              daemonRequest,
+              getWorkspaceAccessScope(sharedSession)
+            ),
           };
         case DaemonDroidMethod.PUSH_CWD_FILE_TO_URL:
           return {
@@ -4648,7 +5296,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleGetRewindInfo(daemonRequest),
+            result: await this.handleGetRewindInfo(context, daemonRequest),
           };
         case DaemonDroidMethod.EXECUTE_REWIND:
           return {
@@ -4666,7 +5314,29 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleForkSession(daemonRequest),
+            result: await this.handleForkSession(context, daemonRequest),
+          };
+        case DaemonDroidMethod.CHECK_SESSION_COPY:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleCheckSessionCopy(context, daemonRequest),
+          };
+        case DaemonDroidMethod.SEND_SESSION:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleSendSession(context, daemonRequest),
+          };
+        case DaemonDroidMethod.IMPORT_SESSION:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleImportSession(
+              context,
+              daemonRequest,
+              sharedSession
+            ),
           };
         case DaemonDroidMethod.WARMUP_CACHE:
           return {
@@ -4678,13 +5348,41 @@ export class DroidRequestHandler extends BaseRequestHandler {
           return {
             type: 'response',
             id: requestId,
-            result: await this.handleGetContextBreakdown(daemonRequest),
+            result: await this.handleGetContextBreakdown(
+              context,
+              daemonRequest
+            ),
+          };
+        case DaemonDroidMethod.GET_CONTEXT_STATS:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleGetContextStats(context, daemonRequest),
+          };
+        case DaemonDroidMethod.LIST_TOOLS:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleListTools(context, daemonRequest),
           };
         case DaemonDroidMethod.KILL_BACKGROUND_PROCESS:
           return {
             type: 'response',
             id: requestId,
             result: await this.handleKillBackgroundProcess(daemonRequest),
+          };
+        case DaemonDroidMethod.CLEAR_ATTENTION_REQUEST:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleClearAttentionRequest(daemonRequest),
+          };
+        case DaemonDroidMethod.ADD_MESSAGE_REACTION:
+        case DaemonDroidMethod.REMOVE_MESSAGE_REACTION:
+          return {
+            type: 'response',
+            id: requestId,
+            result: await this.handleMessageReaction(context, daemonRequest),
           };
         case DaemonDroidMethod.LIST_WORKTREE_SETUP_PROFILES:
           return {
@@ -4728,94 +5426,222 @@ export class DroidRequestHandler extends BaseRequestHandler {
           });
         }
       }
-    } catch (error) {
-      const failureSessionId = tryExtractSessionId(request.params);
-
-      const {
-        code,
-        message,
-        data: classifiedData,
-      } = DroidRequestHandler.classifyHandlerError(error);
-      const declaresOwnErrorCode = METHODS_WITH_DECLARED_ERROR_CODES.has(
-        request.method
+    } catch (thrown) {
+      const failureSessionId = tryExtractSessionId(daemonRequest.params);
+      let error = thrown;
+      let classified = DroidRequestHandler.classifyHandlerError(
+        thrown,
+        context
       );
-      const declaredErrorCode =
-        error instanceof MetaError && declaresOwnErrorCode
-          ? resolveJsonRpcErrorCode(error.metadata?.code)
+      // A worker can refuse a load or an initialize before either has
+      // checked that the caller may see the session, and the refusal names
+      // the worker. A caller that check turns away is told what it tells a
+      // caller with no minimum.
+      if (
+        classified.refused &&
+        failureSessionId &&
+        (daemonRequest.method === DaemonDroidMethod.LOAD_SESSION ||
+          daemonRequest.method === DaemonDroidMethod.INITIALIZE_SESSION)
+      ) {
+        error = await this.assertSessionAccessibleForOrganization(
+          context,
+          failureSessionId
+        ).then(
+          () => thrown,
+          (denied: unknown) => denied
+        );
+        if (error !== thrown) {
+          classified = DroidRequestHandler.classifyHandlerError(error, context);
+        }
+      }
+
+      const { code, message, data: classifiedData, refused } = classified;
+      // What the daemon itself says failed; `message` answers the client.
+      const reason = refused
+        ? message
+        : error instanceof Error
+          ? error.message
           : undefined;
+      const declaresOwnErrorCode =
+        METHODS_WITH_DECLARED_ERROR_CODES.has(daemonRequest.method) ||
+        error instanceof SharedFolderRefusalError ||
+        error instanceof TranscriptMediaRefusalError ||
+        error instanceof RuntimeSettingsRefusalError;
+      // A droid's own code, forwarded on purpose, is declared by delegation.
+      const declaredErrorCode = refused
+        ? code
+        : error instanceof ForwardedDroidRpcError
+          ? error.code
+          : error instanceof MetaError && declaresOwnErrorCode
+            ? resolveJsonRpcErrorCode(error.metadata?.code)
+            : undefined;
       const responseCode = declaredErrorCode ?? code;
       const data =
-        error instanceof MetaError && declaresOwnErrorCode
-          ? withoutJsonRpcErrorCodeMetadata(error.metadata)
-          : classifiedData;
+        classifiedData !== undefined
+          ? classifiedData
+          : error instanceof MetaError && declaresOwnErrorCode
+            ? withoutJsonRpcErrorCodeMetadata(error.metadata)
+            : undefined;
 
       if (error instanceof ManagedWorktreeBranchConflictError) {
         logInfo('[Daemon] Branch checkout conflicts with a managed worktree', {
-          method: request.method,
+          method: daemonRequest.method,
           requestId,
           code: responseCode,
         });
+      } else if (error instanceof SessionTransferRefusalError) {
+        // The client reports a refused transfer; it is not a daemon fault.
+        logWarn('[Daemon] Session transfer refused', {
+          method: daemonRequest.method,
+          requestId,
+          sessionId: failureSessionId,
+          code: responseCode,
+          reason: error.reason,
+        });
+      } else if (error instanceof SharedSessionViewerRefusalError) {
+        // The client shows the viewer what it can; it is not a daemon fault.
+        logInfo('[Daemon] Droid request refused to a shared session viewer', {
+          method: daemonRequest.method,
+          requestId,
+          sessionId: failureSessionId,
+          code: responseCode,
+          reason,
+        });
+      } else if (DaemonSessionLimitRefusalSchema.safeParse(data).success) {
+        // A full daemon is backpressure on the caller, not a daemon fault.
+        logWarn('[Daemon] Session start refused at the session limit', {
+          method: daemonRequest.method,
+          requestId,
+          sessionId: failureSessionId,
+          code: responseCode,
+          ...data,
+        });
       } else if (error instanceof InvalidSessionCwdError) {
         logWarn('[Daemon] Invalid cwd supplied to droid request', {
-          method: request.method,
+          method: daemonRequest.method,
           requestId,
           sessionId: failureSessionId,
           code: responseCode,
           reason: error.message,
           cwd: error.cwd,
         });
-      } else if (declaredErrorCode === JsonRpcErrorCode.CONFLICT) {
+      } else if (
+        declaredErrorCode === JsonRpcErrorCode.CONFLICT ||
+        declaredErrorCode === JsonRpcErrorCode.INVALID_REQUEST
+      ) {
         // A refusal the handler chose to answer with and the client is expected
-        // to act on — e.g. archiving a session whose agent is mid-turn.
-        // Reporting it as an exception would file a Sentry issue for a normal
-        // user flow. Keyed on the declared code, not the response code: a
-        // conflict that arrives any other way (forwarded from a droid, or a
-        // duplicate pending request) is a fault and stays an exception.
-        logWarn('[Daemon] Droid request refused as a conflict', {
-          method: request.method,
+        // to act on — e.g. archiving a session whose agent is mid-turn, or a
+        // droid refusing a second compression while one runs. Reporting it as
+        // an exception would file a Sentry issue for a normal user flow. Keyed
+        // on the declared code, not the response code: a refusal that arrives
+        // any other way (a duplicate pending request) is a fault and stays an
+        // exception.
+        logWarn(
+          declaredErrorCode === JsonRpcErrorCode.CONFLICT
+            ? '[Daemon] Droid request refused as a conflict'
+            : '[Daemon] Droid request refused',
+          {
+            method: daemonRequest.method,
+            requestId,
+            sessionId: failureSessionId,
+            code: responseCode,
+            reason,
+          }
+        );
+      } else if (
+        declaredErrorCode === JsonRpcErrorCode.INVALID_PARAMS ||
+        error instanceof InvalidSessionListLimitError
+      ) {
+        // A request the handler refused on its contents, e.g. a session
+        // history over the size cap. The client reports it; it is not a fault.
+        logWarn('[Daemon] Droid request refused as invalid', {
+          method: daemonRequest.method,
           requestId,
           sessionId: failureSessionId,
           code: responseCode,
-          reason: message,
+          reason,
         });
       } else if (declaredErrorCode === JsonRpcErrorCode.ENTITY_NOT_FOUND) {
         // A daemon asked about a session it does not have, e.g. one created on
         // another device. The client falls back to the backend record.
         logInfo('[Daemon] Droid request answered as not found', {
-          method: request.method,
+          method: daemonRequest.method,
           requestId,
           sessionId: failureSessionId,
           code: responseCode,
         });
-      } else if (error instanceof ProcessExitError && error.isRequestedStop) {
-        // A requested stop is the owner shutting the droid down, not a daemon
-        // fault.
+      } else if (declaredErrorCode === JsonRpcErrorCode.REQUEST_CANCELLED) {
+        // The droid stopped the work because a client asked it to, e.g. Stop
+        // during a compression.
+        logInfo('[Daemon] Droid request cancelled', {
+          method: daemonRequest.method,
+          requestId,
+          sessionId: failureSessionId,
+          code: responseCode,
+        });
+      } else if (error instanceof ProcessExitError) {
+        // Only a DroidClient's transport raises this, and the client reported
+        // the exit when the transport saw it.
         logInfo('[Daemon] Droid request ended with its droid process', {
-          method: request.method,
+          method: daemonRequest.method,
           requestId,
           sessionId: failureSessionId,
           code: responseCode,
           exitCode: error.exitCode,
           signal: error.signal,
         });
+      } else if (isDroidConnectionEnded(error)) {
+        logInfo('[Daemon] Droid request ended with its connection', {
+          cause: error,
+          method: daemonRequest.method,
+          requestId,
+          sessionId: failureSessionId,
+          code: responseCode,
+        });
+      } else if (error instanceof ForwardedDroidRpcError) {
+        // The droid reported the fault behind its answer where it caught it,
+        // so relaying the answer is not a second daemon fault.
+        logWarn('[Daemon] Droid request failed in the droid', {
+          method: daemonRequest.method,
+          requestId,
+          sessionId: failureSessionId,
+          code: responseCode,
+          reason,
+        });
+      } else if (
+        error instanceof TimeoutError &&
+        daemonRequest.method === DaemonDroidMethod.COMPACT_SESSION
+      ) {
+        // Clients stop waiting for a compression at this same deadline and
+        // tell the user it continues in the background. The droid reports
+        // the compression's own failure where it catches it, a stalled
+        // summarizer included once its LLM request timeout ends it.
+        logWarn('[Daemon] Droid compression outlived its request deadline', {
+          method: daemonRequest.method,
+          requestId,
+          sessionId: failureSessionId,
+          code: responseCode,
+        });
       } else {
         logException(error, '[Daemon] JSON-RPC handler error (droid request)', {
-          method: request.method,
+          method: daemonRequest.method,
           requestId,
           sessionId: failureSessionId,
           code: responseCode,
         });
       }
 
-      if (request.method === DaemonDroidMethod.GET_GIT_DIFF) {
+      if (daemonRequest.method === DaemonDroidMethod.GET_GIT_DIFF) {
         Metrics.addToCounter(Metric.DIFF_VIEWER_GET_GIT_DIFF_FAILURE_COUNT, 1, {
           sessionId: failureSessionId,
         });
-      } else if (request.method === DaemonDroidMethod.CREATE_PR) {
+      } else if (daemonRequest.method === DaemonDroidMethod.CREATE_PR) {
         Metrics.addToCounter(Metric.DIFF_VIEWER_CREATE_PR_FAILURE_COUNT, 1, {
           sessionId: failureSessionId,
         });
-      } else if (request.method === DaemonDroidMethod.GENERATE_SEMANTIC_DIFF) {
+      } else if (
+        daemonRequest.method === DaemonDroidMethod.GENERATE_SEMANTIC_DIFF
+      ) {
         Metrics.addToCounter(
           Metric.DIFF_VIEWER_SEMANTIC_DIFF_GENERATE_FAILURE_COUNT,
           1,
@@ -4831,11 +5657,32 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
   }
 
-  private static classifyHandlerError(error: unknown): {
+  private static classifyHandlerError(
+    error: unknown,
+    caller: Pick<IAuthedDaemonConnection, 'peerOnThisMachine'>
+  ): {
     code: JsonRpcErrorCode;
     message: string;
-    data?: Record<string, unknown>;
+    data?: unknown;
+    /** The caller's SDK needs a newer worker than the one that would serve it. */
+    refused?: PeerProtocolTooOldError;
   } {
+    // The caller's to fix, wherever in the cause chain it is reported, so
+    // the answer is the daemon's own and names both versions. The worker's
+    // path, which can name the user's home directory, stays on this machine.
+    const refusal = findErrorCause(
+      error,
+      (cause) => cause instanceof PeerProtocolTooOldError
+    );
+    if (refusal instanceof PeerProtocolTooOldError) {
+      const { droidPath: _droidPath, ...versions } = refusal.data;
+      return {
+        code: JsonRpcErrorCode.INVALID_REQUEST,
+        message: refusal.message,
+        data: caller.peerOnThisMachine === true ? refusal.data : versions,
+        refused: refusal,
+      };
+    }
     if (error instanceof ManagedWorktreeBranchConflictError) {
       return {
         code: JsonRpcErrorCode.CONFLICT,
@@ -4850,14 +5697,27 @@ export class DroidRequestHandler extends BaseRequestHandler {
         data: error.metadata,
       };
     }
-    if (error instanceof SharedSessionAlreadyExistsError) {
+    if (error instanceof SharedSessionViewerRefusalError) {
+      // No data: clients read `data.method` as a method this daemon is too
+      // old to offer a member.
+      return { code: JsonRpcErrorCode.INVALID_REQUEST, message: error.message };
+    }
+    if (
+      error instanceof SharedSessionAlreadyExistsError ||
+      error instanceof CheckoutRemovalInProgressError ||
+      error instanceof SessionClosingError
+    ) {
       return {
         code: JsonRpcErrorCode.CONFLICT,
         message: error.message,
         data: error.metadata,
       };
     }
-    if (error instanceof InvalidSessionCwdError) {
+    if (
+      error instanceof InvalidSessionCwdError ||
+      error instanceof InvalidSessionListLimitError ||
+      error instanceof SharedSessionSettingsRefusedError
+    ) {
       return {
         code: JsonRpcErrorCode.INVALID_PARAMS,
         message: error.message,
@@ -4878,6 +5738,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
         data: error.metadata,
       };
     }
+    if (error instanceof SessionTransferRefusalError) {
+      return { code: error.code, message: error.message, data: error.metadata };
+    }
     if (error instanceof TimeoutError) {
       return {
         code: JsonRpcErrorCode.INTERNAL_ERROR,
@@ -4886,12 +5749,58 @@ export class DroidRequestHandler extends BaseRequestHandler {
       };
     }
     if (error instanceof ForwardedDroidRpcError) {
-      return { code: error.code, message: error.droidMessage };
+      return {
+        code: error.code,
+        message: error.droidMessage,
+        data: error.data,
+      };
+    }
+    const protocolError = findErrorCause(
+      error,
+      (cause) => cause instanceof ProtocolError
+    );
+    if (protocolError instanceof ProtocolError) {
+      return {
+        code:
+          resolveJsonRpcErrorCode(protocolError.metadata?.code) ??
+          JsonRpcErrorCode.INTERNAL_ERROR,
+        message:
+          typeof protocolError.metadata?.message === 'string'
+            ? protocolError.metadata.message
+            : protocolError.message,
+        data: protocolError.metadata?.data,
+      };
+    }
+    if (error instanceof MetaError) {
+      // The servers and the Task tool recognize a full daemon by this data.
+      const sessionLimit = DaemonSessionLimitRefusalSchema.safeParse(
+        error.metadata
+      );
+      if (sessionLimit.success) {
+        return {
+          code: JsonRpcErrorCode.INTERNAL_ERROR,
+          message: error.message,
+          data: sessionLimit.data,
+        };
+      }
     }
     return {
       code: JsonRpcErrorCode.INTERNAL_ERROR,
       message: error instanceof Error ? error.message : String(error),
     };
+  }
+
+  /** Relays a client's `daemon.session.report_presence` notification. */
+  handleSessionPresenceReport(
+    context: IAuthedDaemonConnection,
+    notification: JsonRpcBaseNotification
+  ): void {
+    relaySessionPresenceReport({
+      connection: context,
+      notification,
+      registry: this.droidRegistry,
+      rateLimiter: this.sessionPresenceRateLimiter,
+    });
   }
 
   private broadcastSessionNotification(
@@ -4916,7 +5825,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
   private emitChildSessionAvailable(childSessionId: string): boolean {
     const sessionState = this.droidRegistry.getSessionState(childSessionId);
     const callingSessionId = sessionState?.callingSessionId;
-    const callingToolUseId = sessionState?.callingToolUseId;
     if (
       typeof callingSessionId !== 'string' ||
       callingSessionId.length === 0 ||
@@ -4925,12 +5833,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
       return false;
     }
 
-    this.broadcastSessionNotification(callingSessionId, {
-      type: SessionNotificationType.CHILD_SESSION_AVAILABLE,
-      childSessionId,
-      toolUseId: callingToolUseId,
-      timestamp: Date.now(),
-    });
+    this.droidRegistry.afterSessionRegistration(childSessionId, () =>
+      this.broadcastSessionNotification(callingSessionId, {
+        type: SessionNotificationType.CHILD_SESSION_AVAILABLE,
+        childSessionId,
+        timestamp: Date.now(),
+      })
+    );
     return true;
   }
 
@@ -4939,7 +5848,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
    */
   handlePermissionResponse(
     response: JsonRpcBaseResponseSuccess | JsonRpcBaseResponseFailure,
-    respondedBy?: MessageAuthor
+    resolver: PendingDaemonRequestResolver = {}
   ): void {
     const isErrorResponse = 'error' in response && Boolean(response.error);
     const hasResultPayload =
@@ -5008,7 +5917,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
         new MetaError('Permission request failed', {
           code: response.error.code,
           message: response.error.message,
-        })
+        }),
+        PendingDaemonRequestRejectReason.Unknown,
+        response._meta
       );
     } else if ('result' in response && response.result) {
       const parseResult = RequestPermissionResultSchema.safeParse(
@@ -5016,13 +5927,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
 
       if (parseResult.success) {
-        // Only the daemon names who answered, from the answering connection;
-        // a client-supplied value is never trusted.
-        const { respondedBy: _clientRespondedBy, ...result } = parseResult.data;
-        this.pendingDaemonRequests.resolveRequest(
+        this.resolveElicitation(
           requestId,
           DaemonDroidEvent.REQUEST_PERMISSION,
-          { ...result, ...(respondedBy && { respondedBy }) }
+          parseResult.data,
+          resolver,
+          response._meta
         );
       } else {
         this.pendingDaemonRequests.rejectRequest(
@@ -5041,11 +5951,84 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
+   * Settles a pending permission or ask-user request with a client's answer.
+   * Only the daemon names who answered, from the answering connection; a
+   * client-supplied `respondedBy` is never trusted. False when nothing with
+   * that id and kind is pending any more.
+   */
+  private resolveElicitation(
+    requestId: string,
+    method: DaemonAnswerElicitationRequestParams['method'],
+    result: RequestPermissionResult | AskUserResult,
+    resolver: PendingDaemonRequestResolver,
+    meta?: TraceContextMeta
+  ): boolean {
+    const { respondedBy: _clientRespondedBy, ...answer } = result;
+    const { resolvedBy } = resolver;
+    return this.pendingDaemonRequests.resolveRequest(
+      requestId,
+      method,
+      { ...answer, ...(resolvedBy && { respondedBy: resolvedBy }) },
+      resolver,
+      meta
+    );
+  }
+
+  /**
+   * Answers a pending request for a caller that does not listen to the
+   * session and so never hears its `permission_resolved`, and tells it
+   * whether its answer settled the request. The session check uses the same
+   * routing rule as a listener's answer: a request raised by the session or
+   * routed to its listeners on behalf of a child session.
+   */
+  private handleAnswerElicitation(
+    context: IAuthedDaemonConnection,
+    params: DaemonAnswerElicitationRequestParams
+  ): DaemonAnswerElicitationResult {
+    const { sessionId, requestId, method } = params;
+    logInfo('[Daemon] Droid AnswerElicitation method called', {
+      sessionId,
+      requestId,
+      method,
+    });
+    const pendingMethod = this.pendingDaemonRequests.isRequestRoutedToSession(
+      requestId,
+      sessionId
+    )
+      ? this.pendingDaemonRequests.getPendingMethod(requestId)
+      : undefined;
+    if (pendingMethod === undefined) {
+      return { outcome: DaemonAnswerElicitationOutcome.NotPending };
+    }
+    if (pendingMethod !== method) {
+      return { outcome: DaemonAnswerElicitationOutcome.TypeMismatch };
+    }
+    const resolver = getConnectionResolver(context, (attributedSessionId) =>
+      this.pendingDaemonRequests.isRequestRoutedToSession(
+        requestId,
+        attributedSessionId
+      )
+    );
+    // A caller the request's worker cannot serve is refused before its
+    // answer touches the request, as its response would be.
+    const applied =
+      this.pendingDaemonRequests.admitsAnswerer(
+        requestId,
+        getRequestStore()?.requestAttribution
+      ) && this.resolveElicitation(requestId, method, params.result, resolver);
+    return {
+      outcome: applied
+        ? DaemonAnswerElicitationOutcome.Applied
+        : DaemonAnswerElicitationOutcome.NotPending,
+    };
+  }
+
+  /**
    * Handles AskUser responses from WebSocket clients
    */
   handleAskUserResponse(
     response: JsonRpcBaseResponseSuccess | JsonRpcBaseResponseFailure,
-    respondedBy?: MessageAuthor
+    resolver: PendingDaemonRequestResolver = {}
   ): void {
     const isErrorResponse = 'error' in response && Boolean(response.error);
     const hasResultPayload =
@@ -5096,7 +6079,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
         new MetaError('AskUser request failed', {
           code: response.error.code,
           message: response.error.message,
-        })
+        }),
+        PendingDaemonRequestRejectReason.Unknown,
+        response._meta
       );
       return;
     }
@@ -5105,13 +6090,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
       const parseResult = AskUserResultSchema.safeParse(response.result);
 
       if (parseResult.success) {
-        // Only the daemon names who answered, from the answering connection;
-        // a client-supplied value is never trusted.
-        const { respondedBy: _clientRespondedBy, ...result } = parseResult.data;
-        this.pendingDaemonRequests.resolveRequest(
+        this.resolveElicitation(
           requestId,
           DaemonDroidEvent.ASK_USER,
-          { ...result, ...(respondedBy && { respondedBy }) }
+          parseResult.data,
+          resolver,
+          response._meta
         );
         return;
       }
@@ -5168,7 +6152,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
     if ('error' in response && response.error) {
       this.pendingDaemonRequests.rejectRequest(
         requestId,
-        new PickOptionsUnavailableError(response.error)
+        new PickOptionsUnavailableError(response.error),
+        PendingDaemonRequestRejectReason.Unknown,
+        response._meta
       );
       return;
     }
@@ -5179,7 +6165,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
         this.pendingDaemonRequests.resolveRequest(
           requestId,
           DaemonDroidEvent.PICK_OPTIONS,
-          parseResult.data
+          parseResult.data,
+          {},
+          response._meta
         );
         return;
       }
@@ -5338,20 +6326,71 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * Sets up event forwarding from DroidClient to all subscribed WebSockets.
-   * Should only be called ONCE when the DroidClient is first created.
-   * Returns cleanup function to remove event handlers.
+   * A session pushes a replacement model list as soon as its init/load
+   * response is out, which can land before setupEventForwarding and
+   * registerClient give it a listener; the session does not resend it. The
+   * list is state, so the latest one seen while the request completes
+   * supersedes the response's.
+   */
+  private static trackPushedAvailableModels(client: DroidClient): {
+    applyTo: <T extends { availableModels?: PushedAvailableModels }>(
+      result: T
+    ) => T;
+    stop: () => void;
+  } {
+    let latest: PushedAvailableModels | undefined;
+    const handler = (event: SessionNotificationEvent) => {
+      const { notification } = event.params;
+      if (
+        notification.type === SessionNotificationType.SETTINGS_UPDATED &&
+        notification.settings.availableModels
+      ) {
+        latest = notification.settings.availableModels;
+      }
+    };
+    client.on(DroidClientEvent.SESSION_NOTIFICATION, handler);
+    return {
+      applyTo: (result) =>
+        latest ? { ...result, availableModels: latest } : result,
+      stop: () => client.off(DroidClientEvent.SESSION_NOTIFICATION, handler),
+    };
+  }
+
+  /**
+   * Forwards the worker's notifications and answers its prompts. Called once
+   * per worker; returns the cleanup of both.
    */
   private setupEventForwarding(
     client: DroidClient,
     sessionId: string
   ): SessionCleanup {
+    void this.checkInTimers?.observeSessionLoaded(sessionId).catch((error) => {
+      logWarn('[Daemon] Check-in arm on load failed', {
+        sessionId,
+        cause: error,
+      });
+    });
+    return DroidRequestHandler.combineCleanups(
+      this.forwardSessionNotifications(client, sessionId),
+      this.answerSessionPrompts(client, sessionId)
+    );
+  }
+
+  /**
+   * Forwards the worker's session notifications to the session's listeners:
+   * once the worker is registered when its start named the session (a
+   * create, a load), at once when it named none. Returns the detach.
+   */
+  private forwardSessionNotifications(
+    client: DroidClient,
+    sessionId: string
+  ): () => void {
     // Delegated workers intentionally self-exit after emitting their terminal
     // turn notification. Remember that ordering per DroidClient so the later
     // process-exit error can be classified without putting lifecycle state on
     // the public ErrorNotification protocol.
     let completedTurnObserved = false;
-    const notificationHandler = (event: SessionNotificationEvent) => {
+    const forwardNotification = (event: SessionNotificationEvent) => {
       // Extract parent context from CLI's _meta if available
       const parentContext = event._meta?.traceparent
         ? OtelTracing.extractContext(event._meta)
@@ -5363,7 +6402,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         () => {
           const { params } = event;
 
-          const parseResult = CliRequestOrNotificationSchema.safeParse({
+          const parseResult = SessionNotificationSchema.safeParse({
             type: 'notification' as const,
             factoryApiVersion: LEGACY_FACTORY_API_VERSION,
             factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
@@ -5382,9 +6421,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
             );
             return;
           }
-          if (parseResult.data.type !== 'notification') {
-            return;
-          }
           const validatedNotification = parseResult.data.params.notification;
           try {
             this.attentionProducer?.observeSessionNotification(
@@ -5398,11 +6434,64 @@ export class DroidRequestHandler extends BaseRequestHandler {
               cause: error,
             });
           }
+          const notificationSessionId = parseResult.data.params.sessionId;
+          if (
+            (notificationSessionId === undefined ||
+              notificationSessionId === sessionId) &&
+            this.droidRegistry.getDroidClient(sessionId) === client
+          ) {
+            if (
+              validatedNotification.type ===
+              SessionNotificationType.CREATE_MESSAGE
+            ) {
+              this.sessionGoals.handleMessageCreated(
+                sessionId,
+                validatedNotification.message.id
+              );
+            }
+            if (
+              validatedNotification.type ===
+              SessionNotificationType.AGENT_TURN_COMPLETED
+            ) {
+              this.sessionGoals.handleTurnCompleted(
+                client,
+                sessionId,
+                validatedNotification
+              );
+            }
+          }
+          this.checkInTimers?.observeSessionNotification(
+            sessionId,
+            validatedNotification
+          );
+          // The session owns its tags, so the registry takes the list every
+          // settings update reports, including changes the session made to
+          // itself, such as recording its space.
+          if (
+            validatedNotification.type ===
+              SessionNotificationType.SETTINGS_UPDATED &&
+            validatedNotification.settings.tags
+          ) {
+            this.droidRegistry.setSessionTags(
+              sessionId,
+              validatedNotification.settings.tags
+            );
+          }
           if (
             validatedNotification.type ===
               SessionNotificationType.DROID_WORKING_STATE_CHANGED &&
-            validatedNotification.newState !== DroidWorkingState.Idle
+            validatedNotification.newState === DroidWorkingState.Idle &&
+            this.hasPendingQueuedAskUser(sessionId)
           ) {
+            this.droidRegistry.markUserAttentionRequested(sessionId);
+          }
+          if (
+            validatedNotification.type ===
+              SessionNotificationType.DROID_WORKING_STATE_CHANGED &&
+            DROID_RUNNING_STATES.has(validatedNotification.newState)
+          ) {
+            // A prompt that outlives its turn publishes Waiting after the
+            // completion; only real agent work starts a new turn.
             completedTurnObserved = false;
           } else if (
             validatedNotification.type ===
@@ -5503,6 +6592,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
                   validatedNotification.requestId
                 )
               : undefined;
+          this.pendingDaemonRequests.retireEndedByWorker(
+            sessionId,
+            validatedNotification,
+            originalPermissionId
+          );
           const notification: DaemonSessionNotification = {
             type: 'notification' as const,
             factoryApiVersion: LEGACY_FACTORY_API_VERSION,
@@ -5519,7 +6613,21 @@ export class DroidRequestHandler extends BaseRequestHandler {
                       ...validatedNotification,
                       requestId: originalPermissionId,
                     }
-                  : validatedNotification,
+                  : validatedNotification.type ===
+                      SessionNotificationType.ASK_USER_RESOLVED
+                    ? {
+                        ...validatedNotification,
+                        // Requests a resumed worker re-asked keep their
+                        // client-facing ids.
+                        requestIds: validatedNotification.requestIds.map(
+                          (requestId) =>
+                            this.pendingDaemonRequests.toClientAskUserRequestId(
+                              sessionId,
+                              requestId
+                            )
+                        ),
+                      }
+                    : validatedNotification,
             },
             _meta: _meta.traceparent ? _meta : undefined,
           };
@@ -5546,26 +6654,52 @@ export class DroidRequestHandler extends BaseRequestHandler {
         }
       );
     };
+    const notificationHandler = (event: SessionNotificationEvent) =>
+      this.droidRegistry.afterRegistration(client, () =>
+        forwardNotification(event)
+      );
 
     client.on(DroidClientEvent.SESSION_NOTIFICATION, notificationHandler);
+    return () =>
+      client.off(DroidClientEvent.SESSION_NOTIFICATION, notificationHandler);
+  }
 
+  /**
+   * Answers the worker's permission, ask-user and picker prompts through the
+   * session's listeners. Returns the cleanup that clears the handlers and
+   * parks or drops the prompts still pending.
+   */
+  private answerSessionPrompts(
+    client: DroidClient,
+    sessionId: string
+  ): SessionCleanup {
     // Set up permission handler
-    client.setPermissionHandler(async (event) => {
+    client.setPermissionHandler(async (event, setResponseMetadata) => {
+      // No answering producer exists yet. Never fall back to the question's caller.
+      setResponseMetadata?.({});
       const requestId = event.id;
-      let resolvePendingRequest!: (value: unknown) => void;
-      let rejectPendingRequest!: (error: Error) => void;
+      let resolvePendingRequest!: (
+        value: unknown,
+        meta?: TraceContextMeta
+      ) => void;
+      let rejectPendingRequest!: (
+        error: Error,
+        meta?: TraceContextMeta
+      ) => void;
 
       const pendingResponsePromise = new Promise<RequestPermissionResult>(
         (resolve, reject) => {
-          resolvePendingRequest = (value: unknown) => {
+          resolvePendingRequest = (value: unknown, meta?: TraceContextMeta) => {
             const parsed = RequestPermissionResultSchema.safeParse(value);
             if (parsed.success) {
+              setResponseMetadata?.(meta ?? {});
               resolve(parsed.data);
               return;
             }
 
             // Handle bare ToolConfirmationOutcome (backward compat)
             if (isToolConfirmationOutcome(value)) {
+              setResponseMetadata?.(meta ?? {});
               resolve({ selectedOption: value });
               return;
             }
@@ -5577,17 +6711,53 @@ export class DroidRequestHandler extends BaseRequestHandler {
               })
             );
           };
-          rejectPendingRequest = reject;
+          rejectPendingRequest = (error, meta) => {
+            setResponseMetadata?.(meta ?? {});
+            reject(error);
+          };
         }
       );
 
-      // Reset timeout on permission request (droid process activity)
-      await this.droidRegistry.safeExtendSessionTimeout(sessionId);
+      // Both must happen before the first yield. The extension invalidates an
+      // in-flight inactivity expiry synchronously, so an expiry already
+      // awaiting its retention answer cannot close the session once the
+      // prompt exists. The CLI writes a prompt's resolution and turn
+      // completion after the prompt itself while notifications are forwarded
+      // synchronously, so a yield before forwarding would let them overtake
+      // it. The span body below registers or rebinds the record and decides
+      // its dispatch without an await in between, so a same-batch resolution
+      // finds the record and a listener attaching meanwhile cannot deliver the
+      // prompt a second time.
+      const timeoutExtension =
+        this.droidRegistry.safeExtendSessionTimeout(sessionId);
 
       // Extract parent context from CLI's _meta if available
       const parentContext = event._meta?.traceparent
         ? OtelTracing.extractContext(event._meta)
         : undefined;
+
+      // Nothing is awaited before the callback below registers the request:
+      // once this handler yields, DroidClient processes the rest of the same
+      // stdout read, which can include the worker's PERMISSION_RESOLVED
+      // withdrawing it.
+      //
+      // A teardown can reject the prompt while this handler still awaits
+      // below, before the rejection has a consumer; the DroidClient handles
+      // it once the promise is returned.
+      //
+      // The answer is the session's activity: the worker carries on, and an
+      // inactivity check due before its next notification would find no
+      // prompt and a window that ran out. Only a record this worker holds
+      // settles the promise, so an answer to a parked or restored prompt
+      // counts nothing. A rejection is not counted here: it reaches the
+      // registry, if at all, as the error notification the worker's
+      // DroidClient emits for it.
+      pendingResponsePromise.then(
+        () => {
+          void this.droidRegistry.safeExtendSessionTimeout(sessionId);
+        },
+        () => {}
+      );
 
       // Create a short-lived span for receiving and forwarding the permission request
       // The span ends after forwarding, not when the response comes back
@@ -5619,7 +6789,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
               sessionId,
               permissionRequest,
               resolvePendingRequest,
-              rejectPendingRequest
+              rejectPendingRequest,
+              client
             );
           if (reboundRequestId) {
             this.redispatchReboundElicitation(reboundRequestId, sessionId);
@@ -5631,6 +6802,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
             payload: permissionRequest,
             resolve: resolvePendingRequest,
             reject: rejectPendingRequest,
+            owner: client,
           });
           this.droidRegistry.markUserAttentionRequested(sessionId);
 
@@ -5670,18 +6842,28 @@ export class DroidRequestHandler extends BaseRequestHandler {
         }
       );
 
+      await timeoutExtension;
+
       return pendingResponsePromise;
     });
 
     // Set up ask-user handler
-    client.setAskUserHandler(async (event) => {
+    client.setAskUserHandler(async (event, setResponseMetadata) => {
+      // No answering producer exists yet. Never fall back to the question's caller.
+      setResponseMetadata?.({});
       const requestId = event.id;
-      let resolvePendingRequest!: (value: unknown) => void;
-      let rejectPendingRequest!: (error: Error) => void;
+      let resolvePendingRequest!: (
+        value: unknown,
+        meta?: TraceContextMeta
+      ) => void;
+      let rejectPendingRequest!: (
+        error: Error,
+        meta?: TraceContextMeta
+      ) => void;
 
       const pendingResponsePromise = new Promise<AskUserResult>(
         (resolve, reject) => {
-          resolvePendingRequest = (value: unknown) => {
+          resolvePendingRequest = (value: unknown, meta?: TraceContextMeta) => {
             const parseResult = AskUserResultSchema.safeParse(value);
             if (!parseResult.success) {
               reject(
@@ -5694,18 +6876,31 @@ export class DroidRequestHandler extends BaseRequestHandler {
               return;
             }
 
+            setResponseMetadata?.(meta ?? {});
             resolve(parseResult.data);
           };
-          rejectPendingRequest = reject;
+          rejectPendingRequest = (error, meta) => {
+            setResponseMetadata?.(meta ?? {});
+            reject(error);
+          };
         }
       );
 
-      // Reset timeout on ask-user request (droid process activity)
-      await this.droidRegistry.safeExtendSessionTimeout(sessionId);
+      // Start before yielding and await after forwarding, as for permissions.
+      const timeoutExtension =
+        this.droidRegistry.safeExtendSessionTimeout(sessionId);
 
       const parentContext = event._meta?.traceparent
         ? OtelTracing.extractContext(event._meta)
         : undefined;
+
+      // Counted and handled as the permission prompt's is.
+      pendingResponsePromise.then(
+        () => {
+          void this.droidRegistry.safeExtendSessionTimeout(sessionId);
+        },
+        () => {}
+      );
 
       await OtelTracing.trace(
         SpanName.DAEMON_RECEIVE_ASK_USER_REQUEST,
@@ -5724,6 +6919,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
               sessionId,
               toolCallId: event.params.toolCallId,
               questions: event.params.questions,
+              ...(event.params.blocking === false && { blocking: false }),
             },
             _meta: _meta.traceparent ? _meta : undefined,
           };
@@ -5734,7 +6930,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
               sessionId,
               askUserRequest,
               resolvePendingRequest,
-              rejectPendingRequest
+              rejectPendingRequest,
+              client
             );
           if (reboundRequestId) {
             this.redispatchReboundElicitation(reboundRequestId, sessionId);
@@ -5746,8 +6943,16 @@ export class DroidRequestHandler extends BaseRequestHandler {
             payload: askUserRequest,
             resolve: resolvePendingRequest,
             reject: rejectPendingRequest,
+            owner: client,
           });
-          this.droidRegistry.markUserAttentionRequested(sessionId);
+          // The agent keeps working past a queued question set, so it only
+          // needs the user once the agent is idle.
+          if (
+            event.params.blocking !== false ||
+            this.isSessionIdle(sessionId)
+          ) {
+            this.droidRegistry.markUserAttentionRequested(sessionId);
+          }
 
           const activeListener =
             this.droidRegistry.getActiveListenerForSession(sessionId);
@@ -5785,20 +6990,30 @@ export class DroidRequestHandler extends BaseRequestHandler {
         }
       );
 
+      await timeoutExtension;
+
       return pendingResponsePromise;
     });
 
     // Pickers ride the ask-user path: the agent's request is re-issued to the
     // session's listener under the daemon method and the reply flows back
     // through the same pending-request store.
-    client.setPickOptionsHandler(async (event) => {
+    client.setPickOptionsHandler(async (event, setResponseMetadata) => {
+      // No answering producer exists yet. Never fall back to the question's caller.
+      setResponseMetadata?.({});
       const requestId = event.id;
-      let resolvePendingRequest!: (value: unknown) => void;
-      let rejectPendingRequest!: (error: Error) => void;
+      let resolvePendingRequest!: (
+        value: unknown,
+        meta?: TraceContextMeta
+      ) => void;
+      let rejectPendingRequest!: (
+        error: Error,
+        meta?: TraceContextMeta
+      ) => void;
 
       const pendingResponsePromise = new Promise<PickOptionsResult>(
         (resolve, reject) => {
-          resolvePendingRequest = (value: unknown) => {
+          resolvePendingRequest = (value: unknown, meta?: TraceContextMeta) => {
             const parseResult = PickOptionsResultSchema.safeParse(value);
             if (!parseResult.success) {
               reject(
@@ -5810,17 +7025,31 @@ export class DroidRequestHandler extends BaseRequestHandler {
               );
               return;
             }
+            setResponseMetadata?.(meta ?? {});
             resolve(parseResult.data);
           };
-          rejectPendingRequest = reject;
+          rejectPendingRequest = (error, meta) => {
+            setResponseMetadata?.(meta ?? {});
+            reject(error);
+          };
         }
       );
 
-      await this.droidRegistry.safeExtendSessionTimeout(sessionId);
+      // Start before yielding and await after forwarding, as for permissions.
+      const timeoutExtension =
+        this.droidRegistry.safeExtendSessionTimeout(sessionId);
 
       const parentContext = event._meta?.traceparent
         ? OtelTracing.extractContext(event._meta)
         : undefined;
+
+      // Counted and handled as the permission prompt's is.
+      pendingResponsePromise.then(
+        () => {
+          void this.droidRegistry.safeExtendSessionTimeout(sessionId);
+        },
+        () => {}
+      );
 
       await OtelTracing.trace(
         SpanName.DAEMON_RECEIVE_PICK_OPTIONS_REQUEST,
@@ -5846,6 +7075,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
             payload: pickOptionsRequest,
             resolve: resolvePendingRequest,
             reject: rejectPendingRequest,
+            owner: client,
           });
           this.droidRegistry.markUserAttentionRequested(sessionId);
 
@@ -5882,24 +7112,35 @@ export class DroidRequestHandler extends BaseRequestHandler {
         }
       );
 
+      await timeoutExtension;
+
       return pendingResponsePromise;
     });
 
     // An unload that leaves the worker's tool calls in the saved session
     // parks the resumable prompts for the rerun and drops the rest; a
-    // teardown that interrupts the worker drops them all, because the tool
-    // calls behind them are cancelled. Explicit user stops reject them
-    // before either runs.
+    // teardown that retires the worker drops them all and releases their
+    // callbacks, because no answer can reach the tool calls behind them.
+    // Explicit user stops reject them before either runs. Only this worker's
+    // prompts are touched: a replacement raises and rebinds prompts for the
+    // same session before its predecessor is torn down.
     return ({ resumesPendingTools }) => {
-      client.off(DroidClientEvent.SESSION_NOTIFICATION, notificationHandler);
       client.clearPermissionHandler();
       client.clearAskUserHandler();
       client.clearPickOptionsHandler();
 
       if (resumesPendingTools) {
-        this.pendingDaemonRequests.parkRequestsForSession(sessionId);
+        this.pendingDaemonRequests.parkRequestsForSession(sessionId, {
+          owner: client,
+        });
       } else {
-        this.pendingDaemonRequests.dropRequestsForSession(sessionId);
+        this.pendingDaemonRequests.dropRequestsForSession(sessionId, {
+          owner: client,
+          error: new DroidConnectionEndedError(
+            'Session worker torn down before the prompt was answered',
+            { sessionId }
+          ),
+        });
       }
     };
   }
@@ -5917,6 +7158,24 @@ export class DroidRequestHandler extends BaseRequestHandler {
     );
   }
 
+  /** The session that raised a pending request. */
+  getPendingRequestSessionId(requestId: string): string | undefined {
+    return this.pendingDaemonRequests.getSessionIdForRequest(requestId);
+  }
+
+  /**
+   * Whether the caller that sent `response` may answer its pending request;
+   * see {@link PendingDaemonRequestStore.admitsAnswerer}.
+   */
+  admitsPendingRequestAnswer(
+    response: JsonRpcBaseResponseSuccess | JsonRpcBaseResponseFailure
+  ): boolean {
+    return this.pendingDaemonRequests.admitsAnswerer(
+      String(response.id),
+      response._meta?.requestAttribution
+    );
+  }
+
   getPendingRequestMethod(requestId: string): DaemonDroidEvent | undefined {
     const pendingMethod =
       this.pendingDaemonRequests.getPendingMethod(requestId);
@@ -5925,25 +7184,38 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   rejectPendingInteractiveRequestsForSessions(
     sessionIds: string[],
-    error: MetaError,
-    reason: PendingDaemonRequestRejectReason = PendingDaemonRequestRejectReason.Unknown
+    error: MetaError | RequestCancelledError,
+    reason: PendingDaemonRequestRejectReason = PendingDaemonRequestRejectReason.Unknown,
+    options: { preserveQueuedAskUser?: boolean } = {}
   ): void {
     for (const sessionId of sessionIds) {
       const rejectedCount = this.pendingDaemonRequests.rejectRequestsForSession(
         sessionId,
         error,
-        reason
+        reason,
+        options
       );
 
       if (rejectedCount > 0) {
-        logException(
-          error,
-          '[Daemon] Rejected pending interactive requests for session',
-          {
-            sessionId,
-            count: rejectedCount,
-          }
-        );
+        if (error instanceof RequestCancelledError) {
+          logInfo(
+            '[Daemon] Cancelled pending interactive requests for session',
+            {
+              sessionId,
+              count: rejectedCount,
+              cause: error,
+            }
+          );
+        } else {
+          logException(
+            error,
+            '[Daemon] Rejected pending interactive requests for session',
+            {
+              sessionId,
+              count: rejectedCount,
+            }
+          );
+        }
       }
     }
   }
@@ -5959,15 +7231,28 @@ export class DroidRequestHandler extends BaseRequestHandler {
    */
   private async handleInitializeSession(
     context: IAuthedDaemonConnection,
-    request: DaemonInitializeSessionRequest
+    request: DaemonInitializeSessionRequest,
+    imported?: ImportedSession
   ): Promise<DaemonInitializeSessionResult> {
     const requestedSessionId = request.params.sessionId;
-    if (requestedSessionId === undefined) {
-      return await this.initializeSessionOnce(context, request);
+    // An empty id names no session: the worker would choose its own.
+    const sessionUuid = requestedSessionId || crypto.randomUUID();
+    if (!requestedSessionId) {
+      return await this.droidRegistry.withSessionLifetime(
+        sessionUuid,
+        (lifetime) =>
+          this.initializeSessionWithContentsCloudSync(
+            context,
+            request,
+            sessionUuid,
+            lifetime,
+            imported
+          )
+      );
     }
 
     const pendingInitialize =
-      this.pendingInitializeOperations.get(requestedSessionId);
+      this.sessionLoads.pendingInitialize(requestedSessionId);
     if (pendingInitialize) {
       // Joining bypasses the end-to-end access checks a fresh initialize
       // performs, so a caller authenticated as a different user or org must
@@ -5977,56 +7262,179 @@ export class DroidRequestHandler extends BaseRequestHandler {
       // the operator distinguishes them: one member must not join another's
       // pending initialize.
       if (
-        pendingInitialize.initiator.userId !== context.user.userId ||
-        pendingInitialize.initiator.orgId !== context.user.orgId ||
-        pendingInitialize.initiator.operatorUserId !==
-          context.user.operator?.userId
+        !isSamePrincipal(
+          pendingInitialize.initiator,
+          connectionPrincipal(context)
+        )
       ) {
         throw new SessionNotFoundError(requestedSessionId);
       }
       logInfo('[Daemon] Waiting for pending session initialization', {
         sessionId: requestedSessionId,
       });
-      const result = await pendingInitialize.operation;
-      // The retry can arrive on a different websocket than the attempt it
-      // joined, which would otherwise never become a listener of the session.
-      await this.droidRegistry.addConnectionToSession(
-        result.sessionId,
-        context
+      // Held until the retry returns, so the lifetime the attempt was
+      // claimed in is not dropped before the retry looks at it.
+      return await this.droidRegistry.withSessionLifetime(
+        requestedSessionId,
+        async () => {
+          // The attempt's refusal or failure is the retry's answer.
+          const result = await pendingInitialize.operation;
+          try {
+            // The attempt may have asked for fewer restrictions than this
+            // caller, and the retry can arrive on a different websocket,
+            // which its load lists on the session. The settings are that
+            // load's: the attempt's are its own caller's.
+            const loaded = await this.loadForInitialize(
+              context,
+              requestedSessionId,
+              request.params,
+              { within: pendingInitialize.lifetime }
+            );
+            return { ...result, settings: loaded.settings };
+          } catch (error) {
+            if (error instanceof SessionLoadNotDispatchedError) {
+              // A close or archive ended the attempt's lifetime, or no worker
+              // serves the session: the retry sends nothing.
+              await this.sessionLoads.attach(context, requestedSessionId);
+              return result;
+            }
+            throw error;
+          }
+        }
       );
-      return result;
     }
 
-    const initializeOperation = this.initializeSessionOnce(context, request);
-    this.pendingInitializeOperations.set(requestedSessionId, {
-      initiator: {
-        userId: context.user.userId,
-        orgId: context.user.orgId,
-        operatorUserId: context.user.operator?.userId,
-      },
-      operation: initializeOperation,
-    });
-    try {
-      return await initializeOperation;
-    } finally {
-      if (
-        this.pendingInitializeOperations.get(requestedSessionId)?.operation ===
-        initializeOperation
-      ) {
-        this.pendingInitializeOperations.delete(requestedSessionId);
-      }
-    }
+    // Nothing has yielded since the look above found no initialize pending.
+    return await this.sessionLoads.initialize(
+      requestedSessionId,
+      connectionPrincipal(context),
+      (claim, opened, lifetime) =>
+        opened
+          ? this.joinOpenedSession(
+              context,
+              requestedSessionId,
+              request.params,
+              claim
+            )
+          : this.initializeSessionWithContentsCloudSync(
+              context,
+              request,
+              sessionUuid,
+              lifetime,
+              imported
+            )
+    );
   }
 
+  /**
+   * An initialize that found its session opened by a load meanwhile joins
+   * it as a load would, with that load's checks. Its own launch settings,
+   * a requested worktree included, no longer apply, so the result names no
+   * worktree: the session already exists, which is what a client that
+   * names a session it saved beforehand expects of the daemon.
+   */
+  private async joinOpenedSession(
+    context: IAuthedDaemonConnection,
+    sessionId: string,
+    params: DaemonInitializeSessionRequest['params'],
+    claim: PendingInitializeOperation
+  ): Promise<DaemonInitializeSessionResult> {
+    logInfo('[Daemon] Initialize joining the session a load opened', {
+      sessionId,
+    });
+    const loaded = await this.loadForInitialize(context, sessionId, params, {
+      joiningInitialize: claim,
+    });
+    return {
+      sessionId,
+      hostId: loaded.hostId,
+      session: loaded.session,
+      hasOlderMessages: loaded.hasOlderMessages,
+      mcpServers: loaded.mcpServers,
+      settings: loaded.settings,
+      gitRepo: loaded.gitRepo,
+      enforcesQueueOwnership: loaded.enforcesQueueOwnership,
+    };
+  }
+
+  /**
+   * Loads a session an initialize joins with what a load of the same client
+   * would send, so reloading the worker keeps its MCP auth relay and
+   * attribution and applies the initialize's restrictions. The output format
+   * is left out: a different one would restart the worker.
+   */
+  private async loadForInitialize(
+    context: IAuthedDaemonConnection,
+    sessionId: string,
+    params: DaemonInitializeSessionRequest['params'],
+    options: Pick<LoadSessionOptions, 'joiningInitialize' | 'within'>
+  ): Promise<DaemonLoadSessionResult> {
+    return await this.handleLoadSession(
+      context,
+      {
+        sessionId,
+        mcpServers: params.mcpServers,
+        // Omitted, the worker would drop the callback the session already
+        // has, and with it pending sign-ins.
+        mcpOAuthCallbackUri:
+          params.mcpOAuthCallbackUri ??
+          this.droidRegistry.getSessionState(sessionId)?.mcpOAuthCallbackUri,
+        sessionOriginHint: params.sessionOriginHint,
+        clientCapabilities: params.clientCapabilities,
+        autoRejectPermissionRequests: params.autoRejectPermissionRequests,
+        disableBuiltinSkills: params.disableBuiltinSkills,
+        disabledToolIds: params.disabledToolIds,
+        sessionSource: params.sessionSource,
+        runtimeSettingsPath: params.runtimeSettingsPath,
+      },
+      options
+    );
+  }
+
+  /**
+   * Keeps the sync lookup inside the deduplicated operation, so a retry that
+   * arrives while the response is still being prepared joins this attempt
+   * instead of starting a second worker.
+   */
+  private async initializeSessionWithContentsCloudSync(
+    context: IAuthedDaemonConnection,
+    request: DaemonInitializeSessionRequest,
+    sessionUuid: string,
+    lifetime: SessionLifetime,
+    imported?: ImportedSession
+  ): Promise<DaemonInitializeSessionResult> {
+    const result = await this.initializeSessionOnce(
+      context,
+      request,
+      sessionUuid,
+      lifetime,
+      imported
+    );
+    return await this.withContentsCloudSync(result.sessionId, result);
+  }
+
+  /**
+   * Starts the session `sessionUuid`. One copied from another session
+   * (`imported`) starts with that session's transcript, in a worktree holding
+   * its code when the copy carried code.
+   */
   private async initializeSessionOnce(
     context: IAuthedDaemonConnection,
-    request: DaemonInitializeSessionRequest
+    request: DaemonInitializeSessionRequest,
+    sessionUuid: string,
+    lifetime: SessionLifetime,
+    imported?: ImportedSession
   ): Promise<DaemonInitializeSessionResult> {
     const { params: typedParams } = request;
     // The authenticated daemon connection is the ownership authority. A
     // renderer can briefly retain the previous org while Desktop rotates the
     // daemon, so never let that stale hint reject or stamp a new session.
     const organizationId = context.user.orgId;
+    const importedHistory = imported && {
+      sourceSessionId: imported.sourceSessionId,
+      events: imported.history,
+    };
+    const importedCode = imported?.code;
 
     await enforceMissionPolicyForDaemon(
       typedParams.interactionMode,
@@ -6037,7 +7445,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     );
 
     logInfo('[Daemon] Droid InitializeSession method called', {
-      sessionId: typedParams.sessionId,
+      sessionId: sessionUuid,
     });
 
     // Resolve cwd once (trim, expand `~`, normalize) so every downstream
@@ -6062,13 +7470,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
         logInfo(
           '[Daemon] Automation created missing run cwd before session init',
           {
-            sessionId: typedParams.sessionId,
+            sessionId: sessionUuid,
             path: resolvedCwd,
           }
         );
       } catch (err) {
         logWarn('[Daemon] Automation failed to create missing run cwd', {
-          sessionId: typedParams.sessionId,
+          sessionId: sessionUuid,
           path: resolvedCwd,
           cause: err,
         });
@@ -6085,12 +7493,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // model from settings.json, so the connected providers must be written.
     await waitForConnectedModelProvidersSync();
 
-    const reviewWorkspace = await setupSoftwareFactoryReviewWorkspace({
-      tags: typedParams.tags,
-      workstreamDir: resolvedCwd,
-    });
-    const sessionUuid = typedParams.sessionId ?? crypto.randomUUID();
-
     // The request's `worktreeDir` is deprecated:
     // the checkout goes under the single root the user's setting names, so that
     // only one root's worktrees ever need their lifecycle managed. A request
@@ -6105,14 +7507,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const worktreesRoot = resolveWorktreesRoot(
       worktreeDefaults.worktreeDirectory
     );
-    // A Software Factory review session runs in the workspace prepared for it
-    // above, so no worktree is created or adopted there.
-    const worktree: SessionWorktree = reviewWorkspace
-      ? {
-          cwd: reviewWorkspace,
-          worktreeInfo: undefined,
-          lifecycle: typedParams.worktreeLifecycle,
-        }
+    // A session started from another session's code runs in a worktree
+    // holding that code, in place of the requested cwd.
+    const worktree: SessionWorktree = importedCode
+      ? await this.createSessionCodeWorktree(context, importedCode, {
+          sessionId: sessionUuid,
+          autoDeleteLimit: worktreeDefaults.worktreeAutoDeleteLimit,
+        })
       : await this.resolveSessionWorktree(context, typedParams, {
           sessionId: sessionUuid,
           cwd: resolvedCwd,
@@ -6121,10 +7522,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const { worktreeInfo, lifecycle: effectiveWorktreeLifecycle } = worktree;
     let effectiveCwd = worktree.cwd;
     let client: DroidClient | undefined;
-    let taskSubagentSlotTransfer: TaskSubagentSlotTransfer | undefined;
+    let stopForwarding: (() => void) | undefined;
     let cleanup: SessionCleanup | undefined;
-    let sessionId: string | undefined;
-    let releaseStartup: (() => void) | undefined;
+    let endStartup: (() => Promise<void>) | undefined;
+    let pushedModels:
+      | ReturnType<typeof DroidRequestHandler.trackPushedAvailableModels>
+      | undefined;
 
     // Everything after the worktree exists runs inside this try, so a failure
     // at any later step discards a checkout this launch created and releases
@@ -6210,10 +7613,27 @@ export class DroidRequestHandler extends BaseRequestHandler {
         });
       const trustedCallingSessionId = lineage?.callingSessionId;
       const trustedCallingToolUseId = lineage?.callingToolUseId;
+      const namedRuntimeSettingsPath =
+        DroidRequestHandler.runtimeSettingsPathIn(
+          effectiveCwd,
+          typedParams.runtimeSettingsPath
+        );
       const runtimeSettings = await this.bindRuntimeSettingsContent(
         await this.resolveRuntimeSettingsForInitialize({
           context,
-          requestedPath: typedParams.runtimeSettingsPath,
+          // One that adopts a transcript the lifetime has a file for, with no
+          // worker running, starts under that file.
+          selected: DroidRequestHandler.selectedRuntimeSettings(
+            lifetime,
+            namedRuntimeSettingsPath === undefined
+              ? undefined
+              : {
+                  file: await DroidRequestHandler.admitRuntimeSettingsFile(
+                    namedRuntimeSettingsPath
+                  ),
+                  named: namedRuntimeSettingsPath,
+                }
+          ),
           tags: canonicalTags,
           lineageParentSessionId: trustedCallingSessionId,
         })
@@ -6224,7 +7644,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         // session runs as it would in any untrusted folder.
         try {
           await getDaemonFolderTrust().trustCreatedCheckout({
-            sourceCwd: resolvedCwd,
+            sourceCwd: worktree.sourceCwd ?? resolvedCwd,
             checkoutPath: worktreeInfo.path,
           });
         } catch (error) {
@@ -6249,23 +7669,28 @@ export class DroidRequestHandler extends BaseRequestHandler {
           ? { sessionInitTimeout: AUTOMATION_SESSION_INIT_TIMEOUT_MS }
           : {}),
       });
-      taskSubagentSlotTransfer = createTaskSubagentSlotTransfer(
-        this.reserveTaskSubagentSlotIfEligible(typedParams.tags)
+      pushedModels = DroidRequestHandler.trackPushedAvailableModels(client);
+      endStartup = await this.admitAgentStart(
+        effectiveCwd,
+        client,
+        // The tags as declared: a start that calls itself a Task takes the
+        // Task share even when its lineage is not attested.
+        hasTaskSubagentSessionTag(typedParams.tags)
+          ? SessionStartKind.TaskSubagent
+          : SessionStartKind.Other,
+        { sessionId: sessionUuid, created: true }
       );
-      releaseStartup = this.droidRegistry.trackStartingClient(client);
+      // The worker publishes while it initializes (a SessionStart hook's
+      // start, MCP status), before it answers.
+      stopForwarding = this.forwardSessionNotifications(client, sessionUuid);
       await this.connectDroidTransport({
         transport,
         context,
         sourceSessionId: sessionUuid,
-        ...(transport instanceof ProcessTransport
-          ? {
-              connect: () =>
-                OtelTracing.trace(SpanName.DAEMON_DROID_SPAWN, () =>
-                  transport.connect()
-                ),
-            }
-          : {}),
       });
+      // A caller this worker cannot serve records nothing of the session.
+      const caller = getRequestStore()?.requestAttribution;
+      if (!client.assertServesIfKnown(caller)) await client.admit(caller);
 
       // Initialize session. `pullFromOrigin` is daemon-only: the daemon
       // already honoured it (worktree base fetch above, working-tree pull on
@@ -6277,14 +7702,38 @@ export class DroidRequestHandler extends BaseRequestHandler {
         pullFromOrigin: _pullFromOrigin,
         ...initializeSessionParams
       } = typedParams;
-      const response = await client.initializeSession({
+      const restrictions = this.droidRegistry.restrictionsWith(
+        lifetime,
+        typedParams
+      );
+      const told = this.sessionClientToldToWorker(
+        sessionUuid,
+        context,
+        sessionOriginHint,
+        typedParams.clientCapabilities
+      );
+      // Written in the tick the worker was found to serve the caller, so a
+      // registry shutdown queued behind that check cancels a request already
+      // sent.
+      const initialized = client.initializeSession({
         ...initializeSessionParams,
+        ...restrictions,
+        // LOCAL_MACHINE_ID is the client's routing label for "the daemon I
+        // reached", not the session's machine: on a computer, that is this
+        // daemon's computer id. A workspace sandbox id is a backend-owned
+        // routing capability, so sandbox sessions keep the label.
+        machineId:
+          typedParams.machineId === LOCAL_MACHINE_ID &&
+          this.machineType === MachineType.Computer
+            ? this.machineId
+            : typedParams.machineId,
+        ...(importedHistory && { importedHistory }),
         sessionId: sessionUuid,
         organizationId,
         tags: canonicalTags,
         ...structuredOutputFormatRpcFields(structuredOutputFormat),
         cwd: effectiveCwd,
-        sessionOriginHint,
+        ...told.client,
         ...(lineage?.source === 'explicit' && {
           callingMetadata: {
             callingSessionId: lineage.callingSessionId,
@@ -6292,122 +7741,35 @@ export class DroidRequestHandler extends BaseRequestHandler {
           },
         }),
       });
-
-      if (response.error) {
-        throw new MetaError('Failed to initialize session', {
-          code: response.error.code,
-          message: response.error.message,
-          data: response.error.data,
-        });
+      let response: Awaited<typeof initialized>;
+      try {
+        response = await initialized;
+      } catch (error) {
+        rethrowCodedDroidProtocolError(
+          error,
+          'Failed to initialize session',
+          sessionUuid,
+          { includeData: true }
+        );
+        throw error;
       }
 
       const result = InitializeSessionResultSchema.parse(response.result);
+      if (result.sessionId !== sessionUuid) {
+        throw new MetaError('Worker initialized a different session', {
+          sessionId: sessionUuid,
+          value: result.sessionId,
+        });
+      }
 
-      // Store sessionId for error cleanup
-      sessionId = result.sessionId;
-
-      // Set up event forwarding (broadcasts to all websockets). A failed
+      // Answer the worker's prompts from here on. A failed
       // initialization is rolled back by the launch path; successful
       // ephemeral worktrees are cleaned up when their last session is archived
       // or by receipt-qualified crash recovery.
-      cleanup = this.setupEventForwarding(client, sessionId);
-      // The repository the checkout was cut from. Persisted with the session
-      // below and read by the lifecycle passes, which run git against the
-      // repository itself (pruning, branch deletion, setup profiles), so it
-      // stays the main repo even when `cwd` is already inside a worktree.
-      const worktreeRepoRoot = worktreeInfo
-        ? (resolveRepoRoot(effectiveCwd) ?? worktreeInfo.repoRoot)
-        : undefined;
-      // Grouping key. It must resolve the same way as the registry's fallback
-      // for a session that has none (`getAllSessionsWithStates`), because
-      // `handleLoadSession` re-registers without a `repoRoot` and so takes that
-      // fallback: resolving differently here would move a session between
-      // groups when it is resumed or the daemon restarts. Sessions in a
-      // Factory-created checkout are re-grouped under their parent project from
-      // the worktree metadata, not from this key.
-      const sessionGroupRoot = worktreeInfo
-        ? (resolveCheckoutRoot(effectiveCwd, worktreesRoot) ??
-          worktreeInfo.path)
-        : undefined;
-      await this.droidRegistry.registerClient({
-        sessionId,
-        droidClient: client,
-        connection: context,
-        cleanupFn: cleanup,
-        cwd: effectiveCwd,
-        repoRoot: sessionGroupRoot,
-        worktreeInfo,
-        worktreeLifecycle: effectiveWorktreeLifecycle,
-        hostId: result.hostId,
-        decompSessionType: typedParams.decompSessionType,
-        tags: withRunnerMissionV2Tag(canonicalTags, result.settings?.tags),
-        taskSubagentSlotRelease: taskSubagentSlotTransfer.transfer,
-        callingSessionId: trustedCallingSessionId,
-        callingToolUseId: trustedCallingToolUseId,
-        inactivityTimeoutMs: typedParams.inactivityTimeoutMs,
-        skipPermissionsUnsafe: typedParams.skipPermissionsUnsafe,
-        runtimeSettingsPath: runtimeSettings.path,
-        runtimeSettingsSource: runtimeSettings.source,
-        runtimeSettingsSha256: runtimeSettings.sha256,
-        structuredOutputFormat,
-        disableInactivityTimeout: typedParams.disableInactivityTimeout,
-      });
-      this.recordMcpOAuthCallbackUri(
-        sessionId,
-        typedParams.mcpOAuthCallbackUri
+      cleanup = DroidRequestHandler.combineCleanups(
+        stopForwarding,
+        this.answerSessionPrompts(client, sessionUuid)
       );
-
-      if (worktreeInfo && worktreeRepoRoot) {
-        DroidRequestHandler.persistSessionWorktreeMetadata(
-          sessionId,
-          worktreeInfo,
-          {
-            lifecycle: effectiveWorktreeLifecycle,
-            repoRoot: worktreeRepoRoot,
-            setupProfileId: typedParams.worktreeSetupProfileId,
-          }
-        );
-      }
-
-      // Set initial message count from initialized session
-      this.droidRegistry.setMessagesCount(
-        sessionId,
-        result.session.messages.length
-      );
-      this.cronRuntime.sync();
-
-      this.queueWorktreeLaunchOperations(sessionId, typedParams, worktree);
-
-      // Title-stamp any session created with an automation tag that carries a
-      // human-readable name (added by #13818 / AUT-256).
-      const titleStampTag = typedParams.tags?.find(
-        (tag) => tag.name === 'automation'
-      );
-      const titleStampName = titleStampTag?.metadata?.automationName
-        ? String(titleStampTag.metadata.automationName).trim()
-        : '';
-      if (titleStampTag && titleStampName) {
-        const automationSessionId = sessionId;
-        if (!automationSessionId) {
-          throw new MetaError('Automation session ID missing after initialize');
-        }
-        try {
-          void this.applyManualSessionTitle(
-            automationSessionId,
-            `[Automation] ${titleStampName}`
-          );
-        } catch (titleError) {
-          logWarn('[Daemon] Automation failed to set session title', {
-            sessionId: automationSessionId,
-            cause: titleError,
-          });
-        }
-      } else if (titleStampTag) {
-        logWarn(
-          '[Daemon] Skipping title stamp: automationName missing from tag metadata',
-          { sessionId }
-        );
-      }
 
       // Track automation sessions for visual snapshots and post-run sync.
       // Accepts run-typed tags, plus create- and improve-typed tags that
@@ -6425,32 +7787,140 @@ export class DroidRequestHandler extends BaseRequestHandler {
               tag.metadata?.automationId !== undefined))
         );
       });
-      if (automationTag) {
-        const automationTagType = String(automationTag.metadata?.type ?? '');
-        const tagAutomationId = String(
-          automationTag.metadata?.automationId ?? ''
+      const automationTagType = String(automationTag?.metadata?.type ?? '');
+      const tagAutomationId = String(
+        automationTag?.metadata?.automationId ?? ''
+      );
+      const automationName = automationTag?.metadata?.automationName
+        ? String(automationTag.metadata.automationName)
+        : 'Automation';
+      // Run sessions may execute in the automation's configured
+      // `workingDirectory` instead of its scaffold directory, so the session
+      // cwd cannot be assumed to be the scaffold path. Resolve the scaffold
+      // directory via local discovery so VISUAL.html bookkeeping and visual
+      // snapshots stay anchored to the automation directory, falling back to
+      // the session cwd only when the automation cannot be found locally.
+      // The directory is settled before the worker registers: one that
+      // cannot hold the automation's files refuses the session before a
+      // connection is listed for it or a held notification is sent.
+      const automationPath = !automationTag
+        ? undefined
+        : automationTagType === 'create'
+          ? (createAutomationCwd ??
+            resolveCreateAutomationPath(
+              automationTag.metadata?.automationSlug
+                ? String(automationTag.metadata.automationSlug)
+                : automationName,
+              tagAutomationId || undefined
+            ))
+          : ((tagAutomationId
+              ? (await this.discoverAutomationById(tagAutomationId))?.path
+              : undefined) ?? resolvedCwd);
+      if (automationPath !== undefined) {
+        resolveAutomationVisualPath(automationPath);
+      }
+
+      // The repository the checkout was cut from. Persisted with the session
+      // below and read by the lifecycle passes, which run git against the
+      // repository itself (branch deletion, setup profiles), so it
+      // stays the main repo even when `cwd` is already inside a worktree.
+      const worktreeRepoRoot = worktreeInfo
+        ? (resolveRepoRoot(effectiveCwd) ?? worktreeInfo.repoRoot)
+        : undefined;
+      // Grouping key. It must resolve the same way as the registry's fallback
+      // for a session that has none (`getAllSessionsWithStates`), because
+      // `handleLoadSession` re-registers without a `repoRoot` and so takes that
+      // fallback: resolving differently here would move a session between
+      // groups when it is resumed or the daemon restarts. Sessions in a
+      // Factory-created checkout are re-grouped under their parent project from
+      // the worktree metadata, not from this key.
+      const sessionGroupRoot = worktreeInfo
+        ? (resolveCheckoutRoot(effectiveCwd, worktreesRoot) ??
+          worktreeInfo.path)
+        : undefined;
+      await this.droidRegistry.registerClient({
+        sessionId: sessionUuid,
+        droidClient: client,
+        connection: context,
+        cleanupFn: cleanup,
+        cwd: effectiveCwd,
+        repoRoot: sessionGroupRoot,
+        worktreeInfo,
+        worktreeLifecycle: effectiveWorktreeLifecycle,
+        hostId: result.hostId,
+        decompSessionType: typedParams.decompSessionType,
+        tags: withRunnerMissionV2Tag(canonicalTags, result.settings?.tags),
+        callingSessionId: trustedCallingSessionId,
+        callingToolUseId: trustedCallingToolUseId,
+        inactivityTimeoutMs: typedParams.inactivityTimeoutMs,
+        skipPermissionsUnsafe: typedParams.skipPermissionsUnsafe,
+        runtimeSettingsPath: runtimeSettings.path,
+        runtimeSettingsSource: runtimeSettings.source,
+        runtimeSettingsSha256: runtimeSettings.sha256,
+        structuredOutputFormat,
+        disableInactivityTimeout: typedParams.disableInactivityTimeout,
+        clientCapabilities: typedParams.clientCapabilities,
+      });
+      await this.saveSessionClient(sessionUuid, told);
+      this.recordMcpOAuthCallbackUri(
+        sessionUuid,
+        typedParams.mcpOAuthCallbackUri
+      );
+
+      if (worktreeInfo && worktreeRepoRoot) {
+        DroidRequestHandler.persistSessionWorktreeMetadata(
+          sessionUuid,
+          worktreeInfo,
+          {
+            lifecycle: effectiveWorktreeLifecycle,
+            repoRoot: worktreeRepoRoot,
+            setupProfileId: typedParams.worktreeSetupProfileId,
+          }
         );
-        const automationName = automationTag.metadata?.automationName
-          ? String(automationTag.metadata.automationName)
-          : 'Automation';
-        // Run sessions may execute in the automation's configured
-        // `workingDirectory` instead of its scaffold directory, so the session
-        // cwd cannot be assumed to be the scaffold path. Resolve the scaffold
-        // directory via local discovery so VISUAL.html bookkeeping and visual
-        // snapshots stay anchored to the automation directory, falling back to
-        // the session cwd only when the automation cannot be found locally.
-        const automationPath =
-          automationTagType === 'create'
-            ? (createAutomationCwd ??
-              resolveCreateAutomationPath(
-                automationTag.metadata?.automationSlug
-                  ? String(automationTag.metadata.automationSlug)
-                  : automationName,
-                tagAutomationId || undefined
-              ))
-            : ((tagAutomationId
-                ? (await this.discoverAutomationById(tagAutomationId))?.path
-                : undefined) ?? resolvedCwd);
+      }
+
+      // Set initial message count from initialized session
+      this.droidRegistry.setMessagesCount(
+        sessionUuid,
+        result.session.messages.length
+      );
+      this.cronRuntime.sync();
+
+      this.queueWorktreeLaunchOperations(sessionUuid, typedParams, worktree);
+
+      // Title-stamp any session created with an automation tag that carries a
+      // human-readable name (added by #13818 / AUT-256).
+      const titleStampTag = typedParams.tags?.find(
+        (tag) => tag.name === 'automation'
+      );
+      const titleStampName = titleStampTag?.metadata?.automationName
+        ? String(titleStampTag.metadata.automationName).trim()
+        : '';
+      if (titleStampTag && titleStampName) {
+        try {
+          await DroidRequestHandler.enqueueSessionOperation(
+            this.sessionRequestLanes.rename,
+            sessionUuid,
+            () =>
+              this.applyManualSessionTitle(
+                sessionUuid,
+                `[Automation] ${titleStampName}`
+              )
+          );
+        } catch (titleError) {
+          logWarn('[Daemon] Automation failed to set session title', {
+            sessionId: sessionUuid,
+            cause: titleError,
+          });
+        }
+      } else if (titleStampTag) {
+        logWarn(
+          '[Daemon] Skipping title stamp: automationName missing from tag metadata',
+          { sessionId: sessionUuid }
+        );
+      }
+
+      if (automationTag && automationPath !== undefined) {
         await ensureAutomationVisualFile(automationPath, automationName);
         const parsedTagMetadata = AutomationSessionTagMetadataSchema.safeParse(
           automationTag.metadata
@@ -6478,10 +7948,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
             { automationId: tagAutomationId }
           );
         }
-        const automationSessionId = sessionId;
-        if (!automationSessionId) {
-          throw new MetaError('Automation session ID missing after initialize');
-        }
         const automationSessionSourceComputerId =
           typedParams.sessionSource?.platform === SessionPlatform.Automation
             ? typedParams.sessionSource.computerId
@@ -6491,9 +7957,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
           typedParams.machineId !== LOCAL_MACHINE_ID
             ? 'remote'
             : 'local';
-        // Chain lineage the dispatching backend stamped on the tag. Kept on
-        // the tracked run so the terminal reports carry it: for a routed org
-        // those reports, not the status webhooks, create the hosted record.
+        // Chain lineage and the target reservation receipt the dispatching
+        // backend stamped on the tag. Kept on the tracked run so the terminal
+        // reports carry them: for a routed org those reports, not the status
+        // webhooks, create the hosted record and release the reservation.
         const chainSource: AutomationChainSource | undefined =
           triggerSource === 'automation' &&
           tagMetadata?.sourceAutomationId &&
@@ -6510,6 +7977,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
                 executionLocation,
                 triggerSource,
                 ...(chainSource ? { chainSource } : {}),
+                ...(tagMetadata?.reservationId
+                  ? { reservationId: tagMetadata.reservationId }
+                  : {}),
               }
             : automationTagType === 'create'
               ? { kind: 'create', executionLocation }
@@ -6519,7 +7989,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
           (automationTagType === 'create' ? tagAutomationId : undefined);
         await this.setupAutomationOutcomeTracking({
           client,
-          sessionId: automationSessionId,
+          sessionId: sessionUuid,
           info: {
             automationId: tagAutomationId,
             automationPath,
@@ -6537,8 +8007,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
         });
       }
 
+      // Only now that the worker has accepted the initialize. Every load of
+      // the session waits for this initialize, so none reads them earlier.
+      this.droidRegistry.recordInSessionLifetime(
+        lifetime,
+        typedParams,
+        runtimeSettings
+      );
       if (worktreeInfo) {
-        return {
+        return pushedModels.applyTo({
           ...result,
           worktree: {
             branch: worktreeInfo.branch,
@@ -6552,25 +8029,45 @@ export class DroidRequestHandler extends BaseRequestHandler {
             repoRoot: resolveRepoRoot(effectiveCwd) ?? worktreeInfo.repoRoot,
             isNewlyCreated: worktreeInfo.isNewlyCreated,
           },
-        };
+        });
       }
-      return result;
+      return pushedModels.applyTo(result);
     } catch (error) {
       // Reject pending prompts before cleanup drops them.
-      if (sessionId) {
+      if (cleanup) {
         this.rejectPendingInteractiveRequestsForSessions(
-          [sessionId],
+          [sessionUuid],
           new MetaError('Session initialization failed', {
-            sessionId,
+            sessionId: sessionUuid,
           }),
           PendingDaemonRequestRejectReason.InitializationFailed
         );
       }
 
-      // Clean up event handlers if they were set up
+      // Clean up event handlers if they were set up. A worker whose prompts
+      // are not answered yet has only its notification listener, which must
+      // not hear it exit: nothing of it was shown, and another worker may
+      // host the id.
       if (cleanup) {
         cleanup({ resumesPendingTools: false });
+      } else {
+        stopForwarding?.();
       }
+
+      // Clean up client/transport on failure to prevent leaked child process.
+      // The worker registered for the session, which is this start's own once
+      // it registered and otherwise one that hosted the session before it, is
+      // unregistered through the registry: its close frees the pool slot and
+      // leaves no worker behind, whether or not it succeeds. A worker that
+      // never registered is closed by the start's end.
+      // This comes before the checkout is discarded: the worker holds its
+      // working directory, as the start and the worktree setup still do, and
+      // any of those holds would refuse the discard.
+      if (cleanup && this.droidRegistry.hasDroidClient(sessionUuid)) {
+        await this.droidRegistry.unregisterDroidClient(sessionUuid);
+      }
+      await endStartup?.();
+      worktree.reservation?.release();
 
       // If worktree was created but session init failed afterwards, clean it up.
       if (worktreeInfo) {
@@ -6580,28 +8077,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
           'session init failure',
           worktree.setupProfile
         );
-      }
-
-      // Clean up client/transport on failure to prevent leaked child process.
-      // Once registered, unregister through the registry so Task-subagent
-      // capacity and all other per-session state are released together.
-      if (sessionId && this.droidRegistry.hasDroidClient(sessionId)) {
-        await this.droidRegistry.unregisterDroidClient(sessionId);
-      } else {
-        await client?.close().catch((closeError) => {
-          logException(
-            closeError,
-            '[Daemon] Failed to close client after initialization error'
-          );
-        });
+        if (importedCode && worktreeInfo.isNewlyCreated) {
+          await DroidRequestHandler.deleteSessionCodeBranch(worktreeInfo);
+        }
       }
       throw error;
     } finally {
-      // The worktree is either registered to a session or gone by now, so the
-      // creation hold that kept cleanup passes off it can be released.
-      releaseStartup?.();
+      // The worker holds the checkout itself by now, or the checkout is gone,
+      // so the launch's own holds on it can be released.
+      await endStartup?.();
+      pushedModels?.stop();
       worktree.reservation?.release();
-      taskSubagentSlotTransfer?.releaseIfPending();
     }
   }
 
@@ -6641,6 +8127,96 @@ export class DroidRequestHandler extends BaseRequestHandler {
         typedParams.worktreeLifecycle
       )),
     };
+  }
+
+  /**
+   * Cut a new session's worktree from the clone another session's code was
+   * prepared in, at that code's HEAD, and check its working tree out in it
+   * before the session starts. The worktree keeps the source branch's name
+   * with a `-shared` suffix; a detached HEAD gets a generated branch. Worktree
+   * setup checks the code out, and discards the checkout and its branch when
+   * that fails.
+   */
+  private async createSessionCodeWorktree(
+    context: IAuthedDaemonConnection,
+    code: ImportedSessionCode,
+    {
+      sessionId,
+      autoDeleteLimit,
+    }: { sessionId: string; autoDeleteLimit: number }
+  ): Promise<SessionWorktree> {
+    const { manifest } = code;
+    const repoRoot = await findSessionCodeClone(manifest, sessionId);
+    const creationSlot = await this.worktrees.acquireCreationSlot({
+      sessionId,
+      cwd: repoRoot,
+    });
+    let sharedBranch: { name: string; release: () => void } | undefined;
+    try {
+      // Fetching and writing the code's commits count against the clone's
+      // creation limit like the rest of a checkout's git work.
+      await prepareSessionCode(code, sessionId, {
+        repoRoot,
+        buildFetchEnv: (cwd) => GitProcess.buildNonInteractiveGitEnv(cwd),
+      });
+      // Held until the branch exists, so a concurrent copy of the same branch
+      // numbers past it instead of failing to create it.
+      sharedBranch = manifest.branch
+        ? await reserveSharedBranchName(repoRoot, manifest.branch)
+        : undefined;
+      const prepared = await this.worktrees.prepareWorktreeForSession(
+        {
+          sessionId,
+          cwd: repoRoot,
+          worktreeName:
+            WorktreeLifecycleManager.worktreeNameForSession(sessionId),
+          autoDeleteLimit,
+          lifecycle: WorktreeLifecycle.Ephemeral,
+          // The start ref decides the checkout; the base only has to be a
+          // valid branch name, which a detached HEAD's sha also is.
+          baseBranch: manifest.branch ?? manifest.headSha,
+          branchMode: WorktreeBranchMode.Copy,
+          newBranch: sharedBranch?.name,
+          newBranchStartRef: manifest.headSha,
+          workspaceSnapshot: manifest,
+          seedWorktreeIncludes: true,
+          creationSlot,
+        },
+        context
+      );
+      if (!prepared.worktreeInfo) {
+        throw new MetaError('Session code worktree was not created', {
+          sessionId,
+        });
+      }
+      return {
+        ...prepared,
+        cwd: path.join(prepared.worktreeInfo.path, manifest.relativeCwd),
+        lifecycle: WorktreeLifecycle.Ephemeral,
+        sourceCwd: repoRoot,
+      };
+    } finally {
+      sharedBranch?.release();
+      creationSlot.release();
+    }
+  }
+
+  /**
+   * Deletes the branch a session code worktree was cut on, after its checkout
+   * was discarded. The launch created the branch, so a retry would otherwise
+   * find its name taken and number the next one.
+   */
+  private static async deleteSessionCodeBranch(
+    worktreeInfo: WorktreeSessionInfo
+  ): Promise<void> {
+    await deleteWorktreeBranch(
+      worktreeInfo.repoRoot,
+      worktreeInfo.branch
+    ).catch((error: unknown) =>
+      logWarn('[Daemon] Failed to delete a discarded session code branch', {
+        errorName: getErrorName(error),
+      })
+    );
   }
 
   /**
@@ -6980,96 +8556,141 @@ export class DroidRequestHandler extends BaseRequestHandler {
   private async handleLoadSession(
     context: IAuthedDaemonConnection,
     typedParams: Omit<DaemonLoadSessionRequest['params'], 'token'>,
-    recovery?: {
-      failedClient?: DroidClient;
-      state: ReturnType<DroidRegistry['getSessionState']>;
-    }
+    options?: LoadSessionOptions
   ): Promise<DaemonLoadSessionResult> {
+    // The session's worker is in use until this load's reply is built.
+    const answered = this.droidRegistry.beginLoadAnswer(typedParams.sessionId);
+    try {
+      const result = await this.withContentsCloudSync(
+        typedParams.sessionId,
+        await this.withLocalSharedFolderPath(
+          context,
+          typedParams.sessionId,
+          await this.loadSessionForConnection(context, typedParams, options)
+        )
+      );
+      // Admission ran before the load and its response decoration yielded, so
+      // a member's side chat may have been promoted out of its scope meanwhile.
+      if (
+        !isSessionVisibleToConnection(
+          context.user,
+          typedParams.sessionId,
+          this.getSessionTags(typedParams.sessionId)
+        )
+      ) {
+        throw new SessionNotFoundError(typedParams.sessionId);
+      }
+      // A viewer answers none of the session's prompts, so its load carries
+      // none. Read here, not at admission: a re-verify changes a member's role
+      // in place while the load is in flight.
+      const sharedSession = getSharedSessionScope(context.user);
+      if (sharedSession && isSharedSessionViewer(sharedSession)) {
+        const {
+          pendingPermissions: _pendingPermissions,
+          pendingAskUserRequests: _pendingAskUserRequests,
+          pendingPickOptionsRequests: _pendingPickOptionsRequests,
+          ...readable
+        } = result;
+        return readable;
+      }
+      return result;
+    } finally {
+      answered();
+    }
+  }
+
+  /**
+   * Tells the client whether the session's contents leave this machine
+   * through the session cloud sync, decided as the attention producer
+   * decides it, so the client quotes a message in an Inbox notification
+   * only where the transcript sync would carry the same text. An airgapped
+   * daemon syncs nothing. When the answer cannot be read, the field is
+   * left out, which clients treat as not synced.
+   */
+  private async withContentsCloudSync<
+    T extends { settings: DaemonLoadSessionResult['settings'] },
+  >(sessionId: string, result: T): Promise<T> {
+    let contentsCloudSync = false;
+    if (!this.runtimeAuthConfig.airgapEnabled) {
+      try {
+        contentsCloudSync =
+          (await DroidRequestHandler.resolveSessionContentsCloudSyncIneligibility(
+            sessionId,
+            this.droidRegistry.getSessionState(sessionId)
+          )) === undefined;
+      } catch (error) {
+        logWarn('[Daemon] Failed to resolve whether a session syncs', {
+          sessionId,
+          cause: safeErrorCause(error),
+        });
+        return result;
+      }
+    }
+    return { ...result, settings: { ...result.settings, contentsCloudSync } };
+  }
+
+  /**
+   * Names an orchestrator's local shared folder in its load result, so a
+   * client knows the folder is on this machine and reads it through here.
+   * Members of a shared session cannot use the folder, so they are not told.
+   */
+  private async withLocalSharedFolderPath(
+    context: IAuthedDaemonConnection,
+    sessionId: string,
+    result: DaemonLoadSessionResult
+  ): Promise<DaemonLoadSessionResult> {
+    if (getSharedSessionScope(context.user)) return result;
+    const sharedFolderPath = await this.getLocalSharedFolderPath(
+      sessionId
+    ).catch((error: unknown) => {
+      logWarn('[Daemon] Failed to resolve a workstream shared folder', {
+        sessionId,
+        cause: safeErrorCause(error),
+      });
+      return undefined;
+    });
+    return sharedFolderPath
+      ? { ...result, settings: { ...result.settings, sharedFolderPath } }
+      : result;
+  }
+
+  private async loadSessionForConnection(
+    context: IAuthedDaemonConnection,
+    typedParams: Omit<DaemonLoadSessionRequest['params'], 'token'>,
+    options?: LoadSessionOptions
+  ): Promise<DaemonLoadSessionResult> {
+    const recovery = options?.recovery;
+    const onWorkerDisposition = options?.onWorkerDisposition;
     const sessionId = typedParams.sessionId;
-    const sessionOriginHint =
-      typedParams.sessionOriginHint ??
-      this.deriveSessionOriginFromContextSurface(context);
+    // A viewer's load names no client either: a viewer does not answer the
+    // session's prompts, so neither its surface nor its capabilities are
+    // told to the worker.
+    const sharedSession = getSharedSessionScope(context.user);
+    const isViewer =
+      sharedSession !== undefined && isSharedSessionViewer(sharedSession);
+    const namedOrigin = this.namedSessionOrigin(
+      context,
+      typedParams.sessionOriginHint
+    );
+    // What this load's own connection declares. A viewer, or a load the daemon
+    // makes for another request (a message that found no worker, a delivery),
+    // declares nothing: the worker is told what the session's connected
+    // clients declared, never that caller in their place.
+    const declared = isViewer ? undefined : typedParams.clientCapabilities;
+    const sessionClientNow = () =>
+      this.sessionClientToldToWorker(sessionId, context, namedOrigin, declared);
 
     logInfo('[Daemon] Droid LoadSession method called', { sessionId });
 
-    // Don't load archived (soft-deleted) sessions
-    if (DroidRequestHandler.isSessionArchived(sessionId)) {
-      throw new SessionNotFoundError(sessionId);
-    }
-
-    // If another load is in progress for this session, wait for it to complete
-    // then proceed to register our websocket (or retry if it failed)
-    for (
-      let pendingLoad = this.pendingLoadOperations.get(sessionId);
-      pendingLoad;
-      pendingLoad = this.pendingLoadOperations.get(sessionId)
-    ) {
-      logInfo('[Daemon] Waiting for pending load operation', { sessionId });
-      try {
-        const result = await pendingLoad;
-        const state = this.droidRegistry.getSessionState(sessionId);
-        const client = this.droidRegistry.getDroidClient(sessionId);
-        const migratedTaskSubagentTags = client
-          ? await this.ensureConnectedTaskSubagentClassification({
-              client,
-              sessionId,
-              tags: state?.tags,
-              disabledToolIds: result.settings.disabledToolIds,
-              taskSubagentProcess: typedParams.taskSubagentProcess,
-            })
-          : undefined;
-        const effectiveResult = migratedTaskSubagentTags
-          ? {
-              ...result,
-              settings: {
-                ...result.settings,
-                ...migratedTaskSubagentTags,
-              },
-            }
-          : result;
-        if (state && typedParams.disableInactivityTimeout !== undefined) {
-          state.disableInactivityTimeout = typedParams.disableInactivityTimeout;
-        }
-        const capabilityChanged = structuredOutputFormatChanged(
-          typedParams,
-          state?.structuredOutputFormat ?? null
-        );
-        if (
-          !capabilityChanged &&
-          typedParams.agentTurnOutcomeTurnId === undefined &&
-          client?.isConnected &&
-          client !== recovery?.failedClient
-        ) {
-          // Pending load already created the requested capability set.
-          const added = await this.droidRegistry.addConnectionToSession(
-            sessionId,
-            context
-          );
-          if (!added) {
-            throw new MetaError(
-              'Failed to add websocket to session after pending load',
-              {
-                sessionId,
-              }
-            );
-          }
-          return this.withPendingElicitations(sessionId, effectiveResult);
-        }
-      } catch (error) {
-        // Pending load failed - proceed with our own attempt
-        logWarn(
-          '[Daemon] Pending load operation failed, proceeding with new attempt',
-          {
-            sessionId,
-            cause: error,
-          }
-        );
-      }
-    }
-
-    // Create a promise for this load operation
-    // Claim the load before teardown or startup can yield to another request.
-    const loadOperationPromise = Promise.resolve().then(async () => {
+    // What the worker this load names a file to, or starts, runs that file
+    // as, for the record of the load.
+    let openedUnder: RuntimeSettingsSpawnConfig | undefined;
+    const serve = async (
+      lifetime: SessionLifetime
+    ): Promise<DaemonLoadSessionResult> => {
+      await OtelTracing.traceDaemonRpcPhase(DaemonRpcPhase.HostLock, () =>
+        this.droidRegistry.acquireSessionHostLock(sessionId)
+      );
       const preservedState =
         this.droidRegistry.getSessionState(sessionId) ?? recovery?.state;
       const preservedInactivityTimeoutMs = preservedState?.inactivityTimeoutMs;
@@ -7080,20 +8701,120 @@ export class DroidRequestHandler extends BaseRequestHandler {
       const mcpOAuthCallbackUri = getSharedSessionScope(context.user)
         ? preservedState?.mcpOAuthCallbackUri
         : typedParams.mcpOAuthCallbackUri;
+      const namedPath =
+        typedParams.runtimeSettingsPath === undefined
+          ? undefined
+          : DroidRequestHandler.runtimeSettingsPathIn(
+              preservedState?.cwd ??
+                (await this.resolveSessionCwdWithoutLoading(sessionId)),
+              typedParams.runtimeSettingsPath
+            );
+      // Admitted now and refused only once the access checks below pass, so
+      // a caller without access learns nothing of the file.
+      let refusal: unknown;
+      const namedRuntimeSettings =
+        namedPath === undefined
+          ? undefined
+          : await DroidRequestHandler.admitRuntimeSettingsFile(namedPath).then(
+              (file) => ({ file, named: namedPath }),
+              (error: unknown) => {
+                refusal = error;
+                return undefined;
+              }
+            );
       const runtimeSettings = await this.resolveRuntimeSettingsForLoad({
         context,
         sessionId,
-        requestedPath: typedParams.runtimeSettingsPath,
+        // A load that names no file starts its worker under the lifetime's.
+        selected: DroidRequestHandler.selectedRuntimeSettings(
+          lifetime,
+          namedRuntimeSettings
+        ),
         preservedState,
       });
-      // Try to get an existing client for this session
+      // This caller's admission may predate the transcript that names the
+      // session's organization. Checked, with archive state, before the
+      // worker is looked up, so neither a worker that exits meanwhile nor an
+      // archive that lands meanwhile is attached to.
+      // A worker asked to unload refuses every request once it agrees: its
+      // answer is waited for, and the checks made again, until no ask is out.
+      for (;;) {
+        await this.assertSessionAccessibleForOrganization(context, sessionId);
+        this.sessionLoads.assertDispatchable(sessionId, options?.within);
+        DroidRequestHandler.assertSessionNotArchived(sessionId);
+        const asked = this.droidRegistry.getSessionState(sessionId)?.unloadAsk;
+        if (!asked) break;
+        await asked;
+      }
+      if (refusal !== undefined) throw refusal;
       let client = this.droidRegistry.getDroidClient(sessionId);
+      const clientRuns =
+        client?.isConnected === true && client !== recovery?.failedClient;
+      // Keep the running worker's authority only when this load names the same
+      // file that worker runs under.
+      if (clientRuns && namedRuntimeSettings !== undefined) {
+        const running = this.droidRegistry.getSessionState(sessionId);
+        openedUnder =
+          running?.runtimeSettingsPath === namedRuntimeSettings.file
+            ? {
+                path: namedRuntimeSettings.file,
+                source: running.runtimeSettingsSource,
+                sha256: running.runtimeSettingsSha256,
+              }
+            : { path: namedRuntimeSettings.file };
+      }
+      // Whichever worker serves this load, including one the daemon starts
+      // for a turn after the last one exited, runs under the session's
+      // current restrictions; skipPermissionsUnsafe is not one of them.
+      const restrictions = this.droidRegistry.restrictionsWith(
+        lifetime,
+        typedParams
+      );
+      // The one request every branch below sends the worker, so an option
+      // reaches a running session and a cold one alike.
+      const workerLoad = (
+        structuredOutputFormat: OutputFormat | null,
+        told: ToldSessionClient
+      ): LoadSessionParams => ({
+        sessionId,
+        agentTurnOutcomeTurnId: typedParams.agentTurnOutcomeTurnId,
+        mcpServers: typedParams.mcpServers,
+        loadAllMessages: typedParams.loadAllMessages,
+        messageLimit: typedParams.messageLimit,
+        display: typedParams.display,
+        maxBytes: typedParams.maxBytes,
+        mcpOAuthCallbackUri,
+        ...told.client,
+        ...restrictions,
+        // This request's own, and none when it names none: the worker saves
+        // a list it is named and otherwise runs under the one it saved.
+        disabledToolIds: typedParams.disabledToolIds,
+        sessionSource: typedParams.sessionSource,
+        sessionLocation: typedParams.sessionLocation,
+        ...structuredOutputFormatRpcFields(structuredOutputFormat),
+      });
 
       const currentState = this.droidRegistry.getSessionState(sessionId);
       const capabilityChanged = structuredOutputFormatChanged(
         typedParams,
         currentState?.structuredOutputFormat ?? null
       );
+      // A viewer reads a session someone else runs: its load neither starts
+      // a worker nor replaces one. The role is read here, where the worker
+      // is, because a re-verify changes it in place while the load waits.
+      const memberScope = getSharedSessionScope(context.user);
+      if (
+        memberScope &&
+        isSharedSessionViewer(memberScope) &&
+        (client?.isConnected !== true ||
+          client === recovery?.failedClient ||
+          capabilityChanged)
+      ) {
+        throw new SharedSessionViewerRefusalError(
+          SharedSessionViewerRefusal.SessionNotRunning,
+          sessionId
+        );
+      }
       if (client && capabilityChanged) {
         if (currentState?.workingState !== DroidWorkingState.Idle) {
           throw new MetaError(
@@ -7101,12 +8822,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
             { sessionId, state: currentState?.workingState }
           );
         }
-        await this.droidRegistry.unregisterDroidClient(sessionId);
+        await OtelTracing.traceDaemonRpcPhase(
+          DaemonRpcPhase.DroidUnregister,
+          () => this.droidRegistry.unregisterDroidClient(sessionId)
+        );
         client = undefined;
       }
 
       if (client) {
-        if (!client.isConnected || client === recovery?.failedClient) {
+        if (!clientRuns) {
           // There is a client persisted, but it is disconnected.
           // For remote sessions: this could happen due to race conditions
           // in the daemon restarting and the child droid processes getting killed,
@@ -7117,7 +8841,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
               sessionId,
             }
           );
-          await this.droidRegistry.unregisterDroidClient(sessionId);
+          await OtelTracing.traceDaemonRpcPhase(
+            DaemonRpcPhase.DroidUnregister,
+            () => this.droidRegistry.unregisterDroidClient(sessionId)
+          );
           client = undefined;
         } else {
           logInfo('[Daemon] Reusing existing DroidClient for session', {
@@ -7136,29 +8863,30 @@ export class DroidRequestHandler extends BaseRequestHandler {
         if (state && typedParams.disableInactivityTimeout !== undefined) {
           state.disableInactivityTimeout = typedParams.disableInactivityTimeout;
         }
-        const added = await this.droidRegistry.addConnectionToSession(
-          sessionId,
-          context
+        onWorkerDisposition?.(DaemonLoadSessionWorker.Reused);
+        const told = sessionClientNow();
+        const response = await this.forwardLoad(
+          client,
+          workerLoad(structuredOutputFormat, told),
+          () => this.saveSessionClient(sessionId, told),
+          () => {
+            // Decided here, after the load's last yield. A retried
+            // initialize whose lifetime ended while it waited sends
+            // nothing, and neither does a load whose worker is no longer
+            // the session's.
+            this.sessionLoads.assertDispatchable(sessionId, options?.within);
+            if (this.droidRegistry.getDroidClient(sessionId) !== client) {
+              throw new MetaError('Failed to add websocket to session', {
+                sessionId,
+              });
+            }
+            return this.droidRegistry.addConnectionToSession(
+              sessionId,
+              context,
+              declared
+            );
+          }
         );
-
-        if (!added) {
-          throw new MetaError('Failed to add websocket to session', {
-            sessionId,
-          });
-        }
-
-        const response = await client.loadSession({
-          sessionId,
-          agentTurnOutcomeTurnId: typedParams.agentTurnOutcomeTurnId,
-          mcpServers: typedParams.mcpServers,
-          loadAllMessages: typedParams.loadAllMessages,
-          messageLimit: typedParams.messageLimit,
-          mcpOAuthCallbackUri,
-          sessionOriginHint,
-          sessionSource: typedParams.sessionSource,
-          sessionLocation: typedParams.sessionLocation,
-          ...structuredOutputFormatRpcFields(structuredOutputFormat),
-        });
 
         if (response.error) {
           throw new MetaError('Failed to load session state', {
@@ -7170,30 +8898,22 @@ export class DroidRequestHandler extends BaseRequestHandler {
         this.recordMcpOAuthCallbackUri(sessionId, mcpOAuthCallbackUri);
 
         // CLI now handles PDF content population - pass through unchanged
-        const parsed = LoadSessionResultSchema.parse(response.result);
         this.droidRegistry.noteSessionBackgroundWork(
           sessionId,
-          parsed.backgroundWork
+          response.result.backgroundWork
         );
-        const migratedTaskSettings =
-          await this.ensureConnectedTaskSubagentClassification({
-            client,
-            sessionId,
-            tags: parsed.settings.tags,
-            disabledToolIds: parsed.settings.disabledToolIds,
-            taskSubagentProcess: typedParams.taskSubagentProcess,
-          });
+        // The registry, which a move updates once the droid confirms it, is
+        // where this droid is now. The droid's answer can name the folder a
+        // move left while this load was in flight.
+        const cwd =
+          this.droidRegistry.getSessionState(sessionId)?.cwd ??
+          response.result.cwd;
         const loadResult = DroidRequestHandler.ensureCwdOnLoadResult(
           sessionId,
-          migratedTaskSettings
-            ? {
-                ...parsed,
-                settings: { ...parsed.settings, ...migratedTaskSettings },
-              }
-            : parsed,
+          { ...response.result, cwd },
           this.droidRegistry
         );
-        const sessionUpdatedAt = state?.updatedAt ?? parsed.updatedAt;
+        const sessionUpdatedAt = state?.updatedAt ?? response.result.updatedAt;
         return sessionUpdatedAt === undefined
           ? loadResult
           : { ...loadResult, updatedAt: sessionUpdatedAt };
@@ -7215,14 +8935,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
       if (sessionCwd !== undefined) {
         await assertSessionCwdUsable(sessionCwd);
       }
-      return await this.createDroidClientForLoadSession({
-        sessionId,
-        agentTurnOutcomeTurnId: typedParams.agentTurnOutcomeTurnId,
-        mcpServers: typedParams.mcpServers,
-        loadAllMessages: typedParams.loadAllMessages,
-        messageLimit: typedParams.messageLimit,
-        mcpOAuthCallbackUri,
-        sessionOriginHint,
+      const told = sessionClientNow();
+      const started = await this.createDroidClientForLoadSession({
+        load: workerLoad(
+          resolveStructuredOutputFormat(
+            typedParams,
+            currentStructuredOutputFormat
+          ),
+          told
+        ),
+        told,
+        declared,
         skipPermissionsUnsafe: typedParams.skipPermissionsUnsafe,
         inactivityTimeoutMs:
           this.droidRegistry.getSessionState(sessionId)?.inactivityTimeoutMs ??
@@ -7235,31 +8958,89 @@ export class DroidRequestHandler extends BaseRequestHandler {
         runtimeSettingsPath: runtimeSettings.path,
         runtimeSettingsSource: runtimeSettings.source,
         runtimeSettingsSha256: runtimeSettings.sha256,
-        structuredOutputFormat: resolveStructuredOutputFormat(
-          typedParams,
-          currentStructuredOutputFormat
-        ),
         context,
         cwd: sessionCwd,
-        sessionSource: typedParams.sessionSource,
-        sessionLocation: typedParams.sessionLocation,
-        taskSubagentProcess: typedParams.taskSubagentProcess,
+        onWorkerDisposition,
       });
+      openedUnder = started.runtimeSettings;
+      return started.result;
+    };
+    // Recorded once a worker has accepted the load, inside the claimed load,
+    // so ahead of every request that waited for it, a close included.
+    const run = async (
+      lifetime: SessionLifetime
+    ): Promise<DaemonLoadSessionResult> => {
+      const result = await serve(lifetime);
+      this.droidRegistry.recordInSessionLifetime(
+        lifetime,
+        typedParams,
+        openedUnder
+      );
+      return result;
+    };
+
+    return await this.sessionLoads.load(sessionId, {
+      run,
+      joiningInitialize: options?.joiningInitialize,
+      within: options?.within,
+      afterWait: () =>
+        // Admission may have found no transcript and treated the session as
+        // unscoped; the load or initialize we waited on may since have
+        // written one owned by an organization this caller cannot see.
+        this.assertSessionAccessibleForOrganization(context, sessionId),
+      claimed: async (operation) => {
+        try {
+          const result = await operation;
+          this.cronRuntime.sync();
+          return this.withPendingElicitations(sessionId, result);
+        } finally {
+          // A load that replaced the session's worker and registered none.
+          this.sessionGoals.endIfUnhosted(sessionId);
+          await this.droidRegistry.releaseUnusedSessionHostLock(sessionId);
+        }
+      },
     });
+  }
 
-    // Track this load operation
-    this.pendingLoadOperations.set(sessionId, loadOperationPromise);
-
-    try {
-      const result = await loadOperationPromise;
-      this.cronRuntime.sync();
-      return this.withPendingElicitations(sessionId, result);
-    } finally {
-      // Clean up pending load operation tracking
-      if (this.pendingLoadOperations.get(sessionId) === loadOperationPromise) {
-        this.pendingLoadOperations.delete(sessionId);
-      }
-    }
+  /**
+   * Sends the session's worker a load, in this order:
+   *
+   * 1. The worker is known to serve the caller, or admits it. A caller its
+   *    protocol floor refuses stops here.
+   * 2. In one step, with no yield inside it: `join`, for a worker already
+   *    running, throws to stop here too, or lists the caller on that
+   *    worker; the load is sent; `recordSessionClient` starts. All three
+   *    are heard from this step, so none fails unheard.
+   * 3. Once all three have settled, a failure among them is thrown, or the
+   *    worker's answer returned.
+   *
+   * A load that stops in 1 or 2 has listed no caller, sent nothing and
+   * recorded no client state. For a running worker, `recordSessionClient`
+   * runs as soon as the load is sent and stays pending until it settles,
+   * because the running worker took the load's client state as it received
+   * it, whether it answers, errors or rejects. For a new worker,
+   * `recordSessionClient` is a no-op here and the client state is saved
+   * only once the worker succeeds and registers (a failed new worker is
+   * discarded).
+   */
+  private async forwardLoad(
+    client: DroidClient,
+    load: LoadSessionParams,
+    recordSessionClient: () => Promise<void>,
+    join?: () => Promise<unknown>
+  ) {
+    const caller = getRequestStore()?.requestAttribution;
+    if (!client.assertServesIfKnown(caller)) await client.admit(caller);
+    const listed = join?.();
+    const answer = OtelTracing.traceDaemonRpcPhase(
+      DaemonRpcPhase.DroidLoad,
+      () => client.loadSession(load)
+    );
+    const saved = recordSessionClient();
+    await Promise.allSettled([listed, answer, saved]);
+    await listed;
+    await saved;
+    return await answer;
   }
 
   private withPendingElicitations(
@@ -7324,32 +9105,32 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * Creates a new DroidClient for an existing session and registers it.
-   * Only the session's claimed load operation may call this.
+   * Creates a new DroidClient for an existing session and registers it, and
+   * returns the load's result with the runtime settings the worker runs
+   * under. Only the session's claimed load operation may call this.
    */
   private async createDroidClientForLoadSession({
-    sessionId,
-    agentTurnOutcomeTurnId,
-    mcpServers,
-    loadAllMessages,
-    messageLimit,
-    mcpOAuthCallbackUri,
-    sessionOriginHint,
+    load,
+    told,
+    declared,
     skipPermissionsUnsafe,
     inactivityTimeoutMs,
     disableInactivityTimeout,
     runtimeSettingsPath,
     runtimeSettingsSource,
     runtimeSettingsSha256,
-    structuredOutputFormat,
     context,
-    _meta,
     cwd,
-    sessionSource,
-    sessionLocation,
-    taskSubagentProcess,
-  }: CreateDroidClientForLoadSessionParams): Promise<DaemonLoadSessionResult> {
-    await this.droidRegistry.waitForTaskSubagentClose(sessionId);
+    onWorkerDisposition,
+  }: CreateDroidClientForLoadSessionParams): Promise<{
+    result: DaemonLoadSessionResult;
+    runtimeSettings: RuntimeSettingsSpawnConfig;
+  }> {
+    const { sessionId, mcpOAuthCallbackUri } = load;
+    const structuredOutputFormat = load.structuredOutputFormat ?? null;
+    await OtelTracing.traceDaemonRpcPhase(DaemonRpcPhase.DroidClose, () =>
+      this.droidRegistry.waitForDroidClientClose(sessionId)
+    );
 
     // A settings path exists only when the transcript does, so this also
     // fails fast for non-existent sessions before creating a client.
@@ -7359,33 +9140,79 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
     const persistedSettings =
       DroidRequestHandler.readSessionSettings(settingsPath);
+    // A read-only session keeps Execute at Low autonomy, which skip would
+    // bypass, so its saved tag wins over whatever the resuming caller sent.
+    const launchSkipPermissionsUnsafe =
+      skipPermissionsUnsafe &&
+      !persistedSettings?.tags?.some(
+        (tag) => tag.name === SESSION_TAG_READ_ONLY
+      );
     const boundRuntimeSettings = await this.bindRuntimeSettingsContent({
       path: runtimeSettingsPath,
       source: runtimeSettingsSource,
       sha256: runtimeSettingsSha256,
     });
-    const transport = this.createAgentTransport(
-      await this.buildAgentLaunch({
-        cwd,
-        context,
-        sourceSessionId: sessionId,
-        runtimeSettings: boundRuntimeSettings,
-        skipPermissionsUnsafe,
-      })
-    );
-    const client = this.createDroidClient({ transport });
-    const releaseTaskSubagentSlot = this.reserveTaskSubagentSlotIfEligible(
-      persistedSettings?.tags,
-      taskSubagentProcess
-    );
-    const taskSubagentSlotTransfer = createTaskSubagentSlotTransfer(
-      releaseTaskSubagentSlot
-    );
+    let client: DroidClient | undefined;
+    let pushedModels:
+      | ReturnType<typeof DroidRequestHandler.trackPushedAvailableModels>
+      | undefined;
     let cleanup: SessionCleanup | undefined;
-    let releaseStartup: (() => void) | undefined;
+    let endStartup: (() => Promise<void>) | undefined;
+    const startingLineage = getSubagentCallingMetadata(persistedSettings?.tags);
 
     try {
-      releaseStartup = this.droidRegistry.trackStartingClient(client);
+      const transport = this.createAgentTransport(
+        await OtelTracing.traceDaemonRpcPhase(
+          DaemonRpcPhase.LaunchEnvironment,
+          () =>
+            this.buildAgentLaunch({
+              cwd,
+              context,
+              sourceSessionId: sessionId,
+              runtimeSettings: boundRuntimeSettings,
+              skipPermissionsUnsafe: launchSkipPermissionsUnsafe,
+              traceProcessConnect: true,
+            })
+        )
+      );
+      // A const for the phases below: a closure does not see `client` narrowed.
+      const created = this.createDroidClient({ transport });
+      client = created;
+      pushedModels = DroidRequestHandler.trackPushedAvailableModels(client);
+      endStartup = await OtelTracing.traceDaemonRpcPhase(
+        DaemonRpcPhase.StartAdmission,
+        () =>
+          this.admitAgentStart(
+            cwd,
+            created,
+            hasTaskSubagentSessionTag(persistedSettings?.tags)
+              ? SessionStartKind.TaskSubagent
+              : SessionStartKind.Other,
+            {
+              sessionId,
+              tags: persistedSettings?.tags,
+              callingSessionId: startingLineage.callingSessionId,
+              callingToolUseId: startingLineage.callingToolUseId,
+            },
+            // The checks this load passed, made again if it waits for a slot.
+            async () => {
+              await this.assertSessionAccessibleForOrganization(
+                context,
+                sessionId
+              );
+              if (!DroidRequestHandler.getSessionSettingsPath(sessionId)) {
+                throw new SessionNotFoundError(sessionId);
+              }
+              DroidRequestHandler.assertSessionNotArchived(sessionId);
+            }
+          )
+      );
+      // The worker publishes state while it loads (a queued pending-tool
+      // replay, and that replay's prompts), before the load returns.
+      cleanup = DroidRequestHandler.combineCleanups(
+        this.setupEventForwarding(client, sessionId)
+      );
+      onWorkerDisposition?.(DaemonLoadSessionWorker.Started);
       await this.connectDroidTransport({
         transport,
         context,
@@ -7393,130 +9220,25 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
 
       // Load existing session to verify it exists
-      let response = await client.loadSession({
-        sessionId,
-        agentTurnOutcomeTurnId,
-        mcpServers,
-        loadAllMessages,
-        messageLimit,
-        mcpOAuthCallbackUri,
-        sessionOriginHint,
-        sessionSource,
-        sessionLocation,
-        ...structuredOutputFormatRpcFields(structuredOutputFormat),
-      });
+      const response = await this.forwardLoad(client, load, () =>
+        Promise.resolve()
+      );
 
-      // If we get a model compatibility error, try clearing spec mode and retrying
       if (response.error) {
-        const isModelCompatibilityError =
-          response.error.message?.includes('Model compatibility error') ||
-          response.error.message?.includes('cannot be paired with');
-
-        if (isModelCompatibilityError) {
-          logInfo(
-            '[Daemon] Model compatibility error on load, clearing spec mode and retrying',
-            {
-              sessionId,
-              code: response.error.code,
-              errorMessage: response.error.message,
-            }
-          );
-
-          // Clear spec mode by sending null
-          const clearSpecResponse = await client.updateSessionSettings({
-            specModeModelId: null,
-          });
-
-          if (clearSpecResponse.error) {
-            logWarn('[Daemon] Failed to clear spec mode during recovery', {
-              sessionId,
-              code: clearSpecResponse.error.code,
-              errorMessage: clearSpecResponse.error.message,
-            });
-            // Continue with original error
-            throw new MetaError('Failed to load session', {
-              code: response.error.code,
-              message: response.error.message,
-              data: response.error.data,
-            });
-          }
-
-          // Retry loading with spec mode cleared
-          logInfo('[Daemon] Retrying load after clearing spec mode', {
-            sessionId,
-          });
-          response = await client.loadSession({
-            sessionId,
-            agentTurnOutcomeTurnId,
-            mcpServers,
-            loadAllMessages,
-            messageLimit,
-            mcpOAuthCallbackUri,
-            sessionOriginHint,
-            sessionSource,
-            sessionLocation,
-            ...structuredOutputFormatRpcFields(structuredOutputFormat),
-          });
-        }
-
-        // If still error after retry (or not a compatibility error), throw
-        if (response.error) {
-          throw new MetaError('Failed to load session', {
-            code: response.error.code,
-            message: response.error.message,
-            data: response.error.data,
-          });
-        }
+        throw new MetaError('Failed to load session', {
+          code: response.error.code,
+          message: response.error.message,
+          data: response.error.data,
+        });
       }
 
-      const parsed = LoadSessionResultSchema.parse(response.result);
-      const loadedUpdatedAt = parsed.updatedAt;
-      let result = DroidRequestHandler.ensureCwdOnLoadResult(
+      const loadedUpdatedAt = response.result.updatedAt;
+      const result = DroidRequestHandler.ensureCwdOnLoadResult(
         sessionId,
-        parsed,
+        response.result,
         this.droidRegistry
       );
-      const taskSubagentTags = DroidRequestHandler.ensureTaskSubagentProcessTag(
-        result.settings.tags,
-        taskSubagentProcess
-      );
-      const taskDisabledToolIds = taskSubagentProcess
-        ? Array.from(
-            new Set([...(result.settings.disabledToolIds ?? []), 'task-cli'])
-          )
-        : result.settings.disabledToolIds;
-      if (
-        taskSubagentTags !== result.settings.tags ||
-        taskDisabledToolIds !== result.settings.disabledToolIds
-      ) {
-        const tagUpdate = await client.updateSessionSettings({
-          tags: taskSubagentTags,
-          disabledToolIds: taskDisabledToolIds,
-        });
-        if (tagUpdate.error) {
-          throw new MetaError(
-            'Failed to persist Task process classification during load',
-            {
-              sessionId,
-              code: tagUpdate.error.code,
-              message: tagUpdate.error.message,
-            }
-          );
-        }
-        result = {
-          ...result,
-          settings: {
-            ...result.settings,
-            tags: taskSubagentTags,
-            disabledToolIds: taskDisabledToolIds,
-          },
-        };
-      }
 
-      // Set up event forwarding (broadcasts to all websockets)
-      cleanup = DroidRequestHandler.combineCleanups(
-        this.setupEventForwarding(client, sessionId)
-      );
       // Resumed worktree sessions have to re-register their worktree, or the
       // registry reports them as worktree-less and the auto-delete pass treats
       // a running session's checkout as unused. The load result carries no
@@ -7539,18 +9261,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
         hostId: result.hostId,
         decompSessionType: result.decompSessionType,
         tags: result.settings.tags,
-        taskSubagentSlotRelease: taskSubagentSlotTransfer.transfer,
         callingSessionId: result.callingSessionId,
         callingToolUseId: result.callingToolUseId,
         updatedAt: loadedUpdatedAt,
         inactivityTimeoutMs,
-        skipPermissionsUnsafe,
-        runtimeSettingsPath,
-        runtimeSettingsSource,
+        skipPermissionsUnsafe: launchSkipPermissionsUnsafe,
+        runtimeSettingsPath: boundRuntimeSettings.path,
+        runtimeSettingsSource: boundRuntimeSettings.source,
         runtimeSettingsSha256: boundRuntimeSettings.sha256,
         structuredOutputFormat,
         disableInactivityTimeout,
+        clientCapabilities: declared,
       });
+      await this.saveSessionClient(sessionId, told);
       this.droidRegistry.noteSessionBackgroundWork(
         sessionId,
         result.backgroundWork
@@ -7564,38 +9287,42 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
 
       // CLI now handles PDF content population - pass through unchanged
-      return loadedUpdatedAt === undefined
-        ? result
-        : { ...result, updatedAt: loadedUpdatedAt };
+      return {
+        result: pushedModels.applyTo(
+          loadedUpdatedAt === undefined
+            ? result
+            : { ...result, updatedAt: loadedUpdatedAt }
+        ),
+        runtimeSettings: boundRuntimeSettings,
+      };
     } catch (error) {
-      // Reject pending prompts before cleanup drops them.
-      this.rejectPendingInteractiveRequestsForSessions(
-        [sessionId],
-        new MetaError('Session load failed', {
-          sessionId,
-        }),
-        PendingDaemonRequestRejectReason.LoadFailed
-      );
-
-      // Clean up event handlers if they were set up
-      if (cleanup) {
-        cleanup({ resumesPendingTools: false });
+      // A worker that refused its caller was never sent the load and reran
+      // no tool call: the session's prompts still wait for the load that does.
+      const refused = error instanceof PeerProtocolTooOldError;
+      if (!refused) {
+        // Reject pending prompts before cleanup drops them.
+        this.rejectPendingInteractiveRequestsForSessions(
+          [sessionId],
+          new MetaError('Session load failed', {
+            sessionId,
+          }),
+          PendingDaemonRequestRejectReason.LoadFailed
+        );
       }
 
-      if (this.droidRegistry.getDroidClient(sessionId) === client) {
-        await this.droidRegistry.unregisterDroidClient(sessionId);
+      // A registered client's cleanup is the registry's to run.
+      if (client && this.droidRegistry.getDroidClient(sessionId) === client) {
+        await OtelTracing.traceDaemonRpcPhase(
+          DaemonRpcPhase.DroidUnregister,
+          () => this.droidRegistry.unregisterDroidClient(sessionId)
+        );
       } else {
-        await client.close().catch((closeError) => {
-          logException(
-            closeError,
-            '[Daemon] Failed to close client after load error'
-          );
-        });
+        cleanup?.({ resumesPendingTools: refused });
       }
       throw error;
     } finally {
-      releaseStartup?.();
-      taskSubagentSlotTransfer.releaseIfPending();
+      await endStartup?.();
+      pushedModels?.stop();
     }
   }
 
@@ -7658,15 +9385,21 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // timeout, and the client retries with the same request id. The claim
     // makes both requests one submission: the retry awaits the original
     // outcome instead of starting the agent on the same turn twice.
-    const { firstClaim, outcome } = this.droidRegistry.claimTurnSubmission(
-      request.params.sessionId,
-      request.id,
-      () => this.submitUserTurn(context, request)
-    );
+    const { firstClaim, outcome, link } =
+      this.droidRegistry.claimTurnSubmission(
+        request.params.sessionId,
+        request.id,
+        () => this.submitUserTurn(context, request)
+      );
     if (!firstClaim) {
       logInfo(
         '[Daemon] AddUserMessage: joining the in-flight submission for this request id',
         { sessionId: request.params.sessionId }
+      );
+      return await OtelTracing.traceDaemonRpcPhase(
+        DaemonRpcPhase.SubmissionWait,
+        () => outcome,
+        link
       );
     }
     return await outcome;
@@ -7676,20 +9409,32 @@ export class DroidRequestHandler extends BaseRequestHandler {
     context: IAuthedDaemonConnection,
     request: DaemonAddUserMessageRequest
   ): Promise<DaemonAddUserMessageResult> {
-    const { params: typedParams } = request;
+    // The daemon consumes or decides the fields named here. The rest is the
+    // message, which goes to the worker whole, so a field the schema gains
+    // reaches the worker without a change here.
+    const {
+      sessionId,
+      pullFromOrigin,
+      userMessageSource: requestedUserMessageSource,
+      author: requestedAuthor,
+      ...message
+    } = request.params;
     const truncatedText =
-      typedParams.text.length > 100
-        ? `${typedParams.text.slice(0, 100)}...`
-        : typedParams.text;
+      message.text.length > 100
+        ? `${message.text.slice(0, 100)}...`
+        : message.text;
     logInfo('[Daemon] Droid AddUserMessage method called', {
-      sessionId: typedParams.sessionId,
-      textPreview: truncatedText,
+      sessionId,
+      // Harness-written notices can carry member names; only log a preview of
+      // text a person typed.
+      ...(message.visibility !== MessageVisibility.LLMOnly && {
+        textPreview: truncatedText,
+      }),
     });
-    const sessionId = typedParams.sessionId;
-    // Debug logging for file attachments
-    if (typedParams.files && typedParams.files.length > 0) {
-      const fileInfo = typedParams.files.map((f) => ({
-        name: f.name,
+    // Debug logging for file attachments. Never a file's name: it is the
+    // user's content.
+    if (message.files && message.files.length > 0) {
+      const fileInfo = message.files.map((f) => ({
         type: f.type,
         mediaType: f.mediaType,
         hasData: Boolean(f.data),
@@ -7702,10 +9447,30 @@ export class DroidRequestHandler extends BaseRequestHandler {
       }));
       logInfo('[Daemon] Received files with AddUserMessage', {
         sessionId,
-        fileCount: typedParams.files.length,
+        fileCount: message.files.length,
         data: fileInfo,
       });
     }
+
+    // An initialize registers its worker and the settings a respawn inherits
+    // only once the worker has answered; read before then, they would
+    // respawn the session without them. The wait also outlasts admission,
+    // which may have found no transcript yet and treated the session as
+    // unscoped.
+    const pendingInitialize = this.sessionLoads.pendingInitialize(sessionId);
+    if (pendingInitialize) {
+      await OtelTracing.traceDaemonRpcPhase(
+        DaemonRpcPhase.InitializeWait,
+        () => pendingInitialize.operation,
+        pendingInitialize.link
+      ).catch(() => undefined);
+      await this.assertSessionAccessibleForOrganization(context, sessionId);
+    }
+
+    // Refused here as a load refuses it, so an archived session turns a
+    // message away whether or not its worker has unloaded yet. Checked after
+    // the wait above, which an archive can overtake.
+    DroidRequestHandler.assertSessionNotArchived(sessionId);
 
     // Try to get existing client, respawn if missing or disconnected
     let client = this.droidRegistry.getDroidClient(sessionId);
@@ -7716,52 +9481,26 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const sessionDisableInactivityTimeout =
       sessionState?.disableInactivityTimeout;
     const sessionSkipPermissions = sessionState?.skipPermissionsUnsafe ?? false;
-    const sessionRuntimeSettingsPath = sessionState?.runtimeSettingsPath;
     const sessionStructuredOutputFormat =
       sessionState?.structuredOutputFormat ?? null;
-    const sessionTaskSubagentProcess = hasTaskSubagentSessionTag(
-      sessionState?.tags
-    )
-      ? true
-      : undefined;
 
-    const loadClient = async (
-      failedClient?: DroidClient
-    ): Promise<DroidClient> => {
-      const current = this.droidRegistry.getDroidClient(sessionId);
-      if (
-        current?.isConnected &&
-        current !== failedClient &&
-        !this.pendingLoadOperations.has(sessionId)
-      ) {
-        return current;
-      }
-      await this.handleLoadSession(
+    const loadClient = (failedClient?: DroidClient): Promise<DroidClient> =>
+      this.loadClientForDelivery(
         context,
         {
           sessionId,
           mcpServers: [],
           skipPermissionsUnsafe: sessionSkipPermissions,
           disableInactivityTimeout: sessionDisableInactivityTimeout,
-          runtimeSettingsPath: sessionRuntimeSettingsPath,
           structuredOutputFormat: sessionStructuredOutputFormat,
-          taskSubagentProcess: sessionTaskSubagentProcess,
         },
         { failedClient, state: sessionState }
       );
-      const loaded = this.droidRegistry.getDroidClient(sessionId);
-      if (!loaded) {
-        throw new MetaError('Loaded session has no registered client', {
-          sessionId,
-        });
-      }
-      return loaded;
-    };
 
     if (
       !client ||
       !client.isConnected ||
-      this.pendingLoadOperations.has(sessionId)
+      this.isSessionLoadPending(sessionId)
     ) {
       // Client is missing or disconnected (e.g., after interrupt caused worker process to exit)
       // Respawn a new client by loading the session
@@ -7779,19 +9518,35 @@ export class DroidRequestHandler extends BaseRequestHandler {
       logInfo('[Daemon] AddUserMessage: client respawned successfully', {
         sessionId,
       });
+    } else {
+      // Refused before the turn pulls from its origin or claims a launch.
+      client.assertServesIfKnown(getRequestStore()?.requestAttribution);
     }
 
     const userMessageSource = this.getUserMessageSourceForAddUserMessage(
       context,
-      typedParams.userMessageSource
+      requestedUserMessageSource
     );
     if (getSharedSessionScope(context.user) && !context.user.operator?.userId) {
       throw new MetaError('Shared session operator has no user id');
     }
-    const author = getConnectionAuthor(
-      context,
-      (attributedSessionId) => attributedSessionId === sessionId
-    );
+    // An agent launching a Task child relays the author of the parent turn
+    // that started the work, over its session's own connection or, when its
+    // process hosts this daemon itself, as a root `droid exec` does, the
+    // same-process one. Both authenticate as the principal itself, so they
+    // could label calls anyway; the backend's receipt on the author, not this
+    // daemon, is what makes the label verified.
+    const relayedAuthor =
+      context.sourceSessionId !== undefined ||
+      context.isTrustedSameProcessConnection === true
+        ? requestedAuthor
+        : undefined;
+    const author =
+      relayedAuthor ??
+      getConnectionAuthor(
+        context,
+        (attributedSessionId) => attributedSessionId === sessionId
+      );
 
     // Pulling here rather than at session init keeps the working tree
     // untouched until the user actually starts a turn, and gives the agent a
@@ -7801,7 +9556,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // mutating, and only the claimant reports the outcome so the agent hears
     // about a failure once.
     let gitPullOutcome: OriginPullOutcome | undefined;
-    if (typedParams.pullFromOrigin === true && sessionCwd) {
+    if (pullFromOrigin === true && sessionCwd) {
       const cwd = sessionCwd;
       const { firstClaim, outcome } = this.droidRegistry.claimOriginPull(
         sessionId,
@@ -7820,7 +9575,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
               ),
           })
       );
-      const pullOutcome = await outcome;
+      const pullOutcome = await OtelTracing.traceDaemonRpcPhase(
+        DaemonRpcPhase.OriginPull,
+        () => outcome
+      );
       gitPullOutcome = firstClaim ? pullOutcome : undefined;
       if (gitPullOutcome) {
         this.emitLaunchOperationResult(
@@ -7867,67 +9625,69 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
     }
     launchOperations.sort((a, b) => a.leadingOrder - b.leadingOrder);
+    // A const for the phases below: a closure does not see `client` narrowed.
+    const launchClient = client;
     for (const operation of launchOperations) {
       // Recorded ahead of the user's message so the transcript reads in the
       // order things happened: the launch ran before the turn it unblocked.
-      await DroidRequestHandler.recordLaunchOperation(client, operation);
+      await OtelTracing.traceDaemonRpcPhase(
+        DaemonRpcPhase.LaunchOperations,
+        () => DroidRequestHandler.recordLaunchOperation(launchClient, operation)
+      );
     }
-    for (const operation of launchOperations) {
+    for (const { agentNotice } of launchOperations) {
       // After every exchange, so the agent reads notices against a transcript
       // that already shows the launch it is being told about.
-      if (operation.agentNotice) {
-        await DroidRequestHandler.sendAgentNotice(
-          client,
-          operation.agentNotice,
-          {
-            type: 'session_launch_step',
-            sessionId,
-          }
+      if (agentNotice) {
+        await OtelTracing.traceDaemonRpcPhase(
+          DaemonRpcPhase.LaunchOperations,
+          () =>
+            DroidRequestHandler.sendAgentNotice(launchClient, agentNotice, {
+              type: 'session_launch_step',
+              sessionId,
+            })
         );
       }
     }
 
+    // An id under the PR auto-fix prefix marks the message as an auto-fix
+    // delivery for usage analytics, so only the backend, which forwards
+    // those, may choose one. Any other caller's is replaced as a missing id is.
+    const requestedMessageId =
+      message.messageId?.startsWith(PR_AUTOFIX_MESSAGE_ID_PREFIX) &&
+      !TRUSTED_EXPLICIT_USER_MESSAGE_SOURCE_CALLERS.has(context.caller)
+        ? undefined
+        : message.messageId;
     const addUserMessageParams = {
+      ...message,
       // A sender that names no message gets its id here, so both transport
       // attempts below file the same turn: a retry of one the first worker
       // already completed is then discarded rather than run again.
-      messageId: typedParams.messageId || crypto.randomUUID(),
-      text: typedParams.text,
-      images: typedParams.images,
-      imagePaths: typedParams.imagePaths,
-      files: typedParams.files,
-      chatSettingsCatalog: typedParams.chatSettingsCatalog,
+      messageId: requestedMessageId || crypto.randomUUID(),
       ...(userMessageSource && { userMessageSource }),
-      ...(typedParams.sender && { sender: typedParams.sender }),
-      // Never forwarded from the request: only the verified identity of the
-      // delivering connection names a message's author.
+      // Forwarded from the request only for a session's own agent
+      // connection; otherwise the verified identity of the delivering
+      // connection names a message's author.
       ...(author && { author }),
-      ...(typedParams.skipAgentLoop && {
-        skipAgentLoop: typedParams.skipAgentLoop,
-      }),
-      ...(typedParams.queuePlacement && {
-        queuePlacement: typedParams.queuePlacement,
-      }),
-      ...(typedParams.role && { role: typedParams.role }),
-      ...(typedParams.visibility &&
-        ['both', 'llm_only', 'user_only'].includes(typedParams.visibility) && {
-          visibility: typedParams.visibility,
-        }),
     };
 
     // Pass files through unchanged to CLI - CLI handles PDF storage and processing
     // NOTE: There is a race after daemon.interrupt_session where the worker process exits
     // but the DroidClient may still appear connected. In that case, addUserMessage
     // rejects with a transport error. We retry once by respawning the client.
+    const forward = (droid: DroidClient) =>
+      OtelTracing.traceDaemonRpcPhase(DaemonRpcPhase.DroidForward, () =>
+        droid.addUserMessage(addUserMessageParams, request.id)
+      );
     let response: Awaited<ReturnType<typeof client.addUserMessage>>;
     try {
-      response = await client.addUserMessage(addUserMessageParams, request.id);
+      response = await forward(client);
     } catch (error) {
       const errorMessage =
         error instanceof Error ? error.message : String(error ?? '');
 
       // Retry only on transport-level failures.
-      if (!isDroidClientSendFailure(error)) {
+      if (!isDroidConnectionEnded(error)) {
         throw error;
       }
 
@@ -7940,7 +9700,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
 
       client = await loadClient(client);
-      response = await client.addUserMessage(addUserMessageParams, request.id);
+      response = await forward(client);
     }
 
     if (response.error) {
@@ -7955,9 +9715,20 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleResolveQueuedUserMessage(
+    context: IAuthedDaemonConnection,
     request: DaemonResolveQueuedUserMessageRequest
   ): Promise<DaemonResolveQueuedUserMessageResult> {
-    const { sessionId, ...resolveParams } = request.params;
+    const { sessionId, ...clientResolveParams } = request.params;
+    // The session lets a person change only the prompts they queued, so the
+    // resolver is the connection's verified identity, never a client's claim.
+    const author = getConnectionAuthor(
+      context,
+      (attributedSessionId) => attributedSessionId === sessionId
+    );
+    const resolveParams = {
+      ...clientResolveParams,
+      ...(author && { author }),
+    };
     const { requestId, action } = resolveParams;
     logInfo('[Daemon] Droid ResolveQueuedUserMessage method called', {
       sessionId,
@@ -7970,6 +9741,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
       throw new MetaError('No active session found for ID', {
         sessionId,
       });
+    }
+    // An older runner ignores the author, so it would let a member change
+    // anyone's prompt; only the account itself may change the queue there.
+    if (getSharedSessionScope(context.user) && !client.enforcesQueueOwnership) {
+      throw new MetaError(
+        "This session's Droid version does not let members change queued messages",
+        { sessionId }
+      );
     }
 
     const response = await client.resolveQueuedUserMessage(resolveParams);
@@ -7999,6 +9778,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
     request: DaemonInterruptSessionRequest
   ): Promise<DaemonInterruptSessionResult> {
     const { sessionId } = request.params;
+    // Before the interrupt is forwarded or anything yields: the worker may
+    // already have reported a natural stop this daemon has yet to read, and
+    // that one must find no goal left to continue.
+    void this.sessionGoals.end(sessionId);
     const inFlight = this.interruptsInFlight.get(sessionId);
     if (inFlight) return inFlight;
     const interrupting = this.interruptSession(request).finally(() => {
@@ -8033,39 +9816,50 @@ export class DroidRequestHandler extends BaseRequestHandler {
     try {
       response = await client.interruptSession({});
     } catch (error) {
-      if (!isDroidClientTransportFailure(error)) {
+      const unresponsive = error instanceof TimeoutError;
+      if (!unresponsive && !isDroidConnectionEnded(error)) {
         throw error;
       }
 
-      // A child that cannot even ack an interrupt is wedged. A plain error
-      // would leave it registered as connected forever, so no recovery path
-      // would ever fire; escalate to termination so the session takes the
+      // A child that cannot even ack an interrupt is wedged or gone. A plain
+      // error would leave it registered as connected forever, so no recovery
+      // path would ever fire; escalate to termination so the session takes the
       // normal process-exited path and the next load spawns a fresh process.
-      logWarn(
-        '[Daemon] InterruptSession: droid process unresponsive, terminating',
-        {
+      if (unresponsive) {
+        logException(
+          error,
+          '[Daemon] InterruptSession: droid process unresponsive, terminating',
+          { sessionId: typedParams.sessionId }
+        );
+      } else {
+        logInfo('[Daemon] InterruptSession: droid connection ended', {
           sessionId: typedParams.sessionId,
           cause: error,
-        }
-      );
+        });
+      }
 
       this.broadcastSessionNotification(typedParams.sessionId, {
         type: DaemonSpecificNotificationType.SESSION_PROCESS_EXITED,
-        message: 'Droid process terminated: unresponsive to interrupt',
+        message: unresponsive
+          ? 'Droid process terminated: unresponsive to interrupt'
+          : 'Droid process terminated: connection ended during interrupt',
         timestamp: Date.now(),
       });
 
-      await this.droidRegistry.unregisterDroidClient(typedParams.sessionId, {
-        skipGracefulInterrupt: true,
-      });
-
+      // The user's stop rejects the prompts while their callbacks are still
+      // attached; the unregister below parks the resumable ones, which would
+      // leave the wedged worker's callbacks unsettled.
       this.rejectPendingInteractiveRequestsForSessions(
         [typedParams.sessionId],
-        new MetaError('Session interrupted by user', {
+        new RequestCancelledError('Session interrupted by user', {
           sessionId: typedParams.sessionId,
         }),
         PendingDaemonRequestRejectReason.Interrupted
       );
+
+      await this.droidRegistry.unregisterDroidClient(typedParams.sessionId, {
+        skipGracefulInterrupt: true,
+      });
 
       return InterruptSessionResultSchema.parse({});
     }
@@ -8084,12 +9878,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
       this.cronPromptRunner.forgetRequest(requestId);
     }
 
+    // Queued AskUser sets outlive the turn: the worker keeps them pending
+    // across an interrupt, so rejecting them here would report a dismissal.
     this.rejectPendingInteractiveRequestsForSessions(
       [typedParams.sessionId],
-      new MetaError('Session interrupted by user', {
+      new RequestCancelledError('Session interrupted by user', {
         sessionId: typedParams.sessionId,
       }),
-      PendingDaemonRequestRejectReason.Interrupted
+      PendingDaemonRequestRejectReason.Interrupted,
+      { preserveQueuedAskUser: true }
     );
 
     return InterruptSessionResultSchema.parse(response.result);
@@ -8102,6 +9899,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     await this.closeSession(request.params.sessionId, {
       preserveEmptyDraft: request.params.preserveEmptyDraft,
+      deleteBtwForkFiles: request.params.deleteBtwForkFiles,
     });
 
     return {};
@@ -8113,7 +9911,30 @@ export class DroidRequestHandler extends BaseRequestHandler {
    */
   private async closeSession(
     sessionId: string,
-    options?: { preserveEmptyDraft?: boolean }
+    options?: { preserveEmptyDraft?: boolean; deleteBtwForkFiles?: boolean }
+  ): Promise<void> {
+    // First, and before anything yields: a caller that decided to close on
+    // what it saw a moment ago needs no turn to start between that look and
+    // this line, and no cron tick either. The mark lasts exactly as long as
+    // this close, whatever happens inside it.
+    const close = this.droidRegistry.beginSessionClose(sessionId);
+    void this.sessionGoals.end(sessionId);
+    // What a load claimed before this line records into the lifetime ended
+    // here, so the close ends it in flight as well; a start claimed after it
+    // opens the next lifetime.
+    this.droidRegistry.endSessionLifetime(sessionId);
+    this.cronRuntime.sync();
+    try {
+      await this.runSessionClose(sessionId, options);
+    } finally {
+      close.end();
+      this.cronRuntime.sync();
+    }
+  }
+
+  private async runSessionClose(
+    sessionId: string,
+    options?: { preserveEmptyDraft?: boolean; deleteBtwForkFiles?: boolean }
   ): Promise<void> {
     // Every closeSession caller is an explicit client request (close RPC,
     // worktree removal), never transport loss, so a tracked automation run
@@ -8122,20 +9943,32 @@ export class DroidRequestHandler extends BaseRequestHandler {
     this.automationSyncService.noteSessionClosedByUser(sessionId);
     this.rejectPendingInteractiveRequestsForSessions(
       [sessionId],
-      new MetaError('Session closed', {
+      new RequestCancelledError('Session closed', {
         sessionId,
       }),
       PendingDaemonRequestRejectReason.Closed
     );
 
+    // A load still starting the session registers its worker only after this
+    // close would unregister, leaving it running past the close, on deleted
+    // files for a side-chat fork. Let the load finish so its worker is closed
+    // below.
+    const pendingLoad = this.sessionLoads.pendingLoad(sessionId);
+    if (pendingLoad) {
+      try {
+        await pendingLoad;
+      } catch (error) {
+        // A failed load has already cleaned up its child and transport.
+        logWarn('[Daemon] Pending load failed before session close', {
+          sessionId,
+          cause: error,
+        });
+      }
+    }
+
     const client = this.droidRegistry.getDroidClient(sessionId);
 
     if (client) {
-      // The worker stays registered while its shutdown hooks run, so a cron
-      // boundary in that window would still find a live client. Only a
-      // registered worker emits the SessionClosed event that clears the
-      // mark, so a session without one is not marked.
-      this.cronRuntime.markSessionClosing(sessionId);
       let shouldAttemptGracefulClose = true;
       try {
         await client.interruptSession();
@@ -8147,7 +9980,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
             cause: error,
           }
         );
-        shouldAttemptGracefulClose = !isDroidClientTransportFailure(error);
+        shouldAttemptGracefulClose = !(
+          error instanceof TimeoutError || isDroidConnectionEnded(error)
+        );
       }
       if (shouldAttemptGracefulClose) {
         try {
@@ -8178,8 +10013,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // process is closed and can no longer write to it. Close-for-respawn
     // callers opt out: they immediately re-load the same session, and reaping
     // the draft here would make that load fail with SessionNotFoundError.
+    const endSessionLifetime = () =>
+      this.droidRegistry.endSessionLifetime(sessionId);
     if (!options?.preserveEmptyDraft) {
-      await deleteSessionIfEmptyDraft(sessionId);
+      await deleteSessionIfEmptyDraft(sessionId, endSessionLifetime);
+    }
+    if (options?.deleteBtwForkFiles) {
+      await deleteBtwForkSessionFiles(
+        sessionId,
+        (id) =>
+          this.droidRegistry.hasDroidClient(id) ||
+          this.isSessionLoadPending(id),
+        endSessionLifetime
+      );
     }
   }
 
@@ -8214,7 +10060,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     this.rejectPendingInteractiveRequestsForSessions(
       [typedParams.workerSessionId],
-      new MetaError('Session killed by user', {
+      new RequestCancelledError('Session killed by user', {
         sessionId: typedParams.workerSessionId,
       }),
       PendingDaemonRequestRejectReason.Killed
@@ -8254,13 +10100,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
 
     const orgVisibility = await this.resolveOrgVisibility(context);
+    const isSharedSessionMember =
+      getSharedSessionScope(context.user) !== undefined;
     const matchingRegistrySessions: typeof registrySessions = [];
     for (const session of registrySessions) {
       if (
-        !(await DroidRequestHandler.isSessionAccessibleForOrganization(
+        !DroidRequestHandler.isSessionAccessibleForOrganization(
           orgVisibility,
           session.sessionId
-        ))
+        )
       ) {
         continue;
       }
@@ -8275,6 +10123,21 @@ export class DroidRequestHandler extends BaseRequestHandler {
       const settings = settingsPath
         ? DroidRequestHandler.readSessionSettings(settingsPath)
         : null;
+      // A member's side chat is listed only to that member, and a member
+      // lists nothing else. This runs before the writes below so a member
+      // never triggers them on sessions outside its scope.
+      const sessionTags = session.tags ?? settings?.tags;
+      if (
+        isSharedSessionMember
+          ? getSharedSessionTarget(
+              context.user,
+              session.sessionId,
+              sessionTags
+            ) !== SharedSessionTarget.SideChat
+          : isMemberSideChat(sessionTags)
+      ) {
+        continue;
+      }
       if (settings?.worktree?.removedAt) {
         tombstonedWorktreesBySessionId.set(
           session.sessionId,
@@ -8336,6 +10199,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
       // dropped after a daemon restart.
       if (!session.archivedAt && settings?.archivedAt) {
         session.archivedAt = settings.archivedAt;
+        // The file read above holds the archive, so this ends a lifetime only
+        // an archive the daemon did not apply left open.
+        this.droidRegistry.endSessionLifetime(session.sessionId);
         this.droidRegistry.setSessionArchivedAt(
           session.sessionId,
           settings.archivedAt
@@ -8378,6 +10244,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const liveWorktreeBranches = await this.resolveLiveWorktreeBranches(
       matchingRegistrySessions
     );
+    const callersWithWorkingTaskChildren =
+      this.getCallersWithWorkingTaskChildren();
     const sessions = await Promise.all(
       matchingRegistrySessions.map(async (session) => {
         const responseWorktree =
@@ -8391,10 +10259,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
           sessionId: session.sessionId,
           ...(session.hostId ? { hostId: session.hostId } : {}),
           workingState: session.workingState,
+          activity: session.activity,
           // Zero is sent, not omitted: a lister falls back to inferring a
           // permission prompt from the working state only when a daemon that
           // predates the counts reports neither.
-          ...this.countPendingPrompts(session.sessionId),
+          ...this.countPendingPrompts(
+            session.sessionId,
+            callersWithWorkingTaskChildren
+          ),
           ...(session.backgroundWorkCount !== undefined && {
             backgroundWorkCount: session.backgroundWorkCount,
           }),
@@ -8432,22 +10304,69 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * snapshot counts although no worker is attached, so a session the daemon
    * has not reopened still reports what it waits on.
    */
-  private countPendingPrompts(sessionId: string): {
+  private countPendingPrompts(
+    sessionId: string,
+    callersWithWorkingTaskChildren: ReadonlySet<string>
+  ): {
     pendingPermissionRequestCount: number;
     pendingAskUserRequestCount: number;
   } {
     let pendingPermissionRequestCount = 0;
     let pendingAskUserRequestCount = 0;
+    // Queued question sets wait on the user only once the agent is idle. An
+    // agent whose own turn ended still works while a Task child it started
+    // runs, as listers roll its Task children's states into its own.
+    const countsQueued =
+      this.isSessionIdle(sessionId) &&
+      !callersWithWorkingTaskChildren.has(sessionId);
     for (const summary of this.pendingDaemonRequests.getPendingRequestSummariesForSession(
       sessionId
     )) {
       if (summary.method === DaemonDroidEvent.REQUEST_PERMISSION) {
         pendingPermissionRequestCount += 1;
-      } else if (summary.method === DaemonDroidEvent.ASK_USER) {
+      } else if (
+        summary.method === DaemonDroidEvent.ASK_USER &&
+        (summary.queued !== true || countsQueued)
+      ) {
         pendingAskUserRequestCount += 1;
       }
     }
     return { pendingPermissionRequestCount, pendingAskUserRequestCount };
+  }
+
+  /**
+   * Sessions with a live Task subagent child that is not idle. Mission agents
+   * and workers also name their lead as the calling session, but they report
+   * their own state, so they don't keep the lead working.
+   */
+  private getCallersWithWorkingTaskChildren(): ReadonlySet<string> {
+    const callers = new Set<string>();
+    for (const childId of this.droidRegistry.getLiveSessionIds()) {
+      const child = this.droidRegistry.getSessionState(childId);
+      if (
+        child?.callingSessionId !== undefined &&
+        child.callingSessionId !== childId &&
+        hasTaskSubagentSessionTag(child.tags) &&
+        child.workingState !== DroidWorkingState.Idle
+      ) {
+        callers.add(child.callingSessionId);
+      }
+    }
+    return callers;
+  }
+
+  /** A session without live state has no worker running, so it is idle. */
+  private isSessionIdle(sessionId: string): boolean {
+    return (
+      (this.droidRegistry.getSessionState(sessionId)?.workingState ??
+        DroidWorkingState.Idle) === DroidWorkingState.Idle
+    );
+  }
+
+  private hasPendingQueuedAskUser(sessionId: string): boolean {
+    return this.pendingDaemonRequests
+      .getPendingRequestSummariesForSession(sessionId)
+      .some((summary) => summary.queued === true);
   }
 
   /**
@@ -8487,6 +10406,43 @@ export class DroidRequestHandler extends BaseRequestHandler {
     worktree?: SessionWorktreeMetadata
   ): string | undefined {
     return worktree?.removedAt ? worktree.repoRoot : session.cwd;
+  }
+
+  /**
+   * Whether a path names the directory `directory` names on this machine,
+   * however it is spelled: through a symlink, through macOS's `/tmp` for
+   * `/private/tmp`, or in another case on a case-insensitive volume. When
+   * both are directories, their filesystem identity decides; a path that is
+   * not one matches by spelling alone. Each distinct path is read once.
+   */
+  private static sameDirectoryAs(
+    directory: string
+  ): (candidate: string) => Promise<boolean> {
+    const identities = new Map<string, Promise<string | undefined>>();
+    const identify = (candidate: string) => {
+      let identity = identities.get(candidate);
+      if (identity === undefined) {
+        identity = fs.promises.stat(candidate, { bigint: true }).then(
+          // A filesystem without inode numbers reports 0 for every directory.
+          (stats) =>
+            stats.isDirectory() && stats.ino
+              ? `${stats.dev}:${stats.ino}`
+              : undefined,
+          () => undefined
+        );
+        identities.set(candidate, identity);
+      }
+      return identity;
+    };
+    return async (candidate) => {
+      const [target, identity] = await Promise.all([
+        identify(directory),
+        identify(candidate),
+      ]);
+      return target !== undefined && identity !== undefined
+        ? target === identity
+        : arePathsEqual(candidate, directory);
+    };
   }
 
   /**
@@ -8537,12 +10493,20 @@ export class DroidRequestHandler extends BaseRequestHandler {
     context: IAuthedDaemonConnection,
     request: DaemonListAvailableSessionsRequest
   ): Promise<DaemonListAvailableSessionsResult> {
-    const limit = request.params.limit ?? 50;
+    const { limit } = request.params;
+    if (
+      !Number.isInteger(limit) ||
+      limit < 1 ||
+      limit > SESSION_LIST_MAX_LIMIT
+    ) {
+      throw new InvalidSessionListLimitError(limit, SESSION_LIST_MAX_LIMIT);
+    }
     const endBefore = request.params.endBefore;
     const includeArchived = request.params.includeArchived ?? false;
     const missionSessionsFilter = request.params.filter?.missionSessions;
     const missionVersion = request.params.filter?.missionVersion;
     const missionStateFilter = new Set(request.params.filter?.missionStates);
+    const cwdFilter = request.params.filter?.cwd;
     const shouldFilterMissionSessions = missionSessionsFilter !== undefined;
     // Missions 2.0 sessions are told apart by tag alone, so a filter scoped
     // to that generation needs no Missions 1.0 artifact read per session.
@@ -8565,24 +10529,41 @@ export class DroidRequestHandler extends BaseRequestHandler {
     this.worktrees.scheduleRecovery(context);
 
     // Filter out internal sessions (e.g. semantic-diff generation) and
-    // archived sessions unless requested. Software Factory worker sessions
-    // stay in the list; the sidebar classifies them by tag behind its own
-    // type filter.
+    // archived sessions unless requested.
     // /btw forks are stored under sessions/btw/ and are not enumerated
     // by getAllSessionIdsFromFilesystem, so no tag filter is needed.
     const orgVisibility = await this.resolveOrgVisibility(context);
-    const visibleSessions = filesystemSessions.filter(
-      (session) =>
-        DroidRequestHandler.isOrganizationIdAccessible(
-          orgVisibility,
-          session.organizationId
-        ) &&
-        !session.tags?.some((tag) => tag.name === 'semantic-diff') &&
-        (includeArchived || !session.archivedAt)
-    );
+    const isVisible = (session: SessionIndexEntry) =>
+      DroidRequestHandler.isOrganizationIdAccessible(
+        orgVisibility,
+        session.organizationId
+      ) &&
+      !session.tags?.some((tag) => tag.name === 'semantic-diff') &&
+      (includeArchived || !session.archivedAt);
+    const visibleSessions = filesystemSessions.filter(isVisible);
 
     // Sort by timestamp (most recent first)
     const sortedSessions = visibleSessions.sort((a, b) => b.mtime - a.mtime);
+    const sessionCwd = (session: SessionIndexEntry) =>
+      DroidRequestHandler.resolveSessionResponseCwd(session, session.worktree);
+    // The filter names the directory a new session given the same cwd runs
+    // in, so it is resolved as initialize resolves that cwd.
+    const inRequiredDirectory =
+      cwdFilter === undefined
+        ? undefined
+        : DroidRequestHandler.sameDirectoryAs(
+            resolveWorkingDirectory(cwdFilter)
+          );
+    const isInRequiredCwd = async (session: SessionIndexEntry) => {
+      if (inRequiredDirectory === undefined) return true;
+      const cwd = sessionCwd(session);
+      // A worker's cold load enters `path.resolve(expandTilde(cwd))`
+      // (SessionController.holdSessionFolder), not the stored spelling.
+      return (
+        cwd !== undefined &&
+        (await inRequiredDirectory(resolveUserPath(cwd, process.cwd())))
+      );
+    };
     const missionsDir = getMissionsDir();
     const missionMetadataBySessionId = new Map<
       string,
@@ -8628,11 +10609,24 @@ export class DroidRequestHandler extends BaseRequestHandler {
     let pageSize = limit;
     let missionV2BoundarySecond: number | undefined;
     if (missionSessionsFilter === true && missionVersion !== 'v2') {
-      const missionPage = listLocalMissionSessionsPage({
+      // A mission folder can exist before its session's first message.
+      const emptySessions = await sessionIndexCache.getEmpty();
+      const missionPage = await listLocalMissionSessionsPage({
         missionsDir,
         sessionsById: sortedSessionsById,
+        emptySessionsById: new Map(
+          emptySessions
+            .filter(isVisible)
+            .map((session) => [session.sessionId, session])
+        ),
+        hiddenSessionIds: new Set(
+          [...filesystemSessions, ...emptySessions]
+            .filter((session) => !isVisible(session))
+            .map((session) => session.sessionId)
+        ),
         readMissionMetadata,
         missionStateFilter,
+        includeSession: isInRequiredCwd,
         endBefore,
         limit,
       });
@@ -8645,6 +10639,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
           missionVersion === 'v2' &&
           !isMissionV2SessionMetadata({ tags: session.tags })
         ) {
+          continue;
+        }
+
+        if (!(await isInRequiredCwd(session))) {
           continue;
         }
 
@@ -8717,6 +10715,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // Map to response format
     const liveWorktreeBranches =
       await this.resolveLiveWorktreeBranches(sessionsPage);
+    const callersWithWorkingTaskChildren =
+      this.getCallersWithWorkingTaskChildren();
     const sessions = await Promise.all(
       sessionsPage.map(async (session) => {
         const repoRoot = await DroidRequestHandler.resolveSessionRepoRoot(
@@ -8731,7 +10731,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
             : {}),
           updatedAt: Math.floor(session.mtime / 1000), // Unix epoch seconds
           ...(session.title ? { title: session.title } : {}),
-          ...this.countPendingPrompts(session.sessionId),
+          ...this.countPendingPrompts(
+            session.sessionId,
+            callersWithWorkingTaskChildren
+          ),
           cwd: DroidRequestHandler.resolveSessionResponseCwd(
             session,
             session.worktree
@@ -8784,14 +10787,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
   private async handleGetSessionMessages(
     request: DaemonGetSessionMessagesRequest
   ): Promise<DaemonGetSessionMessagesResult> {
-    const { sessionId, limit, cursor, role } = request.params;
+    const { sessionId, limit, cursor, role, display, maxBytes } =
+      request.params;
     const sessionPath = findSessionFilePath({
       factoryHome: getFactoryHome(),
       factoryDirName: getFactoryDirName(),
       sessionId,
     });
     if (!sessionPath) {
-      throw new MetaError('Session file not found', { sessionId });
+      throw new SessionNotFoundError(sessionId);
     }
     // Durable file order, newest first. Sorting by createdAt would reorder
     // records across clock skew and break cursor stability.
@@ -8801,7 +10805,24 @@ export class DroidRequestHandler extends BaseRequestHandler {
       limit,
       cursor,
       role,
+      display,
+      maxBytes,
     });
+  }
+
+  private async handleGetMessageBlocks(
+    request: DaemonGetMessageBlocksRequest
+  ): Promise<DaemonGetMessageBlocksResult> {
+    const { sessionId } = request.params;
+    const sessionPath = findSessionFilePath({
+      factoryHome: getFactoryHome(),
+      factoryDirName: getFactoryDirName(),
+      sessionId,
+    });
+    if (!sessionPath) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    return await readSessionMessageBlocks({ ...request.params, sessionPath });
   }
 
   /**
@@ -8917,13 +10938,26 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * Used to gate read paths so cloud-sync consumers don't observe deleted
    * sessions in list/get responses.
    */
-  private static isSessionArchived(sessionId: string): boolean {
+  static isSessionArchived(sessionId: string): boolean {
     const settingsPath = DroidRequestHandler.getSessionSettingsPath(sessionId);
     if (!settingsPath) {
       return false;
     }
     const settings = DroidRequestHandler.readSessionSettings(settingsPath);
     return Boolean(settings?.archivedAt);
+  }
+
+  /**
+   * Refuses a load or message for an archived session as not found, the
+   * answer clients from before the reason expect, with the reason in `data`
+   * so newer clients can show the session as archived.
+   */
+  private static assertSessionNotArchived(sessionId: string): void {
+    if (DroidRequestHandler.isSessionArchived(sessionId)) {
+      throw new SessionNotFoundError(sessionId, {
+        reason: DaemonSessionNotFoundReason.Archived,
+      });
+    }
   }
 
   /**
@@ -8943,26 +10977,47 @@ export class DroidRequestHandler extends BaseRequestHandler {
     request: DaemonUpdateSessionSettingsRequest
   ): Promise<DaemonUpdateSessionSettingsResult> {
     const { params: typedParams } = request;
-
-    // Most updates omit tags, so a Missions 2.0 session is recognized by the
-    // tags it registered; Mission Access does not govern it.
+    const {
+      sessionId,
+      tags,
+      tagPatch,
+      author: _clientAuthor,
+      ...requestSettings
+    } = typedParams;
+    // Only the connection's verified identity names who changed the model.
+    const author = getConnectionAuthor(
+      context,
+      (attributedSessionId) => attributedSessionId === sessionId
+    );
+    const settings = { ...requestSettings, ...(author && { author }) };
+    const registeredTags = this.droidRegistry.getSessionState(sessionId)?.tags;
+    // The tags the update itself names, without the ones the session keeps.
+    const requestTags = tagPatch
+      ? applySessionTagPatch(undefined, tagPatch)
+      : tags;
+    const updatedTags = tagPatch
+      ? applySessionTagPatch(registeredTags, tagPatch)
+      : tags;
+    // Mission and Workstream Access gate entering mission mode, which only the
+    // update's own interaction mode or tags do: a model change or unrelated
+    // tag patch to a running mission is not an entry. A running Missions 2.0
+    // session is not a Missions 1.0 entry either; its turns check Workstream
+    // Access themselves.
     if (
-      !isMissionV2SessionMetadata({
-        tags: this.droidRegistry.getSessionState(typedParams.sessionId)?.tags,
-      })
+      !isMissionV2SessionMetadata({ tags: updatedTags ?? registeredTags }) ||
+      isMissionV2SessionMetadata({ tags: requestTags })
     ) {
       await enforceMissionPolicyForDaemon(
         typedParams.interactionMode,
         context.user.userId,
-        getMissionSessionRoleFromTags(typedParams.tags),
-        typedParams.tags
+        getMissionSessionRoleFromTags(requestTags),
+        requestTags
       );
     }
 
     logInfo('[Daemon] UpdateSessionSettings received', {
-      sessionId: typedParams.sessionId,
+      sessionId,
       modelId: typedParams.modelId,
-      sessionTags: JSON.stringify(typedParams.tags),
       value: JSON.stringify({
         reasoningEffort: typedParams.reasoningEffort,
         autonomyMode: typedParams.autonomyMode,
@@ -8973,42 +11028,56 @@ export class DroidRequestHandler extends BaseRequestHandler {
       }),
     });
 
-    const client = this.droidRegistry.getDroidClient(typedParams.sessionId);
+    const client = this.droidRegistry.getDroidClient(sessionId);
 
     if (!client) {
-      throw new MetaError('No active session found for ID', {
-        sessionId: typedParams.sessionId,
-      });
+      throw new MetaError('No active session found for ID', { sessionId });
     }
 
-    // Update session settings
-    const { sessionId, ...clientParams } = typedParams;
-
-    logInfo('[Daemon] Sending to CLI client', {
-      sessionId,
-      modelId: clientParams.modelId,
-      value: JSON.stringify(clientParams),
-    });
+    // A member's machine edit was admitted on arrival, but may have waited in
+    // the settings lane while a re-verify demoted the member or a revocation
+    // closed the connection.
+    const sharedSession = getSharedSessionScope(context.user);
+    if (
+      settings.missionMachines !== undefined &&
+      sharedSession &&
+      (!context.isOpen() ||
+        !admitSharedSessionRequest({
+          scope: sharedSession,
+          user: context.user,
+          method: request.method,
+          params: typedParams,
+          getSessionTags: (id) => this.droidRegistry.getSessionState(id)?.tags,
+        }).admitted)
+    ) {
+      throw new SharedSessionSettingsRefusedError(sessionId);
+    }
 
     let response;
     try {
-      response = await client.updateSessionSettings(clientParams, request.id);
+      response = await client.updateSessionSettings(
+        settings.missionMachines !== undefined
+          ? settings
+          : tagPatch
+            ? {
+                ...settings,
+                tagPatch,
+                // Read again after the policy check: the session can report
+                // newer tags while it waits, and a runner that predates
+                // tagPatch gets the patch applied to this base.
+                tagPatchBase:
+                  this.droidRegistry.getSessionState(sessionId)?.tags,
+              }
+            : { ...settings, tags },
+        request.id
+      );
     } catch (error) {
-      // Forward the droid's own error text (e.g. an org model-policy
-      // rejection) instead of the generic wrapper, so clients can show the
-      // user why the update was refused.
-      if (error instanceof ProtocolError) {
-        throw new ForwardedDroidRpcError('Failed to update session settings', {
-          code:
-            resolveJsonRpcErrorCode(error.metadata?.code) ??
-            JsonRpcErrorCode.INTERNAL_ERROR,
-          droidMessage:
-            typeof error.metadata?.message === 'string'
-              ? error.metadata.message
-              : error.message,
-          sessionId,
-        });
-      }
+      rethrowCodedDroidProtocolError(
+        error,
+        'Failed to update session settings',
+        sessionId,
+        { includeData: true }
+      );
       throw error;
     }
 
@@ -9024,24 +11093,24 @@ export class DroidRequestHandler extends BaseRequestHandler {
       sessionId: typedParams.sessionId,
     });
 
-    if (typedParams.tags !== undefined) {
-      this.droidRegistry.setSessionTags(sessionId, typedParams.tags);
+    // The registry already holds the tags the session reported in its
+    // SETTINGS_UPDATED answer, which it sends before this response.
+    // Removing a side chat's btw-fork tag promotes it: move the session files
+    // from sessions/btw/ to the proper project directory so the session
+    // persists across restarts and appears in normal listings. Any other
+    // child keeps its parent.
+    if (
+      hasBtwForkSessionTag(registeredTags) &&
+      updatedTags !== undefined &&
+      !hasBtwForkSessionTag(updatedTags)
+    ) {
+      await DroidRequestHandler.promoteBtwSessionIfNeeded(sessionId);
 
-      // When btw-fork tags are cleared (promotion), move the session files
-      // from sessions/btw/ to the proper project directory so the session
-      // persists across restarts and appears in normal listings.
-      const hasBtwTag = typedParams.tags.some(
-        (t) => t.name === SESSION_TAG_BTW_FORK
-      );
-      if (!hasBtwTag) {
-        DroidRequestHandler.promoteBtwSessionIfNeeded(sessionId);
-
-        // Clear the parent link so the promoted session appears as a
-        // top-level entry in the sidebar instead of a subsession.
-        const sessionState = this.droidRegistry.getSessionState(sessionId);
-        if (sessionState?.callingSessionId) {
-          sessionState.callingSessionId = undefined;
-        }
+      // Clear the parent link so the promoted session appears as a
+      // top-level entry in the sidebar instead of a subsession.
+      const sessionState = this.droidRegistry.getSessionState(sessionId);
+      if (sessionState?.callingSessionId) {
+        sessionState.callingSessionId = undefined;
       }
     }
 
@@ -9065,7 +11134,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     if (!validation.isValid || validation.resolvedPath === undefined) {
       return validation;
     }
-    const gitDir = await DroidRequestHandler.runGitCommand(
+    const gitDir = await GitProcess.runGitCommand(
       ['rev-parse', '--git-dir'],
       validation.resolvedPath
     );
@@ -9087,18 +11156,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
         workingDirectory,
       });
     } catch (error) {
-      if (error instanceof ProtocolError) {
-        throw new ForwardedDroidRpcError('Failed to change working directory', {
-          code:
-            resolveJsonRpcErrorCode(error.metadata?.code) ??
-            JsonRpcErrorCode.INTERNAL_ERROR,
-          droidMessage:
-            typeof error.metadata?.message === 'string'
-              ? error.metadata.message
-              : error.message,
-          sessionId,
-        });
-      }
+      rethrowCodedDroidProtocolError(
+        error,
+        'Failed to change working directory',
+        sessionId
+      );
       throw error;
     }
 
@@ -9114,7 +11176,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleListFiles(
-    request: DaemonListFilesRequest
+    request: DaemonListFilesRequest,
+    accessScope: WorkspaceAccessScope
   ): Promise<DaemonListFilesResult> {
     const { sessionId, showHidden = false, path: scopePath } = request.params;
     const scoped = scopePath !== undefined;
@@ -9124,44 +11187,43 @@ export class DroidRequestHandler extends BaseRequestHandler {
       scoped,
     });
 
-    const cwd = await this.resolveSessionCwdWithoutLoading(
+    const cwd = await this.resolveSessionFolderWithoutLoading(
       sessionId,
       request.params.cwd
     );
     if (!cwd) {
-      throw new MetaError('Session  not found or has no working directory', {
+      throw new MetaError('Session not found or has no working directory', {
         sessionId,
       });
     }
+    await DroidRequestHandler.refuseViewerHomeFolderRead({
+      sessionId,
+      folder: cwd,
+      scope: accessScope,
+    });
 
     let normalizedScope: string | undefined;
     let listRoot = cwd;
     if (scopePath !== undefined) {
-      normalizedScope = scopePath
-        .replace(/\\/g, '/')
-        .replace(/^\.\//, '')
-        .replace(/\/+$/, '');
-      if (normalizedScope.length === 0) {
+      const scope = normalizeWorkspaceRelativePath(scopePath);
+      if (!scope.ok && scope.reason === 'empty') {
         throw new MetaError('ListFiles path must be a non-empty directory', {
           sessionId,
         });
       }
-      if (
-        normalizedScope.startsWith('/') ||
-        /^[A-Za-z]:\//.test(normalizedScope) ||
-        normalizedScope
-          .split('/')
-          .some((segment) => segment === '..' || segment === '.')
-      ) {
+      if (!scope.ok) {
         throw new MetaError(
           'ListFiles path must be a workspace-relative directory without ".." segments',
           { sessionId }
         );
       }
+      normalizedScope = scope.path;
+      // The folder read above, not a second reading of the session: it can
+      // move to another folder after a viewer's read of this one is allowed.
       const canonicalCwd =
         request.params.cwd !== undefined
           ? cwd
-          : await this.resolveCanonicalSessionCwd(sessionId, 'list files');
+          : await DroidRequestHandler.realSessionFolder(sessionId, cwd);
       listRoot = await this.resolveWorkspaceFileTarget({
         sessionId,
         filePath: normalizedScope,
@@ -9184,10 +11246,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // Cap the listing so a huge worktree can't produce a JSON-RPC response
     // larger than websocket transports allow. Clients needing paths beyond
     // the cap resolve them via SearchFiles, which searches the full list.
-    const MAX_LIST_FILES_RESULTS = 25_000;
-    // Leave ample headroom below the daemon relay's 8 MiB frame guard for
-    // JSON-RPC envelope fields and JSON escaping.
-    const MAX_LIST_FILES_BYTES = 4 * 1024 * 1024;
     const MAX_RIPGREP_OUTPUT_BYTES = 6 * 1024 * 1024;
     // Resolve outside the scan catch so an unavailable executable fails the
     // request instead of masquerading as a successfully empty workspace.
@@ -9197,9 +11255,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
     try {
       listing = await listFilesWithMetadata(listRoot, {
         maxBuffer: MAX_RIPGREP_OUTPUT_BYTES,
-        maxBytes: MAX_LIST_FILES_BYTES,
+        maxBytes: FILES_TAB_LIST_MAX_BYTES,
         showHidden,
-        maxFiles: MAX_LIST_FILES_RESULTS,
+        maxFiles: FILES_TAB_LIST_MAX_ENTRIES,
         ripgrepPath,
       });
     } catch (err) {
@@ -9246,7 +11304,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleSearchFiles(
-    request: DaemonSearchFilesRequest
+    request: DaemonSearchFilesRequest,
+    scope: WorkspaceAccessScope
   ): Promise<DaemonSearchFilesResult> {
     const {
       sessionId,
@@ -9262,21 +11321,23 @@ export class DroidRequestHandler extends BaseRequestHandler {
       length: query.length,
     });
 
-    // Get session state to access cwd
-    const sessionState = this.droidRegistry.getSessionState(sessionId);
-    const cwd =
-      request.params.cwd !== undefined
-        ? await this.resolveSessionCwdWithoutLoading(
-            sessionId,
-            request.params.cwd
-          )
-        : sessionState?.cwd;
+    const cwd = await this.resolveSessionFolderWithoutLoading(
+      sessionId,
+      request.params.cwd
+    );
     if (!cwd) {
-      throw new MetaError('Session  not found or has no working directory', {
+      throw new MetaError('Session not found or has no working directory', {
         sessionId,
       });
     }
+    await DroidRequestHandler.refuseViewerHomeFolderRead({
+      sessionId,
+      folder: cwd,
+      scope,
+    });
 
+    // Results are cwd-relative, so like a whole-workspace listing the search
+    // runs in the folder as saved and never needs a canonical cwd.
     return await searchFiles({
       cwd,
       query,
@@ -9284,6 +11345,60 @@ export class DroidRequestHandler extends BaseRequestHandler {
       showHidden,
       resolveRipgrepPath: () => this.resolveRipgrepPath(),
     });
+  }
+
+  private async handleResolveFileLinks(
+    request: DaemonResolveFileLinksRequest,
+    scope: WorkspaceAccessScope
+  ): Promise<DaemonResolveFileLinksResult> {
+    const { sessionId, messageId, tokens } = request.params;
+
+    // Link tokens come from chat content; log counts only.
+    logInfo('[Daemon] ResolveFileLinks received', {
+      sessionId,
+      count: tokens.length,
+    });
+
+    const cwd = await this.resolveSessionCwdWithoutLoading(sessionId);
+    if (!cwd) {
+      throw new MetaError('Session not found or has no working directory', {
+        sessionId,
+      });
+    }
+    await DroidRequestHandler.refuseViewerHomeFolderRead({
+      sessionId,
+      folder: expandTilde(cwd),
+      scope,
+    });
+    const sessionPath = findSessionFilePath({
+      factoryHome: getFactoryHome(),
+      factoryDirName: getFactoryDirName(),
+      sessionId,
+    });
+
+    const result = await resolveSessionFileLinks({
+      sessionId,
+      sessionPath: sessionPath ?? undefined,
+      cwd,
+      messageId,
+      tokens,
+      homedir: os.homedir(),
+      confineToCwd: scope.isSharedSessionMember,
+      resolveRipgrepPath: () => this.resolveRipgrepPath(),
+    });
+
+    // processedCount: tokens that resolved to an entry to open.
+    logInfo('[Daemon] ResolveFileLinks completed', {
+      sessionId,
+      count: result.links.length,
+      processedCount: result.links.filter(
+        (link) =>
+          link.kind === DaemonFileLinkKind.File ||
+          link.kind === DaemonFileLinkKind.Folder
+      ).length,
+    });
+
+    return result;
   }
 
   private async handleToggleMcpServer(
@@ -9445,15 +11560,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
       type: typedParams.type,
       url: typedParams.url,
       headers: typedParams.headers,
+      oauth: typedParams.oauth,
       command: typedParams.command,
       args: typedParams.args,
       env: typedParams.env,
     });
 
     if (response.error) {
-      throw new MetaError('Failed to add MCP server', {
+      throw new ForwardedDroidRpcError('Failed to add MCP server', {
         code: response.error.code,
-        message: response.error.message,
+        droidMessage: response.error.message,
+        sessionId: typedParams.sessionId,
         data: response.error.data,
       });
     }
@@ -9550,12 +11667,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const rejections = (await Promise.allSettled(refreshes)).filter(
       (result): result is PromiseRejectedResult => result.status === 'rejected'
     );
-    // A requested stop must not mask another worker's real failure.
+    // A connection-ended rejection must not mask another worker's real failure.
     const failure =
-      rejections.find(
-        ({ reason }) =>
-          !(reason instanceof ProcessExitError && reason.isRequestedStop)
-      ) ?? rejections[0];
+      rejections.find(({ reason }) => !isDroidConnectionEnded(reason)) ??
+      rejections[0];
     if (failure) {
       throw failure.reason;
     }
@@ -9563,20 +11678,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleListMcpTools(
+    context: IAuthedDaemonConnection,
     request: DaemonListMcpToolsRequest
   ): Promise<DaemonListMcpToolsResult> {
     logInfo('[Daemon] Droid ListMcpTools method called');
 
-    const { params: typedParams } = request;
-    const client = this.droidRegistry.getDroidClient(typedParams.sessionId);
-
-    if (!client) {
-      throw new MetaError('No active session found for ID', {
-        sessionId: typedParams.sessionId,
-      });
-    }
-
-    // Forward to CLI via droid client
+    const { sessionId } = request.params;
+    const client = await this.connectedTargetSessionClient(context, sessionId);
     const response = await client.listMcpTools();
 
     if (response.error) {
@@ -9591,19 +11699,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleListMcpServers(
-    request: DaemonListMcpServersRequest
+    context: IAuthedDaemonConnection,
+    request: DaemonListMcpServersRequest,
+    scope: WorkspaceAccessScope
   ): Promise<DaemonListMcpServersResult> {
     logInfo('[Daemon] Droid ListMcpServers method called');
 
-    const { params: typedParams } = request;
-    const client = this.droidRegistry.getDroidClient(typedParams.sessionId);
-
-    if (!client) {
-      throw new MetaError('No active session found for ID', {
-        sessionId: typedParams.sessionId,
-      });
-    }
-
+    const { sessionId } = request.params;
+    const client = await this.connectedTargetSessionClient(context, sessionId);
     const response = await client.listMcpServers();
 
     if (response.error) {
@@ -9614,7 +11717,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
     }
 
-    return DaemonListMcpServersResultSchema.parse(response.result);
+    const result = DaemonListMcpServersResultSchema.parse(response.result);
+    if (!scope.isSharedSessionViewer) return result;
+    return {
+      ...result,
+      servers: result.servers.map(withoutPendingMcpSignIn),
+    };
   }
 
   private async handleToggleMcpTool(
@@ -9654,21 +11762,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
   ): Promise<McpSuccessResult> {
     logInfo('[Daemon] Droid SubmitMcpAuthCode method called');
 
-    const { params: typedParams } = request;
-    const client = this.droidRegistry.getDroidClient(typedParams.sessionId);
+    const { sessionId, ...params } = request.params;
+    const client = this.droidRegistry.getDroidClient(sessionId);
 
     if (!client) {
-      throw new MetaError('No active session found for ID', {
-        sessionId: typedParams.sessionId,
-      });
+      throw new MetaError('No active session found for ID', { sessionId });
     }
 
     // Forward to CLI via droid client
-    const response = await client.submitMcpAuthCode({
-      serverName: typedParams.serverName,
-      code: typedParams.code,
-      state: typedParams.state,
-    });
+    const response = await client.submitMcpAuthCode(params);
 
     if (response.error) {
       throw new MetaError('Failed to submit MCP auth code', {
@@ -9686,21 +11788,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
   ): Promise<McpSuccessResult> {
     logInfo('[Daemon] Droid SubmitMcpAuthError method called');
 
-    const { params: typedParams } = request;
-    const client = this.droidRegistry.getDroidClient(typedParams.sessionId);
+    const { sessionId, ...params } = request.params;
+    const client = this.droidRegistry.getDroidClient(sessionId);
 
     if (!client) {
-      throw new MetaError('No active session found for ID', {
-        sessionId: typedParams.sessionId,
-      });
+      throw new MetaError('No active session found for ID', { sessionId });
     }
 
-    const response = await client.submitMcpAuthError({
-      serverName: typedParams.serverName,
-      error: typedParams.error,
-      errorDescription: typedParams.errorDescription,
-      state: typedParams.state,
-    });
+    const response = await client.submitMcpAuthError(params);
 
     if (response.error) {
       throw new MetaError('Failed to submit MCP auth error', {
@@ -9845,6 +11940,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
+   * A session's tags from the registry, or from its settings file when it is
+   * not loaded.
+   */
+  getSessionTags(sessionId: string): DaemonSessionState['tags'] {
+    const liveTags = this.droidRegistry.getSessionState(sessionId)?.tags;
+    if (liveTags) return liveTags;
+    const settingsPath = DroidRequestHandler.getSessionSettingsPath(sessionId);
+    return settingsPath
+      ? DroidRequestHandler.readSessionSettings(settingsPath)?.tags
+      : undefined;
+  }
+
+  /**
    * Gets the path to a session's settings file.
    * Returns null if session file doesn't exist or if sessionId is invalid.
    */
@@ -9893,6 +12001,83 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
+   * Why the daemon's session cloud sync would keep this session's record on
+   * this machine, or `undefined` when it would carry it. The tags come from
+   * the settings file beside the transcript; a session with no file yet, or
+   * an unreadable one, reads as untagged. The archive mirror asks here right
+   * before it writes, so the setting is read from disk now, as the
+   * transcript sync reads it.
+   */
+  static async resolveSessionCloudSyncIneligibility(
+    sessionId: string
+  ): Promise<CloudSessionSyncIneligibility | undefined> {
+    return await resolveCloudSessionSyncIneligibility(
+      DroidRequestHandler.readCurrentSessionSettings(sessionId)?.tags,
+      { fresh: true }
+    );
+  }
+
+  /**
+   * The same question for the session's contents, asked as the process
+   * running the session asks it: a Missions 2.0 agent follows its
+   * orchestrator's Cloud Sync, recorded on its tag, and off wins; then the
+   * daemon-wide and organization setting, then the session's own
+   * directory's, read from the transcript's saved cwd (a saved `~` expanded
+   * first), and the runtime settings overlay its worker was spawned with,
+   * taken from the hosted session's state when the daemon has it. Attention
+   * events carry a prompt's text, so they follow this rule; the archive
+   * mirror, which moves no contents, keeps
+   * {@link resolveSessionCloudSyncIneligibility}, so an existing record of
+   * such a session is still archived and restored.
+   */
+  static async resolveSessionContentsCloudSyncIneligibility(
+    sessionId: string,
+    state?: Pick<
+      DaemonSessionState,
+      'runtimeSettingsPath' | 'runtimeSettingsSource' | 'runtimeSettingsSha256'
+    >
+  ): Promise<CloudSessionSyncIneligibility | undefined> {
+    const tags =
+      DroidRequestHandler.readCurrentSessionSettings(sessionId)?.tags;
+    if (getMissionV2CloudSync(tags) === false) {
+      return CloudSessionSyncIneligibility.SessionExcluded;
+    }
+    const cwd = await DroidRequestHandler.readSessionCwdFromDisk(sessionId);
+    return await resolveCloudSessionSyncIneligibility(tags, {
+      cwd: cwd === undefined ? undefined : expandTilde(cwd),
+      runtimeSettings: DroidRequestHandler.sessionRuntimeSettingsOf(state),
+    });
+  }
+
+  /**
+   * The overlay a hosted session's worker reads, with the authority it was
+   * approved under when the daemon minted one, so the daemon verifies the
+   * same bytes the worker does.
+   */
+  private static sessionRuntimeSettingsOf(
+    state:
+      | Pick<
+          DaemonSessionState,
+          | 'runtimeSettingsPath'
+          | 'runtimeSettingsSource'
+          | 'runtimeSettingsSha256'
+        >
+      | undefined
+  ): SessionRuntimeSettings | undefined {
+    if (!state?.runtimeSettingsPath) return undefined;
+    return {
+      path: state.runtimeSettingsPath,
+      authority:
+        state.runtimeSettingsSource && state.runtimeSettingsSha256
+          ? {
+              source: state.runtimeSettingsSource,
+              sha256: state.runtimeSettingsSha256,
+            }
+          : undefined,
+    };
+  }
+
+  /**
    * Reads session settings from the settings file.
    * Returns null if file doesn't exist or is invalid.
    */
@@ -9931,16 +12116,21 @@ export class DroidRequestHandler extends BaseRequestHandler {
         }
       );
     }
-    const settings = mutateSessionSettingsAtomicSync(settingsPath, mutator, {
-      replaceUnreadable: true,
-    });
+    const { settings, mtimeMs } = mutateSessionSettingsAtomicSync(
+      settingsPath,
+      mutator,
+      { replaceDamaged: true }
+    );
     // The index's freshness is the writer's job, and pickers that list from it
     // would otherwise keep showing an archived session until the next refresh.
-    noteSessionIndexSettingsMutation({
-      sessionId: path.basename(settingsPath, '.settings.json'),
-      settingsPath,
-      settings,
-    });
+    // A write whose version could not be read is left to that refresh.
+    if (mtimeMs !== undefined) {
+      noteSessionIndexSettingsMutation({
+        sessionId: path.basename(settingsPath, '.settings.json'),
+        settings,
+        settingsMtimeMs: mtimeMs,
+      });
+    }
     return settings;
   }
 
@@ -9965,10 +12155,28 @@ export class DroidRequestHandler extends BaseRequestHandler {
         archivedAt,
       })
     );
+    // An archived session takes no new messages, including goal
+    // continuations. Not awaited: a worker that keeps the one it holds, or
+    // is slow to answer, runs it, and the archive is done all the same.
+    void this.sessionGoals.end(sessionId);
+    // Its loads and messages are refused from here on, so the session starts
+    // no worker its restrictions could apply to.
+    this.droidRegistry.endSessionLifetime(sessionId);
     await sessionIndexCache.invalidate(sessionId);
     this.droidRegistry.setSessionArchivedAt(sessionId, archivedAt);
+    await this.forwardedSessionClients.forget(sessionId);
     this.attentionProducer?.noteSessionArchived(sessionId);
-    await this.syncArchiveToBackend(sessionId);
+    // Not awaited: the settings file is what every client lists from, so the
+    // archive is done here, and a slow or stalled backend must not hold up
+    // the archive response or a worktree teardown archiving its sessions one
+    // by one. The per-session queue still delivers archive and restore to
+    // the backend in the order they happened.
+    void this.syncArchiveToBackend(sessionId).catch((error: unknown) =>
+      logWarn('[Daemon] Cloud archive sync failed', {
+        sessionId,
+        errorName: getErrorName(error),
+      })
+    );
     this.droidRegistry.broadcastSessionArchiveStateChanged({
       sessionId,
       archivedAt,
@@ -9989,7 +12197,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     sessionId: string,
     attempt = 0
   ): Promise<void> {
-    const outcome = await this.enqueueCloudArchiveStateSync(
+    const outcome = await DroidRequestHandler.enqueueSessionOperation(
+      this.cloudSessionSyncs,
       sessionId,
       async () =>
         DroidRequestHandler.isSessionArchived(sessionId)
@@ -9998,7 +12207,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     );
     if (
       outcome !== CloudSessionSyncOutcome.RecordMissing ||
-      attempt >= CLOUD_ARCHIVE_RETRY_MAX_ATTEMPTS
+      attempt >= CLOUD_SYNC_RETRY_MAX_ATTEMPTS
     ) {
       return;
     }
@@ -10006,7 +12215,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       () => {
         void this.syncArchiveToBackend(sessionId, attempt + 1);
       },
-      CLOUD_ARCHIVE_RETRY_BASE_DELAY_MS * 2 ** attempt
+      CLOUD_SYNC_RETRY_BASE_DELAY_MS * 2 ** attempt
     ).unref();
   }
 
@@ -10029,7 +12238,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     wasArchived: boolean,
     attempt = 0
   ): Promise<void> {
-    const outcome = await this.enqueueCloudArchiveStateSync(
+    const outcome = await DroidRequestHandler.enqueueSessionOperation(
+      this.cloudSessionSyncs,
       sessionId,
       async () => {
         if (DroidRequestHandler.isSessionArchived(sessionId)) {
@@ -10061,7 +12271,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       }
     );
     if (outcome !== CloudSessionSyncOutcome.Failed) return;
-    if (attempt >= CLOUD_ARCHIVE_RETRY_MAX_ATTEMPTS) {
+    if (attempt >= CLOUD_SYNC_RETRY_MAX_ATTEMPTS) {
       logWarn('[Daemon] Gave up restoring the session cloud record', {
         sessionId,
         attempt,
@@ -10082,7 +12292,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
           attempt + 1
         );
       },
-      CLOUD_ARCHIVE_RETRY_BASE_DELAY_MS * 2 ** attempt
+      CLOUD_SYNC_RETRY_BASE_DELAY_MS * 2 ** attempt
     ).unref();
   }
 
@@ -10096,34 +12306,98 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * Runs `sync` after every archive-state sync already queued for the
-   * session, so the backend receives archive and restore in the order they
-   * happened locally.
+   * Admits a request for `sessionId` after the one before it, once `check`
+   * settles. A request waits at most SESSION_ADMISSION_WAIT_MS for the one
+   * before it; then that request's check, if still pending, is abandoned and
+   * the request fails. A check that never settles therefore holds no later
+   * request, a Stop included, for longer, while a slow check with nothing
+   * behind it, such as an unanswered keychain prompt, still completes.
+   * A request that waited runs `recheck` once its turn comes: its own check
+   * ran on arrival and may predate the transcript that names the session's
+   * organization. Rechecking here rather than in the handler keeps requests
+   * in arrival order, which handlers rely on.
+   * `access` is the request's own outcome, abandonment included; `failed`
+   * resolves when the request is admitted.
    */
-  private enqueueCloudArchiveStateSync<T>(
+  private admitSessionRequest(
     sessionId: string,
-    sync: () => Promise<T>
+    check: Promise<void>,
+    recheck: () => Promise<void>
+  ): { access: Promise<void>; failed: Promise<boolean> } {
+    const abandonment = Promise.withResolvers<never>();
+    const previous = this.sessionAdmissions.get(sessionId);
+    const turn =
+      previous === undefined
+        ? Promise.resolve()
+        : withTimeout(previous.admitted, SESSION_ADMISSION_WAIT_MS).catch(
+            () => {
+              previous.abandon();
+              return previous.admitted;
+            }
+          );
+    // Abandonment cuts short only the arrival check, which may wait on a
+    // remote lookup. The recheck reuses the visibility that check resolved
+    // and reads the transcript synchronously, so it waits on neither.
+    const access = Promise.race([check, abandonment.promise]).then(async () => {
+      if (previous !== undefined) {
+        await turn;
+        await recheck();
+      }
+    });
+    // Settled at once, not after the wait, so a denial that lands while the
+    // request waits behind an earlier one is never an unhandled rejection.
+    const outcome = access.then(
+      () => false,
+      () => true
+    );
+    const failed = turn.then(() => outcome);
+    const admission = {
+      admitted: failed.then(() => undefined),
+      abandon: () =>
+        abandonment.reject(
+          new MetaError('Session access check took too long', { sessionId })
+        ),
+    };
+    this.sessionAdmissions.set(sessionId, admission);
+    void admission.admitted.then(() => {
+      if (this.sessionAdmissions.get(sessionId) === admission) {
+        this.sessionAdmissions.delete(sessionId);
+      }
+    });
+    return { access, failed };
+  }
+
+  /**
+   * Runs each session's operations in arrival order, without letting a failed
+   * operation block later ones.
+   */
+  private static enqueueSessionOperation<T>(
+    operations: Map<string, Promise<void>>,
+    sessionId: string,
+    operation: () => Promise<T>
   ): Promise<T> {
-    const previous =
-      this.cloudArchiveStateSyncs.get(sessionId) ?? Promise.resolve();
-    const result = previous.then(sync);
+    const previous = operations.get(sessionId) ?? Promise.resolve();
+    const result = previous.then(operation);
     const tail = result.then(
       () => undefined,
       () => undefined
     );
-    this.cloudArchiveStateSyncs.set(sessionId, tail);
+    operations.set(sessionId, tail);
     void tail.then(() => {
-      if (this.cloudArchiveStateSyncs.get(sessionId) === tail) {
-        this.cloudArchiveStateSyncs.delete(sessionId);
+      if (operations.get(sessionId) === tail) {
+        operations.delete(sessionId);
       }
     });
     return result;
   }
 
   /**
-   * Mirrors daemon-owned archive and recovered-settings changes to the
+   * Mirrors daemon-owned archive, title and recovered-settings changes to the
    * session's cloud record, the way the CLI does through `CloudSyncService`.
-   * Never throws: the outcome says how the write ended.
+   * Never throws: the outcome says how the write ended. Consent is read at
+   * every attempt, so a queued or retried write honours a refusal saved after
+   * it was scheduled. With `scope`, the write is sent only while the daemon's
+   * credentials still name it, and the scope chooses the session routes.
    *
    * Without this, the cloud record can restore stale archive or worktree state
    * when the client merges local and backend session lists.
@@ -10132,35 +12406,34 @@ export class DroidRequestHandler extends BaseRequestHandler {
     sessionId,
     endpoint,
     body,
+    scope,
   }: {
     sessionId: string;
-    endpoint: 'archive' | 'unarchive' | 'update-settings';
+    endpoint: 'archive' | 'unarchive' | 'update-settings' | 'update-title';
     body?: unknown;
+    scope?: CredentialScope;
   }): Promise<CloudSessionSyncOutcome> {
     // Airgap forbids egress, and its synthetic auth token would pass the
     // checks below.
     if (this.runtimeAuthConfig.airgapEnabled) {
       return CloudSessionSyncOutcome.NotApplicable;
     }
-    const settingsPath = DroidRequestHandler.getSessionSettingsPath(sessionId);
-    if (
-      settingsPath &&
-      isSessionCloudSyncExcluded(
-        DroidRequestHandler.readSessionSettings(settingsPath)?.tags
-      )
-    ) {
+    // Session data is about to leave the machine: read what the transcript
+    // sync would read, not a remembered answer.
+    const ineligibility =
+      await DroidRequestHandler.resolveSessionCloudSyncIneligibility(sessionId);
+    if (ineligibility === CloudSessionSyncIneligibility.CloudSyncDisabled) {
+      logInfo('[Daemon] Session cloud sync disabled', {
+        sessionId,
+        operation: endpoint,
+        reason: ineligibility,
+      });
+    }
+    if (ineligibility !== undefined) {
       return CloudSessionSyncOutcome.NotApplicable;
     }
     try {
-      if (!(await isCloudSessionSyncEnabled())) {
-        logInfo('[Daemon] Session cloud sync disabled', {
-          sessionId,
-          operation: endpoint,
-          reason: 'cloud_sync_disabled',
-        });
-        return CloudSessionSyncOutcome.NotApplicable;
-      }
-      if (!(await getAuthToken(this.runtimeAuthConfig))) {
+      if (!scope && !(await getAuthToken(this.runtimeAuthConfig))) {
         logWarn('[Daemon] Session cloud sync missing auth token', {
           sessionId,
           operation: endpoint,
@@ -10180,7 +12453,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
       // An organization with a direct Prem host keeps its session records on
       // Prem, under the cloud-sync routes, as the CLI's CloudSyncService does.
-      const onPrem = Boolean(await getPremBaseHost(this.runtimeAuthConfig));
+      const onPrem = Boolean(
+        scope
+          ? scope.premBaseHost
+          : await getPremBaseHost(this.runtimeAuthConfig)
+      );
       const sessionsPath = onPrem
         ? '/api/apps/cloud-sync/sessions'
         : '/api/sessions';
@@ -10190,6 +12467,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
           method: 'POST',
           body,
           target: onPrem ? BackendTargetType.Prem : BackendTargetType.Global,
+          scope,
         }
       );
       return CloudSessionSyncOutcome.Synced;
@@ -10201,6 +12479,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
         statusCode,
         cause: error,
       });
+      // A 404 that is not a missing record: the record holds only sync-off
+      // metadata, which a content write cannot replace on any attempt.
+      if (
+        getApiErrorCode(error) === CloudSyncBatchErrorCode.MetadataOnlySession
+      ) {
+        return CloudSessionSyncOutcome.Rejected;
+      }
       if (
         statusCode !== undefined &&
         MISSING_CLOUD_SESSION_STATUS_CODES.has(statusCode)
@@ -10237,29 +12522,83 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
   }
 
+  private assertSessionIdle(sessionId: string): void {
+    const workingState =
+      this.droidRegistry.getSessionState(sessionId)?.workingState;
+    if (workingState !== undefined && workingState !== DroidWorkingState.Idle) {
+      throw new MetaError('Session is still working', {
+        code: JsonRpcErrorCode.CONFLICT,
+        sessionId,
+        value: workingState,
+      });
+    }
+  }
+
   /**
-   * Archives a session by setting archivedAt in its settings file.
+   * The background work the session's worker counts for it now. Undefined
+   * when no worker can say: none is registered, it predates the request, it
+   * could not count or did not answer in time, or another worker took the
+   * session over while this one counted.
+   */
+  private async readBackgroundWork(
+    sessionId: string
+  ): Promise<number | undefined> {
+    const client = this.droidRegistry.getDroidClient(sessionId);
+    if (!client) return undefined;
+    try {
+      const backgroundWork = await client.readBackgroundWork(sessionId);
+      return this.droidRegistry.getDroidClient(sessionId) === client
+        ? backgroundWork
+        : undefined;
+    } catch (error) {
+      logWarn('[Daemon] Archive could not read the session background work', {
+        sessionId,
+        cause: error,
+      });
+      return undefined;
+    }
+  }
+
+  /**
+   * Archives a session by setting archivedAt in its settings file. Without
+   * `force` it refuses a session that is not idle, and an idle one whose
+   * worker still counts background work for it. It always refuses the
+   * user's top-level session: Prem refuses to archive it too, so archiving
+   * it here would leave a session Prem keeps returning and this daemon
+   * refuses to load.
    */
   private async handleArchiveSession(
     context: IAuthedDaemonConnection,
     request: DaemonArchiveSessionRequest
   ): Promise<DaemonArchiveSessionResult> {
     const { sessionId, force } = request.params;
+    const startedAt = Date.now();
 
     logInfo('[Daemon] ArchiveSession received', { sessionId });
 
-    const workingState =
-      this.droidRegistry.getSessionState(sessionId)?.workingState;
+    const tags = this.getSessionTags(sessionId);
     if (
-      force !== true &&
-      workingState !== undefined &&
-      workingState !== DroidWorkingState.Idle
+      getMissionV2SessionKind(tags) === MissionV2SessionKind.TopLevel ||
+      hasTopLevelMissionV2Marker(tags)
     ) {
-      throw new MetaError('Session is still working', {
+      throw new MetaError("The Personal Partner session can't be archived", {
         code: JsonRpcErrorCode.CONFLICT,
         sessionId,
-        value: workingState,
       });
+    }
+
+    if (force !== true) {
+      this.assertSessionIdle(sessionId);
+      const backgroundWork = await this.readBackgroundWork(sessionId);
+      // A turn can have started while the worker counted.
+      this.assertSessionIdle(sessionId);
+      if (backgroundWork !== undefined && backgroundWork > 0) {
+        throw new MetaError('Session still has background work', {
+          code: JsonRpcErrorCode.CONFLICT,
+          sessionId,
+          reason: DaemonArchiveRefusalReason.BackgroundWork,
+        });
+      }
     }
 
     // Checked here rather than in archiveSession, which worktree cleanup
@@ -10288,16 +12627,22 @@ export class DroidRequestHandler extends BaseRequestHandler {
       })
     );
 
-    logInfo('[Daemon] Session archived', { sessionId, timestamp: archivedAt });
+    logInfo('[Daemon] Session archived', {
+      sessionId,
+      timestamp: archivedAt,
+      durationMs: Date.now() - startedAt,
+    });
 
     return { success: true, archivedAt };
   }
 
   /**
    * Unarchives a session by removing archivedAt from its settings file.
+   * `arrivedAt` is when the request reached the daemon (ms).
    */
   private async handleUnarchiveSession(
-    request: DaemonUnarchiveSessionRequest
+    request: DaemonUnarchiveSessionRequest,
+    arrivedAt: number
   ): Promise<DaemonUnarchiveSessionResult> {
     const { sessionId } = request.params;
 
@@ -10313,7 +12658,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // constructing a child from the old transcript. Let it finish while the
     // archived flag continues to reject new loads, then recovery can remove
     // that child before making the session available again.
-    const pendingLoad = this.pendingLoadOperations.get(sessionId);
+    const pendingLoad = this.sessionLoads.pendingLoad(sessionId);
     if (pendingLoad) {
       try {
         await pendingLoad;
@@ -10324,6 +12669,18 @@ export class DroidRequestHandler extends BaseRequestHandler {
           cause: error,
         });
       }
+    }
+
+    // A worker that agrees to unload refuses every request until it has
+    // closed, so a session restored while it closes has its next prompt and
+    // load refused. The restore therefore waits for the answer, until
+    // SESSION_ADMISSION_WAIT_MS after the request arrived, whatever it spent
+    // queued behind another archive or restore. Past that it is applied with
+    // the ask still out.
+    const unloadAsk = this.droidRegistry.getSessionState(sessionId)?.unloadAsk;
+    const remainingMs = arrivedAt + SESSION_ADMISSION_WAIT_MS - Date.now();
+    if (unloadAsk && remainingMs > 0) {
+      await withTimeout(unloadAsk, remainingMs).catch(() => undefined);
     }
 
     await unarchiveSessionWithRecovery({
@@ -10349,16 +12706,24 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * Persist a manual session title to the session's .jsonl first line and
-   * broadcast a title-updated notification. Throws synchronously when the
-   * title cannot be written; the returned promise settles once the session
-   * caches have re-read the file, and never rejects.
+   * Persist a manual session title to the session's .jsonl first line,
+   * broadcast a title-updated notification, and start mirroring the title to
+   * the session's cloud record. Rejects when the title is blank or cannot be
+   * written; otherwise resolves with the saved, sanitized title once the
+   * session caches have re-read the file.
    */
-  private applyManualSessionTitle(
+  private async applyManualSessionTitle(
     sessionId: string,
     title: string,
     requestId?: string
-  ): Promise<void> {
+  ): Promise<string> {
+    const sanitizedTitle = sanitizeManualSessionTitle(title);
+    if (sanitizedTitle === undefined) {
+      throw new MetaError('Session title is blank', {
+        sessionId,
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+      });
+    }
     const sessionPath = findSessionFilePath({
       factoryHome: getFactoryHome(),
       factoryDirName: getFactoryDirName(),
@@ -10368,12 +12733,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
       throw new MetaError('Session file not found', { sessionId });
     }
 
-    const sanitizedTitle = sanitizeSessionTitle(title);
-    const rewritten = rewriteSessionSummaryLine(
+    const rewritten = await rewriteSessionSummaryLineAsync(
       sessionPath,
       (summary) => {
         summary.title = sanitizedTitle;
         summary.isSessionTitleManuallySet = true;
+        summary.sessionTitleUpdatedAt = Date.now();
         return summary;
       },
       {
@@ -10386,6 +12751,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
       throw new MetaError('Invalid session file: missing session summary');
     }
     const invalidated = sessionIndexCache.invalidate(sessionId);
+    // Not awaited, like the archive sync: the transcript is what every client
+    // on this machine lists from, so the rename is done here.
+    void this.syncManualTitleToBackend(sessionId, sanitizedTitle).catch(
+      (error: unknown) =>
+        logWarn('[Daemon] Cloud title sync failed', {
+          sessionId,
+          errorName: getErrorName(error),
+        })
+    );
 
     try {
       this.broadcastSessionNotification(sessionId, {
@@ -10401,7 +12775,151 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
     }
 
-    return invalidated;
+    await invalidated;
+    return sanitizedTitle;
+  }
+
+  /**
+   * Mirrors a manual title to the session's cloud record, so other clients
+   * show it whichever client renamed the session. Retries only a record that
+   * does not exist yet: a title stamped right after the session was created
+   * can reach the backend before the creating process posts the record. Any
+   * other failure drops the write, because the write carries only the title
+   * and the backend applies each one as it arrives: a later retry would
+   * replace a newer title another client wrote meanwhile. The missing-record
+   * retry has the same exposure for one backoff interval after the record is
+   * created, which the backend cannot fence yet. A retry sends nothing once
+   * the session's title has changed again, because that change queued its
+   * own write. The scope is read when the rename is queued, and every
+   * attempt is sent only under it.
+   */
+  private async syncManualTitleToBackend(
+    sessionId: string,
+    title: string,
+    scope = this.readTitleSyncScope(sessionId),
+    attempt = 0
+  ): Promise<void> {
+    const outcome = await DroidRequestHandler.enqueueSessionOperation(
+      this.cloudSessionSyncs,
+      sessionId,
+      async () => {
+        const authorized = await scope;
+        if (
+          !authorized ||
+          (attempt > 0 &&
+            (await DroidRequestHandler.readSessionTitle(sessionId)) !== title)
+        ) {
+          return CloudSessionSyncOutcome.NotApplicable;
+        }
+        // The title follows the consent of the process that runs the session:
+        // a Missions 2.0 agent its orchestrator's Cloud Sync, and every
+        // session its own tags and directory's.
+        const tags =
+          DroidRequestHandler.readCurrentSessionSettings(sessionId)?.tags;
+        const ineligibility =
+          getMissionV2CloudSync(tags) === false
+            ? CloudSessionSyncIneligibility.SessionExcluded
+            : await resolveCloudSessionSyncIneligibility(tags, {
+                cwd: await this.resolveSessionFolderWithoutLoading(sessionId),
+                fresh: true,
+              });
+        if (ineligibility !== undefined) {
+          logInfo('[Daemon] Session title cloud sync disabled', {
+            sessionId,
+            operation: 'update-title',
+            reason: ineligibility,
+          });
+          return CloudSessionSyncOutcome.NotApplicable;
+        }
+        return await this.syncSessionToBackend({
+          sessionId,
+          endpoint: 'update-title',
+          body: {
+            title,
+            isManuallySet: true,
+          } satisfies CloudSyncUpdateTitleRequest,
+          scope: authorized,
+        });
+      }
+    );
+    if (
+      outcome !== CloudSessionSyncOutcome.RecordMissing ||
+      attempt >= CLOUD_SYNC_RETRY_MAX_ATTEMPTS
+    ) {
+      return;
+    }
+    setTimeout(
+      () => {
+        void this.syncManualTitleToBackend(
+          sessionId,
+          title,
+          scope,
+          attempt + 1
+        );
+      },
+      CLOUD_SYNC_RETRY_BASE_DELAY_MS * 2 ** attempt
+    ).unref();
+  }
+
+  /**
+   * The scope a manual title may be published under: the daemon's, when the
+   * session belongs to its organization. A transcript that records no
+   * organization, as one created under an API key alone does, belongs to the
+   * signed-in one, as it does for the CLI that created the session's cloud
+   * record under those credentials. A session whose transcript cannot be
+   * read is not published. Never rejects, because it is read when the rename
+   * is queued but awaited only when the queue reaches it.
+   */
+  private async readTitleSyncScope(
+    sessionId: string
+  ): Promise<CredentialScope | undefined> {
+    try {
+      const scope = getCredentialScope(
+        await getFreshCredentialSnapshot(this.runtimeAuthConfig)
+      );
+      const sessionPath = findSessionFilePath({
+        factoryHome: getFactoryHome(),
+        factoryDirName: getFactoryDirName(),
+        sessionId,
+      });
+      return scope &&
+        sessionPath &&
+        isSessionVisibleForActiveOrg({
+          sessionOrganizationId:
+            await readValidatedSessionOrganizationId(sessionPath),
+          activeOrganizationId: scope.organizationId,
+        })
+        ? scope
+        : undefined;
+    } catch (error) {
+      logWarn('[Daemon] Failed to read the cloud title sync scope', {
+        sessionId,
+        cause: error,
+      });
+      return undefined;
+    }
+  }
+
+  /** The title in the session's transcript summary, if it can be read. */
+  private static async readSessionTitle(
+    sessionId: string
+  ): Promise<string | undefined> {
+    try {
+      const sessionPath = findSessionFilePath({
+        factoryHome: getFactoryHome(),
+        factoryDirName: getFactoryDirName(),
+        sessionId,
+      });
+      return sessionPath
+        ? (await readValidatedSessionSummary(sessionPath)).title
+        : undefined;
+    } catch (error) {
+      logWarn('[Daemon] Failed to read the session title', {
+        sessionId,
+        cause: error,
+      });
+      return undefined;
+    }
   }
 
   /**
@@ -10451,18 +12969,81 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * Renames a session by updating title in its .jsonl first line.
    */
   private async handleRenameSession(
+    context: IAuthedDaemonConnection,
     request: DaemonRenameSessionRequest
   ): Promise<DaemonRenameSessionResult> {
-    const { sessionId, title } = request.params;
+    const { sessionId, title, announce } = request.params;
 
     logInfo('[Daemon] RenameSession received', { sessionId });
 
     // Awaited so a client that lists sessions on the reply sees the new title.
-    await this.applyManualSessionTitle(sessionId, title, request.id);
+    const sanitizedTitle = await this.applyManualSessionTitle(
+      sessionId,
+      title,
+      request.id
+    );
+
+    const person = getConnectionPerson(context, sessionId);
+    if (person && (announce === true || getSharedSessionScope(context.user))) {
+      // Not awaited: the title is already saved and broadcast, so a slow worker
+      // append must not delay or time out the rename reply.
+      void this.announceSessionRename(sessionId, sanitizedTitle, person);
+    }
 
     logInfo('[Daemon] Session renamed', { sessionId });
 
     return { success: true };
+  }
+
+  // Best-effort, like sendAgentNotice: a rename still succeeds if the message fails.
+  private async announceSessionRename(
+    sessionId: string,
+    title: string,
+    person: Pick<MessageAuthor, 'userId' | 'name'>
+  ): Promise<void> {
+    const client = this.droidRegistry.getDroidClient(sessionId);
+    if (!client) {
+      logInfo('[Daemon] Rename message skipped, no worker', { sessionId });
+      return;
+    }
+    try {
+      await client.appendMessages(
+        {
+          messages: [
+            DroidRequestHandler.buildSessionRenameMessage(title, person),
+          ],
+        },
+        crypto.randomUUID()
+      );
+    } catch (error) {
+      logWarn('[Daemon] Could not add the rename message', {
+        sessionId,
+        errorName: getErrorName(error),
+      });
+    }
+  }
+
+  private static buildSessionRenameMessage(
+    title: string,
+    person: Pick<MessageAuthor, 'userId' | 'name'>
+  ): AppendMessagesParams['messages'][number] {
+    const actor = formatMessageAuthorName(person) ?? 'Someone';
+    const createdAt = Date.now();
+    return {
+      id: crypto.randomUUID(),
+      role: MessageRole.User,
+      visibility: MessageVisibility.UserOnly,
+      author: person,
+      sessionRename: { title },
+      content: [
+        {
+          type: MessageContentBlockType.Text,
+          text: `${actor} renamed this session to "${title}"`,
+        },
+      ],
+      createdAt,
+      updatedAt: createdAt,
+    };
   }
 
   /**
@@ -10500,10 +13081,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
     });
   }
 
-  private static async isSessionAccessibleForOrganization(
+  private static isSessionAccessibleForOrganization(
     orgVisibility: ActiveOrgVisibility,
     sessionId: string
-  ): Promise<boolean> {
+  ): boolean {
     if (orgVisibility.airgapEnabled) {
       return true;
     }
@@ -10519,8 +13100,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
     }
     try {
+      // Read synchronously: on the file system's worker threads the read can
+      // queue behind an exit's other file work, and a Stop that waits here
+      // reaches its turn only after the exit has closed the daemon.
       const organizationId =
-        await readValidatedSessionOrganizationId(sessionPath);
+        readValidatedSessionOrganizationIdSync(sessionPath);
       return DroidRequestHandler.isOrganizationIdAccessible(
         orgVisibility,
         organizationId
@@ -10541,45 +13125,89 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * A member may initialize only the session its `create` grant reserved,
-   * and only while no session with that id exists on this machine: the
-   * reserved id must never become a way to take over an existing transcript.
-   * A concurrent retry by the same member joins the pending attempt instead.
+   * A member may initialize the session its grant names (admission refuses
+   * any other) only with a `create` grant, and only while no session with
+   * that id exists on this machine: the reserved id must never become a way
+   * to take over an existing transcript. A concurrent retry by the same
+   * member joins the pending attempt instead.
    */
   private assertSharedSessionInitializeAllowed(
-    scope: DaemonSharedSessionScope,
-    requestedSessionId: string | undefined
+    scope: DaemonSharedSessionScope
   ): void {
-    if (
-      scope.mode !== SharedSessionGrantMode.Create ||
-      requestedSessionId !== scope.sessionId
-    ) {
-      throw new SessionNotFoundError(requestedSessionId ?? scope.sessionId);
+    if (scope.mode !== SharedSessionGrantMode.Create) {
+      throw new SessionNotFoundError(scope.sessionId);
     }
-    if (this.pendingInitializeOperations.has(scope.sessionId)) {
+    if (this.sessionLoads.pendingInitialize(scope.sessionId)) {
       return;
     }
-    if (
-      this.droidRegistry.getSessionState(scope.sessionId) ||
-      findSessionFilePath({
-        factoryHome: getFactoryHome(),
-        factoryDirName: getFactoryDirName(),
-        sessionId: scope.sessionId,
-      })
-    ) {
+    if (this.hasLocalSession(scope.sessionId)) {
       throw new SharedSessionAlreadyExistsError(scope.sessionId);
     }
   }
 
+  /**
+   * Whether a session with this id already exists on this machine, opened or
+   * only on disk. A pending initialize is not counted: a shared-session
+   * initialize joins it, while a history import must refuse it.
+   */
+  private hasLocalSession(sessionId: string): boolean {
+    return (
+      this.droidRegistry.getSessionState(sessionId) !== undefined ||
+      findSessionFilePath({
+        factoryHome: getFactoryHome(),
+        factoryDirName: getFactoryDirName(),
+        sessionId,
+      }) !== null
+    );
+  }
+
+  /**
+   * Initialization may create a new transcript, so it performs its ownership
+   * checks while resolving the requested session. Every other session-scoped
+   * RPC is checked here before its handler can read or mutate session state.
+   */
+  private async assertRequestSessionsAccessible(
+    context: IAuthedDaemonConnection,
+    daemonRequest: DaemonRequest,
+    topLevelSessionId: string | undefined,
+    visibility: () => Promise<ActiveOrgVisibility>
+  ): Promise<void> {
+    if (daemonRequest.method === DaemonDroidMethod.INITIALIZE_SESSION) {
+      return;
+    }
+    const sessionIds = new Set<string>();
+    if (topLevelSessionId !== undefined) {
+      sessionIds.add(topLevelSessionId);
+    }
+    if (
+      daemonRequest.method === DaemonDroidMethod.RESOLVE_PULL_REQUEST_STATUSES
+    ) {
+      for (const lookup of daemonRequest.params.lookups) {
+        sessionIds.add(lookup.subject.sessionId);
+      }
+    }
+    await Promise.all(
+      Array.from(sessionIds, async (sessionId) =>
+        this.assertSessionAccessibleForOrganization(
+          context,
+          sessionId,
+          visibility
+        )
+      )
+    );
+  }
+
   private async assertSessionAccessibleForOrganization(
     context: IAuthedDaemonConnection,
-    sessionId: string
+    sessionId: string,
+    visibility: () => Promise<ActiveOrgVisibility> = () =>
+      this.resolveOrgVisibility(context)
   ): Promise<void> {
     if (
-      !(await DroidRequestHandler.isSessionAccessibleForOrganization(
-        await this.resolveOrgVisibility(context),
+      !DroidRequestHandler.isSessionAccessibleForOrganization(
+        await visibility(),
         sessionId
-      ))
+      )
     ) {
       throw new SessionNotFoundError(sessionId);
     }
@@ -10591,7 +13219,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * Also deletes any stale project-dir copy that may have been created by
    * the parent CLI process before the btw-write fix.
    */
-  private static promoteBtwSessionIfNeeded(sessionId: string): void {
+  private static async promoteBtwSessionIfNeeded(
+    sessionId: string
+  ): Promise<void> {
     const sessionsDir = path.join(
       getFactoryHome(),
       getFactoryDirName(),
@@ -10599,6 +13229,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     );
     const btwDir = path.join(sessionsDir, 'btw');
     const btwJsonl = path.join(btwDir, `${sessionId}.jsonl`);
+    const btwSettings = path.join(btwDir, `${sessionId}.settings.json`);
 
     if (!fs.existsSync(btwJsonl)) {
       return; // Not in btw dir, nothing to move
@@ -10608,7 +13239,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       // The rewrite and the move share the append lock: a record appended in
       // between would otherwise be lost or left behind in the btw file.
       let projectDir: string | undefined;
-      rewriteSessionSummaryLine(
+      await rewriteSessionSummaryLineAsync(
         btwJsonl,
         (sessionStart) => {
           if (!sessionStart.cwd) return undefined;
@@ -10648,7 +13279,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
             fs.renameSync(btwJsonl, destJsonl);
 
             // Move settings file if it exists
-            const btwSettings = path.join(btwDir, `${sessionId}.settings.json`);
             if (fs.existsSync(btwSettings)) {
               fs.renameSync(btwSettings, destSettings);
             }
@@ -10657,6 +13287,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
         }
       );
       if (!projectDir) return;
+
+      // The backup holds the pre-promotion settings, still tagged btw-fork,
+      // and nothing reads a settings backup back, so it is dropped rather
+      // than moved next to the promoted session.
+      fs.rmSync(`${btwSettings}.bak`, { force: true });
 
       void sessionIndexCache.invalidate(sessionId);
 
@@ -10673,23 +13308,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleListSkills(
+    context: IAuthedDaemonConnection,
     request: DaemonListSkillsRequest
   ): Promise<DaemonListSkillsResult> {
     logInfo('[Daemon] Droid ListSkills method called');
 
-    const { params: typedParams } = request;
-    const client = this.droidRegistry.getDroidClient(typedParams.sessionId);
-
-    if (!client) {
-      throw new MetaError('No active session found for ID', {
-        sessionId: typedParams.sessionId,
-      });
-    }
-
-    // Forward to CLI via droid client
-    const response = await client.listSkills({
-      includeContent: typedParams.includeContent,
-    });
+    const { sessionId, includeContent, skillName } = request.params;
+    const client = await this.connectedTargetSessionClient(context, sessionId);
+    const response = await client.listSkills({ includeContent, skillName });
 
     if (response.error) {
       throw new MetaError('Failed to list skills', {
@@ -10792,21 +13418,56 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleListInstalledPlugins(
+    context: IAuthedDaemonConnection,
     request: DaemonListInstalledPluginsRequest
   ): Promise<DaemonListInstalledPluginsResult> {
     logInfo('[Daemon] Droid ListInstalledPlugins method called');
     const { params } = request;
-    const mgr = this.getSessionScopedPluginManager(params.sessionId);
+    const isSharedSessionMember =
+      getSharedSessionScope(context.user) !== undefined;
+    let mgr: PluginMarketplaceManager;
+    if (isSharedSessionMember) {
+      // A member reads only the session's project, so its listing never
+      // falls back to the daemon's launch directory.
+      const cwd = await this.resolveSessionCwdWithoutLoading(params.sessionId);
+      if (cwd === undefined) throw new SessionNotFoundError(params.sessionId);
+      mgr = PluginMarketplaceManager.getInstance().forWorkingDirectory(cwd);
+    } else {
+      mgr = this.getSessionScopedPluginManager(params.sessionId);
+    }
     const scope = params.scope ? parseSettingsLevel(params.scope) : undefined;
-    const entries = await mgr.listInstalledPluginStatuses(scope);
-    const plugins = entries.map(({ id, entry, active, managed, reason }) => ({
-      id,
-      ...entry,
-      active,
-      managed,
-      reason,
-    }));
-    return DaemonListInstalledPluginsResultSchema.parse({ plugins });
+    const { plugins: entries, loadWarnings } =
+      await mgr.listInstalledPluginsWithLoadWarnings(scope);
+    const plugins = entries
+      // The account records project installs without their project, so an
+      // inactive one may belong to any checkout on it.
+      .filter(
+        ({ entry, active }) =>
+          !isSharedSessionMember ||
+          entry.scope !== SettingsLevel.Project ||
+          active
+      )
+      .map(({ id, entry, active, managed, reason }) => ({
+        id,
+        ...entry,
+        // Blank rather than omitted, so clients whose schema requires the
+        // field keep the entry.
+        ...(isSharedSessionMember && { installPath: '' }),
+        active,
+        managed,
+        reason,
+      }));
+    return DaemonListInstalledPluginsResultSchema.parse({
+      plugins,
+      // A loader's error can quote paths from the account's home.
+      loadWarnings: isSharedSessionMember
+        ? loadWarnings.map(({ pluginId, component }) => ({
+            pluginId,
+            component,
+            error: '',
+          }))
+        : loadWarnings,
+    });
   }
 
   private async handleInstallPlugin(
@@ -10928,15 +13589,20 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
       result = {
         success: false,
-        error: 'Could not add the marketplace. Please check the source.',
+        error:
+          'Could not add the marketplace. Check that the source exists and that you can access it.',
       };
     }
+    // The policy denial carries no path and is the only actionable cause, so
+    // it survives the local-path redaction below.
     const safeResult =
-      isLocalSource && !result.success
+      isLocalSource &&
+      !result.success &&
+      result.reason !== PluginFailureReason.OrgPolicyDenied
         ? {
             ...result,
             error:
-              'Could not add the local marketplace. Please check the source.',
+              'Could not add the local marketplace. Check that the path exists and that you can read it.',
           }
         : result;
     logInfo('[Daemon] AddMarketplace completed', {
@@ -11139,6 +13805,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
       for (const inv of result.invalidAutomations) {
         automations.push({
           id: inv.id,
+          // Discovery resolves no id for a HEARTBEAT.md it cannot parse, and
+          // the entry has to stay addressable to be repaired.
+          uuid: readAutomationStateId(inv.path),
           name: inv.id,
           status: 'invalid',
           isValid: false,
@@ -11238,13 +13907,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
     request: DaemonRunAutomationRequest
   ): Promise<DaemonRunAutomationResult> {
     const resolved = request.params.computerId
-      ? await this.resolveComputerAutomation(
-          request.params.automationId,
-          request.params.computerId,
-          request.params.basePath,
-          request.params.skills,
-          request.params.memoryFiles
-        )
+      ? await this.resolveComputerAutomation({
+          ...request.params,
+          computerId: request.params.computerId,
+        })
       : await this.resolveLocalAutomation(request.params);
     return await applyAutomationModelFallback(resolved);
   }
@@ -11252,13 +13918,16 @@ export class DroidRequestHandler extends BaseRequestHandler {
   /**
    * Resolve automation metadata from the backend API for computer automations.
    */
-  private async resolveComputerAutomation(
-    automationId: string,
-    computerId: string,
-    basePath?: string,
-    skills?: AutomationScaffoldSkill[],
-    memoryFiles?: DaemonRunAutomationRequest['params']['memoryFiles']
-  ): Promise<DaemonRunAutomationResult> {
+  private async resolveComputerAutomation({
+    automationId,
+    computerId,
+    basePath,
+    skills,
+    memoryFiles,
+    executionTemplateBacked,
+  }: DaemonRunAutomationRequest['params'] & {
+    computerId: string;
+  }): Promise<DaemonRunAutomationResult> {
     logInfo('[Daemon] Resolving computer automation from backend', {
       automationId,
       computerId,
@@ -11322,22 +13991,32 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // even when no project root is supplied. The `/` fallback therefore only
     // fires for a pure proxy daemon that does not have the files on disk at all
     // — a case no project-root search could fix.
+    // The dispatch's word on whether the Computer is discarded after the
+    // run (see the mark below); a marked dispatch runs in its scaffold or
+    // not at all, only an unmarked one goes on to the root fallback.
+    const marked = executionTemplateBacked === true;
     let hosted = await this.discoverAutomationById(automation.id, basePath);
     if (!hosted) {
+      let rebuildFailure: unknown;
       // Run-time ensure: the computer's own files are the source of truth, but
       // when they are missing (e.g. the machine was re-provisioned) rebuild the
       // scaffold from the Firestore backup so the run has files to read. This
       // only fires when nothing is on disk, so existing computer files always
       // win and the two sources do not drift.
       try {
-        const { createAutomationScaffold } =
+        const { chooseAutomationDirName, createAutomationScaffold } =
           await import('../../automations/automation-loader');
         // Computer automations are user-level, so mirror the user-automations
         // directory resolution used by create (home dir + configured factory
         // dir) instead of the daemon cwd.
         const usesUserAutomationDirectory = basePath === undefined;
-        await createAutomationScaffold({
-          id: buildAutomationSlug(automation.name, automation.id),
+        const scaffoldBasePath = usesUserAutomationDirectory
+          ? getFactoryHome()
+          : resolveBasePathOrCwd(basePath);
+        const scaffoldFactoryDirName = usesUserAutomationDirectory
+          ? getFactoryDirName()
+          : undefined;
+        const scaffold = {
           uuid: automation.id,
           name: automation.name,
           ...(automation.description
@@ -11367,26 +14046,80 @@ export class DroidRequestHandler extends BaseRequestHandler {
           ...(automation.privacyLevel
             ? { privacyLevel: automation.privacyLevel }
             : {}),
-          basePath: usesUserAutomationDirectory
-            ? getFactoryHome()
-            : resolveBasePathOrCwd(basePath),
-          ...(usesUserAutomationDirectory
-            ? { factoryDirName: getFactoryDirName() }
+          basePath: scaffoldBasePath,
+          ...(scaffoldFactoryDirName
+            ? { factoryDirName: scaffoldFactoryDirName }
             : {}),
           // Skills carried on the run request (the automation's mirrored
           // content, or its fork source's) so a rebuilt scaffold is not
           // missing the skills the prompt depends on.
           ...(skills && skills.length > 0 ? { skills } : {}),
           ...(memoryFiles && memoryFiles.length > 0 ? { memoryFiles } : {}),
+          // The mark goes in before the scaffold can be discovered (see
+          // below for what it means); the restored state.json carries the
+          // previous run's, which a sync in between would act on.
+          hostedOnExecutionTemplate: marked,
+        };
+        await createAutomationScaffold({
+          ...scaffold,
+          id: chooseAutomationDirName({
+            basePath: scaffoldBasePath,
+            ...(scaffoldFactoryDirName
+              ? { factoryDirName: scaffoldFactoryDirName }
+              : {}),
+            name: automation.name,
+            automationId: automation.id,
+            unidentifiedHolder: 'possibly-own',
+          }),
         });
         hosted = await this.discoverAutomationById(automation.id, basePath);
         logInfo('[Daemon] Rebuilt missing computer automation scaffold', {
           automationId: automation.id,
         });
       } catch (cause) {
-        logWarn(
-          '[Daemon] Failed to rebuild missing computer automation scaffold',
-          { automationId: automation.id, cause }
+        rebuildFailure = cause;
+        // Two dispatches of one missing automation can both find nothing
+        // and build; the second's rename into place finds the first's
+        // scaffold published and is refused as one that exists. That
+        // scaffold is the one to run in, so discovery runs once more before
+        // the root fallback is taken.
+        hosted = await this.discoverAutomationById(automation.id, basePath);
+        if (hosted) {
+          logInfo(
+            '[Daemon] Computer automation scaffold was built by a concurrent dispatch',
+            { automationId: automation.id }
+          );
+        } else if (!marked) {
+          // The unmarked dispatch's only record of the failure, since it
+          // runs on in the root fallback; a marked one is refused below with
+          // the same classification in its error's metadata, and logging it
+          // here too would report one failure twice.
+          logWarn(
+            '[Daemon] Failed to rebuild missing computer automation scaffold',
+            { automationId: automation.id, ...classifyRebuildFailure(cause) }
+          );
+        }
+      }
+      if (!hosted && marked) {
+        // A marked dispatch runs in its scaffold or not at all: the root
+        // fallback below has neither the restored content nor the mark that
+        // routes the run's edits of the cloud-owned sections. So any failure
+        // of the rebuild (a restored state file that cannot take the mark,
+        // the disk refusing a write) fails the dispatch, and so does a
+        // rebuilt scaffold that discovery then did not find (a read error it
+        // swallows). The rebuild's failure, when there is one, goes into the
+        // metadata by name and code alone: its message and stack name paths
+        // on this machine (the mirrored skill files, the directory named
+        // after the automation), which the telemetry scrubber redacts only
+        // under a home directory.
+        throw new MetaError(
+          'Automation scaffold for a cloud-owned run could not be rebuilt or found after its rebuild; the dispatch is refused rather than run without it',
+          {
+            automationId: automation.id,
+            ...(rebuildFailure === undefined
+              ? {}
+              : classifyRebuildFailure(rebuildFailure)),
+          }
         );
       }
     }
@@ -11406,6 +14139,30 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
       if (!localWorkstreamId && workstreamId) {
         writeAutomationState(hosted.path, { workstreamId });
+      }
+      // Only the backend's explicit word marks the scaffold: the mark routes
+      // the run's edits of `memory/` and `skills/` to the backend and makes
+      // the run end upload only the daemon-owned memory files and no
+      // skills, and a backend that does not send the field has neither the
+      // edit endpoints nor the upload route that honours the mark. Inferring
+      // the mark from hydrated content or from the record's execution
+      // template would, against such a backend, fail every edit and drop
+      // the run's changes from the upload. The mark is set from every
+      // dispatch, so a `true` restored from an earlier flagged run's upload
+      // is cleared when this dispatch does not say so. (A scaffold rebuilt
+      // above already carries it; this is for the one that was on disk.)
+      // The mark is written on its own rather than merged as bookkeeping,
+      // since a state file one malformed field makes unreadable as state
+      // would otherwise keep the routing this dispatch did not ask for. A
+      // mark that cannot be saved (the state file is not a JSON object)
+      // fails the dispatch: a run started without it would edit the
+      // cloud-owned sections on this disk, and the upload would not carry
+      // the edits.
+      if (!setAutomationStateTemplateMark(hosted.path, marked)) {
+        throw new MetaError(
+          'Automation scaffold could not record its template mark: its state file is unreadable, and the dispatch is refused rather than run unmarked',
+          { automationId }
+        );
       }
       // The computer's own HEARTBEAT.md is the source of truth for the prompt,
       // model and name. The Firestore record is only the backup consumed by the
@@ -11493,26 +14250,38 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   /**
    * Discover an automation on the local filesystem by its UUID or directory
-   * name. Returns the descriptor when the automation is hosted here, or
-   * undefined when discovery ran successfully but found no match. Unlike
-   * {@link discoverAutomationById}, this propagates discovery errors so callers
-   * can distinguish "no local file" from "could not read the filesystem".
+   * name, or by UUID alone with `cloudIdOnly`: the id a backend caller holds
+   * is the record's, stamped into the directory's `memory/state.json`
+   * (`config.id`), and a directory merely named like another automation's
+   * id must not answer for it. Returns the descriptor when the automation is
+   * hosted here, or undefined when discovery ran and found no match;
+   * `degraded` says discovery could not read every automation directory, so
+   * a miss is not proof of absence. Unlike {@link discoverAutomationById},
+   * this propagates discovery errors so callers can distinguish "no local
+   * file" from "could not read the filesystem".
    */
   private async findHostedAutomationById(
     automationId: string,
-    basePath?: string
-  ): Promise<ValidAutomationDescriptor | undefined> {
+    options: { basePath?: string; cloudIdOnly?: boolean } = {}
+  ): Promise<{
+    automation: ValidAutomationDescriptor | undefined;
+    degraded: boolean;
+  }> {
     const { discoverAllAutomations } =
       await import('@factory/droid-core/automations');
     const discovery = await discoverAllAutomations(
-      resolveBasePathOrCwd(basePath)
+      resolveBasePathOrCwd(options.basePath)
     );
-    return discovery.automations.find(
-      (a): a is ValidAutomationDescriptor =>
-        a.isValid &&
-        Boolean(a.path) &&
-        (a.config.id === automationId || a.id === automationId)
-    );
+    return {
+      automation: discovery.automations.find(
+        (a): a is ValidAutomationDescriptor =>
+          a.isValid &&
+          Boolean(a.path) &&
+          (a.config.id === automationId ||
+            (!options.cloudIdOnly && a.id === automationId))
+      ),
+      degraded: discovery.degraded === true,
+    };
   }
 
   /**
@@ -11526,7 +14295,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     basePath?: string
   ): Promise<ValidAutomationDescriptor | undefined> {
     try {
-      return await this.findHostedAutomationById(automationId, basePath);
+      return (await this.findHostedAutomationById(automationId, { basePath }))
+        .automation;
     } catch (error) {
       logWarn('[Daemon] Failed to discover automation locally', {
         automationId,
@@ -11634,8 +14404,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * owner). The daemon owns the run exactly as it owns a scheduled dispatch:
    * same session setup, outcome tracking, and run-duration cap; only the
    * trigger source differs. Refusals come back as results rather than
-   * JSON-RPC errors so the caller can tell "not hosted here" and "already
-   * running" apart from a transport failure.
+   * JSON-RPC errors so the caller can tell "not hosted here" apart from a
+   * transport failure.
    *
    * The caller's connection is the run's identity: the spawned droid inherits
    * its credentials, so the caller must keep them valid for the run's
@@ -11652,6 +14422,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       sourceRunId,
       triggerContext,
       sourceAutomationName,
+      reservationId,
     } = request.params;
     logInfo('[Daemon] Droid DispatchAutomationRun method called', {
       automationId,
@@ -11674,10 +14445,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     const basePath = resolveBasePathOrCwd(request.params.basePath);
-    const automation = await this.findHostedAutomationById(
-      automationId,
-      basePath
-    );
+    const { automation } = await this.findHostedAutomationById(automationId, {
+      basePath,
+    });
     if (!automation) {
       return {
         success: false,
@@ -11688,30 +14458,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
       };
     }
 
-    const alreadyRunning: DaemonDispatchAutomationRunResult = {
-      success: false,
-      error: {
-        code: 'already_running',
-        message: 'Automation is already running on this machine',
-      },
-    };
-    // Registered runs key by directory slug (scheduler dispatches) or by the
-    // tag's automationId (client-driven runs, which may carry the UUID), so
-    // a match on either identifies a live run of this automation. The
-    // dispatcher repeats the slug check atomically with its reservation;
-    // this pass adds the UUID-keyed runs it cannot see.
-    const automationIds = new Set(
-      [automation.id, automation.config.id].filter(
-        (id): id is string => typeof id === 'string' && id.length > 0
-      )
-    );
-    const activeRun = this.getActiveAutomationRuns().find((run) =>
-      automationIds.has(run.automationId)
-    );
-    if (activeRun) {
-      return alreadyRunning;
-    }
-
     try {
       const { sessionId } = await this.dispatchAutomationRun({
         automationId: automation.id,
@@ -11719,6 +14465,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         basePath,
         triggerSource,
         chainSource,
+        ...(reservationId !== undefined ? { reservationId } : {}),
         // Only a chain dispatch carries either; a manual run has no source.
         ...(chainSource &&
         (triggerContext !== undefined || sourceAutomationName !== undefined)
@@ -11734,9 +14481,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
       return { success: true, sessionId };
     } catch (error) {
-      if (error instanceof AutomationRunInProgressError) {
-        return alreadyRunning;
-      }
       logWarn('[Daemon] Automation remote-triggered dispatch failed', {
         automationId,
         cause: error,
@@ -12002,6 +14746,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         paused: request.params.paused,
         workstreamId: request.params.workstreamId,
         creationSource: request.params.creationSource,
+        creationSessionId: request.params.creationSessionId,
         skills: request.params.skills,
         sessionPrivacy: request.params.sessionPrivacy,
         tags: request.params.tags,
@@ -12346,10 +15091,33 @@ export class DroidRequestHandler extends BaseRequestHandler {
       // on macOS), and a cwd-relative `.factory/automations/` is a location
       // that automation discovery, scheduling, and sync never scan -- forks
       // written there either fail outright or exist but stay invisible.
+      // The fork's id was minted by the backend for this request, so a folder
+      // already at the chosen name is never the fork's own. This write does
+      // not refuse an existing folder, so it checks before writing rather than
+      // overwrite another automation's HEARTBEAT.md.
+      const { chooseAutomationDirName } =
+        await import('../../automations/automation-loader');
       const automationsDir = resolveCreateAutomationPath(
-        request.params.localDirName,
+        chooseAutomationDirName({
+          basePath: getFactoryHome(),
+          factoryDirName: getFactoryDirName(),
+          name: request.params.localDirName,
+          automationId: request.params.automationId,
+          unidentifiedHolder: 'foreign',
+        }),
         request.params.automationId
       );
+      if (fsModule.existsSync(automationsDir)) {
+        logWarn(
+          '[Daemon] Fork automation folder and its id-suffixed folder are both taken',
+          { automationId: request.params.automationId }
+        );
+        return {
+          success: false,
+          error:
+            'Automation already exists, and its id-suffixed folder is taken too',
+        };
+      }
       await fsModule.promises.mkdir(automationsDir, { recursive: true });
       const heartbeatMetadata: Record<string, unknown> = {
         id: request.params.automationId,
@@ -12411,10 +15179,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
   ): Promise<DaemonApplyAutomationConfigResult> {
     let hosted: ValidAutomationDescriptor | undefined;
     try {
-      hosted = await this.findHostedAutomationById(
-        request.params.automationId,
-        request.params.basePath
-      );
+      hosted = (
+        await this.findHostedAutomationById(request.params.automationId, {
+          basePath: request.params.basePath,
+        })
+      ).automation;
     } catch (error) {
       // Discovery itself failed (filesystem/IO error), which is distinct from
       // "no local file here". Surface a hard failure so the backend does not
@@ -12464,6 +15233,182 @@ export class DroidRequestHandler extends BaseRequestHandler {
         error: error instanceof Error ? error.message : 'Unknown error',
       };
     }
+  }
+
+  /**
+   * The automation a content RPC (memory, skills, file, run outcome) names,
+   * resolved on this machine by its cloud record id alone; a refusal in the
+   * result shape every such RPC shares, so the backend tells "not hosted
+   * here" from "could not look".
+   *
+   * The directory slug is never a match (`cloudIdOnly`): these RPCs serve
+   * any org member the backend admits to the record, and a record stamped
+   * with another automation's slug must not reach that automation's files.
+   *
+   * Should two directories record one id (a scaffold copied with its
+   * state), the project one comes first, as it does for every other lookup.
+   *
+   * A discovery that could not read every automation directory
+   * (`degraded`) and found no match is a failed look, not a missing
+   * automation. The backend refuses either with 424 and changes no record
+   * of its own (only a host that holds the automation but no record of the
+   * run, `not_found`, leaves the backend record as the one to change); but
+   * `automation_not_found` tells the caller this computer does not hold the
+   * automation's files, which an unreadable host cannot vouch for, while
+   * `discovery_failed` sends them to droid's log on that computer, where
+   * the cause is.
+   */
+  private async resolveAutomationForContentRpc(automationId: string): Promise<
+    | { automationPath: string }
+    | {
+        error: {
+          code: 'automation_not_found' | 'discovery_failed';
+          message: string;
+        };
+      }
+  > {
+    const discoveryFailed = (message: string) =>
+      ({ error: { code: 'discovery_failed', message } }) as const;
+    let found: Awaited<ReturnType<typeof this.findHostedAutomationById>>;
+    try {
+      found = await this.findHostedAutomationById(automationId, {
+        cloudIdOnly: true,
+      });
+    } catch (error) {
+      logWarn('[Daemon] Automation discovery failed during content RPC', {
+        cause: error,
+      });
+      return discoveryFailed(
+        error instanceof Error ? error.message : 'Automation discovery failed'
+      );
+    }
+    if (found.automation) {
+      return { automationPath: found.automation.path };
+    }
+    if (found.degraded) {
+      logWarn('[Daemon] Automation discovery was degraded during content RPC', {
+        automationId,
+      });
+      return discoveryFailed(
+        'Some automation directories on this machine could not be read'
+      );
+    }
+    return {
+      error: {
+        code: 'automation_not_found',
+        message: 'Automation not found on this machine',
+      },
+    };
+  }
+
+  /**
+   * Serve one content RPC against the automation `automationId` names:
+   * {@link resolveAutomationForContentRpc}, then `serve` on the directory it
+   * found. Every content RPC goes through here, so each resolves by cloud
+   * id alone by construction, and each is hidden while the file tooling's
+   * flag is off: the backend's content routes answer not found then, and
+   * this daemon answers any client that can authenticate to it, so it
+   * answers as a host that holds no files for the caller, before looking.
+   */
+  private async serveHostedAutomation<T>(
+    automationId: string,
+    serve: (automationPath: string) => T | Promise<T>
+  ): Promise<
+    | T
+    | {
+        success: false;
+        error: {
+          code: 'automation_not_found' | 'discovery_failed';
+          message: string;
+        };
+      }
+  > {
+    if (!getFlag(FactoryFeatureFlags.AutomationMemoryTools)) {
+      logWarn('[Daemon] Content RPC refused: automation file tools are off', {
+        automationId,
+        featureFlag: FactoryFeatureFlags.AutomationMemoryTools.statsigName,
+      });
+      return {
+        success: false,
+        error: {
+          code: 'automation_not_found',
+          message: 'Automation not found on this machine',
+        },
+      };
+    }
+    const resolved = await this.resolveAutomationForContentRpc(automationId);
+    if ('error' in resolved) {
+      return { success: false, error: resolved.error };
+    }
+    return await serve(resolved.automationPath);
+  }
+
+  private handleAutomationMemoryList(
+    request: DaemonAutomationMemoryListRequest
+  ): Promise<DaemonAutomationMemoryListResult> {
+    return this.serveHostedAutomation(
+      request.params.automationId,
+      serveAutomationMemoryList
+    );
+  }
+
+  private handleAutomationMemoryRead(
+    request: DaemonAutomationMemoryReadRequest
+  ): Promise<DaemonAutomationMemoryReadResult> {
+    return this.serveHostedAutomation(
+      request.params.automationId,
+      (automationPath) =>
+        serveAutomationMemoryRead(automationPath, request.params.path)
+    );
+  }
+
+  private handleAutomationMemoryEdit(
+    request: DaemonAutomationMemoryEditRequest
+  ): Promise<DaemonAutomationMemoryEditResult> {
+    return this.serveHostedAutomation(
+      request.params.automationId,
+      (automationPath) =>
+        serveAutomationMemoryEdit(automationPath, request.params)
+    );
+  }
+
+  private handleAutomationRunOutcomeSet(
+    request: DaemonAutomationRunOutcomeSetRequest
+  ): Promise<DaemonAutomationRunOutcomeSetResult> {
+    return this.serveHostedAutomation(
+      request.params.automationId,
+      (automationPath) =>
+        serveAutomationRunOutcomeSet(automationPath, request.params)
+    );
+  }
+
+  private handleAutomationSkillsList(
+    request: DaemonAutomationSkillsListRequest
+  ): Promise<DaemonAutomationSkillsListResult> {
+    return this.serveHostedAutomation(
+      request.params.automationId,
+      serveAutomationSkillsList
+    );
+  }
+
+  private handleAutomationFileRead(
+    request: DaemonAutomationFileReadRequest
+  ): Promise<DaemonAutomationFileReadResult> {
+    return this.serveHostedAutomation(
+      request.params.automationId,
+      (automationPath) =>
+        serveAutomationFileRead(automationPath, request.params.path)
+    );
+  }
+
+  private handleAutomationFileEdit(
+    request: DaemonAutomationFileEditRequest
+  ): Promise<DaemonAutomationFileEditResult> {
+    return this.serveHostedAutomation(
+      request.params.automationId,
+      (automationPath) =>
+        serveAutomationFileEdit(automationPath, request.params)
+    );
   }
 
   /**
@@ -12543,26 +15488,111 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
   }
 
+  private async handleCreateSessionGoal(
+    context: IAuthedDaemonConnection,
+    request: DaemonCreateSessionGoalRequest
+  ): Promise<DaemonCreateSessionGoalResult> {
+    const { sessionId, prompt, maxContinuations, messageId } = request.params;
+    if (!canMachineScheduleCrons(this.machineType)) {
+      throw new MetaError('Goals are unavailable in workspace sandboxes.', {
+        code: JsonRpcErrorCode.INVALID_REQUEST,
+        reason: DaemonCronAdmissionFailureReason.WorkspaceSandbox,
+      });
+    }
+    if (!this.droidRegistry.reachesSessionGoal(context, sessionId)) {
+      throw new MetaError('A goal is set from its own session.', {
+        code: JsonRpcErrorCode.INVALID_REQUEST,
+      });
+    }
+    this.assertGoalCanBeSet(sessionId);
+    const goal = await this.sessionGoals.create(sessionId, {
+      prompt,
+      maxContinuations,
+      setIn: messageId,
+    });
+    return { goal };
+  }
+
+  /**
+   * Refuses a goal the session cannot be given as things stand. Any of it
+   * can stop holding while a worker answers.
+   */
+  private assertGoalCanBeSet(sessionId: string): void {
+    // A goal acts on the end of a turn, which reaches this daemon only from
+    // a worker registered here, and lasts only while one is.
+    if (
+      !this.droidRegistry.getDroidClient(sessionId) ||
+      this.droidRegistry.isSessionClosing(sessionId)
+    ) {
+      throw new MetaError(
+        'Goals are unavailable here: this host does not run the session, so it never sees its agent finish a turn.',
+        { code: JsonRpcErrorCode.INVALID_REQUEST }
+      );
+    }
+    // Hosts that share a Computer's sessions each run a worker of their
+    // own for one, and exactly one of them owns the session's loops. A goal
+    // set on any other would run beside the owner's, out of reach of a
+    // Stop there.
+    if (this.droidRegistry.isSessionHostedElsewhere(sessionId)) {
+      throw new MetaError(
+        "Goals are unavailable here: another host on this computer owns this session's loops. Set the goal in the session as that host runs it.",
+        { code: JsonRpcErrorCode.INVALID_REQUEST }
+      );
+    }
+    // An archive leaves the turn that is running to finish, and its agent
+    // can still call. The settings file says so first: the archive writes
+    // it before it ends the session's goal, and marks the registry only
+    // after waiting for the session index.
+    if (DroidRequestHandler.isSessionArchived(sessionId)) {
+      throw new MetaError(
+        'No goal was set: this session is archived. Tell the user it was not set, and that they can restore the session and ask again.',
+        { code: JsonRpcErrorCode.INVALID_REQUEST }
+      );
+    }
+  }
+
+  private async handleCancelSessionGoal(
+    context: IAuthedDaemonConnection,
+    request: DaemonCancelSessionGoalRequest
+  ): Promise<DaemonCancelSessionGoalResult> {
+    const { sessionId, goalId } = request.params;
+    // Only the id of the session's goal ends it: any other names a goal
+    // that is over already, and nothing of the session's is touched.
+    if (!this.droidRegistry.reachesSessionGoal(context, sessionId)) {
+      return { cancelled: false };
+    }
+    return { cancelled: await this.sessionGoals.cancel(sessionId, goalId) };
+  }
+
   private handleListCrons(
+    context: IAuthedDaemonConnection,
     request: DaemonListCronsRequest
   ): DaemonListCronsResult {
+    const { sessionId } = request.params;
+    // A session's goal is listed with its timers, to a caller that reaches it.
+    const goal =
+      sessionId !== undefined &&
+      this.droidRegistry.reachesSessionGoal(context, sessionId)
+        ? this.sessionGoals.get(sessionId)
+        : undefined;
     return {
       crons: this.cronRegistry.listCrons(request.params),
+      ...(goal && { goal }),
     };
   }
 
   private async handleCreateCron(
     request: DaemonCreateCronRequest
   ): Promise<DaemonCreateCronResult> {
-    if (
-      request.params.kind === 'root_prompt' &&
-      !this.supportsRootPromptCrons
-    ) {
-      throw new MetaError('Root prompt crons are not supported', {
-        reason: 'unsupported_root_prompt_cron_runtime',
-      });
+    if (!canMachineScheduleCrons(this.machineType)) {
+      throw new MetaError(
+        'Loops are unavailable in workspace sandboxes because they cannot be woken for scheduled runs.',
+        {
+          code: JsonRpcErrorCode.INVALID_REQUEST,
+          reason: DaemonCronAdmissionFailureReason.WorkspaceSandbox,
+        }
+      );
     }
-
     const created = this.cronRegistry.createCron(request.params);
     this.cronRuntime.sync();
     const cron = this.cronRegistry.getCron(created.id) ?? created;
@@ -12607,10 +15637,20 @@ export class DroidRequestHandler extends BaseRequestHandler {
           firstFireGuardUntil: undefined,
         }
       : undefined;
+    // Resuming, rescheduling, or editing a loop is the user deciding it should
+    // keep going, so its lifetime starts over; a pause is not, and the runtime
+    // never renews on a fire.
+    const touched =
+      status === 'active' || schedule !== undefined || payload !== undefined;
+    const expiresAt =
+      existing && touched
+        ? this.cronRegistry.sessionCronExpiresAt(schedule ?? existing.schedule)
+        : undefined;
     const cron = this.cronRegistry.updateCron(cronId, {
       ...(status ? { status } : {}),
       ...(schedulePatch ? { schedule: schedulePatch } : {}),
       ...payloadPatch,
+      ...(expiresAt ? { expiresAt } : {}),
     });
     this.cronRuntime.sync();
     return {
@@ -12627,349 +15667,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
     );
     this.cronRuntime.sync();
     return { deleted };
-  }
-
-  /**
-   * Maximum diff output size (2MB) to prevent memory issues with large diffs.
-   */
-  private static readonly MAX_DIFF_SIZE = 2 * 1024 * 1024;
-
-  /**
-   * Runs a git command in the given directory and returns the output.
-   * Returns null if the command fails.
-   */
-  private static async runGitCommand(
-    args: string[],
-    cwd: string,
-    maxOutputSize?: number,
-    {
-      preserveWhitespace = false,
-    }: Pick<GitCommandOptions, 'preserveWhitespace'> = {}
-  ): Promise<string | null> {
-    try {
-      const workload = wrapWorkloadCommand('git', args);
-      const proc = Bun.spawn([workload.command, ...workload.args], {
-        cwd,
-        env: { ...getProcessEnvironment(), LC_ALL: 'C' },
-        stdout: 'pipe',
-        stderr: 'pipe',
-      });
-
-      const chunks: Buffer[] = [];
-      let totalSize = 0;
-      const reader = proc.stdout.getReader();
-
-      // Read stdout with size limit
-
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        if (maxOutputSize && totalSize + value.length > maxOutputSize) {
-          const remaining = maxOutputSize - totalSize;
-          if (remaining > 0) {
-            chunks.push(Buffer.from(value.slice(0, remaining)));
-          }
-          totalSize = maxOutputSize;
-          proc.kill();
-          break;
-        }
-
-        chunks.push(Buffer.from(value));
-        totalSize += value.length;
-      }
-
-      await proc.exited;
-
-      if (proc.exitCode !== 0 && totalSize < (maxOutputSize ?? Infinity)) {
-        return null;
-      }
-
-      const output = Buffer.concat(chunks).toString('utf-8');
-      return preserveWhitespace ? output : output.trim();
-    } catch (err) {
-      logWarn('[Daemon] Failed to run process for output', { cause: err });
-      return null;
-    }
-  }
-
-  /** Reads `stream` until it ends, the limit is reached, or `signal` aborts. */
-  private static async readStreamWithLimit(
-    stream: ReadableStream<Uint8Array>,
-    maxOutputSize?: number,
-    onLimitExceeded?: () => void,
-    signal?: AbortSignal
-  ): Promise<string> {
-    const chunks: Buffer[] = [];
-    let totalSize = 0;
-    const reader = stream.getReader();
-    const cancel = () => {
-      reader.cancel().catch(() => {});
-    };
-    signal?.addEventListener('abort', cancel, { once: true });
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-
-        if (
-          maxOutputSize !== undefined &&
-          totalSize + value.length > maxOutputSize
-        ) {
-          const remaining = Math.max(0, maxOutputSize - totalSize);
-          if (remaining > 0) {
-            chunks.push(Buffer.from(value.slice(0, remaining)));
-          }
-          onLimitExceeded?.();
-          break;
-        }
-
-        chunks.push(Buffer.from(value));
-        totalSize += value.length;
-      }
-    } finally {
-      signal?.removeEventListener('abort', cancel);
-      reader.releaseLock();
-    }
-
-    return Buffer.concat(chunks).toString('utf-8');
-  }
-
-  /**
-   * Environment for git commands that must not prompt. GIT_SSH_COMMAND
-   * outranks core.sshCommand, so setting it wholesale would cut off any
-   * repository whose remote needs an identity file, port or proxy to be
-   * reachable. The batch options are appended to whatever transport is
-   * configured instead; ssh keeps the first value it sees for an option, so
-   * they only fill in what the user left unsaid.
-   */
-  private static async buildNonInteractiveGitEnv(
-    cwd: string
-  ): Promise<Record<string, string>> {
-    const configuredSsh =
-      getProcessEnvironment().GIT_SSH_COMMAND ??
-      (await DroidRequestHandler.runGitCommand(
-        ['config', '--get', 'core.sshCommand'],
-        cwd
-      )) ??
-      'ssh';
-    return {
-      ...NON_INTERACTIVE_ENV,
-      GIT_SSH_COMMAND: `${configuredSsh} -o BatchMode=yes -o StrictHostKeyChecking=accept-new`,
-    };
-  }
-
-  /**
-   * Runs a process and returns stdout, stderr, and exitCode. Unlike
-   * runGitCommand, this preserves stderr for error reporting.
-   */
-  private static async runProcessWithStderr(
-    command: string[],
-    cwd: string,
-    {
-      env,
-      maxStdoutSize,
-      nonInteractive,
-      preserveWhitespace = false,
-      timeoutMs,
-    }: GitCommandOptions & { maxStdoutSize?: number } = {}
-  ): Promise<ProcessResult> {
-    try {
-      const workload = wrapWorkloadCommand(command[0]!, command.slice(1));
-      const proc = Bun.spawn([workload.command, ...workload.args], {
-        cwd,
-        env: {
-          ...getProcessEnvironment(),
-          ...(nonInteractive
-            ? await DroidRequestHandler.buildNonInteractiveGitEnv(cwd)
-            : {}),
-          ...env,
-          LC_ALL: 'C',
-        },
-        stdout: 'pipe',
-        stderr: 'pipe',
-        // A command with a deadline leads its own process group, so the
-        // deadline can also end what it started: git hands a transfer to ssh
-        // or a credential helper, which keep the output pipes open after git
-        // itself is gone.
-        ...(timeoutMs !== undefined && process.platform !== 'win32'
-          ? { detached: true }
-          : {}),
-      });
-
-      const abandonOutput = new AbortController();
-      const completion = Promise.all([
-        DroidRequestHandler.readStreamWithLimit(
-          proc.stdout,
-          maxStdoutSize,
-          () => proc.kill(),
-          abandonOutput.signal
-        ),
-        DroidRequestHandler.readStreamWithLimit(
-          proc.stderr,
-          undefined,
-          undefined,
-          abandonOutput.signal
-        ),
-        proc.exited,
-      ]);
-
-      // A command that talks to a remote can block on a credential helper, an
-      // unreachable host or a stalled SSH handshake. Without a deadline that
-      // wedges the caller's request (and leaks a process per attempt).
-      if (
-        timeoutMs !== undefined &&
-        !(await settlesWithin(completion, timeoutMs))
-      ) {
-        await DroidRequestHandler.terminateTimedOutProcess(proc, completion);
-        abandonOutput.abort();
-        return {
-          stdout: '',
-          stderr: '',
-          // git may have exited 0 while something it started held the
-          // output open; with the output discarded that is not a success.
-          exitCode: proc.exitCode || 1,
-          timedOut: true,
-        };
-      }
-
-      const [stdout, stderr] = await completion;
-
-      return {
-        stdout: preserveWhitespace ? stdout : stdout.trim(),
-        stderr: stderr.trim(),
-        exitCode: proc.exitCode ?? 1,
-      };
-    } catch (err) {
-      logWarn('[Daemon] Failed to run process with stderr', { cause: err });
-      return {
-        stdout: '',
-        stderr: err instanceof Error ? err.message : String(err),
-        exitCode: 1,
-      };
-    }
-  }
-
-  /**
-   * Ends a process that ran past its deadline along with its process group:
-   * SIGTERM first, then SIGKILL if its output is still open after a grace
-   * period. Returns once the output closes or one more grace period passes,
-   * so a descendant that left the group cannot hold the caller past it.
-   */
-  private static async terminateTimedOutProcess(
-    proc: { pid: number; kill: (signal?: NodeJS.Signals) => void },
-    completion: Promise<unknown>
-  ): Promise<void> {
-    const signal = (name: NodeJS.Signals) => {
-      try {
-        if (process.platform === 'win32') {
-          proc.kill(name);
-        } else {
-          process.kill(-proc.pid, name);
-        }
-      } catch (error) {
-        // ESRCH: the group exited between the deadline and the signal.
-        if (!isErrnoException(error) || error.code !== 'ESRCH') {
-          logWarn('[Daemon] Could not signal a timed-out process', {
-            cause: error,
-            signal: name,
-          });
-        }
-      }
-    };
-
-    signal('SIGTERM');
-    if (await settlesWithin(completion, PROCESS_KILL_GRACE_MS)) {
-      return;
-    }
-    signal('SIGKILL');
-    await settlesWithin(completion, PROCESS_KILL_GRACE_MS);
-  }
-
-  private static runGitCommandWithStderr(
-    args: string[],
-    cwd: string,
-    maxStdoutSize?: number,
-    options?: GitCommandOptions
-  ): Promise<ProcessResult> {
-    return DroidRequestHandler.runProcessWithStderr(['git', ...args], cwd, {
-      maxStdoutSize,
-      ...options,
-    });
-  }
-
-  /**
-   * How many commits the branch could push. Counted against the upstream when
-   * there is one, and against the base branch otherwise. A missing upstream ref
-   * (a deleted remote branch) fails the first count, so the base branch is also
-   * the fallback; `undefined` means neither could be counted, which callers must
-   * not read as "nothing to push".
-   */
-  private static async countPushableCommits({
-    baseBranch,
-    cwd,
-    upstreamBranch,
-  }: {
-    baseBranch: string | undefined;
-    cwd: string;
-    upstreamBranch: string | null;
-  }): Promise<number | undefined> {
-    for (const ref of [upstreamBranch, baseBranch]) {
-      if (!ref) continue;
-
-      const count = await DroidRequestHandler.countCommits({
-        cwd,
-        fromRef: ref,
-        toRef: 'HEAD',
-      });
-      if (count !== undefined) return count;
-    }
-
-    return undefined;
-  }
-
-  /**
-   * Commits in `fromRef..toRef`: what `toRef` has and `fromRef` does not. Used
-   * both for what a branch could push and for what a pull brought in, the two
-   * being the same question asked in opposite directions.
-   *
-   * Undefined when git could not resolve the range, or when either end cannot
-   * be handed to git safely. Callers must not read that as "no commits".
-   *
-   * The range is composed here out of separately validated ends because `..`
-   * is exactly what a valid ref may not contain: neither side can smuggle in
-   * a range of its own.
-   */
-  private static async countCommits({
-    cwd,
-    fromRef,
-    toRef,
-  }: {
-    cwd: string;
-    fromRef: string;
-    toRef: string;
-  }): Promise<number | undefined> {
-    let range: string;
-    try {
-      range = `${validateGitRef(fromRef, 'fromRef')}..${validateGitRef(
-        toRef,
-        'toRef'
-      )}`;
-    } catch (error) {
-      logWarn('[Daemon] Skipping a commit count for an unusable ref', {
-        type: 'git_commit_count',
-        cause: error,
-      });
-      return undefined;
-    }
-
-    const output = await DroidRequestHandler.runGitCommand(
-      ['rev-list', '--count', range],
-      cwd
-    );
-    const count = output === null ? Number.NaN : Number.parseInt(output, 10);
-    return Number.isSafeInteger(count) && count >= 0 ? count : undefined;
   }
 
   private static worktreeCreationOperation({
@@ -13298,12 +15995,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
   private static readonly gitProviders = new GitProviderCache(
     (command, cwd, options) =>
-      DroidRequestHandler.runProcessWithStderr(command, cwd, options)
+      GitProcess.runProcessWithStderr(command, cwd, options)
   );
 
   private static readonly pullRequestStatuses = new PullRequestStatusCache(
     (command, cwd, options) =>
-      DroidRequestHandler.runProcessWithStderr(command, cwd, options),
+      GitProcess.runProcessWithStderr(command, cwd, options),
     DroidRequestHandler.gitProviders
   );
 
@@ -13412,6 +16109,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
               checkoutPath,
               branch,
               branchKnown: head?.branchKnown ?? false,
+              detachedSha: head?.detachedSha,
               observedAt: Date.now(),
               remoteIdentity,
               pullRequest,
@@ -13441,10 +16139,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       // Neither command rejects, so a cached lookup cannot fail every poll
       // until it expires.
       lookup = Promise.all([
-        DroidRequestHandler.runGitCommand(
-          ['remote', 'get-url', 'origin'],
-          checkoutPath
-        ),
+        GitProcess.runGitCommand(['remote', 'get-url', 'origin'], checkoutPath),
         DroidRequestHandler.readReleaseBranch(checkoutPath),
       ]).then(([url, defaultBranch]) => ({ url, defaultBranch }));
       this.checkoutRemotes.set(
@@ -13495,7 +16190,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
     try {
       // An idle session leaves the registry while its page stays open, so its
       // persisted directory stands in for the live one.
-      cwd = await this.resolveSessionCwdWithoutLoading(sessionId, subject.cwd);
+      cwd = await this.resolveSessionFolderWithoutLoading(
+        sessionId,
+        subject.cwd
+      );
     } catch (error) {
       logWarn('[Daemon] Could not resolve a pull request lookup directory', {
         sessionId,
@@ -13535,7 +16233,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         provider:
           record.provider ??
           DroidRequestHandler.gitProviders.read(remote.url)?.provider,
-        remoteUrl: remote.url,
+        remoteUrl: redactRemoteUrl(remote.url),
       };
     };
 
@@ -13555,7 +16253,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // The branch comes from git rather than the caller so the answer always
     // describes what is checked out right now. A detached HEAD has no branch to
     // look up a request for.
-    const branch = await DroidRequestHandler.runGitCommand(
+    const branch = await GitProcess.runGitCommand(
       ['rev-parse', '--abbrev-ref', 'HEAD'],
       cwd
     );
@@ -13603,13 +16301,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
   ): Promise<ProcessResult> {
     return await retryOnGitIndexLock(args, () =>
       options === undefined
-        ? DroidRequestHandler.runGitCommandWithStderr(args, cwd)
-        : DroidRequestHandler.runGitCommandWithStderr(
-            args,
-            cwd,
-            undefined,
-            options
-          )
+        ? GitProcess.runGitCommandWithStderr(args, cwd)
+        : GitProcess.runGitCommandWithStderr(args, cwd, undefined, options)
     );
   }
 
@@ -13626,7 +16319,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     const cwd = validation.resolvedPath ?? request.params.cwd;
-    const gitDir = await DroidRequestHandler.runGitCommand(
+    const gitDir = await GitProcess.runGitCommand(
       ['rev-parse', '--git-dir'],
       cwd
     );
@@ -13640,11 +16333,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     const [branchesOutput, currentBranch, remoteDefaultBranch, worktrees] =
       await Promise.all([
-        DroidRequestHandler.runGitCommand(
+        GitProcess.runGitCommand(
           ['for-each-ref', '--format=%(refname:short)', 'refs/heads'],
           cwd
         ),
-        DroidRequestHandler.runGitCommand(['branch', '--show-current'], cwd),
+        GitProcess.runGitCommand(['branch', '--show-current'], cwd),
         getRemoteDefaultBranch(cwd),
         listWorktrees(cwd),
       ]);
@@ -13656,10 +16349,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // branch still prints its name, so only a detached HEAD asks for the commit.
     const detachedHeadCommit = currentBranch
       ? null
-      : await DroidRequestHandler.runGitCommand(
-          ['rev-parse', '--short', 'HEAD'],
-          cwd
-        );
+      : await GitProcess.runGitCommand(['rev-parse', '--short', 'HEAD'], cwd);
     const localBranches = new Set(branches);
     const originBranchState =
       request.params.includeOriginBranches === true
@@ -13794,7 +16484,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     cacheKey: string,
     fallbackBranches: string[]
   ): Promise<void> {
-    const fetchResult = await DroidRequestHandler.runGitCommandWithStderr(
+    const fetchResult = await GitProcess.runGitCommandWithStderr(
       ['ls-remote', '--heads', 'origin'],
       cwd,
       undefined,
@@ -13844,8 +16534,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
     untrackedFiles: number;
   }> {
     const [status, numstat] = await Promise.all([
-      DroidRequestHandler.runGitCommand(['status', '--porcelain'], cwd),
-      DroidRequestHandler.runGitCommand(['diff', 'HEAD', '--numstat'], cwd),
+      GitProcess.runGitCommand(['status', '--porcelain'], cwd),
+      GitProcess.runGitCommand(['diff', 'HEAD', '--numstat'], cwd),
     ]);
 
     const statusLines = status?.split('\n').filter(Boolean) ?? [];
@@ -13870,10 +16560,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }> {
     const [workState, numstat] = await Promise.all([
       getWorktreeUserWorkState(worktreePath),
-      DroidRequestHandler.runGitCommand(
-        ['diff', 'HEAD', '--numstat'],
-        worktreePath
-      ),
+      GitProcess.runGitCommand(['diff', 'HEAD', '--numstat'], worktreePath),
     ]);
 
     return {
@@ -13897,7 +16584,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     const cwd = validation.resolvedPath ?? request.params.cwd;
-    const gitDir = await DroidRequestHandler.runGitCommand(
+    const gitDir = await GitProcess.runGitCommand(
       ['rev-parse', '--git-dir'],
       cwd
     );
@@ -13912,7 +16599,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     if (create) {
-      const refValidation = await DroidRequestHandler.runGitCommandWithStderr(
+      const refValidation = await GitProcess.runGitCommandWithStderr(
         ['check-ref-format', '--branch', validatedBranch],
         cwd
       );
@@ -13936,7 +16623,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
           branch: validatedBranch,
         });
       }
-      const remoteBranch = await DroidRequestHandler.runGitCommand(
+      const remoteBranch = await GitProcess.runGitCommand(
         ['show-ref', '--verify', `refs/remotes/origin/${validatedBranch}`],
         cwd
       );
@@ -13946,7 +16633,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         });
       }
     } else {
-      const existingBranch = await DroidRequestHandler.runGitCommand(
+      const existingBranch = await GitProcess.runGitCommand(
         ['show-ref', '--verify', `refs/heads/${validatedBranch}`],
         cwd
       );
@@ -13985,10 +16672,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
       }
     } else if (resolution === 'commit') {
       const currentBranch =
-        (await DroidRequestHandler.runGitCommand(
-          ['branch', '--show-current'],
-          cwd
-        )) || 'HEAD';
+        (await GitProcess.runGitCommand(['branch', '--show-current'], cwd)) ||
+        'HEAD';
       const addResult = await DroidRequestHandler.runMutatingGitCommand(
         ['add', '-A'],
         cwd
@@ -14127,11 +16812,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
     cwd: string
   ): Promise<GitBranchUpstream> {
     const [remote, mergeRef] = await Promise.all([
-      DroidRequestHandler.runGitCommand(
+      GitProcess.runGitCommand(
         ['config', '--get', `branch.${branch}.remote`],
         cwd
       ),
-      DroidRequestHandler.runGitCommand(
+      GitProcess.runGitCommand(
         ['config', '--get', `branch.${branch}.merge`],
         cwd
       ),
@@ -14205,7 +16890,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     cwd: string,
     timeoutMs: number
   ): Promise<ProcessResult> {
-    return DroidRequestHandler.runGitCommandWithStderr(
+    return GitProcess.runGitCommandWithStderr(
       [
         'fetch',
         '--no-tags',
@@ -14268,12 +16953,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const remoteRef = `${upstream.remote}/${upstream.remoteBranch}`;
     if (!forceRemote) {
       const localRef = `refs/heads/${baseBranch}`;
-      const localBranchExists = await DroidRequestHandler.runGitCommand(
+      const localBranchExists = await GitProcess.runGitCommand(
         ['rev-parse', '--verify', localRef],
         cwd
       );
       if (localBranchExists) {
-        const localOnlyCommitCount = await DroidRequestHandler.countCommits({
+        const localOnlyCommitCount = await GitProcess.countCommits({
           cwd,
           fromRef: `refs/remotes/${remoteRef}`,
           toRef: localRef,
@@ -14321,7 +17006,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       skipFetch?: boolean;
     } = {}
   ): Promise<OriginPullOutcome | undefined> {
-    const gitDir = await DroidRequestHandler.runGitCommand(
+    const gitDir = await GitProcess.runGitCommand(
       ['rev-parse', '--git-dir'],
       cwd
     );
@@ -14329,7 +17014,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       return undefined;
     }
 
-    const branch = await DroidRequestHandler.runGitCommand(
+    const branch = await GitProcess.runGitCommand(
       ['branch', '--show-current'],
       cwd
     );
@@ -14373,7 +17058,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     // Counted against the freshly fetched ref before the pull moves HEAD, so
     // the number is what the pull is about to bring in.
-    const commitCount = await DroidRequestHandler.countCommits({
+    const commitCount = await GitProcess.countCommits({
       cwd,
       fromRef: 'HEAD',
       toRef: `refs/remotes/${upstream.remote}/${upstream.remoteBranch}`,
@@ -14473,9 +17158,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
       'origin-pull',
       sessionId
     );
-    const agentNotice = outcome
-      ? DroidRequestHandler.originPullFailureNotice(outcome)
-      : undefined;
+    const agentNotice =
+      outcome?.failure === undefined
+        ? undefined
+        : originPullFailureNotice(outcome.failure);
     const output =
       outcome?.failure ??
       (outcome?.commitCount === undefined
@@ -14493,24 +17179,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
       ...(output ? { output } : {}),
       ...(outcome?.failure ? { isError: true } : {}),
       ...(agentNotice ? { agentNotice } : {}),
-    };
-  }
-
-  /**
-   * What the agent is told about a failed session-start pull. The user sees
-   * the failed Execute result; the agent does not, so the failure is restated
-   * rather than left to be discovered mid-task.
-   */
-  private static originPullFailureNotice(
-    outcome: OriginPullOutcome
-  ): QueuedLaunchOperation['agentNotice'] {
-    if (outcome.failure === undefined) {
-      return undefined;
-    }
-    return {
-      instruction:
-        'This session was started with "pull from origin" enabled, but the pull failed. The user cannot see this notice. If you do not need to make code changes immediately, or the failed pull does not affect your immediate work, ignore the pull error and continue with their request. Otherwise, after you acknowledge their request, tell them the pull failed, what git reported, and ask them if they would like you to fix the pull failure first. Do not attempt any repair until they answer. If they say yes, fix it before proceeding. If they say no, continue with their request.',
-      detail: outcome.failure,
     };
   }
 
@@ -14534,20 +17202,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
       sessionId?: string;
     }
   ): Promise<void> {
-    const text = [
-      SYSTEM_REMINDER_START,
-      notice.instruction,
-      // The detail quotes values the notice's author controls (a remote's
-      // operator, a setup script, a branch name); a reminder tag in one would
-      // close this notice and leave whatever follows looking like trusted
-      // instructions.
-      escapeSystemTags(notice.detail),
-      SYSTEM_REMINDER_END,
-    ].join('\n');
-
     try {
       await client.addUserMessage({
-        text,
+        text: formatAgentNotice(notice),
         skipAgentLoop: true,
         visibility: MessageVisibility.LLMOnly,
       });
@@ -14557,6 +17214,55 @@ export class DroidRequestHandler extends BaseRequestHandler {
         errorName: getErrorName(error),
       });
     }
+  }
+
+  /**
+   * An agent with a session on this machine goes by that session's title,
+   * where a person's rename lands. The orchestrator's record has a rename on
+   * another machine once the client that made it records it here, or the
+   * orchestrator learns of it.
+   */
+  private async handleGetMissionAgentRoster(
+    request: DaemonGetMissionAgentRosterRequest
+  ): Promise<DaemonGetMissionAgentRosterResult> {
+    const records = readMissionAgentRoster(request.params.sessionId);
+    const localTitles = new Map<string, string>();
+    if (records.size > 0) {
+      try {
+        for (const session of await sessionIndexCache.getAll()) {
+          const title = session.title?.trim();
+          if (title && records.has(session.sessionId)) {
+            localTitles.set(session.sessionId, title);
+          }
+        }
+      } catch (error) {
+        logWarn('[Daemon] Could not read local titles for the agent roster', {
+          errorName: getErrorName(error),
+        });
+      }
+    }
+    return {
+      agents: [...records].map(([sessionId, { title }]) => ({
+        sessionId,
+        title: localTitles.get(sessionId) ?? title,
+      })),
+    };
+  }
+
+  /**
+   * A person renamed one of the mission's agents on the agent's own machine;
+   * the client that renamed it tells the orchestrator's machine here.
+   */
+  private handleRecordMissionAgentTitle({
+    params,
+  }: DaemonRecordMissionAgentTitleRequest): DaemonRecordMissionAgentTitleResult {
+    return {
+      recorded: recordMissionAgentUserTitle({
+        missionId: params.sessionId,
+        agentSessionId: params.agentSessionId,
+        title: params.title,
+      }),
+    };
   }
 
   private async handleGetFolderStarterSignals(
@@ -14569,7 +17275,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return await collectFolderStarterSignals({
       cwd: validation.resolvedPath ?? request.params.cwd,
       runGitCommand: (args, cwd, maxOutputSize) =>
-        DroidRequestHandler.runGitCommand(args, cwd, maxOutputSize),
+        GitProcess.runGitCommand(args, cwd, maxOutputSize),
       getDefaultBranch,
     });
   }
@@ -14589,7 +17295,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     const cwd = validation.resolvedPath ?? request.params.cwd;
-    const gitDir = await DroidRequestHandler.runGitCommand(
+    const gitDir = await GitProcess.runGitCommand(
       ['rev-parse', '--git-dir'],
       cwd
     );
@@ -14611,7 +17317,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       return { status: fetched === 'no_remote' ? 'no_remote' : 'unavailable' };
     }
 
-    const counts = await DroidRequestHandler.runGitCommand(
+    const counts = await GitProcess.runGitCommand(
       [
         'rev-list',
         '--left-right',
@@ -14636,16 +17342,38 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
+   * The branch `origin/HEAD` names, or undefined when the remote publishes none
+   * or it cannot be read. Never rejects: a diff falls back to a known trunk.
+   */
+  private static async readRemoteDefaultBranch(
+    cwd: string
+  ): Promise<string | undefined> {
+    try {
+      return await getRemoteDefaultBranch(cwd);
+    } catch (error) {
+      // An absent origin/HEAD resolves to undefined; only a git failure lands
+      // here, which would otherwise look like a remote that publishes no
+      // default. The kind alone, because git's message quotes its stderr.
+      logWarn('[Daemon] Remote default branch lookup failed', {
+        reason: getErrorKind(error),
+      });
+      return undefined;
+    }
+  }
+
+  /**
    * Determines the base branch for diff comparison using local refs only.
-   * Falls back through: origin/dev -> origin/main -> origin/master -> dev -> main -> master -> HEAD~10
+   * Falls back through: origin/HEAD -> origin/dev -> origin/main -> origin/master -> dev -> main -> master -> HEAD~10
    *
    * `existsOnRemote` travels with the ref because a base that only exists
-   * locally cannot be the base of a pull request.
+   * locally cannot be the base of a pull request. `defaultBranch` is a
+   * `getRemoteDefaultBranch` read the caller already started, if any.
    */
   private static async determineBaseBranch(
-    cwd: string
+    cwd: string,
+    defaultBranch?: Promise<string | undefined>
   ): Promise<{ baseBranch: string; existsOnRemote: boolean } | null> {
-    const gitDir = await DroidRequestHandler.runGitCommand(
+    const gitDir = await GitProcess.runGitCommand(
       ['rev-parse', '--git-dir'],
       cwd
     );
@@ -14653,11 +17381,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
       return null;
     }
 
+    // The trunk the remote publishes outranks any guess at its name, which
+    // would pick a stale origin/main over a default named origin/develop. It
+    // is verified like the guesses: origin/HEAD outlives the branch it names.
+    const remoteDefault = await (defaultBranch ??
+      DroidRequestHandler.readRemoteDefaultBranch(cwd));
+
     const baseBranches = ['dev', 'main', 'master'];
 
     // Prefer remote tracking branches (more up-to-date than local)
-    for (const branch of baseBranches) {
-      const remoteResult = await DroidRequestHandler.runGitCommand(
+    for (const branch of remoteDefault
+      ? [remoteDefault, ...baseBranches]
+      : baseBranches) {
+      const remoteResult = await GitProcess.runGitCommand(
         ['rev-parse', '--verify', `refs/remotes/origin/${branch}`],
         cwd
       );
@@ -14668,7 +17404,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     // Fall back to local branches
     for (const branch of baseBranches) {
-      const result = await DroidRequestHandler.runGitCommand(
+      const result = await GitProcess.runGitCommand(
         ['rev-parse', '--verify', `refs/heads/${branch}`],
         cwd
       );
@@ -14685,12 +17421,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
    * that branch resolves, and the inferred trunk otherwise. Hunk expansion has
    * to reach the same answer as the diff it expands, so both go through here.
    */
-  private static async resolveDiffBaseBranch(
-    cwd: string,
-    requestedBaseBranch: string | undefined
-  ): Promise<{ baseBranch: string; existsOnRemote: boolean } | null> {
+  private static async resolveDiffBaseBranch({
+    cwd,
+    defaultBranch,
+    requestedBaseBranch,
+  }: {
+    cwd: string;
+    defaultBranch?: Promise<string | undefined>;
+    requestedBaseBranch: string | undefined;
+  }): Promise<{ baseBranch: string; existsOnRemote: boolean } | null> {
     if (!requestedBaseBranch) {
-      return await DroidRequestHandler.determineBaseBranch(cwd);
+      return await DroidRequestHandler.determineBaseBranch(cwd, defaultBranch);
     }
 
     const requestedBase = validateGitRef(
@@ -14699,7 +17440,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     );
 
     const originRef = `origin/${requestedBase}`;
-    const verified = await DroidRequestHandler.runGitCommand(
+    const verified = await GitProcess.runGitCommand(
       ['rev-parse', '--verify', `refs/remotes/${originRef}`],
       cwd
     );
@@ -14707,25 +17448,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
       return { baseBranch: originRef, existsOnRemote: true };
     }
 
-    const localVerified = await DroidRequestHandler.runGitCommand(
+    const localVerified = await GitProcess.runGitCommand(
       ['rev-parse', '--verify', `refs/heads/${requestedBase}`],
       cwd
     );
     return localVerified
       ? { baseBranch: requestedBase, existsOnRemote: false }
-      : await DroidRequestHandler.determineBaseBranch(cwd);
-  }
-
-  /** The trunk the remote publishes, which no heuristic has to guess at. */
-  private static async determineDefaultBranch(
-    cwd: string
-  ): Promise<string | undefined> {
-    const remoteHead = await DroidRequestHandler.runGitCommand(
-      ['symbolic-ref', '--short', 'refs/remotes/origin/HEAD'],
-      cwd
-    );
-
-    return remoteHead ? remoteHead.replace(/^origin\//, '') : undefined;
+      : await DroidRequestHandler.determineBaseBranch(cwd, defaultBranch);
   }
 
   private static createUnavailableGitDiffResult(
@@ -14779,8 +17508,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const warningShown = warningShownFolders.has(dir);
 
     const inspection = await inspectMissionRepo(dir, {
-      runGitCommand: (args, gitCwd) =>
-        DroidRequestHandler.runGitCommand(args, gitCwd),
+      runGitCommand: (args, gitCwd) => GitProcess.runGitCommand(args, gitCwd),
       readDirectory: (readCwd) => fs.promises.readdir(readCwd),
     });
     const createResult = (
@@ -14831,8 +17559,64 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return {};
   }
 
+  /**
+   * Diff reads under way, oldest first, keyed by everything that shapes their
+   * answer.
+   */
+  private static readonly inFlightGitDiffReads = new Map<
+    string,
+    { read: Promise<DaemonGetGitDiffResult>; startedAtMs: number }[]
+  >();
+
+  /**
+   * Joins an identical read already under way instead of starting another. A
+   * client that gave up waiting asks again while git is still working on its
+   * first request, and this hands it that answer rather than a second set of
+   * git processes over the same checkout. See GIT_DIFF_READ_JOIN_AGE_MS for
+   * which reads count.
+   */
+  private static async shareGitDiffRead({
+    key,
+    sessionId,
+    startRead,
+  }: {
+    key: string;
+    sessionId: string;
+    startRead: () => Promise<DaemonGetGitDiffResult>;
+  }): Promise<DaemonGetGitDiffResult> {
+    const reads = DroidRequestHandler.inFlightGitDiffReads;
+    const now = Date.now();
+    const inFlight = reads.get(key) ?? [];
+    // The oldest is the one a caller that gave up has waited on longest.
+    const joinable = inFlight.find(
+      ({ startedAtMs }) =>
+        now - startedAtMs >= GIT_DIFF_READ_JOIN_AGE_MS.min &&
+        now - startedAtMs < GIT_DIFF_READ_JOIN_AGE_MS.max
+    );
+    if (joinable) {
+      logInfo('[Daemon] GetGitDiff joined a read in flight', { sessionId });
+      return await joinable.read;
+    }
+
+    const entry = { read: startRead(), startedAtMs: now };
+    reads.set(key, [...inFlight, entry]);
+    try {
+      return await entry.read;
+    } finally {
+      const remaining = (reads.get(key) ?? []).filter(
+        (other) => other !== entry
+      );
+      if (remaining.length > 0) {
+        reads.set(key, remaining);
+      } else {
+        reads.delete(key);
+      }
+    }
+  }
+
   private async handleGetGitDiff(
-    request: DaemonGetGitDiffRequest
+    request: DaemonGetGitDiffRequest,
+    scope: WorkspaceAccessScope
   ): Promise<DaemonGetGitDiffResult> {
     const { sessionId, baseBranch: requestedBaseBranch } = request.params;
     const statsOnly = Boolean(request.params.statsOnly);
@@ -14846,7 +17630,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const sessionState = this.droidRegistry.getSessionState(sessionId);
     const sessionCwd =
       request.params.cwd !== undefined
-        ? await this.resolveSessionCwdWithoutLoading(
+        ? await this.resolveSessionFolderWithoutLoading(
             sessionId,
             request.params.cwd
           )
@@ -14863,10 +17647,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
         'Session is not ready or does not have a working directory.'
       );
     }
+    await DroidRequestHandler.refuseViewerHomeFolderRead({
+      sessionId,
+      folder: expandTilde(sessionCwd),
+      scope,
+    });
 
     logInfo('[Daemon] GetGitDiff executing', { sessionId });
 
-    const gitVersion = await DroidRequestHandler.runGitCommand(
+    const gitVersion = await GitProcess.runGitCommand(
       ['--version'],
       sessionCwd
     );
@@ -14883,7 +17672,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
     }
 
-    const gitDir = await DroidRequestHandler.runGitCommand(
+    const gitDir = await GitProcess.runGitCommand(
       ['rev-parse', '--git-dir'],
       sessionCwd
     );
@@ -14900,10 +17689,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
       );
     }
 
-    const branchRaw = await DroidRequestHandler.runGitCommand(
-      ['rev-parse', '--abbrev-ref', 'HEAD'],
-      sessionCwd
-    );
+    const [branchRaw, headCommitSha] = await Promise.all([
+      GitProcess.runGitCommand(
+        ['rev-parse', '--abbrev-ref', 'HEAD'],
+        sessionCwd
+      ),
+      GitProcess.runGitCommand(['rev-parse', 'HEAD'], sessionCwd),
+    ]);
 
     // `rev-parse --abbrev-ref HEAD` answers with the literal `HEAD` exactly when
     // no branch is checked out, so clients never have to infer it from `branch`.
@@ -14913,23 +17705,122 @@ export class DroidRequestHandler extends BaseRequestHandler {
     if (!isDetachedHead) {
       branch = branchRaw;
     } else {
-      const sha = await DroidRequestHandler.runGitCommand(
+      const sha = await GitProcess.runGitCommand(
         ['rev-parse', '--short', 'HEAD'],
         sessionCwd
       );
       branch = sha || 'HEAD';
     }
 
+    const readInputs = {
+      branch,
+      // A viewer reads the session's folder, not the rest of the repository
+      // it may sit in. Part of the key, so a viewer and a member who reads
+      // the repository never share one read.
+      confineToSessionCwd: scope.isSharedSessionViewer,
+      gitVersion,
+      headCommitSha,
+      isDetachedHead,
+      requestedBaseBranch,
+      sessionCwd,
+      statsOnly,
+    };
+    const result = await DroidRequestHandler.shareGitDiffRead({
+      // A checkout or commit moves the key, so a request made after either is
+      // never answered by a read that started before it.
+      key: JSON.stringify(readInputs),
+      sessionId,
+      startRead: async () =>
+        await this.readGitDiff({
+          ...readInputs,
+          capturedAtMs: startTime,
+          sessionId,
+        }),
+    });
+
+    if (!result.success) {
+      DroidRequestHandler.recordGitDiffUnavailable(
+        sessionId,
+        result.unavailableReason,
+        startTime
+      );
+      return result;
+    }
+
+    const { data } = result;
+    logInfo('[Daemon] GetGitDiff completed', {
+      sessionId,
+      fileCount: data.files.length,
+      // eslint-disable-next-line factory/no-nested-log-metadata -- git diff-stat snapshot consumed as a unit by the diff-viewer dashboard
+      value: {
+        additions: data.totalAdditions,
+        deletions: data.totalDeletions,
+        commits: data.commits.length,
+        committedFileCount: data.committedFiles.length,
+        committedDiffSize: data.committedDiff.length,
+        diffSize: data.diff.length,
+        localFileCount: data.localFiles.length,
+        localDiffSize: data.localDiff.length,
+        unstagedFileCount: data.unstagedFiles.length,
+        unstagedDiffSize: data.unstagedDiff.length,
+      },
+    });
+
+    const latency = Date.now() - startTime;
+    Metrics.addToCounter(Metric.DIFF_VIEWER_GET_GIT_DIFF_SUCCESS_COUNT, 1, {
+      sessionId,
+      fileCount: data.files.length,
+      diffSize: data.diff.length,
+    });
+    Metrics.recordHistogram(Metric.DIFF_VIEWER_GET_GIT_DIFF_LATENCY, latency, {
+      sessionId,
+      fileCount: data.files.length,
+    });
+
+    return result;
+  }
+
+  private async readGitDiff({
+    branch,
+    capturedAtMs,
+    confineToSessionCwd,
+    gitVersion,
+    headCommitSha,
+    isDetachedHead,
+    requestedBaseBranch,
+    sessionCwd,
+    sessionId,
+    statsOnly,
+  }: {
+    branch: string;
+    capturedAtMs: number;
+    confineToSessionCwd: boolean;
+    gitVersion: string;
+    headCommitSha: string | null;
+    isDetachedHead: boolean;
+    requestedBaseBranch: string | undefined;
+    sessionCwd: string;
+    sessionId: string;
+    statsOnly: boolean;
+  }): Promise<DaemonGetGitDiffResult> {
     const checkoutPath = resolveCheckoutRoot(sessionCwd) ?? sessionCwd;
-    const [remoteUrl, defaultBranch, headCommitSha, knownRemote] =
+    const defaultBranchRead =
+      DroidRequestHandler.readRemoteDefaultBranch(sessionCwd);
+    const [remoteUrl, defaultBranch, knownRemote, base, fsmonitor] =
       await Promise.all([
-        DroidRequestHandler.runGitCommand(
-          ['remote', 'get-url', 'origin'],
-          sessionCwd
-        ),
-        DroidRequestHandler.determineDefaultBranch(sessionCwd),
-        DroidRequestHandler.runGitCommand(['rev-parse', 'HEAD'], sessionCwd),
+        GitProcess.runGitCommand(['remote', 'get-url', 'origin'], sessionCwd),
+        defaultBranchRead,
         this.resolveCheckoutRemote(checkoutPath),
+        DroidRequestHandler.resolveDiffBaseBranch({
+          cwd: sessionCwd,
+          defaultBranch: defaultBranchRead,
+          requestedBaseBranch,
+        }),
+        readFsmonitorConfig({
+          cwd: sessionCwd,
+          gitVersion,
+          runGitCommand: GitProcess.runGitCommand,
+        }),
       ]);
     // Diffs read origin fresh, so a repointed origin also reaches status
     // lookups, which key the answers this diff reads by the checkout's remote.
@@ -14938,37 +17829,29 @@ export class DroidRequestHandler extends BaseRequestHandler {
         ? knownRemote
         : await this.resolveCheckoutRemote(checkoutPath, { refresh: true });
 
-    const base = await DroidRequestHandler.resolveDiffBaseBranch(
-      sessionCwd,
-      requestedBaseBranch
-    );
-
     const baseBranch = base?.baseBranch ?? null;
     if (!baseBranch) {
-      const reason = DaemonGetGitDiffUnavailableReason.NotGitRepository;
-      DroidRequestHandler.recordGitDiffUnavailable(
-        sessionId,
-        reason,
-        startTime
-      );
       return DroidRequestHandler.createUnavailableGitDiffResult(
-        reason,
+        DaemonGetGitDiffUnavailableReason.NotGitRepository,
         'This session working directory is not a Git repository.'
       );
     }
 
     logInfo('[Daemon] GetGitDiff using base branch', {
       sessionId,
-      baseBranch,
-      branch,
+      // Ties a read that never completes to the fsmonitor behind it.
+      state: fsmonitor.state,
     });
 
     const diffData = await buildGitDiffData({
       baseBranch,
+      confineToCwd: confineToSessionCwd,
       cwd: sessionCwd,
-      maxDiffSize: DroidRequestHandler.MAX_DIFF_SIZE,
-      runGitCommand: DroidRequestHandler.runGitCommand,
-      runGitCommandWithStderr: DroidRequestHandler.runGitCommandWithStderr,
+      fsmonitor: fsmonitor.state,
+      gitVersion,
+      maxDiffSize: MAX_DIFF_SIZE,
+      runGitCommand: GitProcess.runGitCommand,
+      runGitCommandWithStderr: GitProcess.runGitCommandWithStderr,
       statsOnly,
     });
     const {
@@ -14989,11 +17872,20 @@ export class DroidRequestHandler extends BaseRequestHandler {
       unstagedFiles,
       unstagedTotalAdditions,
       unstagedTotalDeletions,
+      untrackedListing,
     } = diffData;
+    logInfo('[Daemon] GetGitDiff listed untracked files', {
+      sessionId,
+      count: untrackedListing.count,
+      durationMs: untrackedListing.durationMs,
+      reason: untrackedListing.reason,
+      source: untrackedListing.source,
+    });
 
     const pushableCommitCount = !isDetachedHead
-      ? await DroidRequestHandler.countPushableCommits({
+      ? await GitProcess.countPushableCommits({
           baseBranch,
+          confineToCwd: confineToSessionCwd,
           cwd: sessionCwd,
           upstreamBranch: diffData.refs.upstreamBranch,
         })
@@ -15020,37 +17912,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const pullRequestProvider =
       DroidRequestHandler.gitProviders.read(remoteUrl)?.provider;
 
-    logInfo('[Daemon] GetGitDiff completed', {
-      sessionId,
-      branch,
-      baseBranch,
-      fileCount: files.length,
-      // eslint-disable-next-line factory/no-nested-log-metadata -- git diff-stat snapshot consumed as a unit by the diff-viewer dashboard
-      value: {
-        additions: totalAdditions,
-        deletions: totalDeletions,
-        commits: commits.length,
-        committedFileCount: committedFiles.length,
-        committedDiffSize: committedDiff.length,
-        diffSize: diff.length,
-        localFileCount: localFiles.length,
-        localDiffSize: localDiff.length,
-        unstagedFileCount: unstagedFiles.length,
-        unstagedDiffSize: unstagedDiff.length,
-      },
-    });
-
-    const latency = Date.now() - startTime;
-    Metrics.addToCounter(Metric.DIFF_VIEWER_GET_GIT_DIFF_SUCCESS_COUNT, 1, {
-      sessionId,
-      fileCount: files.length,
-      diffSize: diff.length,
-    });
-    Metrics.recordHistogram(Metric.DIFF_VIEWER_GET_GIT_DIFF_LATENCY, latency, {
-      sessionId,
-      fileCount: files.length,
-    });
-
     return {
       success: true,
       data: {
@@ -15060,7 +17921,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         files,
         totalAdditions,
         totalDeletions,
-        remoteUrl,
+        remoteUrl: redactRemoteUrl(remoteUrl),
         commits,
         committedDiff,
         committedFiles,
@@ -15083,7 +17944,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         // Stamped so hunk expansion can tell whether the file or HEAD moved
         // after these hunks were cut. Both are read on the daemon's clock and
         // in the daemon's repository, so a client only echoes them back.
-        capturedAtMs: startTime,
+        capturedAtMs,
         ...(headCommitSha ? { headCommitSha } : {}),
         branchBaseCommitSha: diffData.refs.branchMergeBase,
         localBaseCommitSha: diffData.refs.localDiffRef,
@@ -15106,7 +17967,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     const sessionCwd = sessionState.cwd;
 
-    const branch = await DroidRequestHandler.runGitCommand(
+    const branch = await GitProcess.runGitCommand(
       ['rev-parse', '--abbrev-ref', 'HEAD'],
       sessionCwd
     );
@@ -15114,11 +17975,10 @@ export class DroidRequestHandler extends BaseRequestHandler {
       throw new MetaError('Failed to get current branch name', { sessionId });
     }
 
-    const { exitCode, stderr } =
-      await DroidRequestHandler.runGitCommandWithStderr(
-        ['push', '-u', 'origin', branch],
-        sessionCwd
-      );
+    const { exitCode, stderr } = await GitProcess.runGitCommandWithStderr(
+      ['push', '-u', 'origin', branch],
+      sessionCwd
+    );
 
     if (exitCode !== 0) {
       throw new MetaError('Failed to push branch to remote', {
@@ -15409,9 +18269,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
     );
     const client = this.createDroidClient({ transport });
 
-    let releaseStartup: (() => void) | undefined;
+    let endStartup: (() => Promise<void>) | undefined;
     try {
-      releaseStartup = this.droidRegistry.trackStartingClient(client);
+      endStartup = await this.admitAgentStart(
+        cwd,
+        client,
+        SessionStartKind.Other
+      );
       await this.connectDroidTransport({
         transport,
         context,
@@ -15478,9 +18342,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
               notificationHandler
             );
             reject(
-              new MetaError('Semantic diff agent error', {
-                message: notification.message,
-              })
+              new MetaError(
+                'Semantic diff agent error',
+                // A hook stop's message is its author's reason, kept out of logs.
+                notification.error?.name === 'HookStopError'
+                  ? { errorName: 'HookStopError' }
+                  : { message: notification.message }
+              )
             );
           }
         };
@@ -15537,32 +18405,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
         { sessionId: parentSessionId, diffSize: params.diff.length }
       );
 
-      await client.close().catch((closeError: unknown) => {
-        logException(
-          closeError,
-          '[Daemon] Failed to close client after semantic diff completion'
-        );
-      });
-
       return {
         content: agentContent,
         truncated,
         sessionId: actualSessionId,
       };
     } catch (error) {
-      await client.close().catch((closeError: unknown) => {
-        logException(
-          closeError,
-          '[Daemon] Failed to close client after semantic diff error'
-        );
-      });
       throw error instanceof MetaError
         ? error
         : new MetaError('Failed to generate semantic diff', {
             cause: error,
           });
     } finally {
-      releaseStartup?.();
+      await endStartup?.();
     }
   }
 
@@ -15592,6 +18447,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
             extraEnv: { DROID_DISABLE_SOUNDS: 'true' },
           })
         ),
+      admitStart: (cwd, client) =>
+        this.admitAgentStart(cwd, client, SessionStartKind.Other),
       connectTransport: (transport, sourceSessionId) =>
         this.connectDroidTransport({ transport, context, sourceSessionId }),
       setupEventForwarding: (client, sessionId) =>
@@ -15801,12 +18658,46 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
   }
 
+  /**
+   * Refuses a shared session's viewer every read of the session's folder
+   * when that folder is the daemon user's home or holds it: the account's
+   * credentials are kept there, and a viewer has no say in where the session
+   * runs. A session in a folder below home is read as any other. Each method
+   * that answers with the folder's file names or contents calls this before
+   * it reads anything, so the refusal never depends on what is there.
+   */
+  private static async refuseViewerHomeFolderRead({
+    sessionId,
+    folder,
+    scope,
+  }: {
+    sessionId: string;
+    folder: string;
+    scope: WorkspaceAccessScope;
+  }): Promise<void> {
+    if (!scope.isSharedSessionViewer) return;
+    const canonicalFolder = await DroidRequestHandler.realSessionFolder(
+      sessionId,
+      folder
+    );
+    // The daemon keeps its own credentials under its Factory home, which an
+    // override moves away from the user's.
+    if (
+      await holdsAnyDirectory(canonicalFolder, [os.homedir(), getFactoryHome()])
+    ) {
+      throw new SharedSessionViewerRefusalError(
+        SharedSessionViewerRefusal.SessionFolderIsHome,
+        sessionId
+      );
+    }
+  }
+
   private async resolveCanonicalSessionCwd(
     sessionId: string,
     actionDescription: string,
     requestCwd?: string
   ): Promise<string> {
-    const cwd = await this.resolveSessionCwdWithoutLoading(
+    const cwd = await this.resolveSessionFolderWithoutLoading(
       sessionId,
       requestCwd
     );
@@ -15818,14 +18709,38 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // Explicit overrides have already been canonicalized by validation.
     if (requestCwd !== undefined) return cwd;
 
+    return await DroidRequestHandler.realSessionFolder(sessionId, cwd);
+  }
+
+  private static async realSessionFolder(
+    sessionId: string,
+    folder: string
+  ): Promise<string> {
     try {
-      return await fs.promises.realpath(cwd);
+      return await fs.promises.realpath(folder);
     } catch (error) {
       throw new MetaError('Failed to resolve session cwd', {
         sessionId,
         cause: safeErrorCause(error),
       });
     }
+  }
+
+  /**
+   * The folder an unloaded session runs in on disk. A persisted cwd keeps the
+   * `~` it was saved with, so lookups inside the folder go through here
+   * instead of expanding it themselves. load_session reads the stored spelling
+   * so a missing folder is reported as written.
+   */
+  private async resolveSessionFolderWithoutLoading(
+    sessionId: string,
+    requestCwd?: string
+  ): Promise<string | undefined> {
+    const cwd = await this.resolveSessionCwdWithoutLoading(
+      sessionId,
+      requestCwd
+    );
+    return cwd === undefined ? undefined : expandTilde(cwd);
   }
 
   private async resolveSessionCwdWithoutLoading(
@@ -15848,7 +18763,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     const activeCwd = this.droidRegistry.getSessionState(sessionId)?.cwd;
     if (activeCwd) return activeCwd;
+    return DroidRequestHandler.readSessionCwdFromDisk(sessionId);
+  }
 
+  /** The cwd the transcript's first line records, latest first, as saved. */
+  private static async readSessionCwdFromDisk(
+    sessionId: string
+  ): Promise<string | undefined> {
     const sessionPath = findSessionFilePath({
       factoryHome: getFactoryHome(),
       factoryDirName: getFactoryDirName(),
@@ -16068,7 +18989,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     let fileHandle: fs.promises.FileHandle | undefined;
     let openedStat: fs.Stats | undefined;
     try {
-      const noFollowFlag = DroidRequestHandler.getOpenNoFollowFlag();
+      const noFollowFlag = getOpenNoFollowFlag();
       const flags =
         fs.constants.O_WRONLY +
         fs.constants.O_CREAT +
@@ -16168,12 +19089,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
     });
   }
 
-  private static getOpenNoFollowFlag(): number {
-    const constants: Record<string, number> = fs.constants;
-    const value = constants.O_NOFOLLOW;
-    return typeof value === 'number' ? value : 0;
-  }
-
   private static async openStableWorkspaceFileForTransfer({
     sessionId,
     filePath,
@@ -16188,7 +19103,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }> {
     let fileHandle: fs.promises.FileHandle | undefined;
     try {
-      const noFollowFlag = DroidRequestHandler.getOpenNoFollowFlag();
+      const noFollowFlag = getOpenNoFollowFlag();
       const flags = fs.constants.O_RDONLY + noFollowFlag;
       fileHandle = await fs.promises.open(filePath, flags);
       const openedStat = await fileHandle.stat();
@@ -16226,6 +19141,34 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
   }
 
+  /**
+   * Whether this resolved workspace path is a session transcript: a `.jsonl`
+   * file under this factory home's sessions directory, which is where the CLI
+   * keeps every transcript (the global, per-project and `btw/` layouts all sit
+   * under it).
+   *
+   * Identity, not content: a transcript is a session's file for as long as it
+   * exists, while a byte pattern would also refuse ordinary workspace files
+   * that quote a summary, and would miss a transcript whose summary sits deep
+   * in the file. When the sessions directory cannot be resolved, no identity
+   * can be proven, so the editor keeps its behavior from before this guard.
+   */
+  private static isSessionTranscriptPath(filePath: string): boolean {
+    if (path.extname(filePath) !== '.jsonl') return false;
+    let canonicalSessionsDir: string;
+    try {
+      canonicalSessionsDir = fs.realpathSync(
+        path.join(getFactoryHome(), getFactoryDirName(), 'sessions')
+      );
+    } catch (error) {
+      logWarn('[Daemon] Failed to resolve the sessions directory', {
+        cause: safeErrorCause(error),
+      });
+      return false;
+    }
+    return !isPathOutsideCwd(canonicalSessionsDir, filePath);
+  }
+
   private static async openStableWorkspaceFileForWrite({
     sessionId,
     filePath,
@@ -16237,7 +19180,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }): Promise<fs.promises.FileHandle> {
     let fileHandle: fs.promises.FileHandle | undefined;
     try {
-      const noFollowFlag = DroidRequestHandler.getOpenNoFollowFlag();
+      const noFollowFlag = getOpenNoFollowFlag();
       const flags = fs.constants.O_RDWR + noFollowFlag;
       fileHandle = await fs.promises.open(filePath, flags);
       const openedStat = await fileHandle.stat();
@@ -16434,19 +19377,6 @@ export class DroidRequestHandler extends BaseRequestHandler {
     };
   }
 
-  private static isAllowedPathStyleFileTransferUrl(parsedUrl: URL): boolean {
-    if (!ALLOWED_FILE_TRANSFER_PATH_STYLE_ORIGINS.has(parsedUrl.origin)) {
-      return false;
-    }
-
-    const encodedBucket = parsedUrl.pathname.split('/')[1];
-    if (!encodedBucket) {
-      return false;
-    }
-
-    return ALLOWED_FILE_TRANSFER_BUCKETS.has(encodedBucket);
-  }
-
   private static parseAllowedFileTransferUrl(
     sessionId: string,
     url: string
@@ -16461,17 +19391,80 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
     }
 
-    const isApprovedS3Endpoint =
-      ALLOWED_FILE_TRANSFER_ORIGINS.has(parsedUrl.origin) ||
-      DroidRequestHandler.isAllowedPathStyleFileTransferUrl(parsedUrl);
-
-    if (parsedUrl.protocol !== 'https:' || !isApprovedS3Endpoint) {
+    if (!isAllowedFileTransferUrl(parsedUrl)) {
       throw new MetaError('File transfer URL is not an approved S3 endpoint', {
         sessionId,
       });
     }
 
     return parsedUrl;
+  }
+
+  /**
+   * The local shared folder of the workstream `sessionId` orchestrates, for
+   * the shared folder methods. Refused for a shared-session member, for any
+   * session that is not an orchestrator, and for a workstream whose folder is
+   * on Prem or not created yet.
+   */
+  private async resolveLocalSharedFolder(
+    context: IAuthedDaemonConnection,
+    sessionId: string
+  ): Promise<string> {
+    if (getSharedSessionScope(context.user)) {
+      throw refuseSharedFolderRequest(
+        "Only the workstream's owner can change its shared folder",
+        DaemonSharedFolderRefusalReason.NotOwner,
+        sessionId
+      );
+    }
+    const folderPath = await this.getLocalSharedFolderPath(sessionId).catch(
+      (error: unknown) => {
+        throw new MetaError('Failed to resolve the shared folder', {
+          sessionId,
+          cause: safeErrorCause(error),
+        });
+      }
+    );
+    if (!folderPath) {
+      throw refuseSharedFolderRequest(
+        'This session is not a workstream orchestrator with a local shared folder',
+        DaemonSharedFolderRefusalReason.NoLocalFolder,
+        sessionId
+      );
+    }
+    return folderPath;
+  }
+
+  /**
+   * The shared folder the workstream `sessionId` orchestrates keeps on this
+   * machine; undefined for any other session, and while the folder is on Prem
+   * or not created yet.
+   */
+  private async getLocalSharedFolderPath(
+    sessionId: string
+  ): Promise<string | undefined> {
+    const tags = this.getSessionTags(sessionId);
+    if (!isOwnMissionV2Orchestrator(sessionId, tags)) return undefined;
+    const folder = await resolveWorkstreamSharedFolder({
+      orchestratorSessionId: sessionId,
+      spaceId: getMissionV2SpaceId(tags),
+    });
+    return folder.kind === 'local' ? folder.path : undefined;
+  }
+
+  /** Whether `candidatePath` is inside the local shared folder `sessionId` orchestrates. */
+  private async isInLocalSharedFolder(
+    sessionId: string,
+    candidatePath: string
+  ): Promise<boolean> {
+    const folder = await this.getLocalSharedFolderPath(sessionId).catch(
+      () => undefined
+    );
+    if (!folder) return false;
+    const realFolder = await fs.promises.realpath(folder).catch(() => folder);
+    return [folder, realFolder].some(
+      (root) => !isPathOutsideCwd(root, candidatePath)
+    );
   }
 
   /**
@@ -16482,10 +19475,27 @@ export class DroidRequestHandler extends BaseRequestHandler {
    */
   private async handleGetWorkspaceFileContent(
     request: DaemonGetWorkspaceFileContentRequest,
-    { isSharedSessionMember }: WorkspaceAccessScope
+    scope: WorkspaceAccessScope
   ): Promise<DaemonGetWorkspaceFileContentResult> {
+    const { isSharedSessionMember } = scope;
     const { sessionId, filePath, metadataOnly, allowDirectory } =
       request.params;
+    // A viewer's request reads the session's folder once, for the refusal
+    // and for the read: the session can move to another folder in between.
+    let viewerCwd: string | undefined;
+    if (scope.isSharedSessionViewer) {
+      viewerCwd = await this.resolveCanonicalSessionCwd(
+        sessionId,
+        'read workspace file'
+      );
+      // Before the path is looked at, so a viewer is answered the same for a
+      // file that is there and one that is not.
+      await DroidRequestHandler.refuseViewerHomeFolderRead({
+        sessionId,
+        folder: viewerCwd,
+        scope,
+      });
+    }
     const trimmedPath = filePath.trim();
     // Workspace paths and cwds are user-generated content and must stay
     // out of telemetry per packages/logging/src/metadata/types.ts. We
@@ -16495,34 +19505,16 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     let candidatePath: string;
-    if (request.params.cwd !== undefined) {
-      const canonicalCwd = await this.resolveCanonicalSessionCwd(
-        sessionId,
-        'read workspace file',
-        request.params.cwd
-      );
-      candidatePath = path.resolve(canonicalCwd, trimmedPath);
-    } else if (path.isAbsolute(trimmedPath)) {
+    if (request.params.cwd === undefined && path.isAbsolute(trimmedPath)) {
       candidatePath = trimmedPath;
     } else {
-      const sessionState = this.droidRegistry.getSessionState(sessionId);
-      const cwd = sessionState?.cwd;
-      if (!cwd) {
-        throw new MetaError('Cannot read relative file without session cwd', {
+      const canonicalCwd =
+        viewerCwd ??
+        (await this.resolveCanonicalSessionCwd(
           sessionId,
-        });
-      }
-
-      let canonicalCwd: string;
-      try {
-        canonicalCwd = await fs.promises.realpath(cwd);
-      } catch (error) {
-        throw new MetaError('Failed to resolve session cwd', {
-          sessionId,
-          cause: error,
-        });
-      }
-
+          'read workspace file',
+          request.params.cwd
+        ));
       candidatePath = path.resolve(canonicalCwd, trimmedPath);
     }
 
@@ -16530,19 +19522,35 @@ export class DroidRequestHandler extends BaseRequestHandler {
     try {
       canonicalTarget = await fs.promises.realpath(candidatePath);
     } catch (error) {
+      if (
+        isErrnoException(error) &&
+        (error.code === 'ENOENT' || error.code === 'ENOTDIR') &&
+        !isSharedSessionMember &&
+        (await this.isInLocalSharedFolder(sessionId, candidatePath))
+      ) {
+        // Typed, so a client tells a missing file from a failed read without
+        // listing the folder.
+        throw refuseSharedFolderRequest(
+          'No such file in the shared folder',
+          DaemonSharedFolderRefusalReason.NotFound,
+          sessionId
+        );
+      }
       throw new MetaError('Failed to stat file', {
         sessionId,
-        cause: error,
+        cause: safeErrorCause(error),
       });
     }
 
     if (isSharedSessionMember) {
       assertCanonicalPathInsideCwd({
         sessionId,
-        canonicalCwd: await this.resolveCanonicalSessionCwd(
-          sessionId,
-          'read workspace file'
-        ),
+        canonicalCwd:
+          viewerCwd ??
+          (await this.resolveCanonicalSessionCwd(
+            sessionId,
+            'read workspace file'
+          )),
         canonicalTarget,
         outsideCwdMessage:
           'Shared session members can only read inside the session working directory',
@@ -16555,7 +19563,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     } catch (error) {
       throw new MetaError('Failed to stat file', {
         sessionId,
-        cause: error,
+        cause: safeErrorCause(error),
       });
     }
 
@@ -16565,12 +19573,14 @@ export class DroidRequestHandler extends BaseRequestHandler {
     // could not show it.
     let isDirectory = false;
     if (metadataOnly && allowDirectory && stat.isDirectory()) {
-      const canonicalCwd = await this.resolveCanonicalSessionCwd(
-        sessionId,
-        'read workspace file',
-        request.params.cwd
-      );
-      isDirectory = !isCanonicalPathOutsideCwd(canonicalCwd, canonicalTarget);
+      const canonicalCwd =
+        viewerCwd ??
+        (await this.resolveCanonicalSessionCwd(
+          sessionId,
+          'read workspace file',
+          request.params.cwd
+        ));
+      isDirectory = !isPathOutsideCwd(canonicalCwd, canonicalTarget);
     }
     if (!stat.isFile() && !isDirectory) {
       throw new MetaError('Path is not a file', {
@@ -16585,12 +19595,24 @@ export class DroidRequestHandler extends BaseRequestHandler {
         encoding: 'utf8',
         ...(isDirectory
           ? { isDirectory: true }
-          : { mimeType: this.detectPreviewMimeType(canonicalTarget) }),
+          : {
+              mimeType: this.detectPreviewMimeType(canonicalTarget),
+              modifiedAtMs: getModifiedAtMs(stat),
+            }),
       };
     }
 
-    const MAX_BYTES = 15 * 1024 * 1024;
-    if (stat.size > MAX_BYTES) {
+    if (stat.size > DAEMON_WORKSPACE_FILE_READ_MAX_BYTES) {
+      if (
+        !isSharedSessionMember &&
+        (await this.isInLocalSharedFolder(sessionId, canonicalTarget))
+      ) {
+        throw refuseSharedFolderRequest(
+          'The file is larger than 15 MB',
+          DaemonSharedFolderRefusalReason.TooLarge,
+          sessionId
+        );
+      }
       throw new MetaError('File exceeds 15MB preview cap', {
         sessionId,
         size: stat.size,
@@ -16598,8 +19620,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     let buffer: Buffer;
+    let modifiedAtMs: number;
     try {
-      buffer = await fs.promises.readFile(canonicalTarget);
+      const fileHandle = await fs.promises.open(canonicalTarget, 'r');
+      try {
+        // Taken before the bytes, so a change made during the read leaves
+        // the older version, and a write based on it is refused.
+        modifiedAtMs = getModifiedAtMs(await fileHandle.stat());
+        buffer = await fileHandle.readFile();
+      } finally {
+        await fileHandle.close().catch(() => undefined);
+      }
     } catch (error) {
       throw new MetaError('Failed to read file', {
         sessionId,
@@ -16615,7 +19646,8 @@ export class DroidRequestHandler extends BaseRequestHandler {
         byteLength: buffer.byteLength,
         encoding: 'base64',
         mimeType,
-        fingerprint: DroidRequestHandler.fingerprintFileBytes(buffer),
+        fingerprint: fingerprintFileBytes(buffer),
+        modifiedAtMs,
       };
     }
 
@@ -16626,6 +19658,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         encoding: 'utf8',
         mimeType,
         isBinary: true,
+        modifiedAtMs,
       };
     }
 
@@ -16634,12 +19667,35 @@ export class DroidRequestHandler extends BaseRequestHandler {
       byteLength: buffer.byteLength,
       encoding: 'utf8',
       mimeType,
-      fingerprint: DroidRequestHandler.fingerprintFileBytes(buffer),
+      fingerprint: fingerprintFileBytes(buffer),
+      modifiedAtMs,
     };
   }
 
-  private static fingerprintFileBytes(buffer: Buffer): string {
-    return crypto.createHash('sha256').update(buffer).digest('hex');
+  /**
+   * Reads an image or video an agent message in the session embeds, for the
+   * transcript. Owners and members are held to the same rules, and a member
+   * may read outside the session's working directory, since only what an
+   * agent chose to show is readable.
+   */
+  private async handleGetTranscriptMedia(
+    request: DaemonGetTranscriptMediaRequest
+  ): Promise<DaemonGetTranscriptMediaResult> {
+    const { sessionId, filePath } = request.params;
+    return await readTranscriptMedia({
+      sessionId,
+      filePath,
+      getEmbeddedPaths: async () => {
+        const sessionPath = findSessionFilePath({
+          factoryHome: getFactoryHome(),
+          factoryDirName: getFactoryDirName(),
+          sessionId,
+        });
+        return sessionPath
+          ? ((await readSessionMediaPaths({ sessionId, sessionPath })) ?? [])
+          : [];
+      },
+    });
   }
 
   /**
@@ -16664,9 +19720,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
       throw new MetaError('filePath is required', { sessionId });
     }
 
-    const MAX_BYTES = 15 * 1024 * 1024;
+    // Writes are capped at the read limit so a written file can be read back.
     const contentBuffer = Buffer.from(content, 'utf-8');
-    if (contentBuffer.byteLength > MAX_BYTES) {
+    if (contentBuffer.byteLength > DAEMON_WORKSPACE_FILE_READ_MAX_BYTES) {
       throw new MetaError('File content exceeds 15MB write cap', {
         sessionId,
         size: contentBuffer.byteLength,
@@ -16699,7 +19755,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       });
     }
     const stat = await this.statWorkspaceFile(sessionId, canonicalTarget);
-    if (stat.size > MAX_BYTES) {
+    if (stat.size > DAEMON_WORKSPACE_FILE_READ_MAX_BYTES) {
       throw new MetaError('File exceeds 15MB write cap', {
         sessionId,
         size: stat.size,
@@ -16729,10 +19785,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
         });
       }
 
+      // Transcripts are append-only under `.events.lock`, and the message
+      // index keep in the CLI trusts that nothing else rewrites their bytes;
+      // this editor is the only in-product writer that would.
+      if (DroidRequestHandler.isSessionTranscriptPath(canonicalTarget)) {
+        throw new MetaError(
+          'Session transcripts are append-only and cannot be rewritten through the file editor',
+          { sessionId }
+        );
+      }
+
       if (
         baseFingerprint !== undefined &&
-        DroidRequestHandler.fingerprintFileBytes(currentBuffer) !==
-          baseFingerprint
+        fingerprintFileBytes(currentBuffer) !== baseFingerprint
       ) {
         throw new MetaError('File changed since the edit started', {
           sessionId,
@@ -16740,21 +19805,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
         });
       }
 
-      let bytesWritten = 0;
-      while (bytesWritten < contentBuffer.byteLength) {
-        const writeResult = await fileHandle.write(
-          contentBuffer,
-          bytesWritten,
-          contentBuffer.byteLength - bytesWritten,
-          bytesWritten
-        );
-        if (writeResult.bytesWritten === 0) {
-          throw new MetaError('Failed to write file', {
-            sessionId,
-          });
-        }
-        bytesWritten += writeResult.bytesWritten;
-      }
+      await writeFully(fileHandle, contentBuffer);
       await fileHandle.truncate(contentBuffer.byteLength);
     } catch (error) {
       if (error instanceof MetaError) {
@@ -16770,22 +19821,28 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     return {
       byteLength: contentBuffer.byteLength,
-      fingerprint: DroidRequestHandler.fingerprintFileBytes(contentBuffer),
+      fingerprint: fingerprintFileBytes(contentBuffer),
     };
   }
 
   private async handleGetGitDiffFileContents(
-    request: DaemonGetGitDiffFileContentsRequest
+    request: DaemonGetGitDiffFileContentsRequest,
+    scope: WorkspaceAccessScope
   ): Promise<DaemonGetGitDiffFileContentsResult> {
     const sessionCwd = await this.resolveCanonicalSessionCwd(
       request.params.sessionId,
       'read git diff file contents',
       request.params.cwd
     );
-    const base = await DroidRequestHandler.resolveDiffBaseBranch(
-      sessionCwd,
-      request.params.baseBranch
-    );
+    await DroidRequestHandler.refuseViewerHomeFolderRead({
+      sessionId: request.params.sessionId,
+      folder: sessionCwd,
+      scope,
+    });
+    const base = await DroidRequestHandler.resolveDiffBaseBranch({
+      cwd: sessionCwd,
+      requestedBaseBranch: request.params.baseBranch,
+    });
     if (!base) {
       throw new MetaError('Session working directory is not a Git repository', {
         sessionId: request.params.sessionId,
@@ -16794,8 +19851,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return await GitDiffFileContentsReader.read({
       params: request.params,
       sessionCwd,
+      // A viewer reads the session's folder, not the rest of the repository
+      // it may sit in.
+      confineToSessionCwd: scope.isSharedSessionViewer,
       baseBranch: base.baseBranch,
-      runGitCommand: DroidRequestHandler.runGitCommand,
+      runGitCommand: GitProcess.runGitCommand,
     });
   }
 
@@ -17003,16 +20063,13 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleGetRewindInfo(
+    context: IAuthedDaemonConnection,
     request: DaemonGetRewindInfoRequest
   ): Promise<DaemonGetRewindInfoResult> {
     const { sessionId, messageId } = request.params;
     logInfo('[Daemon] GetRewindInfo received', { sessionId, messageId });
 
-    const client = this.droidRegistry.getDroidClient(sessionId);
-    if (!client) {
-      throw new MetaError('No active session found for ID', { sessionId });
-    }
-
+    const client = await this.connectedTargetSessionClient(context, sessionId);
     const response = await client.getRewindInfo({ messageId });
     if (response.error) {
       throw new MetaError('Failed to get rewind info', {
@@ -17043,9 +20100,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
       forkTitle,
     });
     if (response.error) {
-      throw new MetaError('Failed to execute rewind', {
+      throw new ForwardedDroidRpcError('Failed to execute rewind', {
         code: response.error.code,
-        message: response.error.message,
+        droidMessage: response.error.message,
+        sessionId,
+        data: response.error.data,
       });
     }
 
@@ -17065,9 +20124,15 @@ export class DroidRequestHandler extends BaseRequestHandler {
 
     const response = await client.compactSession({ customInstructions, mode });
     if (response.error) {
-      throw new MetaError('Failed to compact session', {
-        code: response.error.code,
-        message: response.error.message,
+      // The droid's own text (busy turn, summarizer failure) is the only
+      // actionable signal for the user; the generic wrapper hides it.
+      throw new ForwardedDroidRpcError('Failed to compact session', {
+        code:
+          resolveJsonRpcErrorCode(response.error.code) ??
+          JsonRpcErrorCode.INTERNAL_ERROR,
+        droidMessage: response.error.message,
+        sessionId,
+        data: response.error.data,
       });
     }
 
@@ -17075,9 +20140,16 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   private async handleForkSession(
+    context: IAuthedDaemonConnection,
     request: DaemonForkSessionRequest
   ): Promise<DaemonForkSessionResult> {
-    const { sessionId, title, tags } = request.params;
+    const { sessionId, title } = request.params;
+    // A member forks only to ask a side question, so its fork is always a
+    // read-only side chat listed only to that member, whatever tags it asked
+    // for.
+    const tags = getSharedSessionScope(context.user)
+      ? getMemberSideChatForkTags(context.user, request.params.tags)
+      : request.params.tags;
     logInfo('[Daemon] ForkSession received', { sessionId });
 
     const client = this.droidRegistry.getDroidClient(sessionId);
@@ -17088,9 +20160,11 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const forkParams = title || tags ? { title, tags } : undefined;
     const response = await client.forkSession(forkParams);
     if (response.error) {
-      throw new MetaError('Failed to fork session', {
+      throw new ForwardedDroidRpcError('Failed to fork session', {
         code: response.error.code,
-        message: response.error.message,
+        droidMessage: response.error.message,
+        sessionId,
+        data: response.error.data,
       });
     }
 
@@ -17107,6 +20181,163 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return result;
   }
 
+  /**
+   * Checks whether a session can be copied, for the only user who may send
+   * the copy.
+   */
+  private async handleCheckSessionCopy(
+    context: IAuthedDaemonConnection,
+    request: DaemonCheckSessionCopyRequest
+  ): Promise<DaemonCheckSessionCopyResult> {
+    this.assertOwnUserSendsSessions(context);
+    return await this.sessionSender.check(request.params);
+  }
+
+  /**
+   * Copies a session to an agent profile's Computer. Only the daemon's own
+   * user may: the copy is reserved with this daemon's credential, which an
+   * act-as operator or a member must not spend.
+   */
+  private async handleSendSession(
+    context: IAuthedDaemonConnection,
+    request: DaemonSendSessionRequest
+  ): Promise<DaemonSendSessionResult> {
+    this.assertOwnUserSendsSessions(context);
+    const settings = DroidRequestHandler.readCurrentSessionSettings(
+      request.params.sessionId
+    );
+    return await this.sessionSender.send(request.params, {
+      openSummarySource: () =>
+        this.sessionSummarySource(context, request.params.sessionId),
+      ...(settings?.model && {
+        modelPick: {
+          model: settings.model,
+          ...(settings.reasoningEffort && {
+            reasoningEffort: settings.reasoningEffort,
+          }),
+        },
+      }),
+    });
+  }
+
+  private assertOwnUserSendsSessions(context: IAuthedDaemonConnection): void {
+    if (context.user.operator) {
+      throw new MetaError(
+        "Only this Computer's own user can send its sessions to another Computer"
+      );
+    }
+  }
+
+  /**
+   * The Droid running `sessionId`, opened like a delivery target when it is
+   * not already open. A request it refuses rejects with
+   * {@link ForwardedDroidRpcError}, carrying its JSON-RPC code.
+   */
+  private async sessionSummarySource(
+    context: IAuthedDaemonConnection,
+    sessionId: string
+  ): Promise<SessionSummarySource> {
+    const client = await this.connectedTargetSessionClient(context, sessionId);
+    const refused = (
+      message: string,
+      error: { code: number; message: string }
+    ) =>
+      new ForwardedDroidRpcError(message, {
+        code:
+          resolveJsonRpcErrorCode(error.code) ??
+          JsonRpcErrorCode.INTERNAL_ERROR,
+        droidMessage: error.message,
+        sessionId,
+      });
+    return {
+      getHandoffSummary: async () => {
+        const response = await client.getHandoffSummary();
+        if (response.error) {
+          throw refused('Failed to summarize the session', response.error);
+        }
+        return GetHandoffSummaryResultSchema.parse(response.result);
+      },
+      summarizeForMembers: async (params) => {
+        const response = await client.summarizeForMembers(params);
+        if (response.error) {
+          throw refused(
+            'Failed to summarize the session for members',
+            response.error
+          );
+        }
+        return SummarizeForMembersResultSchema.parse(response.result);
+      },
+    };
+  }
+
+  /**
+   * Sends `connection` the latest progress of each copy this daemon is
+   * sending or recently sent. Member connections never see copies, as they
+   * never see broadcasts that name no session of theirs.
+   */
+  replaySessionTransferProgress(connection: IAuthedDaemonConnection): void {
+    if (getSharedSessionScope(connection.user)) return;
+    this.sessionSender.replay((message) => connection.sendMessage(message));
+  }
+
+  /**
+   * Stages one piece of a session another daemon is copying here, for the
+   * session a `create` grant reserved; the last piece starts it. Pieces may
+   * only arrive for a session that does not exist yet, so an existing
+   * session is never rewritten through this path. The session starts the
+   * way a member's initialize does, with the grant's settings and the
+   * transcript and code it was sent.
+   */
+  private async handleImportSession(
+    context: IAuthedDaemonConnection,
+    request: DaemonImportSessionRequest,
+    sharedSession: DaemonSharedSessionScope | undefined
+  ): Promise<DaemonImportSessionResult> {
+    const { sessionId, title } = request.params;
+    // Only a copy's create grant may import, so the session it starts is
+    // always restricted to what a member may set.
+    if (
+      !sharedSession ||
+      sharedSession.mode !== SharedSessionGrantMode.Create
+    ) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    if (
+      this.sessionLoads.pendingInitialize(sessionId) ||
+      this.hasLocalSession(sessionId)
+    ) {
+      throw new SharedSessionAlreadyExistsError(sessionId);
+    }
+    const imported = this.sessionImports.stagePiece(
+      request.params,
+      connectionPrincipal(context)
+    );
+    if (!imported) return {};
+    this.assertSharedSessionInitializeAllowed(sharedSession);
+    const admission = admitSharedSessionRequest({
+      scope: sharedSession,
+      user: context.user,
+      method: DaemonDroidMethod.INITIALIZE_SESSION,
+      params: {
+        machineId: this.machineId,
+        cwd: '~',
+        sessionId,
+        // The daemon never forwards an initialize's token to the session.
+        token: '',
+        ...(title !== undefined && { title }),
+      },
+      getSessionTags: () => undefined,
+    });
+    if (!admission.admitted) throw new SessionNotFoundError(sessionId);
+    const initializeRequest = DaemonInitializeSessionRequestSchema.parse({
+      ...request,
+      method: DaemonDroidMethod.INITIALIZE_SESSION,
+      params: admission.params,
+    });
+    await this.handleInitializeSession(context, initializeRequest, imported);
+    return {};
+  }
+
   private async handleWarmupCache(
     request: DaemonWarmupCacheRequest
   ): Promise<Record<string, never>> {
@@ -17116,26 +20347,78 @@ export class DroidRequestHandler extends BaseRequestHandler {
     return {};
   }
 
+  /**
+   * Asks the session's worker and relays its answer, which the worker client
+   * has already parsed; parsing it again here would only turn a reply the
+   * caller can read into a failed request. A worker's error keeps its code
+   * under `failure`.
+   */
+  private async askSessionWorker<Result>(
+    context: IAuthedDaemonConnection,
+    sessionId: string,
+    ask: (
+      client: DroidClient
+    ) => Promise<
+      { error: { code: number; message: string } } | { result: Result }
+    >,
+    failure: string
+  ): Promise<Result> {
+    const client = await this.connectedTargetSessionClient(context, sessionId);
+    const response = await ask(client);
+    if ('error' in response) {
+      throw new ForwardedDroidRpcError(failure, {
+        code: response.error.code,
+        droidMessage: response.error.message,
+        sessionId,
+      });
+    }
+
+    return response.result;
+  }
+
   private async handleGetContextBreakdown(
+    context: IAuthedDaemonConnection,
     request: DaemonGetContextBreakdownRequest
   ): Promise<DaemonGetContextBreakdownResult> {
     const { sessionId } = request.params;
     logInfo('[Daemon] GetContextBreakdown received', { sessionId });
 
-    const client = this.droidRegistry.getDroidClient(sessionId);
-    if (!client) {
-      throw new MetaError('No active session found for ID', { sessionId });
-    }
+    return await this.askSessionWorker<DaemonGetContextBreakdownResult>(
+      context,
+      sessionId,
+      (client) => client.getContextBreakdown(),
+      'Failed to get context breakdown'
+    );
+  }
 
-    const response = await client.getContextBreakdown();
-    if (response.error) {
-      throw new MetaError('Failed to get context breakdown', {
-        code: response.error.code,
-        message: response.error.message,
-      });
-    }
+  private async handleGetContextStats(
+    context: IAuthedDaemonConnection,
+    request: DaemonGetContextStatsRequest
+  ): Promise<DaemonGetContextStatsResult> {
+    const { sessionId } = request.params;
+    logInfo('[Daemon] GetContextStats received', { sessionId });
 
-    return DaemonGetContextBreakdownResultSchema.parse(response.result);
+    return await this.askSessionWorker<DaemonGetContextStatsResult>(
+      context,
+      sessionId,
+      (client) => client.getContextStats(),
+      'Failed to get context stats'
+    );
+  }
+
+  private async handleListTools(
+    context: IAuthedDaemonConnection,
+    request: DaemonListToolsRequest
+  ): Promise<DaemonListToolsResult> {
+    const { sessionId, ...params } = request.params;
+    logInfo('[Daemon] ListTools received', { sessionId });
+
+    return await this.askSessionWorker<DaemonListToolsResult>(
+      context,
+      sessionId,
+      (client) => client.listTools(params),
+      'Failed to list tools'
+    );
   }
 
   private async handleKillBackgroundProcess(
@@ -17157,6 +20440,68 @@ export class DroidRequestHandler extends BaseRequestHandler {
     }
 
     return KillBackgroundProcessResultSchema.parse(response.result);
+  }
+
+  private async handleClearAttentionRequest(
+    request: DaemonClearAttentionRequestRequest
+  ): Promise<DaemonClearAttentionRequestResult> {
+    const { sessionId, requestId } = request.params;
+    logInfo('[Daemon] ClearAttentionRequest received', { sessionId });
+
+    const client = this.droidRegistry.getDroidClient(sessionId);
+    if (!client) {
+      throw new SessionNotFoundError(sessionId);
+    }
+
+    const response = await client.clearAttentionRequest({ requestId });
+    if (response.error) {
+      throw new MetaError('Failed to clear attention request', {
+        code: response.error.code,
+        message: response.error.message,
+      });
+    }
+
+    return ClearAttentionRequestResultSchema.parse(response.result);
+  }
+
+  private async handleMessageReaction(
+    context: IAuthedDaemonConnection,
+    request:
+      | DaemonAddMessageReactionRequest
+      | DaemonRemoveMessageReactionRequest
+  ): Promise<DaemonMessageReactionResult> {
+    const { sessionId, messageId, emoji } = request.params;
+    const author = getConnectionPerson(context, sessionId);
+    if (!author) {
+      throw new MetaError('Only a person can react to messages', {
+        sessionId,
+      });
+    }
+    logInfo('[Daemon] Droid MessageReaction method called', {
+      sessionId,
+      method: request.method,
+    });
+
+    const client = this.droidRegistry.getDroidClient(sessionId);
+    if (!client) {
+      throw new SessionNotFoundError(sessionId);
+    }
+    const params = { messageId, emoji, author };
+    let response;
+    try {
+      response =
+        request.method === DaemonDroidMethod.ADD_MESSAGE_REACTION
+          ? await client.addMessageReaction(params)
+          : await client.removeMessageReaction(params);
+    } catch (error) {
+      rethrowCodedDroidProtocolError(
+        error,
+        'Failed to change message reaction',
+        sessionId
+      );
+      throw error;
+    }
+    return MessageReactionResultSchema.parse(response.result);
   }
 
   // ============================================================
@@ -17205,63 +20550,34 @@ export class DroidRequestHandler extends BaseRequestHandler {
   }
 
   /**
-   * The worktree at `worktreePath` as the sessions that ran in it recorded it,
-   * for a checkout git no longer answers for: one whose directory was deleted
-   * outside Factory, or whose `.git/worktrees` admin entry was pruned from
-   * under it. Both leave a checkout the user can still see and ask to delete,
-   * and refusing that request is what strands it.
-   *
-   * A session records `worktree.path` for any linked checkout it ran in,
-   * including one Factory adopted rather than created, so this metadata alone
-   * does not make a path Factory's to remove; the caller pairs it with the
-   * managed-root check. It is also the only remaining source for the
-   * repository to run git in.
-   */
-  private static resolveRecordedWorktreeInfo(
-    worktreePath: string,
-    sessions: SessionIndexEntry[]
-  ): WorktreeSessionInfo | undefined {
-    const normalized = normalizeWorktreePath(worktreePath);
-    const recorded = sessions
-      .filter(
-        (session) =>
-          session.worktree?.path &&
-          normalizeWorktreePath(session.worktree.path) === normalized
-      )
-      .sort((left, right) => right.mtime - left.mtime)[0]?.worktree;
-    // The recorded path is carried through verbatim rather than in its
-    // comparable form, which is case-folded: it is what git was given when the
-    // checkout was created and what the removal is stamped back onto sessions.
-    const checkoutPath = recorded?.path;
-    if (!checkoutPath || !recorded?.repoRoot) {
-      return undefined;
-    }
-    return {
-      name: path.basename(path.dirname(checkoutPath)),
-      path: checkoutPath,
-      branch: recorded.branch ?? '',
-      repoRoot: recorded.repoRoot,
-      isNewlyCreated: false,
-    };
-  }
-
-  /**
    * Tear down one worktree end to end: run the cleanup prompt and script of the
    * setup profile it was created with, close its sessions, remove the worktree
    * directory and its git admin files, archive those sessions, and optionally
    * delete the branch locally and on the remote.
    *
-   * The archive follows the removal so that the response, and the archive
-   * broadcast the daemon sends with it, only ever report a checkout that is
-   * already gone from disk. A client showing the deletion in progress can
-   * therefore stop when this responds.
+   * The archive follows the removal so that the archive broadcast, and the
+   * response after it, only ever report a checkout that is already off its
+   * path and out of git's worktree list. In order: the removal, the archive
+   * and its broadcast (which drops the checkout's rows on every client), the
+   * branch deletion, a wait for the checkout's files, the response. A client
+   * showing the deletion in progress can therefore stop when this responds.
    *
-   * This request only ever carries a deletion the user asked for, so it is
-   * always honored: the checkout goes whatever uncommitted work it holds and
-   * whichever lifecycle it was created with. `persistent` and a dirty working
-   * tree are what the *automatic* passes (the auto-delete limit and crash
-   * recovery) respect; neither may outvote the user here, because this is the
-   * only affordance they have for removing a checkout.
+   * The files are deleted in the background, and the wait is there so that
+   * `warnings` can name where files that were not deleted are left, or, once
+   * the request is `WORKTREE_DELETION_ANSWER_WAIT_MS` old, where they are
+   * still being deleted. The daemon holds nothing for it: the removal slot
+   * and the teardown's entry are released at the removal. What waits is the
+   * client's request, and whatever the client does on its answer.
+   *
+   * This request only ever carries a deletion the user asked for, so the
+   * checkout goes whatever uncommitted work it holds and whichever lifecycle
+   * it was created with. `persistent` and a dirty working tree are what the
+   * *automatic* passes (the auto-delete limit and crash recovery) respect;
+   * neither may outvote the user here, because this is the only affordance
+   * they have for removing a checkout: its sessions are closed and archived
+   * with it, the ones still open included. What does outvote them is a
+   * Droid process in the checkout that this daemon does not host one of
+   * those sessions in: the request answers `in_use` and nothing is closed.
    *
    * Removal can still fail on the filesystem, which `preservedReason` reports
    * along with the skipped branch deletion, because git refuses to delete a
@@ -17275,6 +20591,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
   ): Promise<DaemonCleanupWorktreeResult> {
     const { worktreePath, deleteLocalBranch, deleteRemoteBranch } =
       request.params;
+    // The request's age bounds the wait for the files below, so it is read
+    // from the clock that a change of the system time does not move.
+    const startedAt = performance.now();
 
     logInfo('[Daemon] CleanupWorktree received');
 
@@ -17282,22 +20601,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
     const sessions = (await sessionIndexCache.getAll()).map((session) => ({
       ...session,
     }));
-    const worktreesRoot = await WorktreeLifecycleManager.resolveWorktreesRoot();
-    const recordedWorktreeInfo =
-      DroidRequestHandler.resolveRecordedWorktreeInfo(worktreePath, sessions);
-    if (
-      !recordedWorktreeInfo ||
-      !isFactoryManagedWorktreePath(worktreePath, worktreesRoot)
-    ) {
+    const worktreeInfo = this.worktrees.resolveRecordedWorktreeInfo(
+      worktreePath,
+      sessions
+    );
+    if (!worktreeInfo) {
       throw new MetaError('Path is not a Factory-managed worktree', {
         code: JsonRpcErrorCode.INVALID_PARAMS,
       });
     }
-    const worktreeInfo = recordedWorktreeInfo;
 
     const {
-      archivedSessionIds,
-      cleanupResult: { removed, reason },
+      archivedSessionIds: archivedByTeardown,
+      cleanupResult: { removed, reason, deletion },
     } = await this.worktrees.teardown(
       context,
       worktreeInfo,
@@ -17305,8 +20621,17 @@ export class DroidRequestHandler extends BaseRequestHandler {
       warnings,
       { force: true }
     );
+    // The teardown asks whose checkout it is before it closes or runs
+    // anything, so this refusal has touched nothing.
+    if (reason === 'not_created_by_factory') {
+      throw new MetaError('Path is not a Factory-managed worktree', {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+      });
+    }
     const preservedReason: DaemonWorktreePreservedReason | undefined =
-      reason === 'uncommitted_changes' || reason === 'removal_failed'
+      reason === 'uncommitted_changes' ||
+      reason === 'removal_failed' ||
+      reason === 'in_use'
         ? reason
         : undefined;
 
@@ -17332,8 +20657,53 @@ export class DroidRequestHandler extends BaseRequestHandler {
         }));
     }
 
+    // Only while the request is younger than the wait, so the answer never
+    // waits out a deletion that is slow, queued behind others or stuck, and
+    // the files never hold back an answer the teardown or the branch
+    // deletion already made that late. `ended` never rejects: only the
+    // deadline is caught.
+    const filesLeft =
+      deletion &&
+      (await withTimeout(
+        deletion.ended,
+        Math.max(
+          0,
+          startedAt + WORKTREE_DELETION_ANSWER_WAIT_MS - performance.now()
+        )
+      ).catch(() => undefined));
+
+    // This handler awaits nothing more, so the answer is made from what is
+    // there now, after the waits. A client archives the sessions the answer
+    // names, and the teardown archived them before the branch deletion and
+    // the wait above: one whose settings now read as restored is not named,
+    // so the answer does not undo it. Settings that cannot be read restore
+    // nothing.
+    const archivedSessionIds = archivedByTeardown.filter((sessionId) => {
+      const settingsPath =
+        DroidRequestHandler.getSessionSettingsPath(sessionId);
+      const settings =
+        settingsPath === null
+          ? null
+          : DroidRequestHandler.readSessionSettings(settingsPath);
+      return settings === null || settings.archivedAt !== undefined;
+    });
+
+    // The entry is read last: a sweep can still delete what is left in it.
+    if (deletion !== undefined) {
+      if (filesLeft === undefined) {
+        warnings.push(
+          `Files are still being deleted at ${deletion.entryPath}.`
+        );
+      } else if (filesLeft()) {
+        warnings.push(
+          `Files that were not deleted are left at ${deletion.entryPath}.`
+        );
+      }
+    }
+
     logInfo('[Daemon] CleanupWorktree completed', {
       count: archivedSessionIds.length,
+      durationMs: Math.round(performance.now() - startedAt),
       state: removed ? 'removed' : 'preserved',
       ...(preservedReason ? { reason: preservedReason } : {}),
     });
@@ -17369,7 +20739,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     if (!remoteUrl) {
       return 'no-remote';
     }
-    const result = await DroidRequestHandler.runProcessWithStderr(
+    const result = await GitProcess.runProcessWithStderr(
       [
         'git',
         'fetch',
@@ -17411,19 +20781,19 @@ export class DroidRequestHandler extends BaseRequestHandler {
     {
       remoteUrl: knownRemoteUrl,
       states = 'all',
+      includeHeadSha = false,
       resolveEnvironment,
     }: {
       remoteUrl?: string;
       states?: 'open' | 'all';
+      /** Attach the request's head commit, which never goes to a client. */
+      includeHeadSha?: boolean;
       resolveEnvironment?: () => Promise<Record<string, string>>;
     } = {}
-  ): Promise<DaemonWorktreeBranchPullRequest | undefined> {
+  ): Promise<BranchPullRequestLookup | undefined> {
     const remoteUrl =
       knownRemoteUrl ??
-      (await DroidRequestHandler.runGitCommand(
-        ['remote', 'get-url', remoteName],
-        cwd
-      ));
+      (await GitProcess.runGitCommand(['remote', 'get-url', remoteName], cwd));
     const remote =
       DroidRequestHandler.gitProviders.read(remoteUrl) ??
       (await DroidRequestHandler.gitProviders.resolve({
@@ -17436,11 +20806,12 @@ export class DroidRequestHandler extends BaseRequestHandler {
     try {
       // A missing `gh`/`glab` fails the spawn, which reads as an unanswered
       // question rather than as a branch without a request.
-      const result = await DroidRequestHandler.runProcessWithStderr(
+      const result = await GitProcess.runProcessWithStderr(
         getPullRequestLookupCommand({
           branch,
           provider: remote.provider,
           includeTitle: states === 'all',
+          includeHeadSha,
           states,
         }),
         cwd,
@@ -17472,6 +20843,9 @@ export class DroidRequestHandler extends BaseRequestHandler {
           state,
           ...(url ? { url } : {}),
           ...(title ? { title } : {}),
+          ...(includeHeadSha && match.headSha
+            ? { headSha: match.headSha }
+            : {}),
         };
       }
       return undefined;
@@ -17499,11 +20873,18 @@ export class DroidRequestHandler extends BaseRequestHandler {
     if (!apiClient) {
       return undefined;
     }
+    const runtimeAuthConfig = apiClient.getRuntimeAuthConfig();
     // Pinning is unavailable in airgap mode, so nothing can be pinned.
-    if (apiClient.getRuntimeAuthConfig().airgapEnabled) {
+    if (runtimeAuthConfig.airgapEnabled) {
       return new Set();
     }
     try {
+      // The backend keeps pins for people only, so a service account, which
+      // it would refuse here, has none.
+      const daemonUser = await getAuthedUser(runtimeAuthConfig);
+      if (daemonUser?.principalKind === 'service') {
+        return new Set();
+      }
       const response = await apiClient.request<unknown>(
         '/api/sessions/pinned',
         {
@@ -17539,7 +20920,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
     remote: string
   ): Promise<string | undefined> {
     for (const ref of [`refs/remotes/${remote}/${branch}`, branch]) {
-      const resolved = await DroidRequestHandler.runGitCommand(
+      const resolved = await GitProcess.runGitCommand(
         ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`],
         cwd
       );
@@ -17569,7 +20950,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       ? await resolveBranchRemote(worktreeInfo.repoRoot, branch)
       : 'origin';
     const remoteUrl = branch
-      ? await DroidRequestHandler.runGitCommand(
+      ? await GitProcess.runGitCommand(
           ['remote', 'get-url', remote],
           worktreeInfo.path
         )
@@ -17636,7 +21017,7 @@ export class DroidRequestHandler extends BaseRequestHandler {
       remoteBranch === 'exists' ||
       (remoteRefsStale &&
         Boolean(
-          await DroidRequestHandler.runGitCommand(
+          await GitProcess.runGitCommand(
             [
               'rev-parse',
               '--verify',

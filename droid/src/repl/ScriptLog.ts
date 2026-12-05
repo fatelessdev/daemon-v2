@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 import { logWarn } from '@factory/logging';
-import { getErrorCode } from '@factory/utils/errors/errorCode';
+import { pruneScriptLogs } from '@factory/runtime/cli';
 import { scriptLogPathSegment } from '@factory/utils/messages';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 
@@ -25,64 +25,14 @@ export function scriptLogDirectory(sessionId: string): string {
 const openLogs = new Set<string>();
 
 /**
- * Remove the session's other logs that nothing points at any more, oldest
- * first, so its logs total at most `maxBytes`; returns what the removable
- * ones still total, the part a later prune could still free. A log a live
- * Script is writing or a retained result still names stays whatever it
- * costs: the marker a later text() may carry promises the whole result at
- * that path. `referenced` is read again for the first decision after each
- * removal, because another Script can retain a result while one is pending.
- * A log another Script's prune removed meanwhile is already gone.
+ * One section as the log writes it, scrubbed of secrets: the heading on its
+ * own line, the body, a blank line.
  */
-async function pruneOtherScriptLogs(params: {
-  directory: string;
-  keep: string;
-  referenced: () => ReadonlySet<string>;
-  maxBytes: number;
-}): Promise<number> {
-  const names = await fs.promises.readdir(params.directory);
-  const files = (
-    await Promise.all(
-      names.map(async (name) => {
-        const filePath = path.join(params.directory, name);
-        if (filePath === params.keep) return [];
-        try {
-          const stat = await fs.promises.stat(filePath);
-          return stat.isFile()
-            ? [{ filePath, size: stat.size, mtimeMs: stat.mtimeMs }]
-            : [];
-        } catch (error) {
-          if (getErrorCode(error) === 'ENOENT') return [];
-          throw error;
-        }
-      })
-    )
-  )
-    .flat()
-    .sort((left, right) => right.mtimeMs - left.mtimeMs);
-  // `referenced` cannot change while this prune runs synchronously, so one
-  // snapshot serves until the next await lets another Script retain a result.
-  let snapshot: ReadonlySet<string> | undefined;
-  const isReferenced = (filePath: string) => {
-    if (openLogs.has(filePath)) return true;
-    snapshot ??= params.referenced();
-    return snapshot.has(filePath);
-  };
-  const referencedBytes = files.reduce(
-    (total, file) => (isReferenced(file.filePath) ? total + file.size : total),
-    0
-  );
-  let removable = 0;
-  for (const file of files) {
-    if (isReferenced(file.filePath)) continue;
-    if (referencedBytes + removable + file.size <= params.maxBytes) {
-      removable += file.size;
-    } else {
-      await fs.promises.rm(file.filePath, { force: true });
-      snapshot = undefined;
-    }
-  }
-  return removable;
+export function logSectionText(section: {
+  heading: string;
+  body: string;
+}): string {
+  return scrubSecrets(`${section.heading}\n${section.body}\n\n`);
 }
 
 /**
@@ -92,8 +42,11 @@ async function pruneOtherScriptLogs(params: {
  * first section. Sections are scrubbed of secrets: only some direct tools
  * scrub their own results, and the log is a plain file a later Read or Grep
  * hands back. A write failure is logged and ends the record (the closing line
- * then names no log); the Script itself goes on. The log is open, and safe
- * from other Scripts' pruning, from construction until `close`.
+ * then names no log); the Script itself goes on. A section the bound has no
+ * room for stays out, and the row that names the section says so; later
+ * sections that fit still land, so one oversized result does not cost the log
+ * every text() and result after it. The log is open, and safe from other
+ * Scripts' pruning, from construction until `close`.
  */
 export class ScriptLog {
   private pending: Promise<void> = Promise.resolve();
@@ -113,7 +66,8 @@ export class ScriptLog {
 
   private writeFailed = false;
 
-  private truncated = false;
+  /** A section stayed out at the bound. */
+  private incomplete = false;
 
   constructor(
     private readonly params: {
@@ -144,33 +98,29 @@ export class ScriptLog {
   /** The log once a result is on disk and no write has failed. */
   get reference(): ScriptLogReference | undefined {
     return this.written && !this.writeFailed
-      ? { path: this.filePath, truncated: this.truncated }
+      ? { path: this.filePath, incomplete: this.incomplete }
       : undefined;
-  }
-
-  /** A write failed: the record ended and nothing later is in the log. */
-  get failed(): boolean {
-    return this.writeFailed;
   }
 
   /**
    * Append one section, `heading` on its own line then `body`, and point
    * `pointer` at this file once the section is on disk; a pointer read before
    * `settled` resolves, or after a failed write, names no path. Appends are
-   * serialized so concurrent nested calls land in handle order. Once a
-   * section would take the log past its bound, it and every later one stay
-   * out.
+   * serialized so concurrent nested calls land in handle order. A section
+   * that would take the log past its bound stays out; a later one that fits
+   * lands. Whether the log took the section is decided here, synchronously,
+   * so a notice written before the section lands can already say so.
    */
   append(
     section: { heading: string; body: string },
-    pointer: { logPath?: string }
-  ): void {
-    if (this.writeFailed || this.truncated) return;
-    const text = scrubSecrets(`${section.heading}\n${section.body}\n\n`);
+    pointer: { logPath?: string; logEnd?: number }
+  ): boolean {
+    if (this.writeFailed) return false;
+    const text = logSectionText(section);
     const sectionBytes = Buffer.byteLength(text);
     if (this.acceptedBytes + sectionBytes > this.maxBytes) {
-      this.truncated = true;
-      return;
+      this.incomplete = true;
+      return false;
     }
     this.acceptedBytes += sectionBytes;
     const ownBytes = this.acceptedBytes;
@@ -185,16 +135,24 @@ export class ScriptLog {
             recursive: true,
             mode: 0o700,
           });
-          this.otherBytes = await pruneOtherScriptLogs({
+          this.otherBytes = await pruneScriptLogs({
             directory: this.directory,
+            protection: () => {
+              let referenced: ReadonlySet<string> | undefined;
+              return (filePath) => {
+                if (openLogs.has(filePath)) return true;
+                referenced ??= this.params.referenced();
+                return referenced.has(filePath);
+              };
+            },
             keep: this.filePath,
-            referenced: this.params.referenced,
             maxBytes: this.maxBytes - ownBytes,
           });
         }
         await fs.promises.appendFile(this.filePath, text, { mode: 0o600 });
         this.written = true;
         pointer.logPath = this.filePath;
+        pointer.logEnd = ownBytes;
       } catch (error) {
         this.writeFailed = true;
         logWarn('[Script] log write failed; the closing line names no log', {
@@ -205,6 +163,18 @@ export class ScriptLog {
         });
       }
     });
+    return true;
+  }
+
+  /**
+   * How a notice names where a section's whole lives: the section in this
+   * log when `append` took it and no write has failed, or why it is not there.
+   */
+  whole(heading: string, accepted: boolean): string {
+    if (accepted && !this.writeFailed) return `${heading} in ${this.filePath}`;
+    return this.writeFailed
+      ? 'not kept (log write failed)'
+      : 'not in the log (log full)';
   }
 
   /** Resolve once every queued append has landed or failed. */

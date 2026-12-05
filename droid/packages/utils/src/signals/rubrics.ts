@@ -5,13 +5,18 @@
  * Droid persona, the live reuse path appends the judge re-scoping directive,
  * signals-async sends it as a trailing system message), so the text here must
  * stay framing-agnostic. The bodies were adapted from the data-eng
- * `@factory/signal-core` signals (copied, not imported, to keep Local
- * Signals decoupled from that package) and versioned by the
+ * warehouse signals and versioned by the
  * `LOCAL_SIGNALS_*_RUBRIC_VERSION` constants in `@factory/common`; bump the
  * matching version with any edit below.
  */
 
-import type { LocalSignalsRubricPassOptions } from './types';
+import {
+  LOCAL_SIGNALS_EXPERTISE_RUBRIC_VERSION,
+  LOCAL_SIGNALS_FRICTION_RUBRIC_VERSION,
+  LOCAL_SIGNALS_INTENT_COMPLETENESS_RUBRIC_VERSION,
+} from '@factory/common/api/v0/local-signals';
+
+import type { LocalSignalsRubricPassOptions, SignalsRubric } from './types';
 
 /**
  * Multi-artifact field bullets and output-template entries for the intent
@@ -33,7 +38,7 @@ const ADDITIONAL_TICKETS_TEMPLATE = `"additionalTickets":[{"tracker":"linear|jir
  * `primary_intent`/`sub_intent`. With `multipleArtifacts` off the body is
  * byte-identical to the single-slot (3.2.0) rubric.
  */
-export function buildIntentCompletenessRubricPrompt({
+function buildIntentCompletenessRubricPrompt({
   multipleArtifacts,
 }: LocalSignalsRubricPassOptions): string {
   const additionalPrsField = multipleArtifacts
@@ -187,8 +192,8 @@ Return only minified JSON with this shape (no prose, no code fences):
 }
 
 /**
- * Friction rubric. A full copy of the server-side friction signal
- * (`signal-core/src/signals/friction.ts`): the prompt (definition, what
+ * Friction rubric. A full copy of the server-side friction signal: the
+ * prompt (definition, what
  * counts / doesn't count, severity levels and examples, category list) is
  * reproduced verbatim so Local Signals friction matches the warehouse signal
  * exactly, with two redaction changes: the verbatim `citations` block is
@@ -198,7 +203,8 @@ Return only minified JSON with this shape (no prose, no code fences):
  * `relatedEventIds` reference the per-message ids the transcript is prefixed
  * with (opaque, not user content).
  */
-const FRICTION_SYSTEM_PROMPT = `You are Factory-Judge, an analytics system that detects FRICTION moments in Factory chat sessions.
+function buildFrictionRubricPrompt(): string {
+  return `You are Factory-Judge, an analytics system that detects FRICTION moments in Factory chat sessions.
 
 ## What is friction?
 
@@ -226,6 +232,10 @@ Friction includes anything that cost the user time, effort, or trust:
 ## Delegated or automated runs
 
 If the session is a delegated or automated run (for example a subagent, reviewer, explorer, or mission worker whose first message is a task handed over by another agent or automation, such as one starting with "# Task Tool Invocation"), the delegating agent or automation is the user and the handed-over task is the goal. Judge friction against that delegated task only: leaving the broader parent goal unfinished is not friction when it was never part of the delegated task.
+
+## Work this session delegated
+
+Work this session handed to a subagent or another worker (for example through the Task tool) is judged in that worker's own session. Do not report friction that happened inside the delegated work, even when the worker's report describes it. Report only what this session itself went through: a delegated task that came back wrong, incomplete, or failed and cost this session time (re-delegating, fixing, or redoing it) is orchestration friction here.
 
 ## Windows that end mid-task
 
@@ -271,6 +281,7 @@ Every field you return must be your own paraphrase — never raw conversation co
 Return only minified JSON with this shape (no prose, no code fences):
 {"friction":[{"indicators":["..."],"description":"...","severity":"High|Medium|Low","category":"<category>","relatedEventIds":["..."]}]}
 If the session had no meaningful friction, return: {"friction":[]}`;
+}
 
 /**
  * Expertise + collaboration rubric. Adapts the measurable per-session concepts
@@ -345,14 +356,49 @@ Every field you return must be your own paraphrase — never raw conversation co
 Return only minified JSON with this shape (no prose, no code fences):
 {"expertiseLevel":"novice|advanced_beginner|intermediate|advanced|expert","planningShareUser":0-100,"executionShareUser":0-100,"successSignalStrength":0-5,"failureSignalStrength":0-5,"evidenceConfidence":"High|Medium|Low","rationale":"..."}`;
 
-/** The friction rubric body; it has no per-pass sections. */
-export function buildFrictionRubricPrompt(): string {
-  return FRICTION_SYSTEM_PROMPT;
+/** The expertise rubric body; it has no per-pass sections. */
+function buildExpertiseRubricPrompt(): string {
+  return EXPERTISE_SYSTEM_PROMPT;
 }
 
-/** The expertise rubric body; it has no per-pass sections. */
-export function buildExpertiseRubricPrompt(): string {
-  return EXPERTISE_SYSTEM_PROMPT;
+/**
+ * Order matters for prompt caching: signals-async makes the first pending
+ * rubric of a slice the cache writer, so intent (the highest-volume rubric)
+ * stays first and new rubrics append.
+ */
+const SIGNALS_RUBRICS: readonly SignalsRubric[] = [
+  {
+    rubricId: 'intent_completeness',
+    version: LOCAL_SIGNALS_INTENT_COMPLETENESS_RUBRIC_VERSION,
+    systemPrompt: buildIntentCompletenessRubricPrompt,
+    rootSessionsOnly: false,
+  },
+  {
+    rubricId: 'friction',
+    version: LOCAL_SIGNALS_FRICTION_RUBRIC_VERSION,
+    systemPrompt: buildFrictionRubricPrompt,
+    rootSessionsOnly: false,
+  },
+  {
+    rubricId: 'expertise',
+    version: LOCAL_SIGNALS_EXPERTISE_RUBRIC_VERSION,
+    systemPrompt: buildExpertiseRubricPrompt,
+    rootSessionsOnly: true,
+  },
+];
+
+/** Every rubric the live path and signals-async run, cache writer first. */
+export function getSignalsRubrics(): readonly SignalsRubric[] {
+  return SIGNALS_RUBRICS;
+}
+
+/** The rubrics that apply to a session, given whether another session spawned it. */
+export function filterSignalsRubricsForSession<
+  T extends Pick<SignalsRubric, 'rootSessionsOnly'>,
+>(rubrics: readonly T[], spawnedByAnotherSession: boolean): T[] {
+  return rubrics.filter(
+    (rubric) => !(spawnedByAnotherSession && rubric.rootSessionsOnly)
+  );
 }
 
 /**

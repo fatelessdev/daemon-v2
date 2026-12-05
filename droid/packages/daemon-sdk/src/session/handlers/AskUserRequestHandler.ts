@@ -1,6 +1,7 @@
 import { EventEmitter } from 'eventemitter3';
 
-import { logInfo, logWarn, MetaError } from '../../deps';
+import { logInfo, logWarn } from '../../deps';
+import { AskUserNotFoundError, MetaError } from '../../errors';
 
 import type {
   AskUserRequestHandlerEvents,
@@ -16,18 +17,25 @@ import type { AskUserResult } from '@factory/droid-sdk-core/protocol/droid';
  */
 export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEvents> {
   private pendingRequests = new Map<string, PendingAskUserRequest>();
+
   private storeChangeBatches = new Map<
     string,
     { depth: number; dirty: boolean }
   >();
 
   private static buildResolutionContext(
-    pending: PendingAskUserRequest
+    pending: PendingAskUserRequest,
+    isDecision: boolean,
+    decidedAtMs?: number
   ): PromptResolutionContext {
     return {
       sessionId: pending.sessionId,
       associatedSessionIds: [pending.sessionId],
       ...(pending.machineId ? { machineId: pending.machineId } : {}),
+      ...(isDecision && {
+        decidedToolUseIds: [pending.toolCallId],
+        ...(decidedAtMs !== undefined && { decidedAtMs }),
+      }),
     };
   }
 
@@ -52,6 +60,7 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
       toolCallId: request.params.toolCallId,
       questions: request.params.questions,
       timestamp: Date.now(),
+      ...(request.params.blocking === false ? { blocking: false } : {}),
       ...(context?.isRestored ? { isRestored: true } : {}),
       ...(machineId ? { machineId } : {}),
     };
@@ -83,7 +92,16 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
     this.emit('askUserRequested', pending);
   }
 
-  resolveAskUser(id: string, result: AskUserResult): void {
+  /**
+   * Resolve a request with the user's answers. `answeredAtMs` is when they
+   * were given, for answers given on an earlier request for the same tool
+   * call and replayed on this one.
+   */
+  resolveAskUser(
+    id: string,
+    result: AskUserResult,
+    options?: { answeredAtMs?: number }
+  ): void {
     const pending = this.pendingRequests.get(id);
     if (!pending) {
       // Don't throw on unknown/duplicate responses from daemon - just log and ignore
@@ -102,11 +120,22 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
       'askUserResolved',
       id,
       result,
-      AskUserRequestHandler.buildResolutionContext(pending)
+      AskUserRequestHandler.buildResolutionContext(
+        pending,
+        true,
+        options?.answeredAtMs
+      )
     );
   }
 
-  clearAskUser(id: string, options?: { emitResolved?: boolean }): void {
+  /**
+   * Drop a request without an answer from this client. `answeredElsewhere`
+   * says a person answered it all the same, on another client.
+   */
+  clearAskUser(
+    id: string,
+    options?: { emitResolved?: boolean; answeredElsewhere?: boolean }
+  ): void {
     const pending = this.pendingRequests.get(id);
     if (!pending) {
       logWarn('[Daemon] No pending ask-user request found to clear', {
@@ -122,23 +151,51 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
         'askUserResolved',
         id,
         undefined,
-        AskUserRequestHandler.buildResolutionContext(pending)
+        AskUserRequestHandler.buildResolutionContext(
+          pending,
+          options?.answeredElsewhere === true
+        )
       );
     }
   }
 
   clearSessionAskUserRequests(sessionId: string): void {
-    this.clearSessionRequests(sessionId, true);
+    for (const request of this.getPendingAskUserRequestsForSession(sessionId)) {
+      this.clearAskUser(request.requestId);
+    }
   }
 
+  /**
+   * `keepRequestIds` names prompts the worker issued live after the caller's
+   * snapshot was captured; they are pending whatever that snapshot says.
+   */
   async reconcileSessionAskUserRequests(
     sessionId: string,
-    restore: () => Promise<void>
+    restore: () => Promise<void>,
+    keepRequestIds: ReadonlySet<string>
   ): Promise<void> {
     await this.batchStoreChanges(sessionId, async () => {
-      this.clearSessionRequests(sessionId, false);
+      this.clearSessionRequests(sessionId, false, keepRequestIds);
       await restore();
     });
+  }
+
+  /**
+   * Throws when `result` does not fit the pending request (an unknown or
+   * repeated question index, a missing answer). Callers that forward the
+   * result elsewhere should check before sending so a bad answer never
+   * leaves the client. Returns the request it was checked against.
+   */
+  assertValidAskUserResult(
+    id: string,
+    result: AskUserResult
+  ): PendingAskUserRequest {
+    const pending = this.pendingRequests.get(id);
+    if (!pending) {
+      throw new AskUserNotFoundError(id);
+    }
+    AskUserRequestHandler.validateResult(pending, result);
+    return pending;
   }
 
   cancelAskUser(id: string): void {
@@ -154,6 +211,15 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
   ): PendingAskUserRequest[] {
     return this.getPendingAskUserRequests().filter(
       (request) => request.sessionId === sessionId
+    );
+  }
+
+  /** The requests the agent is waiting on, without queued question sets. */
+  getBlockingAskUserRequestsForSession(
+    sessionId: string
+  ): PendingAskUserRequest[] {
+    return this.getPendingAskUserRequestsForSession(sessionId).filter(
+      (request) => request.blocking !== false
     );
   }
 
@@ -178,12 +244,15 @@ export class AskUserRequestHandler extends EventEmitter<AskUserRequestHandlerEve
     this.removeAllListeners();
   }
 
-  private clearSessionRequests(sessionId: string, emitResolved: boolean): void {
-    const requestsToRemove =
-      this.getPendingAskUserRequestsForSession(sessionId);
-
-    for (const request of requestsToRemove) {
-      this.clearAskUser(request.requestId, { emitResolved });
+  private clearSessionRequests(
+    sessionId: string,
+    emitResolved: boolean,
+    keepRequestIds?: ReadonlySet<string>
+  ): void {
+    for (const request of this.getPendingAskUserRequestsForSession(sessionId)) {
+      if (!keepRequestIds?.has(request.requestId)) {
+        this.clearAskUser(request.requestId, { emitResolved });
+      }
     }
   }
 

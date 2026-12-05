@@ -1,5 +1,79 @@
 import z from 'zod';
 
+import { ComputerProviderType } from '../../../computers/enums';
+import { ComputerIdentitySchema } from '../../../computers/schemas';
+import {
+  AddUserMessageRequestParamsSchema,
+  AddUserMessageResultSchema,
+  AdmitSessionEventRequestSchema,
+  AgentTurnOutcomeSchema,
+  AskUserRequestParamsSchema,
+  PickOptionsRequestParamsSchema,
+  PickOptionsResultSchema,
+  AskUserResultSchema,
+  ExecToolInfoSchema,
+  GetContextBreakdownResultSchema,
+  GetContextStatsResultSchema,
+  InitializeSessionRequestParamsSchema,
+  KillBackgroundProcessResultSchema,
+  ClearAttentionRequestResultSchema,
+  ClientMessageReactionParamsSchema,
+  MessageReactionResultSchema,
+  InitializeSessionResultSchema,
+  InterruptSessionResultSchema,
+  KillWorkerSessionRequestParamsSchema,
+  KillWorkerSessionResultSchema,
+  ListToolsRequestParamsSchema,
+  ListToolsResultSchema,
+  LoadSessionRequestParamsSchema,
+  LoadSessionResultSchema,
+  OutputFormatSchema,
+  RefreshConnectorToolCatalogRequestParamsSchema,
+  RequestPermissionRequestParamsSchema,
+  RequestPermissionResultSchema,
+  ClientResolveQueuedUserMessageParamsSchema,
+  ResolveQueuedUserMessageResultSchema,
+  SessionNotificationSchemaList,
+  UpdateMissionMachinesSettingsSchema,
+  UpdateSessionSettingsFieldsSchema,
+  UpdateSessionSettingsResultSchema,
+  ValidateWorkingDirectoryResultSchema,
+  DroidWorkingState,
+  MissionState,
+  WorkingStateActivitySchema,
+  WorktreeLifecycle,
+} from '../../droid';
+import { HostIdSchema } from '../../host';
+import { ListModelsOptionsSchema, ListModelsResultSchema } from '../../models';
+import {
+  PullRequestLayerManifestOperation,
+  SessionArtifactsSchema,
+  SessionTagSchema,
+  SessionWorktreeMetadataSchema,
+} from '../../session';
+import {
+  ContentBlockSchema,
+  MessageRoleNoSystem,
+  FactoryDroidMessageSchema,
+} from '../../sessionV2';
+import {
+  CommandAckSchema,
+  JsonRpcBaseNotificationSchema,
+  JsonRpcBaseRequestSchema,
+  JsonRpcBaseResponseSuccessSchema,
+  JsonRpcBaseResponseFailureSchema,
+} from '../../shared';
+import {
+  filterInvalidArrayEntries,
+  normalizeStartupLoadOptions,
+  readableListSchema,
+} from '../../shared/schemas';
+import {
+  DAEMON_CHECKOUT_METADATA_DIRECTORIES_MAX,
+  DAEMON_CHECKOUT_METADATA_PATH_MAX_LENGTH,
+  DAEMON_PULL_REQUEST_LOOKUPS_MAX,
+  DAEMON_SESSION_MESSAGES_MAX_PAGE_SIZE,
+} from '../constants';
 import {
   DaemonListAutomationsRequestSchema,
   DaemonRunAutomationRequestSchema,
@@ -18,10 +92,20 @@ import {
   DaemonForkAutomationRequestSchema,
   DaemonApplyAutomationConfigRequestSchema,
   DaemonUpdateAutomationRequestSchema,
+  DaemonAutomationMemoryListRequestSchema,
+  DaemonAutomationMemoryReadRequestSchema,
+  DaemonAutomationMemoryEditRequestSchema,
+  DaemonAutomationRunOutcomeSetRequestSchema,
+  DaemonAutomationSkillsListRequestSchema,
+  DaemonAutomationFileReadRequestSchema,
+  DaemonAutomationFileEditRequestSchema,
 } from './automations';
 import { DaemonSubmitBugReportRequestSchema } from './bug-report';
 import { DaemonListCommandsRequestSchema } from './commands';
-import { DaemonConfigItemsRequestSchema } from './config-sync';
+import {
+  DaemonConfigItemsRequestSchema,
+  DaemonWaitForConfigPullRequestSchema,
+} from './config-sync';
 import {
   DaemonListCronsRequestSchema,
   DaemonCreateCronRequestSchema,
@@ -31,6 +115,7 @@ import {
   DaemonResumeSessionCronsRequestSchema,
 } from './crons';
 import {
+  DaemonAnswerElicitationOutcome,
   DaemonPullRequestLookupReason,
   DaemonPullRequestState,
   DaemonPullRequestSubjectKind,
@@ -39,9 +124,22 @@ import {
   DaemonDroidMethod,
   DaemonGetGitDiffUnavailableReason,
   DaemonGetSessionTurnOutcomeUnavailableReason,
+  DaemonSessionCodeBlockedReason,
+  DaemonSessionEventAdmission,
+  DaemonSessionCodeStatus,
+  DaemonSendSessionBlockedReason,
   DaemonSessionEvent,
+  DaemonSessionTransferEvent,
+  DaemonSessionTransferFailureReason,
+  DaemonSessionTransferHistory,
+  DaemonSessionTransferRefusalReason,
+  DaemonSessionTransferStatus,
+  DaemonClientNotificationMethod,
+  DaemonSessionPresenceEvent,
+  SessionPresenceActivity,
   DaemonGitDiffFileContentsUnavailableReason,
   DaemonGitDiffSource,
+  DaemonFileLinkKind,
   DaemonSpecificNotificationType,
   DaemonWorktreeEvent,
   GitProvider,
@@ -50,6 +148,10 @@ import {
 import {
   DaemonInstallSshKeyRequestSchema,
   DaemonTriggerUpdateRequestSchema,
+  DaemonDiskPressureRequestSchema,
+  DaemonReclaimDiskRequestSchema,
+  DaemonReverifySharedSessionRequestSchema,
+  DaemonListListeningPortsRequestSchema,
 } from './management';
 import {
   DaemonGetMcpConfigRequestSchema,
@@ -87,6 +189,10 @@ import {
   DaemonUpdateMarketplaceRequestSchema,
 } from './plugins';
 import {
+  DaemonCancelSessionGoalRequestSchema,
+  DaemonCreateSessionGoalRequestSchema,
+} from './session-goals';
+import {
   DaemonApplyUserPreferencesRequestSchema,
   DaemonGetUserPreferencesStateRequestSchema,
   DaemonResolveUserPreferencesRequestSchema,
@@ -94,6 +200,7 @@ import {
   DaemonGetDefaultSettingsRequestSchema,
   DaemonListCustomModelsRequestSchema,
   DaemonSyncConnectedModelProvidersRequestSchema,
+  DaemonTestCustomModelRequestSchema,
   DaemonUpdateSessionDefaultsRequestSchema,
   DaemonUpdateSessionDefaultsRequestParamsSchema,
   DaemonUpsertCustomModelRequestSchema,
@@ -102,22 +209,6 @@ import {
   DaemonListSkillsRequestSchema,
   DaemonSetSkillDisabledRequestSchema,
 } from './skills';
-import {
-  DaemonSfCreateWorkstreamRequestSchema,
-  DaemonSfDeleteWorkstreamRequestSchema,
-  DaemonSfGetWorkstreamRequestSchema,
-  DaemonSfListActivitiesRequestSchema,
-  DaemonSfListChangesRequestSchema,
-  DaemonSfListEventsRequestSchema,
-  DaemonSfListWorkstreamsRequestSchema,
-  DaemonSfListSignalsRequestSchema,
-  DaemonSfMarkEventsReadRequestSchema,
-  DaemonSfMarkEventsUnreadRequestSchema,
-  DaemonSfHydrateWorkstreamContentRequestSchema,
-  DaemonSfPublishWorkstreamContentRequestSchema,
-  DaemonSfResolveActivityReviewRequestSchema,
-  DaemonSfUpdateWorkstreamRequestSchema,
-} from './softwareFactory';
 import {
   TerminalDataNotificationSchema,
   TerminalExitNotificationSchema,
@@ -132,62 +223,6 @@ import {
   DaemonInspectWorktreeDeletionRequestSchema,
   DaemonListManagedWorktreesRequestSchema,
 } from './worktrees';
-import {
-  AddUserMessageRequestParamsSchema,
-  AddUserMessageResultSchema,
-  AgentTurnOutcomeSchema,
-  AskUserRequestParamsSchema,
-  PickOptionsRequestParamsSchema,
-  PickOptionsResultSchema,
-  AskUserResultSchema,
-  GetContextBreakdownResultSchema,
-  InitializeSessionRequestParamsSchema,
-  KillBackgroundProcessResultSchema,
-  InitializeSessionResultSchema,
-  InterruptSessionRequestParamsSchema,
-  InterruptSessionResultSchema,
-  KillWorkerSessionRequestParamsSchema,
-  KillWorkerSessionResultSchema,
-  LoadSessionRequestParamsSchema,
-  LoadSessionResultSchema,
-  OutputFormatSchema,
-  RefreshConnectorToolCatalogRequestParamsSchema,
-  RequestPermissionRequestParamsSchema,
-  RequestPermissionResultSchema,
-  ResolveQueuedUserMessageRequestParamsSchema,
-  ResolveQueuedUserMessageResultSchema,
-  SessionNotificationSchemaList,
-  UpdateSessionSettingsRequestParamsSchema,
-  UpdateSessionSettingsResultSchema,
-  ValidateWorkingDirectoryResultSchema,
-  DroidWorkingState,
-  MissionState,
-  WorktreeLifecycle,
-} from '../../droid';
-import { HostIdSchema } from '../../host';
-import { ListModelsOptionsSchema, ListModelsResultSchema } from '../../models';
-import {
-  PullRequestLayerManifestOperation,
-  SessionArtifactsSchema,
-  SessionTagSchema,
-  SessionWorktreeMetadataSchema,
-} from '../../session';
-import {
-  MessageRoleNoSystem,
-  FactoryDroidMessageSchema,
-} from '../../sessionV2';
-import {
-  CommandAckSchema,
-  JsonRpcBaseNotificationSchema,
-  JsonRpcBaseRequestSchema,
-  JsonRpcBaseResponseSuccessSchema,
-  JsonRpcBaseResponseFailureSchema,
-} from '../../shared';
-import { filterInvalidArrayEntries } from '../../shared/schemas';
-import {
-  DAEMON_PULL_REQUEST_LOOKUPS_MAX,
-  DAEMON_SESSION_MESSAGES_MAX_PAGE_SIZE,
-} from '../constants';
 
 // Daemon request params schemas - extend client schemas with sessionId and token where needed
 
@@ -218,23 +253,27 @@ const createAckCompatibleResponseSchema = <T extends z.ZodTypeAny>(
     JsonRpcBaseResponseFailureSchema,
   ]);
 
+// Normalize the deprecated startup-load wire option at the daemon boundary.
 export const DaemonInitializeSessionRequestParamsSchema =
-  InitializeSessionRequestParamsSchema.extend({
-    token: z.string(),
-    inactivityTimeoutMs: z.number().int().positive().optional(),
-    disableInactivityTimeout: z.boolean().optional(),
-    runtimeSettingsPath: z.string().optional(),
-    /**
-     * The launch's "pull from origin" choice, mirrored from the first user
-     * message so worktree creation can honour it: a worktree that cuts a new
-     * branch from its base starts from the base's freshly fetched remote ref
-     * instead of the possibly stale local one. The pull that mutates an
-     * existing checkout still rides on the first message, not on init. This
-     * controls an update from origin; origin-only checkout creation uses
-     * `createFromOrigin` on the checkout request instead.
-     */
-    pullFromOrigin: z.boolean().optional(),
-  });
+  InitializeSessionRequestParamsSchema.innerType()
+    .omit({ importedHistory: true })
+    .extend({
+      token: z.string(),
+      inactivityTimeoutMs: z.number().int().positive().optional(),
+      disableInactivityTimeout: z.boolean().optional(),
+      runtimeSettingsPath: z.string().optional(),
+      /**
+       * The launch's "pull from origin" choice, mirrored from the first user
+       * message so worktree creation can honour it: a worktree that cuts a new
+       * branch from its base starts from the base's freshly fetched remote ref
+       * instead of the possibly stale local one. The pull that mutates an
+       * existing checkout still rides on the first message, not on init. This
+       * controls an update from origin; origin-only checkout creation uses
+       * `createFromOrigin` on the checkout request instead.
+       */
+      pullFromOrigin: z.boolean().optional(),
+    })
+    .transform(normalizeStartupLoadOptions);
 
 /** Session spawn options captured for loadSession replay. */
 export const DaemonLoadSessionSpawnOptionsSchema = z.object({
@@ -243,12 +282,6 @@ export const DaemonLoadSessionSpawnOptionsSchema = z.object({
   skipPermissionsUnsafe: z.boolean().optional(),
   runtimeSettingsPath: z.string().optional(),
   structuredOutputFormat: OutputFormatSchema.nullable().optional(),
-  /**
-   * Trusted hint from the Task executor that this load owns a Task-spawned
-   * process. Used to account for legacy remote Task sessions created before
-   * their persisted settings carried the process tag.
-   */
-  taskSubagentProcess: z.literal(true).optional(),
 });
 
 export const DaemonLoadSessionRequestParamsSchema =
@@ -273,16 +306,45 @@ export const DaemonAddUserMessageRequestParamsSchema =
   });
 
 export const DaemonResolveQueuedUserMessageRequestParamsSchema =
-  ResolveQueuedUserMessageRequestParamsSchema.and(
+  ClientResolveQueuedUserMessageParamsSchema.and(
     z.object({
       sessionId: z.string(),
     })
   );
 
-export const DaemonInterruptSessionRequestParamsSchema =
-  InterruptSessionRequestParamsSchema.extend({
-    sessionId: z.string(),
-  });
+/**
+ * Answers a pending permission or ask-user request and learns whether the
+ * answer settled it. For a caller that does not listen to the session, such
+ * as the backend's Sessions API; a listener answers over the JSON-RPC
+ * response channel and hears the outcome through the session's own
+ * notifications. `method` names the kind of request being answered, so an
+ * answer shaped for one kind can never settle the other.
+ */
+export const DaemonAnswerElicitationRequestParamsSchema = z.discriminatedUnion(
+  'method',
+  [
+    z.object({
+      sessionId: z.string().min(1),
+      requestId: z.string().min(1),
+      method: z.literal(DaemonDroidEvent.REQUEST_PERMISSION),
+      result: RequestPermissionResultSchema,
+    }),
+    z.object({
+      sessionId: z.string().min(1),
+      requestId: z.string().min(1),
+      method: z.literal(DaemonDroidEvent.ASK_USER),
+      result: AskUserResultSchema,
+    }),
+  ]
+);
+
+/**
+ * A client interrupt is always a user stop. Only the daemon knows when it is
+ * shutting down, so the worker request's `reason` is not part of this one.
+ */
+export const DaemonInterruptSessionRequestParamsSchema = z.object({
+  sessionId: z.string(),
+});
 
 export const DaemonCloseSessionRequestParamsSchema = z.object({
   sessionId: z.string(),
@@ -293,6 +355,14 @@ export const DaemonCloseSessionRequestParamsSchema = z.object({
    * the follow-up load fail with SessionNotFoundError and strand the client.
    */
   preserveEmptyDraft: z.boolean().optional(),
+  /**
+   * Delete the session's transcript, settings and settings backup after the
+   * worker closes, but only when the daemon finds them in the side-chat fork
+   * directory and the session's own settings carry the btw-fork tag, so a
+   * promoted side chat is never deleted. Daemons before this field strip it
+   * and keep the files.
+   */
+  deleteBtwForkFiles: z.boolean().optional(),
 });
 
 export const DaemonSessionListFilterSchema = z.object({
@@ -313,10 +383,18 @@ export const DaemonListAvailableSessionsFilterSchema =
     // that generation is listed; with `false` only that generation is hidden.
     missionVersion: z.enum(['v1', 'v2']).optional(),
     missionStates: z.array(z.nativeEnum(MissionState)).optional(),
+    /**
+     * Lists only sessions whose working directory is the directory it names.
+     * The daemon resolves it as it resolves an initialize `cwd`, so one path
+     * names one directory in both. Daemons before
+     * `SDK_DAEMON_PROTOCOL_VERSION` strip it and list every directory's
+     * sessions.
+     */
+    cwd: z.string().optional(),
   });
 
 export const DaemonListAvailableSessionsRequestParamsSchema = z.object({
-  limit: z.number().min(1).max(100).default(50), // Default 50
+  limit: z.number().default(50), // Default 50
   endBefore: z.number().optional(), // Unix epoch seconds cursor
   includeArchived: z.boolean().optional(),
   includeMissionMetadata: z.boolean().optional(),
@@ -332,12 +410,32 @@ export const DaemonGetSessionMessagesRequestParamsSchema = z.object({
     .default(20),
   cursor: z.string().optional(),
   role: z.nativeEnum(MessageRoleNoSystem).optional(),
+  /** Return display-projected messages with large payloads elided. */
+  display: z.boolean().optional(),
+  /** Serialized message-window byte budget; always includes at least one message. */
+  maxBytes: z.number().int().positive().optional(),
 });
 
-export const DaemonUpdateSessionSettingsRequestParamsSchema =
-  UpdateSessionSettingsRequestParamsSchema.extend({
-    sessionId: z.string(),
-  });
+export const DaemonGetMessageBlocksRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  refs: z
+    .array(
+      z.object({
+        messageId: z.string(),
+        blockIndex: z.number().int().nonnegative(),
+      })
+    )
+    .min(1)
+    .max(64),
+});
+
+export const DaemonUpdateSessionSettingsRequestParamsSchema = z.union([
+  UpdateSessionSettingsFieldsSchema.extend({ sessionId: z.string() }).refine(
+    ({ tags, tagPatch }) => !(tags && tagPatch),
+    { message: 'Send either tags or tagPatch, not both' }
+  ),
+  UpdateMissionMachinesSettingsSchema.extend({ sessionId: z.string() }),
+]);
 
 export const DaemonChangeWorkingDirectoryRequestParamsSchema = z.object({
   sessionId: z.string(),
@@ -375,6 +473,12 @@ export const DaemonResolveQueuedUserMessageRequestSchema =
   JsonRpcBaseRequestSchema.extend({
     method: z.literal(DaemonDroidMethod.RESOLVE_QUEUED_USER_MESSAGE),
     params: DaemonResolveQueuedUserMessageRequestParamsSchema,
+  });
+
+export const DaemonAnswerElicitationRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.ANSWER_ELICITATION),
+    params: DaemonAnswerElicitationRequestParamsSchema,
   });
 
 export const DaemonInterruptSessionRequestSchema =
@@ -430,6 +534,12 @@ export const DaemonGetSessionMessagesRequestSchema =
     params: DaemonGetSessionMessagesRequestParamsSchema,
   });
 
+export const DaemonGetMessageBlocksRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.GET_MESSAGE_BLOCKS),
+    params: DaemonGetMessageBlocksRequestParamsSchema,
+  });
+
 /**
  * Read one exact prompt turn's durable outcome from a session's transcript.
  *
@@ -477,6 +587,39 @@ export const DaemonGetSessionTurnOutcomeResultSchema = z.discriminatedUnion(
   ]
 );
 
+/**
+ * Reads what a session this daemon hosts holds under an event id from a
+ * producer outside it, an id the producer keeps across every resend, and,
+ * with `handOver`, hands the event to the session's worker when its
+ * transcript holds nothing under the id. The daemon answers from the
+ * transcript on disk and from the worker's acknowledgement, and waits for
+ * no turn. The event is admitted as an automation's, with the session's
+ * own settings and permissions.
+ *
+ * A producer hands an event over until a call answers `taken`, and only
+ * reads after that: a Stop drops an event the worker holds without spending
+ * its id, and a second hand-over would bring it back.
+ */
+export const DaemonAdmitSessionEventRequestParamsSchema =
+  AdmitSessionEventRequestSchema.shape.params.extend({
+    handOver: z.boolean(),
+  });
+
+export const DaemonAdmitSessionEventRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.ADMIT_SESSION_EVENT),
+    params: DaemonAdmitSessionEventRequestParamsSchema,
+  });
+
+export const DaemonAdmitSessionEventResultSchema = z.object({
+  // An admission value a newer daemon sends that this reader does not
+  // recognize is treated as unrecorded, so the producer keeps holding the
+  // delivery and retries rather than falsely concluding it was recorded.
+  admission: z
+    .nativeEnum(DaemonSessionEventAdmission)
+    .catch(DaemonSessionEventAdmission.Unrecorded),
+});
+
 export const DaemonUpdateSessionSettingsRequestSchema =
   JsonRpcBaseRequestSchema.extend({
     method: z.literal(DaemonDroidMethod.UPDATE_SESSION_SETTINGS),
@@ -509,6 +652,12 @@ export const DaemonAddUserMessageResultSchema = AddUserMessageResultSchema;
 export const DaemonResolveQueuedUserMessageResultSchema =
   ResolveQueuedUserMessageResultSchema;
 
+export const DaemonAnswerElicitationResultSchema = z.object({
+  outcome: z
+    .nativeEnum(DaemonAnswerElicitationOutcome)
+    .catch(DaemonAnswerElicitationOutcome.Unknown),
+});
+
 // eslint-disable-next-line factory/constants-file-organization -- PLT-76: migrated from file-level disable
 export const DaemonInterruptSessionResultSchema = InterruptSessionResultSchema;
 
@@ -517,6 +666,8 @@ export const DaemonOpenedSessionInfoSchema = z.object({
   hostId: HostIdSchema.optional(),
   updatedAt: z.number(), // Unix epoch seconds (in-memory updatedAt timestamp)
   workingState: z.nativeEnum(DroidWorkingState),
+  // Absent from a daemon that predates it.
+  activity: WorkingStateActivitySchema,
   // A pending question and a pending permission both leave the worker in
   // WaitingForToolConfirmation; these counts are how a lister tells them
   // apart. A current daemon reports both, zero included; only a daemon that
@@ -602,6 +753,23 @@ export const DaemonGetSessionMessagesResultSchema = z.object({
   messages: filterInvalidArrayEntries(FactoryDroidMessageSchema),
   hasMore: z.boolean(),
   nextCursor: z.string().optional(),
+  /**
+   * The transcript holds no row for the request's `cursor`, so the rows
+   * before it are unknown, not absent. `messages` is empty and `hasMore`
+   * false, which a reader from before this field takes as the start of
+   * history.
+   */
+  cursorUnplaced: z.literal(true).optional().catch(undefined),
+});
+
+export const DaemonGetMessageBlocksResultSchema = z.object({
+  blocks: filterInvalidArrayEntries(
+    z.object({
+      messageId: z.string(),
+      blockIndex: z.number().int().nonnegative(),
+      block: ContentBlockSchema,
+    })
+  ),
 });
 
 // eslint-disable-next-line factory/constants-file-organization -- PLT-76: migrated from file-level disable
@@ -723,6 +891,77 @@ export const DaemonSearchFilesResponseSchema =
   });
 
 // ============================================================
+// Resolve File Links (which entry a chat file link opens)
+// ============================================================
+
+export const DaemonResolveFileLinksRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  /**
+   * The message whose text holds the links. Only the tool calls in it and in
+   * earlier records count as files the session touched, so later work cannot
+   * change what an earlier link meant.
+   */
+  messageId: z.string(),
+  /**
+   * Paths as the message wrote them, without a `:line[:column]` suffix, each
+   * decided independently. The count bounds the work one request can ask for.
+   */
+  tokens: z.array(z.string()).min(1).max(50),
+});
+
+export const DaemonFileLinkSchema = z
+  .discriminatedUnion('kind', [
+    z.object({
+      kind: z.literal(DaemonFileLinkKind.File),
+      /**
+       * Relative to the working directory when inside it, absolute outside
+       * it. POSIX separators except on a Windows daemon's absolute paths.
+       */
+      path: z.string(),
+    }),
+    z.object({
+      kind: z.literal(DaemonFileLinkKind.Folder),
+      /**
+       * Ends with `/`. A folder strictly inside the working directory is its
+       * real path relative to it, with POSIX separators; a folder outside it
+       * (a directory symlink leaving it included) is its absolute real path.
+       * A filesystem root keeps the daemon's own separator (`/`, or `C:\` on
+       * a Windows daemon).
+       */
+      path: z.string(),
+    }),
+    z.object({
+      kind: z.literal(DaemonFileLinkKind.Ambiguous),
+      count: z.number().int().min(2),
+    }),
+    /** Also the working directory itself, which is never a link. */
+    z.object({ kind: z.literal(DaemonFileLinkKind.Missing) }),
+    /**
+     * Also any file or folder outside the working directory when the caller
+     * is a shared-session member, who may only open entries inside it.
+     */
+    z.object({ kind: z.literal(DaemonFileLinkKind.Unknown) }),
+  ])
+  // A decision this client does not know opens nothing.
+  .catch({ kind: DaemonFileLinkKind.Unknown });
+
+export const DaemonResolveFileLinksResultSchema = z.object({
+  /** One decision per requested token, in request order. */
+  links: z.array(DaemonFileLinkSchema),
+});
+
+export const DaemonResolveFileLinksRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.RESOLVE_FILE_LINKS),
+    params: DaemonResolveFileLinksRequestParamsSchema,
+  });
+
+export const DaemonResolveFileLinksResponseSchema =
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: DaemonResolveFileLinksResultSchema,
+  });
+
+// ============================================================
 // Search Sessions (Full-text search across session history)
 // ============================================================
 
@@ -839,11 +1078,14 @@ export const DaemonCancelSearchSessionsRequestSchema =
 export const DaemonArchiveSessionRequestParamsSchema = z.object({
   sessionId: z.string(),
   /**
-   * Archive the session even though its agent is mid-turn. Without it the
-   * daemon refuses a session that is not idle with a `CONFLICT` error:
-   * archiving does not stop the agent, so an unforced archive would hide a
-   * session that keeps working and keeps spending. A client that has confirmed
-   * the archive with the user sends this.
+   * Archive the session even though its agent is mid-turn or it still has
+   * background work. Without it the daemon refuses with a `CONFLICT` error a
+   * session that is not idle, and an idle one whose worker counts background
+   * work it still owes (`data.reason` is then
+   * `DaemonArchiveRefusalReason.BackgroundWork`): archiving stops neither, so
+   * an unforced archive would hide a session that keeps working and keeps
+   * spending. A client that has confirmed the archive with the user sends
+   * this.
    */
   force: z.boolean().optional(),
 });
@@ -963,7 +1205,9 @@ export const DaemonOptimisticMessageNotificationSchema =
  * them.
  *
  * `branch` is absent for a detached HEAD, or a checkout whose HEAD cannot be
- * read; a client shows no branch rather than the last one it knew.
+ * read; a client shows no branch rather than the last one it knew. A move
+ * between detached commits is reported too, so a client showing the commit
+ * reads the checkout again.
  */
 export const DaemonWorktreeBranchChangedNotificationParamsSchema = z.object({
   checkoutPath: z.string(),
@@ -988,12 +1232,56 @@ export const DaemonWorktreeRemovedNotificationSchema =
   });
 
 // ============================================================
+// Session presence (typing, viewing)
+// ============================================================
+
+/**
+ * A client reporting what its user is doing in a session. It names no person:
+ * the daemon attributes the report to the connection's authenticated identity.
+ */
+export const DaemonReportSessionPresenceNotificationParamsSchema = z.object({
+  sessionId: z.string(),
+  /** Undefined when a newer peer sends an activity this reader does not know; readers drop those. */
+  activity: z.nativeEnum(SessionPresenceActivity).optional().catch(undefined),
+});
+
+export const DaemonReportSessionPresenceNotificationSchema =
+  JsonRpcBaseNotificationSchema.extend({
+    method: z.literal(DaemonClientNotificationMethod.REPORT_SESSION_PRESENCE),
+    params: DaemonReportSessionPresenceNotificationParamsSchema,
+  });
+
+/** The person a presence report came from, as the daemon authenticated them. */
+export const DaemonSessionPresenceUserSchema = z.object({
+  userId: z.string(),
+  name: z.string().optional(),
+});
+
+/** Someone else in the session is typing or viewing it. */
+export const DaemonSessionPresenceNotificationParamsSchema =
+  DaemonReportSessionPresenceNotificationParamsSchema.extend({
+    user: DaemonSessionPresenceUserSchema,
+  });
+
+export const DaemonSessionPresenceNotificationSchema =
+  JsonRpcBaseNotificationSchema.extend({
+    method: z.literal(DaemonSessionPresenceEvent.PRESENCE),
+    params: DaemonSessionPresenceNotificationParamsSchema,
+  });
+
+// ============================================================
 // Rename Session
 // ============================================================
 
 export const DaemonRenameSessionRequestParamsSchema = z.object({
   sessionId: z.string(),
   title: z.string(),
+  /**
+   * Add a rename message to the transcript. The daemon cannot tell a shared
+   * session from a private one, so the owner's app sets this for a shared
+   * session; a member's rename adds the message without it.
+   */
+  announce: z.boolean().optional(),
 });
 
 export const DaemonRenameSessionResultSchema = z.object({
@@ -1094,13 +1382,15 @@ export const DaemonCheckoutGitBranchRequestParamsSchema = z.object({
   branch: z.string(),
   create: z.boolean().optional(),
   /**
-   * Create a local tracking branch from the same-named origin branch. This
-   * describes where the local branch comes from; it does not request a pull.
+   * Create a local tracking branch from the same-named origin branch. The
+   * daemon fetches that branch first, so the new branch starts at origin's tip.
    */
   createFromOrigin: z.boolean().optional(),
   /**
-   * Pull the newly checked-out branch before returning. For an origin-only
-   * selection, use this with `createFromOrigin`.
+   * @deprecated Accepted only for wire compatibility, ignored by the daemon.
+   * Older clients send it with `createFromOrigin`, which already starts the
+   * branch at origin's tip. Protocol fields cannot be removed from shipped
+   * schemas.
    */
   pullFromOrigin: z.boolean().optional(),
   resolution: z.enum(['stash', 'commit']).optional(),
@@ -1112,7 +1402,10 @@ export const DaemonCheckoutGitBranchResultSchema = z.discriminatedUnion(
     z.object({
       status: z.literal('checked_out'),
       currentBranch: z.string(),
-      /** Scrubbed git output when an active-session origin pull failed. */
+      /**
+       * @deprecated Never set, since checkout does not pull. Protocol fields
+       * cannot be removed from shipped schemas.
+       */
       pullFailure: z.string().optional(),
     }),
     z.object({
@@ -1217,6 +1510,66 @@ export const DaemonGetFolderStarterSignalsResponseSchema = createResponseSchema(
 );
 
 // ============================================================
+// Mission Agent Roster
+// ============================================================
+
+export const DaemonGetMissionAgentRosterRequestParamsSchema = z.object({
+  /** The mission's id, which is its orchestrator's session id. */
+  sessionId: z.string(),
+});
+
+/**
+ * The agents a mission's orchestrator recorded on this machine, each by its
+ * nonblank session title here, else the title the orchestrator recorded,
+ * even when the organization stores no session titles on the server. Empty
+ * when the orchestrator runs elsewhere. Archive state stays the server's.
+ */
+export const DaemonGetMissionAgentRosterResultSchema = z.object({
+  agents: readableListSchema(
+    z.object({
+      sessionId: z.string(),
+      title: z.string(),
+    })
+  ),
+});
+
+export const DaemonGetMissionAgentRosterRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.GET_MISSION_AGENT_ROSTER),
+    params: DaemonGetMissionAgentRosterRequestParamsSchema,
+  });
+
+export const DaemonGetMissionAgentRosterResponseSchema = createResponseSchema(
+  DaemonGetMissionAgentRosterResultSchema
+);
+
+export const DaemonRecordMissionAgentTitleRequestParamsSchema = z.object({
+  /** The mission's id, which is its orchestrator's session id. */
+  sessionId: z.string(),
+  agentSessionId: z.string(),
+  /** The title a person gave the agent on its own machine. */
+  title: z.string(),
+});
+
+/**
+ * `recorded` is whether this machine's orchestrator records the agent, and
+ * now has the title.
+ */
+export const DaemonRecordMissionAgentTitleResultSchema = z.object({
+  recorded: z.boolean(),
+});
+
+export const DaemonRecordMissionAgentTitleRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.RECORD_MISSION_AGENT_TITLE),
+    params: DaemonRecordMissionAgentTitleRequestParamsSchema,
+  });
+
+export const DaemonRecordMissionAgentTitleResponseSchema = createResponseSchema(
+  DaemonRecordMissionAgentTitleResultSchema
+);
+
+// ============================================================
 // Pull Request Statuses
 // ============================================================
 
@@ -1236,6 +1589,8 @@ export const DaemonCheckoutMetadataSchema = z.object({
   /** True only after a successful HEAD read; no branch then means detached. */
   branchKnown: z.boolean(),
   branch: z.string().optional(),
+  /** The commit a detached HEAD points at. Absent on older daemons. */
+  detachedSha: z.string().optional(),
   observedAt: z.number(),
   /** Opaque identity, never the potentially credential-bearing remote URL. */
   remoteIdentity: z.string().optional(),
@@ -1246,7 +1601,9 @@ export const DaemonCheckoutMetadataSchema = z.object({
 export const DaemonGetCheckoutMetadataRequestParamsSchema = z.object({
   /** Unique per mounted sidebar; an empty list releases its observation lease. */
   subscriptionId: z.string().min(1).max(128),
-  directories: z.array(z.string().min(1).max(4096)).max(100),
+  directories: z
+    .array(z.string().min(1).max(DAEMON_CHECKOUT_METADATA_PATH_MAX_LENGTH))
+    .max(DAEMON_CHECKOUT_METADATA_DIRECTORIES_MAX),
   includePullRequest: z.boolean().optional(),
 });
 
@@ -1941,6 +2298,13 @@ export const DaemonGetWorkspaceFileContentResultSchema = z.object({
   fingerprint: z.string().optional(),
   /** Set when an `allowDirectory` metadata request targeted a directory. */
   isDirectory: z.boolean().optional(),
+  /**
+   * The file's modification time in whole milliseconds, taken before its
+   * bytes are read. Inside a workstream's local shared folder this is the
+   * version `list_shared_folder` reports and `write_shared_folder_file`
+   * takes as `baseModifiedAtMs`. Absent for directories.
+   */
+  modifiedAtMs: z.number().int().nonnegative().optional(),
 });
 
 export const DaemonGetWorkspaceFileContentRequestSchema =
@@ -1952,6 +2316,35 @@ export const DaemonGetWorkspaceFileContentRequestSchema =
 export const DaemonGetWorkspaceFileContentResponseSchema = z.union([
   JsonRpcBaseResponseSuccessSchema.extend({
     result: DaemonGetWorkspaceFileContentResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+// Get Transcript Media
+// ============================================================
+
+// Refused with a `DaemonTranscriptMediaRefusalReason` as `data.reason`.
+const DaemonGetTranscriptMediaRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  /** An absolute path an agent message in the session embeds. */
+  filePath: z.string(),
+});
+
+export const DaemonGetTranscriptMediaResultSchema = z.object({
+  /** The file's bytes, base64-encoded. */
+  content: z.string(),
+  mimeType: z.string(),
+});
+
+export const DaemonGetTranscriptMediaRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.GET_TRANSCRIPT_MEDIA),
+    params: DaemonGetTranscriptMediaRequestParamsSchema,
+  });
+
+export const DaemonGetTranscriptMediaResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: DaemonGetTranscriptMediaResultSchema,
   }),
   JsonRpcBaseResponseFailureSchema,
 ]);
@@ -1993,6 +2386,121 @@ export const DaemonWriteWorkspaceFileContentResponseSchema = z.union([
   }),
   JsonRpcBaseResponseFailureSchema,
 ]);
+
+// Workstream Shared Folder
+// ============================================================
+// A workstream whose organization keeps shared folders off Factory's servers
+// keeps its folder as a directory on the orchestrator's machine; the
+// orchestrator session's settings name it as `sharedFolderPath`. File reads
+// use `get_workspace_file_content` with that path as `cwd`. These methods
+// take the orchestrator's session id and resolve the folder themselves, so no
+// request can reach outside it. Refusals carry a
+// `DaemonSharedFolderRefusalReason` as `data.reason`.
+
+/**
+ * The folder's files, hidden ones included, each with its size and version
+ * (its modification time). Symlinks are left out, and so are the comment
+ * events under `.comments/` unless `pathPrefix` is there.
+ */
+export const DaemonListSharedFolderRequestParamsSchema = z.object({
+  /** The workstream's orchestrator session. */
+  sessionId: z.string(),
+  /** Most files to return; the daemon also caps it at 25,000. */
+  limit: z.number().int().positive().optional(),
+  /**
+   * `/`-separated folder inside the shared folder to list instead of the whole
+   * folder; entry paths stay relative to the shared folder. A missing folder
+   * lists as empty. Comment events are listed only for a folder under
+   * `.comments/` (`.comments` itself included), such as `.comments/<docId>`.
+   */
+  pathPrefix: z.string().optional(),
+});
+
+export const DaemonListSharedFolderResultSchema = z.object({
+  entries: z.array(
+    z.object({
+      /** `/`-separated path inside the shared folder. */
+      path: z.string(),
+      sizeBytes: z.number().int().nonnegative(),
+      /** Modification time in whole milliseconds; changes with every write. */
+      modifiedAtMs: z.number().int().nonnegative(),
+    })
+  ),
+  /** Whether files were left out to stay within the limit. */
+  truncated: z.boolean(),
+});
+
+export const DaemonListSharedFolderRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.LIST_SHARED_FOLDER),
+    params: DaemonListSharedFolderRequestParamsSchema,
+  });
+
+export const DaemonListSharedFolderResponseSchema = createResponseSchema(
+  DaemonListSharedFolderResultSchema
+);
+
+export const DaemonWriteSharedFolderFileRequestParamsSchema = z.object({
+  /** The workstream's orchestrator session. */
+  sessionId: z.string(),
+  /** `/`-separated path inside the shared folder. */
+  path: z.string(),
+  content: z.string(),
+  /** How `content` is encoded: text (`utf8`, the default) or raw bytes (`base64`). */
+  encoding: z.enum(['utf8', 'base64']).optional(),
+  /**
+   * SHA-256 hex digest of the bytes the change started from, as
+   * `get_workspace_file_content` returns it. Refused with CONFLICT
+   * (`changed`) when the file no longer matches or no longer exists.
+   */
+  baseFingerprint: z.string().optional(),
+  /**
+   * The `modifiedAtMs` the change started from, as `list_shared_folder`
+   * returns it. Refused with CONFLICT (`changed`) when the file's differs or
+   * it no longer exists.
+   */
+  baseModifiedAtMs: z.number().int().nonnegative().optional(),
+  /** Refuse with CONFLICT (`exists`) when the file already exists. */
+  createOnly: z.boolean().optional(),
+});
+
+export const DaemonWriteSharedFolderFileResultSchema = z.object({
+  byteLength: z.number().int().nonnegative(),
+  /** SHA-256 hex digest of the bytes written. */
+  fingerprint: z.string(),
+  /** The file's `modifiedAtMs` after the write. */
+  modifiedAtMs: z.number().int().nonnegative(),
+});
+
+export const DaemonWriteSharedFolderFileRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.WRITE_SHARED_FOLDER_FILE),
+    params: DaemonWriteSharedFolderFileRequestParamsSchema,
+  });
+
+export const DaemonWriteSharedFolderFileResponseSchema = createResponseSchema(
+  DaemonWriteSharedFolderFileResultSchema
+);
+
+/** Deletes one regular file or one empty folder inside the shared folder. */
+export const DaemonDeleteSharedFolderEntryRequestParamsSchema = z.object({
+  /** The workstream's orchestrator session. */
+  sessionId: z.string(),
+  /** `/`-separated path inside the shared folder. */
+  path: z.string(),
+});
+
+export const DaemonDeleteSharedFolderEntryResultSchema = z.object({});
+
+export const DaemonDeleteSharedFolderEntryRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.DELETE_SHARED_FOLDER_ENTRY),
+    params: DaemonDeleteSharedFolderEntryRequestParamsSchema,
+  });
+
+export const DaemonDeleteSharedFolderEntryResponseSchema = createResponseSchema(
+  DaemonDeleteSharedFolderEntryResultSchema
+);
 
 // Get Git Diff File Contents
 // ============================================================
@@ -2222,6 +2730,255 @@ export const DaemonForkSessionResponseSchema = createResponseSchema(
   DaemonForkSessionResultSchema
 );
 
+// Session Transfer
+// ============================================================
+
+/**
+ * A session's code state as another machine needs it: one git pack holds the
+ * commits not on `origin` and `workingTreeSha`, a commit on `headSha` of
+ * the working tree; everything else is fetched from `origin`.
+ */
+export const DaemonSessionCodeReadyManifestSchema = z.object({
+  status: z.literal(DaemonSessionCodeStatus.Ready),
+  /**
+   * `origin`'s repository as provisioning names clones, without credentials,
+   * such as `https://github.com/acme/app`.
+   */
+  repository: z.string().min(1),
+  /** Null for a detached HEAD. */
+  branch: z.string().min(1).nullable(),
+  headSha: z.string().min(1),
+  /** The working tree, untracked files included, committed on `headSha`. */
+  workingTreeSha: z.string().min(1),
+  /** The index, as a tree in the pack, so staged changes stay staged. */
+  indexTreeSha: z.string().min(1),
+  /** Commits on `origin` the pack builds on. */
+  prerequisiteShas: z.array(z.string().min(1)),
+  /** The session's working directory relative to the repository root. */
+  relativeCwd: z.string(),
+  changedFileCount: z.number().int().nonnegative(),
+  /** Commits on `headSha` that `origin` lacks. */
+  unpushedCommitCount: z.number().int().nonnegative(),
+  /**
+   * Submodules checked out in the session's repository, relative to its
+   * root. A copy carries no submodule content, so these arrive empty.
+   */
+  emptySubmodules: z.array(z.string().min(1)),
+});
+
+/** Code a client cannot read is code it cannot copy. */
+export const DaemonSessionCodeManifestSchema = z
+  .discriminatedUnion('status', [
+    DaemonSessionCodeReadyManifestSchema,
+    z.object({ status: z.literal(DaemonSessionCodeStatus.None) }),
+    z.object({
+      status: z.literal(DaemonSessionCodeStatus.Blocked),
+      reason: z
+        .nativeEnum(DaemonSessionCodeBlockedReason)
+        .catch(DaemonSessionCodeBlockedReason.Unknown),
+    }),
+  ])
+  .catch({
+    status: DaemonSessionCodeStatus.Blocked,
+    reason: DaemonSessionCodeBlockedReason.Unknown,
+  });
+
+/**
+ * Checks whether `send_session` would copy a session, without reserving
+ * anything or packing its code: the same checks a send runs first, on the
+ * transcript, and on the code with `includeCode`.
+ */
+export const DaemonCheckSessionCopyRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  includeCode: z.boolean(),
+});
+
+const DaemonSendSessionBlockedReasonSchema = z
+  .nativeEnum(DaemonSendSessionBlockedReason)
+  .catch(DaemonSendSessionBlockedReason.Unknown);
+
+export const DaemonCheckSessionCopyResultSchema = z.object({
+  /** The session's code; absent without `includeCode`. */
+  code: DaemonSessionCodeManifestSchema.optional(),
+  /** Why a send would not copy the session; absent when it would. */
+  blockedReason: DaemonSendSessionBlockedReasonSchema.optional(),
+});
+
+export const DaemonCheckSessionCopyRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.CHECK_SESSION_COPY),
+    params: DaemonCheckSessionCopyRequestParamsSchema,
+  });
+
+export const DaemonCheckSessionCopyResponseSchema = createResponseSchema(
+  DaemonCheckSessionCopyResultSchema
+);
+
+/**
+ * Copies a session into a new shared session on an agent profile's Computer,
+ * daemon to daemon. The daemon checks the session and packages its
+ * transcript, and its code with `includeCode`, before it reserves anything; a
+ * session it would not copy answers with `blockedReason`. Otherwise the
+ * answer echoes the caller's `copySessionId`, the session the copy will be,
+ * and the copy goes on in the background: progress arrives as
+ * `daemon.session_transfer.progress`, from before the checks, so a caller
+ * that loses the answer can still follow it.
+ */
+export const DaemonSendSessionRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  includeCode: z.boolean(),
+  /** The agent profile whose Computer runs the copy. */
+  agentProfileId: z.string().trim().min(1),
+  title: z.string(),
+  /**
+   * A copy of the caller's that never started and that this one replaces;
+   * its reservation is released first.
+   */
+  supersedesSessionId: z.string().uuid().optional(),
+  /**
+   * The id the copy is given, chosen by the caller so it can follow the
+   * copy's progress even when the answer is lost.
+   */
+  copySessionId: z.string().uuid(),
+  /** `full` without it. */
+  history: z.nativeEnum(DaemonSessionTransferHistory).optional(),
+});
+
+/**
+ * A copy that started, or one the daemon would not start. A blocked answer
+ * must name a reason, though one this reader does not know reads as
+ * unknown, so the two never overlap.
+ */
+export const DaemonSendSessionResultSchema = z.union([
+  z.object({
+    copySessionId: z.string().uuid(),
+    blockedReason: z.never().optional(),
+    /** The session's code; absent without `includeCode`. */
+    code: DaemonSessionCodeManifestSchema.optional(),
+  }),
+  z.object({
+    blockedReason: z.string().pipe(DaemonSendSessionBlockedReasonSchema),
+    /** The session's code, when it is why the session was not copied. */
+    code: DaemonSessionCodeManifestSchema.optional(),
+  }),
+]);
+
+export const DaemonSendSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DaemonDroidMethod.SEND_SESSION),
+  params: DaemonSendSessionRequestParamsSchema,
+});
+
+export const DaemonSendSessionResponseSchema = createResponseSchema(
+  DaemonSendSessionResultSchema
+);
+
+/** How the pieces of one `import_session` divide between code and transcript. */
+export const DaemonImportSessionHeaderSchema = z.object({
+  historyPieceCount: z.number().int().positive(),
+  /** The code comes first, in `pieceCount` pieces of one git pack. */
+  code: z
+    .object({
+      manifest: DaemonSessionCodeReadyManifestSchema,
+      pieceCount: z.number().int().positive(),
+    })
+    .optional(),
+});
+
+/**
+ * One piece of another session, sent by its daemon for the session
+ * `sessionId` will be. Pieces arrive in order; piece 0 carries the header and
+ * restarts staging. The last piece starts the session with the staged
+ * transcript, in a new worktree holding any code, and answers once it has
+ * started. Refused once `sessionId` exists.
+ */
+export const DaemonImportSessionRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  sourceSessionId: z.string(),
+  pieceIndex: z.number().int().nonnegative(),
+  pieceCount: z.number().int().positive(),
+  /** Required on piece 0, which is refused without it; later pieces omit it. */
+  header: DaemonImportSessionHeaderSchema.optional(),
+  /** A code piece is base64 of the pack; a transcript piece is JSONL text. */
+  data: z.string(),
+  /** Read on the last piece. */
+  title: z.string().optional(),
+});
+
+/**
+ * A refused piece is an error, and the last piece is answered once the
+ * session has started, so an answer is enough.
+ */
+export const DaemonImportSessionResultSchema = z.object({});
+
+export const DaemonImportSessionRequestSchema = JsonRpcBaseRequestSchema.extend(
+  {
+    method: z.literal(DaemonDroidMethod.IMPORT_SESSION),
+    params: DaemonImportSessionRequestParamsSchema,
+  }
+);
+
+export const DaemonImportSessionResponseSchema = createResponseSchema(
+  DaemonImportSessionResultSchema
+);
+
+/**
+ * A copy `send_session` started, at its latest step. A connection that
+ * authenticates is sent the latest of each copy still running or ended in
+ * the last few minutes.
+ */
+export const DaemonSessionTransferProgressNotificationParamsSchema = z.object({
+  copySessionId: z.string(),
+  /** The session being copied; deliberately not named `sessionId`. */
+  sourceSessionId: z.string(),
+  /**
+   * An unknown status reads as `sending`, so a new status must never be
+   * final: every copy ends as `done` or `failed`, and new outcomes become
+   * new `failure.reason` values.
+   */
+  status: z
+    .nativeEnum(DaemonSessionTransferStatus)
+    .catch(DaemonSessionTransferStatus.Sending),
+  /** Always set when `status` is `failed`. */
+  failure: z
+    .object({
+      reason: z
+        .nativeEnum(DaemonSessionTransferFailureReason)
+        .catch(DaemonSessionTransferFailureReason.Unknown),
+      refusalReason: z
+        .nativeEnum(DaemonSessionTransferRefusalReason)
+        .optional()
+        .catch(undefined),
+    })
+    .optional(),
+  /**
+   * Always set when `status` is `done`: the Computer the copy runs on, as
+   * its reservation named it, so a client can open the copy before the
+   * backend records it.
+   */
+  target: z
+    .object({
+      computerId: z.string().min(1),
+      relayClientUrl: z.string().min(1),
+      /**
+       * A provider this reader does not know reads as absent rather than as
+       * a guess at which provider to dial, as in the copy grant.
+       */
+      providerType: z
+        .nativeEnum(ComputerProviderType)
+        .optional()
+        .catch(undefined),
+      computerIdentity: ComputerIdentitySchema.optional().catch(undefined),
+    })
+    .optional()
+    .catch(undefined),
+});
+
+export const DaemonSessionTransferProgressNotificationSchema =
+  JsonRpcBaseNotificationSchema.extend({
+    method: z.literal(DaemonSessionTransferEvent.PROGRESS),
+    params: DaemonSessionTransferProgressNotificationParamsSchema,
+  });
+
 // Warmup Cache
 // ============================================================
 
@@ -2264,6 +3021,49 @@ export const DaemonGetContextBreakdownResponseSchema = createResponseSchema(
 );
 
 // ============================================================
+// Get Context Stats
+// ============================================================
+
+const DaemonGetContextStatsRequestParamsSchema = z.object({
+  sessionId: z.string(),
+});
+
+export const DaemonGetContextStatsRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.GET_CONTEXT_STATS),
+    params: DaemonGetContextStatsRequestParamsSchema,
+  });
+
+export const DaemonGetContextStatsResponseSchema = createResponseSchema(
+  GetContextStatsResultSchema
+);
+
+// ============================================================
+// List Tools
+// ============================================================
+
+const DaemonListToolsRequestParamsSchema = ListToolsRequestParamsSchema.extend({
+  sessionId: z.string(),
+});
+
+export const DaemonListToolsRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DaemonDroidMethod.LIST_TOOLS),
+  params: DaemonListToolsRequestParamsSchema,
+});
+
+/**
+ * Read tool by tool: an entry this reader cannot read is skipped, so it does
+ * not fail the catalog.
+ */
+export const DaemonListToolsResultSchema = ListToolsResultSchema.extend({
+  tools: readableListSchema(ExecToolInfoSchema),
+});
+
+export const DaemonListToolsResponseSchema = createResponseSchema(
+  DaemonListToolsResultSchema
+);
+
+// ============================================================
 // Kill Background Process
 // ============================================================
 
@@ -2282,6 +3082,53 @@ export const DaemonKillBackgroundProcessResponseSchema = createResponseSchema(
   KillBackgroundProcessResultSchema
 );
 
+// ============================================================
+// Clear Attention Request
+// ============================================================
+
+const DaemonClearAttentionRequestRequestParamsSchema = z.object({
+  sessionId: z.string(),
+  requestId: z.string().min(1),
+});
+
+export const DaemonClearAttentionRequestRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.CLEAR_ATTENTION_REQUEST),
+    params: DaemonClearAttentionRequestRequestParamsSchema,
+  });
+
+export const DaemonClearAttentionRequestResponseSchema = createResponseSchema(
+  ClearAttentionRequestResultSchema
+);
+
+// ============================================================
+// Message reactions
+// ============================================================
+
+/**
+ * A person's emoji on a message of their shared session. The daemon names
+ * the person from the connection's verified identity, never from the
+ * request; a connection with no verified person is refused.
+ */
+const DaemonMessageReactionRequestParamsSchema =
+  ClientMessageReactionParamsSchema.extend({ sessionId: z.string() });
+
+export const DaemonAddMessageReactionRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.ADD_MESSAGE_REACTION),
+    params: DaemonMessageReactionRequestParamsSchema,
+  });
+
+export const DaemonRemoveMessageReactionRequestSchema =
+  JsonRpcBaseRequestSchema.extend({
+    method: z.literal(DaemonDroidMethod.REMOVE_MESSAGE_REACTION),
+    params: DaemonMessageReactionRequestParamsSchema,
+  });
+
+export const DaemonMessageReactionResponseSchema = createResponseSchema(
+  MessageReactionResultSchema
+);
+
 // Union of all daemon request types (discriminated by method)
 export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonListModelProvidersRequestSchema,
@@ -2293,6 +3140,7 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonLoadSessionRequestSchema,
   DaemonAddUserMessageRequestSchema,
   DaemonResolveQueuedUserMessageRequestSchema,
+  DaemonAnswerElicitationRequestSchema,
   DaemonInterruptSessionRequestSchema,
   DaemonCloseSessionRequestSchema,
   DaemonKillWorkerSessionRequestSchema,
@@ -2300,11 +3148,14 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonListAvailableSessionsRequestSchema,
   DaemonListModelsRequestSchema,
   DaemonGetSessionMessagesRequestSchema,
+  DaemonGetMessageBlocksRequestSchema,
   DaemonGetSessionTurnOutcomeRequestSchema,
+  DaemonAdmitSessionEventRequestSchema,
   DaemonUpdateSessionSettingsRequestSchema,
   DaemonChangeWorkingDirectoryRequestSchema,
   DaemonGetDefaultSettingsRequestSchema,
   DaemonConfigItemsRequestSchema,
+  DaemonWaitForConfigPullRequestSchema,
   DaemonApplyUserPreferencesRequestSchema,
   DaemonGetUserPreferencesStateRequestSchema,
   DaemonResolveUserPreferencesRequestSchema,
@@ -2313,9 +3164,11 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonSyncConnectedModelProvidersRequestSchema,
   DaemonUpsertCustomModelRequestSchema,
   DaemonDeleteCustomModelRequestSchema,
+  DaemonTestCustomModelRequestSchema,
   DaemonValidateWorkingDirectoryRequestSchema,
   DaemonListFilesRequestSchema,
   DaemonSearchFilesRequestSchema,
+  DaemonResolveFileLinksRequestSchema,
   DaemonGetMcpConfigRequestSchema,
   DaemonUpdateMcpConfigRequestSchema,
   DaemonToggleMcpServerRequestSchema,
@@ -2367,6 +3220,13 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonForkAutomationRequestSchema,
   DaemonApplyAutomationConfigRequestSchema,
   DaemonUpdateAutomationRequestSchema,
+  DaemonAutomationMemoryListRequestSchema,
+  DaemonAutomationMemoryReadRequestSchema,
+  DaemonAutomationMemoryEditRequestSchema,
+  DaemonAutomationRunOutcomeSetRequestSchema,
+  DaemonAutomationSkillsListRequestSchema,
+  DaemonAutomationFileReadRequestSchema,
+  DaemonAutomationFileEditRequestSchema,
   DaemonListCronsRequestSchema,
   DaemonCreateCronRequestSchema,
   DaemonUpdateCronRequestSchema,
@@ -2379,6 +3239,8 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonResolvePullRequestStatusesRequestSchema,
   DaemonGetGitBranchDivergenceRequestSchema,
   DaemonGetFolderStarterSignalsRequestSchema,
+  DaemonGetMissionAgentRosterRequestSchema,
+  DaemonRecordMissionAgentTitleRequestSchema,
   DaemonGetGitDiffRequestSchema,
   DaemonInspectMissionReadinessRequestSchema,
   DaemonAcknowledgeMissionReadinessWarningRequestSchema,
@@ -2393,39 +3255,43 @@ export const DaemonRequestSchema = z.discriminatedUnion('method', [
   DaemonStartPullRequestLayerManifestGenerationRequestSchema,
   DaemonGetProxyTokenRequestSchema,
   DaemonGetWorkspaceFileContentRequestSchema,
+  DaemonGetTranscriptMediaRequestSchema,
   DaemonWriteWorkspaceFileContentRequestSchema,
+  DaemonListSharedFolderRequestSchema,
+  DaemonWriteSharedFolderFileRequestSchema,
+  DaemonDeleteSharedFolderEntryRequestSchema,
   DaemonGetGitDiffFileContentsRequestSchema,
   DaemonPushCwdFileToUrlRequestSchema,
   DaemonPullUrlToCwdFileRequestSchema,
   DaemonTriggerUpdateRequestSchema,
   DaemonInstallSshKeyRequestSchema,
+  DaemonDiskPressureRequestSchema,
+  DaemonReclaimDiskRequestSchema,
+  DaemonReverifySharedSessionRequestSchema,
+  DaemonListListeningPortsRequestSchema,
   DaemonGetRewindInfoRequestSchema,
   DaemonExecuteRewindRequestSchema,
   DaemonCompactSessionRequestSchema,
   DaemonForkSessionRequestSchema,
+  DaemonCheckSessionCopyRequestSchema,
+  DaemonSendSessionRequestSchema,
+  DaemonImportSessionRequestSchema,
   DaemonWarmupCacheRequestSchema,
   DaemonGetContextBreakdownRequestSchema,
+  DaemonGetContextStatsRequestSchema,
+  DaemonListToolsRequestSchema,
   DaemonKillBackgroundProcessRequestSchema,
+  DaemonAddMessageReactionRequestSchema,
+  DaemonRemoveMessageReactionRequestSchema,
+  DaemonClearAttentionRequestRequestSchema,
   DaemonListWorktreeSetupProfilesRequestSchema,
   DaemonSaveWorktreeSetupProfileRequestSchema,
   DaemonDeleteWorktreeSetupProfileRequestSchema,
   DaemonListManagedWorktreesRequestSchema,
   DaemonCleanupWorktreeRequestSchema,
   DaemonInspectWorktreeDeletionRequestSchema,
-  DaemonSfListWorkstreamsRequestSchema,
-  DaemonSfGetWorkstreamRequestSchema,
-  DaemonSfCreateWorkstreamRequestSchema,
-  DaemonSfUpdateWorkstreamRequestSchema,
-  DaemonSfDeleteWorkstreamRequestSchema,
-  DaemonSfListEventsRequestSchema,
-  DaemonSfMarkEventsReadRequestSchema,
-  DaemonSfMarkEventsUnreadRequestSchema,
-  DaemonSfListSignalsRequestSchema,
-  DaemonSfListChangesRequestSchema,
-  DaemonSfListActivitiesRequestSchema,
-  DaemonSfResolveActivityReviewRequestSchema,
-  DaemonSfPublishWorkstreamContentRequestSchema,
-  DaemonSfHydrateWorkstreamContentRequestSchema,
+  DaemonCreateSessionGoalRequestSchema,
+  DaemonCancelSessionGoalRequestSchema,
 ]);
 
 // Daemon response schemas
@@ -2448,6 +3314,10 @@ export const DaemonAddUserMessageResponseSchema =
 
 export const DaemonResolveQueuedUserMessageResponseSchema =
   createAckCompatibleResponseSchema(DaemonResolveQueuedUserMessageResultSchema);
+
+export const DaemonAnswerElicitationResponseSchema = createResponseSchema(
+  DaemonAnswerElicitationResultSchema
+);
 
 export const DaemonInterruptSessionResponseSchema = createResponseSchema(
   DaemonInterruptSessionResultSchema
@@ -2478,6 +3348,14 @@ export const DaemonListModelsResponseSchema = createResponseSchema(
 export const DaemonGetSessionMessagesResponseSchema = z.union([
   JsonRpcBaseResponseSuccessSchema.extend({
     result: DaemonGetSessionMessagesResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+export const DaemonGetMessageBlocksResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: DaemonGetMessageBlocksResultSchema,
+    error: z.never().optional(),
   }),
   JsonRpcBaseResponseFailureSchema,
 ]);

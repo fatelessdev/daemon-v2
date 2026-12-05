@@ -1,5 +1,5 @@
+import { BackendRoute } from '@factory/common/api/backend';
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { MissionV2SessionKind } from '@factory/common/session';
 import {
   todoWriteTool,
   applyPatchCliTool,
@@ -7,13 +7,13 @@ import {
   editCliTool,
   grepSearchCliTool,
   searchSessionsCliTool,
+  readSessionCliTool,
   globSearchCliTool,
   lsCliTool,
   readCliTool,
   generateDroidCliTool,
   exitSpecModeTool,
   askUserTool,
-  proposeWorkstreamTool,
   webSearchTool,
   fetchUrlTool,
   slackPostFileTool,
@@ -21,9 +21,6 @@ import {
   slackCreateOrUpdateCodeChannelTool,
   slackArchiveCodeChannelTool,
   slackListChannelsTool,
-  storeAgentReadinessReportRemoteTool,
-  getAgentEffectivenessUsageTool,
-  renderAgentEffectivenessReportTool,
   skillTool,
   proposeMissionTool,
   startMissionRunTool,
@@ -44,30 +41,54 @@ import {
   interruptAgentTool,
   renameAgentTool,
   archiveAgentTool,
-  createListenerTool,
+  requestAttentionTool,
+  setPrAutofixTool,
+  setWorkstreamPrAutofixTool,
+  createTaskTool,
+  readTaskTool,
+  listTasksTool,
+  updateTaskTool,
+  deleteTaskTool,
+  listSessionsTool,
+  viewSessionTool,
+  startSessionTool,
+  startWorkstreamTool,
+  messageSessionTool,
+  answerPromptTool,
+  watchTool,
+  unwatchTool,
+  listSettingsTool,
+  messageUserTool,
   stageSettingsChangesTool,
 } from '@factory/droid-core/tools/definitions';
-import { EVALUATION_CLI_TOOLS } from '@factory/droid-core/tools/definitions/cli';
 import { executeCliWithBackgroundTool } from '@factory/droid-core/tools/definitions/cli/executeCliWithBackground';
 import { logException } from '@factory/logging';
-import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
-import { getMissionV2SessionTagMetadata } from '@factory/utils/session';
-
-import { getEnv, getRuntimeAuthConfig } from '@/environment';
 import {
-  initSubagentsRemoteExecutionFlag,
-  isSearchSessionsToolEnabled,
-} from '@/feature-flags/service';
+  getCachedPremBaseHost,
+  getCustomerPremOrigin,
+} from '@factory/runtime/auth';
+import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
+import { isByokOnlyPolicy } from '@factory/utils/models/policy';
+import {
+  getMissionV2SessionTagMetadata,
+  isAutomationRunSession,
+  isMissionV2ToolMessagingOn,
+} from '@factory/utils/session';
+
+import { BackendClient } from '@/api/BackendClient';
+import { isPrAutofixAvailable } from '@/api/prAutofix';
+import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
+import { isSearchSessionsToolEnabled } from '@/feature-flags/service';
 import {
   isReplLifecycleToolAvailable,
   isScriptStartToolAvailable,
 } from '@/repl/settings';
 import { getAgentScopedService } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import {
   isMissionsV2FlagEnabled,
-  isMissionsV2SharedContextEnabled,
+  isTopLevelDroidEnabled,
+  isWorkstreamDocCollabM2Enabled,
 } from '@/services/mission/missionV2Access';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
@@ -77,37 +98,44 @@ import { ConnectAppCliExecutor } from '@/tools/executors/client/connectors/conne
 import { CreateCliExecutor } from '@/tools/executors/client/create-cli';
 import { DecisionModelCliExecutor } from '@/tools/executors/client/decision-model-cli';
 import { EditCliExecutor } from '@/tools/executors/client/edit-cli';
-import { CreateDatasetCliExecutor } from '@/tools/executors/client/evaluations/create-dataset';
-import { CreateEvalRunCliExecutor } from '@/tools/executors/client/evaluations/create-eval-run';
-import { ListDatasetsCliExecutor } from '@/tools/executors/client/evaluations/list-datasets';
-import { ListEvalPresetsCliExecutor } from '@/tools/executors/client/evaluations/list-eval-presets';
-import { ListEvalRunsCliExecutor } from '@/tools/executors/client/evaluations/list-eval-runs';
-import { ReadDatasetCliExecutor } from '@/tools/executors/client/evaluations/read-dataset';
-import { ReadEvalRunCliExecutor } from '@/tools/executors/client/evaluations/read-eval-run';
-import { SaveEvalPresetCliExecutor } from '@/tools/executors/client/evaluations/save-eval-preset';
 import { ExecuteCliExecutor } from '@/tools/executors/client/execute-cli';
 import { ExitSpecModeExecutor } from '@/tools/executors/client/exit-spec-mode';
 import { FetchUrlExecutor } from '@/tools/executors/client/fetch-url-cli';
 import { GenerateDroidCliExecutor } from '@/tools/executors/client/generate-droid-cli';
 import { GenerateImageExecutor } from '@/tools/executors/client/generate-image-cli';
-import { GetAgentEffectivenessUsageCliExecutor } from '@/tools/executors/client/get-agent-effectiveness-usage-cli';
 import { CliGlobSearchExecutor } from '@/tools/executors/client/glob-search-cli';
 import { GrepSearchCliExecutor } from '@/tools/executors/client/grep-search-cli';
+import { ListSettingsCliExecutor } from '@/tools/executors/client/list-settings-cli';
 import { LsCliExecutor } from '@/tools/executors/client/ls-cli';
 import { DismissHandoffItemsExecutor } from '@/tools/executors/client/mission/dismiss-handoff-items';
 import { EndFeatureRunExecutor } from '@/tools/executors/client/mission/end-feature-run';
 import { ProposeMissionExecutor } from '@/tools/executors/client/mission/propose-mission';
 import { StartMissionRunExecutor } from '@/tools/executors/client/mission/start-mission-run';
+import { AnswerPromptExecutor } from '@/tools/executors/client/mission-v2/answer-prompt';
 import { ArchiveAgentExecutor } from '@/tools/executors/client/mission-v2/archive-agent';
-import { CreateListenerExecutor } from '@/tools/executors/client/mission-v2/create-listener';
+import { CreateTaskExecutor } from '@/tools/executors/client/mission-v2/create-task';
+import { DeleteTaskExecutor } from '@/tools/executors/client/mission-v2/delete-task';
 import { InterruptAgentExecutor } from '@/tools/executors/client/mission-v2/interrupt-agent';
 import { ListAgentsExecutor } from '@/tools/executors/client/mission-v2/list-agents';
+import { ListSessionsExecutor } from '@/tools/executors/client/mission-v2/list-sessions';
+import { ListTasksExecutor } from '@/tools/executors/client/mission-v2/list-tasks';
+import { MessageSessionExecutor } from '@/tools/executors/client/mission-v2/message-session';
+import { MessageUserExecutor } from '@/tools/executors/client/mission-v2/message-user';
+import { ReadTaskExecutor } from '@/tools/executors/client/mission-v2/read-task';
 import { RenameAgentExecutor } from '@/tools/executors/client/mission-v2/rename-agent';
+import { RequestAttentionExecutor } from '@/tools/executors/client/mission-v2/request-attention';
 import { SendMessageExecutor } from '@/tools/executors/client/mission-v2/send-message';
+import { SetPrAutofixExecutor } from '@/tools/executors/client/mission-v2/set-pr-autofix';
+import { SetWorkstreamPrAutofixExecutor } from '@/tools/executors/client/mission-v2/set-workstream-pr-autofix';
 import { SpawnAgentExecutor } from '@/tools/executors/client/mission-v2/spawn-agent';
-import { ProposeWorkstreamExecutor } from '@/tools/executors/client/propose-workstream';
+import { StartSessionExecutor } from '@/tools/executors/client/mission-v2/start-session';
+import { StartWorkstreamExecutor } from '@/tools/executors/client/mission-v2/start-workstream';
+import { UnwatchExecutor } from '@/tools/executors/client/mission-v2/unwatch';
+import { UpdateTaskExecutor } from '@/tools/executors/client/mission-v2/update-task';
+import { ViewSessionExecutor } from '@/tools/executors/client/mission-v2/view-session';
+import { WatchExecutor } from '@/tools/executors/client/mission-v2/watch';
 import { ReadCliExecutor } from '@/tools/executors/client/read-cli';
-import { RenderAgentEffectivenessReportCliExecutor } from '@/tools/executors/client/render-agent-effectiveness-report-cli';
+import { ReadSessionCliExecutor } from '@/tools/executors/client/read-session-cli';
 import {
   createScriptCliExecutor,
   createWaitForScriptCliExecutor,
@@ -120,22 +148,15 @@ import { SlackListChannelsCliExecutor } from '@/tools/executors/client/slack/sla
 import { SlackPostFileCliExecutor } from '@/tools/executors/client/slack/slack-post-file-cli';
 import { SlackPostMessageCliExecutor } from '@/tools/executors/client/slack/slack-post-message-cli';
 import { StageSettingsChangesCliExecutor } from '@/tools/executors/client/stage-settings-changes-cli';
-import { StoreAgentReadinessReportCliExecutor } from '@/tools/executors/client/store-agent-readiness-report-cli';
 import { TaskOutputCliExecutor } from '@/tools/executors/client/task-output-cli';
 import { TaskStopCliExecutor } from '@/tools/executors/client/task-stop-cli';
 import { TodoWriteCliExecutor } from '@/tools/executors/client/todo-write-cli';
 import { ToolSearchCliExecutor } from '@/tools/executors/client/tool-search-cli';
 import { WebSearchExecutor } from '@/tools/executors/client/web-search';
 import { SkillExecutor } from '@/tools/executors/SkillExecutor';
-import {
-  initializeTaskToolManager,
-  reconcileTaskToolRemoteExecution,
-} from '@/tools/managers/taskToolManager';
-import { getTUIToolRegistry, registerBuiltinTuiTool } from '@/tools/registry';
+import { initializeTaskToolManager } from '@/tools/managers/taskToolManager';
 import { registerHackbotNativeTools } from '@/tools/hackbot';
-import type { BuiltinTuiTool } from '@/tools/types';
-
-import type { z } from 'zod';
+import { getTUIToolRegistry, registerBuiltinTuiTool } from '@/tools/registry';
 
 interface TuiToolsState {
   scriptLifecycleAvailability?: boolean;
@@ -238,6 +259,20 @@ registerBuiltinTuiTool({
 });
 
 registerBuiltinTuiTool({
+  // Rolls out with SearchSessions, whose cloud hits it reads. A service
+  // account runs shared sessions for their members and can read its other
+  // sessions, which members must not reach.
+  tool: {
+    ...readSessionCliTool,
+    isToolEnabled: ({ principalKind }) =>
+      principalKind === 'human' &&
+      isSearchSessionsToolEnabled() &&
+      new BackendClient().isRouteAvailable(BackendRoute.ListSessionMessages),
+  },
+  executorFactory: () => new ReadSessionCliExecutor(),
+});
+
+registerBuiltinTuiTool({
   tool: globSearchCliTool,
   executorFactory: () => new CliGlobSearchExecutor(),
 });
@@ -252,89 +287,154 @@ registerBuiltinTuiTool({
   executorFactory: () => new ExitSpecModeExecutor(),
 });
 
-/**
- * The executing session's place in a mission, read live so a tag stamped
- * after the catalog was first built still takes effect on the next turn.
- */
-function getCurrentMissionV2Kind(): MissionV2SessionKind | undefined {
-  if (!isMissionsV2FlagEnabled()) return undefined;
-  return getMissionV2SessionTagMetadata(
-    getSessionService().getCurrentSessionTags()
-  )?.kind;
-}
-
+// The session's place in a mission gates these in sessionToolPredicate, which
+// reads a durable Script's owning session rather than whichever is loaded.
 registerBuiltinTuiTool({
-  tool: {
-    ...spawnAgentTool,
-    isToolEnabled: () =>
-      getCurrentMissionV2Kind() === MissionV2SessionKind.Orchestrator,
-  },
+  tool: { ...spawnAgentTool, isToolEnabled: isMissionsV2FlagEnabled },
   executorFactory: () => new SpawnAgentExecutor(),
 });
 
+// sessionToolPredicate admits these while workstream tasks are on (the live
+// flag, read at each call); the task store checks the same flag.
 registerBuiltinTuiTool({
-  tool: {
-    ...createListenerTool,
-    isToolEnabled: () =>
-      getCurrentMissionV2Kind() === MissionV2SessionKind.Orchestrator &&
-      isMissionsV2SharedContextEnabled() &&
-      getFlag(FactoryFeatureFlags.Listeners),
-  },
-  executorFactory: () => new CreateListenerExecutor(),
+  tool: { ...createTaskTool, isToolEnabled: isMissionsV2FlagEnabled },
+  executorFactory: () => new CreateTaskExecutor(),
 });
 
 registerBuiltinTuiTool({
-  tool: {
-    ...interruptAgentTool,
-    isToolEnabled: () =>
-      getCurrentMissionV2Kind() === MissionV2SessionKind.Orchestrator,
-  },
+  tool: { ...readTaskTool, isToolEnabled: isMissionsV2FlagEnabled },
+  executorFactory: () => new ReadTaskExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...listTasksTool, isToolEnabled: isMissionsV2FlagEnabled },
+  executorFactory: () => new ListTasksExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...updateTaskTool, isToolEnabled: isMissionsV2FlagEnabled },
+  executorFactory: () => new UpdateTaskExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...deleteTaskTool, isToolEnabled: isMissionsV2FlagEnabled },
+  executorFactory: () => new DeleteTaskExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...interruptAgentTool, isToolEnabled: isMissionsV2FlagEnabled },
   executorFactory: () => new InterruptAgentExecutor(),
 });
 
 registerBuiltinTuiTool({
-  tool: {
-    ...renameAgentTool,
-    isToolEnabled: () =>
-      getCurrentMissionV2Kind() === MissionV2SessionKind.Orchestrator,
-  },
+  tool: { ...renameAgentTool, isToolEnabled: isMissionsV2FlagEnabled },
   executorFactory: () => new RenameAgentExecutor(),
 });
 
 registerBuiltinTuiTool({
-  tool: {
-    ...archiveAgentTool,
-    isToolEnabled: () =>
-      getCurrentMissionV2Kind() === MissionV2SessionKind.Orchestrator,
-  },
+  tool: { ...archiveAgentTool, isToolEnabled: isMissionsV2FlagEnabled },
   executorFactory: () => new ArchiveAgentExecutor(),
 });
 
 registerBuiltinTuiTool({
-  tool: {
-    ...listAgentsTool,
-    isToolEnabled: () =>
-      getCurrentMissionV2Kind() === MissionV2SessionKind.Orchestrator,
-  },
+  tool: { ...listAgentsTool, isToolEnabled: isMissionsV2FlagEnabled },
   executorFactory: () => new ListAgentsExecutor(),
 });
 
 registerBuiltinTuiTool({
-  tool: {
-    ...sendMessageTool,
-    isToolEnabled: () => getCurrentMissionV2Kind() !== undefined,
-  },
+  tool: { ...sendMessageTool, isToolEnabled: isMissionsV2FlagEnabled },
   executorFactory: () => new SendMessageExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: {
+    ...requestAttentionTool,
+    isToolEnabled: isWorkstreamDocCollabM2Enabled,
+  },
+  executorFactory: () => new RequestAttentionExecutor(),
+});
+
+registerBuiltinTuiTool({
+  // MessageUser runs only as a top-level call, never inside Script, so the
+  // loaded session is the one calling it.
+  tool: {
+    ...messageUserTool,
+    isToolEnabled: () =>
+      isMissionsV2FlagEnabled() &&
+      isMissionV2ToolMessagingOn(
+        getMissionV2SessionTagMetadata(
+          getSessionService().getCurrentSessionTags()
+        )
+      ),
+  },
+  executorFactory: () => new MessageUserExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...listSessionsTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new ListSessionsExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...viewSessionTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new ViewSessionExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...startSessionTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new StartSessionExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...startWorkstreamTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new StartWorkstreamExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...messageSessionTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new MessageSessionExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...answerPromptTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new AnswerPromptExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...watchTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new WatchExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: { ...unwatchTool, isToolEnabled: isTopLevelDroidEnabled },
+  executorFactory: () => new UnwatchExecutor(),
+});
+
+function isPrAutofixToolEnabled(): boolean {
+  return (
+    isMissionsV2FlagEnabled() &&
+    getFlag(FactoryFeatureFlags.PrAutofix) &&
+    !isAirgapEnabled() &&
+    isPrAutofixAvailable(new BackendClient())
+  );
+}
+
+registerBuiltinTuiTool({
+  tool: { ...setPrAutofixTool, isToolEnabled: isPrAutofixToolEnabled },
+  executorFactory: () => new SetPrAutofixExecutor(),
+});
+
+registerBuiltinTuiTool({
+  tool: {
+    ...setWorkstreamPrAutofixTool,
+    isToolEnabled: isPrAutofixToolEnabled,
+  },
+  executorFactory: () => new SetWorkstreamPrAutofixExecutor(),
 });
 
 registerBuiltinTuiTool({
   tool: askUserTool,
   executorFactory: () => new AskUserExecutor(),
-});
-
-registerBuiltinTuiTool({
-  tool: proposeWorkstreamTool,
-  executorFactory: () => new ProposeWorkstreamExecutor(),
 });
 
 registerBuiltinTuiTool({
@@ -378,96 +478,14 @@ registerBuiltinTuiTool({
 });
 
 registerBuiltinTuiTool({
-  tool: storeAgentReadinessReportRemoteTool,
-  executorFactory: () => new StoreAgentReadinessReportCliExecutor(),
-});
-
-registerBuiltinTuiTool({
-  tool: getAgentEffectivenessUsageTool,
-  executorFactory: () => new GetAgentEffectivenessUsageCliExecutor(),
-});
-
-const {
-  listEvalRuns,
-  listDatasets,
-  readDataset,
-  readEvalRun,
-  createEvalRun,
-  listEvalPresets,
-  saveEvalPreset,
-  createDataset,
-} = EVALUATION_CLI_TOOLS;
-function registerEvaluationTool<TInputSchema extends z.ZodTypeAny>({
-  tool,
-  executorFactory,
-}: BuiltinTuiTool<TInputSchema>): void {
-  registerBuiltinTuiTool({
-    tool: {
-      ...tool,
-      isToolEnabled: () => getFlag(FactoryFeatureFlags.AutoEvalPipeline),
-    },
-    executorFactory,
-  });
-}
-
-const EVALUATION_TOOL_REGISTRATIONS = {
-  listEvalRuns: () =>
-    registerEvaluationTool({
-      tool: listEvalRuns,
-      executorFactory: () => new ListEvalRunsCliExecutor(),
-    }),
-  listDatasets: () =>
-    registerEvaluationTool({
-      tool: listDatasets,
-      executorFactory: () => new ListDatasetsCliExecutor(),
-    }),
-  readDataset: () =>
-    registerEvaluationTool({
-      tool: readDataset,
-      executorFactory: () => new ReadDatasetCliExecutor(),
-    }),
-  readEvalRun: () =>
-    registerEvaluationTool({
-      tool: readEvalRun,
-      executorFactory: () => new ReadEvalRunCliExecutor(),
-    }),
-  createEvalRun: () =>
-    registerEvaluationTool({
-      tool: createEvalRun,
-      executorFactory: () => new CreateEvalRunCliExecutor(),
-    }),
-  listEvalPresets: () =>
-    registerEvaluationTool({
-      tool: listEvalPresets,
-      executorFactory: () => new ListEvalPresetsCliExecutor(),
-    }),
-  saveEvalPreset: () =>
-    registerEvaluationTool({
-      tool: saveEvalPreset,
-      executorFactory: () => new SaveEvalPresetCliExecutor(),
-    }),
-  createDataset: () =>
-    registerEvaluationTool({
-      tool: createDataset,
-      executorFactory: () => new CreateDatasetCliExecutor(),
-    }),
-} satisfies Record<keyof typeof EVALUATION_CLI_TOOLS, () => void>;
-
-for (const register of Object.values(EVALUATION_TOOL_REGISTRATIONS)) {
-  register();
-}
-
-registerBuiltinTuiTool({
   tool: {
     ...decisionModelTool,
-    isToolEnabled: () => getFlag(FactoryFeatureFlags.DecisionModels),
+    // Decision models are Factory-managed inference.
+    isToolEnabled: () =>
+      getFlag(FactoryFeatureFlags.DecisionModels) &&
+      !isByokOnlyPolicy(getSettingsService().getModelPolicy()),
   },
   executorFactory: () => new DecisionModelCliExecutor(),
-});
-
-registerBuiltinTuiTool({
-  tool: renderAgentEffectivenessReportTool,
-  executorFactory: () => new RenderAgentEffectivenessReportCliExecutor(),
 });
 
 registerBuiltinTuiTool({
@@ -519,6 +537,10 @@ export function registerImageTools(): void {
   });
 }
 
+registerBuiltinTuiTool({
+  tool: listSettingsTool,
+  executorFactory: () => new ListSettingsCliExecutor(),
+});
 registerBuiltinTuiTool({
   tool: stageSettingsChangesTool,
   executorFactory: () => new StageSettingsChangesCliExecutor(),
@@ -586,58 +608,13 @@ registerBuiltinTuiTool({
 // `isHackbotAirgapSession()` so non-Hackbot sessions see zero `hb_*` tools.
 registerHackbotNativeTools();
 
-/**
- * Bring every flag-derived tool surface in line with one captured flag value:
- * the companion computer tools (ListComputers) and the Task tool's
- * schema/description (machine_name, remote section).
- */
-async function applyRemoteExecutionToolset(
-  enabled: boolean,
-  state: TuiToolsState
-): Promise<void> {
-  const { registerComputerTools, unregisterComputerTools } =
-    await import('@/tools/computer-tools');
-  if (state.disposed) return;
-  const runtimeConfig = getExecRuntimeConfig();
-  const previousEnabled = runtimeConfig.isSubagentsRemoteExecutionEnabled();
-  runtimeConfig.setSubagentsRemoteExecutionEnabled(enabled);
-  try {
-    await reconcileTaskToolRemoteExecution(enabled);
-    if (state.disposed) return;
-    if (enabled) {
-      registerComputerTools();
-    } else {
-      unregisterComputerTools();
-    }
-  } catch (error) {
-    if (state.disposed) return;
-    runtimeConfig.setSubagentsRemoteExecutionEnabled(previousEnabled);
-    try {
-      await reconcileTaskToolRemoteExecution(previousEnabled);
-    } catch (rollbackError) {
-      logException(
-        rollbackError,
-        '[Tool] Failed to roll back Task remote-execution support'
-      );
-    }
-    logException(
-      error,
-      '[Tool] Failed to hydrate Task remote-execution support'
-    );
-  }
-}
-
 async function hydrateTuiTools(
   state: TuiToolsState,
   flagsReady?: Promise<unknown>
 ): Promise<void> {
   await waitForE2EToolsReadyGate();
   if (state.disposed) return;
-  const computerToolsPromise = import('@/tools/computer-tools');
-  const loopToolPromise = import('@/tools/loop-tool');
   const flagFetchPromise = flagsReady ?? fetchFeatureFlags();
-
-  initSubagentsRemoteExecutionFlag(undefined, flagFetchPromise);
 
   try {
     await flagFetchPromise;
@@ -648,17 +625,11 @@ async function hydrateTuiTools(
     );
   }
 
-  // The Task catalog is built exactly once, after the flag commit, so the
-  // schema consumers first see already reflects authoritative flags instead
-  // of a cached-defaults build that a later reconcile re-commits.
+  // Register Task after the flag commit.
   if (state.disposed) return;
-  const taskCatalogPromise = initializeTaskToolManager().then(
-    () => true,
-    (error) => {
-      logException(error, '[Tool] Failed to hydrate the Task tool catalog');
-      return false;
-    }
-  );
+  const taskCatalogPromise = initializeTaskToolManager().catch((error) => {
+    logException(error, '[Tool] Failed to hydrate the Task tool catalog');
+  });
 
   if (!getRuntimeAuthConfig().airgapEnabled) {
     registerConnectorsTools();
@@ -666,51 +637,58 @@ async function hydrateTuiTools(
     if (state.disposed) return;
     registerConnectorsSlashCommand();
   }
-  const { registerMissionsSlashCommand } = await import('@/commands');
+  const { registerFlagGatedSlashCommands } = await import('@/commands');
   if (state.disposed) return;
-  registerMissionsSlashCommand();
+  registerFlagGatedSlashCommands();
   registerImageTools();
 
-  // Loop crons fire from the host daemon, whose idle timeouts on remote
-  // machines let scheduled runs silently stop firing.
-  if (!getEnv().extras.remoteMachineId) {
-    const { registerLoopTool } = await loopToolPromise;
-    if (state.disposed) return;
-    registerLoopTool();
-  }
+  const { loadDroidCommandTools } = await import('@/droid-commands/tool');
+  const droidCommandTools = await loadDroidCommandTools();
+  if (state.disposed) return;
+  for (const tool of droidCommandTools) getTUIToolRegistry().register(tool);
   // Airgap keeps local automations: the daemon schedules and runs them
   // without the backend; remote ones fail on the airgap veto.
   const { registerAutomationTools } = await import('@/tools/automation-tools');
   if (state.disposed) return;
   registerAutomationTools();
-  if (getFlag(FactoryFeatureFlags.LinkWork)) {
-    const { registerLinkWorkTools } = await import('@/tools/link-work-tools');
+  // Available by their own flag, read live; the file tools exist only
+  // where the automation tools do.
+  const { registerAutomationFileTools } =
+    await import('@/tools/automation-file-tools');
+  if (state.disposed) return;
+  registerAutomationFileTools();
+  // Inbox messages are delivered by Prem, which an airgapped install cannot
+  // reach and an organization served by the hosted backend alone does not
+  // have. The inbox itself is gated per session, so the tool is registered
+  // here and enabled live, once the Prem host is known. A mission session
+  // and an automation run report to an inbox whether or not the flag is on
+  // for the organization, as nobody is watching those sessions.
+  if (!getRuntimeAuthConfig().airgapEnabled) {
+    const { registerInboxMessageTools } =
+      await import('@/tools/inbox-message-tools');
     if (state.disposed) return;
-    registerLinkWorkTools();
-  }
-  if (getFlag(FactoryFeatureFlags.ExperimentLedger)) {
-    const [{ registerExperimentTools }, { registerExperimentsSlashCommand }] =
-      await Promise.all([
-        import('@/tools/experiment-tools'),
-        import('@/commands'),
-      ]);
-    if (state.disposed) return;
-    registerExperimentTools();
-    registerExperimentsSlashCommand();
+    registerInboxMessageTools({
+      isToolEnabled: () => {
+        if (
+          !(
+            getCustomerPremOrigin(getRuntimeAuthConfig()) ??
+            getCachedPremBaseHost()
+          )
+        ) {
+          return false;
+        }
+        if (getFlag(FactoryFeatureFlags.GlobalInbox)) return true;
+        const tags = getSessionService().getCurrentSessionTags();
+        return (
+          (isMissionsV2FlagEnabled() &&
+            getMissionV2SessionTagMetadata(tags) !== undefined) ||
+          isAutomationRunSession(tags)
+        );
+      },
+    });
   }
 
-  const taskCatalogReady = await taskCatalogPromise;
-  const { unregisterComputerTools } = await computerToolsPromise;
-  if (state.disposed) return;
-  if (taskCatalogReady) {
-    await applyRemoteExecutionToolset(
-      getFlag(FactoryFeatureFlags.SubagentsRemoteExecution),
-      state
-    );
-  } else {
-    getExecRuntimeConfig().setSubagentsRemoteExecutionEnabled(false);
-    unregisterComputerTools();
-  }
+  await taskCatalogPromise;
 }
 
 /**

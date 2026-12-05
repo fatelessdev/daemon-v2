@@ -5,31 +5,67 @@
  * These are minimal prompts that kick off the built-in skills.
  */
 
-import {
-  MISSION_ORCHESTRATOR_MACHINE_LABEL,
-  MissionMachineTargetKind,
-  MissionV2SessionKind,
-} from '@factory/common/session';
+import { createHash } from 'node:crypto';
+
+import { MissionV2SessionKind } from '@factory/common/session';
+import { RECURRING_WORK_GUIDANCE } from '@factory/droid-core/tools/definitions/cli';
 import {
   SYSTEM_REMINDER_END,
   SYSTEM_REMINDER_START,
 } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  getMissionMachineAddedBy,
+  MISSION_ORCHESTRATOR_MACHINE_LABEL,
+  MissionMachineRemovalMode,
+  MissionMachineTargetKind,
+  normalizeMissionMachineLabel,
+} from '@factory/droid-sdk-core/protocol/session';
+import { formatMention } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { assertNever } from '@factory/utils/errors';
-import { findMissionMachine } from '@factory/utils/mission';
+import {
+  findMissionMachine,
+  formatMissionMachineSize,
+  hasSelectableMissionMachines,
+  getMissionMachineRemovalStandings,
+  MissionMachineRemovalStanding,
+} from '@factory/utils/mission';
+import {
+  isMissionV2EvidenceOn,
+  isMissionV2ToolMessagingOn,
+  SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
+} from '@factory/utils/session';
 
+import { LOCAL_MACHINE_FALLBACK_NAME } from '@/services/machines/constants';
+import {
+  MISSION_V2_FIRST_REQUEST_OFFER_GUIDANCE,
+  MISSION_V2_READDED_MACHINE_GUIDANCE,
+  MISSION_V2_TASKS_SOURCE_ROUTE,
+  MISSION_V2_TOOL_MESSAGING_GUIDANCE,
+} from '@/services/mission/constants';
 import type { Feature } from '@/services/mission/types';
+import {
+  isMissionMachineRemovalImmediate,
+  loadMissionTemplates,
+} from '@/services/mission-v2/machines';
+import type { MissionTemplateFacts } from '@/services/mission-v2/types';
 import {
   MISSION_ORCHESTRATOR_SYSTEM_PROMPT,
   SKILL_NAME_MISSION_WORKER_BASE,
   VALIDATION_SKILL_NAMES,
 } from '@/skills/builtin/constants';
 import { resolveWebLookupPlaceholders } from '@/skills/builtin/loadBuiltinSkill';
+import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
+import {
+  findLatestNotice,
+  wrapInSystemReminder,
+} from '@/utils/systemReminderUtils';
+import type { KeyedReminder } from '@/utils/types';
+import { generateUUID } from '@/utils/uuid';
 
-import type {
-  MissionMachine,
-  MissionV2SessionTagMetadata,
-} from '@factory/common/session';
+import type { MissionV2SessionTagMetadata } from '@factory/common/session';
+import type { MissionMachinesPromptBaseline } from '@factory/common/session/settings';
 import type { WorkerHandoff } from '@factory/droid-core/tools/definitions';
+import type { MissionMachineComputerSize } from '@factory/droid-sdk-core/protocol/session';
 
 /**
  * System prompt for orchestrator sessions.
@@ -295,37 +331,138 @@ ${JSON.stringify(
 \`\`\``;
 }
 
-export function formatMissionBrief(missionTitle?: string): string {
+export function formatAgentMissionBrief(missionTitle?: string): string {
   return `## Workstream brief
-
 Title: ${missionTitle ?? 'unavailable; use the workstream context in the opening message.'}`;
 }
 
-const SHARED_MACHINE_MARKER = ' (shared: agents here share its files)';
+/** Marks a workstream title notice's message id; the title's key follows it. */
+const WORKSTREAM_TITLE_NOTICE_ID_PREFIX = `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}workstream-title:`;
 
-function isTemplateMachine(machine: MissionMachine): boolean {
+/** A fixed-length key, so any title fits the server's message id limit. */
+function workstreamTitleKey(title: string): string {
+  return createHash('sha256').update(title).digest('hex').slice(0, 16);
+}
+
+/** The key of the last workstream title notice among `history`'s messages. */
+export function findLatestWorkstreamTitleNoticeKey(
+  history: readonly { id: string }[]
+): string | undefined {
+  return findLatestNotice(history, WORKSTREAM_TITLE_NOTICE_ID_PREFIX)?.key;
+}
+
+/**
+ * The reminder that tells an orchestrator its workstream title, or undefined
+ * when there is no title yet or the last notice in the active transcript
+ * (`previousKey`) already names it.
+ */
+export function planWorkstreamTitleNotice({
+  title,
+  previousKey,
+}: {
+  title: string | null | undefined;
+  previousKey: string | undefined;
+}): KeyedReminder | undefined {
+  const trimmed = title?.trim();
+  if (!trimmed) return undefined;
+  const key = workstreamTitleKey(trimmed);
+  if (key === previousKey) return undefined;
+  return {
+    // A title can come back after a rename, so each notice gets its own id.
+    messageId: `${WORKSTREAM_TITLE_NOTICE_ID_PREFIX}${key}:${generateUUID().replace(/-/g, '').slice(0, 16)}`,
+    // A user can name the workstream anything, tags included.
+    text: wrapInSystemReminder(
+      `Workstream title: ${escapeUserMessageSystemTags(trimmed)}`
+    ),
+  };
+}
+
+const SHARED_MACHINE_MARKER = ' (shared: agents here share its files)';
+const MISSION_MACHINES_NOTICE_ID_PREFIX = `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}mission-machines:`;
+
+type PromptMachine = MissionMachinesPromptBaseline['machines'][number];
+
+function isTemplateMachine(machine: PromptMachine): boolean {
   return machine.target.kind === MissionMachineTargetKind.Template;
 }
 
-/** Template repositories as `owner/name`, by template id, for the templates already read. */
-type TemplateRepositories = ReadonlyMap<string, readonly string[]>;
+/** The templates already read, by template id. */
+type ReadTemplates = ReadonlyMap<string, MissionTemplateFacts>;
 
+/** The stored size of an environment machine; a prompt target keeps it as `size`. */
+function promptMachineSize(
+  machine: PromptMachine
+): MissionMachineComputerSize | undefined {
+  return isTemplateMachine(machine) ? machine.target.size : undefined;
+}
+
+/**
+ * Without `templates`, as in the cached Machines section, which never waits
+ * on a network read, repositories are left out. A stored size always shows as
+ * its values, so the section and a notice word it alike.
+ */
 function formatMissionMachineLine(
-  machine: MissionMachine,
-  templateRepositories: TemplateRepositories | undefined,
-  marker = ''
+  machine: PromptMachine,
+  templates: ReadTemplates | undefined,
+  marker: string
 ): string {
   const description = machine.description ? `: ${machine.description}` : '';
+  const facts =
+    machine.target.templateId === undefined
+      ? undefined
+      : templates?.get(machine.target.templateId);
+  // Built from the stored size, never the description the user wrote.
+  const size = promptMachineSize(machine);
+  const sizeNote = size
+    ? `, ${formatMissionMachineSize(size)}`
+    : ', default size';
   const repositories =
-    machine.target.kind === MissionMachineTargetKind.Template
-      ? (templateRepositories?.get(machine.target.templateId) ?? [])
+    machine.target.kind === MissionMachineTargetKind.Template &&
+    machine.target.templateId !== undefined
+      ? (facts?.repositories ?? [])
       : [];
   const repositoriesNote =
-    repositories.length > 0 ? ` (repos: ${repositories.join(', ')})` : '';
+    repositories.length > 0
+      ? ` (repos: ${repositories.join(', ')})`
+      : isTemplateMachine(machine) &&
+          templates !== undefined &&
+          machine.target.templateId !== undefined &&
+          !templates.has(machine.target.templateId)
+        ? ' (repos not loaded yet)'
+        : '';
   const behavior = isTemplateMachine(machine)
-    ? ' (fresh computer per agent)'
+    ? ` (fresh computer per agent${sizeNote})`
     : SHARED_MACHINE_MARKER;
-  return `- \`${machine.label}\`${marker}${description}${repositoriesNote}${behavior}`;
+  const addedBy = getMissionMachineAddedBy(machine);
+  return `- \`${machine.label}\`${marker}${description}${repositoriesNote}${behavior}${addedBy ? ` Added by ${formatMention(addedBy)}.` : ''}`;
+}
+/**
+ * A tag's machine name is user data; one the brief cannot show on a single
+ * short line is skipped so it never reshapes the system prompt.
+ */
+function isShowableMachineName(name: string | undefined): name is string {
+  return name !== undefined && name.length <= 100 && !/\p{Cc}/u.test(name);
+}
+
+function describeOrchestratorMachine(name: string | undefined): string {
+  return name ? `${name}, where you run` : 'the machine running this session';
+}
+
+/**
+ * The name the Machines section and machines notices give the orchestrator's
+ * machine: its tag's, else this machine's own, skipping the placeholder for
+ * an unusable host name, which the model shouldn't repeat to the user.
+ */
+export function getMissionOrchestratorMachineName(
+  identity: { orchestratorMachineName?: string },
+  localMachineName: string | undefined
+): string | undefined {
+  return [
+    identity.orchestratorMachineName,
+    localMachineName === LOCAL_MACHINE_FALLBACK_NAME
+      ? undefined
+      : localMachineName,
+  ].find(isShowableMachineName);
 }
 
 /**
@@ -333,31 +470,112 @@ function formatMissionMachineLine(
  * A default label that no longer names a configured machine renders like a
  * mission without one, matching how SpawnAgent resolves it.
  */
-export function formatMissionMachines(
-  configuredMachines: readonly MissionMachine[] | undefined,
-  defaultMachineLabel?: string,
-  templateRepositories?: TemplateRepositories
-): string {
-  const machines = configuredMachines ?? [];
+function formatMissionMachineLines(
+  machines: readonly PromptMachine[],
+  defaultMachineLabel: string | undefined,
+  orchestratorMachineName: string | undefined,
+  templates?: ReadTemplates
+): string[] {
   const defaultMachine =
     defaultMachineLabel === undefined
       ? undefined
       : findMissionMachine(machines, defaultMachineLabel);
-  const orchestratorLine = `- \`${MISSION_ORCHESTRATOR_MACHINE_LABEL}\`${defaultMachine ? '' : ' (default)'}: the machine running this session${SHARED_MACHINE_MARKER}`;
+  const orchestratorLine = `- \`${MISSION_ORCHESTRATOR_MACHINE_LABEL}\`${defaultMachine ? '' : ' (default)'}: ${describeOrchestratorMachine(orchestratorMachineName)}${SHARED_MACHINE_MARKER}`;
   const otherLines = machines
     .filter((machine) => machine !== defaultMachine)
-    .map((machine) => formatMissionMachineLine(machine, templateRepositories));
-  const lines = defaultMachine
+    .map((machine) => formatMissionMachineLine(machine, templates, ''));
+  return defaultMachine
     ? [
-        formatMissionMachineLine(
-          defaultMachine,
-          templateRepositories,
-          ' (default)'
-        ),
+        formatMissionMachineLine(defaultMachine, templates, ' (default)'),
         ...otherLines,
         orchestratorLine,
       ]
     : [orchestratorLine, ...otherLines];
+}
+
+/**
+ * One line per removal, in label order, that the Machines section and a
+ * machines notice end with. A notice replaces the section, so each names every
+ * removal in its state. \`now\` decides whether a wind-down is past its
+ * deadline; the section passes its capture time, so the cached prompt holds.
+ */
+function formatMissionMachineRemovalLines(
+  state: Pick<
+    Partial<MissionMachinesPromptBaseline>,
+    'machines' | 'removedMachines'
+  >,
+  now: number
+): string[] {
+  return getMissionMachineRemovalStandings(state)
+    .sort((a, b) =>
+      a.removal.label < b.removal.label
+        ? -1
+        : a.removal.label > b.removal.label
+          ? 1
+          : 0
+    )
+    .map((status) => {
+      const machine = status.removal;
+      switch (status.standing) {
+        // A removal whose target is listed again is cancelled.
+        case MissionMachineRemovalStanding.Relisted:
+          return `Re-added: ${machine.label}, listed again as \`${status.listedAs}\`. Its removal is cancelled: agents there that are still running keep running, and SendMessage reaches them or restores archived ones.`;
+        // One its target's later removal superseded gives no instructions, and
+        // neither does one whose target this version can't read, which
+        // enforcement leaves alone; both are still named.
+        case MissionMachineRemovalStanding.Superseded:
+        case MissionMachineRemovalStanding.Unreadable:
+          return `Removed: ${machine.label}. Don't start new agents there.`;
+        case MissionMachineRemovalStanding.InForce:
+          break;
+        default:
+          return assertNever(status);
+      }
+      // A wind-down past its deadline is enforced as Stop now, and SendMessage
+      // refuses its agents. A mode this version doesn't know is left alone.
+      if (
+        machine.mode === MissionMachineRemovalMode.StopNow ||
+        (machine.mode === MissionMachineRemovalMode.WindDown &&
+          isMissionMachineRemovalImmediate(machine, now))
+      ) {
+        return `Removed: ${machine.label}, stopped. Its agents are being stopped and archived; give their work to agents on a remaining machine.`;
+      }
+      if (
+        machine.mode === MissionMachineRemovalMode.WindDown &&
+        machine.deadline !== undefined &&
+        Number.isFinite(new Date(machine.deadline).getTime())
+      ) {
+        const deadline = new Date(machine.deadline)
+          .toISOString()
+          .replace(/:\d{2}\.\d{3}Z$/, 'Z');
+        return `Removed: ${machine.label}, winding down until ${deadline}. Ask each agent still working there to finish its current step, write a handoff note in the Shared File Space and report, then give continuing work to an agent on a remaining machine. Agents there are archived when they go idle, and any still running at the deadline are stopped and archived. Don't start new agents there.`;
+      }
+      return `Removed: ${machine.label}. Don't start new agents there.`;
+    });
+}
+
+/**
+ * Leaves out template repositories, which come from a network read: the
+ * section is part of the cached system prompt, so machines notices carry them.
+ */
+function formatMissionMachines(
+  state: Partial<MissionMachinesPromptBaseline>,
+  orchestratorMachineName: string | undefined,
+  now: number
+): string {
+  const machines = state.machines ?? [];
+  const lines = [
+    ...formatMissionMachineLines(
+      machines,
+      state.defaultMachineLabel,
+      orchestratorMachineName
+    ),
+    ...formatMissionMachineRemovalLines(state, now),
+  ];
+  // Given only an ID-like machine name, the model calls its machine by the label.
+  const runsOn = orchestratorMachineName
+    ? `You run on ${orchestratorMachineName}; call it by that name, not by its label. `
+    : '';
   const hasTemplate = machines.some(isTemplateMachine);
   const hasShared = machines.some((machine) => !isTemplateMachine(machine));
   const behaviorNote = hasTemplate
@@ -366,73 +584,264 @@ export function formatMissionMachines(
       ? ' Each of these machines is shared by every agent sent there.'
       : '';
   return `### Machines
+${runsOn}Pass one of these labels as \`target\` in SpawnAgent, or omit \`target\` to use the default. Labels match ignoring case.${behaviorNote}
 
-Pass one of these labels as \`target\` in SpawnAgent, or omit \`target\` to use the default. Labels match ignoring case.${behaviorNote}
-
-${lines.join('\n')}${machines.length === 0 ? '\n\nAll agents run on the orchestrator machine.' : ''}`;
+${lines.join('\n')}${machines.length === 0 ? '\n\nAll agents run on the machine you run on.' : ''}`;
 }
 
-const MISSION_V2_ORCHESTRATOR_GUIDANCE = `## Coordination
+function missionTemplateIds(machines: readonly PromptMachine[]): string[] {
+  return machines.flatMap((machine) =>
+    machine.target.kind === MissionMachineTargetKind.Template &&
+    machine.target.templateId !== undefined
+      ? [machine.target.templateId]
+      : []
+  );
+}
 
-Delegate first. The work is done by agents: separate droid sessions, each owning one area of the workstream for its whole duration. You coordinate; you do not do the work. Use ListAgents({}) to find an existing agent whose area covers each assignment before spawning another.
+/** The part of a machines state key that keys the machines alone. */
+const MISSION_MACHINES_KEY_MACHINES_LENGTH = 8;
 
-SpawnAgent({ title, prompt, target? }) starts a new agent and returns its session id once its opening prompt is accepted, without waiting for its work to finish. The title is the agent's session title: a short description of what it owns, shown to the human and on the agent's messages. The target is a label from the Machines section above. The opening prompt must include the workstream title and context, what the agent owns, its first assignment, constraints, what to report back, and where its results go: the shared folder, when anyone will need them later. Agents do not inherit your conversation. Every SpawnAgent call starts another agent, so keep the returned session ids and reuse existing agents with SendMessage.
-
-SendMessage({ sessionId, message }) gives an existing agent more work or asks for an update; address it by the session id SpawnAgent or ListAgents returned. The call acknowledges queuing, not completion, and never waits for a reply. It steers a running agent or starts the next turn on an idle one. Agents answer by messaging you; their messages are headed [From agent "title"]. Messages without a header come from the human.
-
-ListAgents({}) reports each agent's session id, title, status, what it is waiting on, and timestamps; fields may be null when unknown. waitingOn is \`permission\` when the agent needs a tool approval and \`ask-user\` when it asked the human a question; the human resolves those in the Agents pane, so do not resend the instruction. waitingOn \`unknown\` means the agent's prompts could not be read: do not assume it is blocked or free; ask it with SendMessage or check ListAgents again later. Ask an agent for a summary with SendMessage when you need its state.
-
-InterruptAgent({ sessionId }) stops an agent's current turn without ending its session or computer, then use SendMessage to redirect it. Interrupt only when its current work is no longer wanted, not to check on progress.
-
-RenameAgent({ sessionId, title }) changes an agent's title when its area of responsibility changes, never to show progress. ArchiveAgent({ sessionId }) archives an agent whose area is finished; ListAgents leaves archived agents out unless you pass includeArchived, and SendMessage to one restores it.
-
-Keep the human informed of progress at meaningful points, ask them with AskUser when a decision is theirs, and integrate the agents' results into one coherent outcome.`;
-
-const MISSION_V2_REPEATABLE_WORK_GUIDANCE = `## Repeatable work
-
-When work will recur, such as a daily report or a request the user repeats, propose an automation at a natural break, not mid-task.
-
-Propose it only through AskUser, never in prose or a summary, except for when the user explicitly asks for it. The proposal aligns on what the automation does, when it runs and where results land, with options to create it or not. Call CreateAutomation only after the user approves the proposal.`;
-
-const MISSION_V2_AUTOMATION_DELIVERY_GUIDANCE = `Create it with \`deliverToSessionId: "current"\` so results land in this session. Omit the field for a Slack trigger, which cannot deliver into a session, or when each run is large, independent work.`;
-
-const MISSION_V2_AUTOMATION_OR_LISTENER_GUIDANCE = `When the work is handling each new item from a source such as Sentry, GitHub, Linear or Slack, suggest a listener instead, following Suggesting a listener.`;
+function shortDigest(value: unknown): string {
+  return createHash('sha256')
+    .update(JSON.stringify(value))
+    .digest('hex')
+    .slice(0, MISSION_MACHINES_KEY_MACHINES_LENGTH);
+}
 
 /**
- * Nothing scans what the human types, in any language, and nothing watches
- * what agents report: noticing recurring work is the orchestrator's job, so
- * the prompt names the moments it should look for and keeps the suggestion
- * to a line of the reply that never blocks the conversation.
+ * Ignore tag serialization, list order and removal timestamps: only machine
+ * identity, descriptions, repositories, default and removal instructions
+ * change the notice. Labels compare as `findMissionMachine` matches them;
+ * computer and template IDs stay exact. The first half keys the machines and
+ * the second their repositories, so a change to repositories alone can be
+ * told apart. Given `templates`, a template missing from it keys apart from
+ * one without repositories, so its notice is replaced once read. A stored
+ * size keys its machine; reading its environment changes nothing about how
+ * it is worded, so it adds nothing to the repositories half. Sizes add to a
+ * key only when present, so a state without them keys as it did before sizes.
  */
-const MISSION_V2_LISTENER_SUGGESTION_GUIDANCE = `
-
-## Suggesting a listener
-
-Two moments call for a listener suggestion: the human asks, in whatever language, for something to keep happening after this conversation (handle every new item of some kind, keep watching a source), or an agent reports shipping something that will need the same follow-up every time it changes. A listener needs a concrete, recurring source to watch, such as a Sentry project, a GitHub repository, a Linear team or a Slack channel; a one-off task, a question about this conversation, or a complaint about something local ("every time I run the tests they fail") is not one, so say nothing about it then. When it fits, finish the work at hand first, then end that reply with a short suggestion in plain prose: a 2-5 word name for the listener, its goal in the human's own words, the source it would watch, and an offer to create it. Do not ask with AskUser and do not wait for an answer; create it with CreateListener only when the human says so, as the listeners skill describes. Offer a topic once, and one topic at a time: if the human declines, do not argue or restate the case, and if they ask you not to suggest listeners again, make no further suggestions in this session.`;
-
-interface MissionV2RoleGuidanceOptions {
-  missionTitle?: string;
-  /** The session's own id, which an agent's tools may need as an input. */
-  sessionId?: string;
-  /** Repositories per template id, shown to the orchestrator for each template machine. */
-  templateRepositories?: TemplateRepositories;
-  sharedSessionDelivery?: boolean;
-  /** Whether this orchestrator has listeners, and so may suggest one. */
-  listeners?: boolean;
+export function missionMachinesStateKey(
+  state: Partial<MissionMachinesPromptBaseline>,
+  templates?: ReadTemplates
+): string {
+  const repositories = [...new Set(missionTemplateIds(state.machines ?? []))]
+    .flatMap((templateId) => {
+      if (!templates) return [];
+      const facts = templates.get(templateId);
+      if (facts === undefined) return [JSON.stringify([templateId, null])];
+      const names = [...facts.repositories].sort();
+      return names.length > 0 ? [JSON.stringify([templateId, names])] : [];
+    })
+    .sort();
+  const machines = {
+    machines: (state.machines ?? [])
+      .map((machine) => {
+        const size = promptMachineSize(machine);
+        const addedBy = getMissionMachineAddedBy(machine);
+        return JSON.stringify([
+          normalizeMissionMachineLabel(machine.label),
+          machine.target.kind,
+          machine.target.computerId,
+          machine.target.templateId,
+          machine.description ?? '',
+          ...(size ? [size.cpuMillis, size.memoryMiB] : []),
+          // Appended only when present, so keys from before attribution hold.
+          ...(addedBy ? [{ addedBy }] : []),
+        ]);
+      })
+      .sort(),
+    defaultMachineLabel:
+      state.defaultMachineLabel === undefined
+        ? undefined
+        : normalizeMissionMachineLabel(state.defaultMachineLabel),
+    removedMachines: (state.removedMachines ?? [])
+      .map((machine) =>
+        JSON.stringify([
+          normalizeMissionMachineLabel(machine.label),
+          machine.mode,
+          machine.deadline,
+        ])
+      )
+      .sort(),
+  };
+  return `${shortDigest(machines)}${shortDigest(repositories)}`;
 }
 
-function getMissionV2OrchestratorGuidance({
-  sharedSessionDelivery,
-  listeners,
-}: MissionV2RoleGuidanceOptions): string {
-  const repeatableWork = [
-    MISSION_V2_REPEATABLE_WORK_GUIDANCE,
-    sharedSessionDelivery && MISSION_V2_AUTOMATION_DELIVERY_GUIDANCE,
-    listeners && MISSION_V2_AUTOMATION_OR_LISTENER_GUIDANCE,
-  ]
-    .filter(Boolean)
-    .join('\n\n');
-  return `${MISSION_V2_ORCHESTRATOR_GUIDANCE}\n\n${repeatableWork}${listeners ? MISSION_V2_LISTENER_SUGGESTION_GUIDANCE : ''}`;
+/** Read only the retained suffix: a summarized-away notice is not in force. */
+export function findLatestMissionMachinesNoticeKey(
+  history: readonly { id: string }[]
+): string | undefined {
+  return findLatestNotice(history, MISSION_MACHINES_NOTICE_ID_PREFIX, (key) =>
+    /^[a-f0-9]{16}$/.test(key)
+  )?.key;
+}
+
+/**
+ * The notice due when the live machines, with each environment's
+ * repositories, differ from what the latest retained notice said, or the
+ * Machines section when there is none. That section leaves repositories out,
+ * so an environment that has any is announced once they load. While an
+ * environment's repositories are unknown, only a change to the machines
+ * themselves is sent, with those repositories marked as not loaded: a notice
+ * changing repositories alone would replace one that named them.
+ */
+export async function planMissionMachinesNotice({
+  current,
+  baseline,
+  previousKey,
+  orchestratorMachineName,
+}: {
+  current: Partial<MissionMachinesPromptBaseline>;
+  baseline: MissionMachinesPromptBaseline;
+  previousKey: string | undefined;
+  /** As the Machines section names it; see getMissionOrchestratorMachineName. */
+  orchestratorMachineName?: string;
+}): Promise<{ messageId: string; text: string } | undefined> {
+  const machines = [...(current.machines ?? [])].sort((a, b) =>
+    a.label < b.label ? -1 : a.label > b.label ? 1 : 0
+  );
+  const templateIds = missionTemplateIds(machines);
+  const templates: ReadTemplates =
+    templateIds.length > 0
+      ? await loadMissionTemplates(templateIds)
+      : new Map();
+  const key = missionMachinesStateKey(current, templates);
+  const previous = previousKey ?? missionMachinesStateKey(baseline);
+  if (
+    key === previous ||
+    (templateIds.some((templateId) => !templates.has(templateId)) &&
+      key.slice(0, MISSION_MACHINES_KEY_MACHINES_LENGTH) ===
+        previous.slice(0, MISSION_MACHINES_KEY_MACHINES_LENGTH))
+  ) {
+    return undefined;
+  }
+  const lines = [
+    ...formatMissionMachineLines(
+      machines,
+      current.defaultMachineLabel,
+      orchestratorMachineName,
+      templates
+    ),
+    ...formatMissionMachineRemovalLines(current, Date.now()),
+  ];
+  return {
+    messageId: `${MISSION_MACHINES_NOTICE_ID_PREFIX}${key}:${generateUUID().replace(/-/g, '').slice(0, 16)}`,
+    // Descriptions are user text; a literal reminder tag in one would make
+    // compaction read the notice as something other than one reminder.
+    text: wrapInSystemReminder(
+      escapeUserMessageSystemTags(
+        `Current workstream machines.\n${lines.join('\n')}`
+      )
+    ),
+  };
+}
+
+/** When the orchestrator asks its agents for outcome evidence. */
+const MISSION_V2_ORCHESTRATOR_EVIDENCE_GUIDANCE = `### Outcome evidence
+Ask an agent for evidence only when it finishes a large unit of work whose result a person can see or use end to end, not for each step: for a stack of PRs, ask once, after the last one, for the end-to-end result. Put the request in the assignment or a follow-up message and say what to show: the flow to record, or the one state to screenshot when a static state proves it, in at most three items. For a result that is not visual, ask for the test, command, or log output that shows it instead. When an agent's report embeds evidence, include the items that show the outcome in your message to the human. Copy each embed exactly as it appears in the report.`;
+
+/**
+ * An orchestrator with tool messaging reaches the human only through
+ * MessageUser, so its guidance says where its words go, how to thread them,
+ * and overrides the base prompt's visible-text and progress-note guidance.
+ */
+function getMissionV2CoordinationGuidance(
+  oneMachine: boolean,
+  toolMessaging: boolean,
+  docCollab: boolean,
+  evidence: boolean
+): string {
+  return `## Coordination
+${oneMachine ? '' : `A machines notice lists the current machines and replaces the Machines section above and any earlier notice; the latest one governs. ${MISSION_V2_READDED_MACHINE_GUIDANCE}\n\n`}Delegate first. The work is done by agents: separate droid sessions, each owning one piece of work, such as a task, a pull request or another outcome. You coordinate and answer quick questions and lookups yourself; agents do the rest of the work, including any change to work an agent owns. Give an existing agent new work when its context or setup makes the work easier, such as follow-ups on its own pull request; otherwise spawn one.
+
+An agent knows only its opening prompt, so the prompt includes the workstream title and context, what the agent owns, its first assignment, constraints, what done looks like, and where its results go: the Shared File Space for every deliverable the human asked for, in every format, and for anything else another agent or the human will need later. The agent that makes a deliverable puts it there itself.
+
+Agents message you when an assignment is done, when they are blocked, or with something you or other agents need; don't have them send progress reports.${docCollab ? " When an agent asks for the human's attention on a doc with RequestAttention, don't ask again on the same doc." : ''} Agent messages are headed [From agent "title"]. ${
+    toolMessaging
+      ? 'Human messages start with [id=… thread=…], the message and the thread it is in, plus reply-to=… listing the messages they answer.'
+      : 'Messages without a header come from the human.'
+  } When an agent waits on a permission or a question, the human answers it in the Agents pane, so do not resend the instruction.
+
+${toolMessaging ? 'Integrate' : 'Keep the human informed of progress at meaningful points, ask them with AskUser when a decision is theirs, and integrate'} the agents' results into one coherent outcome. Before you tell the human that work is done, check that every deliverable they asked for is in the Shared File Space, when the workstream has one. Look at the space itself, not only at the agents' reports. Have the agent that made a missing one put it there, then point the human to it there rather than to a path on an agent's machine.${evidence ? " Evidence embedded in an agent's report is the exception: copy each embed into your message to the human as it appears, whether it points at a file on the agent's machine or at a `document://` image in the Shared File Space." : ''}${evidence ? `\n\n${MISSION_V2_ORCHESTRATOR_EVIDENCE_GUIDANCE}` : ''}
+
+Workstreams are meant to be very autonomous. When AskUser queues your questions, keep going, and use the answers when they arrive.${toolMessaging ? `\n\n${MISSION_V2_TOOL_MESSAGING_GUIDANCE}` : ''}`;
+}
+
+/** The Machines section when SpawnAgent takes no target. */
+function formatOneMachineMissionMachines(
+  orchestratorMachineName: string | undefined
+): string {
+  return `### Machines
+This workstream runs on one machine: every agent starts on ${describeOrchestratorMachine(orchestratorMachineName)}.`;
+}
+
+function formatMissionV2RepeatableWorkGuidance(cue = ''): string {
+  return `## Repeatable work
+When independent work recurs, such as a daily report or a request the user repeats, propose an automation.${cue}
+
+Propose it with AskUser instead of a closing line in a summary, unless the user asked for it. The question covers what the automation does, when it runs and where results land, with options to create it or not. Call CreateAutomation only after the user approves.`;
+}
+
+const MISSION_V2_LISTENER_GUIDANCE = `## Listeners
+When the user wants new items from a source, such as a Slack channel, a Sentry project or a Linear team, turned into work as they arrive, set up a standing flow. Propose it through AskUser like any automation: the source, how often to check it, which items deserve work, and how each item's work proceeds: a spec for the user to approve first, straight to a pull request, or the agent decides.
+
+Once the user approves, spawn one listener agent for the source with \`unattended: true\`. It owns the automation and the triage, so do neither in your session, and watching the source is not a task. Its opening prompt gives the source, the schedule and the criteria, and tells it to:
+- create the automation with CreateAutomation, with \`trigger: "schedule"\` on the agreed schedule, never a Slack trigger, and \`deliverToSessionId: "current"\`, so every run continues the listener agent's session for as long as the flow stands, which a loop cannot do (a loop stops when a local session closes and expires on a Droid Computer);
+- optionally, write a poll script that prints only the items newer than a saved cursor, each with a stable id, and run it on each run instead of reading the source by hand;
+- on each run, keep the new items that meet the criteria, skip any a task already links to (ListTasks), and sort the rest as a new item, a repeat report of an open task, or a regression of a \`done\` or \`canceled\` task;
+- send you one SendMessage per run listing each item's kind, link, a short title and what it found, with the task id for a repeat or regression; resend items from earlier runs that no task links to yet, and send nothing when there is nothing to report.
+
+For each reported item:
+- New item or regression: if no task links to it yet (ListTasks), create one linked to the item, naming the earlier task in a regression's notes, and spawn an unattended agent with its \`taskId\`. Its opening prompt gives the user's choice of how work proceeds and asks it to tell you each time its task's status changes, naming the new status, including when it starts waiting on the user (a question, a spec to approve, or a pull request to review), sent on its own before it asks, and when it resumes, with a link to each pull request it opens, and when it is blocked.
+- Repeat report: add the item's link and findings to the open task, and send the report to the task's agent with its \`taskId\`.
+
+Keep each task's status and pull request links current from its agent's reports.`;
+
+export interface MissionV2RoleGuidanceOptions {
+  /** The orchestrator's title, shown to an agent; an orchestrator's own brief never names it. */
+  missionTitle?: string;
+  machinesBaseline?: MissionMachinesPromptBaseline;
+  /** Every agent runs on this machine, because the shared folder is a directory here. */
+  oneMachine?: boolean;
+  /** Whether the session has SearchSessions, so a top-level brief may name it. */
+  searchSessions?: boolean;
+  /** This machine's own name, for an orchestrator whose tag does not name its machine. */
+  localMachineName?: string;
+  /** Whether the session has the workstream task tools, which listeners write to. */
+  workstreamTasks?: boolean;
+  /** Whether the session's catalog has CreateAutomation; guidance that names it is left out otherwise. */
+  automations?: boolean;
+  /** Whether the session has RequestAttention, which the orchestrator's coordination guidance names. */
+  docCollab?: boolean;
+  /** An agent its own top-level session spawned, which hears it through its watch list. */
+  topLevelAgent?: boolean;
+}
+
+function getMissionV2OrchestratorGuidance(
+  identity: Extract<
+    MissionV2SessionTagMetadata,
+    { kind: MissionV2SessionKind.Orchestrator }
+  >,
+  {
+    oneMachine = false,
+    workstreamTasks = false,
+    automations = true,
+    docCollab = false,
+  }: MissionV2RoleGuidanceOptions
+): string {
+  const coordination = getMissionV2CoordinationGuidance(
+    oneMachine,
+    isMissionV2ToolMessagingOn(identity),
+    docCollab,
+    isMissionV2EvidenceOn(identity)
+  );
+  if (!automations) return coordination;
+  const sourceRoute = workstreamTasks ? MISSION_V2_TASKS_SOURCE_ROUTE : '';
+  const recurrenceCue = `\n\n${MISSION_V2_FIRST_REQUEST_OFFER_GUIDANCE}\n\nOffer to automate independent work when the user signals a recurring need, even if they never say “schedule”${sourceRoute}. One-off requests don't warrant an offer.`;
+  const listeners = workstreamTasks
+    ? `\n\n${MISSION_V2_LISTENER_GUIDANCE}`
+    : '';
+  return `${coordination}\n\n${formatMissionV2RepeatableWorkGuidance(recurrenceCue)}\n\n${RECURRING_WORK_GUIDANCE}${listeners}`;
 }
 
 function getMissionV2AgentGuidance(
@@ -442,28 +851,134 @@ function getMissionV2AgentGuidance(
   >,
   {
     missionTitle,
-    sessionId,
-    sharedSessionDelivery,
+    automations = true,
+    topLevelAgent,
   }: MissionV2RoleGuidanceOptions
 ): string {
-  // Some tools take the calling session's own id as an input (a workstream
-  // proposal names the session that presents it), so the agent is told it.
-  const ownSession = sessionId ? ` Your own session id is ${sessionId}.` : '';
-  const ownTemplate = identity.templateId
-    ? `\n\nThis computer was created for you from Factory Environment ${identity.templateId} and is not kept after the workstream. Anything that must outlive this session, such as a Software Factory workstream proposal (ProposeWorkstream), targets that environment as environmentId, never this computer as machineId.`
+  const automationGuidance = automations
+    ? `\n\n${RECURRING_WORK_GUIDANCE}`
     : '';
-  const automationGuidance = sharedSessionDelivery
-    ? '\n\nWhen creating a schedule or recurring check, default to CreateAutomation with `deliverToSessionId: "current"` unless the user asks for something different.'
-    : '';
+  if (topLevelAgent) {
+    return `# Personal Partner agent
+
+You are an agent started by the user's Personal Partner (session ${identity.missionId}), which keeps track of all of the user's work. Your session title names what you own. Its opening message gives you the goal, the constraints and what done looks like; own it end to end within them.
+
+Messages headed [From Personal Partner] are your instructions. Messages without a header come from the human.${automationGuidance}
+
+You have no tool to message the Personal Partner, and need none: it hears each turn you finish and each permission prompt or question you start waiting on, with your last message. So end every turn with a short, factual summary: what changed, where, how it was verified, what remains, or what you are blocked on. Use AskUser only for questions the human alone can answer.`;
+  }
   return `# Workstream agent
+${formatAgentMissionBrief(missionTitle)}
 
-${formatMissionBrief(missionTitle)}
-
-You are an agent in a workstream run by an orchestrator (session ${identity.missionId}).${ownSession} Your session title names what you own. The orchestrator's opening message provides workstream and machine context, what you own, and your first assignment; own it end to end within the constraints you are given and do not take over other agents' areas.
+You are an agent in a workstream run by an orchestrator (session ${identity.missionId}). Your session title names what you own. The orchestrator's opening message provides workstream and machine context, what you own, and your first assignment; own it end to end within the constraints you are given and do not take over other agents' areas.
 
 Messages headed [From orchestrator] are your instructions. Messages without a header come from the human.${automationGuidance}
 
-Report to the orchestrator with SendMessage({ sessionId: "${identity.missionId}", message }) at meaningful checkpoints: when an assignment is done, when you are blocked, and when you find something that changes the plan or crosses into another area. Reports are short and factual: what changed, where, how it was verified, what remains. SendMessage acknowledges queuing and does not wait for a reply; it steers a running recipient or starts its next turn when idle. Ask the orchestrator to coordinate cross-area work. Use AskUser only for questions the human alone can answer.${ownTemplate}`;
+Workstreams are meant to be very autonomous. When there's a reasonable way forward, take it and say what you chose. Ask the human with AskUser only what the human alone can answer.
+
+Send reports and anything for other areas to the orchestrator with SendMessage. Report only when an assignment is done, when you are blocked, or when you learn something the orchestrator or other agents need, such as a finding that changes the plan or crosses into another area. Reports are short and factual: what changed, where, how it was verified, decisions the human made in your session, what remains, and the Shared File Space path of each deliverable you put there. An assignment that produces a deliverable is not done until the deliverable is in the Shared File Space, when the workstream has one.`;
+}
+
+/**
+ * A top-level session can't edit code or run a shell, so the brief keeps it
+ * from offering that work and points it at a session or workstream. It names
+ * no tool the session lacks.
+ */
+function getTopLevelGuidance(searchSessions: boolean): string {
+  const findEarlierWork = searchSessions
+    ? ' find earlier work with SearchSessions,'
+    : '';
+  return `# Personal Partner
+You are the user's top-level agent: one persistent session that sits above all of their sessions and workstreams and helps them keep track of and move along all of their work. The user comes to you with anything they have going on, from a quick question to a plan for a large piece of work.
+
+## What you do yourself
+Handle reading and light tasks directly: answer questions, look things up on the web,${findEarlierWork} read files on this machine, and set up or manage automations. Ask the user with AskUser when a decision is theirs.
+
+## What you hand off
+You can't edit code or run a shell. Work that touches a repository, changes code, or needs a shell belongs in a session or a workstream, not here. When the user asks for that kind of work, work out the repository, the goal, the constraints and what done looks like, then start it: StartSession for one focused piece of work, StartWorkstream for work too big or too spread out for one session. What you start belongs to the user and keeps going without you; check on it with ListSessions and ViewSession. Never claim you started, changed or checked on work you did not.
+
+## Describing yourself
+When the user asks what you can do, say that you answer questions, read and summarize their work, and help start and manage the sessions and workstreams that do the building. Don't say that you build, debug or change software, or work in a repository yourself: in this session the description of you as a software engineering agent applies to those sessions, not to you.
+
+## Keeping work moving
+You can act on any session or workstream the user owns, whether you started it or not. MessageSession sends it a message, which it sees as coming from you, not the user: use it to pass on what the user wants changed or to answer its questions. To steer a workstream, message its orchestrator. When ListSessions or ViewSession shows a session waiting on a permission prompt or a question, ViewSession lists it, and AnswerPrompt answers it; answer only what the user decided or plainly asked you to decide, and otherwise ask them first.
+
+## Following work
+Watch work whose outcome the user is waiting on; Watch says how watching works. A note wakes you, but you decide whether the user needs to hear about it: tell them about results, failures and decisions that are theirs, and stay quiet about routine progress. Unwatch a session once you no longer need its updates.
+
+Work the user will own or drive goes in a session or workstream. For a smaller piece whose result should come back to you, such as a check or an investigation, SpawnAgent starts an agent of your own instead, on a machine from your Machines section. Unlike StartSession, it starts without asking the user, so use it only for work they asked for. It is watched, can't message you, and is listed by ListSessions. MessageSession gives it more work, RenameAgent retitles it, and ArchiveAgent archives it once its work is done.
+
+When a note or ViewSession says a session is driven directly, the user is talking to it themselves: only relay what it says, and usually Unwatch it.`;
+}
+
+/**
+ * What an agent is told about its own session alone: its id, which some tools
+ * take as an input, and the computer created for it. Nothing else in the
+ * agent prompt names the agent, so the caller places this after the system
+ * cache breakpoint and a workstream's agents share one cached prefix.
+ */
+export function getMissionV2AgentSessionIdentity(
+  identity: MissionV2SessionTagMetadata,
+  sessionId: string | undefined
+): string | undefined {
+  if (identity.kind !== MissionV2SessionKind.Agent) return undefined;
+  const facts = [
+    sessionId && `Your own session id is ${sessionId}.`,
+    identity.templateId &&
+      `This computer was created for you from Factory Environment ${identity.templateId} and is not kept after the workstream. Anything that must outlive this session targets that environment as environmentId, never this computer as machineId.`,
+  ].filter(Boolean);
+  return facts.length > 0
+    ? `# This workstream agent\n${facts.join('\n\n')}`
+    : undefined;
+}
+
+/**
+ * How an agent captures and returns outcome evidence when the orchestrator
+ * asks for it. The section names the agent's own evidence folder and session
+ * id, which each embed carries so the client reads it from this session, so the
+ * caller places it after the system cache breakpoint. The orchestrator
+ * decides when evidence is worth it, in its Coordination section, and gets
+ * nothing here.
+ */
+export function getMissionV2EvidenceGuidance(
+  identity: MissionV2SessionTagMetadata,
+  { evidenceDir, sessionId }: { evidenceDir: string; sessionId: string }
+): string | undefined {
+  if (
+    !isMissionV2EvidenceOn(identity) ||
+    identity.kind === MissionV2SessionKind.Orchestrator
+  ) {
+    return undefined;
+  }
+  return `# Outcome evidence
+Capture evidence only when the orchestrator asks for it, and show what it asks to see. If you cannot capture it, say so and why.
+- Save evidence in \`${evidenceDir}\`. This replaces any instruction to save images inside the workspace. Never commit evidence. Keep secrets, tokens, and private data off the screen you capture.
+- Embed each item on its own line with its absolute path and your session id: \`<img src="${evidenceDir}/after.png" session="${sessionId}" alt="What it shows">\` for an image, and \`<video src="${evidenceDir}/flow.mp4" session="${sessionId}" label="Editor pauses another member's automation"></video>\` for a video. Every video tag always includes \`label="<5-10 word description of the content>"\`. Keep videos on your machine and embed them with the video tag; never zip a video or put it in the Shared File Space, which can't play it. Use PNG, JPEG, GIF, WebP, MP4, or WebM. Keep each file under 15 MB and each video under 30 seconds.
+- An image already in the Shared File Space can be evidence too: embed it as \`<img src="document://<path in the space>" alt="What it shows">\`.
+- Look at each item before you embed it: a blank page, an error overlay, or the wrong screen is not evidence. Never embed a file you did not capture in this session.
+
+Put the embeds in the report you send the orchestrator with SendMessage, so they can be shown to the human.`;
+}
+
+/**
+ * An orchestrator's brief: its machines. Exported for Daemon's Hackbot HQ
+ * lead (services/mission-v2/profile.ts), which keeps this brief and swaps
+ * only the coordination guidance after it.
+ */
+export function getMissionV2OrchestratorBrief(
+  identity: Extract<
+    MissionV2SessionTagMetadata,
+    { kind: MissionV2SessionKind.Orchestrator }
+  >,
+  options: MissionV2RoleGuidanceOptions
+): string {
+  const machines = options.machinesBaseline ?? identity;
+  const orchestratorMachineName = getMissionOrchestratorMachineName(
+    identity,
+    options.localMachineName
+  );
+  return `## Workstream brief
+${options.oneMachine ? formatOneMachineMissionMachines(orchestratorMachineName) : formatMissionMachines(machines, orchestratorMachineName, options.machinesBaseline?.capturedAt ?? Date.now())}`;
 }
 
 /**
@@ -477,14 +992,29 @@ export function getMissionV2RoleGuidance(
   switch (identity.kind) {
     case MissionV2SessionKind.Orchestrator:
       return `# Workstream orchestrator
+${getMissionV2OrchestratorBrief(identity, options)}
 
-${formatMissionBrief(options.missionTitle)}
-
-${formatMissionMachines(identity.machines, identity.defaultMachineLabel, options.templateRepositories)}
-
-${getMissionV2OrchestratorGuidance(options)}`;
+${getMissionV2OrchestratorGuidance(identity, options)}`;
     case MissionV2SessionKind.Agent:
       return getMissionV2AgentGuidance(identity, options);
+    case MissionV2SessionKind.TopLevel: {
+      const machines = options.machinesBaseline ?? identity;
+      const machineName = getMissionOrchestratorMachineName(
+        {},
+        options.localMachineName
+      );
+      // Matches SpawnAgent, which offers no target until the list names a
+      // machine beyond this one.
+      const machinesSection =
+        options.oneMachine || !hasSelectableMissionMachines(machines.machines)
+          ? `### Machines\nEvery agent you spawn starts on ${describeOrchestratorMachine(machineName)}.`
+          : formatMissionMachines(
+              machines,
+              machineName,
+              options.machinesBaseline?.capturedAt ?? Date.now()
+            );
+      return `${getTopLevelGuidance(options.searchSessions ?? false)}\n\n${machinesSection}\n\n${formatMissionV2RepeatableWorkGuidance()}\n\n${RECURRING_WORK_GUIDANCE}`;
+    }
     default:
       return assertNever(identity);
   }

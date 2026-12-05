@@ -3,7 +3,10 @@ import { randomUUID } from 'node:crypto';
 import { context as otelContext } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 
-import { EnvironmentVariable } from '@factory/environment';
+import {
+  daemonTerminalMarker,
+  EnvironmentVariable,
+} from '@factory/environment';
 import { Metric } from '@factory/logging/metrics/enums';
 
 import type { StartupProcessContext } from '@/utils/types';
@@ -70,12 +73,17 @@ export function setResolvedSubcommand(name: string): void {
   resolvedSubcommand = name;
 }
 
+export function resetResolvedSubcommandForTests(): void {
+  resolvedSubcommand = undefined;
+}
+
 let launchArgv: readonly string[] = process.argv;
 
 /**
  * Records the command line this process launches its replacements with:
- * `process.argv` with every path typed against the launch directory made
- * absolute once dispatch has entered `--cwd`. The sealed sandbox child and
+ * the one dispatch parsed (`help <command>` as `<command> --help`), with
+ * every path typed against the launch directory made absolute once dispatch
+ * has entered `--cwd`. The sealed sandbox child and
  * an update restart are both spawned from the entered directory, where the
  * typed values would resolve a second time.
  */
@@ -138,6 +146,9 @@ export function classifyStartupProcess(
     callingSessionIdPresent,
     isInteractiveTty,
     isDroidWorkerProcess,
+    isDaemonTerminal:
+      env[EnvironmentVariable.FACTORY_DAEMON_TERMINAL] ===
+      daemonTerminalMarker(env),
   };
 }
 

@@ -1,4 +1,3 @@
-import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
 
@@ -51,12 +50,14 @@ import {
 import { releaseTripleOf } from '@factory/utils/daemon';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { parseFrontmatter } from '@factory/utils/frontmatter';
-import {
-  getLatestSessionAssistantText,
-  isSessionCloudSyncExcluded,
-} from '@factory/utils/session';
+import { getLatestSessionAssistantText } from '@factory/utils/session';
 
+import { ActiveListenerLifecycleEventType } from '../droid/enums';
+import { resolveCloudSessionSyncIneligibility } from '../server/handlers/cloud-session-sync';
+import { readSessionMessagesPage } from '../server/handlers/session-messages-page';
+import { resolveRequestAuth } from '../services/ApiClient';
 import {
+  describeRunRecordFailure,
   noteRunRecords,
   readAutomationState,
   recordRunOutcome,
@@ -74,6 +75,7 @@ import {
   isDarkWakeCapabilitySet,
   readHostPowerCapabilities,
 } from './host-power-state';
+import { sha256Hex } from './memory-files';
 import {
   claimRunSessionMarker,
   clearRunSessionMarker,
@@ -101,12 +103,9 @@ import {
   syncAutomationsToBackend,
   uploadVisualToBackend,
 } from './sync';
-import { collectAutomationSyncContent } from './sync-content';
-import { ActiveListenerLifecycleEventType } from '../droid/enums';
-import { readSessionMessagesPage } from '../server/handlers/session-messages-page';
-import { resolveRequestAuth } from '../services/ApiClient';
-import { isCloudSessionSyncEnabled } from '../utils/settings';
+import { collectAutomationSyncContent, resolveSyncModes } from './sync-content';
 
+import type { DroidRegistry } from '../droid/droid-registry';
 import type { PendingRunReport } from './schemas';
 import type {
   ActiveAutomationRun,
@@ -117,7 +116,6 @@ import type {
   PendingSetupState,
   TrackedSessionInfo,
 } from './types';
-import type { DroidRegistry } from '../droid/droid-registry';
 import type { RecordRunDeliveryRequest } from '@factory/common/api/v0/automations';
 import type {
   AutomationDescriptor,
@@ -1034,7 +1032,7 @@ export class AutomationSyncService {
    * {@link probeForDarkWake}) counts the same as a detected resume, so a
    * chain of dark wakes separated by sleeps too short for the gap probe keeps
    * the window open. Consulted before anything that would start work on this
-   * machine (the due-run poller, the Software Factory worker pool) and before
+   * machine (the due-run poller) and before
    * the run-duration cap closes a session.
    */
   getResumeSettleRemainingMs(): number {
@@ -1184,6 +1182,9 @@ export class AutomationSyncService {
         ...(info.outcome.chainSource
           ? { chainSource: info.outcome.chainSource }
           : {}),
+        ...(info.outcome.reservationId !== undefined
+          ? { reservationId: info.outcome.reservationId }
+          : {}),
         startedAt: tracked.startedAt,
       });
     }
@@ -1207,7 +1208,7 @@ export class AutomationSyncService {
     } catch (error) {
       logWarn('[Automation] Failed to seed dispatch-time run state', {
         automationId: info.automationId,
-        cause: error,
+        ...describeRunRecordFailure(error),
       });
     }
   }
@@ -1409,7 +1410,7 @@ export class AutomationSyncService {
             fileName,
             canonicalKey,
             fingerprint: {
-              sha256: crypto.createHash('sha256').update(buffer).digest('hex'),
+              sha256: sha256Hex(buffer),
               size: buffer.byteLength,
             },
           };
@@ -1725,6 +1726,9 @@ export class AutomationSyncService {
           executionLocation: marker.executionLocation,
           triggerSource: marker.triggerSource,
           ...(marker.chainSource ? { chainSource: marker.chainSource } : {}),
+          ...(marker.reservationId !== undefined
+            ? { reservationId: marker.reservationId }
+            : {}),
         },
       };
       logInfo('[Automation] Reporting run interrupted by restart', {
@@ -2089,10 +2093,7 @@ export class AutomationSyncService {
       return;
     }
 
-    const fingerprint = `${crypto
-      .createHash('sha256')
-      .update(content)
-      .digest('hex')}:${Buffer.byteLength(content, 'utf-8')}`;
+    const fingerprint = `${sha256Hex(content)}:${Buffer.byteLength(content, 'utf-8')}`;
     if (this.lastPublishedHtmlFingerprint.get(sessionId) === fingerprint) {
       return;
     }
@@ -2244,7 +2245,12 @@ export class AutomationSyncService {
         // record to settle.
         if (info.automationUuid && !this.runtimeAuthConfig.airgapEnabled) {
           const { automationUuid, outcome } = info;
-          const { executionLocation, triggerSource, chainSource } = outcome;
+          const {
+            executionLocation,
+            triggerSource,
+            chainSource,
+            reservationId,
+          } = outcome;
           const sendVerdict = (read: RunTranscriptRead | undefined) =>
             recordRunVerdictToBackend(
               automationUuid,
@@ -2252,6 +2258,7 @@ export class AutomationSyncService {
                 sessionId,
                 hadAssistantResponse: true,
                 ...(chainSource ? { chainSource } : {}),
+                ...(reservationId !== undefined ? { reservationId } : {}),
                 ...runOutputFields(read),
               },
               this.apiBaseUrl,
@@ -2387,7 +2394,7 @@ export class AutomationSyncService {
     } catch (error) {
       logWarn('[Automation] Failed to persist lastRunStatus', {
         automationId: info.automationId,
-        cause: error,
+        ...describeRunRecordFailure(error),
       });
     }
   }
@@ -2534,7 +2541,7 @@ export class AutomationSyncService {
     } catch (error) {
       logWarn('[Automation] Failed to record shared-session run', {
         runId: report.runId,
-        cause: error,
+        ...describeRunRecordFailure(error),
       });
     }
     AutomationSyncService.persistSharedSessionRunState(automationPath, report);
@@ -2588,7 +2595,7 @@ export class AutomationSyncService {
     } catch (error) {
       logWarn('[Automation] Failed to persist shared-session run state', {
         runId: report.runId,
-        cause: error,
+        ...describeRunRecordFailure(error),
       });
     }
   }
@@ -2620,9 +2627,10 @@ export class AutomationSyncService {
         );
       }
     } catch (error) {
-      logWarn('[Automation] Failed to update pending run reports', {
-        cause: error,
-      });
+      logWarn(
+        '[Automation] Failed to update pending run reports',
+        describeRunRecordFailure(error)
+      );
     }
   }
 
@@ -2979,7 +2987,8 @@ export class AutomationSyncService {
     // stay metrics-only, matching the backend's failureReason validation.
     if (info.automationUuid && isAutomationRunFailureReason(reason)) {
       const { automationUuid } = info;
-      const { executionLocation, triggerSource, chainSource } = info.outcome;
+      const { executionLocation, triggerSource, chainSource, reservationId } =
+        info.outcome;
       const sendReport = (read: RunTranscriptRead | undefined) =>
         recordRunFailureToBackend(
           automationUuid,
@@ -2989,6 +2998,7 @@ export class AutomationSyncService {
             sessionId,
             executionLocation,
             ...(chainSource ? { chainSource } : {}),
+            ...(reservationId !== undefined ? { reservationId } : {}),
             ...(errorMessage
               ? { errorMessage: truncateDetail(errorMessage) }
               : {}),
@@ -3205,33 +3215,28 @@ export class AutomationSyncService {
 
   /**
    * Whether a run's final message may ride a report off this machine: the
-   * two gates the daemon's session cloud sync applies to a session's
-   * contents, a session the sync excludes by tag (`local-only`, a btw fork)
-   * and the cloud session sync setting (the user's, or the organization's
-   * managed one). Before the output rode the report, nothing of a transcript
-   * left a machine under either; a hosted source under the same setting
-   * passes no output either, the backend having no synced transcript to
-   * read, so the runs chained after it see "output not available" both ways.
+   * same rule the daemon's session cloud sync applies to a session's
+   * contents (`resolveCloudSessionSyncIneligibility`). Before the output rode
+   * the report, nothing of a transcript left a machine under either gate; a
+   * hosted source under the same setting passes no output either, the
+   * backend having no synced transcript to read, so the runs chained after
+   * it see "output not available" both ways.
    */
   private async mayRunOutputLeaveMachine(
     sessionPath: string,
     sessionId: string,
     info: TrackedSessionInfo
   ): Promise<boolean> {
-    let reason: 'session_excluded' | 'cloud_sync_disabled' | undefined;
     // The settings file sits beside the transcript (the session index reads
     // it the same way); missing or unreadable settings read as no tags, as
     // the request handler's cloud-sync check treats them.
-    if (
-      isSessionCloudSyncExcluded(
-        readSessionSettings(sessionPath.replace(/\.jsonl$/, '.settings.json'))
-          ?.tags
-      )
-    ) {
-      reason = 'session_excluded';
-    } else if (!(await isCloudSessionSyncEnabled())) {
-      reason = 'cloud_sync_disabled';
-    }
+    const reason = await resolveCloudSessionSyncIneligibility(
+      readSessionSettings(sessionPath.replace(/\.jsonl$/, '.settings.json'))
+        ?.tags,
+      // The output is about to leave the machine: read what the transcript
+      // sync would read, not a remembered answer.
+      { fresh: true }
+    );
     if (reason === undefined) {
       return true;
     }
@@ -3257,7 +3262,7 @@ export class AutomationSyncService {
     } catch (error) {
       logWarn('[Automation] Failed to persist run outcome record', {
         automationId: info.automationId,
-        cause: error,
+        ...describeRunRecordFailure(error),
       });
     }
   }
@@ -3537,6 +3542,13 @@ export class AutomationSyncService {
         organizationPauseEpochs: result.organizationPauseEpochs ?? {},
       });
 
+      await this.applyPlatformResumes({
+        resumedIds: result.resumed ?? [],
+        pausedIds: result.paused,
+        descriptors: validAutomations,
+        organizationPauseEpochs: result.organizationPauseEpochs ?? {},
+      });
+
       // Gated like the bookkeeping below: a failed sync carries an empty
       // list, which would otherwise read as "the prompt was trimmed" and
       // re-arm the warning after every backend blip. Scoped to the ids this
@@ -3765,8 +3777,10 @@ export class AutomationSyncService {
 
   /**
    * Collect skills/memory content for the automations being synced, keyed by
-   * the id each automation is reported under. Best-effort: a collection
-   * failure degrades to a config-only sync rather than blocking it.
+   * the id each automation is reported under; an entry's `skillsUploadMode`
+   * says when its skills were withheld as the cloud's. Best-effort: a
+   * collection failure degrades to a config-only sync rather than blocking
+   * it.
    */
   private async collectSyncContent(
     descriptors: ValidAutomationDescriptor[]
@@ -3774,10 +3788,18 @@ export class AutomationSyncService {
     const content: Record<string, AutomationSyncContent> = {};
     for (const descriptor of descriptors) {
       try {
-        const collected = await collectAutomationSyncContent(descriptor.path);
+        const collected = await collectAutomationSyncContent(
+          descriptor.path,
+          resolveSyncModes(descriptor.path)
+        );
         if (collected) {
+          // The snapshot version fences the manifest convergence, and orders
+          // the state.json copies one run uploads: a daemon-owned upload is
+          // merged, not converged, but the backend keeps the later snapshot
+          // of the run by it.
           const memorySnapshotVersion =
-            collected.memoryFiles !== undefined
+            collected.memoryFiles !== undefined ||
+            collected.daemonOwnedMemoryFiles !== undefined
               ? Math.max(Date.now(), this.lastMemorySnapshotVersion + 1)
               : undefined;
           if (memorySnapshotVersion !== undefined) {
@@ -3978,6 +4000,51 @@ export class AutomationSyncService {
   }
 
   /**
+   * Persist the platform's resumes, the counterpart of applyPlatformPauses:
+   * the server resumed these automations (e.g. their workstream was
+   * unarchived) but their HEARTBEAT.md still says paused, so the poller would
+   * never dispatch them. Only folders whose discovered config is paused are
+   * written, and an id the same answer also pauses stays paused. Best-effort
+   * per folder; the server keeps echoing the id until a sync reports Active.
+   */
+  private async applyPlatformResumes({
+    resumedIds,
+    pausedIds,
+    descriptors,
+    organizationPauseEpochs,
+  }: {
+    resumedIds: string[];
+    pausedIds: string[];
+    descriptors: ValidAutomationDescriptor[];
+    organizationPauseEpochs: Record<string, string>;
+  }): Promise<void> {
+    if (resumedIds.length === 0) {
+      return;
+    }
+    const pausedIdSet = new Set([
+      ...pausedIds,
+      ...Object.keys(organizationPauseEpochs),
+    ]);
+    const resumedIdSet = new Set(resumedIds);
+    for (const descriptor of descriptors) {
+      const automationId = descriptor.config.id ?? descriptor.id;
+      if (
+        !resumedIdSet.has(automationId) ||
+        pausedIdSet.has(automationId) ||
+        descriptor.config.paused !== true
+      ) {
+        continue;
+      }
+      const applied = await setDiscoveredAutomationPaused(descriptor, false);
+      if (applied) {
+        logInfo('[Automation] Applied platform resume from sync', {
+          automationId,
+        });
+      }
+    }
+  }
+
+  /**
    * Warn (queryably, for Axiom) when a directory is about to sync under a
    * different id than this daemon last successfully reported for it. This is
    * the mint-after-loss signal: state.json lost its id (clobbered, corrupted,
@@ -4091,6 +4158,7 @@ export class AutomationSyncService {
           forkedFrom: descriptor.config.forkedFrom,
           workstreamId: descriptor.config.workstreamId,
           creationSource: descriptor.config.creationSource,
+          creationSessionId: descriptor.config.creationSessionId,
           ...(state?.lastRunAt != null && { lastRunAt: state.lastRunAt }),
           ...(state?.lastRunSessionId != null && {
             lastRunSessionId: state.lastRunSessionId,

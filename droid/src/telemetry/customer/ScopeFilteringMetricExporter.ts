@@ -14,7 +14,7 @@
 
 import { ExportResultCode } from '@opentelemetry/core';
 
-import { DelegatingMetricExporter } from '@/telemetry/customer/DelegatingMetricExporter';
+import { DelegatingMetricExporter } from '@factory/logging/node';
 
 import type { ExportResult } from '@opentelemetry/core';
 import type {

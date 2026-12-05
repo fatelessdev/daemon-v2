@@ -7,6 +7,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -20,7 +21,9 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException } from '@factory/logging';
+import { FetchError } from '@factory/logging/errors';
 import { McpSettingsManager } from '@factory/runtime/settings';
+import { connectorRateLimitWaitSeconds } from '@factory/utils/connectors';
 import {
   formatMcpAuthCompletionMessage,
   getMcpAuthPendingFromServerStatus,
@@ -32,7 +35,10 @@ import {
   isCliHostedActionAvailable,
   rejectUnsupportedCliHostedAction,
 } from '@/commands/deploymentAvailability';
-import { getRegistryServers } from '@/commands/mcp/registry/servers';
+import {
+  getRegistryServers,
+  subscribeRegistryServers,
+} from '@/commands/mcp/registry/servers';
 import { AddServerView } from '@/commands/mcp/views/AddServerView';
 import {
   McpLoadState,
@@ -69,7 +75,9 @@ import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import type { McpAuthRequiredInfo } from '@/services/mcp/types';
 import { fetchConnectorList } from '@/tools/executors/client/connectors/client';
 import { persistConnectedConnectorsCount } from '@/tools/executors/client/connectors/connected-count';
+import { makeHyperlink } from '@/utils/hyperlinks';
 import { openBrowser } from '@/utils/openBrowser';
+import { sanitizeInlineText } from '@/utils/sanitizeInlineText';
 
 import type { ConnectorListItem } from '@factory/common/api/connectors';
 
@@ -141,6 +149,12 @@ export function McpNavigator({
     Set<string>
   >(new Set());
   const [registryError, setRegistryError] = useState<string | undefined>();
+  // A registry detail shows the entry the catalog lists now, not the one it
+  // listed when the detail opened.
+  const registryServers = useSyncExternalStore(
+    subscribeRegistryServers,
+    getRegistryServers
+  );
   const [mcpPolicy, setMcpPolicy] = useState<McpPolicy | undefined>();
 
   const [servers, setServers] = useState<ServerWithStatus[]>([]);
@@ -156,6 +170,8 @@ export function McpNavigator({
   const [connectorsUpdating, setConnectorsUpdating] = useState(false);
   const [connectorsLastUpdated, setConnectorsLastUpdated] = useState<Date>();
   const [connectorsUpdateFailed, setConnectorsUpdateFailed] = useState(false);
+  const [connectorsRateLimitedUntil, setConnectorsRateLimitedUntil] =
+    useState<Date>();
   const refreshConnectorsRef = useRef<(() => Promise<void>) | undefined>(
     undefined
   );
@@ -267,19 +283,30 @@ export function McpNavigator({
     let polling = false;
     let pollingGeneration = 0;
     let currentConfig: ConnectorListItem[] | undefined;
+    // While a 429 window is open, polls and manual refreshes wait it out
+    // instead of spending more of the quota that is being waited on.
+    let rateLimitedUntil = 0;
     const scheduleRefresh = (refresh: () => Promise<void>) => {
       clearTimeout(timer);
-      timer = setTimeout(() => {
-        void refresh();
-      }, CONNECTORS_REFRESH_INTERVAL_MS);
+      timer = setTimeout(
+        () => {
+          void refresh();
+        },
+        Math.max(CONNECTORS_REFRESH_INTERVAL_MS, rateLimitedUntil - Date.now())
+      );
     };
     const refreshConnectors = async () => {
       if (requestPending || controller.signal.aborted) return;
       clearTimeout(timer);
+      if (Date.now() < rateLimitedUntil) {
+        if (polling) scheduleRefresh(refreshConnectors);
+        return;
+      }
       requestPending = true;
       const requestGeneration = pollingGeneration;
       setConnectorsUpdating(true);
       setConnectorsUpdateFailed(false);
+      setConnectorsRateLimitedUntil(undefined);
       try {
         const connectorScope = getConnectorBackendScope();
         const list = await fetchConnectorList({ signal: controller.signal });
@@ -300,6 +327,14 @@ export function McpNavigator({
       } catch (error) {
         if (controller.signal.aborted) return;
         setConnectorsUpdateFailed(true);
+        if (error instanceof FetchError && error.response.status === 429) {
+          const waitSeconds = connectorRateLimitWaitSeconds(
+            error.response.headers.get('retry-after')
+          );
+          rateLimitedUntil = Date.now() + waitSeconds * 1000;
+          setConnectorsRateLimitedUntil(new Date(rateLimitedUntil));
+          return;
+        }
         logException(
           error,
           'Failed to load connectors for the /connectors screen'
@@ -500,18 +535,20 @@ export function McpNavigator({
     }
     lastOpenedAuthKeyRef.current = authKey;
 
-    void openBrowser(localAuthPending.authUrl).then((opened) => {
-      if (!opened) {
-        addEphemeralSystemMessage(
-          getI18n().t('commands:login.browserNotOpened'),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
-      }
-    });
-  }, [localAuthPending, addEphemeralSystemMessage]);
+    void getTuiDaemonAdapter()
+      .openMcpAuthorization(sessionId, localAuthPending)
+      .then((opened) => {
+        if (!opened) {
+          addEphemeralSystemMessage(
+            getI18n().t('commands:login.browserNotOpened'),
+            {
+              messageType: MessageType.SystemNotification,
+              visibility: MessageVisibility.UserOnly,
+            }
+          );
+        }
+      });
+  }, [localAuthPending, addEphemeralSystemMessage, sessionId]);
 
   useEffect(() => {
     if (
@@ -899,29 +936,6 @@ export function McpNavigator({
     ) => {
       if (actionInProgress) return;
 
-      // Check MCP policy before adding
-      const serverConfig =
-        type === 'http'
-          ? ({ type: 'http', url: urlOrCommand } as const)
-          : type === 'sse'
-            ? ({ type: 'sse', url: urlOrCommand } as const)
-            : ({ type: 'stdio', command: urlOrCommand } as const);
-      const isAllowed = McpSettingsManager.isServerAllowedByPolicy(
-        serverConfig,
-        mcpPolicy
-      );
-      if (!isAllowed) {
-        addEphemeralSystemMessage(
-          `${name} (not enabled — does not match your organization's allowlist)`,
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
-        onExit();
-        return;
-      }
-
       setActionInProgress(true);
 
       try {
@@ -985,14 +999,7 @@ export function McpNavigator({
         setActionInProgress(false);
       }
     },
-    [
-      actionInProgress,
-      mcpPolicy,
-      sessionId,
-      addEphemeralSystemMessage,
-      loadData,
-      t,
-    ]
+    [actionInProgress, sessionId, addEphemeralSystemMessage, loadData, t]
   );
 
   const handleToggleTool = useCallback(
@@ -1176,10 +1183,20 @@ export function McpNavigator({
   }, [actionInProgress, tools, sessionId, addEphemeralSystemMessage, loadData]);
 
   const handleAddFromRegistry = useCallback(
-    async (registryServer: RegistryServer) => {
-      if (actionInProgress || !registryServer.type) return;
+    async (selected: RegistryServer) => {
+      if (actionInProgress) return;
 
       setRegistryError(undefined);
+
+      // The catalog can drop or change the entry after the detail rendered.
+      const registryServer = getRegistryServers().find(
+        (server) => server.name === selected.name
+      );
+      if (!registryServer) {
+        setRegistryError(t('common:mcpViews.navigator.errorRegistryNotFound'));
+        return;
+      }
+      if (!registryServer.type) return;
 
       const existingServerNames = servers.map((s) =>
         normalizeServerName(s.name).toLowerCase()
@@ -1456,7 +1473,12 @@ export function McpNavigator({
           <Text color={COLORS.text.muted}>
             {t('common:mcpViews.navigator.escToGoBack')}
           </Text>
-          <Text>{activeAuthPending.authUrl}</Text>
+          <Text>
+            {makeHyperlink(
+              sanitizeInlineText(activeAuthPending.authUrl),
+              activeAuthPending.authUrl
+            )}
+          </Text>
         </Box>
       </Box>
     );
@@ -1489,6 +1511,7 @@ export function McpNavigator({
           connectorsUpdating={connectorsUpdating}
           connectorsLastUpdated={connectorsLastUpdated}
           connectorsUpdateFailed={connectorsUpdateFailed}
+          connectorsRateLimitedUntil={connectorsRateLimitedUntil}
           entries={serverListEntries}
           onSelectEntry={handleSelectServerListEntry}
           paneHeight={paneHeight}
@@ -1642,7 +1665,6 @@ export function McpNavigator({
         );
       }
 
-      const registryServers = getRegistryServers();
       const registryServer = registryServers.find(
         (s: RegistryServer) => s.name === serverName
       );

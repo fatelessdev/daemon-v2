@@ -3,9 +3,9 @@ import shellQuote from 'shell-quote';
 import { McpServerConfig } from '@factory/common/settings';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException, logInfo } from '@factory/logging';
-import { normalizeServerName } from '@factory/utils/mcp';
 
 import { AddCommandOptions, McpCommandResult } from '@/commands/mcp/types';
+import { waitForOrgSettings } from '@/commands/mcp/utils';
 import { getI18n } from '@/i18n';
 import { getAgentMcpSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 
@@ -47,14 +47,26 @@ export async function handleAddCommand(
       };
     }
 
+    // The copy of the organization settings an earlier process saved has
+    // neither a server nor a policy the administrator added since.
+    await waitForOrgSettings();
     const settingsManager = getAgentMcpSettingsManager();
-    const normalizedName = normalizeServerName(name);
 
     // Check if server already exists
-    const existingServers = await settingsManager.getMcpServers();
-    if (existingServers[normalizedName]) {
-      const existingServer = existingServers[normalizedName];
-
+    const [existingServers, owner] = await Promise.all([
+      settingsManager.getMcpServers(),
+      settingsManager.getMcpServerOwner(name),
+    ]);
+    // Removing the entry first, as the message below advises, does not free
+    // a name an organization server owns.
+    if (owner?.source === SettingsLevel.Org) {
+      return {
+        success: false,
+        error: t('commands:mcp.add.nameUsedByOrg', { name: owner.name }),
+      };
+    }
+    const existingServer = owner ? existingServers[owner.name] : undefined;
+    if (existingServer) {
       let configDetails = '';
       if (existingServer.type === 'http' || existingServer.type === 'sse') {
         configDetails = t(

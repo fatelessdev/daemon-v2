@@ -1,5 +1,8 @@
-import { AttentionRequestKind } from '@factory/common/api/inbox';
-import { logWarn } from '@factory/logging';
+import {
+  AttentionEventKind,
+  AttentionRequestKind,
+} from '@factory/common/api/inbox';
+import { describeHistogram, logWarn, Metric, Metrics } from '@factory/logging';
 import {
   loadJsonFileWithBackup,
   mutateJsonFileAtomic,
@@ -7,10 +10,14 @@ import {
 import { buildInboxDedupeKey } from '@factory/utils/inbox';
 
 import {
+  ATTENTION_OUTBOX_EVICTION_LOG_INTERVAL_MS,
+  ATTENTION_OUTBOX_EVICTION_LOG_MAX_COUNT,
+  ATTENTION_OUTBOX_EVICTION_LOG_MAX_SESSIONS,
   ATTENTION_OUTBOX_FILE_VERSION,
   ATTENTION_OUTBOX_MAX_EVENTS,
   ATTENTION_OUTBOX_MAX_REVISIONS,
 } from './constants';
+import { AttentionEventDropReason } from './enums';
 import { AttentionOutboxFileSchema } from './schemas';
 
 import type { AttentionOutboxFile } from './schemas';
@@ -40,29 +47,72 @@ function revisionKeyFor(event: AttentionEvent): string {
 
 /**
  * Trims `events` in place to the capacity, evicting the oldest informational
- * events before touching anything actionable. Returns how many were removed.
+ * events before touching anything actionable. Returns what was removed.
  */
 function evictOverCapacity(
   events: AttentionEvent[],
   maxEvents: number
-): number {
+): AttentionEvent[] {
   let overflow = events.length - maxEvents;
   if (overflow <= 0) {
-    return 0;
+    return [];
   }
-  const evicted = overflow;
+  const evicted: AttentionEvent[] = [];
   for (let index = 0; index < events.length && overflow > 0;) {
     if (INFORMATIONAL_REQUEST_KINDS.has(events[index]!.requestKind)) {
-      events.splice(index, 1);
+      evicted.push(...events.splice(index, 1));
       overflow -= 1;
     } else {
       index += 1;
     }
   }
   if (overflow > 0) {
-    events.splice(0, overflow);
+    evicted.push(...events.splice(0, overflow));
   }
   return evicted;
+}
+
+/**
+ * Removes queued requests that `event` makes stale: an earlier
+ * `AttentionRequested` for the same request key at a lower revision. The
+ * backend would discard it as stale on arrival anyway, so a session that
+ * keeps re-raising one request no longer fills the outbox with its history.
+ */
+function dropSupersededRequests(
+  events: AttentionEvent[],
+  event: AttentionEvent,
+  key: string
+): AttentionEvent[] {
+  if (event.kind !== AttentionEventKind.AttentionRequested) {
+    return [];
+  }
+  const superseded: AttentionEvent[] = [];
+  for (let index = 0; index < events.length;) {
+    const queued = events[index]!;
+    if (
+      queued.eventId !== event.eventId &&
+      queued.kind === AttentionEventKind.AttentionRequested &&
+      queued.sourceRevision < event.sourceRevision &&
+      revisionKeyFor(queued) === key
+    ) {
+      superseded.push(...events.splice(index, 1));
+    } else {
+      index += 1;
+    }
+  }
+  return superseded;
+}
+
+/** Evictions not yet reported; one warning stands for a window of them. */
+interface EvictionTally {
+  count: number;
+  byRequestKind: Partial<Record<AttentionRequestKind, number>>;
+  /** The first `ATTENTION_OUTBOX_EVICTION_LOG_MAX_SESSIONS` sessions evicted from. */
+  sessionIds: Set<string>;
+}
+
+function emptyEvictionTally(): EvictionTally {
+  return { count: 0, byRequestKind: {}, sessionIds: new Set() };
 }
 
 /**
@@ -120,6 +170,32 @@ function removeEvents(
 }
 
 /**
+ * The event as it goes to disk: without `actor`. The store is shared with
+ * sibling cores (an in-process TUI core next to the daemon), and one from a
+ * build before the field reads it with a strict schema: a file carrying the
+ * field fails to parse there and is replaced by its backup or an empty
+ * store, losing the queue. Attribution stays in memory and on the wire; a
+ * resolution still queued when this process exits is published by the next
+ * one without it.
+ */
+function persistedEvent(event: AttentionEvent): AttentionEvent {
+  const { actor: _actor, ...persisted } = event;
+  return persisted;
+}
+
+function countDropped(
+  events: readonly AttentionEvent[],
+  reason: AttentionEventDropReason
+): void {
+  for (const event of events) {
+    Metrics.addToCounter(Metric.DAEMON_ATTENTION_EVENT_DROPPED_COUNT, 1, {
+      reason,
+      type: event.requestKind,
+    });
+  }
+}
+
+/**
  * File-backed queue of attention events for one principal partition.
  *
  * Memory is authoritative for this process: every mutation applies to the
@@ -139,6 +215,12 @@ export class AttentionOutbox {
 
   private writeChain: Promise<void> = Promise.resolve();
 
+  private readonly now: () => number;
+
+  private evictions: EvictionTally = emptyEvictionTally();
+
+  private evictionsLoggedAt = Number.NEGATIVE_INFINITY;
+
   constructor(
     private readonly storePath: string,
     options: AttentionOutboxOptions = {}
@@ -146,6 +228,7 @@ export class AttentionOutbox {
     this.backupPath = `${storePath}.bak`;
     this.maxEvents = options.maxEvents ?? ATTENTION_OUTBOX_MAX_EVENTS;
     this.maxRevisions = options.maxRevisions ?? ATTENTION_OUTBOX_MAX_REVISIONS;
+    this.now = options.now ?? Date.now;
     this.state = loadJsonFileWithBackup(
       storePath,
       this.backupPath,
@@ -206,26 +289,65 @@ export class AttentionOutbox {
       event.sourceRevision
     );
     pruneRevisions(this.state.revisions, this.maxRevisions, key);
-    const evictedCount = evictOverCapacity(this.state.events, this.maxEvents);
-    if (evictedCount > 0) {
-      logWarn('[Daemon] Attention evicted events over capacity', {
-        count: evictedCount,
-        totalCount: this.state.events.length,
-      });
-    }
+    countDropped(
+      dropSupersededRequests(this.state.events, event, key),
+      AttentionEventDropReason.Superseded
+    );
+    this.recordEvictions(evictOverCapacity(this.state.events, this.maxEvents));
 
     return this.persist((store) => {
       if (!store.events.some((queued) => queued.eventId === event.eventId)) {
-        store.events.push(event);
+        store.events.push(persistedEvent(event));
       }
       store.revisions[key] = Math.max(
         store.revisions[key] ?? -1,
         event.sourceRevision
       );
       pruneRevisions(store.revisions, this.maxRevisions, key);
+      dropSupersededRequests(store.events, event, key);
       evictOverCapacity(store.events, this.maxEvents);
       return true;
     });
+  }
+
+  /**
+   * Counts evictions as they happen and warns about them at most once per
+   * `ATTENTION_OUTBOX_EVICTION_LOG_INTERVAL_MS` (sooner past
+   * `ATTENTION_OUTBOX_EVICTION_LOG_MAX_COUNT`): an outbox at capacity evicts
+   * on every append, and one line per append is what hid the few sessions
+   * behind hundreds of thousands of evictions a day. The first eviction after
+   * a quiet period is reported at once.
+   */
+  private recordEvictions(evicted: readonly AttentionEvent[]): void {
+    if (evicted.length === 0) {
+      return;
+    }
+    countDropped(evicted, AttentionEventDropReason.Evicted);
+    const tally = this.evictions;
+    for (const event of evicted) {
+      tally.count += 1;
+      tally.byRequestKind[event.requestKind] =
+        (tally.byRequestKind[event.requestKind] ?? 0) + 1;
+      if (tally.sessionIds.size < ATTENTION_OUTBOX_EVICTION_LOG_MAX_SESSIONS) {
+        tally.sessionIds.add(event.sessionId);
+      }
+    }
+    const now = this.now();
+    if (
+      now - this.evictionsLoggedAt <
+        ATTENTION_OUTBOX_EVICTION_LOG_INTERVAL_MS &&
+      tally.count < ATTENTION_OUTBOX_EVICTION_LOG_MAX_COUNT
+    ) {
+      return;
+    }
+    logWarn('[Daemon] Attention evicted events over capacity', {
+      count: tally.count,
+      totalCount: this.state.events.length,
+      type: describeHistogram(Object.entries(tally.byRequestKind)),
+      sessionIds: [...tally.sessionIds],
+    });
+    this.evictions = emptyEvictionTally();
+    this.evictionsLoggedAt = now;
   }
 
   /** Removes events the backend acknowledged (accepted or duplicate). */

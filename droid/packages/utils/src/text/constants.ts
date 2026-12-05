@@ -35,3 +35,10 @@ export const KATEX_SAFETY_OPTIONS = {
   strict: 'ignore',
   trust: false,
 } as const;
+
+/**
+ * Prefixes a local shared folder file's path before it is hashed into its
+ * comment document id. Changing it moves every local thread off its doc.
+ */
+export const LOCAL_DOC_COMMENT_DOCUMENT_ID_NAMESPACE =
+  'factory:doc-comments:local-folder:v1:';

@@ -10,20 +10,20 @@ import { setTimeout as abortableSleep } from 'node:timers/promises';
 import { MetaError } from '@factory/logging/errors';
 import { sleep } from '@factory/utils/time';
 
+import { getCredentialsStorage } from '../../../credentials/CredentialsStorage';
+import { TokenSourceType } from '../../../storage/common/enums';
+import { getCachedUser } from '../../common/cache';
+import { parseJsonResponse } from '../../common/parse-response';
+import { getWorkOSApiBaseUrl } from '../base-url';
 import { getWorkOSClientId } from '../constants';
 import {
   DeviceAuthorizationResponseSchema,
   PollingErrorResponseSchema,
   TokenResponseSchema,
 } from './schemas';
-import { getCredentialsStorage } from '../../../credentials/CredentialsStorage';
-import { TokenSourceType } from '../../../storage/common/enums';
-import { getCachedUser } from '../../common/cache';
-import { parseJsonResponse } from '../../common/parse-response';
-import { getWorkOSApiBaseUrl } from '../base-url';
 
-import type { DeviceAuthorizationResponse, DeviceCodeStatus } from './types';
 import type { RuntimeAuthConfig } from '../../common/types';
+import type { DeviceAuthorizationResponse, DeviceCodeStatus } from './types';
 
 /**
  * Request device authorization from WorkOS.

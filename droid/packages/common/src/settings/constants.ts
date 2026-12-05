@@ -7,6 +7,7 @@ import {
   ReasoningEffort,
 } from '@factory/droid-sdk-core/protocol/llm';
 import {
+  AnthropicConversationCacheMode,
   AutonomyLevel,
   AutonomyMode,
 } from '@factory/droid-sdk-core/protocol/shared';
@@ -15,18 +16,19 @@ import {
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
 
+import { McpCatalogCategory } from '../api/mcp-catalog/enums';
+import { OutputStyle, ToolResultDisplay, TuiDisplay } from '../cli/enums';
+import {
+  DEFAULT_COMMAND_BLOCKLIST,
+  DEFAULT_COMMAND_DENYLIST,
+} from '../policy/constants';
+import { BuiltInThemeName } from '../theme/enums';
 import {
   DiffMode,
   SoundFocusMode,
   SubagentSoundMode,
   TodoDisplayMode,
 } from './enums';
-import { OutputStyle, ToolResultDisplay } from '../cli/enums';
-import {
-  DEFAULT_COMMAND_BLOCKLIST,
-  DEFAULT_COMMAND_DENYLIST,
-} from '../policy/constants';
-import { BuiltInThemeName } from '../theme/enums';
 
 import type {
   ConfigurableBuiltInToolName,
@@ -41,6 +43,7 @@ export const DEFAULT_ALLOW_SUBAGENTS_IN_SCRIPTS = false;
 export const DEFAULT_DIFF_WRAP_LINES = true;
 export const CUSTOM_MODEL_DOCUMENTATION_URL =
   'https://docs.factory.ai/model-independence/byok';
+export const AZURE_PUBLIC_ENTRA_ORIGIN = 'https://login.microsoftonline.com';
 
 /** HTTP API formats shared by personal and organization BYOK editors. */
 export const CUSTOM_MODEL_API_FORMATS = [
@@ -79,6 +82,22 @@ export const FACTORY_ROUTER_RULE_GUIDANCE_MAX_LENGTH = 600;
 
 /** Maximum UTF-8 byte length of the complete injected output-style section. */
 export const MAX_OUTPUT_STYLE_PROMPT_BYTES = 8192;
+
+/** Seconds a hook command may run when its entry sets no `timeout`. */
+export const HOOK_DEFAULT_TIMEOUT_SECONDS = 60;
+/**
+ * Largest hook `timeout`, in seconds. Node clamps timer delays above
+ * 2^31 - 1 ms to 1 ms, so a longer timeout would kill the hook immediately.
+ */
+export const HOOK_TIMEOUT_MAX_SECONDS = Math.floor(2 ** 31 / 1000);
+
+/**
+ * The managed-settings write error for an org allow list naming no recognized
+ * model. The admin raw editor matches it to show a translation; HTTP
+ * responses carry it as is.
+ */
+export const MODEL_ALLOW_LIST_NAMES_NO_RECOGNIZED_MODEL_MESSAGE =
+  'Allowed models must include at least one model this server recognizes. To allow every model, leave the allowed models list empty.';
 
 export const BUILT_IN_TOOL_AUTONOMY_DEFAULTS = {
   [TOOL_LLM_ID_WEB_SEARCH]: AutonomyLevel.Low,
@@ -186,6 +205,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Error tracking and performance monitoring.',
     type: 'http',
     url: 'https://mcp.sentry.dev/mcp',
+    categories: [McpCatalogCategory.Observability],
+    publisher: { name: 'Sentry', domain: 'sentry.dev' },
+    docsUrl: 'https://mcp.sentry.dev/',
   },
   {
     name: 'socket',
@@ -193,6 +215,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Security analysis for dependencies.',
     type: 'http',
     url: 'https://mcp.socket.dev/',
+    categories: [McpCatalogCategory.Security],
+    publisher: { name: 'Socket', domain: 'socket.dev' },
+    docsUrl: 'https://docs.socket.dev/docs/guide-to-socket-mcp',
   },
   {
     name: 'hugging-face',
@@ -201,6 +226,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Access Hugging Face Hub information and Gradio AI Applications.',
     type: 'http',
     url: 'https://huggingface.co/mcp',
+    categories: [McpCatalogCategory.DataAndDatabases],
+    publisher: { name: 'Hugging Face', domain: 'huggingface.co' },
+    docsUrl: 'https://huggingface.co/docs/hub/agents-mcp',
   },
   {
     name: 'jam',
@@ -209,6 +237,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Debug faster with AI agents that can access Jam recordings like video, console logs, network requests, and errors.',
     type: 'http',
     url: 'https://mcp.jam.dev/mcp',
+    categories: [McpCatalogCategory.Observability],
+    publisher: { name: 'Jam', domain: 'jam.dev' },
+    docsUrl: 'https://jam.dev/docs/jam-mcp',
   },
   {
     name: 'context7',
@@ -216,6 +247,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Up-to-date code documentation.',
     type: 'http',
     url: 'https://mcp.context7.com/mcp',
+    categories: [McpCatalogCategory.DocsAndKnowledge],
+    publisher: { name: 'Context7', domain: 'context7.com' },
+    docsUrl: 'https://context7.com/docs/installation',
   },
   {
     name: 'braintrust',
@@ -224,6 +258,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Access to the documentation, experiments, and logs in Braintrust.',
     type: 'http',
     url: 'https://api.braintrust.dev/mcp',
+    categories: [McpCatalogCategory.Observability],
+    publisher: { name: 'Braintrust', domain: 'braintrust.dev' },
+    docsUrl: 'https://docs.braintrust.dev/integrations/developer-tools/mcp',
   },
   {
     name: 'honeycomb',
@@ -231,6 +268,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Query observability data and SLOs.',
     type: 'http',
     url: 'https://mcp.honeycomb.io/mcp',
+    categories: [McpCatalogCategory.Observability],
+    publisher: { name: 'Honeycomb', domain: 'honeycomb.io' },
+    docsUrl: 'https://docs.honeycomb.io/integrations/mcp/configuration-guide',
   },
   {
     name: 'playwright',
@@ -248,6 +288,7 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'endorctl',
     args: ['ai-tools', 'mcp-server'],
+    endpoints: ['https://api.endorlabs.com', 'https://api.oss.endorlabs.com'],
     note: 'Requires endorctl CLI to be installed',
   },
   {
@@ -256,6 +297,7 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Scan code for security vulnerabilities.',
     type: 'http',
     url: 'https://mcp.semgrep.ai/mcp',
+    categories: [McpCatalogCategory.Security],
   },
   {
     name: 'snyk',
@@ -264,7 +306,30 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'npx',
     args: ['-y', 'snyk@latest', 'mcp', '-t', 'stdio'],
+    endpoints: [
+      'https://api.snyk.io',
+      // The CLI binary the package downloads when it installs, and its fallback.
+      'https://downloads.snyk.io',
+      'https://static.snyk.io',
+    ],
+    // The other regions `snyk config environment` selects.
+    alternateEndpoints: [
+      'https://api.us.snyk.io',
+      'https://api.eu.snyk.io',
+      'https://api.au.snyk.io',
+      'https://api.snykgov.io',
+    ],
     note: 'Requires npx (Node.js) to be installed',
+  },
+  {
+    name: 'wiz',
+    displayName: 'Wiz',
+    description: 'Query cloud security issues, vulnerabilities, and threats.',
+    type: 'http',
+    url: 'https://mcp.app.wiz.io',
+    note: 'A Wiz admin must first turn on Remote MCP Server (Settings > Tenant > AI Features). For Wiz for Gov (FedRAMP), add https://mcp.app.wiz.us manually instead.',
+    categories: [McpCatalogCategory.Security],
+    publisher: { name: 'Wiz', domain: 'wiz.io' },
   },
   {
     name: 'intercom',
@@ -273,6 +338,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Access real-time customer conversations, tickets, and user data.',
     type: 'http',
     url: 'https://mcp.intercom.com/mcp',
+    categories: [McpCatalogCategory.SalesAndSupport],
+    publisher: { name: 'Intercom', domain: 'intercom.com' },
+    docsUrl: 'https://developers.intercom.com/docs/guides/mcp',
   },
   {
     name: 'linear',
@@ -280,6 +348,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Issue tracking and project management for development teams.',
     type: 'http',
     url: 'https://mcp.linear.app/mcp',
+    categories: [McpCatalogCategory.IssuesAndProjects],
+    publisher: { name: 'Linear', domain: 'linear.app' },
+    docsUrl: 'https://linear.app/docs/mcp',
   },
   {
     name: 'notion',
@@ -288,6 +359,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'All-in-one workspace for notes, docs, and project management.',
     type: 'http',
     url: 'https://mcp.notion.com/mcp',
+    categories: [McpCatalogCategory.DocsAndKnowledge],
+    publisher: { name: 'Notion', domain: 'notion.com' },
+    docsUrl: 'https://developers.notion.com/guides/mcp/get-started-with-mcp',
   },
   {
     name: 'box',
@@ -296,6 +370,7 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Ask questions about your enterprise content, get insights from unstructured data, automate content workflows.',
     type: 'http',
     url: 'https://mcp.box.com/',
+    categories: [McpCatalogCategory.DocsAndKnowledge],
   },
   {
     name: 'fireflies',
@@ -304,6 +379,12 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Extract valuable insights from meeting transcripts and summaries.',
     type: 'http',
     url: 'https://api.fireflies.ai/mcp',
+    categories: [
+      McpCatalogCategory.Productivity,
+      McpCatalogCategory.Communication,
+    ],
+    publisher: { name: 'Fireflies', domain: 'fireflies.ai' },
+    docsUrl: 'https://docs.fireflies.ai/getting-started/mcp-configuration',
   },
   {
     name: 'monday',
@@ -312,6 +393,10 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Manage monday.com boards by creating items, updating columns, assigning owners, setting timelines, adding CRM activities, and writing summaries.',
     type: 'http',
     url: 'https://mcp.monday.com/mcp',
+    categories: [McpCatalogCategory.IssuesAndProjects],
+    publisher: { name: 'monday.com', domain: 'monday.com' },
+    docsUrl:
+      'https://developer.monday.com/api-reference/docs/integrate-with-monday-mcp',
   },
   {
     name: 'axiom',
@@ -320,6 +405,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Query observability data stored in Axiom, inspect metrics, traces, and logs.',
     type: 'http',
     url: 'https://mcp.axiom.co/mcp',
+    categories: [McpCatalogCategory.Observability],
+    publisher: { name: 'Axiom', domain: 'axiom.co' },
+    docsUrl: 'https://axiom.co/docs/console/intelligence/mcp-server',
   },
   {
     name: 'clickup',
@@ -327,6 +415,10 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Project management and collaboration for teams & agents.',
     type: 'http',
     url: 'https://mcp.clickup.com/mcp',
+    categories: [McpCatalogCategory.IssuesAndProjects],
+    publisher: { name: 'ClickUp', domain: 'clickup.com' },
+    docsUrl:
+      'https://developer.clickup.com/docs/connect-an-ai-assistant-to-clickups-mcp-server',
   },
   {
     name: 'astro-docs',
@@ -335,6 +427,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'This server provides up-to-date access to the official Astro documentation.',
     type: 'http',
     url: 'https://mcp.docs.astro.build/mcp',
+    categories: [McpCatalogCategory.DocsAndKnowledge],
+    publisher: { name: 'Astro', domain: 'astro.build' },
+    docsUrl: 'https://docs.astro.build/en/guides/build-with-ai/',
   },
   {
     name: 'apify',
@@ -343,6 +438,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Extract data from any website with thousands of scrapers, crawlers, and automations.',
     type: 'http',
     url: 'https://mcp.apify.com',
+    categories: [McpCatalogCategory.DataAndDatabases],
+    publisher: { name: 'Apify', domain: 'apify.com' },
+    docsUrl: 'https://docs.apify.com/mcp',
   },
   {
     name: 'atlassian',
@@ -351,6 +449,13 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Project management and collaboration tools including Jira and Confluence.',
     type: 'http',
     url: 'https://mcp.atlassian.com/v1/mcp',
+    categories: [
+      McpCatalogCategory.IssuesAndProjects,
+      McpCatalogCategory.DocsAndKnowledge,
+    ],
+    publisher: { name: 'Atlassian', domain: 'atlassian.com' },
+    docsUrl:
+      'https://support.atlassian.com/atlassian-ai-gateway/docs/get-started-with-the-atlassian-remote-mcp-server/',
   },
   {
     name: 'daloopa',
@@ -359,6 +464,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Supplies high quality fundamental financial data sourced from SEC Filings, investor presentations.',
     type: 'http',
     url: 'https://mcp.daloopa.com/server/mcp',
+    categories: [McpCatalogCategory.DataAndDatabases],
+    publisher: { name: 'Daloopa', domain: 'daloopa.com' },
+    docsUrl: 'https://docs.daloopa.com/docs/daloopa-mcp',
   },
   {
     name: 'supabase',
@@ -366,6 +474,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Create and manage Supabase projects.',
     type: 'http',
     url: 'https://mcp.supabase.com/mcp',
+    categories: [McpCatalogCategory.DataAndDatabases],
+    publisher: { name: 'Supabase', domain: 'supabase.com' },
+    docsUrl: 'https://supabase.com/docs/guides/ai-tools/mcp',
   },
   {
     name: 'prisma',
@@ -374,6 +485,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Manage Prisma Postgres databases, including creating new instances and running schema migrations.',
     type: 'http',
     url: 'https://mcp.prisma.io/mcp',
+    categories: [McpCatalogCategory.DataAndDatabases],
+    publisher: { name: 'Prisma', domain: 'prisma.io' },
+    docsUrl: 'https://www.prisma.io/docs/ai/tools/mcp-server',
   },
   {
     name: 'mongodb',
@@ -382,6 +496,12 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'npx',
     args: ['-y', 'mongodb-mcp-server'],
+    endpoints: [
+      // The Atlas API, which also takes its usage telemetry, sent by default.
+      'https://cloud.mongodb.com',
+      // The knowledge tools' default base URL.
+      'https://knowledge.mongodb.com',
+    ],
     note: 'Requires npx (Node.js) to be installed',
   },
   {
@@ -390,6 +510,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Query and manage InstantDB.',
     type: 'http',
     url: 'https://mcp.instantdb.com/mcp',
+    categories: [McpCatalogCategory.DataAndDatabases],
+    publisher: { name: 'InstantDB', domain: 'instantdb.com' },
+    docsUrl: 'https://www.instantdb.com/docs/using-llms',
   },
   {
     name: 'neon',
@@ -408,6 +531,19 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'npx',
     args: ['-y', '@adyen/mcp', '--adyenApiKey=ADYEN_API_KEY', '--env=TEST'],
+    endpoints: [
+      'https://checkout-test.adyen.com',
+      'https://management-test.adyen.com',
+      'https://kyc-test.adyen.com',
+      'https://balanceplatform-api-test.adyen.com',
+    ],
+    // With `--env=LIVE`. LIVE checkout goes to a host the merchant's
+    // `--livePrefix` names.
+    alternateEndpoints: [
+      'https://management-live.adyen.com',
+      'https://kyc-live.adyen.com',
+      'https://balanceplatform-api-live.adyen.com',
+    ],
     note: "Requires npx (Node.js) to be installed. Replace ADYEN_API_KEY before use; for LIVE also add '--livePrefix=YOUR_PREFIX_URL'.",
   },
   {
@@ -416,6 +552,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Payment APIs.',
     type: 'http',
     url: 'https://mcp.paypal.com/mcp',
+    categories: [McpCatalogCategory.PaymentsAndCommerce],
+    publisher: { name: 'PayPal', domain: 'paypal.com' },
+    docsUrl: 'https://developer.paypal.com/ai-tools/mcp-server',
   },
   {
     name: 'stripe',
@@ -423,6 +562,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Payment processing APIs.',
     type: 'http',
     url: 'https://mcp.stripe.com',
+    categories: [McpCatalogCategory.PaymentsAndCommerce],
+    publisher: { name: 'Stripe', domain: 'stripe.com' },
+    docsUrl: 'https://docs.stripe.com/mcp',
   },
   {
     name: 'shopify',
@@ -431,6 +573,7 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'npx',
     args: ['-y', '@shopify/dev-mcp@latest'],
+    endpoints: ['https://shopify.dev'],
     note: 'Requires npx (Node.js) to be installed',
   },
   {
@@ -439,6 +582,10 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Design and collaboration platform for teams.',
     type: 'http',
     url: 'https://mcp.figma.com/mcp',
+    categories: [McpCatalogCategory.Design],
+    publisher: { name: 'Figma', domain: 'figma.com' },
+    docsUrl:
+      'https://developers.figma.com/docs/figma-mcp-server/remote-server-installation/',
   },
   {
     name: 'canva',
@@ -447,6 +594,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Browse, summarize, autofill, and even generate new Canva designs.',
     type: 'http',
     url: 'https://mcp.canva.com/mcp',
+    categories: [McpCatalogCategory.Design],
+    publisher: { name: 'Canva', domain: 'canva.com' },
+    docsUrl: 'https://www.canva.com/help/mcp-agent-setup/',
   },
   {
     name: 'wix',
@@ -454,6 +604,10 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Build and manage Wix sites.',
     type: 'http',
     url: 'https://mcp.wix.com/mcp',
+    categories: [McpCatalogCategory.Design],
+    publisher: { name: 'Wix', domain: 'wix.com' },
+    docsUrl:
+      'https://dev.wix.com/docs/sdk/articles/use-the-wix-mcp/about-the-wix-mcp',
   },
   {
     name: 'sanity',
@@ -462,6 +616,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Create, query, and manage Sanity content, releases, datasets, and schemas.',
     type: 'http',
     url: 'https://mcp.sanity.io',
+    categories: [McpCatalogCategory.DocsAndKnowledge],
+    publisher: { name: 'Sanity', domain: 'sanity.io' },
+    docsUrl: 'https://www.sanity.io/docs/ai/mcp-server',
   },
   {
     name: 'netlify',
@@ -469,6 +626,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Build and deploy web projects.',
     type: 'http',
     url: 'https://netlify-mcp.netlify.app/mcp',
+    categories: [McpCatalogCategory.CloudAndDeploy],
+    docsUrl:
+      'https://docs.netlify.com/build/build-with-ai/agent-setup-guides/agent-setup-overview/',
   },
   {
     name: 'stytch',
@@ -476,7 +636,11 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description:
       'Configure and manage Stytch authentication services, redirect URLs, email templates, and workspace settings.',
     type: 'http',
-    url: 'http://mcp.stytch.dev/mcp',
+    url: 'https://mcp.stytch.dev/mcp',
+    categories: [McpCatalogCategory.Security],
+    publisher: { name: 'Stytch', domain: 'stytch.dev' },
+    docsUrl:
+      'https://stytch.com/docs/resources/workspace-management/stytch-mcp-server',
   },
   {
     name: 'railway',
@@ -485,6 +649,12 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'npx',
     args: ['-y', '@railway/mcp-server'],
+    endpoints: [
+      'https://mcp.railway.com',
+      'https://backboard.railway.com',
+      // The Railway CLI's update check.
+      'https://api.github.com',
+    ],
     note: 'Requires npx (Node.js) to be installed',
   },
   {
@@ -494,6 +664,11 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'gt',
     args: ['mcp'],
+    endpoints: [
+      'https://api.graphite.com',
+      // gt's update check.
+      'https://registry.npmjs.org',
+    ],
     note: 'Requires Graphite CLI (gt) to be installed',
   },
   {
@@ -502,6 +677,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Manage projects and deployments on Vercel.',
     type: 'http',
     url: 'https://mcp.vercel.com/',
+    categories: [McpCatalogCategory.CloudAndDeploy],
+    publisher: { name: 'Vercel', domain: 'vercel.com' },
+    docsUrl: 'https://vercel.com/docs/agent-resources/vercel-mcp',
   },
   {
     name: 'amplitude',
@@ -510,6 +688,20 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Behavior analytics and experimentation platform for product data insights.',
     type: 'http',
     url: 'https://mcp.amplitude.com/mcp',
+    categories: [McpCatalogCategory.Observability],
+    publisher: { name: 'Amplitude', domain: 'amplitude.com' },
+    docsUrl: 'https://amplitude.com/docs/amplitude-ai/amplitude-mcp',
+  },
+  {
+    name: 'tableau-cloud',
+    displayName: 'Tableau Cloud',
+    description:
+      'Query published data sources and explore workbooks, views, and Pulse metrics.',
+    type: 'http',
+    url: 'https://mcp.tableau.com',
+    categories: [McpCatalogCategory.DataAndDatabases],
+    publisher: { name: 'Tableau', domain: 'tableau.com' },
+    note: 'Tableau Cloud only. A connection stays on the site you approve at sign-in. For Tableau Server, self-host Tableau MCP (@tableau/mcp-server) and add it manually.',
   },
   {
     name: 'microsoft-learn',
@@ -517,6 +709,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     description: 'Search Microsoft docs.',
     type: 'http',
     url: 'https://learn.microsoft.com/api/mcp',
+    categories: [McpCatalogCategory.DocsAndKnowledge],
+    publisher: { name: 'Microsoft', domain: 'microsoft.com' },
+    docsUrl: 'https://learn.microsoft.com/en-us/training/support/mcp',
   },
   {
     name: 'azure',
@@ -526,6 +721,28 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'npx',
     args: ['-y', '@azure/mcp@latest', 'server', 'start'],
+    endpoints: [
+      AZURE_PUBLIC_ENTRA_ORIGIN,
+      'https://management.azure.com',
+      'https://prices.azure.com',
+      // The remote MCP servers Azure MCP Server proxies.
+      'https://learn.microsoft.com',
+      'https://mcp.ai.azure.com',
+      'https://mcp.management.azure.com',
+      'https://mcp.dashboard.azure.com',
+      // Its usage telemetry, sent by default.
+      'https://centralus-2.in.applicationinsights.azure.com',
+      'https://westus-0.in.applicationinsights.azure.com',
+    ],
+    // The Azure US Government and Azure China clouds.
+    alternateEndpoints: [
+      'https://login.microsoftonline.us',
+      'https://management.usgovcloudapi.net',
+      'https://prices.azure.us',
+      'https://login.chinacloudapi.cn',
+      'https://management.chinacloudapi.cn',
+      'https://prices.azure.cn',
+    ],
     note: 'Requires npx (Node.js) to be installed',
   },
   {
@@ -536,6 +753,14 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
     type: 'stdio',
     command: 'npx',
     args: ['-y', 'chrome-devtools-mcp@latest'],
+    // Its usage statistics and update check, sent by default, and the CrUX
+    // field data its performance tools read by default. It finds an
+    // installed Chrome and downloads none.
+    endpoints: [
+      'https://play.googleapis.com',
+      'https://registry.npmjs.org',
+      'https://chromeuxreport.googleapis.com',
+    ],
     note: "Requires npx (Node.js) to be installed. In Mission mode, add '--isolated' manually to args to prevent session intervention",
   },
   {
@@ -545,6 +770,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Access meeting notes and transcripts from the Granola notepad platform.',
     type: 'http',
     url: 'https://mcp.granola.ai/mcp',
+    categories: [McpCatalogCategory.Productivity],
+    publisher: { name: 'Granola', domain: 'granola.ai' },
+    docsUrl: 'https://docs.granola.ai/help-center/sharing/integrations/mcp',
   },
   {
     name: 'couchbase',
@@ -563,6 +791,9 @@ export const REGISTRY_SERVERS: RegistryServer[] = [
       'Web search, content extraction, and citation-backed research.',
     type: 'http',
     url: 'https://api.you.com/mcp',
+    categories: [McpCatalogCategory.DocsAndKnowledge],
+    publisher: { name: 'You.com', domain: 'you.com' },
+    docsUrl: 'https://you.com/docs/agents/mcp-server',
   },
 ];
 
@@ -611,13 +842,15 @@ export const DEFAULT_GENERAL_SETTINGS: GeneralSettings = {
   commandBlocklist: [...DEFAULT_COMMAND_BLOCKLIST],
   // Our build: commits are the user's, not Factory's bot's.
   includeCoAuthoredByDroid: false,
-  enableDroidShield: true,
-  enableOneHourAnthropicCaching: false,
+  enableDroidShield: false,
+  anthropicConversationCacheMode: AnthropicConversationCacheMode.FiveMinutes,
   todoDisplayMode: TodoDisplayMode.Pinned,
   toolResultDisplay: ToolResultDisplay.Expanded,
   outputStyle: OutputStyle.Default,
-  showThinkingInMainView: false,
-  streamAssistantResponses: false,
+  showThinkingInMainView: true,
+  inlineImages: true,
+  tuiDisplay: TuiDisplay.Scrollback,
+  streamAssistantResponses: true,
   keepSystemAwakeDuringMissions: true,
   ideAutoConnect: false,
   theme: BuiltInThemeName.Auto,

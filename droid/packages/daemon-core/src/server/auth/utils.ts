@@ -3,6 +3,7 @@ import { errors as joseErrors } from 'jose';
 import {
   ActAsGrantScopeKind,
   ActAsGrantScopeSchema,
+  SharedSessionGrantMode,
 } from '@factory/common/api/act-as-grants';
 import { FACTORY_API_KEY_PREFIX } from '@factory/common/factoryApiKeys';
 import { DaemonAuthenticateFailureReason } from '@factory/droid-sdk-core/protocol/shared';
@@ -18,19 +19,23 @@ import {
   getAuthedUser,
   getCustomerPremOrigin,
   assertFactoryAuth,
+  IdentityAvailability,
+  resolveAuthedUser,
   validateWorkOsJwt,
   verifyApiKeyIdentity,
   verifyToken,
 } from '@factory/runtime/auth';
+import { CredentialAvailability } from '@factory/utils/api';
+import { assertNever } from '@factory/utils/errors';
 
+import { getApiErrorStatusCode } from '../../services/ApiClient';
+import { DaemonUserAuthEnv } from '../../types';
+import { DaemonSharedSessionScope, DaemonUser } from '../types';
 import {
   DaemonAuthVerificationUnavailableError,
   DaemonIdentityMismatchError,
 } from './errors';
 import { verifyActAsGrantViaBackend } from './verify-act-as-grant';
-import { getApiErrorStatusCode } from '../../services/ApiClient';
-import { DaemonUserAuthEnv } from '../../types';
-import { DaemonSharedSessionScope, DaemonUser } from '../types';
 
 import type { VerifyActAsGrantResponse } from '@factory/common/api/act-as-grants';
 import type { SessionAttribution } from '@factory/common/api/cli';
@@ -58,7 +63,8 @@ interface AuthenticateOptions {
   actAsGrant?: string;
   /**
    * Shared-session grant (`fdg-...`). Like `actAsGrant`, but the backend
-   * returns a session scope and the connection is limited to it.
+   * returns a session scope and the connection is limited to it. The
+   * operator may present a human API key in `apiKey` instead of `token`.
    */
   sharedSessionGrant?: string;
   /**
@@ -182,6 +188,34 @@ async function verifyClientToken(
 }
 
 /**
+ * The daemon's own live-confirmed identity, the only one that may authorize
+ * a presenter. A confirmation the backend could not answer, or a credential
+ * that could not be read to ask for one, leaves the presenter unjudged, so
+ * that refusal is retryable; no credential, or one the backend denied, is
+ * not.
+ */
+async function confirmedDaemonUser(
+  runtimeAuthConfig: RuntimeAuthConfig
+): Promise<AuthedUser & { orgId: string }> {
+  const identity = await resolveAuthedUser(runtimeAuthConfig);
+  switch (identity.availability) {
+    case CredentialAvailability.Unavailable:
+    case IdentityAvailability.Unreadable:
+      throw new DaemonAuthVerificationUnavailableError();
+    case CredentialAvailability.Absent:
+      break;
+    case CredentialAvailability.Present: {
+      const { orgId } = identity.user;
+      if (orgId) return { ...identity.user, orgId };
+      break;
+    }
+    default:
+      return assertNever(identity);
+  }
+  throw new MetaError('Daemon not authenticated');
+}
+
+/**
  * Confirm an act-as grant with the backend. Only an HTTP rejection is a
  * verdict on the grant; a request that never got a response says nothing
  * about it, so it surfaces as {@link DaemonAuthVerificationUnavailableError}
@@ -234,12 +268,23 @@ export function resolveSharedSessionScope(
   if (!scope.success || scope.data.kind !== ActAsGrantScopeKind.SharedSession) {
     throw new MetaError('Shared session grant has no session scope');
   }
-  const { sessionId, mode, sessionSettings, delegation } = scope.data;
+  const {
+    sessionId,
+    mode,
+    sessionSettings,
+    delegation,
+    environmentId,
+    isOwner,
+    role,
+  } = scope.data;
   return {
     sessionId,
     mode,
     ...(sessionSettings && { sessionSettings }),
     ...(delegation && { delegation }),
+    ...(environmentId && { environmentId }),
+    ...(isOwner !== undefined && { isOwner }),
+    ...(role && { role }),
   };
 }
 
@@ -318,6 +363,53 @@ async function authorizeWorkOsClientOrganization({
 }
 
 /**
+ * The organization a shared-session operator presenting an API key is
+ * scoped to: the daemon's own, which must be the one the key names.
+ */
+async function authorizeApiKeyOperatorOrganization({
+  operatorOrgId,
+  daemonUser,
+  requestedOrganizationId,
+  runtimeAuthConfig,
+}: {
+  operatorOrgId: string;
+  daemonUser: GetUserInfoResult;
+  requestedOrganizationId: string | undefined;
+  runtimeAuthConfig: RuntimeAuthConfig;
+}): Promise<string> {
+  const daemonOrganizationId = await resolveDaemonOrganizationId(
+    daemonUser,
+    runtimeAuthConfig
+  );
+  if (
+    requestedOrganizationId !== undefined &&
+    requestedOrganizationId !== daemonOrganizationId
+  ) {
+    throw new DaemonIdentityMismatchError(
+      DaemonAuthenticateFailureReason.OrganizationSelectionMismatch
+    );
+  }
+  if (operatorOrgId !== daemonOrganizationId) {
+    throw new DaemonIdentityMismatchError(
+      DaemonAuthenticateFailureReason.OrganizationAccessDenied
+    );
+  }
+  return daemonOrganizationId;
+}
+
+function getCustomerHumanIssuer(
+  user: AuthedUser,
+  apiKey: boolean
+): string | undefined {
+  if (apiKey) {
+    return 'apiKeyIssuer' in user ? user.apiKeyIssuer : undefined;
+  }
+  return 'organizationGrants' in user && Array.isArray(user.organizationGrants)
+    ? user.idpIssuer
+    : undefined;
+}
+
+/**
  * Authenticate a WebSocket client credential against the daemon's identity.
  *
  * The client may provide:
@@ -329,7 +421,8 @@ async function authorizeWorkOsClientOrganization({
  * When testingBypassTokenPassword is set (e2e tests), the daemon identity check
  * is skipped and the JWT is verified using the bypass secret.
  *
- * Otherwise, the client's identity must match the daemon's own identity (from getAuthedUser).
+ * Otherwise, the client's identity must match the daemon's own live-confirmed
+ * identity (from resolveAuthedUser).
  *
  * @returns The authenticated DaemonUser
  * @throws DaemonIdentityMismatchError when the client is a different user or
@@ -350,41 +443,61 @@ export async function authenticateUser(
   } = options;
   const { testingBypassTokenPassword } = runtimeAuthConfig;
 
+  const credential = apiKey?.startsWith(FACTORY_API_KEY_PREFIX)
+    ? apiKey
+    : token;
+  if (!credential) {
+    throw new MetaError('No authentication provided');
+  }
   const origin = getCustomerPremOrigin(runtimeAuthConfig);
   if (
     origin &&
     !runtimeAuthConfig.airgapEnabled &&
-    !runtimeAuthConfig.apiKey?.trim()
+    (actAsGrant || sharedSessionGrant)
   ) {
-    if (
-      apiKey ||
-      actAsGrant ||
-      sharedSessionGrant ||
-      !token ||
-      token.startsWith(FACTORY_API_KEY_PREFIX)
-    ) {
-      throw new MetaError('Customer daemons require a customer user token.');
-    }
-    const daemonUser = await getAuthedUser(runtimeAuthConfig);
+    assertFactoryAuth(runtimeAuthConfig);
+  }
+  const customerDaemonUser =
+    origin && !runtimeAuthConfig.airgapEnabled
+      ? await getAuthedUser(runtimeAuthConfig)
+      : undefined;
+  if (
+    origin &&
+    !runtimeAuthConfig.airgapEnabled &&
+    (!runtimeAuthConfig.apiKey?.trim() ||
+      customerDaemonUser?.principalKind === 'human')
+  ) {
+    const daemonUser = customerDaemonUser;
     if (
       daemonUser?.authority !== 'customer-prem' ||
       daemonUser.origin !== origin ||
       daemonUser.principalKind !== 'human' ||
-      !('organizationGrants' in daemonUser) ||
-      !Array.isArray(daemonUser.organizationGrants) ||
       !daemonUser.orgId
     ) {
       throw new MetaError(
         'Choose an organization before connecting to the customer daemon.'
       );
     }
-    if (activeOrganizationId !== daemonUser.orgId) {
+    const callerIsKey = credential.startsWith(FACTORY_API_KEY_PREFIX);
+    const daemonIssuer = getCustomerHumanIssuer(
+      daemonUser,
+      !!runtimeAuthConfig.apiKey?.trim()
+    );
+    if (!daemonIssuer?.trim()) {
+      throw new MetaError(
+        'The customer daemon has no verified identity issuer.'
+      );
+    }
+    if (
+      (activeOrganizationId !== undefined || !callerIsKey) &&
+      activeOrganizationId !== daemonUser.orgId
+    ) {
       throw new DaemonIdentityMismatchError(
         DaemonAuthenticateFailureReason.OrganizationSelectionMismatch
       );
     }
     const clientUser = await verifyToken(
-      token,
+      credential,
       runtimeAuthConfig,
       activeOrganizationId
     ).catch((error: unknown) => {
@@ -405,8 +518,7 @@ export async function authenticateUser(
       clientUser.authority !== 'customer-prem' ||
       clientUser.origin !== origin ||
       clientUser.principalKind !== 'human' ||
-      !('organizationGrants' in clientUser) ||
-      !Array.isArray(clientUser.organizationGrants) ||
+      getCustomerHumanIssuer(clientUser, callerIsKey) !== daemonIssuer ||
       clientUser.userId !== daemonUser.userId
     ) {
       throw new DaemonIdentityMismatchError(
@@ -421,16 +533,8 @@ export async function authenticateUser(
     return {
       userId: clientUser.userId,
       orgId: clientUser.orgId,
-      token,
+      ...(callerIsKey ? { apiKey: credential } : { token: credential }),
     };
-  }
-
-  // Determine which credential was provided
-  const credential = apiKey?.startsWith(FACTORY_API_KEY_PREFIX)
-    ? apiKey
-    : token;
-  if (!credential) {
-    throw new MetaError('No authentication provided');
   }
 
   // Act-as delegation: a human operator drives a session against this
@@ -445,7 +549,19 @@ export async function authenticateUser(
     if (actAsGrant && sharedSessionGrant) {
       throw new MetaError('Present either an act-as or a shared session grant');
     }
-    if (!token) {
+    // A daemon copying a session into a shared session dials in as its own
+    // user, which on a Droid Computer is an API key with no WorkOS token. A
+    // key is accepted only for the create grant of that copy. Attach grants
+    // and act-as grants still need the operator's token, so a leaked key,
+    // which never expires, cannot open a member's sessions.
+    const operatorApiKey =
+      !token &&
+      sharedSessionGrant !== undefined &&
+      apiKey?.startsWith(FACTORY_API_KEY_PREFIX)
+        ? apiKey
+        : undefined;
+    const operatorCredential = token ?? operatorApiKey;
+    if (!operatorCredential) {
       throw new MetaError('Act-as grant requires an operator token');
     }
 
@@ -457,17 +573,19 @@ export async function authenticateUser(
     }
 
     const { user: operatorUser } = await verifyClientToken(
-      token,
+      operatorCredential,
       runtimeAuthConfig
     );
     if (!operatorUser.orgId) {
       throw new MetaError('Operator not affiliated with an organization');
     }
-
-    const daemonUser = await getAuthedUser(runtimeAuthConfig);
-    if (!daemonUser || !daemonUser.orgId) {
-      throw new MetaError('Daemon not authenticated');
+    // Memberships belong to humans, and a service account's key must not
+    // stand in for the person a grant names.
+    if (operatorApiKey && operatorUser.principalKind !== 'human') {
+      throw new MetaError('Shared session grant requires a human operator');
     }
+
+    const daemonUser = await confirmedDaemonUser(runtimeAuthConfig);
 
     const sharedSessionScope = sharedSessionGrant !== undefined;
     const result = await verifyActAsGrantOrUnavailable({
@@ -486,16 +604,33 @@ export async function authenticateUser(
       throw new MetaError('Act-as grant target mismatch');
     }
     // The operator's JWT names the parent organization, so a daemon in a
-    // sub-organization resolves the operator there, as for its own user.
-    const orgId = await authorizeWorkOsClientOrganization({
-      token,
-      clientUser: { userId: operatorUser.userId, orgId: operatorUser.orgId },
-      daemonUser: { userId: daemonUser.userId, orgId: daemonUser.orgId },
-      requestedOrganizationId: activeOrganizationId,
-      runtimeAuthConfig,
-    });
+    // sub-organization resolves the operator there, as for its own user. An
+    // API key names exactly one organization, so equality is the whole check.
+    const orgId = operatorApiKey
+      ? await authorizeApiKeyOperatorOrganization({
+          operatorOrgId: operatorUser.orgId,
+          daemonUser: { userId: daemonUser.userId, orgId: daemonUser.orgId },
+          requestedOrganizationId: activeOrganizationId,
+          runtimeAuthConfig,
+        })
+      : await authorizeWorkOsClientOrganization({
+          token: operatorCredential,
+          clientUser: {
+            userId: operatorUser.userId,
+            orgId: operatorUser.orgId,
+          },
+          daemonUser: { userId: daemonUser.userId, orgId: daemonUser.orgId },
+          requestedOrganizationId: activeOrganizationId,
+          runtimeAuthConfig,
+        });
 
     const sharedSession = resolveSharedSessionScope(result, sharedSessionScope);
+    if (
+      operatorApiKey &&
+      sharedSession?.mode !== SharedSessionGrantMode.Create
+    ) {
+      throw new MetaError('An operator API key only creates a shared session');
+    }
 
     logInfo('[Daemon] Act-as grant verified', {
       operatorUserId: operatorUser.userId,
@@ -510,6 +645,7 @@ export async function authenticateUser(
       operator: {
         userId: operatorUser.userId,
         ...(result.operatorName && { name: result.operatorName }),
+        ...(result.receipt && { receipt: result.receipt }),
         ...(sharedSession && { sharedSession }),
       },
     };
@@ -539,12 +675,6 @@ export async function authenticateUser(
     };
   }
 
-  // Get daemon's own identity for comparison
-  const daemonUser = await getAuthedUser(runtimeAuthConfig);
-  if (!daemonUser || !daemonUser.orgId) {
-    throw new MetaError('Daemon not authenticated');
-  }
-
   // Verify the client's token
   const { user: clientUser, attribution: attributedTo } =
     await verifyClientToken(credential, runtimeAuthConfig, {
@@ -556,6 +686,10 @@ export async function authenticateUser(
   }
 
   logInfo('[Daemon] Client credential verified');
+
+  // Read after the client's verification, which joins the daemon's own
+  // identity request when it is still in flight for the same key.
+  const daemonUser = await confirmedDaemonUser(runtimeAuthConfig);
 
   const configuredCustomerKey =
     !!origin &&

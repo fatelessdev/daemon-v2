@@ -1,30 +1,38 @@
 import { getLocalReadinessReportPath } from '@factory/droid-core/api/readiness';
 import { buildAgentReadinessPrompt } from '@factory/droid-core/prompts';
+import { ReadinessReportNotUploadedReason } from '@factory/droid-core/tools/definitions/cli/enums';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { assertNever } from '@factory/utils/errors';
+import { raceWithAbort } from '@factory/utils/function';
 
+import {
+  fetchCustomReadinessCriteria,
+  fetchPreviousReadinessReportResult,
+  getReadinessAppBaseUrl,
+} from '@/api/readiness';
 import { resolveGitRepoUrlOrNotify } from '@/commands/_helpers/resolveGitRepoUrl';
 import { READINESS_REPORT_COMMAND_NAME } from '@/commands/constants';
-import { enableAndLoadReadinessToolsForCurrentSession } from '@/commands/readinessTools';
+import {
+  loadReadinessToolsForCurrentSession,
+  resolveReadinessReportUploadBehavior,
+} from '@/commands/readinessTools';
 import {
   SlashCommand,
   CommandResult,
   DeferredPromptResolveContext,
 } from '@/commands/types';
-import { getEnv, isAirgapEnabled } from '@/environment';
+import { isAirgapEnabled } from '@/environment';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
-import { resolveReadinessReportUploadBehavior } from '@/tools/executors/client/store-agent-readiness-report-cli';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 
 /**
  * Upfront notice for readiness runs, describing the same upload policy the
- * executor enforces (via `resolveReadinessReportUploadBehavior`). Shared
+ * readiness store command enforces (via `resolveReadinessReportUploadBehavior`). Shared
  * with /readiness-fix's report-generation path.
  */
 export function getReadinessReportUploadNotice(): string {
   const t = getI18n().t;
-  const url = `${getEnv().appBaseUrl}/analytics/readiness`;
   // Airgap short-circuits the policy: nothing leaves the machine, so there is
   // no upload to consent to, and the executor saves the report locally.
   if (isAirgapEnabled()) {
@@ -32,12 +40,23 @@ export function getReadinessReportUploadNotice(): string {
   }
   const behavior = resolveReadinessReportUploadBehavior();
   switch (behavior) {
-    case 'never':
+    case ReadinessReportNotUploadedReason.DisabledBySetting:
       return t('commands:readiness.uploadNoticeNever');
+    case ReadinessReportNotUploadedReason.ConsentUnavailable:
+      return t('commands:readiness.uploadNoticeConsentUnavailable');
     case 'upload':
-      return t('commands:readiness.uploadNoticeAlways', { url });
-    case 'ask':
-      return t('commands:readiness.uploadNoticeAsk', { url });
+    case 'ask': {
+      const appBaseUrl = getReadinessAppBaseUrl();
+      const url = appBaseUrl ? `${appBaseUrl}/analytics/readiness` : undefined;
+      if (!url) {
+        return behavior === 'ask'
+          ? t('commands:readiness.uploadNoticeAskPrem')
+          : t('commands:readiness.uploadNoticeAlwaysPrem');
+      }
+      return behavior === 'ask'
+        ? t('commands:readiness.uploadNoticeAsk', { url })
+        : t('commands:readiness.uploadNoticeAlways', { url });
+    }
     default:
       return assertNever(behavior);
   }
@@ -48,14 +67,27 @@ const resolveReadinessReportPrompt = async (
   context: DeferredPromptResolveContext,
   rawArgs?: string
 ): Promise<CommandResult> => {
-  const { addEphemeralSystemMessage } = context;
+  const { addEphemeralSystemMessage, signal } = context;
+  signal?.throwIfAborted();
 
   const repo = await resolveGitRepoUrlOrNotify(addEphemeralSystemMessage);
   if (!repo) {
     return { handled: true };
   }
   const { repoUrl, repoRoot } = repo;
+  signal?.throwIfAborted();
 
+  const airgapEnabled = isAirgapEnabled();
+  const localReportPath = getLocalReadinessReportPath(repoRoot);
+  const previous = await raceWithAbort(
+    fetchPreviousReadinessReportResult(repoUrl, { localReportPath, signal }),
+    signal
+  );
+  const customCriteria = await raceWithAbort(
+    fetchCustomReadinessCriteria(signal),
+    signal
+  );
+  signal?.throwIfAborted();
   const t = getI18n().t;
 
   addEphemeralSystemMessage(
@@ -71,21 +103,21 @@ const resolveReadinessReportPrompt = async (
     visibility: MessageVisibility.UserOnly,
   });
 
-  enableAndLoadReadinessToolsForCurrentSession();
-
   const customInstructions = escapeUserMessageSystemTags(
     (rawArgs ?? args.join(' ')).trim()
   );
-  const airgapEnabled = isAirgapEnabled();
   const prompt = await buildAgentReadinessPrompt({
     repoUrl,
-    appBaseUrl: getEnv().appBaseUrl,
+    appBaseUrl: airgapEnabled ? undefined : getReadinessAppBaseUrl(),
     customInstructions: customInstructions || undefined,
+    previousReport: previous.ok ? previous.report : null,
+    customCriteria,
     airgapEnabled,
-    localReportPath: getLocalReadinessReportPath(repoRoot),
+    localReportPath,
     ...(repo.isBelowWorkingDirectory ? { repoPath: repoRoot } : {}),
   });
 
+  loadReadinessToolsForCurrentSession();
   return {
     handled: true,
     shouldRunAgent: true,

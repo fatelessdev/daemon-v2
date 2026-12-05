@@ -1,7 +1,8 @@
 import { spawnSync } from 'child_process';
 import { readFileSync } from 'fs';
 
-import type { TerminalInfo } from '@/utils/types';
+import { isWsl } from '@/utils/isWsl';
+import type { TerminalInfo, TerminalSession } from '@/utils/types';
 
 type Detector = () => TerminalInfo | null;
 
@@ -279,4 +280,113 @@ export function getTerminalInfo(): TerminalInfo {
 
   cachedTerminalInfo = { name: 'unknown' };
   return cachedTerminalInfo;
+}
+
+/** Whether this process runs in an SSH session. */
+export function isSshSession(
+  processEnv: NodeJS.ProcessEnv = process.env
+): boolean {
+  return Boolean(
+    processEnv.SSH_CONNECTION || processEnv.SSH_TTY || processEnv.SSH_CLIENT
+  );
+}
+
+/**
+ * Variables an emulator sets that outlive what hides it from
+ * {@link getTerminalInfo}: a shell in tmux keeps the environment the tmux
+ * server started with, and SSH clients forward `LC_*` by default. A tmux
+ * reattached from another emulator still names the first one. Over SSH
+ * alone, kitty and Ghostty are named by the `TERM` they set, which SSH
+ * forwards.
+ */
+const OUTER_TERMINAL_MARKERS: ReadonlyArray<{
+  name: string;
+  matches: () => boolean;
+}> = [
+  {
+    name: 'iTerm.app',
+    matches: () =>
+      Boolean(env('ITERM_SESSION_ID')) || env('LC_TERMINAL') === 'iTerm2',
+  },
+  {
+    name: 'ghostty',
+    matches: () =>
+      Boolean(env('GHOSTTY_RESOURCES_DIR')) || env('TERM') === 'xterm-ghostty',
+  },
+  {
+    name: 'kitty',
+    matches: () =>
+      Boolean(env('KITTY_WINDOW_ID') || env('KITTY_PID')) ||
+      env('TERM') === 'xterm-kitty',
+  },
+  { name: 'WezTerm', matches: () => Boolean(env('WEZTERM_EXECUTABLE')) },
+  {
+    name: 'alacritty',
+    matches: () =>
+      Boolean(env('ALACRITTY_WINDOW_ID') || env('ALACRITTY_SOCKET')),
+  },
+  {
+    name: 'vscode',
+    matches: () =>
+      Boolean(env('VSCODE_IPC_HOOK_CLI') || env('VSCODE_GIT_IPC_HANDLE')),
+  },
+  {
+    name: 'windows-terminal',
+    matches: () => Boolean(env('WT_SESSION') || env('WT_PROFILE_ID')),
+  },
+  {
+    name: 'JetBrains-JediTerm',
+    matches: () => env('TERMINAL_EMULATOR') === 'JetBrains-JediTerm',
+  },
+  {
+    name: 'Apple_Terminal',
+    matches: () => env('__CFBundleIdentifier') === 'com.apple.Terminal',
+  },
+  {
+    name: 'WarpTerminal',
+    matches: () =>
+      env('__CFBundleIdentifier')?.startsWith('dev.warp.') ?? false,
+  },
+];
+
+let cachedTerminalSession: TerminalSession | null = null;
+
+/**
+ * Whether this process runs under GNU screen. SSH forwards `TERM` but not
+ * `STY`, so a screen on the near side shows only as a bare `screen` TERM.
+ * Only the bare name, and only outside tmux, which is often configured as
+ * screen or screen-256color.
+ */
+export function isGnuScreenSession(
+  processEnv: NodeJS.ProcessEnv = process.env
+): boolean {
+  return (
+    Boolean(processEnv.STY) ||
+    (!processEnv.TMUX && processEnv.TERM === 'screen')
+  );
+}
+
+/**
+ * What sits between this process and the user's terminal, read once from
+ * the environment. SSH forwards `TERM` but not `TMUX` or `STY`, so a
+ * multiplexer on the near side is read from `TERM`.
+ */
+export function getTerminalSession(): TerminalSession {
+  if (cachedTerminalSession) return cachedTerminalSession;
+  const term = env('TERM');
+  const inTmux = Boolean(env('TMUX')) || (term?.startsWith('tmux') ?? false);
+  const inScreen = isGnuScreenSession();
+  const isSsh = isSshSession();
+  const outerTerminal =
+    inTmux || inScreen || isSsh
+      ? OUTER_TERMINAL_MARKERS.find((marker) => marker.matches())?.name
+      : undefined;
+  cachedTerminalSession = {
+    inTmux,
+    inScreen,
+    isSsh,
+    isWsl: isWsl(),
+    ...(outerTerminal && { outerTerminal }),
+  };
+  return cachedTerminalSession;
 }

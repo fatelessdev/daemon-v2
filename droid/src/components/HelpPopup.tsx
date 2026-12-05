@@ -16,6 +16,7 @@ import {
 import { isDroidsViewEnabled } from '@/services/droids-view/droidState';
 import { displayWidth as getDisplayWidth } from '@/utils/displayWidth';
 import { isWindowsLike } from '@/utils/isWsl';
+import { isTwoLevelTranscriptEnabled } from '@/utils/transcriptView';
 
 import type React from 'react';
 
@@ -23,6 +24,15 @@ interface HelpPopupProps {
   interactionMode?: DroidInteractionMode;
   autonomyLevel?: AutonomyLevel;
   width?: number;
+  /** Whether the composer behind the popup binds Ctrl+S to the stash */
+  canStashDraft?: boolean;
+  /**
+   * Opened where Ctrl+O cycles tool output folds, such as the fullscreen chat
+   * or a Workstream Control tab with the mouse.
+   */
+  fullscreen?: boolean;
+  /** The transcript behind the popup takes Ctrl+Home/End while the input is empty. */
+  ctrlHomeEnd?: boolean;
 }
 
 const isWindows = isWindowsLike();
@@ -148,7 +158,11 @@ function ModesBox({
   return (
     <HelpSection
       title={t('helpSections.modes')}
-      headerRight={<Text dimColor>{t('common:helpPopup.shiftTabHint')}</Text>}
+      headerRight={
+        <Text color={COLORS.text.muted}>
+          {t('common:helpPopup.shiftTabHint')}
+        </Text>
+      }
     >
       <ModeRow
         label={t('modes.auto')}
@@ -180,7 +194,9 @@ function AutonomyBox({ autonomyLevel }: { autonomyLevel: AutonomyLevel }) {
   return (
     <HelpSection
       title={t('helpSections.autonomyLevels')}
-      headerRight={<Text dimColor>{t('common:helpPopup.ctrlLHint')}</Text>}
+      headerRight={
+        <Text color={COLORS.text.muted}>{t('common:helpPopup.ctrlLHint')}</Text>
+      }
     >
       <ModeRow
         label={t('autonomyLevels.off')}
@@ -210,7 +226,13 @@ function AutonomyBox({ autonomyLevel }: { autonomyLevel: AutonomyLevel }) {
   );
 }
 
-function GettingStartedGuide({ width }: { width?: number }) {
+function GettingStartedGuide({
+  width,
+  fullscreen,
+}: {
+  width?: number;
+  fullscreen: boolean;
+}) {
   const { t } = useTranslation('common');
 
   return (
@@ -226,9 +248,7 @@ function GettingStartedGuide({ width }: { width?: number }) {
           <Text bold color={COLORS.primary}>
             {t('gettingStarted.title')}
           </Text>
-          <Text color={COLORS.primary} dimColor>
-            {t('gettingStarted.docsLink')}
-          </Text>
+          <Text color={COLORS.primary}>{t('gettingStarted.docsLink')}</Text>
         </Box>
 
         <Box paddingLeft={1} flexDirection="column" marginTop={1}>
@@ -316,7 +336,9 @@ function GettingStartedGuide({ width }: { width?: number }) {
           />
         </Box>
         <Box paddingLeft={1} marginTop={1} flexDirection="column">
-          <Text dimColor>{t('gettingStarted.workflowHint')}</Text>
+          <Text color={COLORS.text.muted}>
+            {t('gettingStarted.workflowHint')}
+          </Text>
         </Box>
       </Box>
 
@@ -324,7 +346,15 @@ function GettingStartedGuide({ width }: { width?: number }) {
         <NoteRow text={t('gettingStarted.tip1')} />
         <NoteRow text={t('gettingStarted.tip2')} />
         <NoteRow text={t('gettingStarted.tip3')} />
-        <NoteRow text={t('gettingStarted.tip4')} />
+        <NoteRow
+          text={t(
+            fullscreen
+              ? 'gettingStarted.tip4Fullscreen'
+              : isTwoLevelTranscriptEnabled()
+                ? 'gettingStarted.tip4TwoLevel'
+                : 'gettingStarted.tip4'
+          )}
+        />
         <NoteRow text={t('gettingStarted.tip5')} />
       </HelpSection>
     </Box>
@@ -336,11 +366,17 @@ function ShortcutsPanel({
   autonomyLevel,
   isJapanese,
   width,
+  canStashDraft,
+  fullscreen,
+  ctrlHomeEnd,
 }: {
   interactionMode: DroidInteractionMode;
   autonomyLevel: AutonomyLevel;
   isJapanese: boolean;
   width: number;
+  canStashDraft: boolean;
+  fullscreen: boolean;
+  ctrlHomeEnd: boolean;
 }) {
   const { t } = useTranslation('common');
 
@@ -364,6 +400,12 @@ function ShortcutsPanel({
           description={t('keybindings.clearInput')}
           keys="Double Esc / Ctrl+C"
         />
+        {canStashDraft ? (
+          <KeyBindingRow
+            description={t('keybindings.stashDraft')}
+            keys="Ctrl + S"
+          />
+        ) : null}
         <KeyBindingRow
           description={t('keybindings.rewind')}
           keys="Double Esc (input empty)"
@@ -392,7 +434,13 @@ function ShortcutsPanel({
           keys="Ctrl + N"
         />
         <KeyBindingRow
-          description={t('keybindings.toggleDetailedView')}
+          description={t(
+            fullscreen
+              ? 'keybindings.fullscreenToolOutput'
+              : isTwoLevelTranscriptEnabled()
+                ? 'keybindings.expandedView'
+                : 'keybindings.toggleDetailedView'
+          )}
           keys="Ctrl + O"
         />
         <KeyBindingRow
@@ -416,7 +464,7 @@ function ShortcutsPanel({
           keys="Ctrl + Shift + C"
         />
         <KeyBindingRow
-          description={t('keybindings.toggleAutoCompress')}
+          description={t('keybindings.toggleAutoCompact')}
           keys="Alt/Option + X"
         />
         <KeyBindingRow
@@ -427,6 +475,12 @@ function ShortcutsPanel({
           description={t('keybindings.transcriptScrollUserTurn')}
           keys="Alt + PgUp/PgDn"
         />
+        {ctrlHomeEnd ? (
+          <KeyBindingRow
+            description={t('keybindings.transcriptJumpOldestNewest')}
+            keys="Ctrl + Home/End"
+          />
+        ) : null}
       </HelpSection>
 
       <HelpSection title={t('helpSections.navigation')}>
@@ -461,10 +515,23 @@ function ShortcutsPanel({
   );
 }
 
+/**
+ * The columns Help draws in when offered `available`: all of them in its two
+ * columns, else only the shortcuts column's.
+ */
+export function getHelpPopupWidth(available: number): number {
+  return available >= WIDE_THRESHOLD
+    ? available
+    : Math.min(SHORTCUTS_PANEL_WIDTH, available);
+}
+
 export function HelpPopup({
   interactionMode = DroidInteractionMode.Auto,
   autonomyLevel = AutonomyLevel.Off,
   width,
+  canStashDraft = false,
+  fullscreen = false,
+  ctrlHomeEnd = fullscreen,
 }: HelpPopupProps) {
   const { i18n } = useTranslation('common');
   const isJapanese = i18n.language === SupportedLocale.Japanese;
@@ -483,10 +550,13 @@ export function HelpPopup({
             autonomyLevel={autonomyLevel}
             isJapanese={isJapanese}
             width={SHORTCUTS_PANEL_WIDTH}
+            canStashDraft={canStashDraft}
+            fullscreen={fullscreen}
+            ctrlHomeEnd={ctrlHomeEnd}
           />
         </Box>
         <Box flexGrow={1} marginLeft={1}>
-          <GettingStartedGuide />
+          <GettingStartedGuide fullscreen={fullscreen} />
         </Box>
       </Box>
     );
@@ -505,8 +575,11 @@ export function HelpPopup({
         autonomyLevel={autonomyLevel}
         isJapanese={isJapanese}
         width={panelWidth}
+        canStashDraft={canStashDraft}
+        fullscreen={fullscreen}
+        ctrlHomeEnd={ctrlHomeEnd}
       />
-      <GettingStartedGuide width={width} />
+      <GettingStartedGuide width={width} fullscreen={fullscreen} />
     </Box>
   );
 }

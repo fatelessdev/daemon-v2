@@ -10,7 +10,18 @@ export enum UpdaterStateType {
   Installing = 'installing',
   Complete = 'complete',
   Error = 'error',
-  PendingInstall = 'pending-install', // Windows: staged, needs restart to apply
+}
+
+/** Why an update finished without installing anything. */
+export enum UpdateSkipReason {
+  /** The release is older than the running version and rollbacks are off. */
+  Rollback = 'rollback',
+  /** The install directory does not accept writes. */
+  NotWritable = 'not-writable',
+  /** Another updater holds the update lock, or reclaimed it from this one. */
+  InProgress = 'in-progress',
+  /** The running executable is not the installed binary. */
+  NotInstalled = 'not-installed',
 }
 
 /**
@@ -23,16 +34,16 @@ export enum UpdateOutcome {
   Error = 'error',
   Cancelled = 'cancelled',
   BackgroundInProgress = 'background-in-progress',
-  PendingRestart = 'pending-restart', // Windows: update staged, restart needed
   UpdatedNoRestart = 'updated-no-restart', // POSIX: updated on disk, restart intentionally skipped
   Deferred = 'deferred', // waiting for authoritative org policy
 }
 
-/** What `preserveCurrentBinary` did before an in-place POSIX overwrite. */
+/** What `preserveCurrentBinary` did with the running binary before the swap. */
 export enum PreservedBinaryResult {
   Preserved = 'preserved',
-  /** Windows, or an explicit FACTORY_DROID_BINARY override already wins. */
+  /** An existing FACTORY_DROID_BINARY already points child spawns elsewhere. */
   Skipped = 'skipped',
+  /** The link failed, so the install continues without a preserved copy. */
   Failed = 'failed',
 }
 
@@ -51,7 +62,7 @@ export enum UpdateErrorCategory {
 
   /**
    * Writing to disk was denied by the OS (EACCES / EPERM after retries).
-   * Could be a stale updates directory with bad permissions, a policy
+   * Could be a stale update cache with bad permissions, a policy
    * restriction (AppLocker, WDAC, FSLogix), or SYSTEM-owned leftover files.
    * Unlike FileLocked, this does not resolve on its own.
    */

@@ -49,6 +49,18 @@ const ReadinessReportSchema = recordDroppingEmptyKeys(SignalEvaluationSchema);
 const ReadinessAppsSchema = recordDroppingEmptyKeys(AppDescriptionSchema);
 
 /**
+ * Application time in epoch milliseconds within the JavaScript Date range.
+ * Wire reads accept any finite value a newer writer sends; this bound applies
+ * where a stored or local value is interpreted as a date.
+ */
+export const ReadinessApplicationTimeSchema = z
+  .number()
+  .finite()
+  .min(-8_640_000_000_000_000)
+  .max(8_640_000_000_000_000)
+  .nullable();
+
+/**
  * Request body for POST /api/organization/agent-readiness-reports.
  */
 export const AgentReadinessReportUploadSchema = z.object({

@@ -2,12 +2,15 @@ import { SlashCommandName } from '@factory/common/slash-commands';
 import { WorktreeLifecycle } from '@factory/droid-sdk-core/protocol/droid';
 
 import type { SlashCommandPresentation } from '@/commands/types';
+import { MachinePickerCreateKind } from '@/components/droids-view/enums';
+import type { DroidTarget } from '@/components/droids-view/types';
 
 /**
  * Commands that act on the conversation on screen. The composer has none, so
  * it neither suggests nor runs them.
  */
 export const DROIDS_VIEW_HIDDEN_COMMANDS: readonly string[] = [
+  SlashCommandName.Compact,
   SlashCommandName.Compress,
   SlashCommandName.Handoff,
   SlashCommandName.RewindConversation,
@@ -23,6 +26,7 @@ export const DROIDS_VIEW_HIDDEN_COMMANDS: readonly string[] = [
   SlashCommandName.Share,
   SlashCommandName.LinkWork,
   SlashCommandName.Btw,
+  SlashCommandName.Side,
 ];
 
 /**
@@ -128,6 +132,31 @@ export const DROIDS_FOOTER_BRANCH_MAX_WIDTH = 32;
 /** Folder and machine columns once droids can run on other machines. */
 export const DROIDS_LIST_MACHINE_WIDTH = 14;
 
+/** A droid table's machine column, its state glyph included. */
+export const DROIDS_LIST_TABLE_MACHINE_WIDTH =
+  DROIDS_LIST_MACHINE_WIDTH + DROIDS_LIST_GLYPH_WIDTH;
+
+/** A droid table's pull request column at its narrowest, as `#1234`. */
+export const DROIDS_LIST_TABLE_PULL_REQUEST_WIDTH = 5;
+
+/** A droid table's credits column, as `212.4K`. */
+export const DROIDS_LIST_TABLE_CREDITS_WIDTH = 7;
+
+/**
+ * Columns before each of a droid table's columns after the title; the
+ * location and branch cells draw the same two-space gap themselves.
+ */
+export const DROIDS_LIST_TABLE_GAP = 2;
+
+/** Title columns a droid table keeps; a whole column hides before it gets fewer. */
+export const DROIDS_LIST_TABLE_MIN_TITLE_WIDTH = 30;
+
+/**
+ * Title columns a droid table keeps once its credits and machine columns
+ * are hidden; its pull request column hides before the title gets fewer.
+ */
+export const DROIDS_LIST_TABLE_PULL_REQUEST_MIN_TITLE_WIDTH = 16;
+
 /** Starts the id of the heading over the droids launched from one template. */
 export const DROIDS_LIST_TEMPLATE_GROUP_PREFIX = 'template-group:';
 
@@ -142,6 +171,26 @@ export const DROIDS_VIEW_PICKER_ROWS = 10;
 
 /** Fewest rows a picker lists, even when the terminal is too short for them. */
 export const DROIDS_VIEW_PICKER_MIN_ROWS = 3;
+
+/**
+ * Each machine picker create row: the section it ends, and the web app page it
+ * opens.
+ */
+export const DROIDS_VIEW_CREATE_ROWS: Readonly<
+  Record<
+    MachinePickerCreateKind,
+    { section: DroidTarget['kind']; path: string }
+  >
+> = {
+  [MachinePickerCreateKind.Computer]: {
+    section: 'machine',
+    path: '/settings/droid-computers',
+  },
+  [MachinePickerCreateKind.Environment]: {
+    section: 'template',
+    path: '/settings/environments',
+  },
+};
 
 /** The worktree step's rows, in order: no worktree, then each lifecycle. */
 export const DROIDS_VIEW_WORKTREE_OPTIONS: readonly (

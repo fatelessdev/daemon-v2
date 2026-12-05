@@ -1,7 +1,14 @@
 import { z } from 'zod';
 
-import { MAX_EVAL_TASK_CONCURRENCY } from './constants';
-import { DatasetVersionParamsSchema } from '../datasets/schemas';
+import {
+  DatasetParamsSchema,
+  DatasetRefQuerySchema,
+  FactoryDatasetRefSchema,
+} from '../datasets/schemas';
+import {
+  MAX_EVAL_TASK_CONCURRENCY,
+  MAX_EVAL_TRIALS_PER_TASK,
+} from './constants';
 
 /** Run ID of a platform eval run, which has a Prem `eval_runs` row. */
 export const PlatformEvalRunIdSchema = z.string().uuid();
@@ -15,13 +22,14 @@ export const EvalRunIdSchema = PlatformEvalRunIdSchema.brand<'EvalRunId'>().or(
 );
 
 /**
- * Body of the Factory-internal org-dataset-source mint. `name` and
- * `version` are the two halves of a `<name>@<version>` ref, and the run id
- * scopes the credentials the backend hands back.
+ * Body of the Factory-internal org-dataset-source mint. The run id scopes the
+ * credentials the backend hands back.
  */
-export const OrgDatasetSourceRequestSchema = DatasetVersionParamsSchema.extend({
+export const OrgDatasetSourceRequestSchema = DatasetParamsSchema.merge(
+  DatasetRefQuerySchema
+).extend({
   evalRunId: EvalRunIdSchema,
-}).strict();
+});
 
 /** A task verification's outputs, as a base64 gzipped tar, once its runner exits. */
 export const TaskVerificationStatusSchema = z.discriminatedUnion('finished', [
@@ -36,16 +44,36 @@ export const EvaluationTaskConcurrencySchema = z
   .min(1)
   .max(MAX_EVAL_TASK_CONCURRENCY);
 
+/** Trials per task accepted by launch requests. */
+export const EvaluationTrialCountSchema = z
+  .number()
+  .int()
+  .min(1)
+  .max(MAX_EVAL_TRIALS_PER_TASK);
+
 /**
  * A run's place in a benchmark round. A `rerun` supplies results that run
  * `replaces` lost (a trial, or an earlier rerun); a `gpu_lane` supplies
  * tasks its parent run `replaces` skipped. Which tasks is the run's own task
  * selection, so one rerun can replace several tasks of a run.
  */
+// Lowercased, so `replaces` matches the run id Prem returns for that run.
+const ReplacedEvalRunIdSchema = PlatformEvalRunIdSchema.toLowerCase();
+
 export const EvalRunLineageSchema = z.discriminatedUnion('role', [
   z.object({ role: z.literal('trial') }),
-  z.object({ role: z.literal('rerun'), replaces: PlatformEvalRunIdSchema }),
-  z.object({ role: z.literal('gpu_lane'), replaces: PlatformEvalRunIdSchema }),
+  z.object({ role: z.literal('rerun'), replaces: ReplacedEvalRunIdSchema }),
+  z.object({ role: z.literal('gpu_lane'), replaces: ReplacedEvalRunIdSchema }),
+]);
+
+/** Why a run ended in `error`, recorded by its runner or by the server. */
+export const EvalRunTerminalReasonSchema = z.enum([
+  'runner_disk_full',
+  'dispatch_failed',
+  'runner_lost',
+  'preparation_failed',
+  'execution_failed',
+  'agent_never_ran',
 ]);
 
 /**
@@ -58,15 +86,20 @@ export const InternalEvalRunStatusRequestSchema = z.discriminatedUnion(
   [
     z.object({
       status: z.literal('dispatched'),
-      dataset: z.string().regex(/^[^@]+@.+$/),
+      /** The dataset reference the run resolved, `[factory:]<name>[@<ref>]`. */
+      dataset: FactoryDatasetRefSchema,
       datasetDigest: z.string().nullable(),
       runnerImage: z.string().min(1),
       taskConcurrency: z.number().int().positive(),
+      nTrials: EvaluationTrialCountSchema,
       /** The submitter's name for the run; a round is a shared label prefix. */
       runLabel: z.string().min(1).max(256).optional(),
       lineage: EvalRunLineageSchema.optional(),
     }),
-    z.object({ status: z.literal('error') }),
+    z.object({
+      status: z.literal('error'),
+      terminalReason: EvalRunTerminalReasonSchema.optional().catch(undefined),
+    }),
   ]
 );
 
@@ -102,22 +135,70 @@ export const EvaluationSkillsSchema = z
     'Selected skills must have distinct names.'
   );
 
-/** Paths are relative to one skill directory; file bytes travel only through private staging. */
+/** One trial behind a task score, as `DatasetTaskScoresResponseSchema` lists it. */
+const DatasetTaskScoreTrialSchema = z.object({
+  evalRunId: PlatformEvalRunIdSchema,
+  trialName: z.string(),
+  runStartedAt: z.string(),
+  reward: z.number().nullable(),
+  exceptionType: z.string().nullable(),
+});
+
+/**
+ * Task content scores grouped by the configuration that produced them.
+ * `latestRun` and `recentTrials` are absent from a Prem that predates them.
+ */
+export const DatasetTaskScoresResponseSchema = z.object({
+  scores: z.array(
+    z.object({
+      model: z.string().nullable(),
+      reasoningEffort: z.string().nullable(),
+      agentName: z.string().nullable(),
+      agentVersion: z.string().nullable(),
+      agentBinarySha256: z.string().nullable(),
+      skills: z.array(EvaluationSkillSchema).nullable(),
+      trials: z.number(),
+      scoredTrials: z.number(),
+      meanReward: z.number().nullable(),
+      /**
+       * The same counts over every trial of the configuration's latest run
+       * (latest `runStartedAt`, then highest run id), however many it has.
+       */
+      latestRun: z
+        .object({
+          trials: z.number().int().nonnegative(),
+          scoredTrials: z.number().int().nonnegative(),
+          meanReward: z.number().nullable(),
+        })
+        .optional(),
+      /**
+       * The newest trials, newest run first; `trials` counts them all.
+       * `runStartedAt` is UTC ISO 8601 with milliseconds.
+       */
+      recentTrials: z.array(DatasetTaskScoreTrialSchema).optional(),
+    })
+  ),
+});
+
+/** A file path relative to one skill directory that hosted staging can write. */
+export const EvaluationSkillFilePathSchema = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine(
+    (value) =>
+      !value.includes('\\') &&
+      !value.includes('\0') &&
+      value
+        .split('/')
+        .every((part) => part !== '' && part !== '.' && part !== '..'),
+    'Skill files require contained relative paths.'
+  );
+
+/** File bytes travel only through private staging. */
 const EvaluationSkillFileSchema = z
   .object({
-    path: z
-      .string()
-      .min(1)
-      .max(512)
-      .refine(
-        (value) =>
-          !value.includes('\\') &&
-          !value.includes('\0') &&
-          value
-            .split('/')
-            .every((part) => part !== '' && part !== '.' && part !== '..'),
-        'Skill files require contained relative paths.'
-      ),
+    path: EvaluationSkillFilePathSchema,
     content: z
       .string()
       .max(1_400_000)
@@ -159,9 +240,6 @@ export const EvaluationSkillBundlesSchema = z
       ) <= 4_000_000,
     'Skill selections require distinct names and at most 4 MB of encoded files.'
   );
-
-/** Actionable terminal reasons reported by the eval runner. */
-export const EvalRunTerminalReasonSchema = z.enum(['runner_disk_full']);
 
 /** Lifecycle values the eval pipeline writes to `eval_runs.status`. */
 export const EvalRunStatusSchema = z.enum([

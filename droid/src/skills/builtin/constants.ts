@@ -16,6 +16,17 @@ export const WEB_LOOKUP_RULE_PLACEHOLDER = '{{WEB_LOOKUP_RULE}}';
 // expands, so every skill searches the same way and skips the folders
 // `findChildGitRepos` skips. Each skill states what to do when none is found.
 export const LOCATE_REPOSITORY_PLACEHOLDER = '{{LOCATE_REPOSITORY}}';
+
+// The Office skills share how they treat a file the user already has, through
+// a placeholder `loadBuiltinSkill` expands. Each skill keeps its own library
+// choice and verification check after it.
+export const EDIT_EXISTING_FILE_PLACEHOLDER = '{{EDIT_EXISTING_FILE}}';
+export const EDIT_EXISTING_FILE_INSTRUCTIONS = `- Open the file at its own path. Do not rebuild it from scratch.
+- Change only what the user asked for, and leave everything else as it is.
+- Save it to the same path, unless the user asks for a copy somewhere else or
+  the steps for this format below call for one.
+- Reopen the saved file to verify it as described below, then tell the user
+  the path of the file you saved.`;
 export const LOCATE_REPOSITORY_INSTRUCTIONS = `Run \`git rev-parse --is-inside-work-tree 2>/dev/null\` to check whether the current directory is inside a git repository.
 
 - If it prints \`true\`, use the current repository.
@@ -29,14 +40,13 @@ export const SKILL_NAME_MISSION_WORKER_BASE = 'mission-worker-base';
 export const SKILL_NAME_SCRUTINY_VALIDATOR = 'scrutiny-validator';
 // User testing validation (single feature that spawns subagents)
 export const SKILL_NAME_USER_TESTING_VALIDATOR = 'user-testing-validator';
-export const SKILL_NAME_HANDOFF_TO_DROID_COMPUTER = 'handoff-to-droid-computer';
 
 // Orchestrator System Prompt (this is the only prompt that is injected directly, not as a skill)
 
 export const AGENT_BROWSER_SKILL_DESKTOP_CDP_SECTION = `
 ## Factory Desktop Embedded Browser Pane (IMPORTANT - READ FIRST)
 
-**First decide whether the task needs a real browser.** Prefer ${LOOKUP_TOOL_PREFERENCE_PLACEHOLDER}. A desktop browser being available is not a reason to use it. URL-only \`agent-browser read <url>\` fetches do not need CDP or an open pane.
+**First decide whether the task needs a real browser.** Prefer ${LOOKUP_TOOL_PREFERENCE_PLACEHOLDER}. A desktop browser being available is not a reason to use it. Pages you open show in the user's browser pane, so open one only when the user should see it. To read a page without showing it, use \`agent-browser read <url>\`: it fetches the page without the browser, so it runs no JavaScript and has no signed-in cookies.
 
 **When a real browser is necessary, check \`FACTORY_DESKTOP_CDP_PORT\` before launching it.** If it is set, use \`--cdp "$AGENT_BROWSER_CDP"\` so agent-browser drives the embedded browser pane the user can see. Do NOT launch a headless browser when this env var is available.
 
@@ -55,7 +65,7 @@ Preserve Factory's \`AGENT_BROWSER_CDP\` and \`AGENT_BROWSER_SESSION\` values. O
 
 **Pinned tabs**: When pinning is enabled (\`AGENT_BROWSER_PIN_TAB=1\` or a sticky \`--pin-tab\`), a fresh agent-browser session creates its own tab. Later commands and daemon restarts reuse that binding, even if another session changes tabs. A closed bound tab returns \`tab_gone\` instead of adopting a survivor. Recover with \`agent-browser --cdp "$AGENT_BROWSER_CDP" tab new <url>\`, or use \`tab list\` and deliberately select an appropriate existing tab. Never switch to an arbitrary surviving tab just to suppress the error. Pinning requires desktop tab lifecycle support; an available CDP port alone does not imply it.
 
-In the desktop app, your first browser command opens your own tab; prefer \`open <url>\` over \`tab new\` for your first page.
+In the desktop app, your first browser command opens your own tab only when it calls \`agent-browser\` directly, not through a shell function, \`bash -c\` or \`eval\`; prefer \`open <url>\` over \`tab new\` for your first page.
 
 Pinning is sticky: \`AGENT_BROWSER_PIN_TAB=0\` does not clear an existing pin; \`--no-pin-tab\` explicitly turns it off. Separate daemon names and pinned tabs are cooperative tab ownership, not access isolation. Desktop tabs still share cookies and storage.
 
@@ -64,6 +74,8 @@ To drive a browser other than the desktop pane, put its literal port or URL on e
 **One-off commands**: Use explicit CDP commands, for example: \`agent-browser --cdp "$AGENT_BROWSER_CDP" open <url>\`.
 
 **Local files**: When \`FACTORY_DESKTOP_CDP_PORT\` is set, use \`file://\` URLs directly (the desktop browser pane has file access). Do NOT use \`--allow-file-access\` with CDP -- that flag only applies when launching a new browser. Example: \`agent-browser --cdp "$AGENT_BROWSER_CDP" open file:///path/to/file.html\`
+
+**Hidden tabs**: \`screenshot\` works on a desktop tab only while it is showing in the user's browser pane, and \`click\` only after the tab has been shown there once. If either reports that the tab is not visible or has never been shown, ask the user to open the browser pane, or use the snapshot text and console output as your evidence instead.
 
 **Reload**: Do NOT use \`agent-browser reload\` with CDP -- it can reload the entire desktop app. Instead, re-open the current URL: \`agent-browser --cdp "$AGENT_BROWSER_CDP" open <same-url>\`
 

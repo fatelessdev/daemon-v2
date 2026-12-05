@@ -2,6 +2,7 @@ import { readFileSync } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
 
+import { writeFileSync as writeFileAtomicSync } from 'atomically';
 import { v4 as uuidv4 } from 'uuid';
 
 import {
@@ -28,6 +29,7 @@ import {
 } from '@factory/utils/mission';
 import { sanitizeSkillName } from '@factory/utils/skills';
 
+import { isInSideChat } from '@/agent/turnContext';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import { runOutsideAgentRuntimeScope } from '@/runtime/agent/AgentRuntimeScope';
 import { getCloudSyncService } from '@/services/CloudSyncService';
@@ -292,6 +294,18 @@ export class MissionFileService {
   }
 
   /**
+   * A /btw side chat carries its main session's mission tags so it can read
+   * the mission, but the mission belongs to main.
+   */
+  private assertMayWrite(): void {
+    if (isInSideChat()) {
+      throw new MetaError('A side chat cannot change mission state', {
+        baseSessionId: this.baseSessionId,
+      });
+    }
+  }
+
+  /**
    * Get the mission directory path
    */
   getMissionDir(): string {
@@ -378,6 +392,7 @@ export class MissionFileService {
    * Initialize the mission directory structure
    */
   async initializeMissionDir(): Promise<void> {
+    this.assertMayWrite();
     await fs.mkdir(this.missionDir, { recursive: true });
   }
 
@@ -409,6 +424,7 @@ export class MissionFileService {
   private async writeArtifactLayoutMarker(
     marker: ArtifactLayoutMarker
   ): Promise<void> {
+    this.assertMayWrite();
     await fs.writeFile(
       this.artifactLayoutMarkerPath,
       JSON.stringify(marker, null, 2)
@@ -438,6 +454,7 @@ export class MissionFileService {
   }
 
   async ensureCanonicalArtifactLayout(): Promise<CanonicalArtifactLayoutResult> {
+    this.assertMayWrite();
     const state = await this.readState();
     const marker = await this.readCanonicalArtifactLayoutMarker();
     if (
@@ -777,15 +794,30 @@ export class MissionFileService {
       const content = await fs.readFile(this.stateFilePath, 'utf-8');
       return JSON.parse(content) as MissionStateFile;
     } catch (error) {
-      const errorCode = (error as NodeJS.ErrnoException).code;
-      if (errorCode !== 'ENOENT') {
-        logWarn('[MissionFileService] Failed to read state.json', {
-          baseSessionId: this.baseSessionId,
-          path: this.stateFilePath,
-          cause: error,
-        });
-      }
+      this.handleReadStateError(error);
       return null;
+    }
+  }
+
+  /** The state file as it is when called, read without yielding. */
+  readStateSync(): MissionStateFile | null {
+    try {
+      const content = readFileSync(this.stateFilePath, 'utf-8');
+      return JSON.parse(content) as MissionStateFile;
+    } catch (error) {
+      this.handleReadStateError(error);
+      return null;
+    }
+  }
+
+  private handleReadStateError(error: unknown): void {
+    const errorCode = (error as NodeJS.ErrnoException).code;
+    if (errorCode !== 'ENOENT') {
+      logWarn('[MissionFileService] Failed to read state.json', {
+        baseSessionId: this.baseSessionId,
+        path: this.stateFilePath,
+        cause: error,
+      });
     }
   }
 
@@ -798,8 +830,12 @@ export class MissionFileService {
    * Write the mission state file (system-managed only)
    */
   async writeState(state: MissionStateFile): Promise<void> {
+    this.assertMayWrite();
     state.updatedAt = new Date().toISOString();
-    await fs.writeFile(this.stateFilePath, JSON.stringify(state, null, 2));
+    // Synchronous, so no signal handler runs between the temporary file's
+    // creation and its rename: `atomically` unlinks temporary files still in
+    // flight when a signal arrives, and the process outlives some signals.
+    writeFileAtomicSync(this.stateFilePath, JSON.stringify(state, null, 2));
     this.syncMissionMetadataToCloud();
   }
 
@@ -971,7 +1007,12 @@ export class MissionFileService {
       milestone: normalizedMilestone,
       // System-managed fields with defaults
       status: feature.status || FeatureStatus.Pending,
-      workerSessionIds: feature.workerSessionIds || [],
+      // Only non-blank strings name a worker session.
+      workerSessionIds: Array.isArray(feature.workerSessionIds)
+        ? feature.workerSessionIds.filter(
+            (id): id is string => typeof id === 'string' && id.trim() !== ''
+          )
+        : [],
       currentWorkerSessionId: feature.currentWorkerSessionId ?? null,
       completedWorkerSessionId: feature.completedWorkerSessionId ?? null,
     };
@@ -1049,7 +1090,9 @@ export class MissionFileService {
    * Write the features file
    */
   async writeFeatures(features: FeaturesFile): Promise<void> {
-    await fs.writeFile(
+    this.assertMayWrite();
+    // Synchronous for the reason given in writeState.
+    writeFileAtomicSync(
       this.featuresFilePath,
       JSON.stringify(features, null, 2)
     );
@@ -1602,6 +1645,7 @@ export class MissionFileService {
    * Append an entry to the progress log (JSONL format)
    */
   async appendProgressLog(entry: ProgressLogEntry): Promise<void> {
+    this.assertMayWrite();
     const entryWithTimestamp = {
       ...entry,
       timestamp: entry.timestamp || new Date().toISOString(),
@@ -1795,6 +1839,7 @@ export class MissionFileService {
     handoffFile?: string;
     handoff: Handoff;
   }): Promise<void> {
+    this.assertMayWrite();
     const entryWithTimestamp = {
       ...entry,
       timestamp: new Date().toISOString(),
@@ -1833,6 +1878,7 @@ export class MissionFileService {
     handoff: Handoff;
     preferredFilePath?: string;
   }): Promise<string> {
+    this.assertMayWrite();
     // Store per-worker handoffs inside the mission directory so they travel with mission state.
     const dir = path.join(this.missionDir, 'handoffs');
     await fs.mkdir(dir, { recursive: true });
@@ -1959,6 +2005,7 @@ export class MissionFileService {
     milestone?: string;
     skeleton: string;
   }): Promise<void> {
+    this.assertMayWrite();
     const entryWithTimestamp = {
       ...entry,
       timestamp: new Date().toISOString(),
@@ -1993,6 +2040,7 @@ export class MissionFileService {
    * Write the mission AGENTS.md
    */
   async writeAgentsMd(content: string): Promise<void> {
+    this.assertMayWrite();
     await fs.writeFile(this.agentsMdPath, content);
   }
 
@@ -2025,6 +2073,7 @@ export class MissionFileService {
    * Write the mission file (accepted proposal)
    */
   async writeMissionMd(title: string, content: string): Promise<void> {
+    this.assertMayWrite();
     const fullContent = `# ${title}\n\n${content}`;
     await fs.writeFile(this.missionMdPath, fullContent);
     this.syncMissionMetadataToCloud();
@@ -2040,6 +2089,7 @@ export class MissionFileService {
    * Store the working directory for this mission
    */
   async writeWorkingDirectory(workingDirectory: string): Promise<void> {
+    this.assertMayWrite();
     await fs.writeFile(this.workingDirectoryPath, workingDirectory, 'utf-8');
     this.syncMissionMetadataToCloud();
   }
@@ -2067,8 +2117,12 @@ export class MissionFileService {
    * Returns null if file doesn't exist or is invalid JSON.
    */
   async readModelSettings(): Promise<MissionModelSettings | null> {
+    return this.readModelSettingsSync();
+  }
+
+  private readModelSettingsSync(): MissionModelSettings | null {
     try {
-      const content = await fs.readFile(this.modelSettingsPath, 'utf-8');
+      const content = readFileSync(this.modelSettingsPath, 'utf-8');
       return JSON.parse(content) as MissionModelSettings;
     } catch (error) {
       const errorCode = (error as NodeJS.ErrnoException).code;
@@ -2113,14 +2167,15 @@ export class MissionFileService {
   async writeModelSettings(
     settings: Partial<MissionModelSettings>
   ): Promise<void> {
-    // Read existing settings to merge
-    const existing = (await this.readModelSettings()) ?? {};
+    this.assertMayWrite();
+    // Read, merge and replace with no await between them, so a second call
+    // cannot merge into settings this one is about to replace.
+    const existing = this.readModelSettingsSync() ?? {};
     const merged: MissionModelSettings = { ...existing, ...settings };
 
-    await fs.writeFile(
+    writeFileAtomicSync(
       this.modelSettingsPath,
-      JSON.stringify(merged, null, 2),
-      'utf-8'
+      JSON.stringify(merged, null, 2)
     );
 
     logInfo('[MissionFileService] Wrote mission model settings', {
@@ -2175,6 +2230,7 @@ export class MissionFileService {
   async writeStandardModelsToRestore(
     record: MissionStandardModelsToRestore
   ): Promise<void> {
+    this.assertMayWrite();
     await fs.writeFile(
       this.standardModelsToRestorePath,
       JSON.stringify(record, null, 2),
@@ -2183,6 +2239,7 @@ export class MissionFileService {
   }
 
   async clearStandardModelsToRestore(): Promise<void> {
+    this.assertMayWrite();
     await fs.rm(this.standardModelsToRestorePath, { force: true });
   }
 
@@ -2228,6 +2285,7 @@ export class MissionFileService {
     customModels: CustomModel[],
     auxiliaryModels: Parameters<typeof toRuntimeCustomModelsSnapshot>[1] = []
   ): Promise<string> {
+    this.assertMayWrite();
     await this.initializeMissionDir();
 
     const { settings, omitted } = toRuntimeCustomModelsSnapshot(

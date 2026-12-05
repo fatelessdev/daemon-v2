@@ -21,12 +21,13 @@ import type { Droid } from '@/services/droids-view/types';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import type { MachineInventoryState } from '@/services/machines/types';
 import { getRoutableMachines } from '@/services/machines/utils';
-import { isMissionsV2TuiFlagEnabled } from '@/services/mission/missionV2Access';
+import { isMissionsV2TuiEnabled } from '@/services/mission/missionV2Access';
 import { MissionRosterCallReason } from '@/services/mission-v2/enums';
 import {
   buildMissionAgentDroids,
   buildMissionRoster,
   getMissionRosterCounts,
+  listTaskSubagents,
   readMissionLiveSession,
   readMissionParticipants,
   readRosterToolResults,
@@ -78,14 +79,16 @@ const getNoHeldMissionAgents = () => NO_HELD_MISSION_AGENTS;
  * and while `missions_v2_tui` is off. Holding it lists the agents whenever the
  * lead spawns, messages or interrupts one, and as the roster store's own
  * relists decide. The participants' daemons report their state without
- * this TUI loading them.
+ * this TUI loading them. `taskRoster`, the session on screen's Task
+ * subagents as `useSessionRoster` follows them, nests under its row.
  */
 export function useMissionRoster(
   sessionId: string | null,
-  tags: readonly SessionTag[] | null | undefined
+  tags: readonly SessionTag[] | null | undefined,
+  taskRoster: MissionRosterModel | null
 ): MissionRosterModel | null {
   const inventory = getMachineInventory();
-  const enabled = isMissionsV2TuiFlagEnabled();
+  const enabled = isMissionsV2TuiEnabled();
   const identity = useMemo(
     () =>
       enabled && sessionId
@@ -121,6 +124,15 @@ export function useMissionRoster(
   }, [identity, sessionMachineId, store]);
 
   const [liveTick, setLiveTick] = useState(0);
+  // The Task roster's previews are held while a roster panel is open, so a
+  // panel opened before the first Task subagent holds them once it starts.
+  const [previewHolds, setPreviewHolds] = useState(0);
+  const holdsPreviews = previewHolds > 0;
+  const holdTaskPreviews = taskRoster?.holdPreviews;
+  useEffect(
+    () => (holdsPreviews ? holdTaskPreviews?.() : undefined),
+    [holdsPreviews, holdTaskPreviews]
+  );
   // Where the lead's transcript was read, kept while the screen moves
   // between the mission's sessions.
   const toolResultCursorRef = useRef<{
@@ -149,13 +161,9 @@ export function useMissionRoster(
       toolResultCursorRef.current = null;
       readLeadToolResults();
     }
-    const readRosterSessionIds = () => [
-      missionId,
-      ...store.getSnapshot().agents.map((agent) => agent.sessionId),
-    ];
     // An agent's Task children change its row too.
     const showsOnRoster = (id: string) => {
-      const ids = readRosterSessionIds();
+      const ids = store.getParticipantSessionIds();
       if (ids.includes(id)) return true;
       const parentId = ssm
         .getSessionManager(id)
@@ -171,7 +179,7 @@ export function useMissionRoster(
     const readShown = () => {
       const showsPreviews = store.showsPreviews();
       return JSON.stringify(
-        readRosterSessionIds().map((id) => {
+        store.getParticipantSessionIds().map((id) => {
           const live = readMissionLiveSession(ssm, id, id !== missionId);
           if (live && !showsPreviews) {
             return { ...live, preview: null, lastActivityAt: null };
@@ -341,6 +349,7 @@ export function useMissionRoster(
       previews: missionSnapshot.previews,
       activityAt: missionSnapshot.activityAt,
       machines,
+      subagents: taskRoster ? listTaskSubagents(taskRoster.roster) : NO_DROIDS,
     });
     return {
       identity,
@@ -353,18 +362,28 @@ export function useMissionRoster(
       machinesById,
       refresh: () => {
         void store.refresh(MissionRosterCallReason.Request);
+        taskRoster?.refresh();
       },
       holdMachines: () => inventory.holdConnections(),
       holdPullRequests: () => store.holdPullRequests(),
       holdPreviews: () => {
         const release = store.holdPanel();
+        setPreviewHolds((holds) => holds + 1);
         // The previews the roster drew without a panel may be stale.
         setLiveTick((tick) => tick + 1);
-        return release;
+        return () => {
+          release();
+          setPreviewHolds((holds) => holds - 1);
+        };
       },
       pullRequestStatus: isCliHostedActionAvailable(getRuntimeAuthConfig)
         ? getPullRequestStatusStore(`mission:${identity.missionId}`)
         : null,
+      listedAgents: new Map(
+        missionSnapshot.agents.map((agent) => [agent.sessionId, agent])
+      ),
+      listedLeadCredits: missionSnapshot.leadFactoryCredits,
+      listedLeadCreatedAt: missionSnapshot.leadCreatedAt,
     };
     // liveTick re-reads the sessions this TUI has loaded and what the
     // others' daemons report.
@@ -377,6 +396,7 @@ export function useMissionRoster(
     liveTick,
     store,
     inventory,
+    taskRoster,
   ]);
   return model;
 }

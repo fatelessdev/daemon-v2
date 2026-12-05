@@ -272,8 +272,8 @@ export function getMcpConfigPresenceSync(
   markServersEnabled(pluginNames?.org ?? [], disabledByName);
 
   const presence: McpConfigPresence = {
-    count: disabledByName.size,
-    hasEnabled: [...disabledByName.values()].some((disabled) => !disabled),
+    enabledCount: [...disabledByName.values()].filter((disabled) => !disabled)
+      .length,
     hasError,
   };
   presenceByGitRoot.delete(cacheKey);

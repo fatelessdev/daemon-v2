@@ -1,13 +1,16 @@
 import chalk from 'chalk';
 import { Box, Text } from 'ink';
-import { useMemo } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import { getThemedColors } from '@/components/chat/themedColors';
 import { wrapStyledTextToPhysicalRows } from '@/components/chat/wrapText';
 import { UnifiedDiffRenderer } from '@/components/UnifiedDiffRenderer';
 import { useLanguageFromFilePath } from '@/hooks/useLanguageFromFilePath';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToEffectiveSettings,
+} from '@/services/SettingsService';
 import { padToWidth } from '@/utils/ansi-utils';
 import { computeWordDiffs } from '@/utils/diff-utils';
 import { displayWidth } from '@/utils/displayWidth';
@@ -610,7 +613,9 @@ export function DiffRenderer({
   const language = useLanguageFromFilePath(filePath);
 
   // Get the user's diff mode preference
-  const diffMode = getSettingsService().getDiffMode();
+  const diffMode = useSyncExternalStore(subscribeToEffectiveSettings, () =>
+    getSettingsService().getDiffMode()
+  );
 
   // If using unified mode, render the traditional unified diff
   if (diffMode === 'unified') {

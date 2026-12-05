@@ -5,6 +5,9 @@ import {
   type CustomModel,
   type GeneralSettings,
   type ManagedSettings,
+  type McpServerConfig,
+  type McpSettings,
+  type ModelPolicy,
   type SessionDefaultSettings,
   type Settings,
   type SkillSettings,
@@ -12,35 +15,60 @@ import {
   type TrustedFolders,
   ResolvedSettings,
 } from '@factory/common/settings';
-import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
-import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
+import {
+  MachineType,
+  resolveMachineType,
+} from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  getBedrockRequestMetadataViolation,
+  SettingsLevel,
+} from '@factory/droid-sdk-core/protocol/settings';
 import { EnvironmentVariable, resolveEnv } from '@factory/environment';
 import { logWarn, Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
-import { PROVIDER_PUBLIC_BASE_URLS } from '@factory/utils/llm';
+import { canonicalJsonStringify, isRecord } from '@factory/utils/json';
+import { isLatestModelAlias } from '@factory/utils/llm';
+import { normalizeServerName, toOrgMcpServerNameKey } from '@factory/utils/mcp';
 import {
+  findCustomModel,
   isAwsBedrockEndpointUrl,
   isCustomModelBaseUrlAllowed,
+  isKnownByokProviderEndpointUrl,
+  isOpenAIBedrockCustomModel,
   isRecognizedModelId,
+  resolveAzureCustomModel,
   stripExecutableCredentialCommands,
 } from '@factory/utils/models';
+import {
+  combineReasoningEffortRules,
+  isReasoningEffortPolicyEnabled,
+  validateModelAccess,
+} from '@factory/utils/models/policy';
 import {
   createResolutionEvent,
   mergeOutputStyleSettings,
   mergeSandboxLevelUpdate,
   resolvedSettings,
   SUBAGENT_INHERIT_MODEL,
+  SUBAGENT_SETTING_KEYS,
+  type SubagentSettingKey,
 } from '@factory/utils/settings';
 import { sanitizeSkillName } from '@factory/utils/skills';
 
+import { getProcessEnvironmentVariable } from '../../environment/src';
+import { getFlag } from '../../feature-flags/src';
+import { isPathEqualOrDescendant } from '../../shell/src/path-comparison';
 import { SettingsOrigin, SettingsRuleResolutionDiagnosticCode } from './enums';
 import { FactorySettingsFolder } from './FactorySettingsFolder';
 import { mergeCommands } from './mergeCommands';
 import { mergeDroids } from './mergeDroids';
-import { mergeGeneral } from './mergeGeneral';
-import { mergeHooks } from './mergeHooks';
+import { mergeGeneral, unionDisabledReasoningEfforts } from './mergeGeneral';
+import { createHookScopeProjection, mergeHooks } from './mergeHooks';
 import { mergeMcp } from './mergeMcp';
-import { getImageModelCatalog } from './ModelProviders';
+import {
+  getImageModelCatalog,
+  isAzureFoundryByokEnabled,
+} from './ModelProviders';
 import {
   isScopeBelowPluginPolicy,
   resolveStrictPluginPolicyLevel,
@@ -48,11 +76,14 @@ import {
 import {
   expandCustomModelEnvRefs,
   findCustomModelEnvRefFields,
+  findUnresolvedBedrockEnvVarRefs,
+  findUnresolvedCustomModelCredential,
+  replacesCustomModelApiKey,
   withholdCustomModelEnvRefs,
   getCustomModelCredentialTrust,
+  parseHookSettings,
+  resolveAzureCustomModelForRuntime,
 } from './SettingsParsing';
-import { getFlag } from '../../feature-flags/src';
-import { isPathEqualOrDescendant } from '../../shell/src/path-comparison';
 
 import type {
   MarketplaceSettingsLevel,
@@ -145,13 +176,22 @@ export function mergeSkills(
   return result;
 }
 
+/**
+ * What an update merges into. settings.json is written by hand too, and a
+ * value of any other shape (a list of trusted folders, say) has no members to
+ * keep: spreading it would store its indexes or characters as keys.
+ */
+function mergeBase<T extends object>(current: T | undefined): T | undefined {
+  return isRecord(current) ? current : undefined;
+}
+
 function mergeEntryPatch<T>(
   current: Record<string, T> | undefined,
   patch: Record<string, T | undefined> | undefined
 ): Record<string, T> {
   const merged = createNullPrototypeRecord<T>();
 
-  for (const [key, value] of Object.entries(current ?? {})) {
+  for (const [key, value] of Object.entries(mergeBase(current) ?? {})) {
     merged[key] = value;
   }
 
@@ -168,14 +208,26 @@ function mergeEntryPatch<T>(
 
 export function mergeUpdates(
   current: Settings,
-  updates: SettingsUpdate
+  updates: SettingsUpdate,
+  /**
+   * Told each general setting the update merges into where `current` holds a
+   * value that is not a map, so the update's value takes its place.
+   */
+  onReplaced?: (setting: string) => void
 ): Settings {
   let mergedGeneral = current.general;
+  const held = <K extends keyof GeneralSettings>(setting: K) => {
+    const value = current.general?.[setting];
+    if (isRecord(value)) return value;
+    if (value !== undefined) onReplaced?.(setting);
+    return undefined;
+  };
 
   if (updates.general !== undefined && updates.general !== null) {
     const {
       trustedFolders: trustedFolderUpdates,
       enabledPlugins: enabledPluginUpdates,
+      extraKnownMarketplaces: marketplaceUpdates,
       ...generalUpdates
     } = updates.general;
     mergedGeneral = {
@@ -193,45 +245,45 @@ export function mergeUpdates(
       sessionDefaultSettings:
         updates.general.sessionDefaultSettings !== undefined
           ? {
-              ...current.general?.sessionDefaultSettings,
+              ...held('sessionDefaultSettings'),
               ...updates.general.sessionDefaultSettings,
             }
           : current.general?.sessionDefaultSettings,
       subagentModelSettings:
         updates.general.subagentModelSettings !== undefined
           ? {
-              ...current.general?.subagentModelSettings,
+              ...held('subagentModelSettings'),
               ...updates.general.subagentModelSettings,
             }
           : current.general?.subagentModelSettings,
       missionModelSettings:
         updates.general.missionModelSettings !== undefined
           ? {
-              ...current.general?.missionModelSettings,
+              ...held('missionModelSettings'),
               ...updates.general.missionModelSettings,
             }
           : current.general?.missionModelSettings,
       ideExtensionPromptedAt:
         updates.general.ideExtensionPromptedAt !== undefined
           ? {
-              ...current.general?.ideExtensionPromptedAt,
+              ...held('ideExtensionPromptedAt'),
               ...updates.general.ideExtensionPromptedAt,
             }
           : current.general?.ideExtensionPromptedAt,
       ideActivationNudgedForVersion:
         updates.general.ideActivationNudgedForVersion !== undefined
           ? {
-              ...current.general?.ideActivationNudgedForVersion,
+              ...held('ideActivationNudgedForVersion'),
               ...updates.general.ideActivationNudgedForVersion,
             }
           : current.general?.ideActivationNudgedForVersion,
-      // Trust and plugin entries merge per key (see SettingsUpdate):
+      // Trust, plugin and marketplace entries merge per key (see SettingsUpdate):
       // replacing a map wholesale would let concurrent CLI processes clobber
       // each other's decisions.
       ...(trustedFolderUpdates !== undefined
         ? {
             trustedFolders: mergeEntryPatch(
-              current.general?.trustedFolders,
+              held('trustedFolders'),
               trustedFolderUpdates
             ),
           }
@@ -239,8 +291,16 @@ export function mergeUpdates(
       ...(enabledPluginUpdates !== undefined
         ? {
             enabledPlugins: mergeEntryPatch(
-              current.general?.enabledPlugins,
+              held('enabledPlugins'),
               enabledPluginUpdates
+            ),
+          }
+        : {}),
+      ...(marketplaceUpdates !== undefined
+        ? {
+            extraKnownMarketplaces: mergeEntryPatch(
+              held('extraKnownMarketplaces'),
+              marketplaceUpdates
             ),
           }
         : {}),
@@ -278,6 +338,81 @@ export function mergeUpdates(
         : undefined,
     commands: updates.commands !== undefined ? updates.commands : undefined,
   };
+}
+
+type GeneralSettingsUpdate = NonNullable<SettingsUpdate['general']>;
+
+/** A record with entries; any other value, `{}` included, is one leaf. */
+function isBranch(value: unknown): value is Record<string, unknown> {
+  return isRecord(value) && Object.keys(value).length > 0;
+}
+
+/**
+ * What of `update` stays in effect when mergeUpdates applies `written` after
+ * it; undefined once `written` sets all of it. Each leaf of `update` merges
+ * as a marker of its own, so a leaf is kept exactly where the write's merge
+ * keeps its marker: one sandbox branch, one session-defaults entry, one
+ * trusted folder, or one whole setting.
+ */
+export function withoutWrittenGeneralSettings(
+  update: GeneralSettingsUpdate | undefined,
+  written: GeneralSettingsUpdate | undefined
+): GeneralSettingsUpdate | undefined {
+  if (!update || !written) return update;
+  const leaves = new Map<object, unknown>();
+  const mark = (value: unknown): object => {
+    if (isBranch(value)) {
+      return Object.fromEntries(
+        Object.entries(value).map(([key, child]) => [key, mark(child)])
+      );
+    }
+    const marker = {};
+    leaves.set(marker, value);
+    return marker;
+  };
+  const keep = (marked: object, merged: unknown): [unknown] | undefined => {
+    if (leaves.has(marked)) {
+      return marked === merged ? [leaves.get(marked)] : undefined;
+    }
+    const kept = Object.entries(marked).flatMap(([key, child]) => {
+      const survivor = keep(
+        child as object,
+        isRecord(merged) ? merged[key] : undefined
+      );
+      return survivor ? [[key, survivor[0]] as const] : [];
+    });
+    return kept.length > 0 ? [Object.fromEntries(kept)] : undefined;
+  };
+  const marked = mark(update);
+  const { general } = mergeUpdates(
+    { general: marked as GeneralSettings },
+    { general: written }
+  );
+  return keep(marked, general)?.[0] as GeneralSettingsUpdate | undefined;
+}
+
+/**
+ * One general update that mergeUpdates applies as it applies `first` and
+ * then `second`: `second`, with what of `first` it leaves in effect.
+ */
+export function composeGeneralUpdates(
+  first: GeneralSettingsUpdate | undefined,
+  second: GeneralSettingsUpdate
+): GeneralSettingsUpdate {
+  const union = (
+    earlier: Record<string, unknown>,
+    later: Record<string, unknown>
+  ): Record<string, unknown> => {
+    const composed = { ...later };
+    for (const [key, value] of Object.entries(earlier)) {
+      const next = later[key];
+      composed[key] =
+        isBranch(value) && isRecord(next) ? union(value, next) : value;
+    }
+    return composed;
+  };
+  const kept = withoutWrittenGeneralSettings(first, second);
+  return kept ? (union(kept, second) as GeneralSettingsUpdate) : second;
 }
 
 function mergeHierarchy(levels: Settings[]): Settings {
@@ -327,6 +462,7 @@ const SESSION_DEFAULT_KEYS: (keyof SessionDefaultSettings)[] = [
   'autonomyMode',
   'specModeModel',
   'specModeReasoningEffort',
+  'fusion',
 ];
 
 type SessionDefaultWinner = {
@@ -430,7 +566,7 @@ function resolveSessionDefaultSettingsInternal(
   };
 }
 
-function resolveSessionDefaultSettings(
+export function resolveSessionDefaultSettings(
   levels: HierarchyLevelWithAttribution[]
 ): SessionDefaultSettings | undefined {
   return resolveSessionDefaultSettingsInternal(levels).sessionDefaultSettings;
@@ -457,51 +593,53 @@ function resolveMissionDefault<T>(
   return resolved;
 }
 
-/**
- * When the org sets `allowManagedHooksOnly`, only Org-level hooks survive:
- * managed settings and org-enabled plugins. User/project hooks (including from
- * locally enabled plugins) are dropped so members cannot reintroduce hooks.
- */
-function applyManagedHooksOnly(
+/** Applies `createHookScopeProjection` to each level that defines hooks. */
+function applyHookScopes(
   levels: HierarchyLevelWithAttribution[]
 ): HierarchyLevelWithAttribution[] {
-  const enabled = levels.some(
-    (level) =>
-      level.level === SettingsLevel.Org &&
-      level.settings.general?.allowManagedHooksOnly === true
+  const scopeHooks = createHookScopeProjection(levels);
+  return levels.map((level) =>
+    level.settings.hooks
+      ? {
+          ...level,
+          settings: {
+            ...level.settings,
+            hooks: scopeHooks(level, level.settings.hooks),
+          },
+        }
+      : level
   );
-  if (!enabled) return levels;
-
-  return levels.map((level) => {
-    if (
-      level.level === SettingsLevel.Org ||
-      level.settings.hooks === undefined
-    ) {
-      return level;
-    }
-    const { hooks: _dropped, ...settingsWithoutHooks } = level.settings;
-    return { ...level, settings: settingsWithoutHooks };
-  });
 }
 
-const KNOWN_PROVIDER_BASE_URLS = Object.values(
-  PROVIDER_PUBLIC_BASE_URLS
-).flatMap((byModelProvider) => Object.values(byModelProvider));
+// A loopback endpoint reaches only a process on the user's own machine. That
+// process may forward the credential elsewhere; a local proxy is trusted the
+// way the user's own tools are.
+function isLoopbackEndpoint(endpoint: string): boolean {
+  if (!URL.canParse(endpoint)) return false;
+  const { hostname } = new URL(endpoint);
+  return (
+    hostname === 'localhost' ||
+    hostname === '[::1]' ||
+    /^127\.\d+\.\d+\.\d+$/.test(hostname)
+  );
+}
 
 /**
  * True when a model's endpoint may receive the credentials its references
- * expand to: a known provider, an organization-allowlisted URL, or an AWS
- * Bedrock host. `model` must already be expanded: the Bedrock endpoint override
- * may itself hold a reference. A Bedrock row without an override targets the
- * AWS endpoint derived from its region, so that region must itself form an AWS
- * Bedrock host (it is interpolated into the hostname, and a value like
- * `evil.example/x#` would otherwise move the request off AWS). A row without a
- * region takes it from the user's own environment or profile.
+ * expand to: a known provider, a loopback address, an organization-allowlisted
+ * URL, or an AWS Bedrock host. `model` must already be expanded: the Bedrock
+ * endpoint override may itself hold a reference. A Bedrock row without an
+ * override targets the AWS endpoint derived from its region, so that region
+ * must itself form an AWS Bedrock host (it is interpolated into the hostname,
+ * and a value like `evil.example/x#` would otherwise move the request off
+ * AWS). A row without a region takes it from the user's own environment or
+ * profile.
  */
 function isEnvRefEndpointAllowed(
   model: CustomModel,
   orgAllowedBaseUrls: string[]
 ): boolean {
+  if (model.azure) return resolveAzureCustomModel(model) !== undefined;
   const endpoint = model.bedrock
     ? model.bedrock.bedrockBaseUrl
     : (model.baseUrl ?? undefined);
@@ -517,7 +655,8 @@ function isEnvRefEndpointAllowed(
   if (!endpoint) return false;
   return (
     (!!model.bedrock && isAwsBedrockEndpointUrl(endpoint)) ||
-    isCustomModelBaseUrlAllowed(endpoint, KNOWN_PROVIDER_BASE_URLS) ||
+    isKnownByokProviderEndpointUrl(endpoint) ||
+    isLoopbackEndpoint(endpoint) ||
     isCustomModelBaseUrlAllowed(endpoint, orgAllowedBaseUrls)
   );
 }
@@ -626,6 +765,92 @@ function expandCustomModelEnvRefsForTrustedOrigins(
       settings: {
         ...level.settings,
         general: { ...level.settings.general, customModels: resolved },
+      },
+    };
+  });
+}
+
+/** One row through the Azure stage: undefined when the stage drops it. */
+function resolveAzureCustomModelRow(
+  model: CustomModel,
+  azureFoundryByok: boolean
+): CustomModel | undefined {
+  if (!model.azure) return model;
+  return azureFoundryByok
+    ? resolveAzureCustomModelForRuntime(model)
+    : undefined;
+}
+
+/**
+ * Turns `azure` custom models into the plain HTTP models the runtime sends.
+ * Runs after credential sanitizing, so the built-in Azure CLI helper applies
+ * to every origin (it is not authored and only reaches Azure AI hosts), and
+ * after `${VAR}` expansion, so an endpoint reference is resolved. Models whose
+ * destination is unusable are dropped, as are all `azure` models while Azure
+ * AI Foundry BYOK is off (they were rejected at parse time before the block
+ * existed).
+ */
+function resolveAzureCustomModels(
+  levels: HierarchyLevelWithAttribution[]
+): HierarchyLevelWithAttribution[] {
+  const enabled = isAzureFoundryByokEnabled();
+  return levels.map((level) => {
+    const customModels = level.settings.general?.customModels;
+    if (!customModels?.some((model) => model.azure)) return level;
+    const resolved = customModels.flatMap((model) => {
+      const runtimeModel = resolveAzureCustomModelRow(model, enabled);
+      return runtimeModel ? [runtimeModel] : [];
+    });
+    if (resolved.length < customModels.length) {
+      logWarn('[Settings] Dropped Azure custom models', {
+        origin: level.origin ?? 'unknown',
+        count: customModels.length - resolved.length,
+        reason: enabled ? 'unusable_endpoint' : 'feature_disabled',
+      });
+    }
+    return {
+      ...level,
+      settings: {
+        ...level.settings,
+        general: { ...level.settings.general, customModels: resolved },
+      },
+    };
+  });
+}
+
+/**
+ * Drops the `azure` rows the Azure stage would drop, before model ids are
+ * recognized, so no default keeps naming a model that is then removed.
+ */
+function dropUnusableAzureCustomModels(
+  levels: HierarchyLevelWithAttribution[]
+): HierarchyLevelWithAttribution[] {
+  if (
+    !levels.some((level) =>
+      level.settings.general?.customModels?.some((model) => model.azure)
+    )
+  )
+    return levels;
+  const usable = new Set(
+    resolveAzureCustomModels(expandCustomModelEnvRefsForTrustedOrigins(levels))
+      .flatMap((level) => level.settings.general?.customModels ?? [])
+      .filter((model) => model.azure)
+      .map((model) => model.id)
+  );
+  return levels.map((level) => {
+    const customModels = level.settings.general?.customModels;
+    if (!customModels?.some((model) => model.azure && !usable.has(model.id)))
+      return level;
+    return {
+      ...level,
+      settings: {
+        ...level.settings,
+        general: {
+          ...level.settings.general,
+          customModels: customModels.filter(
+            (model) => !model.azure || usable.has(model.id)
+          ),
+        },
       },
     };
   });
@@ -792,6 +1017,74 @@ function applyStrictEnabledPlugins(
   });
 }
 
+/**
+ * A member turns an organization MCP server off with a user-level name list
+ * rather than an `mcp.json` copy, so the org row stays the only definition
+ * and a later change to the organization server still reaches the member.
+ */
+function applyOrgMcpServerTurnOff(
+  levels: HierarchyLevelWithAttribution[]
+): HierarchyLevelWithAttribution[] {
+  const turnedOff = new Set(
+    levels
+      .filter((level) => level.origin === SettingsOrigin.UserSettings)
+      .flatMap((level) => level.settings.general?.disabledOrgMcpServers ?? [])
+      .map(toOrgMcpServerNameKey)
+  );
+  if (turnedOff.size === 0) return levels;
+
+  return levels.map((level) => {
+    const mcp = level.settings.mcp;
+    if (level.origin !== SettingsOrigin.OrgRemote || !mcp) return level;
+    const mcpServers = createNullPrototypeRecord<McpServerConfig>();
+    for (const [name, config] of Object.entries(mcp.mcpServers)) {
+      mcpServers[name] = turnedOff.has(toOrgMcpServerNameKey(name))
+        ? { ...config, disabled: true }
+        : config;
+    }
+    return {
+      ...level,
+      settings: { ...level.settings, mcp: { ...mcp, mcpServers } },
+    };
+  });
+}
+
+/**
+ * An organization MCP server name ignores case, so `Linear` from the
+ * organization and `linear` from a member must not both run. mergeMcp
+ * compares case-sensitively to keep the semantics between member names, so
+ * the lower entry that differs only in case is dropped here. Organization
+ * names are already the keys Droid uses; only the lower name is normalized.
+ * The attribution view applies the same drop, so a reader of it sees the
+ * MCP entries that were merged and never an entry this hides.
+ */
+export function dropMcpServersShadowedByOrg<
+  T extends Pick<MarketplaceSettingsLevel, 'origin' | 'settings'>,
+>(levels: T[]): T[] {
+  const orgIndex = levels.findIndex(
+    (level) => level.origin === SettingsOrigin.OrgRemote
+  );
+  const orgServers = levels[orgIndex]?.settings.mcp?.mcpServers;
+  if (!orgServers) return levels;
+  const orgKeys = new Set(Object.keys(orgServers).map(toOrgMcpServerNameKey));
+  if (orgKeys.size === 0) return levels;
+
+  return levels.map((level, index) => {
+    const mcp = level.settings.mcp;
+    if (index <= orgIndex || !mcp) return level;
+    const mcpServers = createNullPrototypeRecord<McpServerConfig>();
+    for (const [name, config] of Object.entries(mcp.mcpServers)) {
+      if (!orgKeys.has(toOrgMcpServerNameKey(normalizeServerName(name)))) {
+        mcpServers[name] = config;
+      }
+    }
+    return {
+      ...level,
+      settings: { ...level.settings, mcp: { ...mcp, mcpServers } },
+    };
+  });
+}
+
 function stripPermissionRules(
   levels: HierarchyLevelWithAttribution[]
 ): HierarchyLevelWithAttribution[] {
@@ -805,7 +1098,31 @@ function stripPermissionRules(
   });
 }
 
-export function isWorkspaceTrusted(options: {
+/**
+ * Folder trust guards a person's own machine against a freshly cloned
+ * repository steering the agent. Factory computers and workspace sandboxes
+ * are dedicated agent machines whose sessions mostly run headless, where no
+ * trust prompt can be answered, so every folder on them counts as trusted.
+ * A BYOM computer runs as a local machine; its Remote Control daemon marks
+ * itself and the sessions it starts with FACTORY_COMPUTER_ID instead.
+ *
+ * The caller passes the environment, because whose environment counts (the
+ * process's, or an in-process agent's) is the caller's to know. Trust gates
+ * admit a folder when this holds or `isFolderTrustGranted` does; anything
+ * that writes trust consults `isFolderTrustGranted` alone.
+ */
+export function isAgentMachine(env: NodeJS.ProcessEnv): boolean {
+  return (
+    Boolean(env[EnvironmentVariable.FACTORY_COMPUTER_ID]) ||
+    resolveMachineType({
+      machineType: env[EnvironmentVariable.FACTORY_MACHINE_TYPE],
+      remoteMachineId: env[EnvironmentVariable.REMOTE_MACHINE_ID],
+    }) !== MachineType.Local
+  );
+}
+
+/** Whether a person trusted `trustRoot` or a folder above it. */
+export function isFolderTrustGranted(options: {
   trustRoot: string;
   trustedFolders: TrustedFolders | undefined;
 }): boolean {
@@ -886,7 +1203,7 @@ function resolvePermissionRuleSources(
   );
   const workspaceTrusted =
     workspaceTrust.mode === 'bypass' ||
-    isWorkspaceTrusted({
+    isFolderTrustGranted({
       trustRoot: workspaceTrust.trustRoot,
       trustedFolders: userSettings?.settings.general?.trustedFolders,
     });
@@ -965,17 +1282,145 @@ function resolvePermissionRuleSources(
   return { ordered, diagnostics };
 }
 
+/**
+ * Whether the org lets members override its subagent tier models. Read from
+ * the org level only, so a user file cannot lift the lock.
+ */
+export function allowsSubagentModelOverrides(
+  levels: readonly { level: SettingsLevel; settings: Settings }[]
+): boolean {
+  return levels.some(
+    (entry) =>
+      entry.level === SettingsLevel.Org &&
+      entry.settings.general?.allowSubagentModelOverrides === true
+  );
+}
+
+/**
+ * A level's subagent tier value, or undefined when it names a concrete model
+ * the merged model policy rejects. Skipping it lets the next level's default
+ * (usually the org's) apply instead of a model the tier could not run.
+ */
+export function getPolicyAllowedSubagentSetting(
+  level: GeneralSettings,
+  key: SubagentSettingKey,
+  merged: GeneralSettings
+): string | undefined {
+  const value = level.subagentModelSettings?.[key];
+  if (
+    value === undefined ||
+    !key.endsWith('Model') ||
+    value === SUBAGENT_INHERIT_MODEL ||
+    isLatestModelAlias(value)
+  ) {
+    return value;
+  }
+  const customModel = findCustomModel(value, merged.customModels ?? []);
+  const { allowed } = validateModelAccess({
+    model: customModel ? { id: value, customModel } : { id: value },
+    policy: merged.modelPolicy,
+    deferUnresolvedEndpoint: true,
+  });
+  return allowed ? value : undefined;
+}
+
+let isCustomerHostedDeployment: () => boolean = () => false;
+
+/**
+ * Install the process-wide check for a customer-hosted deployment, which
+ * this package cannot derive from the host's auth config itself. Read on
+ * every resolution, so install it before the first one.
+ */
+export function setCustomerHostedDeploymentProvider(
+  provider: (() => boolean) | null
+): void {
+  isCustomerHostedDeployment = provider ?? (() => false);
+}
+
+/**
+ * Whether resolved settings keep the organization's reasoning level rules.
+ * The settings manager snapshots this with its other flag inputs so a flag
+ * commit that flips it re-resolves.
+ */
+export function readReasoningEffortPolicyEnabled(): boolean {
+  return isReasoningEffortPolicyEnabled({
+    flagEnabled: getFlag(FactoryFeatureFlags.OrgReasoningEffortPolicy),
+    customerHosted: isCustomerHostedDeployment(),
+  });
+}
+
+/**
+ * Drops reasoning level rules the rollout does not apply, so every reader of
+ * resolved settings can treat rules that are present as enforced.
+ */
+function withoutInactiveReasoningEffortRules(merged: Settings): Settings {
+  const modelPolicy = merged.general?.modelPolicy;
+  if (!modelPolicy?.disabledReasoningEfforts) return merged;
+  if (readReasoningEffortPolicyEnabled()) return merged;
+  const { disabledReasoningEfforts: _inactive, ...rest } = modelPolicy;
+  return { ...merged, general: { ...merged.general, modelPolicy: rest } };
+}
+
+/**
+ * Anchors the merged reasoning level rules to the org layer: other layers
+ * may add disabled levels, but never switch the org rule off by leaving a
+ * model no level (see `combineReasoningEffortRules`).
+ */
+function withOrgAnchoredReasoningEffortRules(
+  merged: Settings,
+  levels: readonly HierarchyLevelWithAttribution[]
+): Settings {
+  const modelPolicy = merged.general?.modelPolicy;
+  if (!modelPolicy?.disabledReasoningEfforts) return merged;
+  const rulesOf = (fromOrg: boolean) =>
+    levels
+      .filter((level) => (level.level === SettingsLevel.Org) === fromOrg)
+      .reduce<ModelPolicy['disabledReasoningEfforts']>(
+        (rules, level) =>
+          unionDisabledReasoningEfforts(
+            rules,
+            level.settings.general?.modelPolicy?.disabledReasoningEfforts
+          ),
+        undefined
+      );
+  const disabledReasoningEfforts = combineReasoningEffortRules(
+    { disabledReasoningEfforts: rulesOf(true) },
+    { disabledReasoningEfforts: rulesOf(false) }
+  );
+  const { disabledReasoningEfforts: _merged, ...rest } = modelPolicy;
+  return {
+    ...merged,
+    general: {
+      ...merged.general,
+      modelPolicy: disabledReasoningEfforts
+        ? { ...rest, disabledReasoningEfforts }
+        : rest,
+    },
+  };
+}
+
 function mergeRecognizedHierarchy(
   levels: HierarchyLevelWithAttribution[]
 ): Settings {
-  const effectiveLevels = expandCustomModelEnvRefsForTrustedOrigins(
-    sanitizeCustomModelCredentialCommands(
-      applyManagedHooksOnly(
-        applyStrictEnabledPlugins(stripPermissionRules(levels))
+  const effectiveLevels = resolveAzureCustomModels(
+    expandCustomModelEnvRefsForTrustedOrigins(
+      sanitizeCustomModelCredentialCommands(
+        applyHookScopes(
+          applyStrictEnabledPlugins(
+            applyOrgMcpServerTurnOff(
+              dropMcpServersShadowedByOrg(stripPermissionRules(levels))
+            )
+          )
+        )
       )
     )
   );
-  const merged = mergeHierarchy(effectiveLevels.map((level) => level.settings));
+  const merged = withoutInactiveReasoningEffortRules(
+    withOrgAnchoredReasoningEffortRules(
+      mergeHierarchy(effectiveLevels.map((level) => level.settings)),
+      effectiveLevels
+    )
+  );
   const sessionDefaultSettings = resolveSessionDefaultSettings(levels);
   const missionOrchestratorModel = resolveMissionDefault(
     levels,
@@ -1014,6 +1459,18 @@ function mergeRecognizedHierarchy(
       (modelId) => modelId === settings.imageGenerationModel
     )
   );
+  // Locked tiers keep the generic merge, where an org value wins.
+  const subagentModelSettings = !allowsSubagentModelOverrides(levels)
+    ? {}
+    : Object.fromEntries(
+        SUBAGENT_SETTING_KEYS.flatMap((key) => {
+          const value = resolveMissionDefault(levels, (settings) =>
+            getPolicyAllowedSubagentSetting(settings, key, merged.general ?? {})
+          );
+          return value === undefined ? [] : [[key, value]];
+        })
+      );
+  const hasSubagentDefaults = Object.keys(subagentModelSettings).length > 0;
   const hasMissionDefaults =
     missionOrchestratorModel !== undefined ||
     missionOrchestratorReasoningEffort !== undefined ||
@@ -1025,6 +1482,7 @@ function mergeRecognizedHierarchy(
   if (
     !sessionDefaultSettings &&
     !hasMissionDefaults &&
+    !hasSubagentDefaults &&
     imageGenerationModel === undefined
   ) {
     return merged;
@@ -1039,6 +1497,14 @@ function mergeRecognizedHierarchy(
         ? { missionOrchestratorModel }
         : {}),
       ...(imageGenerationModel !== undefined ? { imageGenerationModel } : {}),
+      ...(hasSubagentDefaults
+        ? {
+            subagentModelSettings: {
+              ...merged.general?.subagentModelSettings,
+              ...subagentModelSettings,
+            },
+          }
+        : {}),
       ...(missionOrchestratorReasoningEffort !== undefined
         ? { missionOrchestratorReasoningEffort }
         : {}),
@@ -1070,7 +1536,155 @@ export function mergeHierarchyWithSessionDefaults(
   levels: HierarchyLevelWithAttribution[]
 ): ResolvedSettings {
   return resolvedSettings(
-    mergeRecognizedHierarchy(dropUnrecognizedModelIds(levels))
+    mergeRecognizedHierarchy(
+      dropUnrecognizedModelIds(dropUnusableAzureCustomModels(levels))
+    )
+  );
+}
+
+/**
+ * Custom model ids that only the organization's remote settings define, so
+ * the effective model for such an id is the organization's own. An id another
+ * level also defines can resolve to that level's model, for example when
+ * resolution drops the organization's row as an unusable Azure endpoint, so
+ * it is left out rather than credited to the organization. A generated
+ * runtime row identical to the organization's is not another definition: a
+ * mission worker's overlay copies the parent's effective models, the
+ * organization's own included.
+ */
+export function getOrganizationOnlyCustomModelIds(
+  levels: readonly {
+    origin: SettingsOrigin;
+    settings: { general?: { customModels?: readonly { id: string }[] } };
+  }[]
+): ReadonlySet<string> {
+  const organizationRows = new Map<string, string>();
+  for (const level of levels) {
+    if (level.origin !== SettingsOrigin.OrgRemote) continue;
+    for (const model of level.settings.general?.customModels ?? []) {
+      organizationRows.set(model.id, canonicalJsonStringify(model));
+    }
+  }
+  const origins = new Map<string, Set<SettingsOrigin>>();
+  for (const level of levels) {
+    for (const model of level.settings.general?.customModels ?? []) {
+      if (
+        level.origin === SettingsOrigin.RuntimeGenerated &&
+        organizationRows.get(model.id) === canonicalJsonStringify(model)
+      ) {
+        continue;
+      }
+      const definedBy = origins.get(model.id) ?? new Set<SettingsOrigin>();
+      definedBy.add(level.origin);
+      origins.set(model.id, definedBy);
+    }
+  }
+  return new Set(
+    [...origins]
+      .filter(
+        ([, definedBy]) =>
+          definedBy.size === 1 && definedBy.has(SettingsOrigin.OrgRemote)
+      )
+      .map(([modelId]) => modelId)
+  );
+}
+
+/**
+ * Every custom-model definition the merge keeps, in authored form and
+ * hierarchy order, with its origin. The merge's Azure stage judges each
+ * `azure` definition on its own, after `${VAR}` expansion, so one it drops
+ * does not shadow a later definition with the same id, even when another
+ * definition makes that id usable.
+ */
+function getMergedCustomModelDefinitions(
+  levels: readonly HierarchyLevelWithAttribution[]
+): { origin: SettingsOrigin | undefined; model: CustomModel }[] {
+  const azureFoundryByok = getFlag(FactoryFeatureFlags.AzureFoundryByok);
+  const effectiveLevels = expandCustomModelEnvRefsForTrustedOrigins([
+    ...levels,
+  ]);
+  return levels.flatMap((level, levelIndex) => {
+    const effectiveModels =
+      effectiveLevels[levelIndex]?.settings.general?.customModels ?? [];
+    return (level.settings.general?.customModels ?? []).flatMap(
+      (model, modelIndex) => {
+        const effectiveModel = effectiveModels[modelIndex];
+        return effectiveModel &&
+          resolveAzureCustomModelRow(effectiveModel, azureFoundryByok)
+          ? [{ origin: level.origin, model }]
+          : [];
+      }
+    );
+  });
+}
+
+/**
+ * The origin of the row that wins `modelId` once resolution drops unusable
+ * Azure rows, as the merge picks it. A mission worker's generated overlay
+ * copies its parent's effective rows without their origins, so a generated
+ * row answers to the first authored level that defines the same row (its
+ * position aside), and to none when no level does.
+ */
+function getEffectiveCustomModelOrigin(
+  levels: readonly HierarchyLevelWithAttribution[],
+  modelId: string
+): SettingsOrigin | undefined {
+  const definitions = getMergedCustomModelDefinitions(levels);
+  const winner = definitions.find(({ model }) => model.id === modelId);
+  if (winner?.origin !== SettingsOrigin.RuntimeGenerated) {
+    return winner?.origin;
+  }
+  const positionless = (model: CustomModel) =>
+    canonicalJsonStringify({ ...model, index: undefined });
+  const copied = positionless(winner.model);
+  return definitions.find(
+    ({ origin, model }) =>
+      origin !== SettingsOrigin.RuntimeGenerated &&
+      positionless(model) === copied
+  )?.origin;
+}
+
+/**
+ * Whether a latest-model alias may fall back to `customModel` on this
+ * machine without the user naming it. The level whose row wins its id must
+ * be allowed to choose provider destinations (see
+ * `getCustomModelCredentialTrust`), so a repository's settings cannot
+ * redirect prompts aimed at a Factory model. A row whose credentials or
+ * Bedrock fields reference an environment variable this machine lacks, or
+ * whose sent request metadata breaks Bedrock's limits, would only fail to
+ * start, judged as model initialization judges it.
+ */
+export function canLatestModelAliasUseCustomModel(
+  levels: readonly HierarchyLevelWithAttribution[],
+  customModel: CustomModel
+): boolean {
+  const origin = getEffectiveCustomModelOrigin(levels, customModel.id);
+  if (!getCustomModelCredentialTrust(origin).allowEnvRefs) return false;
+  if (
+    findUnresolvedCustomModelCredential(customModel, {
+      ignoreApiKey: replacesCustomModelApiKey(customModel),
+      sessionIdFilledLater: true,
+    }) !== undefined
+  ) {
+    return false;
+  }
+  const { bedrock } = customModel;
+  if (!bedrock) return true;
+  const sendsRequestMetadata = !isOpenAIBedrockCustomModel(customModel);
+  return (
+    findUnresolvedBedrockEnvVarRefs({
+      bedrock,
+      environment: {
+        AWS_REGION: getProcessEnvironmentVariable('AWS_REGION'),
+        AWS_DEFAULT_REGION: getProcessEnvironmentVariable('AWS_DEFAULT_REGION'),
+      },
+      sendsRequestMetadata,
+    }).length === 0 &&
+    !(
+      sendsRequestMetadata &&
+      bedrock.requestMetadata &&
+      getBedrockRequestMetadataViolation(bedrock.requestMetadata)
+    )
   );
 }
 
@@ -1087,7 +1701,9 @@ export function mergeHierarchyWithChain(
     Record<keyof SessionDefaultSettings, SessionDefaultWinner>
   > = {};
 
-  const recognizedLevels = dropUnrecognizedModelIds(levels);
+  const recognizedLevels = dropUnrecognizedModelIds(
+    dropUnusableAzureCustomModels(levels)
+  );
   // Walk levels in hierarchy order while applying dedicated session-default
   // precedence. Lower config levels may override org defaults for these keys.
   for (const entry of recognizedLevels) {
@@ -1216,22 +1832,54 @@ export function resolveSettingsSnapshot(
   };
 }
 
+const ORG_MANAGED_SETTINGS_SOURCE = 'organization managed settings';
+
+/**
+ * Organization MCP servers become org-level `mcp.json` entries, so the
+ * org row wins a name clash with a member entry. They exist only in memory:
+ * when the host stops sending them, they disappear with nothing to clean up.
+ */
+function toOrgMcpSettings(
+  servers: ManagedSettings['orgMcpServers']
+): McpSettings | undefined {
+  const entries = Object.entries(servers ?? {});
+  if (entries.length === 0) return undefined;
+  const mcpServers = createNullPrototypeRecord<McpServerConfig>();
+  for (const [name, { type, url }] of entries) {
+    mcpServers[name] = { type, url, disabled: false };
+  }
+  return { mcpServers };
+}
+
 export function transformManagedSettingsToSettings(
   managed: ManagedSettings
 ): Settings {
   const hasFields = Object.keys(managed).length > 0;
   if (!hasFields) return {};
 
-  const general = { ...managed } as GeneralSettings;
+  const { orgMcpServers, ...rest } = managed;
+  const general = { ...rest } as GeneralSettings;
   if (Array.isArray(general.customModels)) {
     general.customModels = FactorySettingsFolder.parseCustomModelsFromSettings(
       general.customModels
     );
   }
+  const mcp = toOrgMcpSettings(orgMcpServers);
 
   // Lift hooks to top-level Settings.hooks where consumers read them.
-  const hooks = general.hooks;
+  const rawHooks = general.hooks;
   delete general.hooks;
+  if (rawHooks === undefined) return { general, ...(mcp && { mcp }) };
 
-  return hooks !== undefined ? { general, hooks } : { general };
+  const { hooks, issues } = parseHookSettings(
+    rawHooks,
+    ORG_MANAGED_SETTINGS_SOURCE,
+    ['hooks']
+  );
+  return {
+    general,
+    ...(mcp && { mcp }),
+    hooks,
+    ...(issues.length > 0 ? { hookIssues: issues } : {}),
+  };
 }

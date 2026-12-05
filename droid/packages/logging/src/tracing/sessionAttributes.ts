@@ -20,6 +20,7 @@ const USER_ORIGINS = new Set<string>([
   SessionOrigin.CliTui,
   SessionOrigin.CliExec,
   SessionOrigin.CliAcp,
+  SessionOrigin.Ios,
 ]);
 
 /** Origins that represent external integration triggers. */
@@ -28,6 +29,7 @@ const DELEGATION_ORIGINS = new Set<string>([
   SessionOrigin.Linear,
   SessionOrigin.MicrosoftTeams,
   SessionOrigin.GoogleChat,
+  SessionOrigin.IMessage,
   SessionOrigin.Jira,
   SessionOrigin.SessionsApi,
   SessionOrigin.Api,
@@ -126,6 +128,8 @@ function mapPlatformToOrigin(
       return SessionOrigin.MicrosoftTeams;
     case SessionPlatform.GoogleChat:
       return SessionOrigin.GoogleChat;
+    case SessionPlatform.IMessage:
+      return SessionOrigin.IMessage;
     case SessionPlatform.Api:
       return SessionOrigin.Api;
     case SessionPlatform.SessionsApi:

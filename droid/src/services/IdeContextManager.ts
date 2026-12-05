@@ -1,12 +1,7 @@
 import { logException, logInfo } from '@factory/logging';
 
 import { IdeConnectionStatus } from '@/hooks/enums';
-import type {
-  IdeContextState,
-  IdeFileInfo,
-  IdeSelection,
-  IdeDiagnostic,
-} from '@/hooks/types';
+import type { IdeContextState, IdeFileInfo, IdeSelection } from '@/hooks/types';
 import {
   getAgentWorkingDirectory,
   getAgentRuntimeScope,
@@ -26,7 +21,6 @@ import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 interface IdeContextSubscriber {
   onActiveFileChange: (file: IdeFileInfo, selection: IdeSelection) => void;
   onOpenFilesChange: (files: IdeFileInfo[]) => void;
-  onDiagnosticsChange: (filePath: string, diagnostics: IdeDiagnostic[]) => void;
   onDisconnect?: () => void;
 }
 
@@ -46,7 +40,6 @@ class IdeContextManager {
     activeFile: null,
     activeFileSelection: null,
     openFiles: [],
-    diagnostics: {},
     connectionStatus: IdeConnectionStatus.Disconnected,
   };
 
@@ -74,18 +67,6 @@ class IdeContextManager {
         subscriber.onOpenFilesChange(files);
       }
     },
-    onDiagnosticsChange: (filePath, diagnostics) => {
-      this.ideState = {
-        ...this.ideState,
-        diagnostics: {
-          ...this.ideState.diagnostics,
-          [filePath]: diagnostics,
-        },
-      };
-      for (const subscriber of this.subscribers) {
-        subscriber.onDiagnosticsChange(filePath, diagnostics);
-      }
-    },
     onDisconnect: () => {
       for (const subscriber of this.subscribers) {
         subscriber.onDisconnect?.();
@@ -97,7 +78,7 @@ class IdeContextManager {
     VSCodeIdeClient | JetBrainsIdeClient | undefined
   > | null = null;
 
-  // eslint-disable-next-line no-useless-constructor, no-empty-function
+  // eslint-disable-next-line no-useless-constructor, @typescript-eslint/no-empty-function -- private constructor enforces singleton access
   private constructor() {}
 
   public static getInstance(): IdeContextManager {
@@ -131,15 +112,11 @@ class IdeContextManager {
   }
 
   private replayIdeState(subscriber: IdeContextSubscriber): void {
-    const { activeFile, activeFileSelection, openFiles, diagnostics } =
-      this.ideState;
+    const { activeFile, activeFileSelection, openFiles } = this.ideState;
     if (activeFile && activeFileSelection) {
       subscriber.onActiveFileChange(activeFile, activeFileSelection);
     }
     if (openFiles.length > 0) subscriber.onOpenFilesChange(openFiles);
-    for (const [filePath, fileDiagnostics] of Object.entries(diagnostics)) {
-      subscriber.onDiagnosticsChange(filePath, fileDiagnostics);
-    }
   }
 
   private async connectForInitialize(): Promise<
@@ -160,7 +137,6 @@ class IdeContextManager {
         const client = new JetBrainsIdeClient({
           onActiveFileChange: this.callbacks.onActiveFileChange,
           onOpenFilesChange: this.callbacks.onOpenFilesChange,
-          onDiagnosticsChange: this.callbacks.onDiagnosticsChange,
         });
 
         await client.connect();
@@ -236,7 +212,6 @@ class IdeContextManager {
       const client = new VSCodeIdeClient({
         onActiveFileChange: this.callbacks.onActiveFileChange,
         onOpenFilesChange: this.callbacks.onOpenFilesChange,
-        onDiagnosticsChange: this.callbacks.onDiagnosticsChange,
         onDisconnect: () => {
           // Clear the stale client reference so subsequent tool calls
           // don't reuse a dead MCP connection (FAC-18854). We keep the
@@ -321,7 +296,6 @@ class IdeContextManager {
       activeFile: null,
       activeFileSelection: null,
       openFiles: [],
-      diagnostics: {},
       connectionStatus: IdeConnectionStatus.Disconnected,
     };
   }

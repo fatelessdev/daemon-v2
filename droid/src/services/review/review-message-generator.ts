@@ -107,9 +107,10 @@ async function loadLocalReviewSkill(): Promise<LoadedReviewSkill> {
   const skill = allSkills.find(
     (s) => sanitizeSkillName(s.metadata.name) === 'review'
   );
-  if (!skill?.systemPrompt) {
+  if (!skill) {
     throw new Error(REVIEW_SKILL_NOT_FOUND_MESSAGE);
   }
+  // Validity also requires a body, so an empty skill reports why.
   if (!skill.validationResult.valid) {
     throw new MetaError(REVIEW_SKILL_INVALID_MESSAGE, {
       path: skill.filePath,
@@ -135,14 +136,20 @@ async function loadRemoteReviewSkill(
 ): Promise<LoadedReviewSkill> {
   const { skills } = await getTuiDaemonAdapter().listSkills(remoteSessionId);
   const skill = skills.find((s) => sanitizeSkillName(s.name) === 'review');
-  if (!skill?.content) {
+  if (!skill) {
     throw new MetaError(REVIEW_SKILL_NOT_FOUND_MESSAGE, {
       sessionId: remoteSessionId,
     });
   }
-  // SkillInfo carries no validation result, but validity depends only on the
-  // name and body, both of which the listing carries.
-  const validation = validateSkillDefinition(skill, skill.content);
+  // SkillInfo carries no validation result, so the listed name, body and
+  // frontmatter issues (absent from older daemons) are held to the local
+  // rules, which also reject an empty body.
+  const content = skill.content ?? '';
+  const validation = validateSkillDefinition({
+    metadata: skill,
+    systemPrompt: content,
+    frontmatterIssues: skill.frontmatterIssues,
+  });
   if (!validation.valid) {
     throw new MetaError(REVIEW_SKILL_INVALID_MESSAGE, {
       sessionId: remoteSessionId,
@@ -158,7 +165,7 @@ async function loadRemoteReviewSkill(
   return {
     name: skill.name,
     filePath: skill.filePath,
-    prompt: injectRemoteCustomReviewGuidelines(skill.content, skills),
+    prompt: injectRemoteCustomReviewGuidelines(content, skills),
   };
 }
 

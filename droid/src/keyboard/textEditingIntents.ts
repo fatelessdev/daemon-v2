@@ -104,7 +104,9 @@ function resolveNamedKey(event: NamedKeyEvent): TextEditingIntent | undefined {
     case NamedKey.RightArrow:
       return resolveHorizontalArrow(event, RIGHT_INTENTS);
     case NamedKey.Home:
-      return TextEditingIntent.MoveLineStart;
+      return event.modifiers.ctrl
+        ? TextEditingIntent.MoveInputStart
+        : TextEditingIntent.MoveLineStart;
     case NamedKey.End:
       return TextEditingIntent.MoveInputEnd;
     case NamedKey.Backspace:

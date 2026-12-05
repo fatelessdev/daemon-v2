@@ -17,7 +17,10 @@ import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { getFolderTrustService } from '@/services/FolderTrustService';
 import { settingsService } from '@/services/SettingsService';
 import { exitWithCode } from '@/utils/exitWithCode';
-import { rescopeSettingsAfterCwdChange } from '@/utils/sessionCwd';
+import {
+  rescopeSettingsAfterCwdChange,
+  setAgentWorkingDirectory,
+} from '@/utils/sessionCwd';
 
 export async function setupTuiWorktree(
   options: TuiOptions,
@@ -36,7 +39,7 @@ export async function setupTuiWorktree(
     // The TUI creates its session later in the interactive app, so the
     // checkout's group directory uses a random token in place of the session
     // id ending the daemon would use.
-    const worktreeInfo = await setupCliWorktree({
+    const { worktreeInfo, reservation } = await setupCliWorktree({
       worktreeOption: options.worktree,
       worktreeName: randomUUID().slice(-8),
       worktreesRoot,
@@ -51,7 +54,12 @@ export async function setupTuiWorktree(
     const inheritsTrust =
       worktreeInfo.isNewlyCreated &&
       !getFolderTrustService().needsTrustDecision();
-    process.chdir(worktreeInfo.path);
+    // The process's own hold on the checkout replaces setup's reservation.
+    try {
+      await setAgentWorkingDirectory(worktreeInfo.path);
+    } finally {
+      reservation.release();
+    }
     // The bootstrap cached the launch checkout's cwd-anchored settings; the
     // trust gate and project config must read the checkout entered here.
     await rescopeSettingsAfterCwdChange();

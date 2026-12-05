@@ -1,4 +1,8 @@
 import { SlashCommandName } from '@factory/common/slash-commands';
+import {
+  analyticsCommandNames,
+  droidCommandToolNames,
+} from '@factory/droid-core/tools/definitions/cli';
 
 /** CLI-only policy; desktop and web command behavior is unchanged. */
 export const CLI_HOSTED_ONLY_COMMANDS = new Set<string>([
@@ -13,6 +17,17 @@ export const AGENT_EFFECTIVENESS_REPORT_COMMAND_NAME =
 
 export const READINESS_FIX_COMMAND_NAME = 'readiness-fix';
 
+/**
+ * The deferred tools each report run calls, by selector, loaded with the
+ * run's prompt so their schemas are sent from the first turn.
+ */
+export const READINESS_TOOLS = [
+  droidCommandToolNames(analyticsCommandNames.readinessStore).id,
+];
+export const AGENT_EFFECTIVENESS_TOOLS = [
+  droidCommandToolNames(analyticsCommandNames.effectivenessUsage).id,
+  droidCommandToolNames(analyticsCommandNames.effectivenessRender).id,
+];
 export const AUTOMATIONS_COMMAND_METRIC = 'automations_command_count';
 
 /**
@@ -54,10 +69,3 @@ export const CLI_SUBCOMMANDS = new Set([
   'wiki-search',
   'wiki-upload',
 ]);
-
-// ---------------------------------------------------------------------------
-// Wiki video overview (Phase 3.6 — Hyperframes)
-// ---------------------------------------------------------------------------
-
-/** Maximum render attempts (initial + one retry). */
-export const RENDER_MAX_ATTEMPTS = 2;

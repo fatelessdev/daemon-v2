@@ -12,11 +12,30 @@ import {
 } from '@factory/droid-sdk-core/protocol/llm';
 import { CustomModelCredentialSource } from '@factory/droid-sdk-core/protocol/settings';
 
-import type { CliModelLine, ProviderPublicBaseUrls } from './types';
+import modelTierAliases from './model-tier-aliases.json' with { type: 'json' };
+
+import type {
+  CliModelLine,
+  FusionPreset,
+  ProviderPublicBaseUrls,
+} from './types';
 import type { BuiltInModelID } from '@factory/droid-sdk-core/protocol/llm';
 
 /** Small, ungated Anthropic model for diagnostic probes. Org policy still applies. */
 export const ANTHROPIC_DIAGNOSTIC_MODEL = ModelID.CLAUDE_HAIKU_4_5;
+
+/**
+ * Claude models documented to write progress updates under
+ * `thinking.display: "updates"`. No other model requests them.
+ */
+export const CLAUDE_MODELS_WITH_THINKING_DISPLAY_UPDATES: ReadonlySet<string> =
+  new Set([
+    ModelID.CLAUDE_OPUS_5_5,
+    ModelID.CLAUDE_OPUS_5_5_FAST,
+    ModelID.CLAUDE_SONNET_5_5,
+    ModelID.CLAUDE_FABLE_5,
+    ModelID.CLAUDE_FABLE_5_1,
+  ]);
 
 /**
  * Base URL of each wire protocol a provider serves on the public internet,
@@ -59,6 +78,49 @@ export const PROVIDER_PUBLIC_BASE_URLS = {
 } as const satisfies ProviderPublicBaseUrls;
 
 /**
+ * Provider endpoints a custom model from repository settings may send an
+ * expanded `${VAR}` credential to (see `isKnownByokProviderEndpointUrl`).
+ * Each added entry is an origin the provider documents as its public API and
+ * serves itself, so any path on it reaches only that provider. Hosts a
+ * customer can deploy code behind (dedicated Baseten models, Hugging Face
+ * Inference Endpoints, Azure API Management) stay out.
+ */
+export const KNOWN_BYOK_PROVIDER_BASE_URLS = [
+  ...Object.values(PROVIDER_PUBLIC_BASE_URLS).flatMap((byModelProvider) =>
+    Object.values(byModelProvider)
+  ),
+  'https://generativelanguage.googleapis.com',
+  'https://aiplatform.googleapis.com',
+  'https://openrouter.ai',
+  'https://api.groq.com',
+  'https://api.together.ai',
+  'https://api.deepseek.com',
+  'https://api.z.ai',
+  'https://open.bigmodel.cn',
+  'https://api.moonshot.ai',
+  'https://api.moonshot.cn',
+  'https://api.kimi.com',
+  'https://api.minimax.io',
+  'https://api.minimaxi.com',
+  'https://api.minimax.cn',
+  'https://dashscope.aliyuncs.com',
+  'https://dashscope-intl.aliyuncs.com',
+  'https://api.cerebras.ai',
+  'https://inference.baseten.co',
+  'https://api.perplexity.ai',
+  'https://api.cohere.ai',
+  'https://api.cohere.com',
+  'https://router.huggingface.co',
+  'https://ai-gateway.vercel.sh',
+  'https://api.tokenfactory.nebius.com',
+  'https://api.sambanova.ai',
+  'https://api.novita.ai',
+  'https://api.deepinfra.com',
+  'https://ollama.com',
+  'https://integrate.api.nvidia.com',
+];
+
+/**
  * The only base URL each Factory-managed credential may be sent to: a leased
  * token is accepted by its own provider alone, and must never reach another
  * host through an edited custom model.
@@ -75,6 +137,140 @@ export const CREDENTIAL_SOURCE_BASE_URLS: Readonly<
   // request finally goes.
   [CustomModelCredentialSource.ClaudePlan]:
     PROVIDER_PUBLIC_BASE_URLS[ApiProvider.ANTHROPIC][ModelProvider.ANTHROPIC],
+  [CustomModelCredentialSource.GitHubCopilotPlan]:
+    'https://api.githubcopilot.com',
+  [CustomModelCredentialSource.VercelAiGatewayAccount]:
+    'https://ai-gateway.vercel.sh/v1',
+};
+
+/**
+ * Identifies the client to the Copilot API, which serves current models only
+ * to integration IDs GitHub has registered. Factory has no registered ID yet,
+ * so this borrows the GitHub Copilot CLI's ID, which accepts tokens from
+ * Factory's GitHub OAuth App. Replace it once GitHub issues Factory's own ID.
+ */
+export const GITHUB_COPILOT_INTEGRATION_ID = 'copilot-developer-cli';
+
+const COPILOT_RESPONSES = ModelProvider.OPENAI;
+const COPILOT_CHAT_COMPLETIONS = ModelProvider.GENERIC_CHAT_COMPLETION_API;
+
+/**
+ * Upstream model id and wire of every model a `type: "github-copilot"`
+ * provider offers, from GitHub's supported models list
+ * (https://docs.github.com/en/copilot/reference/ai-models/supported-models).
+ * Copilot serves OpenAI and Grok models on the Responses API and every other
+ * model on Chat Completions; a model is accepted only on the endpoints its
+ * `/models` entry lists. A model missing here is not offered by Copilot
+ * providers.
+ * An entry does not imply the user's plan or organization policy allows it.
+ */
+export const GITHUB_COPILOT_MODEL_ROUTES: Readonly<
+  Partial<
+    Record<
+      ModelID,
+      {
+        upstreamModelId: string;
+        provider: typeof COPILOT_RESPONSES | typeof COPILOT_CHAT_COMPLETIONS;
+      }
+    >
+  >
+> = {
+  [ModelID.CLAUDE_HAIKU_4_5]: {
+    upstreamModelId: 'claude-haiku-4.5',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_HAIKU_5_5]: {
+    upstreamModelId: 'claude-haiku-5.5',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_SONNET_4_6]: {
+    upstreamModelId: 'claude-sonnet-4.6',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_SONNET_5]: {
+    upstreamModelId: 'claude-sonnet-5',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_SONNET_5_5]: {
+    upstreamModelId: 'claude-sonnet-5.5',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_OPUS_4_8]: {
+    upstreamModelId: 'claude-opus-4.8',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_OPUS_5]: {
+    upstreamModelId: 'claude-opus-5',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_OPUS_5_5]: {
+    upstreamModelId: 'claude-opus-5.5',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_FABLE_5]: {
+    upstreamModelId: 'claude-fable-5',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.CLAUDE_FABLE_5_1]: {
+    upstreamModelId: 'claude-fable-5.1',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.GPT_5_3_CODEX]: {
+    upstreamModelId: 'gpt-5.3-codex',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GPT_5_6_SOL]: {
+    upstreamModelId: 'gpt-5.6-sol',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GPT_5_6_TERRA]: {
+    upstreamModelId: 'gpt-5.6-terra',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GPT_5_6_LUNA]: {
+    upstreamModelId: 'gpt-5.6-luna',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GPT_6_ASTRA]: {
+    upstreamModelId: 'gpt-6-astra',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GPT_6_SOL]: {
+    upstreamModelId: 'gpt-6-sol',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GPT_6_LUNA]: {
+    upstreamModelId: 'gpt-6-luna',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GPT_6_1_SOL]: {
+    upstreamModelId: 'gpt-6.1-sol',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GEMINI_3_8_FLASH]: {
+    upstreamModelId: 'gemini-3.8-flash',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.GEMINI_4_ARGON]: {
+    upstreamModelId: 'gemini-4-argon',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
+  [ModelID.GROK_4_5]: {
+    upstreamModelId: 'grok-4.5',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GROK_4_6]: {
+    upstreamModelId: 'grok-4.6',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.GROK_4_7]: {
+    upstreamModelId: 'grok-4.7',
+    provider: COPILOT_RESPONSES,
+  },
+  [ModelID.KIMI_K3]: {
+    upstreamModelId: 'kimi-k3',
+    provider: COPILOT_CHAT_COMPLETIONS,
+  },
 };
 
 /**
@@ -90,13 +286,16 @@ export const OPENROUTER_BYOK_MODEL_IDS: Readonly<
   [ModelID.CLAUDE_OPUS_4_5]: 'anthropic/claude-opus-4.5',
   [ModelID.CLAUDE_SONNET_4_6]: 'anthropic/claude-sonnet-4.6',
   [ModelID.CLAUDE_SONNET_5]: 'anthropic/claude-sonnet-5',
+  [ModelID.CLAUDE_SONNET_5_5]: 'anthropic/claude-sonnet-5.5',
   [ModelID.CLAUDE_OPUS_4_6]: 'anthropic/claude-opus-4.6',
   [ModelID.CLAUDE_OPUS_4_7]: 'anthropic/claude-opus-4.7',
   [ModelID.CLAUDE_OPUS_4_8]: 'anthropic/claude-opus-4.8',
   [ModelID.CLAUDE_OPUS_5]: 'anthropic/claude-opus-5',
+  [ModelID.CLAUDE_OPUS_5_5]: 'anthropic/claude-opus-5.5',
   [ModelID.CLAUDE_FABLE_5]: 'anthropic/claude-fable-5',
   [ModelID.CLAUDE_FABLE_5_1]: 'anthropic/claude-fable-5.1',
   [ModelID.CLAUDE_HAIKU_4_5]: 'anthropic/claude-haiku-4.5',
+  [ModelID.CLAUDE_HAIKU_5_5]: 'anthropic/claude-haiku-5.5',
   [ModelID.GPT_5_2]: 'openai/gpt-5.2',
   [ModelID.GPT_5_3_CODEX]: 'openai/gpt-5.3-codex',
   [ModelID.GPT_5_4]: 'openai/gpt-5.4',
@@ -107,6 +306,10 @@ export const OPENROUTER_BYOK_MODEL_IDS: Readonly<
   [ModelID.GPT_5_6_TERRA]: 'openai/gpt-5.6-terra',
   [ModelID.GPT_5_6_LUNA]: 'openai/gpt-5.6-luna',
   [ModelID.GPT_6_ASTRA]: 'openai/gpt-6-astra',
+  [ModelID.GPT_6_SOL]: 'openai/gpt-6-sol',
+  [ModelID.GPT_6_LUNA]: 'openai/gpt-6-luna',
+  [ModelID.GPT_6_1_SOL]: 'openai/gpt-6.1-sol',
+  [ModelID.GPT_6_1_TERRA]: 'openai/gpt-6.1-terra',
   [ModelID.GEMINI_3_1_PRO]: 'google/gemini-3.1-pro-preview',
   [ModelID.GEMINI_3_FLASH]: 'google/gemini-3-flash-preview',
   [ModelID.GEMINI_3_5_FLASH]: 'google/gemini-3.5-flash',
@@ -115,20 +318,127 @@ export const OPENROUTER_BYOK_MODEL_IDS: Readonly<
   [ModelID.GEMINI_3_8_FLASH]: 'google/gemini-3.8-flash',
   [ModelID.GROK_4_5]: 'x-ai/grok-4.5',
   [ModelID.GROK_4_6]: 'x-ai/grok-4.6',
+  [ModelID.GROK_4_7]: 'x-ai/grok-4.7',
   [ModelID.KIMI_K2_6]: 'moonshotai/kimi-k2.6',
   [ModelID.KIMI_K2_7_CODE]: 'moonshotai/kimi-k2.7-code',
   [ModelID.KIMI_K3]: 'moonshotai/kimi-k3',
+  [ModelID.KIMI_K3_1_PRO]: 'moonshotai/kimi-k3.1-pro',
   [ModelID.QWEN_3_8_MAX]: 'qwen/qwen3.8-max-0902',
   [ModelID.DEEPSEEK_V4_1_FLASH]: 'deepseek/deepseek-v4.1-flash',
+  [ModelID.DEEPSEEK_V4_1_FLASH_1017]: 'deepseek/deepseek-v4.1-flash-1017',
   [ModelID.MINIMAX_M2_7]: 'minimax/minimax-m2.7',
   [ModelID.MINIMAX_M3]: 'minimax/minimax-m3',
+  [ModelID.MINIMAX_M3_1_FLASH]: 'minimax/minimax-m3.1-flash',
   [ModelID.MISTRAL_MEDIUM_3_5]: 'mistralai/mistral-medium-3-5',
+  [ModelID.MISTRAL_LARGE_4]: 'mistralai/mistral-large-4-0',
   [ModelID.GLM_5]: 'z-ai/glm-5',
   [ModelID.GLM_5_1]: 'z-ai/glm-5.1',
   [ModelID.GLM_5_2]: 'z-ai/glm-5.2',
   [ModelID.GLM_5_3]: 'z-ai/glm-5.3',
   [ModelID.GLM_5_3_FLASH]: 'z-ai/glm-5.3-flash',
   [ModelID.NEMOTRON_3_ULTRA]: 'nvidia/nemotron-3-ultra-550b-a55b',
+  [ModelID.INKLING]: 'thinkingmachines/inkling',
+  [ModelID.MUSE_SPARK_1_2]: 'meta/muse-spark-1.2',
+  [ModelID.MUSE_SPARK_1_3]: 'meta/muse-spark-1.3',
+  [ModelID.MUSE_SPARK_OPEN]: 'meta/muse-spark-open',
+  [ModelID.BEAM_1_0]: 'reflection/beam-1.0-501b-a23b',
+};
+
+/**
+ * Verified Vercel AI Gateway catalog IDs
+ * (https://ai-gateway.vercel.sh/v1/models): the upstream model id of every
+ * model a `type: "vercel-ai-gateway-account"` provider offers over Chat
+ * Completions. A model missing here is not offered by Vercel AI Gateway
+ * providers. An entry does not imply the account's team allows it.
+ */
+export const VERCEL_AI_GATEWAY_MODEL_IDS: Readonly<
+  Partial<Record<ModelID, string>>
+> = {
+  [ModelID.CLAUDE_SONNET_4_5]: 'anthropic/claude-sonnet-4.5',
+  [ModelID.CLAUDE_OPUS_4_5]: 'anthropic/claude-opus-4.5',
+  [ModelID.CLAUDE_SONNET_4_6]: 'anthropic/claude-sonnet-4.6',
+  [ModelID.CLAUDE_SONNET_5]: 'anthropic/claude-sonnet-5',
+  [ModelID.CLAUDE_SONNET_5_5]: 'anthropic/claude-sonnet-5.5',
+  [ModelID.CLAUDE_OPUS_4_6]: 'anthropic/claude-opus-4.6',
+  [ModelID.CLAUDE_OPUS_4_7]: 'anthropic/claude-opus-4.7',
+  [ModelID.CLAUDE_OPUS_4_8]: 'anthropic/claude-opus-4.8',
+  [ModelID.CLAUDE_OPUS_5]: 'anthropic/claude-opus-5',
+  [ModelID.CLAUDE_OPUS_5_5]: 'anthropic/claude-opus-5.5',
+  [ModelID.CLAUDE_FABLE_5]: 'anthropic/claude-fable-5',
+  [ModelID.CLAUDE_FABLE_5_1]: 'anthropic/claude-fable-5.1',
+  [ModelID.CLAUDE_HAIKU_4_5]: 'anthropic/claude-haiku-4.5',
+  [ModelID.CLAUDE_HAIKU_5_5]: 'anthropic/claude-haiku-5.5',
+  [ModelID.GPT_5_2]: 'openai/gpt-5.2',
+  [ModelID.GPT_5_3_CODEX]: 'openai/gpt-5.3-codex',
+  [ModelID.GPT_5_4]: 'openai/gpt-5.4',
+  [ModelID.GPT_5_4_MINI]: 'openai/gpt-5.4-mini',
+  [ModelID.GPT_5_5]: 'openai/gpt-5.5',
+  [ModelID.GPT_5_5_PRO]: 'openai/gpt-5.5-pro',
+  [ModelID.GPT_5_6_SOL]: 'openai/gpt-5.6-sol',
+  [ModelID.GPT_5_6_TERRA]: 'openai/gpt-5.6-terra',
+  [ModelID.GPT_5_6_LUNA]: 'openai/gpt-5.6-luna',
+  [ModelID.GPT_6_ASTRA]: 'openai/gpt-6-astra',
+  [ModelID.GPT_6_SOL]: 'openai/gpt-6-sol',
+  [ModelID.GPT_6_LUNA]: 'openai/gpt-6-luna',
+  [ModelID.GPT_6_1_SOL]: 'openai/gpt-6.1-sol',
+  [ModelID.GPT_6_1_TERRA]: 'openai/gpt-6.1-terra',
+  [ModelID.GEMINI_3_1_PRO]: 'google/gemini-3.1-pro-preview',
+  [ModelID.GEMINI_3_FLASH]: 'google/gemini-3-flash',
+  [ModelID.GEMINI_3_5_FLASH]: 'google/gemini-3.5-flash',
+  [ModelID.GEMINI_3_6_FLASH]: 'google/gemini-3.6-flash',
+  [ModelID.GEMINI_3_7_FLASH]: 'google/gemini-3.7-flash',
+  [ModelID.GEMINI_3_8_FLASH]: 'google/gemini-3.8-flash',
+  [ModelID.GROK_4_5]: 'spacexai/grok-4.5',
+  [ModelID.GROK_4_6]: 'spacexai/grok-4.6',
+  [ModelID.GROK_4_7]: 'spacexai/grok-4.7',
+  [ModelID.KIMI_K2_6]: 'moonshotai/kimi-k2.6',
+  [ModelID.KIMI_K2_7_CODE]: 'moonshotai/kimi-k2.7-code',
+  [ModelID.KIMI_K3]: 'moonshotai/kimi-k3',
+  [ModelID.KIMI_K3_1_PRO]: 'moonshotai/kimi-k3.1-pro',
+  [ModelID.QWEN_3_8_MAX]: 'alibaba/qwen3.8-max-0902',
+  [ModelID.DEEPSEEK_V4_1_FLASH]: 'deepseek/deepseek-v4.1-flash',
+  [ModelID.DEEPSEEK_V4_1_FLASH_1017]: 'deepseek/deepseek-v4.1-flash-1017',
+  [ModelID.MINIMAX_M2_7]: 'minimax/minimax-m2.7',
+  [ModelID.MINIMAX_M3]: 'minimax/minimax-m3',
+  [ModelID.MINIMAX_M3_1_FLASH]: 'minimax/minimax-m3.1-flash',
+  [ModelID.MISTRAL_MEDIUM_3_5]: 'mistral/mistral-medium-3.5',
+  [ModelID.MISTRAL_LARGE_4]: 'mistral/mistral-large-4',
+  [ModelID.GLM_5]: 'zai/glm-5',
+  [ModelID.GLM_5_1]: 'zai/glm-5.1',
+  [ModelID.GLM_5_2]: 'zai/glm-5.2',
+  [ModelID.GLM_5_3]: 'zai/glm-5.3',
+  [ModelID.GLM_5_3_FLASH]: 'zai/glm-5.3-flash',
+  [ModelID.NEMOTRON_3_ULTRA]: 'nvidia/nemotron-3-ultra-550b-a55b',
+  [ModelID.INKLING]: 'thinkingmachines/inkling',
+  [ModelID.MUSE_SPARK_1_2]: 'meta/muse-spark-1.2',
+  [ModelID.MUSE_SPARK_1_3]: 'meta/muse-spark-1.3',
+  [ModelID.MUSE_SPARK_OPEN]: 'meta/muse-spark-open',
+  [ModelID.BEAM_1_0]: 'reflection/beam',
+};
+
+/**
+ * Output ceilings the Vercel AI Gateway catalog
+ * (https://ai-gateway.vercel.sh/v1/models, `max_tokens`) publishes below the
+ * registry's own limit for the same model. Derived Vercel rows carry them as
+ * `maxOutputTokens`, which the request budget clamps to; a model missing here
+ * keeps the registry limit.
+ */
+export const VERCEL_AI_GATEWAY_MAX_OUTPUT_TOKENS: Readonly<
+  Partial<Record<ModelID, number>>
+> = {
+  [ModelID.GEMINI_3_1_PRO]: 64000,
+  [ModelID.GEMINI_3_FLASH]: 65000,
+  [ModelID.GEMINI_3_5_FLASH]: 64000,
+  [ModelID.GEMINI_3_6_FLASH]: 64000,
+  [ModelID.GEMINI_3_7_FLASH]: 65535,
+  [ModelID.GEMINI_3_8_FLASH]: 65535,
+  [ModelID.KIMI_K2_7_CODE]: 32768,
+  [ModelID.QWEN_3_8_MAX]: 128000,
+  [ModelID.DEEPSEEK_V4_1_FLASH]: 32768,
+  [ModelID.GLM_5_1]: 64000,
+  [ModelID.GLM_5_2]: 128000,
+  [ModelID.GLM_5_3_FLASH]: 131000,
+  [ModelID.NEMOTRON_3_ULTRA]: 65000,
 };
 
 /**
@@ -167,7 +477,7 @@ export const DEFAULT_ANTHROPIC_MODEL_CANDIDATES: readonly BuiltInModelID[] = [
 ];
 
 /** Preferred OpenAI model for provider-locked session recovery. */
-const DEFAULT_OPENAI_MODEL = ModelID.GPT_6_1_SOL;
+export const DEFAULT_OPENAI_MODEL = ModelID.GPT_6_1_SOL;
 
 /** Preferred OpenAI models for provider-locked sessions. */
 export const DEFAULT_OPENAI_MODEL_CANDIDATES: readonly BuiltInModelID[] = [
@@ -183,16 +493,73 @@ export const DEFAULT_OPENAI_MODEL_CANDIDATES: readonly BuiltInModelID[] = [
 
 // ============ MODEL TIER ALIASES ============
 
-/** Preferred models for pull request walkthrough generation. */
+/**
+ * Preferred models for low-cost pull request walkthrough generation. In the
+ * walkthrough eval, GPT-6 Luna matched Haiku 5.5 at about half the credits.
+ * DeepSeek V4.1 Flash scored highest but used 2.4 to 3.5 times Haiku's
+ * credits, so it is the last resort.
+ */
 export const PULL_REQUEST_WALKTHROUGH_MODEL_PREFERENCE: readonly BuiltInModelID[] =
-  [ModelID.CLAUDE_HAIKU_5_5, ModelID.GPT_5_6_LUNA, ModelID.GLM_5_3_FLASH];
+  [
+    ModelID.GPT_6_LUNA,
+    ModelID.CLAUDE_HAIKU_5_5,
+    ModelID.GLM_5_3_FLASH,
+    ModelID.GPT_5_6_LUNA,
+    ModelID.DEEPSEEK_V4_1_FLASH_1017,
+    ModelID.DEEPSEEK_V4_1_FLASH,
+  ];
 
 /**
- * Model alias the Code Walkthrough CI workflow passes to `droid exec -m`, so CI
+ * Pull request walkthrough models that miss fewer details than the
+ * {@link PULL_REQUEST_WALKTHROUGH_MODEL_PREFERENCE} models write. In the
+ * walkthrough eval, GPT-6.1 Terra scored 7 points above GPT-6 Luna at about 8
+ * times its credits. Every other model near its price (Gemini 4 Hydrogen,
+ * Gemini 3.8 Flash, GPT-5.6 Terra, Muse Spark 1.3, Beam 1.0, Inkling) scored
+ * lower, close to GPT-6 Luna, on more credits than GPT-6.1 Terra, so none
+ * follows it. The cheap models end the list, so an organization without
+ * GPT-6.1 Terra still gets a low-cost walkthrough instead of its default
+ * model.
+ */
+const PULL_REQUEST_WALKTHROUGH_BALANCED_MODEL_PREFERENCE: readonly BuiltInModelID[] =
+  [ModelID.GPT_6_1_TERRA, ...PULL_REQUEST_WALKTHROUGH_MODEL_PREFERENCE];
+
+/**
+ * Model alias the Code Walkthrough CI workflow passes to `-m` (of
+ * `droid pull-request walkthrough`, or of `droid exec` in workflows installed
+ * before that command) for the walkthrough's default, balanced models, so CI
  * runs pick the model the review page would. Workflows committed to customer
  * repositories name it, so it must never be renamed or removed.
  */
 export const CODE_WALKTHROUGH_MODEL_ALIAS = 'code-walkthrough';
+
+/**
+ * Model alias for the low-cost {@link PULL_REQUEST_WALKTHROUGH_MODEL_PREFERENCE}
+ * models. Like {@link CODE_WALKTHROUGH_MODEL_ALIAS}, CI workflows name it, so
+ * it must never be renamed or removed.
+ */
+export const CODE_WALKTHROUGH_CHEAP_MODEL_ALIAS = 'code-walkthrough-cheap';
+
+/** The walkthrough model aliases a workflow can pick between, default first. */
+export const CODE_WALKTHROUGH_MODEL_ALIASES = [
+  CODE_WALKTHROUGH_MODEL_ALIAS,
+  CODE_WALKTHROUGH_CHEAP_MODEL_ALIAS,
+] as const;
+
+/** Feature alias for an unset agent profile (including Org Default), not a provider pin. */
+export const AGENT_PROFILE_DEFAULT_MODEL = 'agent-profile-latest-premium';
+
+/**
+ * Provider alias that pins Anthropic's premium tier. Use it for an explicit
+ * Anthropic choice; an unset agent profile uses
+ * {@link AGENT_PROFILE_DEFAULT_MODEL}, which can resolve to another provider.
+ */
+export const ANTHROPIC_LATEST_PREMIUM_MODEL =
+  'anthropic-latest-premium' satisfies keyof typeof modelTierAliases;
+
+const providerTierAliases = modelTierAliases as Record<
+  keyof typeof modelTierAliases,
+  readonly BuiltInModelID[]
+>;
 
 /**
  * Aliases callers can pin instead of a concrete model (e.g.
@@ -203,68 +570,38 @@ export const CODE_WALKTHROUGH_MODEL_ALIAS = 'code-walkthrough';
  * flag-gated models lead ahead of their GA predecessor, and later candidates
  * keep the alias working when org policy or region blocks the earlier ones.
  * Retarget within the same cost tier: a pinned caller never opted into a
- * bigger bill. Every candidate must support `ReasoningEffort.High`, because
- * pinned callers pass `--reasoning-effort` and cannot see the alias move.
+ * bigger bill. `code-walkthrough` is the exception: it is the walkthrough's
+ * Factory-managed default, trading cost for accuracy, and
+ * `code-walkthrough-cheap` keeps the low-cost tier. Every candidate must
+ * support `ReasoningEffort.High`, because pinned callers pass
+ * `--reasoning-effort` and cannot see the alias move.
+ *
+ * The provider aliases live in model-tier-aliases.json so the Python eval
+ * orchestrator reads the same lists; constants.test.ts checks each id against
+ * the registry. In `anthropic-latest-premium`, Opus follows each Fable model
+ * because Fable needs a data-retention opt-in and has no EU route. Opus leads
+ * both Anthropic slots; Sonnet only covers orgs that block it.
  */
 export const MODEL_TIER_ALIASES = {
-  'openai-latest-premium': [
-    ModelID.GPT_6_ASTRA,
-    ModelID.GPT_6_1_SOL,
-    ModelID.GPT_6_SOL,
-    ModelID.GPT_5_6_SOL,
-    ModelID.GPT_5_5,
+  ...providerTierAliases,
+  [AGENT_PROFILE_DEFAULT_MODEL]: [
+    ...providerTierAliases[ANTHROPIC_LATEST_PREMIUM_MODEL],
+    ...providerTierAliases['openai-latest-premium'],
+    ...providerTierAliases['oss-latest-premium'],
   ],
-  'openai-latest-balanced': [
-    ModelID.GPT_6_1_SOL,
-    ModelID.GPT_6_SOL,
-    ModelID.GPT_5_6_SOL,
-    ModelID.GPT_5_6_TERRA,
-  ],
-  'openai-latest-medium': [ModelID.GPT_5_6_TERRA, ModelID.GPT_6_LUNA],
-  'openai-latest-fast': [
-    ModelID.GPT_6_LUNA,
-    ModelID.GPT_5_6_LUNA,
-    ModelID.GPT_5_4_MINI,
-  ],
-  // Fable needs a data-retention opt-in and has no EU route, so Opus follows
-  // each Fable model for orgs whose policy or region blocks it.
-  'anthropic-latest-premium': [
-    ModelID.CLAUDE_FABLE_5_1,
-    ModelID.CLAUDE_OPUS_5_5,
-    ModelID.CLAUDE_OPUS_5,
-    ModelID.CLAUDE_FABLE_5,
-    ModelID.CLAUDE_OPUS_4_8,
-  ],
-  // Opus leads both Anthropic slots; Sonnet only covers orgs that block it.
-  'anthropic-latest-balanced': [
-    ModelID.CLAUDE_OPUS_5_5,
-    ModelID.CLAUDE_SONNET_5_5,
-    ModelID.CLAUDE_SONNET_5,
-    ModelID.CLAUDE_SONNET_4_6,
-  ],
-  'anthropic-latest-medium': [
-    ModelID.CLAUDE_SONNET_5_5,
-    ModelID.CLAUDE_SONNET_5,
-    ModelID.CLAUDE_SONNET_4_6,
-  ],
-  'anthropic-latest-fast': [
-    ModelID.CLAUDE_HAIKU_5_5,
-    ModelID.CLAUDE_HAIKU_4_5,
-    ModelID.CLAUDE_SONNET_5,
-  ],
-  'oss-latest-premium': [ModelID.KIMI_K3, ModelID.GLM_5_3, ModelID.GLM_5_2],
-  'oss-latest-balanced': [ModelID.GLM_5_3, ModelID.GLM_5_2, ModelID.KIMI_K3],
-  'oss-latest-fast': [
-    ModelID.GLM_5_3_FLASH,
-    ModelID.DEEPSEEK_V4_1_FLASH,
-    ModelID.MINIMAX_M3,
-  ],
-  [CODE_WALKTHROUGH_MODEL_ALIAS]: PULL_REQUEST_WALKTHROUGH_MODEL_PREFERENCE,
+  [CODE_WALKTHROUGH_MODEL_ALIAS]:
+    PULL_REQUEST_WALKTHROUGH_BALANCED_MODEL_PREFERENCE,
+  [CODE_WALKTHROUGH_CHEAP_MODEL_ALIAS]:
+    PULL_REQUEST_WALKTHROUGH_MODEL_PREFERENCE,
 } as const satisfies Record<string, readonly BuiltInModelID[]>;
 
 /** Tier aliases org admins can pin as "Latest" model defaults, in picker order. */
 export const LATEST_MODEL_TIER_PICKS = [
-  { id: 'anthropic-latest-premium', provider: 'anthropic', tier: 'premium' },
+  {
+    id: ANTHROPIC_LATEST_PREMIUM_MODEL,
+    provider: 'anthropic',
+    tier: 'premium',
+  },
   { id: 'anthropic-latest-balanced', provider: 'anthropic', tier: 'balanced' },
   { id: 'anthropic-latest-medium', provider: 'anthropic', tier: 'medium' },
   { id: 'anthropic-latest-fast', provider: 'anthropic', tier: 'fast' },
@@ -284,6 +621,14 @@ export const LATEST_MODEL_TIER_PICKS = [
 // ============ TASK-SPECIFIC MODELS ============
 // Models for specific use cases throughout the codebase
 
+/**
+ * Chat model tier that writes GPT Image SVG output, independent of the
+ * session's chat model. The Images API takes the author as
+ * `svg.model` and reports its tokens apart from the image tokens.
+ */
+export const SVG_AUTHOR_FALLBACK_MODEL =
+  'openai-latest-fast' satisfies keyof typeof MODEL_TIER_ALIASES;
+
 /** Versionless Droid Core tier; concrete candidates are owned by MODEL_TIER_ALIASES. */
 export const SANDBOX_ENVIRONMENT_REPAIR_MODEL =
   'oss-latest-balanced' satisfies keyof typeof MODEL_TIER_ALIASES;
@@ -296,16 +641,11 @@ export const SANDBOX_ENVIRONMENT_REPAIR_MODEL =
  * the next entry. The first rung is Flex: backfill tolerates its latency and
  * 429s, and it keeps the provider cost low. The rest is what backfill falls
  * down to: the same model on OpenAI's standard tier (twice the price, no load
- * shedding), Anthropic's Haiku, and the previous Flex generation. The
- * non-Flex rungs also serve the EU, which the Flex ids do not.
+ * shedding), which also serves the EU where the Flex ids do not, and the
+ * previous Flex generation.
  */
 export const SIGNALS_ASYNC_CLASSIFIER_MODEL_PREFERENCE: readonly BuiltInModelID[] =
-  [
-    ModelID.GPT_6_LUNA_FLEX,
-    ModelID.GPT_6_LUNA,
-    ModelID.CLAUDE_HAIKU_5_5,
-    ModelID.GPT_5_6_LUNA_FLEX,
-  ];
+  [ModelID.GPT_6_LUNA_FLEX, ModelID.GPT_6_LUNA, ModelID.GPT_5_6_LUNA_FLEX];
 
 /**
  * Live Local Signals classifiers in preference order, used when the org's
@@ -338,15 +678,18 @@ export const LOCAL_SIGNALS_CLASSIFIER_MODEL_PREFERENCE: readonly {
 ];
 
 /**
- * Cheap managed models for auto-generating session titles, in preference
- * order: one background call per session through the Factory proxy for
- * non-BYOK users (BYOK users' own model is used instead). The first entry that
- * passes isModelAllowed wins, so a governed org that blocks Haiku falls
- * through instead of dispatching a request its policy is guaranteed to reject.
+ * Cheap managed models for auto-generating session titles through the Factory
+ * proxy for non-BYOK users (BYOK users' own model is used instead), in
+ * preference order. Entries that fail isModelAllowed are skipped, so a
+ * governed org that blocks the first models titles on a later cheap one
+ * instead of its frontier default model. The Droid Core entry is also the
+ * title model for Droid Core sessions.
  */
 export const SESSION_TITLE_MODEL_PREFERENCE: readonly BuiltInModelID[] = [
   ModelID.CLAUDE_HAIKU_4_5,
   ModelID.GPT_5_4_MINI,
+  ModelID.CLAUDE_HAIKU_5_5,
+  ModelID.DEEPSEEK_V4_1_FLASH,
 ];
 
 /**
@@ -366,7 +709,7 @@ export const UNDER_THE_HOOD_MODEL_IDS: readonly BuiltInModelID[] = [
 /**
  * Named Factory default and no-catalog fallback.
  */
-export const DEFAULT_FACTORY_MODEL: BuiltInModelID = ModelID.GPT_6_1_SOL;
+export const DEFAULT_FACTORY_MODEL: BuiltInModelID = ModelID.CLAUDE_OPUS_5_5;
 
 /**
  * Ordered list of candidate default models, most preferred first.
@@ -374,9 +717,9 @@ export const DEFAULT_FACTORY_MODEL: BuiltInModelID = ModelID.GPT_6_1_SOL;
  */
 export const DEFAULT_FACTORY_MODEL_CANDIDATES: readonly BuiltInModelID[] = [
   DEFAULT_FACTORY_MODEL,
+  ModelID.GPT_6_1_SOL,
   ModelID.GPT_6_SOL,
   ModelID.GPT_5_6_SOL,
-  ModelID.CLAUDE_OPUS_5_5,
   ModelID.CLAUDE_OPUS_5,
   ModelID.KIMI_K3,
   ModelID.CLAUDE_SONNET_5_5,
@@ -384,10 +727,6 @@ export const DEFAULT_FACTORY_MODEL_CANDIDATES: readonly BuiltInModelID[] = [
   ModelID.GPT_5_6_TERRA,
   ModelID.CLAUDE_OPUS_4_6,
 ];
-
-// ============ SOFTWARE FACTORY MODEL ============
-/** Preferred Software Factory default, subject to settings and availability. */
-export const SOFTWARE_FACTORY_MODEL = ModelID.GPT_6_ASTRA;
 
 // ============ MISSION WORKER MODELS ============
 // Models for mission decomposition workers
@@ -397,6 +736,40 @@ export const MISSION_FEATURE_WORKER_MODEL = ModelID.CLAUDE_OPUS_5_5;
 
 /** Default model for mission validation workers */
 export const MISSION_VALIDATION_WORKER_MODEL = ModelID.GPT_6_1_SOL;
+
+// ============ FUSION ============
+
+const FUSION_LIGHT_AND_MEDIUM_HELPER = {
+  modelId: ModelID.CLAUDE_HAIKU_5_5,
+  reasoningEffort: ReasoningEffort.Medium,
+} as const;
+
+/**
+ * Opus 5.5 Fusion: Opus 5.5 leads; on tiers the user has not set, heavy
+ * workers run on GPT-6.1 Sol and medium and light workers on Haiku 5.5.
+ */
+export const FUSION_PRESET: FusionPreset = {
+  lead: {
+    modelId: ModelID.CLAUDE_OPUS_5_5,
+    reasoningEffort: ReasoningEffort.High,
+  },
+  helpers: {
+    heavy: {
+      modelId: ModelID.GPT_6_1_SOL,
+      reasoningEffort: ReasoningEffort.High,
+    },
+    medium: FUSION_LIGHT_AND_MEDIUM_HELPER,
+    light: FUSION_LIGHT_AND_MEDIUM_HELPER,
+  },
+};
+
+/** Every model a Fusion session can run on with no user tier settings. */
+export const FUSION_PRESET_MODEL_IDS: readonly string[] = [
+  ...new Set([
+    FUSION_PRESET.lead.modelId,
+    ...Object.values(FUSION_PRESET.helpers).map(({ modelId }) => modelId),
+  ]),
+];
 
 // ============ MISSION ORCHESTRATOR MODELS ============
 // Models for mission orchestrator sessions
@@ -421,10 +794,42 @@ export const MISSION_ORCHESTRATOR_RECOMMENDED_MODELS: readonly string[] = [
   ModelID.CLAUDE_OPUS_5,
   ModelID.CLAUDE_OPUS_5_FAST,
   ModelID.CLAUDE_OPUS_4_8,
-  ModelID.CLAUDE_OPUS_4_8_FAST,
   ModelID.CLAUDE_OPUS_4_7,
   ModelID.CLAUDE_OPUS_4_6,
 ] as const;
+
+/**
+ * The app composer picker's curated starting models for a user with no
+ * history, one model line each in display order. Each entry names a line;
+ * the picker shows that line's newest available generation.
+ */
+export const COMPOSER_CURATED_MODEL_LINES: readonly string[] = [
+  ModelID.CLAUDE_FABLE_5_1,
+  ModelID.CLAUDE_OPUS_5_5,
+  ModelID.GEMINI_4_NEON,
+  ModelID.GLM_5_3,
+  ModelID.GPT_6_1_SOL,
+  ModelID.KIMI_K3,
+  ModelID.FACTORY_ROUTER,
+] as const;
+
+/** The model the app composer picker always keeps a row for in Recent. */
+export const COMPOSER_PINNED_RECENT_MODEL_ID: string = ModelID.FACTORY_ROUTER;
+
+/** The English label for each reasoning level. */
+export const REASONING_EFFORT_LABELS: Readonly<
+  Record<ReasoningEffort, string>
+> = {
+  [ReasoningEffort.None]: 'None',
+  [ReasoningEffort.Dynamic]: 'Dynamic',
+  [ReasoningEffort.Off]: 'Off',
+  [ReasoningEffort.Minimal]: 'Minimal',
+  [ReasoningEffort.Low]: 'Low',
+  [ReasoningEffort.Medium]: 'Medium',
+  [ReasoningEffort.High]: 'High',
+  [ReasoningEffort.ExtraHigh]: 'Extra High',
+  [ReasoningEffort.Max]: 'Max',
+};
 
 /** Minimum reasoning efforts acceptable for mission orchestration */
 export const MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS: readonly string[] = [
@@ -488,7 +893,7 @@ export const COMPACTION_MODERATION_FALLBACK_OVERRIDES: Partial<
 export const FACTORY_ROUTER_CANDIDATE_MODEL_IDS: readonly BuiltInModelID[] = [
   ModelID.CLAUDE_OPUS_5_5,
   ModelID.GPT_6_1_SOL,
-  ModelID.KIMI_K3,
+  ModelID.KIMI_K3_1_PRO,
   ModelID.GLM_5_3,
   ModelID.GPT_6_LUNA,
   ModelID.DEEPSEEK_V4_1_FLASH_1017,
@@ -515,6 +920,7 @@ export const FACTORY_ROUTER_CANDIDATE_FALLBACKS: Readonly<
     ModelID.GPT_5_6_SOL,
     ModelID.GPT_5_6_TERRA,
   ],
+  [ModelID.KIMI_K3_1_PRO]: [ModelID.KIMI_K3],
   [ModelID.GPT_6_LUNA]: [ModelID.GPT_5_6_LUNA],
   [ModelID.DEEPSEEK_V4_1_FLASH_1017]: [ModelID.DEEPSEEK_V4_1_FLASH],
   [ModelID.MINIMAX_M3_1_FLASH]: [ModelID.MINIMAX_M3],
@@ -545,6 +951,7 @@ export const FACTORY_ROUTER_CLASSIFIER_MODEL_PREFERENCE: readonly BuiltInModelID
     ModelID.GPT_5_6_LUNA,
     ModelID.CLAUDE_HAIKU_4_5,
     ModelID.GLM_5_3,
+    ModelID.KIMI_K3_1_PRO,
     ModelID.KIMI_K3,
     ModelID.DEEPSEEK_V4_1_FLASH_1017,
     ModelID.DEEPSEEK_V4_1_FLASH,
@@ -592,6 +999,7 @@ export const SESSION_MODEL_UPGRADE_TARGETS: Readonly<
   [ModelID.GLM_5_2]: ModelID.GLM_5_3,
   [ModelID.GLM_5_1]: ModelID.GLM_5_3,
   [ModelID.GLM_5]: ModelID.GLM_5_3,
+  [ModelID.KIMI_K3_1_PRO]: ModelID.CLAUDE_OPUS_5_5,
   [ModelID.KIMI_K3]: ModelID.GLM_5_3,
   [ModelID.DEEPSEEK_V4_1_FLASH]: ModelID.GLM_5_3,
   [ModelID.DEEPSEEK_V4_1_FLASH_1017]: ModelID.GLM_5_3,
@@ -623,6 +1031,7 @@ export const CLI_MODEL_LINES: readonly CliModelLine[] = [
   {
     includeInPreferredFallback: true,
     generations: [
+      { id: ModelID.CLAUDE_FABLE_5_2, includeInPreferredFallback: false },
       { id: ModelID.CLAUDE_FABLE_5_1 },
       { id: ModelID.CLAUDE_FABLE_5 },
     ],
@@ -655,12 +1064,21 @@ export const CLI_MODEL_LINES: readonly CliModelLine[] = [
   },
   {
     generations: [
+      {
+        id: ModelID.GPT_6_2_ASTRA,
+        variants: [ModelID.GPT_6_2_ASTRA_FAST, ModelID.GPT_6_2_ASTRA_ULTRAFAST],
+      },
       { id: ModelID.GPT_6_ASTRA, variants: [ModelID.GPT_6_ASTRA_ULTRAFAST] },
     ],
   },
   {
     includeInPreferredFallback: true,
     generations: [
+      {
+        id: ModelID.GPT_6_2_SOL,
+        variants: [ModelID.GPT_6_2_SOL_FAST, ModelID.GPT_6_2_SOL_ULTRAFAST],
+        includeInPreferredFallback: false,
+      },
       { id: ModelID.GPT_6_1_SOL, variants: [ModelID.GPT_6_1_SOL_ULTRAFAST] },
       { id: ModelID.GPT_6_SOL, variants: [ModelID.GPT_6_SOL_FAST] },
       { id: ModelID.GPT_5_6_SOL, variants: [ModelID.GPT_5_6_SOL_FAST] },
@@ -688,9 +1106,11 @@ export const CLI_MODEL_LINES: readonly CliModelLine[] = [
     ],
   },
   { generations: [{ id: ModelID.GARNET_0715 }] },
+  { generations: [{ id: ModelID.GEMINI_4_NEON }] },
   {
     includeInPreferredFallback: true,
     generations: [
+      { id: ModelID.GEMINI_4_CARBON, includeInPreferredFallback: false },
       { id: ModelID.GEMINI_4_ARGON, includeInPreferredFallback: false },
       { id: ModelID.GEMINI_3_1_PRO },
     ],
@@ -698,6 +1118,7 @@ export const CLI_MODEL_LINES: readonly CliModelLine[] = [
   {
     includeInPreferredFallback: true,
     generations: [
+      { id: ModelID.GEMINI_4_HYDROGEN },
       { id: ModelID.GEMINI_3_8_FLASH },
       { id: ModelID.GEMINI_3_7_FLASH },
       { id: ModelID.GEMINI_3_6_FLASH },
@@ -728,6 +1149,7 @@ export const CLI_MODEL_LINES: readonly CliModelLine[] = [
   {
     includeInPreferredFallback: true,
     generations: [
+      { id: ModelID.KIMI_K3_1_PRO },
       { id: ModelID.KIMI_K3 },
       { id: ModelID.KIMI_K2_5, includeInPreferredFallback: false },
     ],
@@ -775,6 +1197,8 @@ export const CLI_MODEL_LINES: readonly CliModelLine[] = [
   },
   // Reflection is its own lineage, not an OSS cross-lab ranking.
   { generations: [{ id: ModelID.BEAM_1_0 }] },
+  // Amazon
+  { generations: [{ id: ModelID.ERGO_1_0 }] },
   { generations: [{ id: ModelID.ATLAS_0721 }] },
   { generations: [{ id: ModelID.ASTER_0715 }] },
 ];
@@ -808,6 +1232,7 @@ export const CLI_PREFERRED_MODEL_LINES: readonly (readonly ModelID[])[] =
 export const ROUTING_CONFIG_KEYS = {
   FABLE_5: 'provider_routing_fable5',
   FABLE_5_1: 'provider_routing_fable51',
+  FABLE_5_2: 'provider_routing_claude_fable_5_2',
   /** Opus 4.6 needs its own key to route Snowflake outside family defaults. */
   OPUS_46: 'provider_routing_opus46',
   OPUS_48: 'provider_routing_opus48',
@@ -864,6 +1289,15 @@ export const ROUTING_CONFIG_KEYS = {
   INKLING: 'provider_routing_inkling',
   NEMOTRON_3_ULTRA: 'provider_routing_nemotron_3_ultra',
 } as const;
+
+/**
+ * The Bedrock APIs that serve registry models, in the order routing prefers
+ * them for a model Bedrock serves on both.
+ */
+export const BEDROCK_MODEL_API_PROVIDERS = [
+  ApiProvider.BEDROCK_OPENAI,
+  ApiProvider.BEDROCK_ANTHROPIC,
+] as const;
 
 // Inference regions in which each ApiProvider can be used. Consumed by the
 // picker filter and the server's enforceModelRegion gate.

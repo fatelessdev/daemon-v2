@@ -43,8 +43,15 @@ export const SESSION_CREATE_RETRY_BASE_DELAY_MS = 500;
  * write into HTTP traffic for the session's lifetime. Local failure memory is
  * not proof the session is absent now (a create whose response timed out may
  * have committed), so retained writes are sent again once the window ends.
+ * A missing-session result the session has nothing to recreate from opens
+ * the same window, doubling it with each consecutive result up to
+ * SESSION_MISSING_RETRY_MAX_MS. The count can only rise once per window, or
+ * once per forced flush that ignores the window, so even a lane that keeps
+ * writing (mission metadata, coalesced upstream) costs about one attempt and
+ * one doubling per window, never one per write.
  */
 export const SESSION_CREATE_FAILED_RETRY_MS = 30_000;
+export const SESSION_MISSING_RETRY_MAX_MS = 30 * 60_000;
 
 /** Attempts for an operation the server answered with a per-operation error. */
 export const CLOUD_SYNC_OPERATION_MAX_ATTEMPTS = 3;

@@ -17,3 +17,9 @@ export const FACTORY_DESKTOP_PROTOCOLS = {
  * the desktop app" preference is on.
  */
 export const STAY_IN_BROWSER_SEARCH_PARAM = 'stayInBrowser';
+
+/**
+ * Asks the desktop app to open a deep link in a new window instead of the
+ * focused one. Carried on both the web app's hand-off page and the deep link.
+ */
+export const DESKTOP_NEW_WINDOW_SEARCH_PARAM = 'newWindow';

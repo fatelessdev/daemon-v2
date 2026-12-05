@@ -26,6 +26,7 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   writeFileSync,
 } from 'fs';
 import path from 'path';
@@ -37,9 +38,77 @@ import { getErrorKind } from '@factory/utils/errors';
 
 import embeddedLibraryPath from '@/generated/bin/libsqlite3.dylib' with { type: 'file' };
 import embeddedLibrarySha256 from '@/generated/bin/libsqlite3.sha256' with { type: 'text' };
+import { BundledBinaryState } from '@/utils/enums';
+import type { BundledBinaryInspection } from '@/utils/types';
 
 /** A SHA-256 as prepare-sqlite.ts writes it; anything else is a placeholder. */
 const SHA256_HEX = /^[0-9a-f]{64}$/;
+
+/**
+ * Copy the library at `embeddedPath` to `target`, executable, unless `target`
+ * already exists; true when this call wrote it. For libraries named by their
+ * content, so an existing file is always the right one. Throws when the copy
+ * cannot be made, leaving no partial file behind.
+ */
+export function publishEmbeddedLibrary({
+  embeddedPath,
+  target,
+}: {
+  embeddedPath: string;
+  target: string;
+}): boolean {
+  if (existsSync(target)) return false;
+
+  mkdirSync(path.dirname(target), { recursive: true });
+  // Written beside the target and renamed into place, so a CLI and a daemon
+  // extracting at the same moment can never hand each other a partial file;
+  // rename is atomic and the loser's rename simply replaces identical bytes.
+  const staging = `${target}.${process.pid}.tmp`;
+  try {
+    writeFileSync(staging, readFileSync(embeddedPath));
+    chmodSync(staging, 0o755);
+    renameSync(staging, target);
+  } catch (error) {
+    rmSync(staging, { force: true });
+    throw error;
+  }
+  return true;
+}
+
+/**
+ * Where this build's library goes in `binDir`; `undefined` when `digest` is a
+ * placeholder and there is no library.
+ */
+function sqliteLibraryTarget(
+  digest: string,
+  binDir: string
+): { sha256: string; target: string } | undefined {
+  const sha256 = digest.trim();
+  if (!SHA256_HEX.test(sha256)) return undefined;
+  const fileName = `libsqlite3-${sha256.slice(0, 16)}.dylib`;
+  return { sha256, target: path.join(binDir, fileName) };
+}
+
+/**
+ * The library {@link embeddedSqliteLibraryPath} would return, and whether it
+ * would extract it first. Never creates anything.
+ */
+export function inspectSqliteLibrary(): BundledBinaryInspection {
+  if (process.platform !== 'darwin') {
+    return { state: BundledBinaryState.NotBundled };
+  }
+  const location = sqliteLibraryTarget(
+    embeddedLibrarySha256,
+    path.join(getFactoryHome(), getFactoryDirName(), 'bin')
+  );
+  if (location === undefined) return { state: BundledBinaryState.NotBundled };
+  return {
+    state: existsSync(location.target)
+      ? BundledBinaryState.Current
+      : BundledBinaryState.Missing,
+    path: location.target,
+  };
+}
 
 /**
  * Put the library at `<binDir>/libsqlite3-<digest prefix>.dylib` and return
@@ -60,22 +129,12 @@ export function materializeSqliteLibrary({
 }): string | undefined {
   // Not a digest means prepare-sqlite.ts wrote placeholders (a non-macOS build
   // being run on macOS, or a test stand-in); there is no library to extract.
-  const sha256 = digest.trim();
-  if (!SHA256_HEX.test(sha256)) return undefined;
+  const location = sqliteLibraryTarget(digest, binDir);
+  if (location === undefined) return undefined;
 
-  const fileName = `libsqlite3-${sha256.slice(0, 16)}.dylib`;
-  const target = path.join(binDir, fileName);
-  if (existsSync(target)) return target;
-
+  const { sha256, target } = location;
   try {
-    mkdirSync(binDir, { recursive: true });
-    // Written beside the target and renamed into place, so a CLI and a daemon
-    // extracting at the same moment can never hand each other a partial file;
-    // rename is atomic and the loser's rename simply replaces identical bytes.
-    const staging = path.join(binDir, `${fileName}.${process.pid}.tmp`);
-    writeFileSync(staging, readFileSync(embeddedPath));
-    chmodSync(staging, 0o755);
-    renameSync(staging, target);
+    if (!publishEmbeddedLibrary({ embeddedPath, target })) return target;
     // The digest prefix rather than the path: the path is under the user's
     // home, and the prefix already names the file within it.
     logInfo('Extracted the bundled SQLite library', {

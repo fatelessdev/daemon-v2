@@ -16,7 +16,6 @@ interface MenuPagination {
 interface MenuContainerProps {
   title?: string;
   titleBold?: boolean;
-  titleColor?: string;
   children: ReactNode;
   helpText?: string;
   helpRight?: string;
@@ -46,7 +45,6 @@ export function getMenuContentWidth(menuWidth: number): number {
 export function MenuContainer({
   title,
   titleBold = true,
-  titleColor,
   children,
   helpText,
   helpRight,
@@ -117,10 +115,7 @@ export function MenuContainer({
           {(title || headerRight || headerTabs) && (
             <Box flexDirection="column" marginBottom={1}>
               {title && (
-                <Text
-                  bold={titleBold}
-                  color={titleColor ?? COLORS.text.menuTitle}
-                >
+                <Text bold={titleBold} color={COLORS.text.menuTitle}>
                   {title}
                 </Text>
               )}

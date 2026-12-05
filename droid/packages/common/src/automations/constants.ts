@@ -6,15 +6,15 @@ import {
   AutomationWebhookDeliveryStatus,
 } from '../api/v0/automations/enums';
 
+import type { AutomationMissedRunClosedReason } from '../api/v0/automations/types';
 import type {
-  AutomationChainSkippedReason,
   AutomationDeliveryReason,
   AutomationFailureCopy,
+  AutomationOwnerFacingSkippedReason,
   AutomationReasonCopy,
   AutomationRunFailureReason,
   BrandPalette,
 } from './types';
-import type { AutomationMissedRunClosedReason } from '../api/v0/automations/types';
 
 /**
  * Canonical Factory brand palette — single source of truth for the
@@ -121,13 +121,79 @@ export const FACTORY_SEMANTIC_PALETTE_HEXES: ReadonlySet<string> = new Set(
 /** Directory name for automations within .factory */
 export const AUTOMATIONS_DIR_NAME = 'automations';
 
+/**
+ * Name prefix of the directory a scaffold is built in before it is renamed
+ * into place: inside AUTOMATIONS_DIR_NAME, so the rename stays on that
+ * directory's filesystem (an `automations/` that is a link or a mount
+ * point puts a sibling directory on another one, where the rename fails
+ * with EXDEV), followed by a random id so concurrent builds never share
+ * one. Discovery skips entries with this prefix, so a build under way, or
+ * one its process did not live to finish, is never listed as an
+ * automation.
+ */
+export const AUTOMATION_SCAFFOLD_BUILD_DIR_PREFIX = '.automation-build-';
+
 /** Required files and directories within an automation folder */
 export const AUTOMATION_HEARTBEAT_FILE = 'HEARTBEAT.md';
 export const AUTOMATION_VISUAL_FILE = 'VISUAL.html';
 export const AUTOMATION_MEMORY_DIR = 'memory';
 export const AUTOMATION_REPORTS_DIR = 'reports';
+/**
+ * The only text in the AUTOMATION_VISUAL_FILE a new automation's scaffold
+ * starts with. It is synced and published like a real visual until a run
+ * replaces it, so viewers treat it as no visual.
+ */
+export const AUTOMATION_VISUAL_PLACEHOLDER_TEXT =
+  'No visual output yet. Run the automation to generate output.';
 /** Automation-scoped skills, one `<name>/SKILL.md` directory each. */
 export const AUTOMATION_SKILLS_DIR = 'skills';
+/** The file that makes a directory under AUTOMATION_SKILLS_DIR a skill. */
+export const AUTOMATION_SKILL_FILE = 'SKILL.md';
+/**
+ * Longest name the skill tools give a new or renamed skill. A skill name is
+ * its directory name under AUTOMATION_SKILLS_DIR, and a run's Computer is
+ * given the mirror as directories, so the name must fit a path component
+ * on every filesystem with room for the automation path around it.
+ */
+export const MAX_AUTOMATION_SKILL_NAME_LENGTH = 64;
+/**
+ * Longest name one path segment under `memory/` or `skills/` may have, in
+ * UTF-8 bytes. Linux and macOS cap a name at 255 bytes; staying well under
+ * it keeps a name the cloud store accepted writable on every Computer the
+ * files are restored to, with room for the suffixes other tools put on a
+ * file's name (an editor's backup, a sync's temp copy). Both path
+ * classifiers refuse a longer one.
+ */
+export const MAX_AUTOMATION_PATH_SEGMENT_BYTES = 200;
+/**
+ * Names the daemon's atomic file write gives its temp files (`.<uuid>.tmp`).
+ * They are never content files: every store's walk skips them, so both
+ * path classifiers refuse the name for a file or directory, or a cloud
+ * store would commit a file no Computer can list or restore.
+ */
+export const ATOMIC_TEMP_FILE_PATTERN = /^\.[0-9a-f-]{36}\.tmp$/i;
+/**
+ * Longest skill-relative path (`scripts/run.sh`) a skill file may have, in
+ * UTF-16 code units, the unit `z.string().max()` counts. The skills API
+ * and the RPC a hosting computer answers bound every path they take or
+ * carry (a request's, a listing's, a fingerprint's) to it, and the skill
+ * path classifier applies it too, so a file deeper than it is one no store
+ * lists or stamps, rather than one a listing names and no request can
+ * carry back.
+ */
+export const MAX_AUTOMATION_SKILL_PATH_LENGTH = 1024;
+
+/**
+ * The two mirrored content sections of an automation directory, the ones
+ * the edit engine serves: `memory/` (what runs remember) and `skills/`
+ * (what runs know how to do). Everything else in the directory has its own
+ * writer (HEARTBEAT.md through EditAutomation, VISUAL.html and reports
+ * through the run itself).
+ */
+export const AUTOMATION_CONTENT_SECTIONS = [
+  AUTOMATION_MEMORY_DIR,
+  AUTOMATION_SKILLS_DIR,
+] as const;
 
 /**
  * Persistent state file inside AUTOMATION_MEMORY_DIR.
@@ -151,6 +217,28 @@ export const AUTOMATION_SECRETS_FILE = 'secrets.json';
  * (and survive daemon restarts). The agent never writes this file.
  */
 export const AUTOMATION_RUN_RECORDS_FILE = 'runs.json';
+/**
+ * The memory files the daemon itself writes, as memory-relative paths at the
+ * memory root: the ownership boundary every surface shares. The memory edit
+ * rules refuse them to agents and users (`classifyAutomationMemoryPath`), and
+ * a run on an execution-template Computer uploads only these at run end,
+ * since every other memory write of such a run goes through the backend.
+ */
+export const AUTOMATION_DAEMON_OWNED_MEMORY_FILES: readonly string[] = [
+  AUTOMATION_STATE_FILE,
+  AUTOMATION_RUN_RECORDS_FILE,
+];
+/**
+ * Newest-first cap on the records AUTOMATION_RUN_RECORDS_FILE keeps. Matches
+ * the visual snapshot retention order of magnitude: enough for the run
+ * history surface, small enough that the whole file rewrites cheaply. The
+ * daemon's writer and the backend's merge of an uploaded copy both apply
+ * it, so neither copy grows past this count; which records survive can
+ * still differ between them, since the daemon keeps its list in write
+ * order while the backend merges records the Computer never restored and
+ * trims by recency and by serialized size.
+ */
+export const AUTOMATION_RUN_RECORDS_RETENTION_COUNT = 50;
 
 /**
  * Run-prompt line telling the agent not to edit HEARTBEAT.md during a run
@@ -189,6 +277,45 @@ export const AUTOMATION_RUN_HEARTBEAT_RULE =
  */
 export const AUTOMATION_RUN_OUTCOME_RULE =
   'End-of-run outcome (required). Decide early whether this run has real work: new input to act on, a write to make, a post to send. If it has none, or another run holds the lock, stop at once: do not rebuild dashboards, visual output, reports or notes, and do not run optional checks. Every run, including one that stops early, must end with exactly one final line in the form `OUTCOME: <status> — <one-line reason>`, where <status> is exactly one of did_work, no_op or failed; for example: `OUTCOME: no_op — no new signals since the last run`. Use did_work only when the run made an external change (a Slack post, PR, ticket, resumed session, processed job, or ledger write). Use no_op when there was nothing to do, a guard or schedule skipped the run, or the lock was held. Use failed when any required command, step or write failed, even if other files were updated; do not mark failed items as done or handled. Write the OUTCOME line as plain text: no markdown, bold or backticks. A no-activity notice the automation is required to post still counts as no_op.';
+
+/**
+ * Memory and skill write rule for runs, gated by the AutomationMemoryTools
+ * flag and shared by the local (daemon) and hosted (backend workflow) run
+ * prompts.
+ *
+ * Runs and people edit the same `memory/` and `skills/` files at different
+ * times; the EditAutomationFiles tool is the one write path that refuses a
+ * rewrite of a file a user changed since the run read it, instead of
+ * overwriting the change, and that keeps every SKILL.md one the skill loader
+ * accepts. A direct write (the file tools, which refuse it during a run, or
+ * a shell redirect, which cannot be refused) skips those checks, so the rule
+ * keeps every write on the tool, and a script's memory write on
+ * `droid automation memory`, which takes the same path.
+ *
+ * The hosted prompt is built on the backend from the org's flag, without
+ * knowing the worker's droid version, so a worker that predates the tools
+ * can receive it; the closing sentence keeps such a run able to persist its
+ * notes. On a worker that has the tools the sentence never applies, because
+ * the file-tool guard refuses the direct write there.
+ *
+ * Execute exports the droid that started the run as FACTORY_DROID_BINARY,
+ * and the rule has a script run the command through it rather than through
+ * a `droid` on PATH: that one can be an older build without the command,
+ * which starts an interactive session on the arguments and hangs until the
+ * script's timeout, or be missing altogether, and either way the run
+ * reports its notes saved when nothing was written.
+ */
+export const AUTOMATION_RUN_FILE_TOOL_RULE =
+  `Change files under ./${AUTOMATION_MEMORY_DIR}/ and ./${AUTOMATION_SKILLS_DIR}/ only with the EditAutomationFiles tool, by path (${AUTOMATION_MEMORY_DIR}/notes.md, ${AUTOMATION_SKILLS_DIR}/<name>/${AUTOMATION_SKILL_FILE}): read the file with ReadAutomationFiles first, then use operation "replace" for a targeted edit, "write" with the read's sha256 as baseSha256 for a rewrite, "append" to add to the end, "delete" for a file or a skill directory ${AUTOMATION_SKILLS_DIR}/<name> (with its directory sha256), "create" for a new skill directory ${AUTOMATION_SKILLS_DIR}/<name> (${AUTOMATION_SKILL_FILE} among its files), or "move" to rename a skill to ${AUTOMATION_SKILLS_DIR}/<new-name>. ` +
+  "For this run's memory and skill files, omit automationId; pass one only to work on another automation. " +
+  'The Create, Edit, and ApplyPatch tools refuse writes under both directories during a run, and a shell redirect or script that writes there directly skips that check and can overwrite an edit the user made, so do not write these files from the shell either. ' +
+  `Never write ./${AUTOMATION_MEMORY_DIR}/${AUTOMATION_STATE_FILE}; ./${AUTOMATION_MEMORY_DIR}/${AUTOMATION_RUN_RECORDS_FILE} changes only through SetAutomationRunOutcome. ` +
+  `Every skill's ${AUTOMATION_SKILL_FILE} must stay loadable (frontmatter with name and description, the name equal to the directory name, and a prompt body); the tool refuses an edit that would break that and says why. ` +
+  'If a write is refused because the file changed since you read it, the answer carries the current content and its sha256: redo your change on top of that content and write again with that sha256 as baseSha256. ' +
+  'Mention every skill you created or changed in your report so the user can review it. ' +
+  `A script you execute that must change a file under ./${AUTOMATION_MEMORY_DIR}/ should do so with the \`automation memory\` command (append, edit, or write) instead of writing the file directly; the run context is in the script's environment, so the command finds this automation without being told. ` +
+  'Invoke it as `"$FACTORY_DROID_BINARY" automation memory ...` whenever that variable is set: it names the droid that is running this automation, while a `droid` found on PATH can be missing or an older build without the command, which then starts an interactive session and hangs until the command times out; use plain `droid automation memory ...` only when the variable is not set. ' +
+  `Only if EditAutomationFiles is not available in this session (an older droid), write the files directly with the file tools instead, keeping every ${AUTOMATION_SKILL_FILE} loadable.`;
 
 /** Recovery steps shown whenever an MCP integration needs authentication. */
 export const MCP_AUTH_RECOVERY_DETAIL =
@@ -249,7 +376,8 @@ export const MAX_SYNCED_AUTOMATION_MEMORY_FILES = Math.floor(
  *
  * It sits above `MAX_SYNCED_AUTOMATION_MEMORY_FILES`: skills converge doc
  * by doc, but memory converges in one Firestore transaction, so its cap is
- * a contract with the backend's write limit.
+ * a contract with the backend's write limit. Shared with the skill edit
+ * engine, which warns at the same threshold.
  */
 export const MAX_SYNCED_AUTOMATION_SKILL_FILES = 2000;
 
@@ -268,6 +396,101 @@ export const MAX_SYNCED_FILE_BYTES = 256 * 1024;
  * together with their config entries.
  */
 export const MAX_SYNCED_CONTENT_BYTES_PER_AUTOMATION = 1024 * 1024;
+
+/**
+ * Why a memory edit could not apply; each comes back with the current text,
+ * except `binary_file` for a file that holds bytes which are not UTF-8 text
+ * (a NUL byte, or an invalid sequence): it has no current text to return and
+ * no text edit may touch it. `binary_file` is also the refusal for an edit
+ * whose own text carries a NUL character, which no store keeps as text (and
+ * then with the current text). `changed_since_read` refuses a whole-file
+ * `write` or a `delete` whose `baseSha256` is not the current text's.
+ * `larger_than_one_view` refuses a whole-file `write` onto a file larger
+ * than {@link AUTOMATION_MEMORY_FILE_VIEW_BYTES} unless the writer asked for
+ * it with `rewriteLargeFile`: such a file is read in pages, and a rewrite
+ * composed from one page would drop the rest. `too_large` refuses an edit
+ * whose result would exceed {@link MAX_AUTOMATION_MEMORY_FILE_READ_BYTES},
+ * which no store could read back; a `replace` that would grow a file past it
+ * is refused from the lengths alone, before its result is built.
+ * The file engine applies the same text rules to every section, so it
+ * answers with these reasons too ({@link AUTOMATION_FILE_EDIT_CONFLICT_REASONS}).
+ */
+export const AUTOMATION_MEMORY_EDIT_CONFLICT_REASONS = [
+  'text_not_found',
+  'text_ambiguous',
+  'changed_since_read',
+  'larger_than_one_view',
+  'invalid_json',
+  'binary_file',
+  'too_large',
+] as const;
+
+/**
+ * The most UTF-8 bytes of a memory file one read returns whole. A file up to
+ * this size is shown in one view with its sha256; a larger one is read in
+ * pages of at most this many bytes, each carrying the same sha256, and the
+ * edit engine refuses a whole-file `write` onto it (`larger_than_one_view`)
+ * unless the writer passes `rewriteLargeFile`, since a rewrite composed from
+ * one page would drop the rest. Sized under the model-facing result budget
+ * of the read tool (64 KiB) with room for the result's header and notes.
+ */
+export const AUTOMATION_MEMORY_FILE_VIEW_BYTES = 60 * 1024;
+
+/**
+ * Why an edit of a file under `memory/` or `skills/`, or an operation on a
+ * skill directory, could not apply: the memory reasons above, plus the ones
+ * only a skill directory can raise. `invalid_skill` is the counterpart of
+ * `invalid_json`: the edit would leave a SKILL.md that the skill loader
+ * refuses (malformed frontmatter, a name that is not a valid skill name, no
+ * prompt body) or would change the name a skill is invoked by away from its
+ * directory name, and the conflict's `detail` names what failed.
+ * `directory_not_found` is an edit addressed to a skill directory that does
+ * not exist (a skill is created whole, never by writing one file into an
+ * empty directory); `directory_exists` a create or move whose target
+ * directory already exists, for any writer. For a move or a delete of a
+ * directory, `changed_since_read` also covers a file of it the caller gave
+ * no fingerprint for: a directory operation is checked against every text
+ * file of the directory, not only the ones the caller chose to name.
+ */
+export const AUTOMATION_FILE_EDIT_CONFLICT_REASONS = [
+  ...AUTOMATION_MEMORY_EDIT_CONFLICT_REASONS,
+  'invalid_skill',
+  'directory_not_found',
+  'directory_exists',
+] as const;
+
+/**
+ * Largest memory file any store reads or edits, in UTF-8 bytes: four times
+ * the automation's whole mirrored content budget, which no single memory
+ * file can usefully exceed. The edit engine every store runs refuses an edit
+ * whose result would be larger (`too_large`), so no store can write a file
+ * it could not read back; the daemon's disk store also refuses to read a
+ * file over this bound from its size alone, before any of it is read.
+ */
+export const MAX_AUTOMATION_MEMORY_FILE_READ_BYTES =
+  4 * MAX_SYNCED_CONTENT_BYTES_PER_AUTOMATION;
+
+/**
+ * How many per-file sync warnings (`file_too_large`) an answer describes
+ * one by one before counting the rest in one line
+ * (`describeAutomationLimitWarningsBounded`): a tree of thousands of
+ * oversized files must not grow an answer, each line naming a path, past
+ * what a relay carries.
+ */
+export const MAX_DESCRIBED_FILE_LIMIT_WARNINGS = 20;
+
+/**
+ * What may be done with a path under `memory/` or `skills/`: `read_only`
+ * for the daemon-owned files at the memory root, `hidden` for a secrets
+ * file at any depth (never mirrored, so never served), `invalid` for a
+ * path that does not resolve to a file of either section.
+ */
+export const AUTOMATION_MEMORY_PATH_ACCESSES = [
+  'editable',
+  'read_only',
+  'hidden',
+  'invalid',
+] as const;
 
 /**
  * How long a local automation's missed-run outage may stay open before the
@@ -395,6 +618,17 @@ export const AUTOMATION_WEBHOOK_DEFAULT_MAX_RUNS_PER_HOUR = 10;
 /** Highest `triggerConfig.maxRunsPerHour` an owner may set. */
 export const AUTOMATION_WEBHOOK_MAX_RUNS_PER_HOUR_CEILING = 60;
 
+/**
+ * What the backend's 400 says for a `payloadRegex` that
+ * `compileWebhookPayloadFilter` refuses, and what the CLI says when it
+ * refuses one before the request: the same sentence either way, so the
+ * in-CLI droid self-corrects on the pattern instead of retrying the call. It
+ * names every construct the compiler refuses that JavaScript accepts, since
+ * the pattern that failed is what the model has to change.
+ */
+export const AUTOMATION_PAYLOAD_REGEX_INVALID_MESSAGE =
+  'payloadRegex must be a JavaScript regular expression that RE2 can match: no lookaheads, lookbehinds, backreferences, inline modifiers such as (?i:...), or repeat counts above 1000.';
+
 export const AUTOMATION_RUN_FAILURE_REASONS = [
   'workflow_start_failed',
   // Pre-workflow legs split out of `workflow_start_failed` (AUT-2061) so the
@@ -428,14 +662,25 @@ export const AUTOMATION_RUN_FAILURE_REASONS = [
   // excluded from the GA metric as an org-limit class (like
   // `usage_limit_reached`, which is the LLM-credit 402 observed in-session).
   'compute_limit_exceeded',
-  // The sandbox resumed but its daemon never registered with the relay, and
-  // restarting the daemon in place did not bring it back either (AUT-2252).
-  // A hibernated snapshot restores the daemon still frozen, so without the
-  // restart every later resume fails the same way. Ours: managed-compute
-  // infrastructure, same bucket as `session_creation_failed`, split out so
-  // "the daemon is dead" is not read as "the connect was slow".
+  // The computer's daemon did not respond in time. On a managed computer: the
+  // sandbox resumed but its daemon never registered with the relay, and
+  // restarting the daemon in place did not bring it back either; a
+  // hibernated snapshot restores the daemon still frozen, so without the
+  // restart every later resume fails the same way. On a shared-session
+  // delivery to any computer: the connection dropped and the daemon was not
+  // back when the delivery's retry window ran out. Ours, like the
+  // `session_creation_failed` and `target_session_delivery_failed` it is split
+  // out of, so "the daemon is unreachable" is not read as "the connect was
+  // slow" or "the session refused the run".
   'daemon_unresponsive',
   'session_creation_failed',
+  // A per-run script failed: Factory-written code an automation type runs on
+  // the computer outside the agent's session. It exited non-zero, did not
+  // finish in time, or could not be started. The session never starts after
+  // a failed before-run script; the after-run script runs once the session
+  // has ended, so its failure fails a run whose session completed.
+  'before_run_script_failed',
+  'after_run_script_failed',
   // The dispatching backend's relay refused the connect because the
   // computer's org is served by the other Factory region (AUT-2253). Ours by
   // definition: a scheduler loop should never be armed cross-region, so this
@@ -587,6 +832,11 @@ export const AUTOMATION_RUN_FAILURE_REASONS = [
   // fault of the automation: it neither alerts the owner nor counts toward
   // the consecutive-failure pause.
   'shared_session_delivery_disabled',
+  // The automation was deleted while the run was in flight, so the run was
+  // stopped instead of delivered. Backend-written only. The owner's own
+  // action, not a fault: it neither alerts nor counts toward the pause, and
+  // the warehouse funnel leaves `cancelled` out of the success denominator.
+  'cancelled',
 ] as const;
 
 /**
@@ -600,6 +850,8 @@ export const AUTOMATION_DELIVERY_REASONS = [
   // Webhook deliveries.
   'feature_disabled',
   'automation_paused',
+  // No longer recorded: a delivery starts a run whether or not another run
+  // is in progress. Kept so deliveries recorded with it still read.
   'run_in_progress',
   'computer_over_capacity',
   'execution_not_entitled',
@@ -609,7 +861,14 @@ export const AUTOMATION_DELIVERY_REASONS = [
   'dispatch_exception',
   // Webhook and Slack deliveries.
   'org_deactivated',
+  // Also a run failure reason, which a failed dispatch stores on its delivery
+  // when the account the run acts as is inactive. The delivery copy takes
+  // precedence, so it has to fit that failure as well as the skip of an
+  // automation whose owner left.
+  'owner_inactive',
   'workstream_inactive',
+  // Also the `skipped` automation event recorded for the run.
+  AutomationSkippedReason.ComputerOffline,
   // Slack trigger filters and the duplicate-delivery guard.
   'message_from_bot',
   'message_from_human',
@@ -621,6 +880,11 @@ export const AUTOMATION_DELIVERY_REASONS = [
   'mentions_bot',
   'bot_already_replied',
   'queue_already_admitted',
+  // The message, or a reaction on it, already started this automation's run,
+  // and each message runs an automation at most once.
+  'already_ran_on_message',
+  // A matched reaction whose message Slack would not return.
+  'reacted_message_unavailable',
   // Slack dispatch refusals before any session exists.
   'run_thread_create_failed',
   'sa_entitlement_unavailable',
@@ -1350,13 +1614,25 @@ export const AUTOMATION_RUN_FAILURE_COPY: Record<
   daemon_unresponsive: {
     label: 'Computer unresponsive',
     description:
-      'The Droid Computer woke up, but droid on it did not respond, and restarting droid did not help. The next run will try again; if this keeps happening, fork or recreate the automation on a different computer.',
+      'Droid on the computer did not respond in time, even after waiting and retrying. The next run will try again; if this keeps happening, restart the computer, or fork or recreate the automation on a different computer.',
     notifiesOwner: true,
   },
   session_creation_failed: {
     label: 'Session creation failed',
     description:
       'A session could not be started on the computer. The next run will try again.',
+    notifiesOwner: true,
+  },
+  before_run_script_failed: {
+    label: 'Before-run script failed',
+    description:
+      'The script that prepares the computer before the session failed, so the session did not start. The next run will try again; if this keeps happening, contact Factory support.',
+    notifiesOwner: true,
+  },
+  after_run_script_failed: {
+    label: 'After-run script failed',
+    description:
+      "A script that runs on the computer at the end of the run failed, so the run's results may not have been published. The next run will try again; if this keeps happening, contact Factory support.",
     notifiesOwner: true,
   },
   region_mismatch: {
@@ -1421,7 +1697,7 @@ export const AUTOMATION_RUN_FAILURE_COPY: Record<
   prompt_rejected_by_hook: {
     label: 'Prompt rejected by hook',
     description:
-      "A UserPromptSubmit hook on the run's computer rejected the prompt before the agent started, so the run did no work; the hook's message is in the run's details. Update or remove the hook so unattended runs are allowed. If no hook is configured, the prompt is too long for the model: shorten it or pick a model with a larger context window.",
+      "A hook on the run's computer rejected the prompt before the agent started, so the run did no work; the hook's message is in the run's details. Update or remove the hook so unattended runs are allowed. If no hook is configured, the prompt is too long for the model: shorten it or pick a model with a larger context window.",
     notifiesOwner: true,
   },
   model_timed_out: {
@@ -1579,6 +1855,12 @@ export const AUTOMATION_RUN_FAILURE_COPY: Record<
       'Delivering runs to a session is turned off for this organization, so the run was skipped.',
     notifiesOwner: false,
   },
+  cancelled: {
+    label: 'Cancelled',
+    description:
+      'The automation was deleted while this run was in progress, so the run was stopped. No action is needed.',
+    notifiesOwner: false,
+  },
 };
 
 /**
@@ -1597,13 +1879,18 @@ export const SHARED_SESSION_DELIVERY_DISABLED_DETAIL =
 export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
   | AutomationPausedReason
   | AutomationDegradedReason
-  | AutomationChainSkippedReason,
+  | AutomationOwnerFacingSkippedReason,
   AutomationReasonCopy
 > = {
   [AutomationPausedReason.ConsecutiveFailures]: {
     label: 'Paused: consecutive failures',
     description:
-      'This automation was paused because several scheduled runs in a row failed. Check the latest failed run, fix the cause, then resume the automation.',
+      'This automation was paused because several runs in a row failed. Check the latest failed run, fix the cause, then resume the automation.',
+  },
+  [AutomationPausedReason.InvalidPayloadRegex]: {
+    label: 'Paused: invalid payload filter',
+    description:
+      'This automation was paused because its webhook payload filter is not a valid pattern, so no delivery could match it. Edit the payload filter, then resume the automation.',
   },
   [AutomationPausedReason.ComputerDeleted]: {
     label: 'Paused: computer deleted',
@@ -1627,7 +1914,7 @@ export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
   [AutomationPausedReason.OwnerInactive]: {
     label: 'Paused: owner inactive',
     description:
-      'This automation was paused because the owner of its Droid Computer is no longer an active member of your organization. To keep it running, fork or recreate it on a different computer, or resume it once the member is active again.',
+      "This automation was paused because its owner, or the owner of its Droid Computer, is no longer an active member of your organization. To keep it running, fork or recreate it (on a different computer if the computer's owner left), or resume it once the member is active again.",
   },
   // Read only after the org is reactivated (nobody can sign in before), so
   // the CTA is the resume itself.
@@ -1641,9 +1928,19 @@ export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
     description: `This automation was paused because its scheduled runs have not happened for ${MISSED_RUN_AUTO_PAUSE_DAYS} days. Make sure the machine is awake, online, and running droid, then resume the automation.`,
   },
   [AutomationPausedReason.WorkstreamInactive]: {
-    label: 'Paused: workstream inactive',
+    label: 'Paused: linked to a workstream',
     description:
-      'This automation was paused because its Software Factory workstream was paused, archived, or deleted. If the workstream was paused, the automation resumes when the workstream is activated again.',
+      'This automation was paused because it is linked to a Software Factory workstream. It will not run again. Delete it, or create a new automation that is not linked to a workstream.',
+  },
+  [AutomationPausedReason.WorkstreamArchived]: {
+    label: 'Paused: workstream archived',
+    description:
+      'This automation was paused because the workstream it belongs to was archived. Unarchiving the workstream resumes it. To keep it running while the workstream stays archived, resume it.',
+  },
+  [AutomationPausedReason.TargetSessionUnavailable]: {
+    label: 'Paused: target session unavailable',
+    description:
+      "This automation was paused because the session it delivers its runs to no longer exists, could not be reached, or is no longer on this automation's computer, so every run would fail the same way. Choose a different target session, then resume the automation.",
   },
   [AutomationDegradedReason.RetryFailed]: {
     label: 'Retry failed',
@@ -1654,6 +1951,13 @@ export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
     label: 'Initial run failed',
     description:
       "This automation's first run failed, so it was marked degraded. It keeps running; if failures continue, check the machine it runs on.",
+  },
+  // Recorded instead of a failed run, from any trigger: a chained start also
+  // shows which automation tried to start this one.
+  [AutomationSkippedReason.ComputerOffline]: {
+    label: 'Computer offline',
+    description:
+      'A run was skipped because the self-hosted computer this automation runs on was offline. Factory cannot wake a self-hosted computer, so runs start again once it is back online. Open Factory on that computer and check that Remote Control is turned on, or run droid daemon --remote-control on that computer.',
   },
   // Chain skips: another automation finished and would have started this
   // one, but the platform chose not to. Never a failure of this automation.
@@ -1672,10 +1976,15 @@ export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
     description:
       "Another automation's run ended and tried to start this one, but this automation's setup had not finished. Chained starts run once setup completes; if setup stopped, open the setup session to finish it.",
   },
+  [AutomationSkippedReason.ChainTargetWorkstreamInactive]: {
+    label: 'Workstream inactive',
+    description:
+      "Another automation's run ended and tried to start this one, but this automation belongs to a workstream that was archived, or is linked to a Software Factory workstream, so it did not start. Unarchive the workstream to resume it, or resume this automation to keep it running while the workstream stays archived. A Software Factory automation cannot run again, so delete it.",
+  },
   [AutomationSkippedReason.ChainRunInProgress]: {
     label: 'Run in progress',
     description:
-      "Another automation's run ended and tried to start this one, but a run was already in progress. No action is needed; the next chained start will proceed once that run ends.",
+      "Another automation's run ended and tried to start this one, but a run was already in progress, so this start was skipped. Chained starts now run alongside a run in progress; if a self-hosted computer still skips them, update droid on it.",
   },
   [AutomationSkippedReason.ChainTargetInvalid]: {
     label: 'Target invalid',
@@ -1692,11 +2001,6 @@ export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
     description:
       "Another automation's run ended and tried to start this one, but running automations on an environment is disabled for your organization. Ask an admin to enable it, or recreate this automation on a Droid Computer.",
   },
-  [AutomationSkippedReason.ChainComputerOffline]: {
-    label: 'Computer offline',
-    description:
-      "Another automation's run ended and tried to start this one, but the self-hosted computer it runs on was offline or unreachable. Factory cannot wake a self-hosted machine; chained starts resume once it is back online.",
-  },
   [AutomationSkippedReason.ChainDaemonIncompatible]: {
     label: 'Computer needs update',
     description:
@@ -1706,6 +2010,11 @@ export const AUTOMATION_LIFECYCLE_EVENT_COPY: Record<
     label: 'Organization default unavailable',
     description:
       "Another automation's run ended and tried to start this one, but your organization's default computer and service account could not take the run: the feature or plan is off for your organization, every machine in the delegation pool was busy or none was ready, the default's service account or environment is unavailable or the account lacks access to a repository in that environment, or your organization's compute settings or Droid Computer usage limit prevented a machine from starting. Chained starts resume once that changes; a Manager can check Settings → Delegations, and an admin the compute settings.",
+  },
+  [AutomationSkippedReason.ChainServiceAccountUnavailable]: {
+    label: 'Service account unavailable',
+    description:
+      "Another automation's run ended and tried to start this one, but the service account it runs as could not take the run: the account is inactive or no longer entitled, its computer or environment is unavailable or busy, it lacks access to a repository in that environment, or Slack automations in your organization run only as a service account and this one still runs as the member who created it. Chained starts resume once that changes; check the automation's service account and target, or recreate it on your organization's default.",
   },
 };
 
@@ -1745,7 +2054,7 @@ export const AUTOMATION_DELIVERY_REASON_COPY: Record<
   run_in_progress: {
     label: 'Run in progress',
     description:
-      'Another run of this automation was still in progress, so this request was dropped rather than queued. Requests that arrive after that run finishes can start new runs.',
+      'Another run of this automation was still in progress, so this request was dropped rather than queued. Requests are no longer dropped for this reason: each one starts its own run.',
   },
   computer_over_capacity: {
     label: 'Computer over capacity',
@@ -1754,7 +2063,7 @@ export const AUTOMATION_DELIVERY_REASON_COPY: Record<
   execution_not_entitled: {
     label: 'Execution not entitled',
     description:
-      'This automation belongs to a Software Factory workstream, and running workstreams on environments is not enabled for your organization, so this request did not start a run. Contact Factory support if you expected it to be on.',
+      'This request did not start a run because environment execution was unavailable for the linked Software Factory workstream.',
   },
   dispatch_exception: {
     label: 'Dispatch exception',
@@ -1768,22 +2077,32 @@ export const AUTOMATION_DELIVERY_REASON_COPY: Record<
     description:
       'Your organization was deactivated, so this automation was paused and did not start a run. Once the organization is reactivated, resume the automation.',
   },
+  owner_inactive: {
+    label: 'Owner inactive',
+    description:
+      "This automation's owner, or the account it runs as, is no longer active in your organization, so it did not run. To keep it running, fork or recreate it, or restore their access.",
+  },
   workstream_inactive: {
     label: 'Workstream inactive',
     description:
-      'This automation belongs to a Software Factory workstream that was paused, archived, or deleted, so it was paused and did not start a run. If the workstream was paused, the automation resumes when the workstream is activated again.',
+      'This automation belongs to a workstream that was archived, or is linked to a Software Factory workstream, so it did not start a run. Unarchive the workstream to resume it, or resume the automation to keep it running while the workstream stays archived. A Software Factory automation cannot run again, so delete it.',
+  },
+  [AutomationSkippedReason.ComputerOffline]: {
+    label: 'Computer offline',
+    description:
+      'The self-hosted computer this automation runs on was offline, so it did not start a run. Factory cannot wake a self-hosted computer. Open Factory on that computer and check that Remote Control is turned on, or run droid daemon --remote-control on that computer.',
   },
 
   // Slack trigger filters and the duplicate-delivery guard
   message_from_bot: {
     label: 'Message from bot',
     description:
-      'This automation only runs on messages from people, and this message came from a bot. Set "Trigger on messages from" to Anyone if bot messages should start a run.',
+      'This automation does not run on messages from bots, and this message came from a bot. Add "Bot messages" to "Trigger on" if bot messages should start a run.',
   },
   message_from_human: {
     label: 'Message from human',
     description:
-      'This automation only runs on messages from bots, and this message came from a person. Set "Trigger on messages from" to Anyone if messages from people should start a run.',
+      'This automation does not run on messages from people, and this message came from a person. Add "User messages" to "Trigger on" if messages from people should start a run.',
   },
   excluded_keyword: {
     label: 'Excluded keyword',
@@ -1814,6 +2133,16 @@ export const AUTOMATION_DELIVERY_REASON_COPY: Record<
     label: 'Run already admitted',
     description:
       'A run for this message had already been admitted, so this repeat delivery from Slack was ignored to avoid a duplicate run.',
+  },
+  already_ran_on_message: {
+    label: 'Already ran on this message',
+    description:
+      'This automation had already started on this message, from the message itself or an earlier reaction, so this one was ignored. Each message starts at most one run of an automation, however many people react.',
+  },
+  reacted_message_unavailable: {
+    label: 'Reacted message unavailable',
+    description:
+      'Factory could not read the message that was reacted to, so the run did not start. React again to retry; if this keeps happening, check that the Factory app is still in this channel.',
   },
 
   // Slack dispatch refusals before any session exists

@@ -61,19 +61,18 @@ function sanitizeDataValue(value: DiagnosticDataValue): DiagnosticDataValue {
 export function sanitizeDiagnosticResult(
   result: DiagnosticResult
 ): DiagnosticResult {
+  const prose = (value: string | undefined) =>
+    value === undefined
+      ? undefined
+      : redactDiagnosticPath(sanitizeDiagnosticText(value));
   return {
     ...result,
     id: sanitizeDiagnosticText(result.id),
     category: sanitizeDiagnosticText(result.category),
     label: redactDiagnosticPath(sanitizeDiagnosticText(result.label)),
-    detail:
-      result.detail === undefined
-        ? undefined
-        : redactDiagnosticPath(sanitizeDiagnosticText(result.detail)),
-    remediation:
-      result.remediation === undefined
-        ? undefined
-        : redactDiagnosticPath(sanitizeDiagnosticText(result.remediation)),
+    detail: prose(result.detail),
+    reason: prose(result.reason),
+    remediation: prose(result.remediation),
     data: result.data
       ? Object.fromEntries(
           Object.entries(result.data).map(([key, value]) => [

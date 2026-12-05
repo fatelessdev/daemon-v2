@@ -5,11 +5,11 @@ import {
   refreshMissionDefaults,
 } from '@/api/missionDefaults';
 
-import type { UserMissionDefaultSettings } from '@factory/common/api/user';
+import type { UserMissionDefaultSettingsWithSizes } from '@factory/common/api/user';
 
 interface MissionDefaultsState {
   /** As `getCachedMissionDefaults` returns them. */
-  settings: UserMissionDefaultSettings | null | undefined;
+  settings: UserMissionDefaultSettingsWithSizes | null | undefined;
   /** The refresh is over, whether or not it read them. */
   settled: boolean;
 }

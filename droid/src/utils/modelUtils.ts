@@ -9,20 +9,29 @@ import { MessageContentBlockType } from '@factory/droid-sdk-core/protocol/sessio
 import { logWarn } from '@factory/logging';
 import { readDynamicConfig } from '@factory/runtime/feature-flags';
 import { getModel } from '@factory/utils/llm';
+import {
+  clampReasoningEffortForConfig,
+  hasReasoningEffortRules,
+  RANKABLE_REASONING_EFFORTS,
+} from '@factory/utils/models/policy';
 
 import { getI18n } from '@/i18n';
 import { getAvailableModelIds } from '@/models/availability';
 import {
   getReasoningEffortDisplayName,
+  getTuiModelCapabilityConfig,
   getTuiModelConfig,
 } from '@/models/config';
-import {
-  calculateNextReasoningEffortForConfig,
-  clampReasoningEffortForConfig,
-} from '@/models/tuiModelConfig';
+import { calculateNextReasoningEffortForConfig } from '@/models/tuiModelConfig';
+import { getSettingsService } from '@/services/SettingsService';
+import type {
+  ResolvedReasoningEffort,
+  SessionModelSource,
+} from '@/utils/types';
 
 import type { TuiModelConfig } from '@factory/common/cli';
 import type { ModelFallback } from '@factory/droid-core/llms/client/types';
+import type { AvailableModelConfig } from '@factory/droid-sdk-core/protocol/droid';
 
 interface ActiveModelDeps {
   isSpecMode: () => boolean;
@@ -70,6 +79,28 @@ function buildDeprecatedModelNotice(
       : getI18n().t('common:appMessages.modelDeprecatedNotice', {
           model: modelName,
         }),
+  };
+}
+
+/**
+ * Tells the user that the level they asked for is disabled by their
+ * organization for this model, and which level runs instead.
+ */
+export function buildReasoningEffortDisabledNotice({
+  modelId,
+  requested,
+  used,
+}: {
+  modelId: string;
+  requested: ReasoningEffort;
+  used: ReasoningEffort;
+}): { message: string } {
+  return {
+    message: getI18n().t('common:appMessages.reasoningEffortDisabledByOrg', {
+      model: getNoticeModelDisplayName(modelId),
+      requested: getReasoningEffortDisplayName(requested),
+      used: getReasoningEffortDisplayName(used),
+    }),
   };
 }
 
@@ -245,36 +276,47 @@ export function isLastMessageText<
 /**
  * Clamp a reasoning effort to the supported efforts of the given model.
  * Returns the effort if supported, otherwise the model's default effort.
+ * Organization-disabled levels are kept: saved levels are clamped here, and
+ * policy is applied when a turn reads them (see
+ * {@link resolveReasoningEffortForTurn}) so lifting a rule restores them.
  */
 export function clampReasoningEffortForModel(
   model: string,
   effort: ReasoningEffort
 ): ReasoningEffort {
-  return clampReasoningEffortForConfig(getTuiModelConfig(model), effort);
+  return clampReasoningEffortForConfig(
+    getTuiModelCapabilityConfig(model),
+    effort
+  );
 }
 
 /**
- * Reasoning efforts ordered from cheapest to most expensive. `None`, `Off`,
- * and `Dynamic` are deliberately absent: they mean "no reasoning" or
- * "provider decides" rather than a point on the intensity scale, so they are
- * neither comparable to nor substitutable for a real reasoning level. `Off` is
- * still reachable as a deliberate target; see `reduceReasoningEffortForModel`.
+ * The level a turn runs a saved `requested` level at on `modelId`: an
+ * organization-disabled level steps down, and any other level (one the model
+ * does not list included) passes through untouched.
  */
-const REASONING_EFFORT_LADDER: readonly ReasoningEffort[] = [
-  ReasoningEffort.Minimal,
-  ReasoningEffort.Low,
-  ReasoningEffort.Medium,
-  ReasoningEffort.High,
-  ReasoningEffort.ExtraHigh,
-  ReasoningEffort.Max,
-];
+export function resolveReasoningEffortForTurn(
+  modelId: string,
+  requested: ReasoningEffort
+): ResolvedReasoningEffort {
+  // Read every turn, so the model config is resolved only while rules apply.
+  if (!hasReasoningEffortRules(getSettingsService().getModelPolicy())) {
+    return { modelId, requested, used: requested };
+  }
+  const config = getTuiModelConfig(modelId);
+  const used = config.disabledReasoningEfforts?.includes(requested)
+    ? clampReasoningEffortForConfig(config, requested)
+    : requested;
+  return { modelId, requested, used };
+}
 
 /**
  * Position of a reasoning effort on the intensity ladder, or -1 for the
- * non-reasoning states (`none` / `off` / `dynamic`).
+ * non-reasoning states (`none` / `off` / `dynamic`). `Off` is still
+ * reachable as a deliberate target; see `reduceReasoningEffortForModel`.
  */
 function getReasoningEffortRank(effort: ReasoningEffort): number {
-  return REASONING_EFFORT_LADDER.indexOf(effort);
+  return RANKABLE_REASONING_EFFORTS.indexOf(effort);
 }
 
 /**
@@ -312,15 +354,24 @@ const COMPLEXITY_TIER_REASONING_CEILING: Record<
 /**
  * The model's supported reasoning settings that are points on the intensity
  * ladder, weakest first. Excludes `off` / `none` / `dynamic`, which are modes
- * rather than levels, and is empty for an unknown model.
+ * rather than levels, and is empty for an unknown model. `skipDisabled` also
+ * drops levels the organization disabled; only per-turn lowering may use it,
+ * because a value derived from it must never be saved.
  */
-function ladderLevelsForModel(model: string): ReasoningEffort[] {
+function ladderLevelsForModel(
+  model: string,
+  { skipDisabled }: { skipDisabled: boolean }
+): ReasoningEffort[] {
   const config = getTuiModelConfig(model);
   if (config.isUnknownFallback) {
     return [];
   }
   return config.supportedReasoningEfforts
-    .filter((effort) => getReasoningEffortRank(effort) !== -1)
+    .filter(
+      (effort) =>
+        getReasoningEffortRank(effort) !== -1 &&
+        !(skipDisabled && config.disabledReasoningEfforts?.includes(effort))
+    )
     .sort((a, b) => getReasoningEffortRank(a) - getReasoningEffortRank(b));
 }
 
@@ -369,9 +420,27 @@ export function reduceReasoningEffortForModel(
   }
 
   const targetRank = getReasoningEffortRank(target);
-  return ladderLevelsForModel(model)
+  return ladderLevelsForModel(model, { skipDisabled: false })
     .filter((effort) => getReasoningEffortRank(effort) <= targetRank)
     .at(-1);
+}
+
+/**
+ * `effort` lowered by `levels` steps through the reasoning levels the model
+ * supports and the organization allows, stopping at its weakest. Returns `effort` unchanged when it is not
+ * a point on the ladder (`off` / `none` / `dynamic`) or the model has no level
+ * below it, so lowering never switches reasoning off.
+ */
+export function lowerReasoningEffortForModel(
+  model: string,
+  effort: ReasoningEffort,
+  levels: number
+): ReasoningEffort {
+  const rank = getReasoningEffortRank(effort);
+  const lowerLevels = ladderLevelsForModel(model, {
+    skipDisabled: true,
+  }).filter((level) => getReasoningEffortRank(level) < rank);
+  return lowerLevels[Math.max(lowerLevels.length - levels, 0)] ?? effort;
 }
 
 /**
@@ -413,7 +482,7 @@ export function applyComplexityReasoningCeiling({
     reduceReasoningEffortForModel(
       modelId,
       COMPLEXITY_TIER_REASONING_CEILING[complexity]
-    ) ?? ladderLevelsForModel(modelId)[0];
+    ) ?? ladderLevelsForModel(modelId, { skipDisabled: false })[0];
   if (ceiling === undefined) {
     return inherited;
   }
@@ -440,4 +509,56 @@ export function calculateNextReasoningEffort(
     getTuiModelConfig(model),
     currentEffort
   );
+}
+
+export function getRemoteSessionModelSource(
+  models: readonly AvailableModelConfig[] | undefined
+): SessionModelSource {
+  return { machine: 'remote', models: models ?? [] };
+}
+
+/** The models a remote session's daemon reported; unset for a local session. */
+export function getRemoteSessionModels(
+  source: SessionModelSource
+): readonly AvailableModelConfig[] | undefined {
+  return source.machine === 'remote' ? source.models : undefined;
+}
+
+/**
+ * A model's reasoning efforts for a session. A local session uses this
+ * machine's config and policy. A remote session uses its daemon's row whole;
+ * an unlisted model falls back to this machine's registry config without this
+ * machine's policy.
+ */
+export function getSessionModelReasoning(
+  modelId: string,
+  source: SessionModelSource
+): Pick<
+  AvailableModelConfig,
+  | 'supportedReasoningEfforts'
+  | 'defaultReasoningEffort'
+  | 'disabledReasoningEfforts'
+> {
+  if (source.machine === 'local') return getTuiModelConfig(modelId);
+  return (
+    source.models.find((model) => model.id === modelId) ??
+    getTuiModelCapabilityConfig(modelId)
+  );
+}
+
+/**
+ * The level a session's turn runs a saved `requested` level at on
+ * `modelId`: a level the session's rules disable steps down, by
+ * {@link getSessionModelReasoning}.
+ */
+export function getSessionTurnReasoningEffort(
+  modelId: string,
+  requested: ReasoningEffort | null,
+  source: SessionModelSource
+): ReasoningEffort | null {
+  if (requested === null) return null;
+  const reasoning = getSessionModelReasoning(modelId, source);
+  return reasoning.disabledReasoningEfforts?.includes(requested)
+    ? clampReasoningEffortForConfig(reasoning, requested)
+    : requested;
 }

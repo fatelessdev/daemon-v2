@@ -26,18 +26,22 @@ export function useConfirmInterrupt(
 
   const pendingRef = useRef<PerformAction | null>(null);
   const onDeclineRef = useRef<(() => void) | null>(null);
+  const canInterruptRef = useRef<(() => boolean) | undefined>(undefined);
+  const interruptRef = useRef<(() => Promise<void>) | undefined>(undefined);
 
   const request = useCallback(
     (
       perform: PerformAction,
       requestOptions?: ConfirmInterruptRequestOptions
     ) => {
-      if (!optionsRef.current.isAgentRunning()) {
+      if (!requestOptions?.interrupt && !optionsRef.current.isAgentRunning()) {
         void perform();
         return;
       }
       pendingRef.current = perform;
       onDeclineRef.current = requestOptions?.onDecline ?? null;
+      canInterruptRef.current = requestOptions?.canInterrupt;
+      interruptRef.current = requestOptions?.interrupt;
       optionsRef.current.openConfirm(requestOptions?.prompt);
     },
     []
@@ -49,10 +53,22 @@ export function useConfirmInterrupt(
       return;
     }
     // Consume synchronously so a re-entrant accept can't double-run the action.
+    const onDecline = onDeclineRef.current;
     pendingRef.current = null;
     onDeclineRef.current = null;
+    const canInterrupt = canInterruptRef.current;
+    canInterruptRef.current = undefined;
+    const interrupt = interruptRef.current ?? optionsRef.current.interrupt;
+    interruptRef.current = undefined;
+    if (canInterrupt?.() === false) {
+      // Refused, so nothing runs: hand the draft back exactly as a decline
+      // does. A compression another client started must not swallow it.
+      onDecline?.();
+      optionsRef.current.closeConfirm();
+      return;
+    }
     try {
-      await optionsRef.current.interrupt();
+      await interrupt();
     } finally {
       // Close the dialog once the interrupt settles (or throws) and BEFORE the
       // action runs. A perform that opens its own pane (e.g. /rewind's picker)
@@ -76,6 +92,8 @@ export function useConfirmInterrupt(
     const onDecline = onDeclineRef.current;
     pendingRef.current = null;
     onDeclineRef.current = null;
+    canInterruptRef.current = undefined;
+    interruptRef.current = undefined;
     // Run the decline callback (e.g. restore the input draft) before closing so
     // the restored draft is present the moment the pane yields the input slot.
     onDecline?.();

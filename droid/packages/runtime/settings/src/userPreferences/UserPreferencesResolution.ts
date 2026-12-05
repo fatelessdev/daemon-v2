@@ -7,6 +7,10 @@ import { logWarn } from '@factory/logging';
 import { isFetchErrorWithStatus } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
+import { RawSettingsMutationRejection } from '../enums';
+import { isInvalidSettingsFileError } from '../FactorySettingsFolder';
+import { isCloudConfigSyncEnabled } from '../SettingsResolver';
 import { UserPreferencesAcknowledgementKind } from './enums';
 import { openUserPreferencesAccess } from './UserPreferencesAccess';
 import {
@@ -16,10 +20,6 @@ import {
   transactUserPreferencesHistory,
   projectUserPreferences,
 } from './UserPreferencesStore';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
-import { RawSettingsMutationRejection } from '../enums';
-import { isInvalidSettingsFileError } from '../FactorySettingsFolder';
-import { isCloudConfigSyncEnabled } from '../SettingsResolver';
 
 import type { LocalUserPreferencesOptions } from './types';
 import type {

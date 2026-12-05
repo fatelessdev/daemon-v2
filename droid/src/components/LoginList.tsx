@@ -15,6 +15,7 @@ import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { ConfirmInterruptView } from '@/components/ConfirmInterruptView';
 import { CustomerDeploymentLogin } from '@/components/CustomerDeploymentLogin';
 import { DeploymentSelector } from '@/components/DeploymentSelector';
+import { DeviceCodePrompt } from '@/components/DeviceCodePrompt';
 import { getRuntimeAuthConfig } from '@/environment';
 import { useConfirmInterrupt } from '@/hooks/useConfirmInterrupt';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
@@ -56,7 +57,6 @@ type LoginState =
 
 interface AuthResponseInfo {
   userCode: string;
-  verificationUri: string;
   verificationUriComplete: string;
 }
 
@@ -121,7 +121,6 @@ function FactoryLoginList({
         if (status.type === 'pending') {
           setAuthResponse({
             userCode: status.userCode,
-            verificationUri: status.verificationUri,
             verificationUriComplete: status.verificationUriComplete,
           });
           setState('waiting_for_browser');
@@ -401,17 +400,10 @@ function FactoryLoginList({
         {state === 'waiting_for_browser' && authResponse && (
           <>
             <Box marginBottom={1}>
-              <Text>
-                {t('common:login.browserPrompt')}{' '}
-                <Text color={COLORS.primary} bold>
-                  {authResponse.verificationUri}
-                </Text>{' '}
-                {t('common:login.enterCode')}{' '}
-                <Text color={COLORS.primary} bold>
-                  {authResponse.userCode}
-                </Text>{' '}
-                {t('common:login.toComplete')}
-              </Text>
+              <DeviceCodePrompt
+                url={authResponse.verificationUriComplete}
+                userCode={authResponse.userCode}
+              />
             </Box>
 
             {pollingMessage && (

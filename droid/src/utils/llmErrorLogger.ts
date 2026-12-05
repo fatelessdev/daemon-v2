@@ -3,32 +3,26 @@ import {
   LLMThrottlingError,
   ResponsesWsTransportError,
   classifyLlmFailureReason,
-  extractHttpStatus,
-  isContextLimitError,
-  isRequestTooLargeError,
+  extractFailureHttpStatus,
 } from '@factory/droid-core/llms/errors';
-import { logWarn } from '@factory/logging';
+import { logInfo, logWarn } from '@factory/logging';
 import { isAbortError } from '@factory/utils/function';
 
-import { logFailedLLMRequestToS3 } from '@/utils/logFailedLLMRequestToS3';
-
-import type { HandleLlmErrorRequest } from '@factory/droid-core/llms/client/types';
+import type {
+  HandleLlmErrorRequest,
+  SendMessagePlatform,
+} from '@factory/droid-core/llms/client/types';
 
 /**
  * Handler for logging LLM errors during streaming.
- * Logs warnings and optionally sends failed requests to S3.
  */
 export function handleLlmError({
   error,
   attempt,
   model,
   apiProvider,
-  rawRequest,
   provider,
-  sessionId,
   assistantMessageId,
-  isS3LoggingEnabled,
-  allowContextLimitS3Logging,
   upstreamRequestId,
   streamDiagnostics,
   connectionId,
@@ -51,7 +45,7 @@ export function handleLlmError({
     // minification; `constructor.name` does not.
     errorName: error instanceof Error ? error.name : 'unknown',
     failureReason: classifyLlmFailureReason(error),
-    statusCode: extractHttpStatus(error),
+    statusCode: extractFailureHttpStatus(error),
     ...(error instanceof LLMError && {
       isRetryable: error.shouldRetry(),
     }),
@@ -75,24 +69,41 @@ export function handleLlmError({
     upstreamResponseId,
     upstreamRequestId:
       upstreamRequestId ?? streamDiagnostics?.upstreamRequestId,
-    // Whether the failed request is eligible for S3 upload; reuses the shared
-    // `isEnabled` field instead of adding a new LogMetadata key.
-    isEnabled: isS3LoggingEnabled,
   });
+}
 
-  if (
-    isS3LoggingEnabled &&
-    ((!isContextLimitError(error) && !isRequestTooLargeError(error)) ||
-      allowContextLimitS3Logging)
-  ) {
-    void logFailedLLMRequestToS3({
-      error,
-      rawRequest,
-      sessionId,
-      assistantMessageId,
-      model,
-      provider,
-      ...(apiProvider && { apiProvider }),
-    });
-  }
+/**
+ * Logs the wait the retry runner hands to its timer before a model retry. The
+ * attempt's `[LLM] LLM error` record is written before the wait is chosen, in
+ * the same synchronous step of the runner, so the wait gets its own record and
+ * no other request's record is written between the two. A wait belongs to the
+ * closest earlier error record with its assistant message id and attempt. The
+ * exception is an error `handleLlmError` skips as an abort while the runner
+ * still retries it: that wait has no error record, and the closest earlier one
+ * with its keys, if any, belongs to another retry loop or send.
+ * Those keys alone can repeat, because one message id can cover more than one
+ * retry loop, each counting attempts from 1: the thinking-display fallback and
+ * the one resend after a rejected leased or `apiKeyHelper` token run a send
+ * again, a caller can send again under an id it reuses, and sends that name
+ * their id from the millisecond they start can start in the same one.
+ */
+export function logLlmRetryWait({
+  attempt,
+  error,
+  waitMs,
+  modelId,
+  apiProvider,
+  assistantMessageId,
+}: Parameters<
+  NonNullable<SendMessagePlatform['onLlmRetryScheduled']>
+>[0]): void {
+  logInfo('[LLM] Retry wait scheduled', {
+    attempt,
+    modelId,
+    ...(apiProvider && { apiProvider }),
+    assistantMessageId,
+    delay: Math.round(waitMs),
+    failureReason: classifyLlmFailureReason(error),
+    statusCode: extractFailureHttpStatus(error),
+  });
 }

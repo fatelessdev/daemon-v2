@@ -1,6 +1,7 @@
 import { v4 as uuidv4 } from 'uuid';
 
-import { logWarn, MetaError } from '../deps';
+import { logWarn } from '../deps';
+import { MetaError } from '../errors';
 import { DaemonClientTransportKind } from './enums';
 
 import type {
@@ -25,11 +26,9 @@ import type { JsonRpcMessage } from '@factory/droid-sdk-core/protocol/shared';
  * propagation live in exactly one place; the runtime handles frames.
  */
 export class InProcessDaemonClientTransport implements DaemonClientTransport {
-  private readonly connectionId = uuidv4();
+  private connectionId: string | null = null;
 
   private readonly options: InProcessDaemonClientTransportOptions;
-
-  private connected = false;
 
   private readonly unsubscribeFns = new Set<() => void>();
 
@@ -49,7 +48,7 @@ export class InProcessDaemonClientTransport implements DaemonClientTransport {
   }
 
   async connect(url: string): Promise<void> {
-    if (this.connected) return;
+    if (this.connectionId !== null) return;
 
     this.registerUnsubscribe(
       this.options.onMessage?.((data) => this.emitMessage(data))
@@ -63,16 +62,17 @@ export class InProcessDaemonClientTransport implements DaemonClientTransport {
 
     await this.options.connect?.(url);
 
-    this.connected = true;
+    const connectionId = uuidv4();
+    this.connectionId = connectionId;
     queueMicrotask(() => {
-      if (!this.connected) return;
+      if (this.connectionId !== connectionId) return;
       for (const handler of this.handlers.open) handler();
     });
   }
 
   disconnect(): void {
-    if (!this.connected) return;
-    this.connected = false;
+    if (this.connectionId === null) return;
+    this.connectionId = null;
     try {
       this.options.disconnect?.();
     } catch (error) {
@@ -85,11 +85,11 @@ export class InProcessDaemonClientTransport implements DaemonClientTransport {
   }
 
   isConnected(): boolean {
-    return this.connected;
+    return this.connectionId !== null;
   }
 
   getConnectionId(): string | null {
-    return this.connected ? this.connectionId : null;
+    return this.connectionId;
   }
 
   isRelayConnection(): boolean {
@@ -104,12 +104,17 @@ export class InProcessDaemonClientTransport implements DaemonClientTransport {
     return DaemonClientTransportKind.InProcess;
   }
 
-  send(data: JsonRpcMessage): void {
-    if (!this.connected) {
+  send(data: JsonRpcMessage): Promise<void> {
+    if (this.connectionId === null) {
       throw new MetaError('In-process transport is not connected');
     }
     const snapshot = structuredClone(data);
-    void this.sendWhenAvailable(snapshot);
+    const sent = this.sendWhenAvailable(snapshot);
+    void sent.catch((error: Error) => {
+      logWarn('[Daemon] Failed to send in-process frame', { cause: error });
+      this.emitError(error);
+    });
+    return sent;
   }
 
   on<T extends keyof DaemonClientTransportEvents>(
@@ -140,11 +145,7 @@ export class InProcessDaemonClientTransport implements DaemonClientTransport {
     try {
       await this.options.sendMessage(data);
     } catch (error) {
-      const normalized = this.normalizeError(error);
-      logWarn('[Daemon] Failed to send in-process frame', {
-        cause: normalized,
-      });
-      this.emitError(normalized);
+      throw this.normalizeError(error);
     }
   }
 
@@ -174,10 +175,10 @@ export class InProcessDaemonClientTransport implements DaemonClientTransport {
   }
 
   private handleClose(code: number, reason: string): void {
-    const wasConnected = this.connected;
-    this.connected = false;
+    const connectionId = this.connectionId;
+    this.connectionId = null;
     this.cleanupSubscriptions();
-    if (!wasConnected) return;
+    if (connectionId === null) return;
     for (const handler of this.handlers.close) {
       handler(code, reason);
     }

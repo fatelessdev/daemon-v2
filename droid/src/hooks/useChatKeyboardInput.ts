@@ -25,13 +25,23 @@ import {
   locateTextInputCursor,
   moveTextInputCursorRow,
 } from '@/components/common/inputLayout';
+import { useMenuWheel } from '@/components/mouse/useMenuWheel';
 import { KeypressLayer } from '@/contexts/enums';
 import { useKeypressProvider } from '@/contexts/KeypressProvider';
+import {
+  expandComposerPastes,
+  selectComposerCursor,
+  selectComposerPastes,
+  selectComposerText,
+  toSentIndex,
+  useComposerDraftField,
+} from '@/hooks/composerStore';
 import {
   getNonTmuxRepeatedKeySequenceResetMs,
   getRepeatedKeySequenceTimeoutMs,
 } from '@/hooks/repeatedKeySequence';
 import type {
+  ChatKeyboardAutocompleteState,
   ChatKeyboardInputParams,
   ChatKeyboardInputResult,
   RepeatedKeyId,
@@ -93,13 +103,13 @@ import {
   recordInputPerformanceSample,
   recordInputLatency,
 } from '@/utils/inputLatencyMetrics';
+import { cleanPastedText } from '@/utils/pasteHandler';
 import {
   applyEnterNewline,
   deleteWordAfterCursor as deleteWordAfterCursorUtil,
   deleteWordBeforeCursor as deleteWordBeforeCursorUtil,
   findNextWordBoundary,
   findPreviousWordBoundary,
-  stripAnsiEscapeSequences,
 } from '@/utils/textEditing';
 
 type PendingEditorState = Extract<
@@ -117,6 +127,8 @@ interface PastedTextOrImageOptions {
    * deliberate keypress and is deferred instead of dropped.
    */
   framedPaste?: boolean;
+  /** The draft the paste started in; it lands there even if parked since */
+  draftId?: number;
 }
 
 interface PreparedPastedTextOrImage {
@@ -187,9 +199,9 @@ function namesHiddenCommand(
 }
 
 export function prunePastedBlocksMissingFromDrafts(
-  pastedBlocks: Map<string, string>,
+  pastedBlocks: ReadonlyMap<string, string>,
   drafts: readonly string[]
-): Map<string, string> {
+): ReadonlyMap<string, string> {
   let nextPastedBlocks: Map<string, string> | undefined;
 
   for (const placeholder of pastedBlocks.keys()) {
@@ -203,7 +215,7 @@ export function prunePastedBlocksMissingFromDrafts(
 }
 
 function findPastedBlockSpans(
-  pastedBlocks: Map<string, string>,
+  pastedBlocks: ReadonlyMap<string, string>,
   input: string
 ): TextSpan[] {
   const spans: TextSpan[] = [];
@@ -223,7 +235,7 @@ function findPastedBlockSpans(
 // resting inside one would let any edit silently drop the paste. Moves that
 // land inside snap to the edge in the direction of travel.
 function snapCursorOutOfPastedBlocks(
-  pastedBlocks: Map<string, string>,
+  pastedBlocks: ReadonlyMap<string, string>,
   input: string,
   cursor: number,
   previousCursor: number
@@ -237,17 +249,15 @@ function snapCursorOutOfPastedBlocks(
   return cursor > previousCursor ? span.end : span.start;
 }
 
-function sanitizePastedTextForDisplay(text: string): string {
-  return Array.from(stripAnsiEscapeSequences(text))
-    .filter((char) => {
-      const code = char.charCodeAt(0);
-      return !(
-        (code >= 0 && code <= 8) ||
-        (code >= 14 && code <= 31) ||
-        code === 127
-      );
-    })
-    .join('');
+/** The items ↑ and ↓ move through in the open file or command menu; 0 for none. */
+function getArrowMenuLength({
+  showSuggestions,
+  suggestions,
+  showCommands,
+  filteredCommands,
+}: ChatKeyboardAutocompleteState): number {
+  if (showSuggestions && suggestions.length > 0) return suggestions.length;
+  return showCommands ? filteredCommands.length : 0;
 }
 
 /**
@@ -267,11 +277,14 @@ export function useChatKeyboardInput({
   onEscape,
   onRewindShortcut,
   isFocused = true,
-  onOpenHelp,
+  navigation: {
+    openHelp,
+    emptyLeft: onEmptyLeft,
+    droidsViewShortcut: onDroidsViewShortcut,
+  },
   filteredCommands = [],
   availableCommands = filteredCommands,
   hiddenCommands,
-  isBashMode = false,
   onBashSubmit,
   onModeToggle,
   onAutonomyLevelCycle,
@@ -281,12 +294,11 @@ export function useChatKeyboardInput({
   onToggleBashMode,
   handleImagePaste,
   handleImageFilePathPaste,
-  draftAttachments,
   clearDraftAttachments,
-  draftPastedBlocksRef,
-  initialValue = '',
-  initialCursorPosition,
+  composerStore: store,
+  promptStash,
   onInputChange,
+  onDraftEdited,
   onCursorPositionChange,
   onEditorInputApplied,
   width,
@@ -294,60 +306,35 @@ export function useChatKeyboardInput({
   maxVisibleRows,
   onDownArrowAtBottom,
   onUpArrowAtTop,
-  onEmptyLeft,
-  onDroidsViewShortcut,
   onQueuedMessagesReviewShortcut,
   onPullQueuedMessageShortcut,
   onWarning,
   onCopied,
 }: ChatKeyboardInputParams): ChatKeyboardInputResult {
-  // Pasted text blocks (placeholder -> original paste). A parent that keeps
-  // the draft across remounts owns the map so the labels in that draft still
-  // expand; otherwise the hook keeps its own. The state only triggers renders.
-  const [, setPastedBlocksState] = useState<Map<string, string>>(new Map());
-  const localPastedBlocksRef = useRef<Map<string, string>>(new Map());
-  const pastedBlocksRef = draftPastedBlocksRef ?? localPastedBlocksRef;
-  const setPastedBlocks = useCallback(
-    (
-      value:
-        | Map<string, string>
-        | ((prev: Map<string, string>) => Map<string, string>)
-    ) => {
-      const nextValue =
-        typeof value === 'function' ? value(pastedBlocksRef.current) : value;
-      pastedBlocksRef.current = nextValue;
-      setPastedBlocksState(nextValue);
-    },
-    [pastedBlocksRef]
+  // Key handlers read the store, never the render closure: a burst of key
+  // events is delivered in one turn and React batches their renders into a
+  // single commit, so the second event must see the first event's edit.
+  const input = useComposerDraftField(store, selectComposerText);
+  const cursorPosition = useComposerDraftField(store, selectComposerCursor);
+  // Pasted text blocks (placeholder -> original paste).
+  useComposerDraftField(store, selectComposerPastes);
+  const getPastedBlocks = useCallback(
+    (): ReadonlyMap<string, string> => store.getState().active.pastes,
+    [store]
   );
+  const getDraftAttachments = useCallback(
+    () => store.getState().active.attachments,
+    [store]
+  );
+  const setPastedBlocks = store.setPastes;
   const pastedBlockCounter = useRef(0);
 
-  /**
-   * Helper function to expand pasted text placeholders
-   */
   const expandPastedText = useCallback(
-    (text: string): string => {
-      let expandedText = text;
-      const pastedBlocks = pastedBlocksRef.current;
-
-      for (const [placeholder, actualText] of pastedBlocks) {
-        if (expandedText.includes(placeholder)) {
-          expandedText = expandedText.split(placeholder).join(actualText);
-        }
-      }
-
-      return expandedText;
-    },
-    [pastedBlocksRef]
+    (text: string): string =>
+      expandComposerPastes(text, getPastedBlocks()).text,
+    [getPastedBlocks]
   );
 
-  // Internal state management for input and cursor position
-  const [input, setInputState] = useState(initialValue);
-  // Key handlers read `inputRef`/`cursorPositionRef`, never the render
-  // closure: a burst of key events is delivered in one turn and React batches
-  // their setState calls into a single commit, so the second event must see
-  // the first event's edit. Both setters mirror into their ref synchronously.
-  const inputRef = useRef(input);
   const clearedDraftBeforeDoubleEscapeRef = useRef<
     { input: string; cursorPosition: number } | undefined
   >(undefined);
@@ -359,65 +346,60 @@ export function useChatKeyboardInput({
   // vim's register and undo stack can bring back (p, u).
   const prunePastedBlocks = useCallback(() => {
     const { register, undoStack } = vimStateRef.current;
-    const prunedBlocks = prunePastedBlocksMissingFromDrafts(
-      pastedBlocksRef.current,
-      [
-        inputRef.current,
-        historyService?.getSavedDraft() ?? '',
-        clearedDraftBeforeDoubleEscapeRef.current?.input ?? '',
-        register?.text ?? '',
-        ...undoStack.map((entry) => entry.text),
-      ]
-    );
-    if (prunedBlocks !== pastedBlocksRef.current) {
+    const pastedBlocks = getPastedBlocks();
+    const prunedBlocks = prunePastedBlocksMissingFromDrafts(pastedBlocks, [
+      store.getState().active.text,
+      historyService?.getSavedDraft() ?? '',
+      clearedDraftBeforeDoubleEscapeRef.current?.input ?? '',
+      register?.text ?? '',
+      ...undoStack.map((entry) => entry.text),
+    ]);
+    if (prunedBlocks !== pastedBlocks) {
       setPastedBlocks(prunedBlocks);
     }
-  }, [historyService, setPastedBlocks]);
-  // Submitting or replacing the draft drops its pastes, except the ones vim's
-  // register still holds: the register outlives the draft, so p must keep
-  // pasting the full content rather than a bare label.
+  }, [getPastedBlocks, historyService, setPastedBlocks, store]);
+  // The register outlives the draft it was filled from (submit, Ctrl+S), so
+  // it keeps its own copy of the pastes its labels stand for and p brings
+  // them into whichever draft it lands in.
+  const registerPastedBlocksRef = useRef<ReadonlyMap<string, string>>(
+    new Map()
+  );
   const clearPastedBlocksForNewDraft = useCallback(() => {
-    const registerText = vimStateRef.current.register?.text;
-    setPastedBlocks(
-      registerText
-        ? prunePastedBlocksMissingFromDrafts(pastedBlocksRef.current, [
-            registerText,
-          ])
-        : new Map()
-    );
+    setPastedBlocks(new Map());
     pastedBlockCounter.current = 0;
   }, [setPastedBlocks]);
+  const onDraftEditedRef = useRef(onDraftEdited);
+  onDraftEditedRef.current = onDraftEdited;
   const setInput = useCallback(
     (value: string | ((prev: string) => string)) => {
-      const next =
-        typeof value === 'function' ? value(inputRef.current) : value;
-      inputRef.current = next;
-      setInputState(next);
+      const previous = store.getState().active.text;
+      const next = typeof value === 'function' ? value(previous) : value;
+      store.setText(next);
       prunePastedBlocks();
+      if (next !== previous) onDraftEditedRef.current?.();
     },
-    [prunePastedBlocks]
+    [prunePastedBlocks, store]
   );
-  const [cursorPosition, setCursorPositionState] = useState(() =>
-    Math.max(0, Math.min(initialCursorPosition ?? 0, initialValue.length))
-  );
-  const cursorPositionRef = useRef(cursorPosition);
   const onCursorPositionChangeRef = useRef(onCursorPositionChange);
   onCursorPositionChangeRef.current = onCursorPositionChange;
   const setCursorPosition = useCallback(
     (value: number | ((prev: number) => number)) => {
-      const previous = cursorPositionRef.current;
+      const { text, cursor: previous } = store.getState().active;
       const next = snapCursorOutOfPastedBlocks(
-        pastedBlocksRef.current,
-        inputRef.current,
+        getPastedBlocks(),
+        text,
         typeof value === 'function' ? value(previous) : value,
         previous
       );
-      cursorPositionRef.current = next;
-      setCursorPositionState(next);
+      store.setCursor(next);
       onCursorPositionChangeRef.current?.(next);
     },
-    []
+    [getPastedBlocks, store]
   );
+  const getLiveDraft = useCallback(() => {
+    const { text, cursor } = store.getState().active;
+    return { input: text, cursorPosition: cursor };
+  }, [store]);
   // The parent owns the highlighted popup row and may reset it between
   // renders; handler-driven moves mirror into the ref so an arrow followed by
   // Tab/Enter in the same turn selects the row the arrow landed on.
@@ -444,16 +426,24 @@ export function useChatKeyboardInput({
   } | null>(null);
   const isFocusedRef = useRef(isFocused);
   isFocusedRef.current = isFocused;
+  // Active while focused, not only while a menu shows: a key that opens one
+  // can share a read with a wheel report, which must then reach the menu.
+  useMenuWheel(isFocused, {
+    isOpen: () =>
+      isFocusedRef.current && getArrowMenuLength(getAutocompleteState()) > 0,
+    canMove: (key) =>
+      key === NamedKey.UpArrow
+        ? selectedSuggestionIndexRef.current > 0
+        : selectedSuggestionIndexRef.current <
+          getArrowMenuLength(getAutocompleteState()) - 1,
+  });
   const focusInput = useCallback(() => {
     isFocusedRef.current = true;
   }, []);
-  const isBashModeRef = useRef(isBashMode);
-  isBashModeRef.current = isBashMode;
   const toggleBashMode = useCallback((): boolean => {
     if (!onToggleBashMode) {
       return false;
     }
-    isBashModeRef.current = !isBashModeRef.current;
     onToggleBashMode();
     return true;
   }, [onToggleBashMode]);
@@ -494,14 +484,14 @@ export function useChatKeyboardInput({
     // Report the live value, not this commit's: keys can be handled between a
     // commit and its passive effects, and the input can unmount before the
     // newer commit's effect runs, so `input` may already be stale here.
-    reportInputChange(inputRef.current);
+    reportInputChange(store.getState().active.text);
   }, [input]);
 
   // A clear and a restore of the same text in one batch (Enter, then Up
   // recalls it) leave `input` unchanged, so the effect above never runs.
   useEffect(() => {
-    if (inputRef.current !== reportedInputRef.current) {
-      reportInputChange(inputRef.current);
+    if (store.getState().active.text !== reportedInputRef.current) {
+      reportInputChange(store.getState().active.text);
     }
   });
 
@@ -513,11 +503,19 @@ export function useChatKeyboardInput({
     []
   );
 
+  // A label must stay unique across every draft it can travel between: a
+  // paste can land in a parked draft, and p brings register pastes into
+  // whichever draft is active.
   const createPastedBlockPlaceholder = useCallback(
     (preview: string, lineCount: number): string => {
+      const pastedBlocks = getPastedBlocks();
+      const { shelf } = store.getState();
+      const isTaken = (label: string) =>
+        pastedBlocks.has(label) ||
+        registerPastedBlocksRef.current.has(label) ||
+        shelf.some((draft) => draft.pastes.has(label));
       const basePlaceholder = `[${preview}... ${lineCount} lines]`;
-      const pastedBlocks = pastedBlocksRef.current;
-      if (!pastedBlocks.has(basePlaceholder)) {
+      if (!isTaken(basePlaceholder)) {
         return basePlaceholder;
       }
 
@@ -525,11 +523,11 @@ export function useChatKeyboardInput({
       do {
         pastedBlockCounter.current += 1;
         placeholder = `[${preview}... ${lineCount} lines, paste ${pastedBlockCounter.current}]`;
-      } while (pastedBlocks.has(placeholder));
+      } while (isTaken(placeholder));
 
       return placeholder;
     },
-    []
+    [getPastedBlocks, store]
   );
 
   // Track ongoing paste operation to prevent accidental message sending.
@@ -538,9 +536,52 @@ export function useChatKeyboardInput({
   // own trailing newline arriving as a separate event).
   const isPastingRef = useRef(false);
   const pasteWindowFramedRef = useRef(true);
-  const pendingPasteEnterRef = useRef<KeyPress | undefined>(undefined);
   const pasteResetTimeoutRef = useRef<NodeJS.Timeout | undefined>(undefined);
   const pendingAsyncPasteCountRef = useRef(0);
+  // The store can outlive this composer (App keeps the main chat draft across
+  // remounts and conversation switches), so pasted text that resolves after
+  // unmount must not write the draft now on screen. Image pastes go through
+  // the parent's attachment handlers, which this does not guard.
+  const isUnmountedRef = useRef(false);
+  // A submitting Enter also waits for every pasted image path still being
+  // read and saved. Clipboard reads don't hold Enter: with no clipboard tool
+  // they wait seconds on a terminal request that shows nothing.
+  const pendingImageLoadCountRef = useRef(0);
+  // The one deferred Enter. It replays when the paste window closes and when
+  // an image load settles, after the commit that follows, so it runs the key
+  // handler from the latest render rather than one captured before the paste
+  // landed. A submitting Enter replayed while a load is still pending is held
+  // again; a newline goes in.
+  const heldEnterRef = useRef<KeyPress | undefined>(undefined);
+  // The draft the held Enter was pressed in. A queued prompt handed back by
+  // the daemon takes the composer without a keypress, and the Enter never
+  // meant to send it.
+  const heldEnterDraftIdRef = useRef<number | undefined>(undefined);
+  const holdEnter = useCallback(
+    (event: KeyPress) => {
+      if (heldEnterRef.current) return;
+      heldEnterRef.current = event;
+      heldEnterDraftIdRef.current = store.getState().active.id;
+    },
+    [store]
+  );
+  // Its value means nothing; bumping it schedules the replay commit.
+  const [heldEnterReplayTick, setHeldEnterReplayTick] = useState(0);
+  const replayHeldEnterWhenReady = useCallback(() => {
+    if (heldEnterRef.current && !isPastingRef.current) {
+      setHeldEnterReplayTick((tick) => tick + 1);
+    }
+  }, []);
+  // A click on the draft is input after the Enter, so it cancels the held
+  // Enter as a key would, even on the cursor: the click still reruns the
+  // suggestions, which can change what the Enter would pick.
+  const cancelHeldEnter = useCallback(() => {
+    heldEnterRef.current = undefined;
+  }, []);
+  const settleImageLoad = useCallback(() => {
+    pendingImageLoadCountRef.current -= 1;
+    replayHeldEnterWhenReady();
+  }, [replayHeldEnterWhenReady]);
 
   // Vim keybindings: the mode mirrors vimStateRef into state so the UI can
   // render an indicator.
@@ -555,6 +596,28 @@ export function useChatKeyboardInput({
     vimStateRef.current = resetVimStateAfterSubmit(vimStateRef.current);
     setVimInputMode(VimMode.Insert);
   }, []);
+
+  // Another draft can take the composer without a key here (a stashed draft
+  // coming back after a send, editing a queued message, a conversation
+  // switch). Undo, a half-typed command, the draft history navigation
+  // returns to and the draft a third Escape restores all belong to the draft
+  // they came from, so none of them may write over the new draft.
+  useEffect(() => {
+    let activeId = store.getState().active.id;
+    return store.subscribe(() => {
+      const { id } = store.getState().active;
+      if (id === activeId) {
+        return;
+      }
+      activeId = id;
+      vimStateRef.current = {
+        ...clearPendingVimInput(vimStateRef.current),
+        undoStack: [],
+      };
+      historyService?.resetPosition();
+      clearedDraftBeforeDoubleEscapeRef.current = undefined;
+    });
+  }, [historyService, store]);
 
   // Every submit path goes through here, so none can send a bare paste label
   // or leave the submitted draft's pastes and vim state behind.
@@ -613,45 +676,49 @@ export function useChatKeyboardInput({
   const canNavigateFromEmpty = useCallback((): boolean => {
     const autocomplete = getAutocompleteState();
     return (
-      inputRef.current.length === 0 &&
-      !isBashModeRef.current &&
+      store.getState().active.text.length === 0 &&
+      !store.getState().active.isBashMode &&
       !autocomplete.showCommands &&
       !autocomplete.showSuggestions &&
       !pendingEditorRef.current &&
       !isOpeningEditorRef.current &&
-      pastedBlocksRef.current.size === 0 &&
-      !(draftAttachments && hasChatDraftAttachments(draftAttachments))
+      getPastedBlocks().size === 0 &&
+      !hasChatDraftAttachments(getDraftAttachments())
     );
-  }, [draftAttachments, getAutocompleteState]);
+  }, [getAutocompleteState, getDraftAttachments, getPastedBlocks, store]);
 
-  const markPasteInProgress = useCallback((framed: boolean) => {
-    // One unframed chunk taints the whole window: a deferred Enter could be
-    // that chunk's trailing newline, so the window falls back to dropping.
-    pasteWindowFramedRef.current = isPastingRef.current
-      ? pasteWindowFramedRef.current && framed
-      : framed;
-    isPastingRef.current = true;
-    if (pasteResetTimeoutRef.current) {
-      clearTimeout(pasteResetTimeoutRef.current);
-    }
-    pasteResetTimeoutRef.current = setTimeout(() => {
-      isPastingRef.current = false;
-      pasteResetTimeoutRef.current = undefined;
-      const pendingEnter = pendingPasteEnterRef.current;
-      pendingPasteEnterRef.current = undefined;
-      // Replayed through the full dispatch so a menu the paste opened gets
-      // to select, exactly as if the key had arrived after the window.
-      if (pendingEnter && pasteWindowFramedRef.current) {
-        keyHandlerRef.current(pendingEnter);
+  const markPasteInProgress = useCallback(
+    (framed: boolean) => {
+      // One unframed chunk taints the whole window: a deferred Enter could be
+      // that chunk's trailing newline, so the window falls back to dropping.
+      pasteWindowFramedRef.current = isPastingRef.current
+        ? pasteWindowFramedRef.current && framed
+        : framed;
+      isPastingRef.current = true;
+      if (pasteResetTimeoutRef.current) {
+        clearTimeout(pasteResetTimeoutRef.current);
       }
-    }, PASTE_KEY_GUARD_WINDOW_MS);
-  }, []);
+      pasteResetTimeoutRef.current = setTimeout(() => {
+        isPastingRef.current = false;
+        pasteResetTimeoutRef.current = undefined;
+        replayHeldEnterWhenReady();
+      }, PASTE_KEY_GUARD_WINDOW_MS);
+    },
+    [replayHeldEnterWhenReady]
+  );
+
+  useMountEffect(() => {
+    isUnmountedRef.current = false;
+    return () => {
+      isUnmountedRef.current = true;
+    };
+  });
 
   useMountEffect(() => () => {
     if (pasteResetTimeoutRef.current) {
       clearTimeout(pasteResetTimeoutRef.current);
     }
-    pendingPasteEnterRef.current = undefined;
+    heldEnterRef.current = undefined;
     if (pendingCommitClearTimerRef.current) {
       clearTimeout(pendingCommitClearTimerRef.current);
     }
@@ -678,8 +745,8 @@ export function useChatKeyboardInput({
    * one at a time since CJK languages don't use space-separated words.
    */
   const jumpToPreviousWord = useCallback((): void => {
-    const currentInput = inputRef.current;
-    const currentCursorPos = cursorPositionRef.current;
+    const { text: currentInput, cursor: currentCursorPos } =
+      store.getState().active;
     if (currentCursorPos === 0) {
       return;
     }
@@ -694,8 +761,8 @@ export function useChatKeyboardInput({
    * one at a time since CJK languages don't use space-separated words.
    */
   const jumpToNextWord = useCallback((): void => {
-    const currentInput = inputRef.current;
-    const currentCursorPos = cursorPositionRef.current;
+    const currentInput = store.getState().active.text;
+    const currentCursorPos = store.getState().active.cursor;
     if (currentCursorPos >= currentInput.length) {
       return;
     }
@@ -708,8 +775,8 @@ export function useChatKeyboardInput({
    * Jump to start of current line
    */
   const jumpToLineStart = useCallback((): void => {
-    const currentInput = inputRef.current;
-    const currentCursorPos = cursorPositionRef.current;
+    const currentInput = store.getState().active.text;
+    const currentCursorPos = store.getState().active.cursor;
     const lines = currentInput.split('\n');
     let currentLine = 0;
     let charCount = 0;
@@ -734,8 +801,8 @@ export function useChatKeyboardInput({
    * Jump to end of current line
    */
   const jumpToLineEnd = useCallback((): void => {
-    const currentInput = inputRef.current;
-    const currentCursorPos = cursorPositionRef.current;
+    const currentInput = store.getState().active.text;
+    const currentCursorPos = store.getState().active.cursor;
     const lines = currentInput.split('\n');
     let currentLine = 0;
     let charCount = 0;
@@ -759,9 +826,14 @@ export function useChatKeyboardInput({
     void updateSuggestions(currentInput, newPosition);
   }, [setCursorPosition, updateSuggestions]);
 
+  const jumpToInputStart = useCallback((): void => {
+    setCursorPosition(0);
+    void updateSuggestions(store.getState().active.text, 0);
+  }, [setCursorPosition, updateSuggestions]);
+
   const jumpToInputEnd = useCallback((): void => {
-    const currentInput = inputRef.current;
-    if (cursorPositionRef.current === currentInput.length) {
+    const currentInput = store.getState().active.text;
+    if (store.getState().active.cursor === currentInput.length) {
       return;
     }
 
@@ -795,8 +867,8 @@ export function useChatKeyboardInput({
   // the same turn may already have moved the refs past it, so up/down
   // navigation lays out the live buffer when they disagree.
   const resolveLiveLayout = useCallback(() => {
-    const liveInput = inputRef.current;
-    const liveCursor = cursorPositionRef.current;
+    const liveInput = store.getState().active.text;
+    const liveCursor = store.getState().active.cursor;
     if (liveInput === input && liveCursor === cursorPosition) {
       return layout;
     }
@@ -875,9 +947,9 @@ export function useChatKeyboardInput({
       if (start < 0 || start >= end) {
         return;
       }
-      const currentInput = inputRef.current;
+      const currentInput = store.getState().active.text;
       const range = expandRangeToSpans(
-        findPastedBlockSpans(pastedBlocksRef.current, currentInput),
+        findPastedBlockSpans(getPastedBlocks(), currentInput),
         { start, end }
       );
       const newInput =
@@ -890,15 +962,15 @@ export function useChatKeyboardInput({
   );
 
   const deleteCharBeforeCursor = useCallback((): void => {
-    const currentCursorPos = cursorPositionRef.current;
+    const currentCursorPos = store.getState().active.cursor;
     deleteRange(currentCursorPos - 1, currentCursorPos);
   }, [deleteRange]);
 
   const deleteCharAfterCursor = useCallback((): void => {
-    const currentCursorPos = cursorPositionRef.current;
+    const currentCursorPos = store.getState().active.cursor;
     deleteRange(
       currentCursorPos,
-      Math.min(currentCursorPos + 1, inputRef.current.length)
+      Math.min(currentCursorPos + 1, store.getState().active.text.length)
     );
   }, [deleteRange]);
 
@@ -908,9 +980,9 @@ export function useChatKeyboardInput({
    * since CJK languages don't use space-separated words.
    */
   const deleteWordBeforeCursor = useCallback((): void => {
-    const currentCursorPos = cursorPositionRef.current;
+    const currentCursorPos = store.getState().active.cursor;
     const { cursorOffset } = deleteWordBeforeCursorUtil(
-      inputRef.current,
+      store.getState().active.text,
       currentCursorPos
     );
     deleteRange(cursorOffset, currentCursorPos);
@@ -922,8 +994,8 @@ export function useChatKeyboardInput({
    * since CJK languages don't use space-separated words.
    */
   const deleteWordAfterCursor = useCallback((): void => {
-    const currentInput = inputRef.current;
-    const currentCursorPos = cursorPositionRef.current;
+    const currentInput = store.getState().active.text;
+    const currentCursorPos = store.getState().active.cursor;
     const { value } = deleteWordAfterCursorUtil(currentInput, currentCursorPos);
     deleteRange(
       currentCursorPos,
@@ -937,9 +1009,12 @@ export function useChatKeyboardInput({
    * - If cursor is at start of the line, remove the preceding newline (join with previous line)
    */
   const deleteCurrentLine = useCallback((): void => {
-    const currentCursorPos = cursorPositionRef.current;
+    const currentCursorPos = store.getState().active.cursor;
     const lineStart =
-      inputRef.current.slice(0, currentCursorPos).lastIndexOf('\n') + 1;
+      store
+        .getState()
+        .active.text.slice(0, currentCursorPos)
+        .lastIndexOf('\n') + 1;
     if (currentCursorPos === lineStart) {
       deleteRange(lineStart - 1, lineStart);
       return;
@@ -951,14 +1026,68 @@ export function useChatKeyboardInput({
    * Delete from cursor to end of line
    */
   const deleteToEndOfLine = useCallback((): void => {
-    const currentInput = inputRef.current;
-    const currentCursorPos = cursorPositionRef.current;
+    const currentInput = store.getState().active.text;
+    const currentCursorPos = store.getState().active.cursor;
     const nextNewline = currentInput.indexOf('\n', currentCursorPos);
     deleteRange(
       currentCursorPos,
       nextNewline === -1 ? currentInput.length : nextNewline
     );
   }, [deleteRange]);
+
+  /**
+   * What pasted text shows as in the input, and the collapsed block (label
+   * and full text) to keep when it is long enough to collapse.
+   */
+  const formatPastedText = useCallback(
+    (
+      originalText: string
+    ): { displayText: string; block?: [label: string, text: string] } => {
+      // Sanitize pasted text to prevent control sequences in display
+      const displayText = cleanPastedText(originalText, {
+        keepLineBreaks: true,
+      });
+
+      // Check if text should be wrapped with [...] format
+      const charCount = originalText.length;
+      const rawLineCount = originalText.split('\n').length;
+
+      // Only wrap if text is > 400 characters OR > 8 lines
+      const shouldWrap = charCount > 400 || rawLineCount > 8;
+      if (!shouldWrap) {
+        return { displayText };
+      }
+      let lineCount = 0;
+
+      if (width) {
+        // Calculate how many visual lines the text would occupy
+        // Use display width to handle wide characters (CJK, emoji, etc.)
+        const allLines = originalText
+          .split('\n')
+          .flatMap((line) =>
+            getDisplayWidth(line) > width ? wrapText(line, width) : [line]
+          );
+        lineCount = allLines.length;
+      } else {
+        // Use raw line count when width not available
+        lineCount = rawLineCount;
+      }
+
+      // Get first 50 characters for preview (from sanitized text for clean display)
+      // Convert tabs to spaces in preview to avoid display issues
+      const preview = displayText
+        .substring(0, 50)
+        .replace(/\n/g, ' ')
+        .replace(/\t/g, ' ')
+        .trim();
+      const wrappedText = createPastedBlockPlaceholder(preview, lineCount);
+
+      // CRITICAL: Keep the ORIGINAL FULL TEXT for the block, not the sanitized version
+      // This ensures the full content is sent to the LLM when expanded
+      return { displayText: wrappedText, block: [wrappedText, originalText] };
+    },
+    [width, createPastedBlockPlaceholder]
+  );
 
   /**
    * Helper function to insert text at cursor position
@@ -969,8 +1098,8 @@ export function useChatKeyboardInput({
       isPasted: boolean = false,
       framedPaste: boolean = false
     ) => {
-      const currentInput = inputRef.current;
-      const currentCursorPos = cursorPositionRef.current;
+      const currentInput = store.getState().active.text;
+      const currentCursorPos = store.getState().active.cursor;
       const safeCurrentPosition = Math.max(
         0,
         Math.min(currentCursorPos, currentInput.length)
@@ -982,58 +1111,15 @@ export function useChatKeyboardInput({
 
       // If this is pasted text, check if it should be shortened
       if (isPasted) {
-        // Keep the original text for storage (before any sanitization)
-        const originalText = textToInsert;
-
-        // Sanitize pasted text to prevent control sequences in display
-        displayText = sanitizePastedTextForDisplay(textToInsert);
-
         // Open the paste key-guard window: an Enter inside it is deferred
         // (framed paste) or dropped (unframed).
         markPasteInProgress(framedPaste);
 
-        // Check if text should be wrapped with [...] format
-        const charCount = originalText.length;
-        const rawLineCount = originalText.split('\n').length;
-
-        // Only wrap if text is > 400 characters OR > 8 lines
-        const shouldWrap = charCount > 400 || rawLineCount > 8;
-
-        if (shouldWrap) {
-          let lineCount = 0;
-
-          if (width) {
-            // Calculate how many visual lines the text would occupy
-            // Use display width to handle wide characters (CJK, emoji, etc.)
-            const allLines = originalText
-              .split('\n')
-              .flatMap((line) =>
-                getDisplayWidth(line) > width ? wrapText(line, width) : [line]
-              );
-            lineCount = allLines.length;
-          } else {
-            // Use raw line count when width not available
-            lineCount = rawLineCount;
-          }
-
-          // Get first 50 characters for preview (from sanitized text for clean display)
-          // Convert tabs to spaces in preview to avoid display issues
-          const preview = displayText
-            .substring(0, 50)
-            .replace(/\n/g, ' ')
-            .replace(/\t/g, ' ')
-            .trim();
-          const wrappedText = createPastedBlockPlaceholder(preview, lineCount);
-
-          // CRITICAL: Store the ORIGINAL FULL TEXT in the map, not the sanitized version
-          // This ensures the full content is sent to the LLM when expanded
-          setPastedBlocks((prev) => {
-            const newMap = new Map(prev);
-            newMap.set(wrappedText, originalText);
-            return newMap;
-          });
-
-          displayText = wrappedText;
+        const formatted = formatPastedText(textToInsert);
+        displayText = formatted.displayText;
+        const { block } = formatted;
+        if (block) {
+          setPastedBlocks((prev) => new Map(prev).set(...block));
         }
       }
 
@@ -1046,23 +1132,43 @@ export function useChatKeyboardInput({
       void updateSuggestions(newInput, newCursorPosition);
     },
     [
-      width,
+      store,
       setInput,
       setCursorPosition,
       updateSuggestions,
       setPastedBlocks,
       markPasteInProgress,
-      createPastedBlockPlaceholder,
+      formatPastedText,
     ]
   );
 
-  const tryPasteImageFromClipboard = useCallback(async (): Promise<boolean> => {
-    if (!handleImagePaste) {
-      return false;
-    }
+  /** Pastes text into a parked draft, where it never touches the input. */
+  const insertPastedTextIntoDraft = useCallback(
+    (draftId: number, text: string): boolean => {
+      const { displayText, block } = formatPastedText(text);
+      return store.updateDraftOf(draftId, (draft) => {
+        const at = Math.max(0, Math.min(draft.cursor, draft.text.length));
+        return {
+          ...draft,
+          text: draft.text.slice(0, at) + displayText + draft.text.slice(at),
+          cursor: at + displayText.length,
+          pastes: block ? new Map(draft.pastes).set(...block) : draft.pastes,
+        };
+      });
+    },
+    [formatPastedText, store]
+  );
 
-    return await handleImagePaste();
-  }, [handleImagePaste]);
+  const tryPasteImageFromClipboard = useCallback(
+    async (draftId: number): Promise<boolean> => {
+      if (!handleImagePaste) {
+        return false;
+      }
+
+      return await handleImagePaste(draftId);
+    },
+    [handleImagePaste]
+  );
 
   const handlePastedTextOrImage = useCallback(
     async (
@@ -1071,6 +1177,7 @@ export function useChatKeyboardInput({
         allowClipboardImage = true,
         allowTextInsert = true,
         framedPaste = false,
+        draftId = store.getState().active.id,
       }: PastedTextOrImageOptions = {}
     ): Promise<boolean> => {
       pendingAsyncPasteCountRef.current += 1;
@@ -1079,42 +1186,65 @@ export function useChatKeyboardInput({
           if (!allowClipboardImage) {
             return false;
           }
-          return await tryPasteImageFromClipboard();
+          return await tryPasteImageFromClipboard(draftId);
         }
 
         if (paste.imageFilePathText && handleImageFilePathPaste) {
-          const handled = await handleImageFilePathPaste(
-            paste.imageFilePathText
-          );
+          pendingImageLoadCountRef.current += 1;
+          let handled: boolean;
+          try {
+            handled = await handleImageFilePathPaste(
+              paste.imageFilePathText,
+              draftId
+            );
+          } finally {
+            settleImageLoad();
+          }
           if (handled) {
             return true;
           }
         }
 
-        if (!allowTextInsert) {
+        if (!allowTextInsert || isUnmountedRef.current) {
           return false;
         }
 
+        const liveId = store.liveIdOf(draftId);
+        if (store.getState().active.id !== liveId) {
+          return insertPastedTextIntoDraft(liveId, paste.normalizedText);
+        }
         insertTextAtCursor(paste.normalizedText, true, framedPaste);
         return true;
       } finally {
         pendingAsyncPasteCountRef.current -= 1;
       }
     },
-    [handleImageFilePathPaste, insertTextAtCursor, tryPasteImageFromClipboard]
+    [
+      handleImageFilePathPaste,
+      insertPastedTextIntoDraft,
+      insertTextAtCursor,
+      settleImageLoad,
+      store,
+      tryPasteImageFromClipboard,
+    ]
   );
 
   const pasteFromClipboardTextOrImage = useCallback(async (): Promise<void> => {
     pendingAsyncPasteCountRef.current += 1;
+    // Captured before the read: Ctrl+S can park this draft while it runs.
+    const draftId = store.getState().active.id;
+    // Keeps a draft for the paste to land on, even one Enter has emptied.
+    const releaseDraft = store.holdForLoad(draftId);
     try {
       await handlePastedTextOrImage(
         preparePastedTextOrImage(await readFromClipboard()),
-        { framedPaste: true }
+        { framedPaste: true, draftId }
       );
     } finally {
+      releaseDraft();
       pendingAsyncPasteCountRef.current -= 1;
     }
-  }, [handlePastedTextOrImage]);
+  }, [handlePastedTextOrImage, store]);
 
   // ===== HANDLER IMPLEMENTATIONS =====
 
@@ -1132,6 +1262,16 @@ export function useChatKeyboardInput({
     clearRepeatedKeySequenceTimer();
   }, [clearRepeatedKeySequenceTimer, prunePastedBlocks]);
 
+  const clearInput = useCallback((): void => {
+    const clearedText = store.getState().active.text;
+    setInput('');
+    setCursorPosition(0);
+    void updateSuggestions('', 0);
+    if (clearedText) {
+      promptStash?.offerTip(clearedText);
+    }
+  }, [promptStash, setInput, setCursorPosition, store, updateSuggestions]);
+
   const resolveEscapeSequence = useCallback(
     (count: number): void => {
       if (count === 1) {
@@ -1139,17 +1279,15 @@ export function useChatKeyboardInput({
       }
 
       if (count === 2) {
-        if (inputRef.current.length === 0) {
+        if (store.getState().active.text.length === 0) {
           return;
         }
 
         clearedDraftBeforeDoubleEscapeRef.current = {
-          input: inputRef.current,
-          cursorPosition: cursorPositionRef.current,
+          input: store.getState().active.text,
+          cursorPosition: store.getState().active.cursor,
         };
-        setInput('');
-        setCursorPosition(0);
-        void updateSuggestions('', 0);
+        clearInput();
         return;
       }
 
@@ -1169,6 +1307,7 @@ export function useChatKeyboardInput({
       }
     },
     [
+      clearInput,
       reportInputChange,
       onRewindShortcut,
       setInput,
@@ -1255,6 +1394,12 @@ export function useChatKeyboardInput({
     [clearRepeatedKeySequenceTimer]
   );
 
+  /** Whether an open file menu takes a plain Enter as a pick. */
+  const suggestionsOwnEnter = useCallback((): boolean => {
+    const autocomplete = getAutocompleteState();
+    return autocomplete.showSuggestions && autocomplete.enterSelects;
+  }, [getAutocompleteState]);
+
   /**
    * Handle navigation in suggestions list
    */
@@ -1279,12 +1424,13 @@ export function useChatKeyboardInput({
         }
         if (
           isKey(event, NamedKey.Tab) ||
-          isKey(event, NamedKey.Return, { shift: false, ctrl: false })
+          (suggestionsOwnEnter() &&
+            isKey(event, NamedKey.Return, { shift: false, ctrl: false }))
         ) {
           selectSuggestion({
             suggestion: liveSuggestions[selectedSuggestionIndexRef.current],
-            input: inputRef.current,
-            cursorPosition: cursorPositionRef.current,
+            input: store.getState().active.text,
+            cursorPosition: store.getState().active.cursor,
           });
           return true;
         }
@@ -1298,6 +1444,7 @@ export function useChatKeyboardInput({
     [
       getAutocompleteState,
       setSelectedSuggestionIndex,
+      suggestionsOwnEnter,
       selectSuggestion,
       closeAutocompleteMenus,
     ]
@@ -1308,10 +1455,10 @@ export function useChatKeyboardInput({
    */
   const completeCommandToken = useCallback(
     (name: string) => {
-      const currentInput = inputRef.current;
+      const currentInput = store.getState().active.text;
       const token = extractSlashCommandToken(
         currentInput,
-        cursorPositionRef.current
+        store.getState().active.cursor
       );
       if (!token) return;
       const completion = completeSlashCommandToken(currentInput, token, name);
@@ -1335,8 +1482,8 @@ export function useChatKeyboardInput({
             prev <= 0 ? liveFilteredCommands.length - 1 : prev - 1
           );
           commandHighlightChosenAtRef.current = {
-            input: inputRef.current,
-            cursorPosition: cursorPositionRef.current,
+            input: store.getState().active.text,
+            cursorPosition: store.getState().active.cursor,
           };
           return true;
         }
@@ -1345,16 +1492,16 @@ export function useChatKeyboardInput({
             prev >= liveFilteredCommands.length - 1 ? 0 : prev + 1
           );
           commandHighlightChosenAtRef.current = {
-            input: inputRef.current,
-            cursorPosition: cursorPositionRef.current,
+            input: store.getState().active.text,
+            cursorPosition: store.getState().active.cursor,
           };
           return true;
         }
         if (isKey(event, NamedKey.Tab)) {
           // Tab: Auto-complete the command name without submitting
           const selectedCommand = selectSlashCommandForCompletion({
-            input: inputRef.current,
-            cursorPosition: cursorPositionRef.current,
+            input: store.getState().active.text,
+            cursorPosition: store.getState().active.cursor,
             availableCommands,
             displayedCommands: liveFilteredCommands,
             selectedIndex: selectedSuggestionIndexRef.current,
@@ -1369,13 +1516,13 @@ export function useChatKeyboardInput({
           // Mid-prompt, Enter inserts the highlighted skill instead of
           // submitting, so the rest of the prompt can still be written.
           const token = extractSlashCommandToken(
-            inputRef.current,
-            cursorPositionRef.current
+            store.getState().active.text,
+            store.getState().active.cursor
           );
           if (token?.kind === 'skill') {
             const selectedSkill = selectSlashCommandForCompletion({
-              input: inputRef.current,
-              cursorPosition: cursorPositionRef.current,
+              input: store.getState().active.text,
+              cursorPosition: store.getState().active.cursor,
               availableCommands,
               displayedCommands: liveFilteredCommands,
               selectedIndex: selectedSuggestionIndexRef.current,
@@ -1393,16 +1540,20 @@ export function useChatKeyboardInput({
             return true;
           }
           const highlightWasChosen =
-            commandHighlightChosenAtRef.current?.input === inputRef.current &&
+            commandHighlightChosenAtRef.current?.input ===
+              store.getState().active.text &&
             commandHighlightChosenAtRef.current.cursorPosition ===
-              cursorPositionRef.current;
+              store.getState().active.cursor;
           // The menu never lists a hidden command, yet stays open on one typed
           // out in full while the cursor sits inside it, matching only the
           // text before the cursor. Submit what was typed so the command's
           // refusal runs instead of the highlighted match.
           if (
             !highlightWasChosen &&
-            namesHiddenCommand(inputRef.current.trim(), hiddenCommands)
+            namesHiddenCommand(
+              store.getState().active.text.trim(),
+              hiddenCommands
+            )
           ) {
             return false;
           }
@@ -1414,7 +1565,7 @@ export function useChatKeyboardInput({
           // Preserve the full input text when it contains the selected
           // command followed by arguments (e.g. "/fast off"), otherwise
           // fall back to the highlighted suggestion name.
-          const submittedInput = inputRef.current;
+          const submittedInput = store.getState().active.text;
           const exactCommandText = highlightWasChosen
             ? null
             : getExactCommandTextFromInput(
@@ -1430,7 +1581,7 @@ export function useChatKeyboardInput({
           } else {
             const selectedCommand = selectSlashCommandForCompletion({
               input: submittedInput,
-              cursorPosition: cursorPositionRef.current,
+              cursorPosition: store.getState().active.cursor,
               availableCommands,
               displayedCommands: liveFilteredCommands,
               selectedIndex: selectedSuggestionIndexRef.current,
@@ -1499,12 +1650,12 @@ export function useChatKeyboardInput({
    * Exit bash mode if it is currently active. Returns whether it exited.
    */
   const exitBashModeIfActive = useCallback(
-    (): boolean => isBashModeRef.current && toggleBashMode(),
-    [toggleBashMode]
+    (): boolean => store.getState().active.isBashMode && toggleBashMode(),
+    [store, toggleBashMode]
   );
 
   const deleteCharBeforeCursorOrExitBashMode = useCallback((): void => {
-    if (inputRef.current.length === 0) {
+    if (store.getState().active.text.length === 0) {
       exitBashModeIfActive();
       return;
     }
@@ -1513,21 +1664,42 @@ export function useChatKeyboardInput({
 
   const applyVimKeyResult = useCallback(
     (result: VimKeyResult): void => {
+      const { register } = result.state;
+      if (register && register !== vimStateRef.current.register) {
+        registerPastedBlocksRef.current = prunePastedBlocksMissingFromDrafts(
+          getPastedBlocks(),
+          [register.text]
+        );
+      }
       vimStateRef.current = result.state;
       setVimInputMode(result.state.mode);
-      if (result.text !== undefined && result.text !== inputRef.current) {
-        inputRef.current = result.text;
-        setInput(result.text);
+      const nextText = result.text;
+      if (nextText !== undefined && nextText !== store.getState().active.text) {
+        const pastedBlocks = getPastedBlocks();
+        const missing = [...registerPastedBlocksRef.current].filter(
+          ([placeholder]) =>
+            !pastedBlocks.has(placeholder) && nextText.includes(placeholder)
+        );
+        if (missing.length > 0) {
+          setPastedBlocks(new Map([...pastedBlocks, ...missing]));
+        }
+        setInput(nextText);
         historyService?.resetPosition();
       }
       if (
         result.cursor !== undefined &&
-        result.cursor !== cursorPositionRef.current
+        result.cursor !== store.getState().active.cursor
       ) {
         setCursorPosition(result.cursor);
       }
     },
-    [setInput, setCursorPosition, historyService]
+    [
+      getPastedBlocks,
+      setPastedBlocks,
+      setInput,
+      setCursorPosition,
+      historyService,
+    ]
   );
 
   const handleVimEscape = useCallback((): boolean => {
@@ -1538,8 +1710,8 @@ export function useChatKeyboardInput({
     if (state.mode !== VimMode.Normal) {
       applyVimKeyResult(
         enterVimNormalMode(state, {
-          text: inputRef.current,
-          cursor: cursorPositionRef.current,
+          text: store.getState().active.text,
+          cursor: store.getState().active.cursor,
         })
       );
       return true;
@@ -1556,11 +1728,13 @@ export function useChatKeyboardInput({
   /**
    * Handle meta/command key combinations that are not text editing
    * (editing chords are consumed by the canonical keymap beforehand).
+   * Returns the claim for an unshifted Alt/Cmd chord other than Return, or
+   * undefined to keep dispatching.
    */
   const handleMetaKeyCombinations = useCallback(
-    (event: KeyPress): boolean => {
+    (event: KeyPress): boolean | undefined => {
       if (isKey(event, NamedKey.Return)) {
-        return false;
+        return undefined;
       }
 
       if (hasAltFamily(event.modifiers) && !event.modifiers.shift) {
@@ -1570,14 +1744,15 @@ export function useChatKeyboardInput({
           return true;
         }
 
-        // Swallow any other meta+key combo (e.g. Cmd+C, Cmd+X, Cmd+A).
-        // With Kitty protocol, Cmd+key sends CSI-u with super modifier
-        // mapped to meta. The terminal handles these at the OS level
-        // (copy, cut, select-all); we must not let them fall through
-        // to regular character insertion.
-        return true;
+        // Any other meta+key combo (e.g. Cmd+C, Cmd+X, Cmd+A) must not
+        // fall through to regular character insertion. With Kitty protocol,
+        // Cmd+key sends CSI-u with super modifier mapped to meta, and the
+        // terminal handles these at the OS level (copy, cut, select-all).
+        // Character chords stay unclaimed so a binding behind the composer
+        // can still take them.
+        return event.kind !== KeyEventKind.Character;
       }
-      return false;
+      return undefined;
     },
     [pasteFromClipboardTextOrImage]
   );
@@ -1587,8 +1762,8 @@ export function useChatKeyboardInput({
    */
   const handleArrowKeyNavigation = useCallback(
     (event: KeyPress): boolean => {
-      const currentInput = inputRef.current;
-      const currentCursorPos = cursorPositionRef.current;
+      const currentInput = store.getState().active.text;
+      const currentCursorPos = store.getState().active.cursor;
       // Modified left/right arrows (word/line jumps) are consumed by the
       // canonical text-editing keymap before this handler runs.
       if (isKey(event, NamedKey.LeftArrow)) {
@@ -1631,9 +1806,15 @@ export function useChatKeyboardInput({
             void updateSuggestions(previousEntry.command, 0);
 
             // Switch to the appropriate mode if needed
-            if (previousEntry.mode === 'bash' && !isBashModeRef.current) {
+            if (
+              previousEntry.mode === 'bash' &&
+              !store.getState().active.isBashMode
+            ) {
               toggleBashMode();
-            } else if (previousEntry.mode === 'chat' && isBashModeRef.current) {
+            } else if (
+              previousEntry.mode === 'chat' &&
+              store.getState().active.isBashMode
+            ) {
               toggleBashMode();
             }
 
@@ -1653,9 +1834,15 @@ export function useChatKeyboardInput({
             void updateSuggestions(nextEntry.command, 0);
 
             // Switch to the appropriate mode if needed
-            if (nextEntry.mode === 'bash' && !isBashModeRef.current) {
+            if (
+              nextEntry.mode === 'bash' &&
+              !store.getState().active.isBashMode
+            ) {
               toggleBashMode();
-            } else if (nextEntry.mode === 'chat' && isBashModeRef.current) {
+            } else if (
+              nextEntry.mode === 'chat' &&
+              store.getState().active.isBashMode
+            ) {
               toggleBashMode();
             }
 
@@ -1689,7 +1876,7 @@ export function useChatKeyboardInput({
   );
 
   const copyInput = useCallback(async (): Promise<void> => {
-    const currentInput = inputRef.current;
+    const currentInput = store.getState().active.text;
     if (!currentInput) {
       return;
     }
@@ -1708,58 +1895,39 @@ export function useChatKeyboardInput({
    * inspect/edit a truncated paste without leaving the CLI.
    */
   const expandPastedBlocksInline = useCallback((): boolean => {
-    const pastedBlocks = pastedBlocksRef.current;
-    if (pastedBlocks.size === 0) {
+    const { text, cursor, pastes } = store.getState().active;
+    // The splice submission sends, so a label inside a paste stays literal.
+    const shown = expandComposerPastes(
+      text,
+      new Map(
+        Array.from(pastes, ([label, paste]) => [
+          label,
+          cleanPastedText(paste, { keepLineBreaks: true }),
+        ])
+      )
+    );
+    if (shown.labels.length === 0) {
       return false;
     }
 
-    const currentInput = inputRef.current;
-    const currentCursorPos = cursorPositionRef.current;
+    const expanded = new Set(
+      shown.labels.map(({ start, end }) => text.slice(start, end))
+    );
+    setPastedBlocks(
+      (prev) =>
+        new Map(Array.from(prev).filter(([label]) => !expanded.has(label)))
+    );
 
-    let newInput = currentInput;
-    let newCursor = currentCursorPos;
-    const expandedPlaceholders: string[] = [];
-
-    for (const [placeholder, actualText] of pastedBlocks) {
-      let searchFrom = 0;
-      while (true) {
-        const idx = newInput.indexOf(placeholder, searchFrom);
-        if (idx === -1) break;
-        const displayText = sanitizePastedTextForDisplay(actualText);
-        newInput =
-          newInput.slice(0, idx) +
-          displayText +
-          newInput.slice(idx + placeholder.length);
-        const delta = displayText.length - placeholder.length;
-        if (idx < newCursor) {
-          if (idx + placeholder.length <= newCursor) {
-            newCursor += delta;
-          } else {
-            newCursor = idx + displayText.length;
-          }
-        }
-        searchFrom = idx + displayText.length;
-        expandedPlaceholders.push(placeholder);
-      }
-    }
-
-    if (expandedPlaceholders.length === 0) {
-      return false;
-    }
-
-    setPastedBlocks((prev) => {
-      const next = new Map(prev);
-      for (const placeholder of expandedPlaceholders) {
-        next.delete(placeholder);
-      }
-      return next;
-    });
-
-    setInput(newInput);
+    const newCursor =
+      shown.labels.find(({ start, end }) => start < cursor && cursor < end)
+        ?.sentEnd ??
+      toSentIndex(shown, cursor) ??
+      cursor;
+    setInput(shown.text);
     setCursorPosition(newCursor);
-    void updateSuggestions(newInput, newCursor);
+    void updateSuggestions(shown.text, newCursor);
     return true;
-  }, [setPastedBlocks, setInput, setCursorPosition, updateSuggestions]);
+  }, [store, setPastedBlocks, setInput, setCursorPosition, updateSuggestions]);
 
   const applyEditedInput = useCallback(
     (editedInput: string): void => {
@@ -1839,8 +2007,10 @@ export function useChatKeyboardInput({
       }
 
       const editorResult = await getEditorService().openTextAndWait({
-        content: expandPastedText(inputRef.current),
-        fileName: isBashModeRef.current ? 'command.sh' : 'prompt.md',
+        content: expandPastedText(store.getState().active.text),
+        fileName: store.getState().active.isBashMode
+          ? 'command.sh'
+          : 'prompt.md',
         tempDirPrefix: 'factory-input-edit-',
       });
 
@@ -1908,39 +2078,44 @@ export function useChatKeyboardInput({
     [cleanupPendingEditor, confirmPendingEditor]
   );
 
+  /** The newline an Enter inserts instead of submitting or selecting. */
+  const getEnterNewline = useCallback(
+    (event: KeyPress) =>
+      // Open suggestions own a plain Enter, so only Shift+Enter edits then.
+      event.modifiers.shift || !suggestionsOwnEnter()
+        ? applyEnterNewline(
+            store.getState().active.text,
+            store.getState().active.cursor,
+            event
+          )
+        : undefined,
+    [suggestionsOwnEnter, store]
+  );
+
   /**
    * Handle Enter key
    */
   const handleEnterKey = useCallback(
     (event: KeyPress): boolean => {
-      const { showSuggestions: liveShowSuggestions } = getAutocompleteState();
       if (isKey(event, NamedKey.Return)) {
-        // Open suggestions own a plain Enter, so only Shift+Enter edits then.
-        const newline =
-          event.modifiers.shift || !liveShowSuggestions
-            ? applyEnterNewline(
-                inputRef.current,
-                cursorPositionRef.current,
-                event
-              )
-            : undefined;
+        const newline = getEnterNewline(event);
         if (newline) {
           setInput(newline.value);
           setCursorPosition(newline.cursorOffset);
           void updateSuggestions(newline.value, newline.cursorOffset);
-        } else if (!liveShowSuggestions) {
+        } else if (!suggestionsOwnEnter()) {
           const isEndOfLoopSubmit = matchKeyboardChord(event, 'ctrl-enter');
-          const currentInputValue = inputRef.current;
+          const currentInputValue = store.getState().active.text;
           const trimmed = currentInputValue.trim();
-          const hasAttachmentsToSubmit =
-            draftAttachments !== undefined &&
-            hasChatDraftAttachments(draftAttachments);
+          const hasAttachmentsToSubmit = hasChatDraftAttachments(
+            getDraftAttachments()
+          );
           if (trimmed || hasAttachmentsToSubmit) {
             const expandedText = takeDraftForSubmit(trimmed);
 
             // Add to history before submitting (use expanded text)
             if (historyService && expandedText) {
-              const liveIsBashMode = isBashModeRef.current;
+              const liveIsBashMode = store.getState().active.isBashMode;
               const commandType = expandedText.startsWith('/')
                 ? 'slash_command'
                 : liveIsBashMode
@@ -1963,7 +2138,7 @@ export function useChatKeyboardInput({
             reportInputChange('');
 
             // If in bash mode, use bash submit handler
-            if (isBashModeRef.current && onBashSubmit) {
+            if (store.getState().active.isBashMode && onBashSubmit) {
               onBashSubmit(expandedText);
             } else if (onSubmit) {
               if (isEndOfLoopSubmit) {
@@ -1986,7 +2161,8 @@ export function useChatKeyboardInput({
       return false;
     },
     [
-      getAutocompleteState,
+      suggestionsOwnEnter,
+      getEnterNewline,
       onSubmit,
       onBashSubmit,
       setInput,
@@ -1997,60 +2173,59 @@ export function useChatKeyboardInput({
       reportInputChange,
       ignoreSubmittedInputChangeEffects,
       closeAutocompleteMenus,
-      draftAttachments,
+      getDraftAttachments,
     ]
   );
 
   /**
    * Route printable keys to the vim engine while in NORMAL mode. Control
-   * chords, arrows, Enter, and open menus keep their default behavior.
+   * chords, arrows, and Enter keep their default behavior. An open menu is
+   * dismissed first: it filters typed text, and a NORMAL-mode key types none.
    */
   const handleVimNormalModeInput = useCallback(
     (event: KeyPress): boolean => {
+      const isBackspace =
+        isKey(event, NamedKey.Backspace) || isKey(event, NamedKey.Delete);
+      // Backspace only moves left in normal mode; it never deletes.
+      let key: string | undefined;
+      if (isBackspace) key = 'h';
+      else if (event.kind === KeyEventKind.Character) key = event.char;
+      if (
+        !getSettingsService().getVimMode() ||
+        vimStateRef.current.mode !== VimMode.Normal ||
+        event.modifiers.ctrl ||
+        hasAltFamily(event.modifiers) ||
+        key === undefined
+      ) {
+        return false;
+      }
       const {
         showSuggestions: liveShowSuggestions,
         showCommands: liveShowCommands,
       } = getAutocompleteState();
-      if (
-        !getSettingsService().getVimMode() ||
-        vimStateRef.current.mode !== VimMode.Normal ||
-        liveShowSuggestions ||
-        liveShowCommands ||
-        event.modifiers.ctrl ||
-        hasAltFamily(event.modifiers)
-      ) {
-        return false;
+      if (liveShowSuggestions || liveShowCommands) {
+        closeAutocompleteMenus();
       }
-      const snapshot = {
-        text: inputRef.current,
-        cursor: cursorPositionRef.current,
-        atomicSpans: findPastedBlockSpans(
-          pastedBlocksRef.current,
-          inputRef.current
-        ),
-      };
-      // Backspace only moves left in normal mode; it never deletes.
-      if (isKey(event, NamedKey.Backspace) || isKey(event, NamedKey.Delete)) {
-        // Like vim, Backspace cancels an r/f/t waiting for its character
-        // instead of being taken as one.
-        if (vimStateRef.current.pending?.kind === 'char') {
-          vimStateRef.current = clearPendingVimInput(vimStateRef.current);
-          return true;
-        }
-        applyVimKeyResult(
-          handleVimNormalModeKey(vimStateRef.current, snapshot, 'h')
-        );
+      // Like vim, Backspace cancels an r/f/t waiting for its character
+      // instead of being taken as one.
+      if (isBackspace && vimStateRef.current.pending?.kind === 'char') {
+        vimStateRef.current = clearPendingVimInput(vimStateRef.current);
         return true;
       }
-      if (event.kind !== KeyEventKind.Character) {
-        return false;
-      }
+      const snapshot = {
+        text: store.getState().active.text,
+        cursor: store.getState().active.cursor,
+        atomicSpans: findPastedBlockSpans(
+          getPastedBlocks(),
+          store.getState().active.text
+        ),
+      };
       applyVimKeyResult(
-        handleVimNormalModeKey(vimStateRef.current, snapshot, event.char)
+        handleVimNormalModeKey(vimStateRef.current, snapshot, key)
       );
       return true;
     },
-    [getAutocompleteState, applyVimKeyResult]
+    [getAutocompleteState, closeAutocompleteMenus, applyVimKeyResult]
   );
 
   /**
@@ -2107,8 +2282,9 @@ export function useChatKeyboardInput({
       ) {
         if (onModeToggle) {
           onModeToggle();
+          return true;
         }
-        return true;
+        return false;
       }
 
       // Regular Tab: Cycle reasoning level
@@ -2139,6 +2315,17 @@ export function useChatKeyboardInput({
         showSuggestions: liveShowSuggestions,
         showCommands: liveShowCommands,
       } = getAutocompleteState();
+      if (promptStash && matchKeyboardChord(event, 'ctrl-s')) {
+        if (promptStash.toggle()) {
+          onDraftEditedRef.current?.();
+          // Whichever draft now holds the composer starts in INSERT mode, like one after a submit.
+          resetVimForNextPrompt();
+          const { text, cursor } = store.getState().active;
+          void updateSuggestions(text, cursor);
+        }
+        return true;
+      }
+
       if (
         matchKeyboardChord(event, 'ctrl-r') &&
         onQueuedMessagesReviewShortcut &&
@@ -2174,8 +2361,8 @@ export function useChatKeyboardInput({
       }
 
       // Closing is owned by the app-level help subscriber, so this only opens.
-      if (matchKeyboardChord(event, 'ctrl-slash')) {
-        onOpenHelp?.();
+      if (openHelp && matchKeyboardChord(event, 'ctrl-slash')) {
+        openHelp();
         return true;
       }
 
@@ -2216,7 +2403,12 @@ export function useChatKeyboardInput({
       onPullQueuedMessageShortcut,
       onModelCycle,
       onAutonomyLevelCycle,
-      onOpenHelp,
+      openHelp,
+      promptStash,
+      resetVimForNextPrompt,
+      historyService,
+      store,
+      updateSuggestions,
     ]
   );
 
@@ -2242,7 +2434,7 @@ export function useChatKeyboardInput({
       // pasted blocks live only here, so expand them and hand the parent the
       // live draft now; keys batched with the shortcut are otherwise lost.
       expandPastedBlocksInline();
-      reportInputChange(inputRef.current);
+      reportInputChange(store.getState().active.text);
       onDroidsViewShortcut();
       return true;
     },
@@ -2273,12 +2465,15 @@ export function useChatKeyboardInput({
         case TextEditingIntent.MoveLineEnd:
           jumpToLineEnd();
           return true;
+        case TextEditingIntent.MoveInputStart:
+          jumpToInputStart();
+          return true;
         case TextEditingIntent.MoveInputEnd:
           jumpToInputEnd();
           return true;
         case TextEditingIntent.MoveCharLeft: {
-          const currentCursorPos = cursorPositionRef.current;
-          const currentInput = inputRef.current;
+          const currentCursorPos = store.getState().active.cursor;
+          const currentInput = store.getState().active.text;
           if (currentCursorPos > 0) {
             const newPos = currentCursorPos - 1;
             setCursorPosition(newPos);
@@ -2287,8 +2482,8 @@ export function useChatKeyboardInput({
           return true;
         }
         case TextEditingIntent.MoveCharRight: {
-          const currentCursorPos = cursorPositionRef.current;
-          const currentInput = inputRef.current;
+          const currentCursorPos = store.getState().active.cursor;
+          const currentInput = store.getState().active.text;
           if (currentCursorPos < currentInput.length) {
             const newPos = currentCursorPos + 1;
             setCursorPosition(newPos);
@@ -2329,6 +2524,7 @@ export function useChatKeyboardInput({
     [
       jumpToLineStart,
       jumpToLineEnd,
+      jumpToInputStart,
       jumpToInputEnd,
       jumpToPreviousWord,
       jumpToNextWord,
@@ -2352,21 +2548,29 @@ export function useChatKeyboardInput({
       if (char === undefined) {
         return;
       }
-      // Special handling for '?' key when input is empty
-      if (char === '?' && inputRef.current.length === 0) {
-        onOpenHelp?.();
+      // '?' on an empty input opens help; inputs without help type it.
+      if (
+        char === '?' &&
+        openHelp &&
+        store.getState().active.text.length === 0
+      ) {
+        openHelp();
         return;
       }
 
       // '!' on an empty input toggles bash mode instead of being typed;
       // inputs without bash mode type it like any other character.
-      if (char === '!' && inputRef.current.length === 0 && toggleBashMode()) {
+      if (
+        char === '!' &&
+        store.getState().active.text.length === 0 &&
+        toggleBashMode()
+      ) {
         return;
       }
 
       // Get current values from refs to ensure we have the latest state
-      const currentInput = inputRef.current;
-      const currentCursorPos = cursorPositionRef.current;
+      const currentInput = store.getState().active.text;
+      const currentCursorPos = store.getState().active.cursor;
 
       const before = currentInput.substring(0, currentCursorPos);
       const after = currentInput.substring(currentCursorPos);
@@ -2387,7 +2591,7 @@ export function useChatKeyboardInput({
       setInput,
       setCursorPosition,
       updateSuggestions,
-      onOpenHelp,
+      openHelp,
       historyService,
       toggleBashMode,
     ]
@@ -2407,6 +2611,19 @@ export function useChatKeyboardInput({
       // other text-input behavior in the chat input.
       if (matchKeyboardChord(event, 'transcript-scroll-any')) {
         return false;
+      }
+
+      // Open suggestions own a plain Enter as a selection, so it never submits.
+      const isSubmittingEnter = (): boolean =>
+        isKey(event, NamedKey.Return) &&
+        !suggestionsOwnEnter() &&
+        getEnterNewline(event) === undefined;
+
+      // Any later key but another submitting Enter cancels a held Enter, a
+      // newline included: replaying it after that key would submit the key's
+      // edit too, out of the order it was typed in.
+      if (heldEnterRef.current && !isSubmittingEnter()) {
+        heldEnterRef.current = undefined;
       }
 
       if (handlePendingEditorConfirmation(event)) {
@@ -2431,7 +2648,11 @@ export function useChatKeyboardInput({
       // A raw LF inserts a newline ahead of the paste and vim handlers below,
       // which would otherwise claim it.
       const rawNewline = isKey(event, NamedKey.LineFeed)
-        ? applyEnterNewline(inputRef.current, cursorPositionRef.current, event)
+        ? applyEnterNewline(
+            store.getState().active.text,
+            store.getState().active.cursor,
+            event
+          )
         : undefined;
       if (rawNewline) {
         setInput(rawNewline.value);
@@ -2458,8 +2679,34 @@ export function useChatKeyboardInput({
       // Before the menus: a pasted "/cmd" or "@path" opens one in this batch.
       if (isKey(event, NamedKey.Return) && isPastingRef.current) {
         if (pasteWindowFramedRef.current) {
-          pendingPasteEnterRef.current = event;
+          // The later Enter wins over a held newline, so Shift+Enter then
+          // Enter still sends.
+          if (
+            heldEnterRef.current &&
+            getEnterNewline(heldEnterRef.current) !== undefined &&
+            getEnterNewline(event) === undefined
+          ) {
+            heldEnterRef.current = undefined;
+          }
+          holdEnter(event);
         }
+        return true;
+      }
+
+      // An Enter that only inserts a newline has nothing to wait for. Once an
+      // Enter is held, another one waits behind it until the replay commit,
+      // so it can't send the draft without the image that just loaded; the
+      // first one keeps its submit mode (Ctrl+Enter queues at end of loop).
+      if (
+        (pendingImageLoadCountRef.current > 0 || heldEnterRef.current) &&
+        isSubmittingEnter()
+      ) {
+        if (!heldEnterRef.current && !getAutocompleteState().showCommands) {
+          // A file lookup still running would open its menu before the
+          // replay, which would then select a file instead of submitting.
+          closeAutocompleteMenus();
+        }
+        holdEnter(event);
         return true;
       }
 
@@ -2503,8 +2750,7 @@ export function useChatKeyboardInput({
       if (
         matchKeyboardChord(event, 'ctrl-d') &&
         clearDraftAttachments &&
-        draftAttachments &&
-        hasChatDraftAttachments(draftAttachments)
+        hasChatDraftAttachments(getDraftAttachments())
       ) {
         void (async () => {
           await clearDraftAttachments();
@@ -2529,8 +2775,9 @@ export function useChatKeyboardInput({
       // Only up/down arrows are blocked here since they navigate the suggestion list
       if (!liveShowSuggestions && !liveShowCommands) {
         // Handle meta/command key combinations
-        if (handleMetaKeyCombinations(event)) {
-          return true;
+        const metaClaim = handleMetaKeyCombinations(event);
+        if (metaClaim !== undefined) {
+          return metaClaim;
         }
 
         // Handle basic arrow key navigation (all directions)
@@ -2568,11 +2815,9 @@ export function useChatKeyboardInput({
       if (handleTabKey(event)) {
         return true;
       }
-
-      // The app owns the plan screen; consume its chord so Option+P does not
-      // insert π into the input.
-      if (matchKeyboardChord(event, 'plan-screen')) {
-        return true;
+      // A composer without a mode toggle has no use for Shift+Tab.
+      if (matchKeyboardChord(event, 'mode-toggle')) {
+        return false;
       }
 
       // Handle Ctrl key combinations
@@ -2585,11 +2830,19 @@ export function useChatKeyboardInput({
       }
 
       // ===== REGULAR CHARACTER INPUT =====
+      // Unbound Alt/Cmd chords type nothing, as above.
+      if (
+        event.kind === KeyEventKind.Character &&
+        hasAltFamily(event.modifiers)
+      ) {
+        return false;
+      }
       handleRegularCharacterInput(event);
       return true;
     },
     [
       getAutocompleteState,
+      closeAutocompleteMenus,
       setInput,
       setCursorPosition,
       updateSuggestions,
@@ -2609,15 +2862,28 @@ export function useChatKeyboardInput({
       expandPastedBlocksInline,
       handleRegularCharacterInput,
       handlePastedTextOrImage,
-      draftAttachments,
+      getDraftAttachments,
       onEmptyLeft,
       canNavigateFromEmpty,
       handleDroidsViewShortcut,
+      getEnterNewline,
+      holdEnter,
     ]
   );
 
   // Keep latest handlers/helpers in refs without effects (render-time assignment)
   keyHandlerRef.current = handleKeyboardInput;
+
+  useLayoutEffect(() => {
+    const heldEnter = heldEnterRef.current;
+    if (!heldEnter) return;
+    // Replayed through the full dispatch, so a menu a paste opened gets to
+    // select, and the Enter is held again if a paste window opened or an
+    // image load started before this commit.
+    heldEnterRef.current = undefined;
+    if (store.getState().active.id !== heldEnterDraftIdRef.current) return;
+    keyHandlerRef.current(heldEnter);
+  }, [heldEnterReplayTick, store]);
 
   // Provide a stable input-layer handler to the KeypressProvider.
   const providerEventHandler = useCallback(
@@ -2655,6 +2921,7 @@ export function useChatKeyboardInput({
           if (!liveIsFocused && !paste.imageFilePathText) {
             return false;
           }
+          heldEnterRef.current = undefined;
           void handlePastedTextOrImage(paste, {
             allowClipboardImage: liveIsFocused,
             allowTextInsert: liveIsFocused,
@@ -2666,6 +2933,7 @@ export function useChatKeyboardInput({
           recordHandlerLatency();
         }
       }
+      if (event.kind === KeyEventKind.Mouse) return false;
       try {
         const handled = keyHandlerRef.current(event);
         if (handled) {
@@ -2703,10 +2971,14 @@ export function useChatKeyboardInput({
     viewport,
     setInput,
     setCursorPosition,
+    getLiveDraft,
+    cancelHeldEnter,
     isAwaitingEditorConfirm: pendingEditorState !== null,
     isOpeningEditor,
     editorGuidance,
     focusInput,
+    resetEscapeSequence: resetRepeatedKeySequence,
+    clearInput,
     ...(isVimModeEnabled && { vimMode: vimInputMode }),
   };
 }

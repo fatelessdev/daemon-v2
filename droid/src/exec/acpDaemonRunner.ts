@@ -1,14 +1,29 @@
-import { agent as createAcpApp, ndJsonStream } from '@agentclientprotocol/sdk';
-import { z } from 'zod';
+import {
+  agent as createAcpApp,
+  ndJsonStream,
+} from '@agentclientprotocol/sdk/unstable';
 
 import { DroidMode, DroidSubMode } from '@factory/common/shared';
+import { ListModelsOptionsSchema } from '@factory/droid-sdk-core/protocol/models';
 import { logInfo, logWarn } from '@factory/logging';
 
 import { AcpAgent } from '@/acp/AcpAgent';
+import {
+  AuthStatusRequestSchema,
+  SetSessionModelRequestSchema,
+} from '@/acp/protocol/schemas';
 import { nodeToWebReadable, nodeToWebWritable } from '@/acp/utils/nodeStreams';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
+import { ShutdownPhase, ShutdownTrigger } from '@/utils/enums';
 import { exitWithCode } from '@/utils/exitWithCode';
+import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
+
+// The SDK caps each incoming line at 32 MiB by default (since 1.5.1); a longer
+// line errors the stream, which closes the connection and exits this agent.
+// Large multi-attachment prompts need more room, but the cap stays bounded so
+// one line cannot exhaust memory.
+const ACP_MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
 
 /* eslint-disable no-console */
 function redirectConsoleOutput(): void {
@@ -43,7 +58,8 @@ export async function runAcpDaemon(): Promise<void> {
 
   const stream = ndJsonStream(
     nodeToWebWritable(process.stdout),
-    nodeToWebReadable(process.stdin)
+    nodeToWebReadable(process.stdin),
+    { maxMessageBytes: ACP_MAX_MESSAGE_BYTES }
   );
 
   let agent: AcpAgent;
@@ -71,11 +87,15 @@ export async function runAcpDaemon(): Promise<void> {
     .onRequest('session/list', ({ params }) => agent.listSessions(params))
     .onRequest('session/close', ({ params }) => agent.closeSession(params))
     .onRequest('logout', ({ params }) => agent.logout(params))
+    .onRequest('auth/status', AuthStatusRequestSchema, () => agent.authStatus())
+    .onRequest(
+      '_factory/models/list',
+      ListModelsOptionsSchema.default({}),
+      (context) => agent.listModels(context.params, context)
+    )
     .onRequest('session/prompt', (context) =>
       agent.prompt(context.params, context)
     )
-    // Keep these handlers adjacent: SDK dispatch awaits each preceding
-    // handler, so a later cancel handler can overtake the next prompt.
     .onNotification('session/cancel', ({ params }) => agent.cancel(params))
     .onRequest('session/set_mode', ({ params }) => agent.setSessionMode(params))
     .onRequest('session/set_config_option', ({ params }) =>
@@ -84,36 +104,42 @@ export async function runAcpDaemon(): Promise<void> {
     // Older editors still send this method instead of the model config option.
     .onRequest(
       'session/set_model',
-      z.object({ sessionId: z.string(), modelId: z.string() }),
+      SetSessionModelRequestSchema,
       ({ params }) => agent.setSessionModel(params)
     )
     .connect(stream);
 
   let shuttingDown = false;
-  const shutdown = async () => {
+  const shutdown = async (trigger: ShutdownTrigger) => {
     if (shuttingDown) {
       return;
     }
     shuttingDown = true;
     logInfo('[Daemon] Shutting down ACP daemon runner');
+    const coordinator = getShutdownCoordinator();
+    coordinator.markExitTriggered(trigger);
 
-    // Stops the in-process daemon and the session workers it started.
-    if (agent) {
-      try {
-        await agent.dispose();
-      } catch (error) {
-        logWarn('[Daemon] ACP error disposing agent', { cause: error });
-      }
-    }
+    // Stops the in-process daemon and the session workers it started. A
+    // signal also reaches the exec command wrapper, which requests the
+    // coordinated exit at once; held, that exit waits for the disposal, whose
+    // worker closes are bounded by the daemon's own close grace.
+    const disposal = agent
+      ? agent.dispose().catch((error: unknown) => {
+          logWarn('[Daemon] ACP error disposing agent', { cause: error });
+        })
+      : Promise.resolve();
+    coordinator.deferExit(disposal);
+    await disposal;
+    coordinator.endExitPhase(ShutdownPhase.ExitCleanup);
 
     await exitWithCode(0);
   };
 
   process.on('SIGINT', () => {
-    shutdown().catch(() => {});
+    shutdown(ShutdownTrigger.Signal).catch(() => {});
   });
   process.on('SIGTERM', () => {
-    shutdown().catch(() => {});
+    shutdown(ShutdownTrigger.Signal).catch(() => {});
   });
 
   process.stdin.resume();
@@ -125,6 +151,7 @@ export async function runAcpDaemon(): Promise<void> {
       error: error instanceof Error ? error.message : String(error),
     });
   } finally {
-    await shutdown();
+    // The client that owns this process closed its end of the stream.
+    await shutdown(ShutdownTrigger.OwnerLoss);
   }
 }

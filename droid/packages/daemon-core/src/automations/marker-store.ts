@@ -9,7 +9,7 @@ import {
   FileLockTimeoutError,
   isProcessAlive,
   releaseFileLock,
-} from '@factory/runtime/auth';
+} from '@factory/runtime/file-lock';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { isErrnoException } from '@factory/utils/errors';
 

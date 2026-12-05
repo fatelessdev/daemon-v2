@@ -2,52 +2,88 @@ import path from 'path';
 
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { LLMModel } from '@factory/common/llm';
+import { MissionV2SessionKind } from '@factory/common/session';
 import { type Skill } from '@factory/common/settings';
 import {
   applyPatchCliTool,
+  askUserTool,
+  AUTOMATION_WRITE_TOOL_IDS,
+  createAutomationCliTool,
   createCliTool,
+  createTaskTool,
+  deleteTaskTool,
   dismissHandoffItemsTool,
   editCliTool,
   endFeatureRunTool,
-  exitSpecModeTool,
   executeCliTool,
+  exitSpecModeTool,
   fetchUrlTool,
   generateDroidCliTool,
-  getSpawnAgentListenersInputJsonSchema,
-  getWebSearchDescription,
+  generateImageTool,
+  getCreateTaskExperimentInputJsonSchema,
+  getGenerateImageDescription,
+  getGenerateImageInputJsonSchema,
   getFetchUrlDescription,
+  getSendMessageOrchestratorInputJsonSchema,
+  getSpawnAgentInputJsonSchema,
+  getUpdateTaskExperimentInputJsonSchema,
+  ARCHIVE_AGENT_TOP_LEVEL_DESCRIPTION,
+  archiveAgentTool,
+  RENAME_AGENT_TOP_LEVEL_DESCRIPTION,
+  renameAgentTool,
+  SPAWN_AGENT_ONE_MACHINE_DESCRIPTION,
+  SPAWN_AGENT_TASK_REQUIRED_PARAGRAPH,
+  SPAWN_AGENT_TOP_LEVEL_DESCRIPTION,
+  SPAWN_AGENT_TOP_LEVEL_MACHINES_DESCRIPTION,
+  getWebSearchDescription,
   globSearchCliTool,
   grepSearchCliTool,
   HUMAN_INPUT_TOOL_IDS,
-  listComputersCliTool,
+  listSettingsTool,
+  listTasksTool,
   lsCliTool,
   parallelWebSearchToolInputJsonSchema,
   proposeMissionTool,
+  readTaskTool,
+  REQUEST_ATTENTION_THREAD_POSTING_THREAD_ID_DESCRIPTION,
+  REQUEST_ATTENTION_THREAD_POSTING_SECTION,
+  requestAttentionTool,
+  scriptCliTool,
+  SEND_MESSAGE_AGENT_DESCRIPTION,
+  sendMessageTool,
+  SET_PR_AUTOFIX_AGENT_DESCRIPTION,
+  setPrAutofixTool,
   skillTool,
+  spawnAgentTool,
   stageSettingsChangesTool,
   startMissionRunTool,
   taskCliTool,
   taskOutputCliTool,
   taskStopCliTool,
   todoWriteTool,
-  upgradeSessionModelCliTool,
+  UPDATE_TASK_EXPERIMENT_DESCRIPTION,
+  updateTaskTool,
   UPGRADE_SESSION_MODEL_SUBAGENT_DESCRIPTION,
+  upgradeSessionModelCliTool,
+  webSearchTool,
   youWebSearchToolInputJsonSchema,
   youWebSearchToolWithoutKnowledgeInputJsonSchema,
-  spawnAgentTool,
-  webSearchTool,
 } from '@factory/droid-core/tools/definitions';
+import { getAskUserQuestionsDescription } from '@factory/droid-core/tools/definitions/cli';
 import {
-  DELEGATION_PROMPT_SECTION,
-  DELEGATION_PROMPT_SECTION_OPENAI,
-  LIST_COMPUTERS_MISSION_V2_DESCRIPTION,
+  ASK_USER_QUEUED_QUESTIONS_SECTION,
+  ASK_USER_THREAD_POSTING_THREAD_ID_DESCRIPTION,
+  ASK_USER_THREAD_POSTING_SECTION,
+  INDEPENDENT_WORK_USE,
+  loopCommandNames,
+  SESSION_LOOP_USE,
 } from '@factory/droid-core/tools/definitions/cli/constants';
 import { getExecuteCliDescription } from '@factory/droid-core/tools/definitions/cli/executeCli';
 import {
   EXECUTE_RISK_PARAM_KEYS,
   executeCliMinimalInputJsonSchema,
+  getExecuteRiskLevelDescription,
 } from '@factory/droid-core/tools/definitions/cli/schema';
-import { withoutTaskRemoteExecution } from '@factory/droid-core/tools/definitions/cli/taskCli';
 import {
   TODO_WRITE_ACTION_TOOLS,
   TODO_WRITE_ACTION_TOOLS_SEARCH_IN_EXECUTE,
@@ -55,24 +91,25 @@ import {
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import {
   DraftToolFeedback,
-  ToolImplementation,
   FactoryTool,
-  LLMToolDescriptor,
   ToolOverrides,
 } from '@factory/droid-core/tools/types';
-import { normalizeToLF } from '@factory/droid-core/tools/utils';
-import { splitPatchHunks } from '@factory/droid-core/tools/utils/apply-patch';
-import { TOOL_ERROR_PREFIX } from '@factory/droid-core/tools/utils/constants';
-import { FileOperation } from '@factory/droid-core/tools/utils/enums';
-import { boundModelResult } from '@factory/droid-core/tools/utils/large-output';
 import { DecompSessionType } from '@factory/droid-sdk-core/protocol/droid';
-import { ModelID, ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
-import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  ModelID,
+  ModelProvider,
+  ThinkingDisplay,
+} from '@factory/droid-sdk-core/protocol/llm';
 import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
 import {
+  droidCommandLlmId,
   RiskLevel,
   TOOL_LLM_ID_CONNECTOR_SEARCH,
   TOOL_LLM_ID_EXECUTE,
+  TOOL_LLM_ID_GLOB,
+  TOOL_LLM_ID_GREP,
+  TOOL_LLM_ID_LS,
+  TOOL_LLM_ID_READ,
 } from '@factory/droid-sdk-core/protocol/tools';
 import { logException, logInfo, Metrics } from '@factory/logging';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
@@ -84,45 +121,95 @@ import {
 import { getFlag } from '@factory/runtime/feature-flags';
 import { assertNever } from '@factory/utils/errors';
 import { isRecord } from '@factory/utils/json';
-import { usesWebSearchToolSelectionGuidance } from '@factory/utils/llm';
 import {
+  getModel,
+  isRegisteredModelId,
+  resolveCustomModelCapabilityId,
+  usesWebSearchToolSelectionGuidance,
+} from '@factory/utils/llm';
+import { claudeModelSupportsThinkingDisplayUpdates } from '@factory/utils/llm/providers/anthropic';
+import { hasSelectableMissionMachines } from '@factory/utils/mission';
+import {
+  findCustomModel,
+  resolveEffectiveModelId,
+} from '@factory/utils/models';
+import {
+  getMissionV2SessionKind,
+  getMissionV2SessionTagMetadata,
   hasSubagentSessionTag,
-  isInMissionV2Session,
+  isMissionV2ToolMessagingOn,
 } from '@factory/utils/session';
+import {
+  isLocalReadOnlyShellSearchCommand,
+  isWindowsNetworkPath,
+  ShellSearchDialect,
+} from '@factory/utils/shell';
 import { sanitizeSkillName } from '@factory/utils/skills';
 
 import {
-  resolveConfirmationAutonomyLevel,
+  authorizeExecuteCall,
+  resolveConfirmationSessionPolicy,
   resolveExecuteConfirmationBasis,
 } from '@/agent/autonomy';
 import {
   isToolAvailableUnderChildCapabilityPolicy,
   isToolGrantedByConfiguredChildCapability,
 } from '@/agent/childCapabilityToolAccess';
-import { ToolInputSource } from '@/agent/enums';
+import {
+  buildRetiredConnectorSearchMessage,
+  catalogSpellingFor,
+} from '@/agent/deferredTools';
+import {
+  ExecuteAuthorizationKind,
+  PolicyInputCheck,
+  ProducedShape,
+  ToolInputIssueCode,
+  ToolInputSource,
+  ToolOutcomeKind,
+} from '@/agent/enums';
+import { fileWriteTargets } from '@/agent/file-edit/utils';
 import {
   findToolInputProblem,
+  repairToolInput,
   reportToolInputProblem,
   toolInputProblemDenial,
 } from '@/agent/toolInputValidation';
 import {
+  isToolResultBlocks,
+  modelResult,
+  programOutput,
+} from '@/agent/toolOutcome';
+import {
+  captureTurnAttribution,
   getTurnToolContext,
   openEagerTurnToolContext,
 } from '@/agent/turnContext';
 import type {
   AdmittedTool,
+  CatalogToolDescriptor,
+  ModelToolResult,
+  PolicyInputDenial,
+  PostToolUseHookResult,
   PreToolUsePreflightDenial,
   PreToolUsePreflightResult,
+  ProducedOutcome,
+  ProducedResult,
+  ProgramToolResult,
+  ResultBound,
   ToolCatalogInputs,
   ToolExecutionContext,
   ToolExecutionResult,
+  ToolInputIssue,
+  ToolInputProblem,
+  ToolOutcome,
 } from '@/agent/types';
 import { EXECUTE_MISSING_RISK_PARAMS_REJECTION_PREFIX } from '@/constants/constants';
 import { getExecutionPolicy } from '@/core/executionPolicy';
 import { getRuntimeAuthConfig } from '@/environment';
-import { HookEventName, MessageRole } from '@/hooks/enums';
+import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import { isToolAllowedInSideChat } from '@/exec/tool-groups';
+import { HookEventName } from '@/hooks/enums';
 import {
-  AgentAbortError,
   HookStopError,
   ToolFeedbackError,
   ToolExecutionControlError,
@@ -131,46 +218,59 @@ import {
   buildLlmidToIdMap,
   FILE_MOD_TOOL_IDS,
 } from '@/hooks/segmentToolUsesByConcurrency';
-import { type HookExecutionResult, ToolResultContent } from '@/hooks/types';
+import type { HookInput, ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
+import { exactSelector } from '@/mcp/utils';
 import { getTuiModelConfig } from '@/models/config';
-import { getToolExecutionSurfacePolicy } from '@/repl/settings';
+import { isFusionActive } from '@/models/fusion';
+import { isFusionHelperContext } from '@/models/fusionSidekick';
+import { nestedToolInputDeclaresFields } from '@/repl/nestedToolDeclarations';
+import {
+  getEffectiveToolExecutionMode,
+  getToolExecutionSurfacePolicy,
+} from '@/repl/settings';
+import type { ScriptBinding } from '@/repl/types';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
-import { handleAllowAlways } from '@/sandbox/allowAlwaysPersistence';
-import { SandboxPromptResult } from '@/sandbox/enums';
 import {
   checkHackbotAirgapViolations,
   isHackbotAirgapSession,
 } from '@/sandbox/hackbotAirgap';
 import { staysDeferred } from '@/sandbox/hackbotAirgapPolicy';
-import { requestSandboxPermission } from '@/sandbox/SandboxPermissionPrompt';
+import { requestToolSandboxAccess } from '@/sandbox/sandboxGuard';
 import {
   checkSandboxViolationsForTool,
   waitForSandboxInitialization,
 } from '@/sandbox/sandboxPreCheck';
-import type { SandboxPermissionRequestFn } from '@/sandbox/types';
-import {
-  buildStageSettingsChangesInputSchema,
-  chatSettingsCatalogService,
-} from '@/services/ChatSettingsCatalogService';
+import { isQueuedAskUserOffered } from '@/services/askUser/queuedAskUser';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
+import { buildSideChatDenialMessage } from '@/services/delegatedSession/permissionGate';
 import {
   areSearchToolsRolledIntoExecute,
   getExecRuntimeConfig,
+  getExecuteShellSearchDialect,
 } from '@/services/ExecRuntimeConfigService';
-import { executeHooksWithDisplay } from '@/services/hook-utils';
+import {
+  convertAutonomyModeToPermissionMode,
+  executeHooksWithDisplay,
+} from '@/services/hook-utils';
+import { getAgentIdeClient } from '@/services/IdeContextManager';
+import { getMcpService } from '@/services/mcp/McpService';
 import { getDecompSessionTypeFromTags } from '@/services/mission/sessionTags';
+import { SpawnAgentTaskIdMode } from '@/services/mission-v2/enums';
+import {
+  isMissionV2ToolName,
+  mayCallMissionV2Tool,
+} from '@/services/mission-v2/session';
+import { getSpawnAgentTaskIdMode } from '@/services/mission-v2/tasks';
 import {
   isRiskClassificationShadowEnabled,
   observeIndependentRiskClassification,
 } from '@/services/RiskClassificationService';
 import { recordSessionArtifactsFromToolResult } from '@/services/session-artifacts/detectors';
 import { sessionConfigService } from '@/services/SessionConfigService';
-import {
-  getPermissionModeString,
-  getSessionService,
-} from '@/services/SessionService';
+import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
-import { isNestedTaskAvailable } from '@/services/task-invocations/nestedTaskPolicy';
+import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import {
   getAvailableSkillsForReminder,
   getModelInvocableSkills,
@@ -185,14 +285,18 @@ import {
 } from '@/telemetry/agentTurnMetrics';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
+import {
+  composeTaskToolDescription,
+  hasCustomDroidsForSession,
+} from '@/tools/descriptions/taskToolDescription';
 import { filterMcpToolsCoveredByConnectors } from '@/tools/executors/client/connectors/catalog';
-import { getRetiredConnectorSearchMessage } from '@/tools/executors/client/connectors/connector-call';
 import {
   isUnifiedToolGatewayActive,
   setConnectorConnectivityUnknown,
 } from '@/tools/executors/client/connectors/connector-gateway';
 import { resolveConnectorSessionId } from '@/tools/executors/client/connectors/connector-session';
 import {
+  getRegisteredConnectorToolOf,
   hasRegisteredConnectorTools,
   mayReferenceConnectorTool,
   reconcileConnectorTools,
@@ -200,29 +304,29 @@ import {
 import {
   getConnectedConnectorTools,
   prepareConnectorToolsForTurn,
-  prewarmConnectorToolsCache,
-} from '@/tools/executors/client/connectors/reminder';
+} from '@/tools/executors/client/connectors/connector-tools-selection';
+import { prewarmConnectorToolsCache } from '@/tools/executors/client/connectors/reminder';
+import { resolveSvgAuthorModelId } from '@/tools/executors/client/generate-image-cli';
+import { reconcileIdeTools } from '@/tools/executors/client/ide/ide-tool-registry';
 import {
   formatToolNotFoundMessage,
   getDeferredToolsForSearch,
 } from '@/tools/executors/client/tool-search-cli';
-import { getRetiredCronToolMessage } from '@/tools/loop-tool';
 import { getTUIToolRegistry } from '@/tools/registry';
 import { CliClientToolDependencies } from '@/tools/types';
-import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
+import { resolveActiveModel } from '@/utils/modelUtils';
 import { projectToolResult } from '@/utils/outputTransform';
 import { getRuntimeShell } from '@/utils/runtimeShell';
-import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
 import {
   evaluateToolEnabled,
   isTodoWriteEnabledForSession,
+  isToolCallableInCatalog,
   isToolNameAvailableOnExecutionSurface,
   resolveToolModelContext,
 } from '@/utils/toolAvailability';
 import { ToolExecutionSurface } from '@/utils/toolAvailability/enums';
 import type { ToolModelContext } from '@/utils/toolAvailability/types';
 
-import type { PatchFileEntry } from '@factory/droid-core/tools/utils/types';
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 // Tool IDs for mission decomposition - used to gate tools by session type
@@ -234,13 +338,14 @@ const ORCHESTRATOR_TOOL_IDS = new Set([
 // TODO: add a canonical select_feature tool definition (currently CLI-only).
 const WORKER_TOOL_IDS = new Set([endFeatureRunTool.id]);
 // Tools that must be stripped from worker sessions in addition to the
-// orchestrator-only set. The human-input tools (AskUser, ProposeWorkstream)
-// have no interactive user to answer inside a mission worker and would
+// orchestrator-only set. The human-input tools (AskUser) have
+// no interactive user to answer inside a mission worker and would
 // otherwise hang or be auto-cancelled with no recourse, wasting a turn and
 // risking a mission stall.
 const WORKER_FORBIDDEN_TOOL_IDS = new Set([
   ...ORCHESTRATOR_TOOL_IDS,
   ...HUMAN_INPUT_TOOL_IDS,
+  listSettingsTool.id,
   stageSettingsChangesTool.id,
 ]);
 // Task and the human-input tools remain unavailable to Task children in this
@@ -253,9 +358,11 @@ const WORKER_FORBIDDEN_TOOL_IDS = new Set([
 // instead of removing the capability.
 const SUBAGENT_FORBIDDEN_TOOL_IDS = new Set([
   ...HUMAN_INPUT_TOOL_IDS,
+  taskCliTool.id,
   taskOutputCliTool.id,
   taskStopCliTool.id,
   generateDroidCliTool.id,
+  listSettingsTool.id,
   stageSettingsChangesTool.id,
 ]);
 // Rolled into Execute: filtered from the model's toolset but kept registered so
@@ -271,27 +378,66 @@ const FILE_EDIT_TOOL_IDS = new Set([
   editCliTool.id,
   applyPatchCliTool.id,
 ]);
+// A top-level session reads and hands work off; it can't edit code or run a
+// shell, so that work goes to a session or workstream instead. Task is
+// dropped with them because its subagents can do both.
+const TOP_LEVEL_FORBIDDEN_TOOL_IDS = new Set([
+  ...FILE_EDIT_TOOL_IDS,
+  executeCliTool.id,
+  taskCliTool.id,
+  taskOutputCliTool.id,
+  taskStopCliTool.id,
+  generateDroidCliTool.id,
+]);
+// An orchestrator coordinates rather than plans in spec mode, and delegates
+// through its agents rather than subagents. An agent answers to its
+// orchestrator, not to the app's settings card.
+const MISSION_V2_ORCHESTRATOR_FORBIDDEN_TOOL_IDS = new Set([
+  exitSpecModeTool.id,
+  taskCliTool.id,
+  taskOutputCliTool.id,
+  taskStopCliTool.id,
+]);
+const MISSION_V2_AGENT_FORBIDDEN_TOOL_IDS = new Set([
+  listSettingsTool.id,
+  stageSettingsChangesTool.id,
+]);
 const LEGACY_FILE_TOOL_NAMES = new Set(['Write', 'MultiEdit']);
+const WORKSTREAM_TASK_TOOL_IDS = new Set([
+  createTaskTool.id,
+  readTaskTool.id,
+  listTasksTool.id,
+  updateTaskTool.id,
+  deleteTaskTool.id,
+]);
 
 type SessionToolContext = {
   sessionTags?: SessionTag[];
 };
 
 /**
- * Whether the session's decomposition role and tags admit a tool.
+ * Whether the session's decomposition and Missions 2.0 roles and its tags
+ * admit a tool.
  * - Orchestrator sessions: orchestrator tools, no worker tools
  * - Worker sessions: worker tools, no orchestrator tools
- * - Normal sessions: neither
+ * - Missions 2.0 orchestrators: every Missions 2.0 tool
+ * - Missions 2.0 agents: tools allowed by MISSION_V2_TOOL_CALLERS
+ * - Missions 2.0 orchestrators also lose ExitSpecMode and the subagent
+ *   tools; agents lose the settings tools
+ * - Top-level sessions: no shell, file-edit or subagent tools
+ * - Normal sessions: none of these
+ * - Task tools: only while workstream tasks are on (the live flag), so every
+ *   workstream gains them as soon as the flag turns on
  */
-function sessionToolPredicate(
+export function sessionToolPredicate(
   sessionContext?: SessionToolContext
 ): (tool: FactoryTool) => boolean {
   const currentTags = sessionContext
     ? sessionContext.sessionTags
     : getSessionService().getCurrentSessionTags();
   const decompSessionType = getDecompSessionTypeFromTags(currentTags);
+  const missionV2Identity = getMissionV2SessionTagMetadata(currentTags);
   const isSubagent = hasSubagentSessionTag(currentTags);
-  const nestedTaskAvailable = isSubagent && isNestedTaskAvailable();
   const roleAdmits = (tool: FactoryTool): boolean => {
     switch (decompSessionType) {
       case DecompSessionType.Orchestrator:
@@ -308,10 +454,27 @@ function sessionToolPredicate(
   };
   return (tool) =>
     roleAdmits(tool) &&
+    (!isMissionV2ToolName(tool.llmId) ||
+      mayCallMissionV2Tool(tool.llmId, missionV2Identity, currentTags)) &&
     !(isSubagent && SUBAGENT_FORBIDDEN_TOOL_IDS.has(tool.id)) &&
-    !(isSubagent && tool.id === taskCliTool.id && !nestedTaskAvailable) &&
+    !(
+      missionV2Identity?.kind === MissionV2SessionKind.TopLevel &&
+      TOP_LEVEL_FORBIDDEN_TOOL_IDS.has(tool.id)
+    ) &&
+    !(
+      missionV2Identity?.kind === MissionV2SessionKind.Orchestrator &&
+      MISSION_V2_ORCHESTRATOR_FORBIDDEN_TOOL_IDS.has(tool.id)
+    ) &&
+    !(
+      missionV2Identity?.kind === MissionV2SessionKind.Agent &&
+      MISSION_V2_AGENT_FORBIDDEN_TOOL_IDS.has(tool.id)
+    ) &&
     !(
       tool.id === todoWriteTool.id && !isTodoWriteEnabledForSession(currentTags)
+    ) &&
+    !(
+      WORKSTREAM_TASK_TOOL_IDS.has(tool.id) &&
+      !getSessionService().getWorkstreamTasks()
     );
 }
 
@@ -391,32 +554,6 @@ async function executeToolGenerator(
 }
 
 /**
- * The direct-caller shape of a tool error: both messages within the tool's
- * budget, together with the `Error: ` envelope they are stored under.
- */
-async function boundToolFeedbackError(
-  error: ToolFeedbackError,
-  ctx: { toolId: string; toolCallId: string; tool: FactoryTool }
-): Promise<ToolFeedbackError> {
-  const enveloped = {
-    ...ctx,
-    reservedBytes: Buffer.byteLength(TOOL_ERROR_PREFIX),
-  };
-  const message = await boundModelResult(error.message, enveloped);
-  const userMessage =
-    error.userMessage === error.message
-      ? message
-      : await boundModelResult(error.userMessage, enveloped);
-  return new ToolFeedbackError(
-    message,
-    userMessage,
-    error.errorType,
-    error.value,
-    error.scriptFailure
-  );
-}
-
-/**
  * Whether the model admits a tool. Gate on the spec-aware active model
  * (matching the request's resolved model), so a spec-mode session on an
  * OpenAI spec model exposes ApplyPatch and hides the top-level Edit/Create
@@ -446,26 +583,23 @@ function dispatchModelId(context: ToolExecutionContext | undefined): string {
  * Whether the session's capability policy and exec selection (`--only-tools`)
  * admit the tool with `toolId`. Dispatch re-checks the two halves separately
  * to word each refusal.
+ *
+ * `allowed` is required so every call site states its own sampling cadence:
+ * `selectToolCatalog` passes one sample for the whole synchronous pass, and
+ * `getDispatchableTool` takes a fresh one per dispatch. A defaulted live read
+ * would let a caller re-resolve the whole policy per tool by omission, which
+ * is the shape that made catalog builds grow with the square of the tool count.
  */
-function isToolSelectedForExec(toolId: string): boolean {
-  const allowed = getExecRuntimeConfig().getAllowedToolIds();
+function isToolSelectedForExec(
+  toolId: string,
+  allowed: ReadonlySet<string> | null
+): boolean {
   return (
     isToolAvailableUnderChildCapabilityPolicy(toolId) &&
     (!allowed ||
       allowed.has(toolId) ||
       isToolGrantedByConfiguredChildCapability(toolId))
   );
-}
-
-function getRegisteredTuiTools(): FactoryTool[] {
-  const registry = getTUIToolRegistry();
-  return Array.from(
-    (
-      registry as unknown as {
-        registry: Map<string, ToolImplementation<CliClientToolDependencies>>;
-      }
-    ).registry.values()
-  ).map((impl) => impl.tool);
 }
 
 function getToolLlmName(tool: FactoryTool): string {
@@ -623,7 +757,7 @@ async function enforceSandboxForHookModifiedInput(
   toolInput: Record<string, unknown>,
   tool: FactoryTool,
   context?: ToolExecutionContext
-): Promise<void> {
+): Promise<string[]> {
   const violations = getToolSandboxViolations({
     toolName,
     toolInput,
@@ -632,42 +766,33 @@ async function enforceSandboxForHookModifiedInput(
       context?.baseDependencies?.workingDirectoryFullPath ??
       getAgentWorkingDirectory(),
   });
-  if (violations.length === 0) return;
+  if (violations.length === 0) return [];
 
-  const requestPermissionFn = context?.requestPermissionFn as
-    | SandboxPermissionRequestFn
-    | undefined;
-  for (const violation of violations) {
-    const result = await requestSandboxPermission(
-      context?.toolCallId ?? `hook-modified-${toolName}`,
-      toolName,
-      toolInput,
-      violation,
-      requestPermissionFn
-    );
-
-    if (
-      result === SandboxPromptResult.AllowOnce ||
-      result === SandboxPromptResult.AllowAlways ||
-      result === SandboxPromptResult.AllowAlwaysForExactPath
-    ) {
-      if (result === SandboxPromptResult.AllowAlways) {
-        await handleAllowAlways(violation);
-      } else if (result === SandboxPromptResult.AllowAlwaysForExactPath) {
-        await handleAllowAlways(violation, true);
-      }
-      continue;
-    }
-
-    const target = violation.path ?? violation.domain ?? 'unknown';
-    const denialMessage =
-      violation.type === 'tool' || violation.promptable === false
-        ? violation.message
-        : violation.domain
-          ? `Sandbox: network access denied to ${target}`
-          : `Sandbox: ${violation.operation} denied to ${target}`;
-    throw new ToolExecutionControlError(denialMessage);
+  const access = await requestToolSandboxAccess({
+    toolUseId: context?.toolCallId ?? `hook-modified-${toolName}`,
+    toolName,
+    toolInput,
+    violations,
+    requestPermissionFn: context?.requestPermissionFn,
+    abortSignal: context?.abortSignal,
+  });
+  if (access.respondedBy) context?.onRespondedBy?.(access.respondedBy);
+  if (!access.allowed) {
+    throw new ToolExecutionControlError(access.message);
   }
+  return access.scopedReadPaths;
+}
+
+/**
+ * The call's read grants plus any approved for its hook-rewritten input,
+ * which the call runs with instead of the input the first grants covered.
+ */
+function mergeSandboxScopedReadPaths(
+  callGrants: string[] | undefined,
+  rewriteGrants: string[] | undefined
+): string[] | undefined {
+  if (!rewriteGrants?.length) return callGrants;
+  return [...new Set([...(callGrants ?? []), ...rewriteGrants])];
 }
 
 /**
@@ -683,7 +808,10 @@ export function execSelectionMayIncludeConnectorTools(): boolean {
 }
 
 /**
- * Reconcile the registry's connector tools with the session's connected ones
+ * Reconcile the registry's dynamic tools (the editor's catalog and the
+ * session's connector tools) with what is actually connected right now.
+ *
+ * Connector half:
  * and record whether the resulting catalog can be trusted to be complete. A
  * `null` fetch means connectivity is unknown (cold fetch failed / pending),
  * not known-empty, so the already-registered connector tools are kept; when
@@ -696,10 +824,15 @@ export function execSelectionMayIncludeConnectorTools(): boolean {
  * spans. The preparation is idempotent while the selection stands, so this
  * only costs a request once the catalog owner's cooldown allows one.
  */
-async function syncConnectorToolRegistry(
+async function syncDynamicToolRegistry(
   sessionId: string | null | undefined,
   turnId: string | undefined
 ): Promise<void> {
+  // The editor's catalog is not served by the connector gateway: it belongs to
+  // whichever editor is attached to this process right now. Reconciling it in
+  // the same place keeps one call site owning every registration that comes
+  // and goes with a remote surface.
+  reconcileIdeTools(getAgentIdeClient() ?? undefined);
   if (!isUnifiedToolGatewayActive()) {
     reconcileConnectorTools([], sessionId);
     setConnectorConnectivityUnknown(sessionId, false);
@@ -726,16 +859,43 @@ async function syncConnectorToolRegistry(
 }
 
 /**
- * Whether a model is served by OpenAI. Best-effort and defensive: any failure
- * to resolve the model falls back to false so callers keep the default
- * (non-OpenAI) guidance.
+ * Prefer a custom model's capability family over its transport for guidance.
+ * Without a profile, retain the declared transport; resolution failures keep
+ * the default (non-OpenAI) guidance.
  */
 function isModelOpenAI(modelId: string): boolean {
   try {
+    const customModel = findCustomModel(
+      modelId,
+      getSettingsService().getCustomModels()
+    );
+    const capabilityId =
+      customModel && resolveCustomModelCapabilityId(customModel);
+    if (capabilityId && isRegisteredModelId(capabilityId)) {
+      return getModel(capabilityId).provider === ModelProvider.OPENAI;
+    }
     return getTuiModelConfig(modelId).modelProvider === ModelProvider.OPENAI;
   } catch {
     return false;
   }
+}
+
+/**
+ * What the AskUser description tells the model the user sees.
+ * Reads only session-stable inputs (the pin and the model), never the route,
+ * which can rotate within a turn and would change the tool catalog.
+ */
+function getAskUserQuestionsVisibility(
+  modelId: string
+): Parameters<typeof getAskUserQuestionsDescription>[0] {
+  if (getSessionService().getThinkingDisplay() !== ThinkingDisplay.Updates) {
+    return 'reasoningSummaries';
+  }
+  // BYOK endpoints are never asked for progress updates (see sendMessage).
+  const isCustom = getTuiModelConfig(modelId).isCustom === true;
+  return !isCustom && claudeModelSupportsThinkingDisplayUpdates(modelId)
+    ? 'progressUpdates'
+    : 'textOnly';
 }
 
 // Sessions whose installed-skill inventory has already been counted. The
@@ -782,8 +942,8 @@ export function _resetInstalledSkillReportingForTests(): void {
 }
 
 // Execute's riskLevel drives the impact-based confirmation
-// branch. That branch is bypassed entirely only when the user has opted out of
-// all confirmations, so the reduced Execute schema (no risk fields) is sent
+// branch. That branch is bypassed entirely only while the session skips
+// confirmations, so the reduced Execute schema (no risk fields) is sent
 // only then. High-autonomy and mission sessions still receive the fields: even
 // though the classification does not gate there, it keeps the model reasoning
 // about risk before autonomous execution.
@@ -792,10 +952,56 @@ export function _resetInstalledSkillReportingForTests(): void {
  * Whether the Execute input schema advertised to the model carries the risk
  * params. Single owner of the condition behind the minimal-schema swap in
  * `generateToolsFromRegistry`, so the swap and the missing-params denial in
- * `denyExecuteMissingRiskParams` cannot drift apart.
+ * `findExecuteRiskParamsProblem` cannot drift apart.
  */
 function advertisedExecuteSchemaIncludesRiskParams(): boolean {
-  return !getExecRuntimeConfig().getSkipAllConfirmations();
+  return !getSessionService().skipsConfirmations();
+}
+
+/**
+ * A /btw side chat request replaying its main session's tools advertises
+ * main's Execute schema, which follows main's confirmation setting, not this
+ * one: as a top-level tool, or in Script-only mode as Script's nested
+ * declaration. A request that rebuilt its tools (another model) advertised
+ * this one.
+ */
+function sentExecuteSchemaIncludesRiskParams(): boolean {
+  const sessionService = getSessionService();
+  const requestPinModelId = getTurnToolContext()?.requestPrefixPinModelId;
+  const pinModelId =
+    requestPinModelId === undefined
+      ? resolveActiveModel(sessionService)
+      : requestPinModelId;
+  const pinnedTools =
+    isSideChatSession() && pinModelId !== null
+      ? sessionService.getRequestPrefixPin(
+          pinModelId,
+          getEffectiveToolExecutionMode()
+        )?.tools.tools
+      : undefined;
+  const pinnedExecute = pinnedTools?.find(
+    (tool) => tool.name === TOOL_LLM_ID_EXECUTE
+  );
+  if (pinnedExecute) {
+    const properties = pinnedExecute.input_schema.properties;
+    return (
+      typeof properties === 'object' &&
+      properties !== null &&
+      EXECUTE_RISK_PARAM_KEYS.every((key) => key in properties)
+    );
+  }
+  const pinnedScriptDescription = pinnedTools?.find(
+    (tool) => tool.name === scriptCliTool.llmId
+  )?.description;
+  return (
+    (pinnedScriptDescription === undefined
+      ? undefined
+      : nestedToolInputDeclaresFields(
+          pinnedScriptDescription,
+          TOOL_LLM_ID_EXECUTE,
+          EXECUTE_RISK_PARAM_KEYS
+        )) ?? advertisedExecuteSchemaIncludesRiskParams()
+  );
 }
 
 /**
@@ -817,9 +1023,54 @@ interface ToolCatalogOptions {
 
 const TOOL_ID_LIST_SEPARATOR = '\u0000';
 
+function isQueuedAskUserOfferedForCatalog(
+  options: ToolCatalogOptions | undefined
+): boolean {
+  return isQueuedAskUserOffered(
+    options?.sessionId ?? getSessionService().getCurrentSessionId()
+  );
+}
+
+/**
+ * Every agent of the session's workstream runs on this machine, because its
+ * shared folder is a directory here, so SpawnAgent offers no target. A
+ * top-level session's agents also all run here while its machine list names
+ * no other machine.
+ */
+function isOneMachineWorkstreamForCatalog(
+  options: ToolCatalogOptions | undefined
+): boolean {
+  const sessionService = getSessionService();
+  const sessionId = options?.sessionId ?? sessionService.getCurrentSessionId();
+  const tags = sessionService.getCurrentSessionTags();
+  const identity = getMissionV2SessionTagMetadata(tags);
+  if (
+    identity?.kind === MissionV2SessionKind.TopLevel &&
+    !hasSelectableMissionMachines(identity.machines)
+  ) {
+    return true;
+  }
+  return (
+    !!sessionId &&
+    getSpaceSyncService().isOneMachineOrchestrator(sessionId, tags)
+  );
+}
+
+/** What the session's SpawnAgent asks of `taskId`, as its executor decides it. */
+function getSpawnAgentTaskIdModeForCatalog(
+  options: ToolCatalogOptions | undefined
+): SpawnAgentTaskIdMode {
+  const sessionService = getSessionService();
+  const sessionId = options?.sessionId ?? sessionService.getCurrentSessionId();
+  return sessionId
+    ? getSpawnAgentTaskIdMode(sessionId, sessionService.getCurrentSessionTags())
+    : SpawnAgentTaskIdMode.Off;
+}
+
 function captureToolCatalogInputs(
   options: ToolCatalogOptions | undefined,
-  validSkills: Skill[]
+  validSkills: Skill[],
+  hasCustomDroids: boolean
 ): ToolCatalogInputs {
   const sessionService = getSessionService();
   const execRuntimeConfig = getExecRuntimeConfig();
@@ -830,11 +1081,18 @@ function captureToolCatalogInputs(
     toolExecutionMode: getToolExecutionSurfacePolicy().mode,
     sessionId: options?.sessionId ?? undefined,
     activeModelId: sessionService.getActiveModel(),
+    useOpenAIDelegationGuidance: isModelOpenAI(
+      options?.activeModelId ?? sessionService.getActiveModel()
+    ),
     displayActiveModelId: sessionService.getDisplayActiveModel(),
     effectiveRouterModelId:
       sessionService.getEffectiveFactoryRouterModel()?.modelId,
     specMode: sessionService.isSpecMode(),
+    missionMode: sessionService.isMissionMode(),
+    fusionActive: isFusionActive(sessionService),
+    fusionHelper: isFusionHelperContext(sessionService),
     sessionTags: JSON.stringify(sessionService.getCurrentSessionTags() ?? []),
+    hasCustomDroids,
     enabledToolIds: sessionService
       .getEnabledToolIds()
       .join(TOOL_ID_LIST_SEPARATOR),
@@ -846,11 +1104,14 @@ function captureToolCatalogInputs(
       : undefined,
     structuredOutputFormat:
       execRuntimeConfig.getStructuredOutputFormat() ?? undefined,
-    chatSettingsCatalog: chatSettingsCatalogService.get(),
     principalKind: getCachedPrincipalKind(),
     unifiedToolGateway: isUnifiedToolGatewayActive(),
     includeCoAuthoredByDroid: settingsService.getIncludeCoAuthoredByDroid(),
     webSearchDisabled: settingsService.isWebSearchDisabled(),
+    imageGenerationModelIds: settingsService
+      .getImageGenerationModelIds()
+      .join(TOOL_ID_LIST_SEPARATOR),
+    svgAuthorModelId: resolveSvgAuthorModelId(),
     useParallelSearchApi: getFlag(FactoryFeatureFlags.UseParallelSearchApi),
     useYouKnowledgeSearch: getFlag(FactoryFeatureFlags.UseYouKnowledgeSearch),
     executeBackgroundCompletionWake: getFlag(
@@ -859,6 +1120,14 @@ function captureToolCatalogInputs(
     advertiseExecuteRiskParams: advertisedExecuteSchemaIncludesRiskParams(),
     searchToolsRolledIntoExecute: areSearchToolsRolledIntoExecute(),
     hasModelInvocableSkills: getModelInvocableSkills(validSkills).length > 0,
+    thinkingDisplay: sessionService.getThinkingDisplay(),
+    workstreamTasks: sessionService.getWorkstreamTasks(),
+    spawnAgentTaskIdMode: getSpawnAgentTaskIdModeForCatalog(options),
+    workstreamsAutoresearch: getFlag(
+      FactoryFeatureFlags.WorkstreamsAutoresearch
+    ),
+    queuedAskUserOffered: isQueuedAskUserOfferedForCatalog(options),
+    oneMachineWorkstream: isOneMachineWorkstreamForCatalog(options),
   };
 }
 
@@ -890,16 +1159,17 @@ function selectToolCatalog(
 ) {
   const activeModelId =
     options?.activeModelId ?? getSessionService().getActiveModel();
-  const tools = getRegisteredTuiTools();
+  const tools = getTUIToolRegistry().getAllTools();
 
-  let filteredTools = tools
-    .filter(modelToolPredicate(() => activeModelId))
-    .filter((tool) => isToolSelectedForExec(tool.id))
-    .filter(
-      (tool) =>
-        tool.id !== stageSettingsChangesTool.id ||
-        chatSettingsCatalogService.get().length > 0
+  let filteredTools = tools.filter(modelToolPredicate(() => activeModelId));
+  if (filteredTools.length > 0) {
+    // A live exec provider resolves the whole policy on every read; the
+    // selection is synchronous, so one read serves every tool in it.
+    const allowed = getExecRuntimeConfig().getAllowedToolIds();
+    filteredTools = filteredTools.filter((tool) =>
+      isToolSelectedForExec(tool.id, allowed)
     );
+  }
 
   // `validSkills` merges built-in skills (by decomposition session type) with
   // filesystem skills and excludes dynamically discovered ones: only the
@@ -920,8 +1190,12 @@ function selectToolCatalog(
   filteredTools = filterMcpToolsCoveredByConnectors(filteredTools);
 
   // Search tools are rolled into Execute. Sessions without Execute (e.g. the
-  // read-only explorer subagent) lose them too, matching the evaluated setup.
-  const searchToolsRolledIntoExecute = areSearchToolsRolledIntoExecute();
+  // read-only explorer subagent) lose them too, matching the evaluated setup,
+  // except a top-level session: reading is its job and it never gets Execute.
+  const searchToolsRolledIntoExecute =
+    areSearchToolsRolledIntoExecute() &&
+    getMissionV2SessionTagMetadata(getSessionService().getCurrentSessionTags())
+      ?.kind !== MissionV2SessionKind.TopLevel;
   if (searchToolsRolledIntoExecute) {
     filteredTools = filteredTools.filter(
       (t) => !SEARCH_TOOL_IDS_ROLLED_INTO_EXECUTE.has(t.id)
@@ -936,12 +1210,55 @@ function selectToolCatalog(
   };
 }
 
+// Script declarations cut parameter docs past 320 characters, so the whole
+// rule has to fit inside that cap.
+const FUSION_LEAD_TIME_LIMIT_DESCRIPTION =
+  'Minutes, enforced by the harness, which warns the subagent in the last quarter and asks for its report at the limit. Set a few minutes for a job that ends on its own output, or a bit above measured time for a required run that reports nothing until it ends.';
+
+const FUSION_TASK_PROMPT_DESCRIPTION =
+  'What to do and when to stop and report. A `worker` already has this conversation; other subagent types need a self-contained handoff with the goal, context, constraints and expected output.';
+
+// Fusion picks a worker's model by its own rule (getFusionHelperSelection),
+// so the generic tier description would misstate what a tier changes.
+const FUSION_TASK_COMPLEXITY_DESCRIPTION =
+  "Optional complexity tier. A built-in subagent runs on this session's worker model at every tier, unless settings route that tier to its own model. Ignored for custom subagents, which run on their configured model and reasoning effort, or on this session's when they inherit.";
+
+/**
+ * The Task input schema without `time_limit_minutes`, which only a Fusion
+ * session uses; every other property keeps its place.
+ */
+function withoutTaskTimeLimit(
+  inputSchema: FactoryTool['inputSchema']
+): FactoryTool['inputSchema'] {
+  // Registry stand-ins in tests can omit `properties` despite the type.
+  const current: Record<string, unknown> | undefined = inputSchema.properties;
+  if (!current || !('time_limit_minutes' in current)) return inputSchema;
+  const { time_limit_minutes: _timeLimit, ...properties } = current;
+  return { ...inputSchema, properties };
+}
+
+/** The schema with a `threadId` naming the thread a call belongs in. */
+function withThreadId(
+  inputSchema: FactoryTool['inputSchema'],
+  description: string
+): FactoryTool['inputSchema'] {
+  return {
+    ...inputSchema,
+    properties: {
+      ...inputSchema.properties,
+      threadId: { type: 'string', description },
+    },
+  };
+}
+
 function buildToolCatalog(
   options: ToolCatalogOptions | undefined,
   validSkills: Skill[],
+  hasCustomDroids: boolean,
   selection: ReturnType<typeof selectToolCatalog>,
+  inputs: ToolCatalogInputs,
   runtimeShell?: Awaited<ReturnType<typeof getRuntimeShell>>
-): LLMToolDescriptor[] {
+): CatalogToolDescriptor[] {
   const {
     filteredTools,
     modelInvocableSkills,
@@ -973,16 +1290,30 @@ function buildToolCatalog(
   }
 
   // OpenAI models get Codex-style conservative subagent triggering guidance,
-  // with a few restraint checks inspired by Claude Code. This is computed once
-  // per catalog build so a mid-session model switch is reflected on the next
-  // turn without re-registering the Task tool.
-  const useOpenAIDelegationGuidance = isModelOpenAI(activeModelId);
+  // with a few restraint checks inspired by Claude Code.
+  // Guidance follows the model's behavior identity, so a BYOK model mapped to
+  // a GPT model gets the GPT guidance whatever transport it uses.
+  const behaviorModelId = resolveEffectiveModelId(
+    activeModelId,
+    getSettingsService().getCustomModels()
+  );
+  const useOpenAIDelegationGuidance = inputs.useOpenAIDelegationGuidance;
+  const fusionActive = isFusionActive(getSessionService());
+  const fusionContext =
+    fusionActive || isFusionHelperContext(getSessionService());
 
-  const sessionTags = getSessionService().getCurrentSessionTags();
+  const sessionService = getSessionService();
+  const sessionTags = sessionService.getCurrentSessionTags();
   // Subagents keep UpgradeSessionModel (router-scoped), but root-focused
   // delegation guidance is dropped because Task children are leaves.
   const isSubagentSession = hasSubagentSessionTag(sessionTags);
   const airgapped = isHackbotAirgapSession();
+  const queuedAskUserOffered = isQueuedAskUserOfferedForCatalog(options);
+  // An orchestrator that reaches the human through MessageUser posts in
+  // threads, so its questions and file requests take threadId too.
+  const threadPosting = isMissionV2ToolMessagingOn(
+    getMissionV2SessionTagMetadata(sessionTags)
+  );
   const baseDescriptors = filteredTools.map((tool) => {
     // Build dynamic description for tools that need runtime values
     let { description } = tool;
@@ -993,13 +1324,26 @@ function buildToolCatalog(
       const enableBackgroundCompletionWake = getFlag(
         FactoryFeatureFlags.ExecuteBackgroundCompletionWake
       );
+      const pushIsMedium = getFlag(FactoryFeatureFlags.ExecutePushMediumRisk);
       description = getExecuteCliDescription({
         includeCoAuthoredByDroid,
         runtimeShell: runtimeShell?.kind,
         enableBackgroundCompletionWake,
+        pushIsMedium,
       });
       if (!advertisedExecuteSchemaIncludesRiskParams()) {
         inputSchema = executeCliMinimalInputJsonSchema;
+      } else if (pushIsMedium && inputSchema.properties?.riskLevel) {
+        inputSchema = {
+          ...inputSchema,
+          properties: {
+            ...inputSchema.properties,
+            riskLevel: {
+              ...inputSchema.properties.riskLevel,
+              description: getExecuteRiskLevelDescription({ pushIsMedium }),
+            },
+          },
+        };
       }
       if (enableBackgroundCompletionWake) {
         inputSchema = {
@@ -1027,25 +1371,67 @@ function buildToolCatalog(
         // The guidance routes between WebSearch and FetchUrl, so it is sent
         // only when both are in this catalog.
         includeToolSelectionGuidance:
-          usesWebSearchToolSelectionGuidance(activeModelId) &&
+          usesWebSearchToolSelectionGuidance(behaviorModelId) &&
           filteredTools.some((t) => t.id === fetchUrlTool.id),
       });
       inputSchema = webSearchInputSchema;
-    } else if (tool.id === taskCliTool.id) {
-      if (useOpenAIDelegationGuidance) {
-        description = description.replace(
-          DELEGATION_PROMPT_SECTION,
-          DELEGATION_PROMPT_SECTION_OPENAI
-        );
+    } else if (
+      tool.llmId === droidCommandLlmId(loopCommandNames.create) &&
+      filteredTools.some((t) => t.id === createAutomationCliTool.id)
+    ) {
+      // The sentence routes work to CreateAutomation: sent only beside it.
+      description = description.replace(
+        SESSION_LOOP_USE,
+        `${SESSION_LOOP_USE}. ${INDEPENDENT_WORK_USE}`
+      );
+    } else if (tool.id === generateImageTool.id) {
+      const offered = new Set(
+        getSettingsService()
+          .getImageGenerationModels()
+          .flatMap((row) => row.config.controls ?? [])
+      );
+      // SVG output also needs an allowed OpenAI author, so a catalog without
+      // one must not offer a type the executor would refuse.
+      if (offered.has('svg') && !resolveSvgAuthorModelId()) {
+        offered.delete('svg');
       }
-      // Decided per turn because the Task tool is registered before the
-      // session's tags are known. Missions v2 sessions and their subagents
-      // reach other machines through SpawnAgent instead.
-      if (isInMissionV2Session(sessionTags)) {
-        ({ description, inputSchema } = withoutTaskRemoteExecution({
-          description,
-          inputSchema,
-        }));
+      description = getGenerateImageDescription(offered);
+      inputSchema = getGenerateImageInputJsonSchema(offered);
+    } else if (tool.id === taskCliTool.id) {
+      description = composeTaskToolDescription({
+        sessionTags,
+        missionMode: sessionService.isMissionMode(),
+        hasCustomDroids,
+        useOpenAIDelegationGuidance,
+        fusion: fusionActive,
+      });
+      if (fusionActive) {
+        inputSchema = {
+          ...inputSchema,
+          properties: {
+            ...inputSchema.properties,
+            prompt: {
+              ...(inputSchema.properties?.prompt as object | undefined),
+              description: FUSION_TASK_PROMPT_DESCRIPTION,
+            },
+            ...(inputSchema.properties?.complexity
+              ? {
+                  complexity: {
+                    ...(inputSchema.properties.complexity as object),
+                    description: FUSION_TASK_COMPLEXITY_DESCRIPTION,
+                  },
+                }
+              : {}),
+            ...(inputSchema.properties?.time_limit_minutes
+              ? {
+                  time_limit_minutes: {
+                    ...(inputSchema.properties.time_limit_minutes as object),
+                    description: FUSION_LEAD_TIME_LIMIT_DESCRIPTION,
+                  },
+                }
+              : {}),
+          },
+        };
       }
     } else if (tool.id === todoWriteTool.id && searchToolsRolledIntoExecute) {
       description = description.replace(
@@ -1054,20 +1440,88 @@ function buildToolCatalog(
       );
     } else if (tool.id === upgradeSessionModelCliTool.id && isSubagentSession) {
       description = UPGRADE_SESSION_MODEL_SUBAGENT_DESCRIPTION;
+    } else if (tool.id === spawnAgentTool.id) {
+      const oneMachine = inputs.oneMachineWorkstream;
+      const taskId = inputs.spawnAgentTaskIdMode !== SpawnAgentTaskIdMode.Off;
+      const topLevel =
+        getMissionV2SessionKind(sessionTags) === MissionV2SessionKind.TopLevel;
+      if (topLevel) {
+        description = oneMachine
+          ? SPAWN_AGENT_TOP_LEVEL_DESCRIPTION
+          : SPAWN_AGENT_TOP_LEVEL_MACHINES_DESCRIPTION;
+      } else if (oneMachine) {
+        description = SPAWN_AGENT_ONE_MACHINE_DESCRIPTION;
+      }
+      if (inputs.spawnAgentTaskIdMode === SpawnAgentTaskIdMode.Required) {
+        description = `${description}\n\n${SPAWN_AGENT_TASK_REQUIRED_PARAGRAPH}`;
+      }
+      if (oneMachine || taskId) {
+        inputSchema = getSpawnAgentInputJsonSchema({
+          oneMachine,
+          taskId,
+          topLevel,
+        });
+      }
     } else if (
-      tool.id === listComputersCliTool.id &&
-      isInMissionV2Session(sessionTags)
+      (tool.id === renameAgentTool.id || tool.id === archiveAgentTool.id) &&
+      getMissionV2SessionKind(sessionTags) === MissionV2SessionKind.TopLevel
     ) {
-      description = LIST_COMPUTERS_MISSION_V2_DESCRIPTION;
+      description =
+        tool.id === renameAgentTool.id
+          ? RENAME_AGENT_TOP_LEVEL_DESCRIPTION
+          : ARCHIVE_AGENT_TOP_LEVEL_DESCRIPTION;
+    } else if (tool.id === sendMessageTool.id) {
+      const missionKind = getMissionV2SessionKind(sessionTags);
+      if (missionKind === MissionV2SessionKind.Agent) {
+        description = SEND_MESSAGE_AGENT_DESCRIPTION;
+      } else if (
+        inputs.workstreamTasks &&
+        missionKind === MissionV2SessionKind.Orchestrator
+      ) {
+        inputSchema = getSendMessageOrchestratorInputJsonSchema();
+      }
     } else if (
-      tool.id === spawnAgentTool.id &&
-      getFlag(FactoryFeatureFlags.Listeners)
+      tool.id === setPrAutofixTool.id &&
+      getMissionV2SessionKind(sessionTags) === MissionV2SessionKind.Agent
     ) {
-      inputSchema = getSpawnAgentListenersInputJsonSchema();
-    } else if (tool.id === stageSettingsChangesTool.id) {
-      inputSchema = buildStageSettingsChangesInputSchema(
-        chatSettingsCatalogService.get()
+      description = SET_PR_AUTOFIX_AGENT_DESCRIPTION;
+    } else if (
+      tool.id === createTaskTool.id &&
+      inputs.workstreamsAutoresearch
+    ) {
+      inputSchema = getCreateTaskExperimentInputJsonSchema();
+    } else if (
+      tool.id === updateTaskTool.id &&
+      inputs.workstreamsAutoresearch
+    ) {
+      description = UPDATE_TASK_EXPERIMENT_DESCRIPTION;
+      inputSchema = getUpdateTaskExperimentInputJsonSchema();
+    } else if (tool.id === askUserTool.id) {
+      // Sessions without a pin keep the tool's own description.
+      if (getSessionService().getThinkingDisplay() !== undefined) {
+        description = getAskUserQuestionsDescription(
+          getAskUserQuestionsVisibility(activeModelId)
+        );
+      }
+      if (queuedAskUserOffered) {
+        description = `${description}${ASK_USER_QUEUED_QUESTIONS_SECTION}`;
+      }
+      if (threadPosting) {
+        description = `${description}${ASK_USER_THREAD_POSTING_SECTION}`;
+        inputSchema = withThreadId(
+          inputSchema,
+          ASK_USER_THREAD_POSTING_THREAD_ID_DESCRIPTION
+        );
+      }
+    } else if (tool.id === requestAttentionTool.id && threadPosting) {
+      description = `${description}${REQUEST_ATTENTION_THREAD_POSTING_SECTION}`;
+      inputSchema = withThreadId(
+        inputSchema,
+        REQUEST_ATTENTION_THREAD_POSTING_THREAD_ID_DESCRIPTION
       );
+    }
+    if (tool.id === taskCliTool.id && !fusionContext) {
+      inputSchema = withoutTaskTimeLimit(inputSchema);
     }
 
     const name = getToolLlmName(tool);
@@ -1081,8 +1535,11 @@ function buildToolCatalog(
             : description,
         input_schema: override?.input_schema ?? inputSchema,
       },
+      selector: exactSelector(tool),
       ...(staysDeferred(tool, airgapped) ? { deferred: true } : {}),
+      ...(tool.mcpIdentity ? { mcpIdentity: { ...tool.mcpIdentity } } : {}),
       sideEffects: tool.sideEffects,
+      scriptPath: tool.scriptPath,
     };
   });
 
@@ -1101,14 +1558,17 @@ function buildToolCatalog(
  */
 export async function generateToolsFromRegistry(
   options?: ToolCatalogOptions
-): Promise<LLMToolDescriptor[]> {
+): Promise<CatalogToolDescriptor[]> {
   await ensureTuiToolCatalogReady();
 
   const turnContext = getTurnToolContext();
   const context = isTurnCatalogRequest(options) ? turnContext : undefined;
   const validSkills = await loadTurnSkills();
-  await syncConnectorToolRegistry(options?.sessionId, turnContext?.turnId);
-  let inputs = captureToolCatalogInputs(options, validSkills);
+  await syncDynamicToolRegistry(options?.sessionId, turnContext?.turnId);
+  const hasCustomDroids = await hasCustomDroidsForSession(
+    getSessionService().getCurrentSessionTags()
+  );
+  let inputs = captureToolCatalogInputs(options, validSkills, hasCustomDroids);
   if (
     context?.catalog &&
     sameToolCatalogInputs(context.catalog.inputs, inputs)
@@ -1121,8 +1581,8 @@ export async function generateToolsFromRegistry(
     runtimeShell = await getRuntimeShell();
     // Detection can yield while the registry or selection changes. Refresh
     // both before building, but the resolved process shell needs no retry.
-    await syncConnectorToolRegistry(options?.sessionId, turnContext?.turnId);
-    inputs = captureToolCatalogInputs(options, validSkills);
+    await syncDynamicToolRegistry(options?.sessionId, turnContext?.turnId);
+    inputs = captureToolCatalogInputs(options, validSkills, hasCustomDroids);
     if (
       context?.catalog &&
       sameToolCatalogInputs(context.catalog.inputs, inputs)
@@ -1134,7 +1594,9 @@ export async function generateToolsFromRegistry(
   const descriptors = buildToolCatalog(
     options,
     validSkills,
+    hasCustomDroids,
     selection,
+    inputs,
     runtimeShell
   );
   if (context) context.catalog = { inputs, descriptors };
@@ -1166,16 +1628,14 @@ export async function prepareSessionTurnContext(
  */
 export async function getAdvertisableSkills({
   sessionId,
-  compactionId,
 }: {
   sessionId: string;
-  compactionId?: string;
 }): Promise<Skill[]> {
   const catalog = await generateToolsFromRegistry({ sessionId });
   if (!catalog.some(({ spec }) => spec.name === skillTool.llmId)) {
     return [];
   }
-  return getAvailableSkillsForReminder(compactionId, sessionId);
+  return getAvailableSkillsForReminder();
 }
 
 /**
@@ -1212,34 +1672,41 @@ function dispatchToolPredicates(context: ToolExecutionContext | undefined): {
 }
 
 /**
+ * The registered tool `toolName` names. A Script call's binding names the
+ * tool ({@link exactSelector}) that name must still be: once a catalog change
+ * gives the name to another tool, the call names nothing.
+ */
+function getNamedTool(
+  toolName: string,
+  binding?: Pick<ScriptBinding, 'selector'>
+): FactoryTool | undefined {
+  const tool = getTUIToolRegistry().getToolByLlmId(toolName);
+  return tool && (!binding || exactSelector(tool) === binding.selector)
+    ? tool
+    : undefined;
+}
+
+/**
  * The registered tool dispatch would run for `toolName` with `context`, or
  * undefined when there is none, the model disables it, or the session's role
  * and tags exclude it: the same predicates that build the model's catalog,
- * applied to the registrations named by `toolName`. Resolved once per call
- * and handed to the preflight, so a dispatch costs one enablement evaluation
- * per candidate and the preflight never judges the input of a tool the
- * session cannot run.
- *
- * Two MCP servers whose names sanitize alike register distinct ids under one
- * llmId. The exec selection (`--only-tools`) admits tools by id, so the
- * candidate it admits is the one the catalog advertised and the one that
- * runs; when it admits none or there is no selection, the first registration
- * runs. The resolved tool travels to every check on the dispatch path
- * (sandbox, preflight, confirmation, risk classification), so none of them
- * resolves the name again. An unselected sole candidate still resolves so
- * dispatch can word the exec refusal.
+ * applied to the one registration {@link getNamedTool} finds.
+ * Resolved once per call and handed to the preflight, so the preflight never
+ * judges the input of a tool the session cannot run. The resolved tool
+ * travels to every check on the dispatch path (sandbox, preflight,
+ * confirmation, risk classification), so none of them resolves the call
+ * again. A tool the exec selection leaves out still resolves, so dispatch
+ * can word the exec refusal.
  */
 export function getDispatchableTool(
   toolName: string,
-  context: ToolExecutionContext | undefined
+  context: ToolExecutionContext | undefined,
+  binding?: Pick<ScriptBinding, 'selector'>
 ): FactoryTool | undefined {
+  const tool = getNamedTool(toolName, binding);
+  if (!tool) return undefined;
   const { enabled, admitted } = dispatchToolPredicates(context);
-  const candidates = getTUIToolRegistry()
-    .getToolsByLlmId(toolName)
-    .filter((tool) => enabled(tool) && admitted(tool));
-  return (
-    candidates.find((tool) => isToolSelectedForExec(tool.id)) ?? candidates[0]
-  );
+  return enabled(tool) && admitted(tool) ? tool : undefined;
 }
 
 /** The tools this model and session can run, for wording a refusal. */
@@ -1247,7 +1714,46 @@ function enabledToolCatalog(
   context: ToolExecutionContext | undefined
 ): FactoryTool[] {
   const { enabled, admitted } = dispatchToolPredicates(context);
-  return getRegisteredTuiTools().filter(enabled).filter(admitted);
+  return getTUIToolRegistry().getAllTools().filter(enabled).filter(admitted);
+}
+
+/**
+ * Script callers carry the decision captured at launch; direct calls read the
+ * turn's, so a tag cleared mid-turn does not end the side chat's policy.
+ */
+export function isSideChatCall(
+  context: ToolExecutionContext | undefined
+): boolean {
+  const sessionExecutionContext =
+    context?.baseDependencies?.sessionExecutionContext;
+  return sessionExecutionContext
+    ? sessionExecutionContext.isSideChat
+    : isSideChatSession();
+}
+
+/** Whether side-chat admission refuses `toolName` whatever its input. */
+export function isToolNameRefusedInSideChat(
+  toolName: string,
+  context: ToolExecutionContext | undefined
+): boolean {
+  return isSideChatCall(context) && !isToolAllowedInSideChat(toolName);
+}
+
+/**
+ * Whether the model can call `toolName` this turn: admission would take it,
+ * and the turn's catalog reaches it, directly or through Script.
+ */
+export async function canModelCallTool(
+  toolName: string,
+  sessionId: string | null
+): Promise<boolean> {
+  if (isToolNameRefusedInSideChat(toolName, undefined)) return false;
+  const catalog = await generateToolsFromRegistry({ sessionId });
+  return isToolCallableInCatalog({
+    toolName,
+    catalogToolNames: new Set(catalog.map(({ spec }) => spec.name)),
+    policy: getToolExecutionSurfacePolicy(),
+  });
 }
 
 /**
@@ -1258,35 +1764,46 @@ function enabledToolCatalog(
  * run under a decision made about another. A call that resolves to nothing,
  * or to a tool this session or exec selection cannot run, is refused here
  * with a thrown `MetaError` wording why, before any hook or validation sees
- * it; the enabled catalog is built only to word that refusal.
+ * it; the enabled catalog is built only to word that refusal. A Script call
+ * passes its binding, which refuses the call once its name belongs to
+ * another tool.
  */
 export async function admitToolCall(
   toolName: string,
-  context: ToolExecutionContext | undefined
+  context: ToolExecutionContext | undefined,
+  binding?: Pick<ScriptBinding, 'selector'>
 ): Promise<AdmittedTool> {
   await ensureTuiToolCatalogReady();
-  const tool = getDispatchableTool(toolName, context);
+  // Side chats replay main's prefix, not a dispatchable MCP catalog. Apply
+  // their tool boundary before resolving or preparing an external invocation.
+  if (isToolNameRefusedInSideChat(toolName, context)) {
+    throw new MetaError(
+      buildSideChatDenialMessage({ name: toolName, input: {} }),
+      { toolName }
+    );
+  }
+  const tool = getDispatchableTool(toolName, context, binding);
+  const connector = tool && getRegisteredConnectorToolOf(tool);
   const allowedExecTools = getExecRuntimeConfig().getAllowedToolIds();
   const enabledCatalog = (): FactoryTool[] => enabledToolCatalog(context);
 
   if (!tool) {
-    const retiredCronToolMessage = getRetiredCronToolMessage(toolName);
-    if (retiredCronToolMessage) {
-      throw new MetaError(retiredCronToolMessage, { toolName });
-    }
-
     // ConnectorSearch is retired, but an older transcript (or stale habit)
     // may still call it. Redirect to the new flow instead of a bare
     // "unknown tool" error.
     if (toolName === TOOL_LLM_ID_CONNECTOR_SEARCH) {
-      throw new MetaError(getRetiredConnectorSearchMessage(), { toolName });
+      throw new MetaError(
+        buildRetiredConnectorSearchMessage(getToolExecutionSurfacePolicy()),
+        { toolName }
+      );
     }
 
-    // Wording only: a registered name the session cannot run gets guidance,
+    // Wording only: a registered tool the session cannot run gets guidance,
     // an unknown one gets suggestions.
     const registry = getTUIToolRegistry();
-    const registeredTool =
-      registry.getToolByLlmId(toolName) ?? registry.getTool(toolName);
+    const registeredTool = binding
+      ? getNamedTool(toolName, binding)
+      : (registry.getToolByLlmId(toolName) ?? registry.getTool(toolName));
     const isUnavailableFileTool =
       LEGACY_FILE_TOOL_NAMES.has(toolName) ||
       (registeredTool ? FILE_EDIT_TOOL_IDS.has(registeredTool.id) : false);
@@ -1300,6 +1817,14 @@ export async function admitToolCall(
         })
       );
     }
+    // A Script binds its tools for the whole run; a new run binds the tools
+    // registered now.
+    if (binding) {
+      throw new MetaError(
+        `The name ${toolName} no longer resolves to the tool this Script bound; start a new Script`,
+        { toolName }
+      );
+    }
 
     // Prefer the session's request-build catalog snapshot for suggestions; a
     // bare rebuild here would re-emit skill metrics and re-run the connector
@@ -1308,12 +1833,16 @@ export async function admitToolCall(
     const connectorSessionId = resolveConnectorSessionId(context?.sessionId);
     const toolSuggestionRegistry =
       getDeferredToolsForSearch(connectorSessionId);
+    const suggestionCatalog =
+      toolSuggestionRegistry.length > 0
+        ? toolSuggestionRegistry
+        : await generateToolsFromRegistry({ sessionId: connectorSessionId });
+    const spelling = catalogSpellingFor(getToolExecutionSurfacePolicy());
     throw new MetaError(
       formatToolNotFoundMessage(
         [toolName],
-        toolSuggestionRegistry.length > 0
-          ? toolSuggestionRegistry
-          : await generateToolsFromRegistry({ sessionId: connectorSessionId })
+        spelling.entries(suggestionCatalog),
+        spelling
       )
     );
   }
@@ -1342,7 +1871,75 @@ export async function admitToolCall(
   if (!executor) {
     throw new MetaError(`Tool not registered: ${toolName}`, { toolName });
   }
-  return { tool, executor };
+  if (tool.mcpIdentity) {
+    // Provider ids are allocated across every server, so a catalog refresh
+    // can hand this name to another server's tool. The advertised identity is
+    // the tool the model meant, whatever protocol its connection speaks.
+    const advertised = context?.advertisedMcpTools;
+    const expectedIdentity = advertised?.get(toolName)?.mcpIdentity;
+    if (
+      advertised &&
+      (expectedIdentity?.serverName !== tool.mcpIdentity.serverName ||
+        expectedIdentity?.toolName !== tool.mcpIdentity.toolName)
+    ) {
+      throw new MetaError(
+        `MCP tool ${toolName} changed since its definition was advertised. Retry using the current tool catalog.`,
+        { toolName }
+      );
+    }
+    const prepared = await getMcpService().prepareToolForInvocation(
+      tool,
+      context?.abortSignal
+    );
+    if (prepared) return prepared;
+  }
+  return connector ? { tool, executor, connector } : { tool, executor };
+}
+
+/**
+ * {@link admitToolCall} for a model's tool use, with its input repaired
+ * against the admitted registration ({@link repairToolInput}). That input is
+ * what every later check and the executor read, and the live card shows it,
+ * as for a hook rewrite; the model's history keeps the arguments it sent.
+ */
+export async function admitToolUse(
+  toolUse: { id: string; name: string; input: Record<string, unknown> },
+  context: ToolExecutionContext | undefined
+): Promise<AdmittedTool & { input: Record<string, unknown> }> {
+  const admitted = await admitToolCall(toolUse.name, context);
+  const input = repairToolInput(toolUse.input, admitted.tool);
+  if (input === toolUse.input) return { ...admitted, input };
+  logInfo('[Tool] Tool input repaired before validation', {
+    toolCallId: toolUse.id,
+    toolName: toolUse.name,
+  });
+  const sessionId =
+    context?.sessionId || getSessionService().getCurrentSessionId();
+  if (sessionId) {
+    agentEventBus.emit(AgentEvent.ToolCallProgress, {
+      id: toolUse.id,
+      partialInput: input,
+      replaceInput: true,
+      sessionId,
+    });
+  }
+  return { ...admitted, input };
+}
+
+/**
+ * `toolUses` with each input repaired as {@link admitToolUse} will, against
+ * the registration dispatch resolves for it now, for a pass that judges a
+ * batch before admitting it.
+ */
+export function withRepairedInputs<
+  T extends { name: string; input: Record<string, unknown> },
+>(toolUses: readonly T[], context: ToolExecutionContext | undefined): T[] {
+  return toolUses.map((toolUse) => {
+    const tool = getDispatchableTool(toolUse.name, context);
+    return tool
+      ? { ...toolUse, input: repairToolInput(toolUse.input, tool) }
+      : toolUse;
+  });
 }
 
 /**
@@ -1362,30 +1959,11 @@ export function denyInvalidToolInput(
 }
 
 /**
- * {@link denyInvalidToolInput} for the preflight, which acts on the denial
- * once per call and so owns its breadcrumb and counter. `tool` is the one
- * dispatch resolved for the call ({@link getDispatchableTool}).
- */
-function denyInvalidPreflightInput(
-  toolName: string,
-  toolInput: Record<string, unknown>,
-  inputSource: ToolInputSource,
-  tool: FactoryTool
-): PreToolUsePreflightDenial | undefined {
-  const problem = findToolInputProblem(toolName, toolInput, tool);
-  if (!problem) {
-    return undefined;
-  }
-  reportToolInputProblem(toolName, inputSource, problem);
-  return toolInputProblemDenial(problem, inputSource);
-}
-
-/**
  * The blocklist decision as a typed denial, or `undefined` when the input
  * passes. The `policy` source travels with the denial so the caller
  * stamping `tool.decision_source` cannot mistake it for a hook decision.
  */
-function denyToolInputBlocklistHit(
+function blockedCommandDenial(
   toolName: string,
   toolInput: Record<string, unknown>
 ): PreToolUsePreflightDenial | undefined {
@@ -1393,77 +1971,147 @@ function denyToolInputBlocklistHit(
     return undefined;
   }
 
-  const blockedPattern = sessionConfigService.getBlockedCommandPattern(
+  const blockedMessage = sessionConfigService.getBlockedCommandMessage(
     toolInput.command
   );
-  if (!blockedPattern) {
+  if (!blockedMessage) {
     return undefined;
   }
-
-  // Single intentional breadcrumb + dedicated counter so blocklist hits are
-  // distinguishable in audit telemetry from hook-denies and other tool
-  // errors. No command/pattern content is recorded (CMEK policy).
-  logInfo('[Tool] Execute command blocked by blocklist', {
-    toolName,
-  });
-  CustomerMetrics.addToCounter(MetricName.COMMAND_BLOCKED, 1, {
-    [AttributeName.TOOL_NAME]: toolName,
-  });
   return {
     kind: 'deny',
-    reason: getI18n().t('common:toolExecution.blockedCommand', {
-      pattern: blockedPattern,
-    }),
+    reason: blockedMessage,
     source: ToolDecisionSource.Policy,
   };
 }
 
 /**
- * The missing-risk-params decision as a typed denial, or `undefined` when
- * the input passes. Providers do not enforce a tool schema's `required`
- * list without strict tool use, and the runtime schema backfills an
- * omission with a HIGH-risk default, so without this check a model that
- * drops the params gets no corrective signal and every such call degrades
- * into a HIGH-risk confirmation prompt.
+ * The risk params an Execute call omits while the advertised schema asks
+ * for them, or `undefined` when the input passes. Providers do not enforce
+ * a tool schema's `required` list without strict tool use, and the runtime
+ * schema backfills an omission with a HIGH-risk default, so without this
+ * check a model that drops the params gets no corrective signal and every
+ * such call degrades into a HIGH-risk confirmation prompt.
  *
  * Presence-only by design: a provided-but-invalid value keeps today's
  * parse-to-HIGH fallback, and full schema validation would also reject on
  * unrelated fields, a behavior change beyond this contract.
+ *
+ * `counts` keeps only the omissions a caller can vouch for, each as a
+ * `missing_risk_params` issue at its param.
  */
-export function denyExecuteMissingRiskParams(
+export function findExecuteRiskParamsProblem(
   toolName: string,
-  toolInput: Record<string, unknown>
-): PreToolUsePreflightDenial | undefined {
+  toolInput: Record<string, unknown>,
+  counts: (issue: ToolInputIssue) => boolean = () => true
+): ToolInputProblem | undefined {
   if (
     toolName !== TOOL_LLM_ID_EXECUTE ||
-    !advertisedExecuteSchemaIncludesRiskParams()
+    !sentExecuteSchemaIncludesRiskParams()
   ) {
     return undefined;
   }
 
   const missingParams = EXECUTE_RISK_PARAM_KEYS.filter(
-    (param) => toolInput[param] === undefined
+    (param) =>
+      toolInput[param] === undefined &&
+      counts({ code: ToolInputIssueCode.MissingRiskParams, path: [param] })
   );
   if (missingParams.length === 0) {
     return undefined;
   }
 
-  // Breadcrumb without command content (CMEK policy), like the blocklist
-  // counterpart above.
-  logInfo('[Tool] Execute call missing required risk params', {
-    toolName,
-  });
   const missingList = missingParams.map((param) => `"${param}"`).join(', ');
   const riskLevelList = Object.values(RiskLevel)
     .map((level) => `"${level}"`)
     .join(', ');
   return {
-    kind: 'deny',
-    reason:
+    problem:
       `${EXECUTE_MISSING_RISK_PARAMS_REJECTION_PREFIX}${missingParams.length > 1 ? 's' : ''} ${missingList}. ` +
       `Re-send the same command and include riskLevel (one of ${riskLevelList}).`,
-    source: ToolDecisionSource.Policy,
+    fields: missingParams,
+    issueKinds: [ToolInputIssueCode.MissingRiskParams],
   };
+}
+
+/**
+ * The denial dispatch's input policy gives a call whose input came from
+ * `source`, in its fixed order: input shape (the tool's schema), then the
+ * blocklist, then the missing risk params, which `riskParams` false skips.
+ * Pure, so the Script preflight asks it exactly what dispatch would deny;
+ * the caller reports what it acts on
+ * ({@link reportPolicyInputDenial}). `counts` keeps only the input issues a
+ * caller can vouch for.
+ */
+export function findPolicyInputDenial(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  tool: FactoryTool,
+  {
+    source = ToolInputSource.Model,
+    counts = () => true,
+    riskParams = true,
+  }: {
+    source?: ToolInputSource;
+    counts?: (issue: ToolInputIssue) => boolean;
+    riskParams?: boolean;
+  } = {}
+): PolicyInputDenial | undefined {
+  const invalid = findToolInputProblem(toolName, toolInput, tool, counts);
+  if (invalid) {
+    return {
+      check: PolicyInputCheck.Shape,
+      problem: invalid,
+      denial: toolInputProblemDenial(invalid, source),
+    };
+  }
+  const blocked = blockedCommandDenial(toolName, toolInput);
+  if (blocked) return { check: PolicyInputCheck.Blocklist, denial: blocked };
+  const missing = riskParams
+    ? findExecuteRiskParamsProblem(toolName, toolInput, counts)
+    : undefined;
+  return (
+    missing && {
+      check: PolicyInputCheck.RiskParams,
+      problem: missing,
+      denial: {
+        kind: 'deny',
+        reason: missing.problem,
+        source: ToolDecisionSource.Policy,
+      },
+    }
+  );
+}
+
+/**
+ * Breadcrumb and counter for a policy input denial dispatch acts on, once
+ * per denied call. None records command content (CMEK policy).
+ */
+function reportPolicyInputDenial(
+  toolName: string,
+  denied: PolicyInputDenial,
+  source: ToolInputSource,
+  surface: ToolExecutionSurface
+): void {
+  switch (denied.check) {
+    case PolicyInputCheck.Shape:
+      reportToolInputProblem(toolName, source, surface, denied.problem);
+      return;
+    case PolicyInputCheck.Blocklist:
+      // A dedicated counter keeps blocklist hits distinguishable in audit
+      // telemetry from hook denials and other tool errors.
+      logInfo('[Tool] Execute command blocked by blocklist', { toolName });
+      CustomerMetrics.addToCounter(MetricName.COMMAND_BLOCKED, 1, {
+        [AttributeName.TOOL_NAME]: toolName,
+      });
+      return;
+    case PolicyInputCheck.RiskParams:
+      logInfo('[Tool] Execute call missing required risk params', {
+        toolName,
+      });
+      return;
+    default:
+      assertNever(denied);
+  }
 }
 
 /** The session a call's hooks and shadow risk observation report. */
@@ -1524,7 +2172,7 @@ function observeRiskGatedCall(
       toolCallId: context?.toolCallId,
       autonomyLevel:
         confirmationAutonomyLevel ??
-        resolveConfirmationAutonomyLevel(sessionExecutionContext),
+        resolveConfirmationSessionPolicy(sessionExecutionContext).autonomyLevel,
       isCallCancelled: context?.isCallCancelled,
     });
   };
@@ -1540,13 +2188,12 @@ export async function runPreToolUsePreflight(
   toolName: string,
   toolInput: Record<string, unknown>,
   tool: FactoryTool,
+  surface: ToolExecutionSurface,
   context?: ToolExecutionContext
 ): Promise<PreToolUsePreflightResult> {
   let effectiveInput = toolInput;
-  let hookWarningMessage: string | undefined;
-  // The hook result whose `updatedInput` was applied, if any.
-  let modifyingHookResult: HookExecutionResult | undefined;
   let kind: 'proceed' | 'allow-bypass' = 'proceed';
+  let sandboxScopedReadPaths: string[] = [];
 
   try {
     const { sessionExecutionContext, sessionId, transcriptPath, cwd } =
@@ -1554,178 +2201,60 @@ export async function runPreToolUsePreflight(
     const currentMode =
       sessionExecutionContext?.autonomyMode ??
       getSessionService().getCurrentAutonomyMode();
-    const hookResults = await executeHooksWithDisplay(
+    const outcome = await executeHooksWithDisplay(
       HookEventName.PreToolUse,
       {
         session_id: sessionId ?? 'unknown',
         transcript_path: transcriptPath,
         cwd,
-        permission_mode: getPermissionModeString(currentMode),
+        permission_mode: convertAutonomyModeToPermissionMode(currentMode),
         hook_event_name: HookEventName.PreToolUse,
         tool_name: toolName,
         tool_input: effectiveInput,
       },
-      toolName,
-      context
+      context,
+      tool.mcpIdentity
     );
 
-    // Process hook results in priority order
-
-    // 1. Check `continue` field first (highest priority - stops execution immediately)
-    const stopResult = hookResults.find((r) => r.continue === false);
-    if (stopResult) {
-      const reason =
-        stopResult.stopReason || 'Hook requested to stop execution';
-      throw new HookStopError(reason);
+    if (outcome.kind === 'stop') {
+      throw new HookStopError(outcome.reason, outcome.noticeAppended);
+    }
+    if (outcome.kind === 'block') {
+      return { kind: 'deny', reason: outcome.reason };
+    }
+    if (outcome.kind === 'allow') {
+      kind = 'allow-bypass';
     }
 
-    // 2. Exit code 3: Abort agent entirely (highest priority for exit codes)
-    const abortResult = hookResults.find((r) => r.exitCode === 3);
-    logInfo('[Tool] Checking for exit code 3', {
-      toolName,
-      found: !!abortResult,
-      exitCodes: hookResults.map((r) => r.exitCode),
-    });
-    if (abortResult) {
-      const errorMsg = abortResult.stderr || 'Agent aborted by PreToolUse hook';
-      logInfo('[Tool] Hook returned exit code 3, throwing AgentAbortError', {
-        errorMessage: errorMsg,
-        toolName,
-        stderr: abortResult.stderr,
-      });
-      throw new AgentAbortError(errorMsg);
-    }
-
-    // 3. Check permissionDecision
-    const permissionResult = hookResults.find(
-      (r) => r.hookSpecificOutput?.permissionDecision
-    );
-    if (permissionResult?.hookSpecificOutput) {
-      const { hookSpecificOutput } = permissionResult;
-      // eslint-disable-next-line default-case -- Exhaustive switch for type safety
-      switch (hookSpecificOutput.permissionDecision) {
-        case 'allow': {
-          kind = 'allow-bypass';
-          // Auto-approve - bypass permission system
-          // Apply updatedInput if provided
-          if (hookSpecificOutput.updatedInput) {
-            effectiveInput = {
-              ...effectiveInput,
-              ...hookSpecificOutput.updatedInput,
-            };
-            modifyingHookResult = permissionResult;
-            logInfo('[Tool] Tool input modified by hook (permission decision)');
-          }
-          // Log reason to user but don't show to droid
-          if (hookSpecificOutput.permissionDecisionReason) {
-            logInfo('[Tool] Tool auto-approved by hook', {
-              reason: hookSpecificOutput.permissionDecisionReason,
-            });
-          }
-          // Continue with tool execution (no throw)
-          break;
-        }
-        case 'deny': {
-          // Block tool execution, show reason to droid
-          const denyReason =
-            hookSpecificOutput.permissionDecisionReason ||
-            'Tool execution denied by hook';
-          return { kind: 'deny', reason: denyReason };
-        }
-        case 'ask':
-          // Prompt user for confirmation
-          // For now, log and let normal permission flow handle it
-          logInfo('[Tool] Hook requested user confirmation', {
-            reason: hookSpecificOutput.permissionDecisionReason,
-          });
-          break;
-        // No default case - exhaustive check ensures all cases are handled
-        // TypeScript will error if a new permissionDecision value is added
-      }
-    }
-
-    // 5. Exit code 2: Block tool execution
-    const blockingResult = hookResults.find((r) => r.exitCode === 2);
-    logInfo('[Tool] Checking for exit code 2', {
-      toolName,
-      found: !!blockingResult,
-      exitCodes: hookResults.map((r) => r.exitCode),
-    });
-    if (blockingResult) {
-      const errorMsg =
-        blockingResult.stderr || 'Tool execution blocked by hook';
-      logInfo(
-        '[Tool] Hook returned exit code 2, throwing ToolExecutionControlError',
-        {
-          errorMessage: errorMsg,
-          toolName,
-          stderr: blockingResult.stderr,
-        }
-      );
-      return { kind: 'deny', reason: errorMsg };
-    }
-
-    // 6. Apply updatedInput if provided and not already applied
-    const updateInputResult = hookResults.find(
-      (r) => r.hookSpecificOutput?.updatedInput
-    );
-    if (
-      updateInputResult?.hookSpecificOutput?.updatedInput &&
-      !permissionResult?.hookSpecificOutput?.updatedInput
-    ) {
-      effectiveInput = {
-        ...effectiveInput,
-        ...updateInputResult.hookSpecificOutput.updatedInput,
-      };
-      modifyingHookResult = updateInputResult;
-      logInfo('[Tool] Tool input modified by hook (updated input result)');
-    }
-
-    // 7. Display systemMessage if provided
-    const systemMsgResult = hookResults.find((r) => r.systemMessage);
-    if (systemMsgResult) {
-      logInfo('[Tool] Hook system message', {
-        message: systemMsgResult.systemMessage,
-      });
-    }
-
-    // 8. Exit code 1: Non-blocking error, show to user but continue
-    const errorResult = hookResults.find((r) => r.exitCode === 1);
-    if (errorResult && errorResult.stderr) {
-      logInfo('[Tool] PreToolUse hook warning', {
-        stderr: errorResult.stderr,
-      });
-      // Store the warning to prepend to tool result
-      hookWarningMessage = errorResult.stderr;
-    }
-
-    if (modifyingHookResult) {
-      if (!modifyingHookResult.preserveRiskLevel) {
-        const sanitizedInput = discardStaleRiskLabelForModifiedExecute(
+    if (outcome.updatedInput) {
+      effectiveInput = { ...effectiveInput, ...outcome.updatedInput.input };
+      logInfo('[Tool] Tool input modified by hook');
+      if (!outcome.updatedInput.preserveRiskLevel) {
+        effectiveInput = discardStaleRiskLabelForModifiedExecute(
           toolName,
           toolInput,
           effectiveInput
         );
-        if (sanitizedInput !== effectiveInput) {
-          effectiveInput = sanitizedInput;
-        }
       }
-      // Reject a malformed rewrite before the sandbox can prompt for it.
-      const invalidRewriteDenial = denyInvalidPreflightInput(
+      // Reject a malformed or blocked rewrite before the sandbox can prompt
+      // for it, as a typed denial rather than a throw. The risk params are a
+      // model-authoring contract, which a rewrite is not held to.
+      const rewriteDenial = findPolicyInputDenial(
         toolName,
         effectiveInput,
-        ToolInputSource.Hook,
-        tool
+        tool,
+        { source: ToolInputSource.Hook, riskParams: false }
       );
-      if (invalidRewriteDenial) return invalidRewriteDenial;
-      // A blocklist hit on a hook-rewritten command is still a command-policy
-      // decision, so it is reported as a typed denial rather than a throw.
-      const blocklistDenial = denyToolInputBlocklistHit(
-        toolName,
-        effectiveInput
-      );
-      if (blocklistDenial) return blocklistDenial;
-      await enforceSandboxForHookModifiedInput(
+      if (rewriteDenial) {
+        reportPolicyInputDenial(
+          toolName,
+          rewriteDenial,
+          ToolInputSource.Hook,
+          surface
+        );
+        return rewriteDenial.denial;
+      }
+      sandboxScopedReadPaths = await enforceSandboxForHookModifiedInput(
         toolName,
         effectiveInput,
         tool,
@@ -1733,15 +2262,14 @@ export async function runPreToolUsePreflight(
       );
     }
   } catch (error) {
-    // Re-throw tool execution control errors by checking error.name property
-    // Using error.name is more reliable than instanceof for bundled code
+    // Re-throw tool execution control errors. ToolExecutionControlError is
+    // matched by name: MetaError's constructor resets its prototype and it
+    // does not restore it.
     if (error instanceof Error) {
       const errorName = error.name;
       if (
         errorName === 'ToolExecutionControlError' ||
-        errorName === 'HookExecutionError' ||
-        errorName === 'HookStopError' ||
-        errorName === 'AgentAbortError' ||
+        error instanceof HookStopError ||
         errorName === 'ToolAbortError'
       ) {
         throw error;
@@ -1754,7 +2282,95 @@ export async function runPreToolUsePreflight(
     );
   }
 
-  return { kind, effectiveInput, hookWarningMessage };
+  return {
+    kind,
+    effectiveInput,
+    ...(sandboxScopedReadPaths.length > 0 ? { sandboxScopedReadPaths } : {}),
+  };
+}
+
+/** Format a PostToolUse block or unobserved stop reason with the standard prefix. */
+export function formatPostToolUseFeedback(reason: string): string {
+  return `${getI18n().t('common:hooks.postToolUseFeedbackPrefix')} ${reason}`;
+}
+
+/**
+ * Run PostToolUse hooks for a completed tool call (direct or nested inside a
+ * Script) and return the verdict as data: model-facing reminders (contexts and
+ * any block reason) plus an optional `HookStopError` when a hook requested
+ * `continue: false`. When `toolResponse` is a function, it is evaluated only
+ * if at least one PostToolUse hook matches.
+ */
+export async function runPostToolUseHooks(params: {
+  toolName: string;
+  toolInput: Record<string, unknown>;
+  toolResponse: ToolResultContent | (() => Promise<ToolResultContent>);
+  tool: FactoryTool;
+  context?: ToolExecutionContext;
+}): Promise<PostToolUseHookResult> {
+  try {
+    const { sessionExecutionContext, sessionId, transcriptPath, cwd } =
+      resolveToolCallSession(params.context);
+    const currentMode =
+      sessionExecutionContext?.autonomyMode ??
+      getSessionService().getCurrentAutonomyMode();
+    const resolvedSessionId = sessionId ?? 'unknown';
+    const baseInput: HookInput = {
+      session_id: resolvedSessionId,
+      transcript_path: transcriptPath,
+      cwd,
+      permission_mode: convertAutonomyModeToPermissionMode(currentMode),
+      hook_event_name: HookEventName.PostToolUse,
+      tool_name: params.toolName,
+      tool_input: params.toolInput,
+    };
+    const { toolResponse } = params;
+    const hookContext = {
+      ...params.context,
+      sessionId: resolvedSessionId,
+    };
+    const outcome =
+      typeof toolResponse === 'function'
+        ? await executeHooksWithDisplay(
+            HookEventName.PostToolUse,
+            baseInput,
+            hookContext,
+            params.tool.mcpIdentity,
+            undefined,
+            async () => ({
+              ...baseInput,
+              tool_response: await toolResponse(),
+            })
+          )
+        : await executeHooksWithDisplay(
+            HookEventName.PostToolUse,
+            { ...baseInput, tool_response: toolResponse },
+            hookContext,
+            params.tool.mcpIdentity
+          );
+
+    const llmReminders = [...outcome.contexts];
+    if (outcome.kind === 'block') {
+      llmReminders.push(formatPostToolUseFeedback(outcome.reason));
+    }
+    return {
+      llmReminders,
+      ...(outcome.kind === 'stop'
+        ? {
+            hookStop: new HookStopError(outcome.reason, outcome.noticeAppended),
+          }
+        : {}),
+    };
+  } catch (hookError) {
+    if (
+      hookError instanceof Error &&
+      hookError.name === 'ToolExecutionControlError'
+    ) {
+      throw hookError;
+    }
+    logException(hookError, '[Tool] PostToolUse hook execution failed');
+    return { llmReminders: [] };
+  }
 }
 
 interface SingleToolPolicyPreflightParams {
@@ -1762,47 +2378,13 @@ interface SingleToolPolicyPreflightParams {
   toolInput: Record<string, unknown>;
   /** The tool dispatch resolved for the call; see {@link getDispatchableTool}. */
   tool: FactoryTool;
+  surface: ToolExecutionSurface;
   context?: ToolExecutionContext;
 }
 
 interface SpecModePolicyScope {
   isSpecMode: boolean;
   workingDirectory: string;
-}
-
-/**
- * The per-file operations a file-writing tool call performs, or undefined
- * when the call is not a file write this policy understands.
- */
-function getFileWriteEntries(
-  toolName: string,
-  toolInput: Record<string, unknown>
-): PatchFileEntry[] | undefined {
-  if (toolName === 'Create' || toolName === 'Edit') {
-    return typeof toolInput.file_path === 'string'
-      ? [
-          {
-            filePath: toolInput.file_path,
-            operation:
-              toolName === 'Create'
-                ? FileOperation.Create
-                : FileOperation.Update,
-          },
-        ]
-      : undefined;
-  }
-  if (toolName !== 'ApplyPatch' || typeof toolInput.input !== 'string') {
-    return undefined;
-  }
-  try {
-    // Authorize the same normalized patch that the executor parses.
-    const hunks = splitPatchHunks(normalizeToLF(toolInput.input), {
-      strict: true,
-    });
-    return hunks.length > 0 ? hunks : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 function isSpecDocumentPath(workingDirectory: string, filePath: string) {
@@ -1815,9 +2397,26 @@ function isSpecDocumentPath(workingDirectory: string, filePath: string) {
 }
 
 /**
+ * Tools Spec Mode refuses outright. The file-modifying tools are allowed when
+ * every target is a spec document; these have no such target: a planning
+ * session must not change what an automation's next run reads, what its
+ * skills say, or what a past run is reported as.
+ */
+const SPEC_MODE_REFUSED_TOOL_IDS = AUTOMATION_WRITE_TOOL_IDS;
+
+/** Whether Spec Mode restricts this tool at all; see {@link isToolAllowedInSpecMode}. */
+export function isSpecModeRestrictedTool(toolId: string): boolean {
+  return (
+    FILE_MOD_TOOL_IDS.has(toolId) || SPEC_MODE_REFUSED_TOOL_IDS.has(toolId)
+  );
+}
+
+/**
  * Spec Mode blocks native file edits outside `.factory/specs` unless Mission
- * planning owns the session. Direct and Script dispatch share this check;
- * `scope` defaults to the active session.
+ * planning owns the session, and automation memory, skill, and run-outcome
+ * edits everywhere: a skill is a file the model writes for the user, and
+ * nothing it writes may land before the proposal is approved. Direct and
+ * Script dispatch share this check; `scope` defaults to the active session.
  */
 export function isToolAllowedInSpecMode(
   toolName: string,
@@ -1830,22 +2429,141 @@ export function isToolAllowedInSpecMode(
   };
   if (!isSpecMode) return true;
   const toolId = buildLlmidToIdMap()[toolName] || toolName;
+  if (SPEC_MODE_REFUSED_TOOL_IDS.has(toolId)) return false;
   if (!FILE_MOD_TOOL_IDS.has(toolId)) return true;
 
-  // ApplyPatch carries its targets inside the patch text, so every source and
-  // move destination must be a spec document.
-  const targetPaths =
-    toolId === applyPatchCliTool.id
-      ? getFileWriteEntries('ApplyPatch', toolInput)?.flatMap(
-          ({ filePath, moveTo }) => (moveTo ? [filePath, moveTo] : [filePath])
-        )
-      : typeof toolInput.file_path === 'string' && toolInput.file_path
-        ? [toolInput.file_path]
-        : undefined;
-  if (!targetPaths?.length) return false;
+  // Every path the call writes, an ApplyPatch's move destinations included,
+  // must be a spec document.
+  const targetPaths = fileWriteTargets(toolId, toolInput);
+  if (targetPaths.length === 0) return false;
   return targetPaths.every((filePath) =>
     isSpecDocumentPath(workingDirectory, filePath)
   );
+}
+
+/**
+ * Whether a side chat may run this Execute call: only commands proven
+ * read-only, never on the model's risk label or a user allow entry alone.
+ */
+function isSideChatExecuteProven(
+  toolInput: Record<string, unknown>,
+  context: ToolExecutionContext | undefined
+): boolean {
+  const { command, fireAndForget } = toolInput;
+  // A background process would outlive the side chat's turn, and its
+  // launch path skips the safe git rewrite.
+  if (typeof command !== 'string' || fireAndForget === true) return false;
+  // Its git reads run rewritten, and a wrapper's payload is not.
+  if (sessionConfigService.forceSafeGitReads(command) === undefined) {
+    return false;
+  }
+  // A side chat never auto-runs a call its main session would prompt for or
+  // block, so the main session's decision gates the read-only proof below.
+  const authorization = authorizeExecuteCall(
+    command,
+    toolInput.riskLevel,
+    context?.baseDependencies?.sessionExecutionContext
+  );
+  if (authorization.kind !== ExecuteAuthorizationKind.Run) return false;
+  const dialect = getExecuteShellSearchDialect();
+  return (
+    // The built-in allowlist check parses POSIX shell, which proves nothing
+    // about the PowerShell that runs Execute on Windows.
+    (dialect === ShellSearchDialect.Posix &&
+      sessionConfigService.isBuiltInReadOnlyCommand(command, {
+        workingDirectory:
+          context?.baseDependencies?.workingDirectoryFullPath ??
+          getAgentWorkingDirectory(),
+      })) ||
+    (getFlag(FactoryFeatureFlags.RollSearchIntoExecute) &&
+      // The search classifier unwraps `cmd /c` and reads its payload as POSIX
+      // shell, but CMD looks a program up in the current directory first, so
+      // `cmd /c ls` can run a workspace `ls.bat`.
+      sessionConfigService.isShellWrapperProven(command, {
+        acceptCmd: false,
+      }) &&
+      // The side chat's boundary is local: a UNC path makes PowerShell
+      // contact the named host.
+      isLocalReadOnlyShellSearchCommand(command, dialect))
+  );
+}
+
+/** The inputs naming what each native file tool reads. */
+const NATIVE_FILE_TOOL_PATH_FIELDS: ReadonlyMap<string, readonly string[]> =
+  new Map([
+    [TOOL_LLM_ID_READ, ['file_path']],
+    [TOOL_LLM_ID_LS, ['directory_path']],
+    [TOOL_LLM_ID_GREP, ['path']],
+    [TOOL_LLM_ID_GLOB, ['folder', 'patterns']],
+  ]);
+
+/**
+ * Whether a native file tool call reads a Windows network path, which
+ * contacts the named host over SMB. A side chat reads only local files.
+ */
+function readsWindowsNetworkPath(
+  toolName: string,
+  toolInput: Record<string, unknown>
+): boolean {
+  if (process.platform !== 'win32') return false;
+  const fields = NATIVE_FILE_TOOL_PATH_FIELDS.get(toolName) ?? [];
+  return fields.some((field) => {
+    const value = toolInput[field];
+    const targets: unknown[] = Array.isArray(value) ? value : [value];
+    return targets.some(
+      (target) => typeof target === 'string' && isWindowsNetworkPath(target)
+    );
+  });
+}
+
+function isSideChatToolInputAllowed(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  context: ToolExecutionContext | undefined
+): boolean {
+  return (
+    !readsWindowsNetworkPath(toolName, toolInput) &&
+    (toolName !== TOOL_LLM_ID_EXECUTE ||
+      isSideChatExecuteProven(toolInput, context))
+  );
+}
+
+/**
+ * Whether admission or input preflight refuses this side-chat call, without
+ * its breadcrumb. A dispatcher skips sandbox access for such a call, since
+ * no answer could let it run.
+ */
+export function isRefusedInSideChat(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  context: ToolExecutionContext | undefined
+): boolean {
+  return (
+    isSideChatCall(context) &&
+    (!isToolAllowedInSideChat(toolName) ||
+      !isSideChatToolInputAllowed(toolName, toolInput, context))
+  );
+}
+
+/**
+ * Input policy for tools admitted to a side chat: local reads and proven
+ * read-only commands only. Admission owns the tool-name boundary; this gate
+ * checks input again after rewrites.
+ */
+function denySideChatToolInput(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  context: ToolExecutionContext | undefined
+): PreToolUsePreflightDenial | undefined {
+  if (isSideChatToolInputAllowed(toolName, toolInput, context)) {
+    return undefined;
+  }
+  logInfo('[Tool] Tool denied in side chat', { toolName });
+  return {
+    kind: 'deny',
+    reason: buildSideChatDenialMessage({ name: toolName, input: toolInput }),
+    source: ToolDecisionSource.Policy,
+  };
 }
 
 /**
@@ -1853,20 +2571,32 @@ export function isToolAllowedInSpecMode(
  * approval and confirmation. Callers may retain their existing batch UX by
  * consuming the returned preflight before they request permission.
  *
- * Command policy runs in a fixed order — input shape (the tool's schema),
- * then the blocklist, then the missing-risk-params denial — and all precede
- * hooks on the first pass. `runPreToolUsePreflight` re-checks input shape on
- * a hook rewrite before its blocklist and sandbox checks, so neither a
- * sandbox prompt nor confirmation sees a call the executor would reject.
+ * Command policy runs in {@link findPolicyInputDenial}'s fixed order, and
+ * all of it precedes hooks on the first pass. `runPreToolUsePreflight`
+ * re-checks input shape on a hook rewrite before its blocklist and sandbox
+ * checks, so neither a sandbox prompt nor confirmation sees a call the
+ * executor would reject.
  * Owning that order here keeps every dispatch path (direct, Script, and any
  * future one) on the same contract without restating it at each call site.
+ * In a /btw side chat, {@link denySideChatToolInput} checks admitted input
+ * first and again after a hook rewrite, so a side chat never prompts.
  */
 export async function runSingleToolPolicyPreflight({
   toolName,
   toolInput,
   tool,
+  surface,
   context,
 }: SingleToolPolicyPreflightParams): Promise<PreToolUsePreflightResult> {
+  const isSideChat = isSideChatCall(context);
+  // Before input validation and hooks, so a call a side chat may not make
+  // never reaches a hook that could run it.
+  const sideChatDenial = isSideChat
+    ? denySideChatToolInput(toolName, toolInput, context)
+    : undefined;
+  if (sideChatDenial) {
+    return sideChatDenial;
+  }
   const suppliedPreflight = context?.preToolUsePreflight;
   // The blocklist re-runs even on the second pass (supplied preflight):
   // callers re-derive the executed input between passes, so the string
@@ -1874,79 +2604,208 @@ export async function runSingleToolPolicyPreflight({
   // model-authoring contract enforced once at the dispatch boundary: after
   // a hook rewrite the stale-label discard legitimately strips the param,
   // and re-checking would deny a call the user already approved.
-  const policyDenial =
-    denyInvalidPreflightInput(
-      toolName,
-      toolInput,
-      ToolInputSource.Model,
-      tool
-    ) ??
-    denyToolInputBlocklistHit(toolName, toolInput) ??
-    (suppliedPreflight
-      ? undefined
-      : denyExecuteMissingRiskParams(toolName, toolInput));
-  if (policyDenial) {
-    return policyDenial;
+  const denied = findPolicyInputDenial(toolName, toolInput, tool, {
+    riskParams: !suppliedPreflight,
+  });
+  if (denied) {
+    reportPolicyInputDenial(toolName, denied, ToolInputSource.Model, surface);
+    return denied.denial;
   }
   const preflight =
     suppliedPreflight ??
-    (await runPreToolUsePreflight(toolName, toolInput, tool, context));
+    (await runPreToolUsePreflight(toolName, toolInput, tool, surface, context));
   if (context?.abortSignal?.aborted) {
     throw new ToolAbortError();
+  }
+  if (isSideChat && preflight.kind !== 'deny') {
+    const rewriteDenial =
+      preflight.effectiveInput === toolInput
+        ? undefined
+        : denySideChatToolInput(toolName, preflight.effectiveInput, context);
+    return (
+      rewriteDenial ?? {
+        ...preflight,
+        kind: 'allow-bypass',
+        source: ToolDecisionSource.Policy,
+      }
+    );
   }
   return preflight;
 }
 
-interface ToolExecutionParams {
+interface ToolRunParams {
   toolName: string;
   toolInput: Record<string, unknown>;
   /** The registration {@link admitToolCall} admitted for this call. */
   admitted: AdmittedTool;
   context?: ToolExecutionContext;
-  resultDestination: 'model' | 'program';
+  /**
+   * Set for a program's call: executors give it durable structured outcomes
+   * and program-safe failures in place of model-facing text.
+   */
+  programmaticExecution?: true;
 }
 
 /**
- * Content blocks cross the same seam as a string: the text they carry, joined
- * as `formatMcpResult` joins text parts, is bounded with the tool's budget.
- * Within budget the blocks pass through as they are. Over it, one text block
- * holds the bounded text where the first text block stood, the media blocks
- * stay in order, and the other text blocks go: their text is in the whole the
- * notice names.
+ * The dependencies a call made under `context` executes with. Durable
+ * program callers keep the dependencies from their owning session so
+ * execution does not drift to whichever interactive session happens to be
+ * active later.
  */
-async function boundContentBlocks(
-  blocks: Exclude<ToolResultContent, string>,
-  ctx: Parameters<typeof boundModelResult>[1]
-): Promise<ToolResultContent> {
-  const joined = blocks
-    .flatMap((block) => (block.type === 'text' ? [block.text] : []))
-    .join('\n');
-  const bounded = await boundModelResult(joined, ctx);
-  if (bounded === joined) return blocks;
-  let placed = false;
-  return blocks.flatMap((block): typeof blocks => {
-    if (block.type !== 'text') return [block];
-    if (placed) return [];
-    placed = true;
-    return [{ ...block, text: bounded }];
-  });
+export function buildToolDependencies(
+  context: ToolExecutionContext | undefined,
+  confirmationAutonomyLevel: ToolExecutionContext['confirmationAutonomyLevel'],
+  {
+    programmaticExecution,
+    rewriteSandboxScopedReadPaths,
+    scriptBindings,
+  }: Pick<ToolRunParams, 'programmaticExecution'> &
+    Pick<AdmittedTool, 'scriptBindings'> & {
+      /** The read paths a hook rewrite's sandbox check scoped to the call. */
+      rewriteSandboxScopedReadPaths?: string[];
+    } = {}
+): CliClientToolDependencies {
+  const baseDependencies = context?.baseDependencies;
+  const sessionService = getSessionService();
+  const settingsService = getSettingsService();
+  // Use provided abort signal or create a "never abort" fallback
+  const abortSignal =
+    context?.abortSignal ??
+    baseDependencies?.abortSignal ??
+    new AbortController().signal;
+
+  // Build topLevelModel from session settings so tools like Task can inherit the parent model.
+  // Use sessionService (not settingsService) to respect --model overrides from CLI args,
+  // e.g. when mission workers are spawned with a specific model via --model.
+  const topLevelModel =
+    baseDependencies?.topLevelModel ??
+    (() => {
+      const currentModelId = sessionService.getModel();
+      const currentReasoningEffort =
+        sessionService.getRequestedReasoningEffort();
+      const modelConfig = getTuiModelConfig(currentModelId);
+      return {
+        id: currentModelId as ModelID,
+        reasoningEffort: currentReasoningEffort,
+        modelProvider: modelConfig.modelProvider,
+      } satisfies Pick<LLMModel, 'id' | 'modelProvider' | 'reasoningEffort'>;
+    })();
+
+  // Note: CLI doesn't have all the dependencies that web has (sessionAgentConfig, etc.)
+  // so we use a type assertion here. The core fields needed for CLI tool execution are provided.
+  const resolvedSessionId =
+    context?.sessionId ||
+    baseDependencies?.sessionId ||
+    sessionService.getCurrentSessionId() ||
+    undefined;
+  const dependencies: CliClientToolDependencies = {
+    ...baseDependencies,
+    sessionId: resolvedSessionId ?? 'unknown',
+    workingDirectoryFullPath:
+      baseDependencies?.workingDirectoryFullPath ?? getAgentWorkingDirectory(),
+    ideClient: context?.ideClient ?? baseDependencies?.ideClient,
+    programmaticExecution,
+    // The call's own, never the enclosing Script's.
+    scriptBindings,
+    abortSignal,
+    topLevelModel,
+    // @ts-expect-error - userId is not on the type; CLI is not finalized
+    userId: 'unknown',
+    getIsRemoteWorkspaceConnected:
+      baseDependencies?.getIsRemoteWorkspaceConnected ?? (() => false),
+    toolMessageId: baseDependencies?.toolMessageId ?? 'unknown',
+    toolCallId:
+      context?.toolCallId ?? baseDependencies?.toolCallId ?? 'unknown',
+    repositoriesInContext: baseDependencies?.repositoriesInContext ?? [],
+    // In TUI/exec mode, get droidShieldEnabled from local settings; Daemon
+    // (Hackbot ADR-0003 / v8): a session's own override comes first, and
+    // airgapped Hackbot sessions default Droid Shield off so disposable web
+    // tokens/cookies never stall headless runs (gateway handles redaction).
+    droidShieldEnabled:
+      baseDependencies?.droidShieldEnabled ??
+      sessionService.getDroidShieldEnabled() ??
+      (isHackbotAirgapSession(sessionService)
+        ? false
+        : settingsService.getEnableDroidShield()),
+    // Pass user's confirmation decision for tools requiring confirmation
+    confirmationOutcome:
+      context?.confirmationOutcome ?? baseDependencies?.confirmationOutcome,
+    confirmationAutonomyLevel,
+    approvedConfirmation:
+      context?.approvedConfirmation ?? baseDependencies?.approvedConfirmation,
+    exitSpecModeComment:
+      context?.exitSpecModeComment ?? baseDependencies?.exitSpecModeComment,
+    editedSpecContent:
+      context?.editedSpecContent ?? baseDependencies?.editedSpecContent,
+    missionProposalComment:
+      context?.missionProposalComment ??
+      baseDependencies?.missionProposalComment,
+    onSideEffectCommitted:
+      context?.onSideEffectCommitted ?? baseDependencies?.onSideEffectCommitted,
+    // A program caller's capture wins even when it holds no author: the
+    // ambient turn may by now belong to someone else.
+    attribution:
+      baseDependencies?.attribution ??
+      captureTurnAttribution(resolvedSessionId),
+    approvedBy:
+      context?.confirmationRespondedBy ?? baseDependencies?.approvedBy,
+    onRespondedBy: context?.onRespondedBy ?? baseDependencies?.onRespondedBy,
+    onCancellationResultClaimed:
+      context?.onCancellationResultClaimed ??
+      baseDependencies?.onCancellationResultClaimed,
+    // The enclosing turn's own callback, never inherited from a background Script's launch turn.
+    endTurnOnHookStop: context?.endTurnOnHookStop,
+    interruptReason:
+      context?.interruptReason ?? baseDependencies?.interruptReason,
+    toolResultPublicationAborted:
+      context?.toolResultPublicationAborted ??
+      baseDependencies?.toolResultPublicationAborted,
+    replaysPendingCall: context?.replaysPendingCall,
+    sandboxScopedReadPaths: mergeSandboxScopedReadPaths(
+      context?.sandboxScopedReadPaths ??
+        baseDependencies?.sandboxScopedReadPaths,
+      rewriteSandboxScopedReadPaths
+    ),
+    requestPermissionFn:
+      context?.requestPermissionFn ?? baseDependencies?.requestPermissionFn,
+    requestPermissionDecisionSource:
+      context?.requestPermissionDecisionSource ??
+      baseDependencies?.requestPermissionDecisionSource,
+    structuredOutputObligation:
+      context?.structuredOutputObligation ??
+      baseDependencies?.structuredOutputObligation,
+  };
+  return dependencies;
 }
 
-// Execute an admitted call through the executor admitted with it.
-async function executeToolWithResultDestination({
+/**
+ * Run one tool call through the dispatch and policy pipeline shared by the
+ * model's direct calls and a program's nested calls, and report what it came
+ * to; `executeTool` and `executeToolForProgram` each shape the outcome for
+ * their reader.
+ */
+async function runTool({
   toolName,
   toolInput: initialToolInput,
-  admitted: { tool, executor },
+  admitted: { tool, executor, scriptBindings },
   context,
-  resultDestination,
-}: ToolExecutionParams): Promise<ToolExecutionResult> {
+  programmaticExecution,
+}: ToolRunParams): Promise<ToolOutcome> {
   await waitForSandboxInitialization();
 
   let toolInput = initialToolInput;
+  const bound: ResultBound = {
+    toolId: tool.id,
+    toolCallId: context?.toolCallId || 'unknown',
+    tool,
+  };
+  const settled = (value: unknown): ToolOutcome => ({
+    kind: ToolOutcomeKind.Settled,
+    value,
+  });
   const executionDecision = getExecutionPolicy().decideToolExecution({
     toolUseId: context?.toolCallId ?? '',
     toolName,
-    toolInput,
   });
   if (executionDecision.kind === 'injected') {
     // The policy owns the injected content and miss synthesis (a miss is an
@@ -1959,22 +2818,19 @@ async function executeToolWithResultDestination({
             String(executionDecision.content));
       throw new ToolExecutionControlError(message);
     }
-    return { value: executionDecision.content };
+    return settled(executionDecision.content);
   }
-  // Live decision: execute for real, with any policy-rewritten input (replay
-  // retargets a recorded Task resume at the live child session).
-  toolInput = executionDecision.toolInput;
 
   const baseDependencies = context?.baseDependencies;
+  const surface = programmaticExecution
+    ? ToolExecutionSurface.Script
+    : ToolExecutionSurface.Direct;
   // Deferred until a call is accepted for execution, so denied, unresolved,
   // or not-permitted calls never inflate the per-turn tool-call metrics.
   const turnMetricsParams = {
     sessionId: context?.sessionId ?? baseDependencies?.sessionId,
     toolName,
-    surface:
-      resultDestination === 'program'
-        ? ('script' as const)
-        : ('direct' as const),
+    surface,
   };
   const recordDispatchForTurnMetrics = (): void => {
     recordAgentTurnToolCall(turnMetricsParams);
@@ -2001,13 +2857,13 @@ async function executeToolWithResultDestination({
     toolName,
     toolInput,
     tool,
+    surface,
     context,
   });
   if (preflight.kind === 'deny') {
     throw new ToolExecutionControlError(preflight.reason);
   }
   toolInput = preflight.effectiveInput;
-  const { hookWarningMessage } = preflight;
   const confirmationAutonomyLevel =
     context?.confirmationAutonomyLevel ??
     baseDependencies?.confirmationAutonomyLevel;
@@ -2019,100 +2875,15 @@ async function executeToolWithResultDestination({
     context
   );
 
-  // Prepare dependencies. Durable program callers keep the dependencies from
-  // their owning session so execution does not drift to whichever interactive
-  // session happens to be active later.
-  const sessionService = getSessionService();
-  const settingsService = getSettingsService();
-  // Use provided abort signal or create a "never abort" fallback
-  const abortSignal =
-    context?.abortSignal ??
-    baseDependencies?.abortSignal ??
-    new AbortController().signal;
-
-  // Build topLevelModel from session settings so tools like Task can inherit the parent model.
-  // Use sessionService (not settingsService) to respect --model overrides from CLI args,
-  // e.g. when mission workers are spawned with a specific model via --model.
-  const topLevelModel =
-    baseDependencies?.topLevelModel ??
-    (() => {
-      const currentModelId = sessionService.getModel();
-      const currentReasoningEffort = sessionService.getReasoningEffort();
-      const modelConfig = getTuiModelConfig(currentModelId);
-      return {
-        id: currentModelId as ModelID,
-        reasoningEffort: currentReasoningEffort,
-        modelProvider: modelConfig.modelProvider,
-      } satisfies Pick<LLMModel, 'id' | 'modelProvider' | 'reasoningEffort'>;
-    })();
-
-  // Note: CLI doesn't have all the dependencies that web has (sessionAgentConfig, etc.)
-  // so we use a type assertion here. The core fields needed for CLI tool execution are provided.
-  const dependencies: CliClientToolDependencies = {
-    ...baseDependencies,
-    sessionId:
-      context?.sessionId ||
-      baseDependencies?.sessionId ||
-      sessionService.getCurrentSessionId() ||
-      'unknown',
-    workingDirectoryFullPath:
-      baseDependencies?.workingDirectoryFullPath ?? getAgentWorkingDirectory(),
-    ideClient: context?.ideClient ?? baseDependencies?.ideClient,
-    programmaticExecution: resultDestination === 'program' ? true : undefined,
-    abortSignal,
-    topLevelModel,
-    // @ts-expect-error - userId is not on the type; CLI is not finalized
-    userId: 'unknown',
-    getIsRemoteWorkspaceConnected:
-      baseDependencies?.getIsRemoteWorkspaceConnected ?? (() => false),
-    toolMessageId: baseDependencies?.toolMessageId ?? 'unknown',
-    toolCallId:
-      context?.toolCallId ?? baseDependencies?.toolCallId ?? 'unknown',
-    repositoriesInContext: baseDependencies?.repositoriesInContext ?? [],
-    // In TUI/exec mode, get droidShieldEnabled from local settings; Daemon
-    // (Hackbot ADR-0003 / v8): a session's own override comes first, and
-    // airgapped Hackbot sessions default Droid Shield off so disposable web
-    // tokens/cookies never stall headless runs (gateway handles redaction).
-    droidShieldEnabled:
-      baseDependencies?.droidShieldEnabled ??
-      sessionService.getDroidShieldEnabled() ??
-      (isHackbotAirgapSession(sessionService)
-        ? false
-        : settingsService.getEnableDroidShield()),
-    // Pass user's confirmation decision for tools requiring confirmation
-    confirmationOutcome:
-      context?.confirmationOutcome ?? baseDependencies?.confirmationOutcome,
+  const dependencies = buildToolDependencies(
+    context,
     confirmationAutonomyLevel,
-    scriptConfirmation:
-      context?.scriptConfirmation ?? baseDependencies?.scriptConfirmation,
-    exitSpecModeComment:
-      context?.exitSpecModeComment ?? baseDependencies?.exitSpecModeComment,
-    editedSpecContent:
-      context?.editedSpecContent ?? baseDependencies?.editedSpecContent,
-    missionProposalComment:
-      context?.missionProposalComment ??
-      baseDependencies?.missionProposalComment,
-    onSideEffectCommitted:
-      context?.onSideEffectCommitted ?? baseDependencies?.onSideEffectCommitted,
-    onRespondedBy: context?.onRespondedBy ?? baseDependencies?.onRespondedBy,
-    onCancellationResultClaimed:
-      context?.onCancellationResultClaimed ??
-      baseDependencies?.onCancellationResultClaimed,
-    toolResultPublicationAborted:
-      context?.toolResultPublicationAborted ??
-      baseDependencies?.toolResultPublicationAborted,
-    sandboxScopedReadPaths:
-      context?.sandboxScopedReadPaths ??
-      baseDependencies?.sandboxScopedReadPaths,
-    requestPermissionFn:
-      context?.requestPermissionFn ?? baseDependencies?.requestPermissionFn,
-    requestPermissionDecisionSource:
-      context?.requestPermissionDecisionSource ??
-      baseDependencies?.requestPermissionDecisionSource,
-    structuredOutputObligation:
-      context?.structuredOutputObligation ??
-      baseDependencies?.structuredOutputObligation,
-  };
+    {
+      programmaticExecution,
+      rewriteSandboxScopedReadPaths: preflight.sandboxScopedReadPaths,
+      scriptBindings,
+    }
+  );
 
   // The one registry touch after admission, and an identity check rather
   // than a resolution: it asks whether the registration admitted (same id
@@ -2136,282 +2907,96 @@ async function executeToolWithResultDestination({
 
   // Execute the tool
   recordDispatchForTurnMetrics();
-  context?.onExecutionStarted?.();
-  const generator = executor.execute(dependencies, toolInput);
-  let result: unknown;
-  let userValue: string | undefined;
-  let whole: string | undefined;
-  let llmReminders: string[] | undefined;
+  context?.onExecutionStarted?.(tool);
+  let produced: ToolExecutionResult;
   try {
-    ({
-      value: result,
-      userValue,
-      whole,
-      llmReminders,
-    } = await executeToolGenerator(generator, context?.onToolUpdate));
+    produced = await executeToolGenerator(
+      executor.execute(dependencies, toolInput),
+      context?.onToolUpdate
+    );
   } catch (error) {
     recordFailureForTurnMetrics(error);
-    if (resultDestination === 'model' && error instanceof ToolFeedbackError) {
-      throw await boundToolFeedbackError(error, {
+    if (error instanceof ToolFeedbackError) {
+      // A command that ran and exited non-zero can name an artifact (a PR gh
+      // refused to re-create, a branch an earlier `git push` updated), read
+      // from the text its row shows.
+      recordSessionArtifactsFromToolResult({
+        sessionId: dependencies.sessionId,
         toolId: tool.id,
-        toolCallId: context?.toolCallId || 'unknown',
-        tool,
+        toolInput,
+        result: error.userMessage,
+        toolCallId: dependencies.toolCallId,
+        cwd: dependencies.workingDirectoryFullPath,
+        failure: { carriesValue: error.value !== undefined },
       });
+      return {
+        kind: ToolOutcomeKind.Failed,
+        error,
+        bound,
+      };
     }
     throw error;
   }
-  // Runs on the raw result before any destination-specific shaping so program
-  // callers, whose results never reach the model, are covered too. Detectors
-  // read the text a direct call shows, which a data result carries separately.
+  const { value, userValue } = produced;
+  // Runs on the raw result before any reader's shaping so program callers,
+  // whose results never reach the model, are covered too. Detectors read the
+  // text a direct call shows, which a data result carries separately.
   recordSessionArtifactsFromToolResult({
     sessionId: dependencies.sessionId,
     toolId: tool.id,
+    mcpIdentity: tool.mcpIdentity,
     toolInput,
-    result: userValue ?? result,
+    result: userValue ?? value,
     toolCallId: dependencies.toolCallId,
+    cwd: dependencies.workingDirectoryFullPath,
   });
 
-  // The PreToolUse warning leads the text each reader sees. A data result
-  // keeps its shape; its display text carries the warning instead.
-  const withHookWarning = (text: string): string =>
-    hookWarningMessage ? `${hookWarningMessage}\n\n${text}` : text;
-  // A stored result that cannot lead with the warning (JSON, content blocks)
-  // leaves it to the model text, and the user reads it in a notice beside
-  // the result.
-  const showHookWarningBesideResult = () => {
-    if (!hookWarningMessage) return;
-    context?.updateAction?.({
-      type: 'ADD_MESSAGE',
-      role: MessageRole.System,
-      content: `${getI18n().t('common:hooks.postToolUseWarningPrefix')} ${hookWarningMessage}`,
-      options: { visibility: MessageVisibility.UserOnly },
-    });
-  };
-  // Guidance a tool attaches for the model alone follows its text as reminder
-  // blocks, each body escaped so a path or file name cannot close one early.
-  const withLlmReminders = (text: string): string =>
-    (llmReminders ?? []).reduce(
-      (composed, body) =>
-        `${composed}\n\n${wrapInSystemReminder(escapeUserMessageSystemTags(body))}`,
-      text
-    );
-  // The stored text is what a transcript shows; the model reads it followed
-  // by the guidance, which never joins the stored text.
-  const withModelText = (value: string) =>
-    llmReminders?.length
-      ? { value, modelContent: withLlmReminders(value) }
-      : { value };
-  // A model text is a string that replaces what it travels beside, so blocks
-  // (images, documents) and a program's data have nowhere to carry guidance.
-  const reportUncarriedReminders = () => {
-    if (!llmReminders?.length) return;
-    logException(
-      new MetaError(
-        'A tool attached model-only reminders to a result that cannot carry them',
-        { toolId: tool.id }
-      ),
-      '[Tool] Model-only reminders dropped',
-      { toolId: tool.id }
-    );
-  };
-  if (hookWarningMessage && userValue !== undefined) {
-    userValue = withHookWarning(userValue);
-  }
-
-  // A tool with a formatter (Edit, Create, ApplyPatch) stores its declared
-  // JSON as it is for the UI, SDK clients and the file-change renderers; the
-  // model and a program both read the formatter's text for it, warning first,
-  // so the warning never joins the JSON.
-  const projected =
-    tool.outputTransform !== undefined &&
-    (typeof result === 'string' || isRecord(result))
-      ? projectToolResult(tool, result)
-      : undefined;
   const declared =
-    projected === undefined
-      ? undefined
-      : typeof result === 'string'
-        ? result
-        : JSON.stringify(result);
-
-  // Program results go straight to the calling runtime rather than the model
-  // context. The Repl bridge applies its own serialization and memory bounds.
-  // The program reads the tool's value alone; the warning and the reminders
-  // are the model's, and the Script surfaces them beside its output.
-  if (resultDestination === 'program') {
-    const forModel = [
-      ...(hookWarningMessage ? [hookWarningMessage] : []),
-      ...(llmReminders ?? []),
-    ];
-    const owed = forModel.length > 0 ? { llmReminders: forModel } : {};
-    if (projected !== undefined) {
-      showHookWarningBesideResult();
-      return { value: projected, userValue: declared, ...owed };
-    }
-    // The row shows what a direct call stores: the warning leads its text.
-    const rowText =
-      userValue ??
-      (hookWarningMessage && typeof result === 'string'
-        ? withHookWarning(result)
-        : undefined);
-    if (rowText === undefined) showHookWarningBesideResult();
-    return { value: result, userValue: rowText, ...owed };
-  }
-
-  const bound = {
-    toolId: tool.id,
-    toolCallId: context?.toolCallId || 'unknown',
-    tool,
-    whole,
+    typeof value === 'string' || isRecord(value) ? value : undefined;
+  const projected =
+    tool.outputTransform !== undefined && declared !== undefined
+      ? projectToolResult(tool, declared)
+      : undefined;
+  const result: ProducedResult =
+    projected !== undefined && declared !== undefined
+      ? {
+          shape: ProducedShape.Formatted,
+          text: projected,
+          declared:
+            typeof declared === 'string' ? declared : JSON.stringify(declared),
+        }
+      : userValue !== undefined
+        ? { shape: ProducedShape.Data, value, text: userValue }
+        : isToolResultBlocks(value)
+          ? { shape: ProducedShape.Blocks, blocks: value }
+          : typeof value === 'string'
+            ? { shape: ProducedShape.Text, text: value }
+            : { shape: ProducedShape.Structured, value };
+  const outcome: ProducedOutcome = {
+    kind: ToolOutcomeKind.Produced,
+    ...result,
+    llmReminders: produced.llmReminders,
+    whole: produced.whole,
+    bound,
   };
-
-  if (projected !== undefined) {
-    showHookWarningBesideResult();
-    // The model's text is bounded with the warning already in it, so a
-    // cut's artifact holds the whole text the model was meant to read.
-    return {
-      value: declared,
-      modelContent: withLlmReminders(
-        await boundModelResult(withHookWarning(projected), bound)
-      ),
-    };
-  }
-
-  // A tool that yields data (WebSearch, FetchUrl, Slack) gives the model the
-  // text beside it; the warning is already in that text.
-  if (userValue !== undefined) {
-    return withModelText(await boundModelResult(userValue, bound));
-  }
-
-  // Check if result is already Anthropic-compatible content blocks
-  if (Array.isArray(result) && result.length > 0) {
-    const isContentBlocks = result.every(
-      (item) =>
-        typeof item === 'object' &&
-        'type' in item &&
-        (item.type === 'text' ||
-          (item.type === 'image' && 'source' in item) ||
-          (item.type === 'document' && 'source' in item))
-    );
-    if (isContentBlocks) {
-      reportUncarriedReminders();
-      // Blocks have no model text of their own, so the warning leads the
-      // first text block, which both readers see.
-      if (hookWarningMessage && result[0].type === 'text') {
-        result[0] = { ...result[0], text: withHookWarning(result[0].text) };
-      }
-      return {
-        value: await boundContentBlocks(
-          result satisfies ToolResultContent,
-          bound
-        ),
-      };
-    }
-  }
-
-  // Backward compatible: stringify non-structured results
-  if (typeof result === 'string') {
-    // The warning and reminders join after the seam: a tool that composes its
-    // result to its budget (Execute) must not be cut again for their bytes.
-    // The warning is meant for the user, so the stored text carries it too.
-    return withModelText(
-      withHookWarning(await boundModelResult(result, bound))
-    );
-  }
-  let json: string;
-  try {
-    json = JSON.stringify(result);
-  } catch {
-    json = String(result);
-  }
-  if (!hookWarningMessage) return withModelText(json);
-  showHookWarningBesideResult();
-  return {
-    value: json,
-    modelContent: withLlmReminders(withHookWarning(json)),
-  };
+  return outcome;
 }
 
 /**
  * A direct call's stored result: `content` as its UI, SDK and transcript
  * readers see it and, when the model must read other text (a formatted
- * result's, guidance for the model alone, or a warning that stored JSON cannot
- * carry), the bounded text the model reads in its place.
+ * result's, or guidance for the model alone), the bounded text the model
+ * reads in its place.
  */
 export async function executeTool(
   toolName: string,
   toolInput: Record<string, unknown>,
   admitted: AdmittedTool,
   context?: ToolExecutionContext
-): Promise<{ content: ToolResultContent; modelContent?: string }> {
-  const { value, modelContent } = await executeToolWithResultDestination({
-    toolName,
-    toolInput,
-    admitted,
-    context,
-    resultDestination: 'model',
-  });
-  return {
-    content: value as ToolResultContent,
-    ...(modelContent === undefined ? {} : { modelContent }),
-  };
-}
-
-interface ProgramToolResultValidationOptions {
-  maxResultBytes?: number;
-  maxResultSizeDescription?: string;
-  resultDescription?: string;
-}
-
-interface ProgramToolResultValidationParams extends ProgramToolResultValidationOptions {
-  result: unknown;
-  toolName: string;
-}
-
-interface ProgramToolExecutionParams extends ProgramToolResultValidationOptions {
-  toolName: string;
-  toolInput: Record<string, unknown>;
-  /** The registration {@link admitToolCall} admitted for this call. */
-  admitted: AdmittedTool;
-  context: ToolExecutionContext;
-}
-
-/** Enforce the serialization and memory bounds for a program-owned result. */
-function validateProgramToolResult({
-  result,
-  toolName,
-  maxResultBytes,
-  maxResultSizeDescription,
-  resultDescription = 'Program tool result',
-}: ProgramToolResultValidationParams): unknown {
-  if (maxResultBytes === undefined || result === undefined) {
-    return result;
-  }
-
-  let serialized: string | undefined;
-  try {
-    serialized = JSON.stringify(result);
-  } catch (error) {
-    throw new ToolExecutionControlError(
-      `${resultDescription} is not JSON-serializable`,
-      { cause: error, toolName }
-    );
-  }
-  if (serialized === undefined) {
-    throw new ToolExecutionControlError(
-      `${resultDescription} is not JSON-serializable`,
-      { toolName }
-    );
-  }
-  if (Buffer.byteLength(serialized) > maxResultBytes) {
-    const sizeDescription =
-      maxResultSizeDescription ?? `${maxResultBytes} byte`;
-    throw new ToolExecutionControlError(
-      `${resultDescription} exceeds the ${sizeDescription} limit`,
-      { toolName }
-    );
-  }
-  return result;
+): Promise<ModelToolResult> {
+  return await modelResult(
+    await runTool({ toolName, toolInput, admitted, context })
+  );
 }
 
 /**
@@ -2419,8 +3004,9 @@ function validateProgramToolResult({
  *
  * The call uses the same dispatch and policy pipeline as `executeTool`, while
  * allowing executors such as Execute and Task to provide program-safe failure,
- * recovery, and structured-result semantics. Model-facing truncation and
- * stringification are skipped; the Repl bridge applies its own memory bound.
+ * recovery, and structured-result semantics. The value is serialized once,
+ * into the frame the program receives; a result carrying more text than the
+ * cap is the call's error, with its row still written from the direct view.
  * Never reachable from an LLM-supplied argument.
  */
 export async function executeToolForProgram({
@@ -2428,34 +3014,27 @@ export async function executeToolForProgram({
   toolInput,
   admitted,
   context,
-  ...validation
-}: ProgramToolExecutionParams): Promise<ToolExecutionResult> {
-  try {
-    const result = await executeToolWithResultDestination({
-      toolName,
-      toolInput,
-      admitted,
-      context,
-      resultDestination: 'program',
-    });
-    validateProgramToolResult({
-      result: result.value,
-      toolName,
-      ...validation,
-    });
-    return result;
-  } catch (error) {
-    if (error instanceof ToolFeedbackError) {
-      validateProgramToolResult({
-        result: {
-          llmError: error.message,
-          userError: error.userMessage,
-          errorType: error.errorType,
-        },
-        toolName,
-        ...validation,
-      });
-    }
-    throw error;
-  }
+  onCompletedOutcome,
+}: {
+  toolName: string;
+  toolInput: Record<string, unknown>;
+  /** The registration {@link admitToolCall} admitted for this call. */
+  admitted: AdmittedTool;
+  context: ToolExecutionContext;
+  /**
+   * Invoked with the completed outcome from `runTool` before `programOutput`
+   * encodes it for the worker, so host-side hooks can run even when worker
+   * serialization rejects an over-cap result.
+   */
+  onCompletedOutcome?: (outcome: ToolOutcome) => void;
+}): Promise<ProgramToolResult> {
+  const outcome = await runTool({
+    toolName,
+    toolInput,
+    admitted,
+    context,
+    programmaticExecution: true,
+  });
+  onCompletedOutcome?.(outcome);
+  return programOutput(outcome, toolName);
 }

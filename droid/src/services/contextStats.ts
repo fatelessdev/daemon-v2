@@ -4,24 +4,13 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 import { type ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { getCachedInferenceRegion } from '@factory/runtime/auth';
-import {
-  approxTokensFromChars,
-  getLLMModel,
-  resolveModelId,
-} from '@factory/utils/llm';
+import { getLLMModel, resolveModelId } from '@factory/utils/llm';
+import { findCustomModel } from '@factory/utils/models';
 
-import { extractSystemReminderBlocks } from '@/commands/contextUtils';
-import { getDroidLoaderSingleton } from '@/services/droids/CustomDroidRegistry';
+import { measureContextMap } from '@/services/contextBreakdown';
+import { mapTokens } from '@/services/contextMap';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
-import {
-  measureDroidDescriptionChars,
-  measureMcpToolsChars,
-  measureMessagesChars,
-  measureSystemPromptChars,
-  measureToolsChars,
-} from '@/utils/contextMeasurement';
-import type { RawMessage } from '@/utils/types';
 
 function getActiveModelSelection(): {
   modelId: string;
@@ -45,91 +34,29 @@ function getActiveModelSelection(): {
 function getContextLimit(params: {
   modelId: string;
   reasoningEffort: ReasoningEffort;
-}): { limit: number; modelProvider: string; measuredModelId: string } {
+}): number {
   const resolvedModelId = resolveModelId(params.modelId);
 
   if (resolvedModelId) {
-    const inferenceRegion = getCachedInferenceRegion();
-    const model = getLLMModel({
+    return getLLMModel({
       modelId: resolvedModelId,
       reasoningEffort: params.reasoningEffort,
-      inferenceRegion,
-    });
-    return {
-      limit: model.maxInputTokens,
-      modelProvider: model.modelProvider,
-      measuredModelId: resolvedModelId,
-    };
+      inferenceRegion: getCachedInferenceRegion(),
+    }).maxInputTokens;
   }
 
-  return {
-    limit: getSettingsService().getCompactionTokenLimitForModel(params.modelId),
-    modelProvider: 'anthropic',
-    measuredModelId: params.modelId,
-  };
+  const settingsService = getSettingsService();
+  return findCustomModel(params.modelId, settingsService.getCustomModels())
+    ? settingsService.getModelInputWindow(params).maxInputTokens
+    : settingsService.getCompactionTokenLimitForModel(params.modelId);
 }
 
-export async function getContextStats(): Promise<ContextStats> {
-  const sessionService = getSessionService();
-  const { modelId, reasoningEffort } = getActiveModelSelection();
-  const { limit, modelProvider, measuredModelId } = getContextLimit({
-    modelId,
-    reasoningEffort,
-  });
-
-  const [toolsChars, mcpToolsResult, messageEvents, droids] = await Promise.all(
-    [
-      measureToolsChars(),
-      measureMcpToolsChars(),
-      sessionService.getAllMessageEvents(),
-      getDroidLoaderSingleton()
-        .loadAllDroids()
-        .catch(() => []),
-    ]
-  );
-
-  const rawMessages: RawMessage[] = messageEvents
-    .filter((event) => event.message)
-    .map((event) => {
-      const message = event.message;
-      const content =
-        typeof message.content === 'string'
-          ? [{ type: 'text', text: message.content }]
-          : (message.content as unknown[]);
-
-      return {
-        role: message.role,
-        content,
-      };
-    });
-
-  const { userInfoChars, agentsMdChars, skillsChars } =
-    extractSystemReminderBlocks(rawMessages);
-  const messagesChars = measureMessagesChars(rawMessages);
-  const droidsChars = droids.reduce(
-    (sum, droid) => sum + measureDroidDescriptionChars(droid),
-    0
-  );
-
-  const systemPromptTokens = approxTokensFromChars(
-    measureSystemPromptChars(measuredModelId, modelProvider)
-  );
-  const mcpToolsTokens = approxTokensFromChars(mcpToolsResult.totalChars);
-  const droidsTokens = approxTokensFromChars(droidsChars);
-  const skillsTokens = approxTokensFromChars(skillsChars);
-  const toolsTokens = Math.max(
-    0,
-    approxTokensFromChars(toolsChars) - droidsTokens
-  );
-  const used =
-    systemPromptTokens +
-    toolsTokens +
-    mcpToolsTokens +
-    approxTokensFromChars(userInfoChars) +
-    approxTokensFromChars(agentsMdChars) +
-    droidsTokens +
-    skillsTokens +
-    approxTokensFromChars(messagesChars);
+export async function getContextStats(
+  systemPromptOverride: string | undefined
+): Promise<ContextStats> {
+  const limit = getContextLimit(getActiveModelSelection());
+  const { map } = await measureContextMap(systemPromptOverride);
+  const used = mapTokens(map.blocks);
 
   return {
     used,

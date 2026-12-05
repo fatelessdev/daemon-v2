@@ -15,6 +15,7 @@ import {
 import { ToolAbortError } from '@factory/logging/errors';
 
 import { getFactoryApiConfig } from '@/api/config';
+import { slackToolRefusal } from '@/tools/executors/client/slack/slack-create-or-update-code-channel-cli';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -93,6 +94,11 @@ export class SlackPostMessageCliExecutor implements ClientToolExecutor<
         userValue: formatSlackPostResult(posted, parameters),
       };
     } catch (error) {
+      const refusal = slackToolRefusal(error);
+      if (refusal) {
+        yield refusal;
+        return;
+      }
       const errorMessage =
         error instanceof Error ? error.message : 'Unknown error';
 

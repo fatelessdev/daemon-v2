@@ -31,6 +31,10 @@ export const MACHINE_TYPE_CONFIG: Record<
   [MachineType.Local]: { maxPollAttempts: 15 },
   [MachineType.Computer]: {
     maxPollAttempts: 15,
+    // Computers auto-reconnect only after a daemon update restart. Prod relay
+    // logs put the restart gap at ~5s median, ~11s p99 and ~32s at worst; ten
+    // attempts on the default 1s-10s backoff keep dialing for about a minute.
+    maxReconnectAttempts: 10,
     connectionTimeoutMs:
       MACHINE_TYPE_WEBSOCKET_OVERRIDES[MachineType.Computer]
         .connectionTimeoutMs,
@@ -67,3 +71,24 @@ export const SELF_RESUME_BACKOFF_FACTOR = 2;
  * raise a single, terminal error after the budget is exhausted.
  */
 export const INITIALIZE_SESSION_MAX_ATTEMPTS = 2;
+
+/**
+ * How long a request that depends on a daemon capability waits for the
+ * connection status that advertises it.
+ */
+export const CONNECTION_STATUS_WAIT_MS = 5_000;
+
+/** Default deadline for an explicit {@link DaemonSessionController.checkLiveness} probe. */
+export const DEFAULT_LIVENESS_PROBE_TIMEOUT_MS = 5_000;
+
+/**
+ * In-flight request silence window before the WebSocket stall watch sends a
+ * lightweight liveness probe to distinguish a slow daemon from a dead link.
+ */
+export const STALL_WATCH_SILENCE_MS = 20_000;
+
+/**
+ * Maximum time the stall watch waits for a reply or any inbound frame after
+ * dispatching its liveness probe before aborting the half-open socket.
+ */
+export const STALL_WATCH_PROBE_TIMEOUT_MS = 15_000;

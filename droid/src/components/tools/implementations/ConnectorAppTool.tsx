@@ -12,6 +12,7 @@ import {
 } from '@factory/utils/toolCallSummary';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { isHostStoppedResult } from '@/components/toolHeaderState';
 import { DefaultTool } from '@/components/tools/implementations/DefaultTool';
 import { ToolHeaderRenderMode } from '@/components/tools/registry/enums';
 import {
@@ -28,6 +29,8 @@ enum ConnectorToolOutcome {
   /** The app must be connected (or reconnected) before the call can run. */
   NeedsConnection = 'NeedsConnection',
   Failed = 'Failed',
+  /** The host cancelled the call, or its answer was lost: it never failed. */
+  Cancelled = 'Cancelled',
 }
 
 /**
@@ -48,6 +51,9 @@ function classifyConnectorToolResult({
       connectorSlug: connectorSlugFromAuthResult(resultText),
     };
   }
+  if (isHostStoppedResult(resultText, isError)) {
+    return { outcome: ConnectorToolOutcome.Cancelled };
+  }
   return {
     outcome: isError
       ? ConnectorToolOutcome.Failed
@@ -67,8 +73,9 @@ function createConnectorAppTool(toolName: string): ToolComponent {
 
   function getConnectorLine(result: ToolResultContent, isError: boolean) {
     const t = getI18n().t;
+    const resultText = toolResultDisplayText(result) || '';
     const { outcome, connectorSlug } = classifyConnectorToolResult({
-      resultText: toolResultDisplayText(result) || '',
+      resultText,
       isError,
     });
     const connector = connectorDisplayName(connectorSlug ?? parsed?.app ?? '');
@@ -87,6 +94,7 @@ function createConnectorAppTool(toolName: string): ToolComponent {
         t('common:toolDisplay.connectorTool.failed', {
           defaultValue: 'Call failed (press Ctrl+O for details)',
         }),
+      [ConnectorToolOutcome.Cancelled]: () => resultText,
     };
 
     return lines[outcome]();
@@ -102,7 +110,7 @@ function createConnectorAppTool(toolName: string): ToolComponent {
 
     getHeaderParts(
       input: Record<string, unknown>,
-      _contentWidth?: number,
+      _partsWidth: number,
       renderMode?: ToolHeaderRenderMode
     ) {
       if (renderMode === ToolHeaderRenderMode.Detailed) {

@@ -1,10 +1,11 @@
 import { SettingsRowId } from '@/components/enums';
 
 /**
- * Fixed streaming-tail reserve: a constant number of rows kept for the live
- * stream's tail above a pane while the agent is running. It is deliberately
- * constant (never proportional to terminal height) so panes stay byte-stable
- * as the terminal resizes (architecture §5).
+ * Fixed streaming-tail reserve: the rows of the live stream's tail the
+ * transcript draws above an open pane, which the height budget subtracts for
+ * every pane at every terminal height. It is deliberately constant (never
+ * proportional to terminal height) so panes stay byte-stable as the terminal
+ * resizes (architecture §5).
  */
 export const STREAMING_TAIL_RESERVE_ROWS = 2;
 
@@ -12,9 +13,8 @@ export const STREAMING_TAIL_RESERVE_ROWS = 2;
 export const PANE_FOOTER_ROWS = 1;
 
 /**
- * Below this terminal height a terminal is "degraded": footer hints and the
- * streaming-tail reserve are dropped and the pane takes the whole remaining
- * budget. This is the only case where the live tail may be fully hidden (§5).
+ * Below this terminal height a terminal is "degraded": footer hints are
+ * dropped and the pane yields the transcript band down to the anti-wipe gap.
  */
 export const DEGRADED_TERMINAL_MIN_ROWS = 12;
 
@@ -83,8 +83,8 @@ export const USABLE_PANE_MIN_ROWS = 5;
  */
 export const MANAGER_PANE_MAX_ROWS = 24;
 
-/** Chrome reserve PaneHost assumes until a caller wires precise values. */
-export const PANE_HOST_DEFAULT_RESERVED_ROWS = 4;
+/** The help modal's widest, room for the cheatsheet's two columns. */
+export const SHORTCUTS_MODAL_MAX_WIDTH = 120;
 
 /**
  * Smallest height a bordered pane may be given before its top and bottom
@@ -144,8 +144,9 @@ export const MISSIONS_LIST_DEFAULTS_ROWS = 1;
  * to convert the pane's height budget into a visible-row count) and the
  * content-height resolver, which sizes the pane to
  * `min(sessionTabCount, MANAGER_PANE_MAX_ROWS) + SESSIONS_LIST_CHROME_ROWS`. The
- * count is the CURRENT-TAB, search-independent session count (not the raw
- * array): SessionList opens on "Current Folder", so sizing to the raw
+ * count is the CURRENT-TAB row count (not the raw array), unsearched with the
+ * user's unfolds and grown while a search unfolds callers to more rows:
+ * SessionList opens on "Current Folder", so sizing to the raw
  * `sessions.length` ballooned the pane with blank filler on tall terminals.
  */
 export const SESSIONS_LIST_CHROME_ROWS = 12;
@@ -310,10 +311,10 @@ export const DROID_DETAIL_WIDTH_PADDING = 4;
  * `min(STANDARD_MENU_VISIBLE_ROW_COUNT, paneHeight - chromeRows)`) and the
  * content-height resolver (natural rows =
  * `min(listLen, STANDARD_MENU_VISIBLE_ROW_COUNT) + MODEL_SELECTOR_CHROME_ROWS`).
- * The MenuContainer frame clamps the help line to one row; the note and the
- * mission-orchestrator warning banner wrap with terminal width, and the picker
- * measures their true heights with `getWrappedRowCount` (adjusting
- * `chromeRows` by `noteRows - 1 + bannerRows`) so the budget stays exact.
+ * The MenuContainer frame clamps the help line to one row; the title, the note
+ * and the mission-orchestrator warning banner wrap with terminal width, and the
+ * picker measures their true heights (adjusting `chromeRows` by
+ * `titleRows - 1 + noteRows - 1 + bannerRows`) so the budget stays exact.
  */
 export const MODEL_SELECTOR_CHROME_ROWS = 12;
 
@@ -373,9 +374,8 @@ export const COPY_RANGE_HEADER_ROWS = 2;
 export const COPY_RANGE_PAGINATION_ROWS = 2;
 
 /**
- * Cap on how many queued-message rows the height budget reserves (and the
- * queued block renders) above an open pane: beyond this the block collapses to a
- * single "+N more" overflow row so a populated queue never expands unbounded and
- * pushes the pane past the terminal (architecture §5; RENDER-030).
+ * Cap on how many entries each group of the queued-messages list shows: beyond
+ * this the group collapses to a single "+N more" overflow row so a populated
+ * queue never expands unbounded (RENDER-030).
  */
 export const QUEUED_MESSAGES_RESERVE_CAP = 3;

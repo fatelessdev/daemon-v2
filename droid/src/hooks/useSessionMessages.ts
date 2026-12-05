@@ -6,13 +6,16 @@ import {
   type HookExecutionData,
 } from '@factory/daemon-sdk/session';
 import { MessageContentBlockType } from '@factory/droid-sdk-core/protocol/sessionV2';
-import { logWarn } from '@factory/logging';
 import {
   isPersistedHookMessage,
   shouldBeVisibleToUI,
 } from '@factory/utils/messages';
+import { isMissionV2OrchestratorSession } from '@factory/utils/session';
 
-import { getToolHookPlacement } from '@/components/hookDisplayUtils';
+import {
+  getToolHookPlacement,
+  shownHookMessage,
+} from '@/components/hookDisplayUtils';
 import {
   HookEventName,
   HookExecutionStatus,
@@ -23,7 +26,10 @@ import type { HistoryMessage } from '@/hooks/types';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { getSettingsService } from '@/services/SettingsService';
 import { STREAMING_RENDER_INTERVAL_MS } from '@/utils/constants';
-import { deriveCliMessages } from '@/utils/deriveCliMessages';
+import {
+  createHiddenHistoryIndicator,
+  deriveCliMessages,
+} from '@/utils/deriveCliMessages';
 import { getHistoryMessageSourceId } from '@/utils/messageUtils';
 
 import type {
@@ -35,8 +41,8 @@ const EMPTY_MESSAGES: HistoryMessage[] = [];
 
 function hookExecutionToHistoryMessage(
   hook: HookExecutionData
-): HistoryMessage {
-  return {
+): HistoryMessage | undefined {
+  return shownHookMessage({
     id: hook.hookId,
     role: MessageRole.System,
     content: `Hook execution: ${hook.hookEventName}`,
@@ -61,7 +67,7 @@ function hookExecutionToHistoryMessage(
     hookPreventedAction: hook.hookPreventedAction,
     // Liveness reconciliation leases executing hook rows on their start time.
     startTime: hook.createdAt,
-  };
+  });
 }
 
 function getVisibleProtocolSourceIds(
@@ -70,7 +76,6 @@ function getVisibleProtocolSourceIds(
   const sourceIds = new Set<string>();
 
   for (const message of messages) {
-    sourceIds.add(message.id);
     sourceIds.add(getHistoryMessageSourceId(message));
     if (message.toolCallId) {
       sourceIds.add(message.toolCallId);
@@ -110,12 +115,6 @@ function isHookVisible(
 interface StandaloneHookPlacement {
   sourceMessageId: string;
   position: 'before' | 'after';
-}
-
-interface UnresolvedCutoff {
-  sessionId: string;
-  cutoffId: string;
-  renderedCount: number;
 }
 
 function mergeHooksIntoProtocolOrder(
@@ -268,18 +267,11 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
     sessionId: string | null;
     placements: Map<string, StandaloneHookPlacement>;
   }>({ sessionId, placements: new Map() });
-  // The dangling cutoff id persists until the next compaction replaces it, so
-  // the warning is held only while it dangles: one entry, forgotten when the
-  // cutoff resolves or the session changes, so a re-opened session warns again.
-  const warnedUnresolvedCutoffRef = useRef<UnresolvedCutoff | undefined>(
-    undefined
-  );
   const projection = useMemo(() => {
     if (!sessionId) {
       return {
         messages: EMPTY_MESSAGES,
         placements: new Map<string, StandaloneHookPlacement>(),
-        unresolvedCutoff: undefined,
       };
     }
     const previousPlacements =
@@ -289,9 +281,6 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
     const nextPlacements = new Map<string, StandaloneHookPlacement>();
 
     const mgr = ssm.getSessionManager(sessionId);
-    const uiRenderCutoffMessageId = mgr?.getUiRenderCutoff() ?? null;
-    const uiRenderHiddenMessageCount =
-      mgr?.getUiRenderHiddenMessageCount() ?? 0;
     const store = mgr?.getStore();
     const persistedHookProtocolMessages = protocolMessages.filter(
       isPersistedHookMessage
@@ -302,15 +291,47 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
     const conversationMessageIds = new Set(
       conversationProtocolMessages.map((message) => message.id)
     );
-    let unresolvedCutoff: UnresolvedCutoff | undefined;
-    const protocolUiMessages = deriveCliMessages(conversationProtocolMessages, {
-      uiRenderCutoffMessageId,
-      uiRenderHiddenMessageCount,
-      renderStreamingBlocks: streamResponses,
-      onUnresolvedUiRenderCutoff: (cutoffId, renderedCount) => {
-        unresolvedCutoff = { sessionId, cutoffId, renderedCount };
-      },
-    });
+    // A prompt the TUI has sent but the daemon has not echoed is an optimistic
+    // row the store does not hold yet, shown after every stored row. Rows the
+    // daemon writes before echoing it (a prompt hook's notice) slot above it
+    // by seq, so the prompt waits in Dynamic until its own row replaces it:
+    // committed first, each such row would force a transcript replay.
+    const unconfirmedUserMessageIds = new Set(
+      store === undefined
+        ? []
+        : conversationProtocolMessages
+            .filter(
+              (message) =>
+                message.role === 'user' &&
+                store.getMessage(message.id) === undefined
+            )
+            .map((message) => message.id)
+    );
+    const conversationUiMessages = deriveCliMessages(
+      conversationProtocolMessages,
+      {
+        renderStreamingBlocks: streamResponses,
+        renameNoun: isMissionV2OrchestratorSession(
+          store?.getTags() ?? undefined
+        )
+          ? 'workstream'
+          : 'session',
+      }
+    ).map((message) =>
+      unconfirmedUserMessageIds.has(getHistoryMessageSourceId(message))
+        ? { ...message, awaitsEarlierRows: true }
+        : message
+    );
+    // Compaction pruning drops the summarized rows from the store, so the
+    // store's cutoff is the only sign that history is hidden.
+    const hiddenThroughMessageId = store?.getHiddenThroughMessageId() ?? null;
+    const protocolUiMessages =
+      hiddenThroughMessageId === null
+        ? conversationUiMessages
+        : [
+            createHiddenHistoryIndicator(hiddenThroughMessageId),
+            ...conversationUiMessages,
+          ];
     const visibleProtocolSourceIds =
       getVisibleProtocolSourceIds(protocolUiMessages);
     // A row still streaming may not exist yet (empty first chunk), so a hook
@@ -422,7 +443,15 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
       if (params.hookToolCallId) {
         return;
       }
-      const cachedPlacement = previousPlacements.get(params.hookId);
+      // A startup hook has no parent, so its row is placed before the first
+      // visible message on every derivation and takes no cached anchor: a
+      // prompt hook's notice sorts above the prompt the row was anchored to,
+      // and would land above a startup row that is already printed.
+      const cachedPlacement =
+        params.hookEventName === HookEventName.SessionStart &&
+        !params.hookParentId
+          ? undefined
+          : previousPlacements.get(params.hookId);
       if (
         cachedPlacement &&
         visibleProtocolSourceIds.has(cachedPlacement.sourceMessageId)
@@ -508,12 +537,14 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
       persistedHookProtocolMessages.map((message) => message.id)
     );
     for (const hook of store?.getHookExecutions() ?? []) {
-      if (
+      const hookMessage =
         !persistedHookIds.has(hook.hookId) &&
         isHookExecutionData(hook) &&
         isHookVisible(hook, visibleProtocolSourceIds, conversationMessageIds)
-      ) {
-        hookMessages.push(hookExecutionToHistoryMessage(hook));
+          ? hookExecutionToHistoryMessage(hook)
+          : undefined;
+      if (hookMessage) {
+        hookMessages.push(hookMessage);
         placeStandaloneHook({
           hookId: hook.hookId,
           hookEventName: hook.hookEventName as HookEventName,
@@ -527,7 +558,7 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
       protocolUiMessages,
       hookMessages.map((hook) =>
         hooksAwaitingEarlierRows.has(hook.id)
-          ? { ...hook, sourceMessageStreaming: true }
+          ? { ...hook, awaitsEarlierRows: true }
           : hook
       ),
       standaloneHookPlacements,
@@ -541,7 +572,9 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
           if (updates.length > 0) {
             msg.progressUpdates = updates;
           }
-          msg.toolExecutionPhase = store.getToolExecutionPhase(msg.toolCallId);
+          msg.toolExecutionPhase ??= store.getToolExecutionPhase(
+            msg.toolCallId
+          );
         }
       }
     }
@@ -549,7 +582,6 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
     return {
       messages: result,
       placements: nextPlacements,
-      unresolvedCutoff,
     };
   }, [protocolMessages, sessionId, ssm, streamResponses]);
 
@@ -559,26 +591,6 @@ export function useSessionMessages(sessionId: string | null): HistoryMessage[] {
       placements: projection.placements,
     };
   }, [projection.placements, sessionId]);
-
-  useEffect(() => {
-    const { unresolvedCutoff } = projection;
-    const warned = warnedUnresolvedCutoffRef.current;
-    warnedUnresolvedCutoffRef.current = unresolvedCutoff;
-    if (
-      !unresolvedCutoff ||
-      (warned?.sessionId === unresolvedCutoff.sessionId &&
-        warned.cutoffId === unresolvedCutoff.cutoffId)
-    ) {
-      return;
-    }
-    logWarn(
-      '[deriveCliMessages] UI render cutoff message not found; rendering the whole window',
-      {
-        messageId: unresolvedCutoff.cutoffId,
-        count: unresolvedCutoff.renderedCount,
-      }
-    );
-  }, [projection]);
 
   return projection.messages;
 }

@@ -6,8 +6,13 @@ import { FilterableMenuContainer } from '@/components/common/FilterableMenuConta
 import { MenuContainer } from '@/components/common/MenuContainer';
 import { TabHeader } from '@/components/common/TabHeader';
 import { BrowseTab } from '@/components/plugin/BrowseTab';
+import {
+  PLUGIN_SEARCH_ROWS,
+  PLUGIN_TABS_MIN_PANE_ROWS,
+} from '@/components/plugin/constants';
 import { InstalledTab } from '@/components/plugin/InstalledTab';
 import { MarketplacesTab } from '@/components/plugin/MarketplacesTab';
+import { getPluginTabsChrome } from '@/components/plugin/pluginDisplay';
 import { PluginTab } from '@/hooks/enums';
 import type {
   BrowsePluginInfo,
@@ -42,12 +47,6 @@ const TAB_HELP_KEYS: Record<PluginTab, string> = {
   [PluginTab.Marketplaces]: 'common:plugins.helpTabs',
 };
 
-// Rows the container frame + tab bar consume around each tab body (margin +
-// border, title, tab-bar header row, search box, help line). Subtracted from
-// the pane height budget to size the content box each tab renders into.
-const PLUGIN_TABS_OUTER_CHROME_ROWS = 8;
-const MIN_PLUGIN_CONTENT_HEIGHT = 6;
-
 interface PluginTabsProps {
   activeTab: PluginTab;
   onTabChange: (tab: PluginTab) => void;
@@ -75,15 +74,20 @@ export function PluginTabs({
   const { t } = useTranslation();
   const { width: terminalWidth } = useTerminalDimensions();
   const [searchQuery, setSearchQuery] = useState('');
+  const [marketplaceEscBacks, setMarketplaceEscBacks] = useState(false);
   const activeTabRef = useRef(activeTab);
   activeTabRef.current = activeTab;
 
+  const chrome = getPluginTabsChrome(
+    paneHeight,
+    activeTab === PluginTab.Marketplaces ? 0 : PLUGIN_SEARCH_ROWS
+  );
+  // Never floor this above the rows the pane has left: a content box taller
+  // than its pane makes Yoga shrink the title and tab rows to zero, and the
+  // tab body then draws over the tab bar.
   const contentMinHeight =
     paneHeight !== undefined
-      ? Math.max(
-          MIN_PLUGIN_CONTENT_HEIGHT,
-          paneHeight - PLUGIN_TABS_OUTER_CHROME_ROWS
-        )
+      ? Math.max(0, paneHeight - chrome.rows)
       : STANDARD_FILTERABLE_MENU_CONTENT_HEIGHT;
 
   useKeypressHandler((event) => {
@@ -100,23 +104,41 @@ export function PluginTabs({
       const nextTab = TABS[(currentIndex + 1) % TABS.length];
       activeTabRef.current = nextTab;
       setSearchQuery('');
+      // Leaving the tab unmounts MarketplacesTab and drops its open view.
+      setMarketplaceEscBacks(false);
       onTabChange(nextTab);
     }
   });
 
   const tabs = TABS.map((tab) => ({ id: tab, label: t(TAB_LABEL_KEYS[tab]) }));
-  const helpText = t(TAB_HELP_KEYS[activeTab]);
+  const helpText = t(
+    activeTab === PluginTab.Marketplaces && marketplaceEscBacks
+      ? 'common:plugins.helpTabsBack'
+      : TAB_HELP_KEYS[activeTab]
+  );
 
   // Marketplaces is an action menu rather than a filterable list, so it uses
   // the plain MenuContainer (no search box) like the skills Import tab.
+  const title = chrome.showTitle ? t('common:plugins.title') : '';
+  const footer = chrome.showHelp ? helpText : undefined;
+
+  if (paneHeight !== undefined && paneHeight < PLUGIN_TABS_MIN_PANE_ROWS) {
+    return null;
+  }
+
   if (activeTab === PluginTab.Marketplaces) {
     return (
       <MenuContainer
-        title={t('common:plugins.title')}
+        title={title}
         titleBold={false}
         width={terminalWidth}
-        headerTabs={<TabHeader tabs={tabs} activeTab={activeTab} />}
-        helpText={helpText}
+        marginTop={chrome.marginTop}
+        headerTabs={
+          chrome.showTabs ? (
+            <TabHeader tabs={tabs} activeTab={activeTab} />
+          ) : undefined
+        }
+        helpText={footer}
         minContentHeight={contentMinHeight}
         showDefaultHelp={false}
       >
@@ -125,6 +147,7 @@ export function PluginTabs({
           onAddMarketplace={onAddMarketplace}
           onDeleteMarketplace={onDeleteMarketplace}
           onClose={onClose}
+          onSubviewChange={setMarketplaceEscBacks}
         />
       </MenuContainer>
     );
@@ -132,14 +155,16 @@ export function PluginTabs({
 
   return (
     <FilterableMenuContainer<PluginTab>
-      title={t('common:plugins.title')}
+      title={title}
       width={terminalWidth}
-      tabs={tabs}
+      marginTop={chrome.marginTop}
+      tabs={chrome.showTabs ? tabs : undefined}
       activeTab={activeTab}
       searchValue={searchQuery}
       onSearchChange={(value) => setSearchQuery(cleanPastedText(value))}
       searchPlaceholder={t('common:plugins.searchPlaceholder')}
-      helpText={helpText}
+      searchMaxVisibleRows={1}
+      helpText={footer}
       minContentHeight={contentMinHeight}
     >
       {activeTab === PluginTab.Browse ? (

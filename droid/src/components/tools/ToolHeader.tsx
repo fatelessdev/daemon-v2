@@ -3,11 +3,17 @@ import { useMemo } from 'react';
 
 import { COLORS } from '@/components/chat/themedColors';
 import type { ToolHeaderBadge } from '@/components/tools/registry/types';
-import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
 import { useAnimationTick } from '@/utils/animationClock';
-import { ANIMATION_CLOCK_INTERVAL_MS } from '@/utils/constants';
+import {
+  ANIMATION_CLOCK_INTERVAL_MS,
+  TOOL_NAMESPACE_ARROW,
+} from '@/utils/constants';
+import { displayWidth, splitGraphemes } from '@/utils/displayWidth';
 import { useIsFastMode } from '@/utils/isFastMode';
-import { getDisplayNameForTool } from '@/utils/tool-display';
+import {
+  getDisplayNameForTool,
+  getNamespacedToolName,
+} from '@/utils/tool-display';
 import type { HeaderLabelPart } from '@/utils/types';
 
 function hexToRgb(hex: string): [number, number, number] {
@@ -45,7 +51,9 @@ function useShimmer(text: string, baseColor: string) {
 
   const base = useMemo(() => hexToRgb(baseColor), [baseColor]);
   const highlight: [number, number, number] = [230, 230, 230];
-  const len = text.length;
+  // Each grapheme gets its own color, so an emoji's code units stay together.
+  const graphemes = useMemo(() => splitGraphemes(text), [text]);
+  const len = graphemes.length;
   const shimmerWidth = Math.max(3, Math.floor(len * 0.6));
 
   const chars = useMemo(() => {
@@ -54,7 +62,7 @@ function useShimmer(text: string, baseColor: string) {
     const totalSpan = len + shimmerWidth;
     const center = phase * totalSpan - shimmerWidth / 2;
 
-    return text.split('').map((char, i) => {
+    return graphemes.map((char, i) => {
       const dist = Math.abs(i - center);
       const t =
         dist < shimmerWidth / 2
@@ -62,7 +70,7 @@ function useShimmer(text: string, baseColor: string) {
           : 0;
       return { char, color: lerpColor(base, highlight, t) };
     });
-  }, [text, tick, base, len, shimmerWidth, fast]);
+  }, [graphemes, tick, base, len, shimmerWidth, fast]);
 
   return chars;
 }
@@ -73,7 +81,7 @@ interface PendingNameProps {
 }
 
 /** Mount only while the tool is pending; the shimmer rides the shared clock. */
-function ShimmerText({ text, baseColor }: PendingNameProps) {
+export function ShimmerText({ text, baseColor }: PendingNameProps) {
   const shimmerChars = useShimmer(text, baseColor);
   return shimmerChars.map(({ char, color }, i) => (
     <Text key={i} color={color}>
@@ -102,6 +110,30 @@ export function ToolHeaderName({
   );
 }
 
+/** Columns between the name and the header parts or label beside it. */
+const HEADER_PARTS_GAP = 1;
+
+function getToolHeaderName(toolName: string, badge?: ToolHeaderBadge): string {
+  return badge?.text ?? getDisplayNameForTool(toolName);
+}
+
+/**
+ * The columns a header's parts may fill on a header row `contentWidth` wide:
+ * the row less the name ToolHeader draws beside them and the gap after it.
+ */
+export function getToolHeaderPartsWidth(
+  contentWidth: number,
+  toolName: string,
+  badge?: ToolHeaderBadge
+): number {
+  return Math.max(
+    0,
+    contentWidth -
+      displayWidth(getToolHeaderName(toolName, badge)) -
+      HEADER_PARTS_GAP
+  );
+}
+
 interface ToolHeaderProps {
   toolName: string;
   headerLabel?: string;
@@ -110,10 +142,12 @@ interface ToolHeaderProps {
   badge?: ToolHeaderBadge;
   isPending?: boolean;
   /** Available width (columns) for the header row */
-  contentWidth?: number;
+  contentWidth: number;
   nameColor?: string;
   paramColor?: string;
   pendingBaseColor?: string;
+  /** Only the input, under a row that already names the tool. */
+  hideName?: boolean;
 }
 
 export function ToolHeader({
@@ -127,11 +161,10 @@ export function ToolHeader({
   nameColor,
   paramColor,
   pendingBaseColor,
+  hideName = false,
 }: ToolHeaderProps) {
-  const headerWidth = contentWidth ?? 80;
-
   const displayName = useMemo(
-    () => badge?.text ?? getDisplayNameForTool(toolName),
+    () => getToolHeaderName(toolName, badge),
     [toolName, badge]
   );
 
@@ -143,7 +176,11 @@ export function ToolHeader({
     if (headerParts && headerParts.length > 0) {
       const normalParts = headerParts.filter((p) => !p.rightAligned);
       return (
-        <Box marginLeft={1} flexShrink={1} flexDirection="row">
+        <Box
+          marginLeft={hideName ? 0 : HEADER_PARTS_GAP}
+          flexShrink={1}
+          flexDirection="row"
+        >
           {normalParts.map((part, index) => (
             <Text
               key={index}
@@ -166,7 +203,11 @@ export function ToolHeader({
     // Fall back to simple string label
     if (headerLabel && headerLabel.length > 0) {
       return (
-        <Box marginLeft={1} flexShrink={1} flexDirection="row">
+        <Box
+          marginLeft={hideName ? 0 : HEADER_PARTS_GAP}
+          flexShrink={1}
+          flexDirection="row"
+        >
           <Text wrap="wrap" color={TOOL_COLOR}>
             {headerLabel}
           </Text>
@@ -177,23 +218,16 @@ export function ToolHeader({
     return null;
   };
 
-  // MCP ("server___tool") and connector ("app__capability") names share the
-  // "SOURCE: capability" display shape, so both get the split two-tone header.
-  const hasNamespacedName =
-    toolName.includes('___') || parseConnectorToolName(toolName) !== null;
-  const mcpParts = useMemo(() => {
-    if (!hasNamespacedName) return null;
-    const colonIdx = displayName.indexOf(': ');
-    if (colonIdx === -1) return null;
-    return {
-      serverName: displayName.slice(0, colonIdx + 2),
-      toolPart: displayName.slice(colonIdx + 2),
-    };
-  }, [hasNamespacedName, displayName]);
+  // A namespaced name keeps its namespace still while pending, so only the
+  // capability shimmers. A badge replaces the name, so it has no parts.
+  const namespaced = useMemo(
+    () => (badge ? null : getNamespacedToolName(toolName)),
+    [toolName, badge]
+  );
 
   const pendingName = (
     <ShimmerText
-      text={mcpParts ? mcpParts.toolPart : displayName}
+      text={namespaced ? namespaced.capability : displayName}
       baseColor={pendingBaseColor ?? COLORS.text.muted}
     />
   );
@@ -202,13 +236,15 @@ export function ToolHeader({
   const hasRightAligned = rightAlignedParts && rightAlignedParts.length > 0;
 
   return (
-    <Box flexDirection="row" width={headerWidth}>
+    <Box flexDirection="row" width={contentWidth} overflowX="hidden">
       <Box flexShrink={1} flexDirection="row">
-        <Box flexShrink={0}>
+        <Box flexShrink={0} display={hideName ? 'none' : 'flex'}>
           {isPending ? (
             <Text bold>
-              {mcpParts && (
-                <Text color={TOOL_NAME_COLOR}>{mcpParts.serverName}</Text>
+              {namespaced && (
+                <Text color={TOOL_NAME_COLOR}>
+                  {namespaced.namespace} {TOOL_NAMESPACE_ARROW}{' '}
+                </Text>
               )}
               {pendingName}
             </Text>

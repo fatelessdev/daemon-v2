@@ -168,10 +168,13 @@ class CommandRegistryImpl implements SlashCommandRegistry {
     const { args } = parsedCommandText;
     const rawArgs = extractRawArgs(commandText);
 
-    // Customer telemetry for slash command invocations
-    CustomerMetrics.addToCounter(MetricName.SLASH_COMMAND_INVOCATIONS, 1, {
-      [AttributeName.SLASH_COMMAND_NAME]: commandName,
-    });
+    // Skill resolvers own their metrics across execute, deferred and embedded
+    // paths, and only count a successfully activated skill.
+    if (registration.source !== SlashCommandSource.Skill) {
+      CustomerMetrics.addToCounter(MetricName.SLASH_COMMAND_INVOCATIONS, 1, {
+        [AttributeName.SLASH_COMMAND_NAME]: commandName,
+      });
+    }
 
     try {
       const result = await registration.command.execute(args, context, rawArgs);
@@ -292,6 +295,7 @@ class CommandRegistryImpl implements SlashCommandRegistry {
     try {
       return await command.resolveDeferredPrompt(args, context, rawArgs);
     } catch (error) {
+      context.signal?.throwIfAborted();
       logException(error, 'Error resolving deferred command');
       return { handled: true, shouldRunAgent: false };
     }
@@ -327,6 +331,13 @@ function getCommandRegistry(): CommandRegistryImpl {
   return (
     getAgentScopedService(commandRegistryDescriptor) ?? processCommandRegistry
   );
+}
+
+/** Empties the process registry; agent-scoped registries end with their scope. */
+export function resetCommandRegistryForTesting(): void {
+  for (const source of Object.values(SlashCommandSource)) {
+    processCommandRegistry.replaceSource(source, []);
+  }
 }
 
 export const commandRegistry = new Proxy(processCommandRegistry, {

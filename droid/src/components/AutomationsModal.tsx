@@ -4,7 +4,11 @@ import { useTranslation } from 'react-i18next';
 
 import { AutomationCreationSource } from '@factory/common/automations';
 import { buildAutomationSlug } from '@factory/utils/automations';
-import { formatCronTime } from '@factory/utils/crons';
+import {
+  compareCronRecords,
+  formatCronCadence,
+  formatCronTime,
+} from '@factory/utils/crons';
 
 import { COLORS } from '@/components/chat/themedColors';
 import { CadenceChips } from '@/components/common/CadenceChips';
@@ -18,6 +22,8 @@ import {
 } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { TextInput } from '@/components/common/TextInput';
+import { LoopRow, useLoopControls } from '@/components/LoopModal';
+import { useCountdownTick } from '@/hooks/useCountdownTick';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { NamedKey } from '@/keyboard/enums';
 import { isKey, plainChar } from '@/keyboard/keyEventMatcher';
@@ -31,9 +37,13 @@ import {
 } from '@/services/automations/automationActions';
 import { AUTOMATION_SCHEDULE_CHIPS } from '@/services/automations/constants';
 import type { LocalAutomationRunRecord } from '@/services/automations/types';
+import { previewPrompt, shortId } from '@/services/crons/format';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
-import type { AutomationEntry } from '@factory/droid-sdk-core/protocol/daemon';
+import type {
+  AutomationEntry,
+  CronRecord,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import type { ReactNode } from 'react';
 
 type Focus =
@@ -56,14 +66,34 @@ const GUIDANCE_MAX_VISIBLE_ROWS = 3;
 type Screen = 'browse' | 'paused' | 'details' | 'create';
 type DetailsParent = 'browse' | 'paused';
 
+/** One listed automation: a job, or a timer of the session. */
+type ManagedAutomation =
+  | { kind: 'job'; entry: AutomationEntry }
+  | { kind: 'timer'; entry: CronRecord };
+
+/** A job and a timer may share an id, so a row's key begins with its kind. */
+function automationRowKey({ kind, entry }: ManagedAutomation): string {
+  return `${kind}:${entry.id}`;
+}
+
+// A loop has no name: its id leads, then its prompt as /loop excerpts it.
+function automationName({ kind, entry }: ManagedAutomation): string {
+  return kind === 'timer'
+    ? `${shortId(entry.id)} ${previewPrompt(entry)}`
+    : entry.name;
+}
+
 type BrowseItem =
-  | { kind: 'automation'; automation: AutomationEntry }
+  | { kind: 'automation'; automation: ManagedAutomation }
   | { kind: 'create' }
   | { kind: 'paused' };
 
 interface AutomationsModalProps {
   width: number;
   automations: AutomationEntry[];
+  /** Already scoped to the current session and machine by the app. */
+  sessionTimers: readonly CronRecord[];
+  onTimersChanged: () => void;
   isLoading: boolean;
   /** Effective pane height budget from PaneHost; sizes the visible-row count. */
   paneHeight?: number;
@@ -147,18 +177,48 @@ function buildAutomationDetailLines(
 }
 
 interface AutomationRowProps {
-  automation: AutomationEntry;
+  automation: ManagedAutomation;
   isSelected: boolean;
 }
 
 function AutomationRow({ automation, isSelected }: AutomationRowProps) {
   const accent = isSelected ? COLORS.primary : COLORS.text.secondary;
+  const schedule =
+    automation.kind === 'timer'
+      ? formatCronCadence(automation.entry.schedule.expression)
+      : automation.entry.schedule;
   return (
-    <Text color={accent}>
-      {`${isSelected ? '\u25b8' : ' '} ${displayValue(automation.name)} [${
-        automation.status
-      }] ${automation.schedule ? `\u00b7 ${displayValue(automation.schedule)}` : ''}`}
+    <Text
+      color={accent}
+      // The window counts one row for each entry.
+      wrap={automation.kind === 'timer' ? 'truncate-middle' : 'wrap'}
+    >
+      {`${isSelected ? '\u25b8' : ' '} ${displayValue(automationName(automation))} [${
+        automation.entry.status
+      }] ${schedule ? `\u00b7 ${displayValue(schedule)}` : ''}`}
     </Text>
+  );
+}
+
+/** The open loop, drawn as /loop draws the row its cursor is on. */
+function OpenLoop({
+  loop,
+  isStopAsked,
+}: {
+  loop: CronRecord;
+  isStopAsked: boolean;
+}) {
+  const now = useCountdownTick();
+  return (
+    <LoopRow
+      task={loop}
+      isSelected
+      isFocused
+      // The question stands in for the lines, which may be taller than the pane.
+      isExpanded={!isStopAsked}
+      isConfirming={isStopAsked}
+      now={now}
+    />
   );
 }
 
@@ -180,6 +240,8 @@ function FormTextField({
 export function AutomationsModal({
   width,
   automations,
+  sessionTimers,
+  onTimersChanged,
   isLoading,
   paneHeight,
   onCancel,
@@ -189,21 +251,31 @@ export function AutomationsModal({
 }: AutomationsModalProps) {
   const { t } = useTranslation('commands');
   const machineId = machine?.id;
-  const sortedAutomations = useMemo(
-    () =>
-      automations.toSorted((left, right) =>
-        left.name.localeCompare(right.name)
-      ),
-    [automations]
+  // Timers lead in /loop's order; jobs follow in the order of their names as
+  // saved.
+  const sortedAutomations = useMemo<ManagedAutomation[]>(
+    () => [
+      ...sessionTimers
+        .toSorted(compareCronRecords)
+        .map((entry) => ({ kind: 'timer' as const, entry })),
+      ...automations
+        .toSorted((left, right) => left.name.localeCompare(right.name))
+        .map((entry) => ({ kind: 'job' as const, entry })),
+    ],
+    [automations, sessionTimers]
   );
   const activeAutomations = useMemo(
     () =>
-      sortedAutomations.filter((automation) => automation.status !== 'paused'),
+      sortedAutomations.filter(
+        (automation) => automation.entry.status !== 'paused'
+      ),
     [sortedAutomations]
   );
   const pausedAutomations = useMemo(
     () =>
-      sortedAutomations.filter((automation) => automation.status === 'paused'),
+      sortedAutomations.filter(
+        (automation) => automation.entry.status === 'paused'
+      ),
     [sortedAutomations]
   );
   const browseItems = useMemo<BrowseItem[]>(
@@ -221,9 +293,12 @@ export function AutomationsModal({
   // The lists window to the pane budget; only the create form sizes the pane.
   const contentRef = useMeasuredPaneContent(screen === 'create');
   const [focus, setFocus] = useState<Focus>('name');
-  const [detailAutomationId, setDetailAutomationId] = useState<string | null>(
-    null
-  );
+  // The open entry's kind is kept with its id, which a job and a timer may
+  // share.
+  const [detailAutomationKey, setDetailAutomationKey] = useState<{
+    kind: ManagedAutomation['kind'];
+    id: string;
+  } | null>(null);
   const [detailsParent, setDetailsParent] = useState<DetailsParent>('browse');
   const [runHistory, setRunHistory] = useState<
     Record<string, LocalAutomationRunRecord[]>
@@ -237,16 +312,57 @@ export function AutomationsModal({
   const [memoryStrategy, setMemoryStrategy] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [isSubmitting, setIsSubmitting] = useState(false);
+  // The kind whose request is out. A timer's says /loop's word, and offers no
+  // key under the frame until it settles.
+  const [submitting, setSubmitting] = useState<
+    ManagedAutomation['kind'] | null
+  >(null);
 
   const selectedChip = AUTOMATION_SCHEDULE_CHIPS[chipIndex];
   const isCustomChip = chipIndex === CUSTOM_CHIP_INDEX;
   const detailAutomation = sortedAutomations.find(
-    (automation) => automation.id === detailAutomationId
+    ({ kind, entry }) =>
+      kind === detailAutomationKey?.kind && entry.id === detailAutomationKey.id
   );
-  const detailRuns = detailAutomationId
-    ? (runHistory[detailAutomationId] ?? [])
-    : [];
+  const detailRuns =
+    detailAutomationKey?.kind === 'job'
+      ? (runHistory[detailAutomationKey.id] ?? [])
+      : [];
+  // An open timer is /loop's row, under /loop's keys.
+  const isTimerOpen =
+    screen === 'details' && detailAutomationKey?.kind === 'timer';
+  const openLoop =
+    isTimerOpen && detailAutomation?.kind === 'timer'
+      ? detailAutomation.entry
+      : null;
+  // One request at a time: while it is out no key is the loop's.
+  const keyedLoop = submitting ? null : openLoop;
+  const loopControls = useLoopControls({
+    loops: keyedLoop ? [keyedLoop] : [],
+    setError,
+    setNotice,
+    setIsSubmitting: (isOut) => setSubmitting(isOut ? 'timer' : null),
+    onChanged: (answer) => {
+      onTimersChanged();
+      if (answer === 'stopped') {
+        // Not left to the list, which would call the loop gone, nor on a
+        // Paused list that Esc went back to and the stop emptied.
+        setScreen('browse');
+        setNotice(null);
+      } else if (answer) {
+        // Back follows the answer, not the list's last read, as a job's does.
+        setDetailsParent(answer.status === 'paused' ? 'paused' : 'browse');
+      }
+    },
+  });
+  // The list alone says an open timer is gone: once it no longer holds the
+  // timer and no request of the timer's is out, whose answer may yet close
+  // the details itself.
+  if (isTimerOpen && !detailAutomation && submitting !== 'timer') {
+    setScreen('browse');
+    setError(null);
+    setNotice(t('automations.modal.timerUnavailable'));
+  }
 
   // Canonical menu-list selection (CLI-2129): one instance per screen's list,
   // keyed by automation/run id so the cursor follows rows across refreshes; a
@@ -260,16 +376,16 @@ export function AutomationsModal({
     rows: browseItems,
     rowKey: (item) =>
       item.kind === 'automation'
-        ? `automation:${item.automation.id}`
+        ? automationRowKey(item.automation)
         : item.kind,
   });
   const {
     selectedIndex: pausedIndex,
     handleArrow: handlePausedArrow,
     selectKey: selectPausedKey,
-  } = useMenuListSelection<AutomationEntry>({
+  } = useMenuListSelection<ManagedAutomation>({
     rows: pausedAutomations,
-    rowKey: (automation) => automation.id,
+    rowKey: automationRowKey,
   });
   const {
     selectedIndex: runIndex,
@@ -301,15 +417,25 @@ export function AutomationsModal({
     fallbackRows: AUTOMATIONS_LIST_FALLBACK_ROWS,
     minRows: AUTOMATIONS_LIST_MIN_ROWS,
   });
+  // Jobs an earlier read left stay undrawn while they are read again.
+  const listedActive = isLoading
+    ? activeAutomations.filter(({ kind }) => kind === 'timer')
+    : activeAutomations;
   const activeWindow = getWindowedListSlice({
-    items: activeAutomations,
+    items: listedActive,
     // Selection can rest on the create/paused actions (index past the active
     // list); clamp so the window shows the tail of the active list then.
     selectedIndex: Math.min(
       browseIndex,
       Math.max(0, activeAutomations.length - 1)
     ),
-    visibleCount: listVisibleCount,
+    // Loops and jobs each stand under a heading, and the chrome counts one.
+    visibleCount:
+      listVisibleCount > 1 &&
+      listedActive[0]?.kind === 'timer' &&
+      listedActive.at(-1)?.kind === 'job'
+        ? listVisibleCount - 1
+        : listVisibleCount,
     anchorRow: AUTOMATIONS_LIST_ANCHOR_ROW,
   });
   const pausedWindow = getWindowedListSlice({
@@ -318,9 +444,10 @@ export function AutomationsModal({
     visibleCount: listVisibleCount,
     anchorRow: AUTOMATIONS_LIST_ANCHOR_ROW,
   });
-  const detailLines = detailAutomation
-    ? buildAutomationDetailLines(detailAutomation, t)
-    : [];
+  const detailLines =
+    detailAutomation?.kind === 'job'
+      ? buildAutomationDetailLines(detailAutomation.entry, t)
+      : [];
   const visibleDetailLines = detailLines.slice(
     0,
     Math.max(0, listVisibleCount)
@@ -378,14 +505,19 @@ export function AutomationsModal({
   }, []);
 
   const openDetails = useCallback(
-    async (automation: AutomationEntry, parent: DetailsParent) => {
-      setDetailAutomationId(automation.id);
+    async (
+      { kind, entry: automation }: ManagedAutomation,
+      parent: DetailsParent
+    ) => {
+      setDetailAutomationKey({ kind, id: automation.id });
       setDetailsParent(parent);
       selectRunKey(null);
       setScreen('details');
       setError(null);
       setNotice(null);
       if (
+        // Runs are a job's.
+        kind === 'timer' ||
         !automation.isValid ||
         runHistory[automation.id] !== undefined ||
         historyLoadingId === automation.id
@@ -422,7 +554,7 @@ export function AutomationsModal({
     }
     setError(null);
     setNotice(null);
-    setIsSubmitting(true);
+    setSubmitting('job');
     try {
       await createLocalAutomation(
         {
@@ -454,7 +586,7 @@ export function AutomationsModal({
     } catch (caughtError) {
       setError(formatError(caughtError));
     } finally {
-      setIsSubmitting(false);
+      setSubmitting(null);
     }
   }, [
     customSchedule,
@@ -471,17 +603,22 @@ export function AutomationsModal({
   ]);
 
   const handleTogglePaused = useCallback(async () => {
-    if (!selectedAutomation?.isValid) return;
+    if (
+      selectedAutomation?.kind !== 'job' ||
+      !selectedAutomation.entry.isValid
+    ) {
+      return;
+    }
     setError(null);
     setNotice(null);
-    setIsSubmitting(true);
+    setSubmitting('job');
     try {
-      if (selectedAutomation.status === 'paused') {
-        await resumeLocalAutomation(selectedAutomation.id, machineId);
+      if (selectedAutomation.entry.status === 'paused') {
+        await resumeLocalAutomation(selectedAutomation.entry.id, machineId);
         setDetailsParent('browse');
         setNotice(t('automations.modal.resumed'));
       } else {
-        await pauseLocalAutomation(selectedAutomation.id, machineId);
+        await pauseLocalAutomation(selectedAutomation.entry.id, machineId);
         setDetailsParent('paused');
         setNotice(t('automations.modal.paused'));
       }
@@ -489,7 +626,7 @@ export function AutomationsModal({
     } catch (caughtError) {
       setError(formatError(caughtError));
     } finally {
-      setIsSubmitting(false);
+      setSubmitting(null);
     }
   }, [machineId, onChanged, selectedAutomation, t]);
 
@@ -502,7 +639,7 @@ export function AutomationsModal({
     }
     setError(null);
     setNotice(t('automations.modal.detail.openingSession'));
-    setIsSubmitting(true);
+    setSubmitting('job');
     try {
       const opened = await onOpenSession(run.sessionId);
       if (!opened) {
@@ -513,13 +650,14 @@ export function AutomationsModal({
       setNotice(null);
       setError(formatError(caughtError));
     } finally {
-      setIsSubmitting(false);
+      setSubmitting(null);
     }
   }, [selectedRun, onOpenSession, t]);
 
   useKeypressHandler(
     (event) => {
       const char = plainChar(event);
+      if (loopControls.handleKey(event, keyedLoop)) return;
       if (isKey(event, NamedKey.Escape)) {
         if (screen === 'browse') {
           onCancel();
@@ -534,7 +672,8 @@ export function AutomationsModal({
         }
         return;
       }
-      if (isSubmitting) return;
+      // A timer's keys are /loop's alone.
+      if (submitting || isTimerOpen) return;
 
       if (screen === 'browse') {
         if (isKey(event, NamedKey.UpArrow)) {
@@ -637,7 +776,7 @@ export function AutomationsModal({
   const title =
     screen === 'details' && detailAutomation
       ? t('automations.modal.detail.title', {
-          name: displayValue(detailAutomation.name),
+          name: displayValue(automationName(detailAutomation)),
         })
       : screen === 'paused'
         ? t('automations.modal.pausedTitle')
@@ -652,7 +791,11 @@ export function AutomationsModal({
       : screen === 'paused'
         ? t('automations.modal.helpPaused')
         : screen === 'details'
-          ? t('automations.modal.helpDetail')
+          ? !isTimerOpen
+            ? t('automations.modal.helpDetail')
+            : loopControls.stopId
+              ? t('loop.modal.helpConfirm')
+              : t('automations.modal.helpTimer')
           : focus === 'schedule'
             ? t('automations.modal.helpSchedule')
             : GUIDANCE_FIELDS.has(focus)
@@ -666,32 +809,64 @@ export function AutomationsModal({
     onDownArrowAtBottom: () => cycleFormFocus(1),
   } as const;
 
+  // A window's rows: the chat's loops, which lead, apart from the jobs.
+  const drawRows = (
+    { windowStart, visibleItems }: typeof activeWindow,
+    selectedIndex: number
+  ) => {
+    const rows = visibleItems.map((automation, i) => (
+      <AutomationRow
+        key={automationRowKey(automation)}
+        automation={automation}
+        isSelected={windowStart + i === selectedIndex}
+      />
+    ));
+    const loopCount = visibleItems.filter(
+      ({ kind }) => kind === 'timer'
+    ).length;
+    return { loops: rows.slice(0, loopCount), jobs: rows.slice(loopCount) };
+  };
+  const activeRows = drawRows(activeWindow, browseIndex);
+  const pausedRows = drawRows(pausedWindow, pausedIndex);
+  const loopsHeader = (
+    <Text color={COLORS.text.secondary}>
+      {t('loop.modal.scheduledTasksHeader')}
+    </Text>
+  );
+
   return (
     <Box ref={contentRef} flexDirection="column" flexShrink={0}>
-      <MenuContainer title={title} helpText={helpText} width={width}>
+      <MenuContainer
+        title={title}
+        helpText={submitting === 'timer' ? '' : helpText}
+        width={width}
+      >
         <Box flexDirection="column">
+          {openLoop && (
+            <OpenLoop
+              loop={openLoop}
+              isStopAsked={loopControls.stopId !== null}
+            />
+          )}
+
           {screen === 'browse' && (
             <Box flexDirection="column">
+              {activeRows.loops.length > 0 && loopsHeader}
+              {activeRows.loops}
               {isLoading ? (
                 <Text color={COLORS.text.muted}>
                   {t('automations.modal.loading')}
                 </Text>
               ) : (
                 <>
-                  <Text color={COLORS.text.secondary}>
-                    {t('automations.modal.activeHeader')}
-                  </Text>
+                  {(activeRows.jobs.length > 0 ||
+                    activeRows.loops.length === 0) && (
+                    <Text color={COLORS.text.secondary}>
+                      {t('automations.modal.activeHeader')}
+                    </Text>
+                  )}
                   {activeAutomations.length > 0 ? (
-                    activeWindow.visibleItems.map((automation, i) => {
-                      const index = activeWindow.windowStart + i;
-                      return (
-                        <AutomationRow
-                          key={automation.id}
-                          automation={automation}
-                          isSelected={index === browseIndex}
-                        />
-                      );
-                    })
+                    activeRows.jobs
                   ) : (
                     <Text color={COLORS.text.muted}>
                       {t('automations.modal.noActive')}
@@ -725,24 +900,22 @@ export function AutomationsModal({
           )}
 
           {screen === 'paused' && (
+            // The chrome counts a heading and actions this list does not
+            // draw: its loops' heading and the blank row take their rows.
             <Box flexDirection="column">
-              {pausedWindow.visibleItems.map((automation, i) => {
-                const index = pausedWindow.windowStart + i;
-                return (
-                  <AutomationRow
-                    key={automation.id}
-                    automation={automation}
-                    isSelected={index === pausedIndex}
-                  />
-                );
-              })}
+              {pausedRows.loops.length > 0 && loopsHeader}
+              {pausedRows.loops}
+              {pausedRows.loops.length > 0 && pausedRows.jobs.length > 0 && (
+                <Text> </Text>
+              )}
+              {pausedRows.jobs}
             </Box>
           )}
 
-          {screen === 'details' && detailAutomation && (
+          {screen === 'details' && detailAutomation?.kind === 'job' && (
             <Box flexDirection="column">
               {visibleDetailLines.map((line) => (
-                <Box key={`${detailAutomation.id}-detail-${line.label}`}>
+                <Box key={`${detailAutomation.entry.id}-detail-${line.label}`}>
                   <Text color={COLORS.text.muted}>{line.label}: </Text>
                   <Text color={COLORS.text.secondary}>{line.value}</Text>
                 </Box>
@@ -751,7 +924,7 @@ export function AutomationsModal({
                 <Text color={COLORS.text.secondary}>
                   {t('automations.modal.detail.recentRuns')}
                 </Text>
-                {historyLoadingId === detailAutomation.id ? (
+                {historyLoadingId === detailAutomation.entry.id ? (
                   <Text color={COLORS.text.muted}>
                     {t('automations.modal.detail.loadingRuns')}
                   </Text>
@@ -884,8 +1057,12 @@ export function AutomationsModal({
             </Box>
           )}
 
-          {isSubmitting && (
-            <Text color={COLORS.primary}>{t('automations.modal.saving')}</Text>
+          {submitting && (
+            <Text color={COLORS.primary}>
+              {submitting === 'timer'
+                ? t('loop.modal.starting')
+                : t('automations.modal.saving')}
+            </Text>
           )}
           {notice && <Text color={COLORS.success}>{notice}</Text>}
           {error && <Text color={COLORS.error}>{error}</Text>}

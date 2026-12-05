@@ -49,13 +49,10 @@ export function ruleMatchesLowered(
   lowered: LoweredCommand
 ): boolean {
   if (rule.decision === 'allow') {
-    if (!lowered.proven) return false;
-    const argvs = lowered.segments
-      .filter((segment) => segment.normalized !== null)
-      .map((segment) => segment.argv)
-      .filter((argv) => argv.length > 0);
+    const targets = lowered.grantSegments;
     return (
-      argvs.length > 0 && argvs.every((argv) => ruleMatchesArgv(rule, argv))
+      !!targets?.length &&
+      targets.every(({ argv }) => ruleMatchesArgv(rule, argv))
     );
   }
 

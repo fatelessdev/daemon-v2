@@ -65,14 +65,68 @@ type ScratchIndexStagingOutcome = 'rejected' | 'staged' | 'unsupported';
 
 const MAX_UNTRACKED_FILES_TO_INSPECT = 1000;
 
+/**
+ * Untracked directories one `ls-files` is asked to expand. Each is an
+ * argument, and past this many the paths risk outgrowing a command line.
+ */
+const MAX_UNTRACKED_DIRECTORIES_TO_EXPAND = 200;
+
 /** git's exit code for a command it could not parse, as opposed to one it ran. */
 const GIT_USAGE_ERROR_EXIT_CODE = 129;
+
+/** The fsmonitor `core.fsmonitor` configures, as a label that is safe to log. */
+type FsmonitorState =
+  | 'fsmonitor_builtin'
+  | 'fsmonitor_hook'
+  | 'fsmonitor_legacy_builtin'
+  | 'fsmonitor_off';
+
+/** Why untracked files were listed by `ls-files` rather than `git status`. */
+type StatusListingDecline =
+  | 'expansion_failed'
+  | 'fsmonitor_off'
+  | 'fsmonitor_unsupported'
+  | 'git_too_old'
+  | 'mode_unsupported'
+  | 'prefix_unknown'
+  | 'status_failed'
+  | 'untracked_cache_off';
+
+/**
+ * The untracked files and the listing that named them; `source` and `reason`
+ * are fixed labels that are safe to log.
+ */
+interface UntrackedListing {
+  files: string[] | null;
+  source: 'ls_files' | 'status_all' | 'status_normal';
+  /** Set when `source` is `ls_files`. */
+  reason?: StatusListingDecline;
+}
+
+/** How this diff's untracked files were listed, and what that cost. */
+type UntrackedListingSummary = Omit<UntrackedListing, 'files'> & {
+  count: number;
+  durationMs: number;
+};
 
 const HUNK_HEADER_PATTERN = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/;
 
 interface GitDiffDataBuilderParams {
   baseBranch: string;
+  /**
+   * Limits the diffs of tracked files, their line counts and the commits to
+   * `cwd`. Git answers those for the whole repository otherwise, whichever
+   * folder of it `cwd` is. Untracked files are listed under `cwd` either way.
+   */
+  confineToCwd?: boolean;
   cwd: string;
+  /** The fsmonitor `readFsmonitorConfig` found configured for this diff. */
+  fsmonitor: FsmonitorState;
+  /**
+   * What `git --version` printed. It decides whether the untracked cache can
+   * list untracked files; without it they are listed by a full walk.
+   */
+  gitVersion?: string;
   maxDiffSize: number;
   runGitCommand: GitCommandRunner;
   runGitCommandWithStderr: GitCommandWithStderrRunner;
@@ -339,6 +393,373 @@ async function stageUntrackedIntoScratchIndex({
 }
 
 /**
+ * The untracked entries of `git status --porcelain=v2 -z --no-renames` output
+ * that lie under `prefix`, relative to it: the form `ls-files --others` reports
+ * from that directory.
+ */
+function parseUntrackedStatusEntries(output: string, prefix: string): string[] {
+  const marker = `? ${prefix}`;
+  return output
+    .split('\0')
+    .filter((entry) => entry.length > marker.length && entry.startsWith(marker))
+    .map((entry) => entry.slice(marker.length));
+}
+
+/**
+ * Why `fsmonitor` cannot spare `git status` its checks, or null when it can.
+ * Git ships its own daemon only for macOS and Windows; elsewhere a boolean
+ * `core.fsmonitor` leaves git with no fsmonitor at all, while a hook runs
+ * anywhere.
+ */
+function fsmonitorDecline(
+  fsmonitor: FsmonitorState
+): StatusListingDecline | null {
+  if (fsmonitor === 'fsmonitor_off') {
+    return 'fsmonitor_off';
+  }
+  if (
+    fsmonitor === 'fsmonitor_builtin' &&
+    process.platform !== 'darwin' &&
+    process.platform !== 'win32'
+  ) {
+    return 'fsmonitor_unsupported';
+  }
+  return null;
+}
+
+/**
+ * How to ask `git status` for untracked files when that is cheaper than
+ * `ls-files`, or why it is not: `cwd`'s path from the repository root, and
+ * the `--untracked-files` mode whose answer comes from the untracked cache.
+ *
+ * Status answers from the untracked cache only from git 2.37 on, and only when
+ * the cache is enabled and the mode asked for is also the configured
+ * `status.showUntrackedFiles`, which unset means `normal`; otherwise it walks
+ * the whole worktree just as `ls-files` does, and checks every tracked file
+ * besides. Even from the cache it checks every tracked file and cached
+ * directory in the repository, while `ls-files` walks only `cwd`. Unless
+ * fsmonitor tells git which of those changed, the checks cost more than the
+ * walk they save, at the root as well.
+ */
+async function resolveStatusListing({
+  cwd,
+  fsmonitor,
+  gitVersion,
+  runGitCommand,
+}: {
+  cwd: string;
+  fsmonitor: FsmonitorState;
+  gitVersion: string | undefined;
+  runGitCommand: GitCommandRunner;
+}): Promise<
+  | { prefix: string; untrackedFiles: 'all' | 'normal' }
+  | { declined: StatusListingDecline }
+> {
+  const version = /^git version (\d+)\.(\d+)/.exec(gitVersion ?? '');
+  const [major, minor] = version
+    ? [Number(version[1]), Number(version[2])]
+    : [0, 0];
+  if (major < 2 || (major === 2 && minor < 37)) {
+    return { declined: 'git_too_old' };
+  }
+  const declined = fsmonitorDecline(fsmonitor);
+  if (declined) {
+    return { declined };
+  }
+
+  const [configuredMode, untrackedCache, manyFiles, prefix] = await Promise.all(
+    [
+      runGitCommand(['config', '--get', 'status.showUntrackedFiles'], cwd),
+      // git reads its own boolean spellings. `keep`, like any value that is
+      // not one, fails the read and leaves git's default, which
+      // feature.manyFiles turns on; alone it only keeps a cache some earlier
+      // command wrote, which nothing here can see, so it counts as off.
+      runGitCommand(
+        ['config', '--type=bool', '--get', 'core.untrackedCache'],
+        cwd
+      ),
+      runGitCommand(
+        ['config', '--type=bool', '--get', 'feature.manyFiles'],
+        cwd
+      ),
+      runGitCommand(['rev-parse', '--show-prefix'], cwd, undefined, {
+        preserveWhitespace: true,
+      }),
+    ]
+  );
+  const isCacheEnabled =
+    untrackedCache === 'true' ||
+    (untrackedCache === null && manyFiles === 'true');
+  // `no` leaves the cache without the untracked files to answer from.
+  const untrackedFiles =
+    configuredMode === 'all'
+      ? 'all'
+      : configuredMode === null || configuredMode === 'normal'
+        ? 'normal'
+        : null;
+  if (untrackedFiles === null) {
+    return { declined: 'mode_unsupported' };
+  }
+  if (!isCacheEnabled) {
+    return { declined: 'untracked_cache_off' };
+  }
+  if (prefix === null) {
+    logWarn(
+      '[Daemon] Untracked listing fell back to ls-files: cwd prefix unknown'
+    );
+    return { declined: 'prefix_unknown' };
+  }
+
+  return { prefix: prefix.replace(/\n$/, ''), untrackedFiles };
+}
+
+/**
+ * What `ls-files --others --exclude-standard` lists from `cwd`, or below
+ * `directories` alone when given; null when git could not list it. -z keeps
+ * paths verbatim; git C-quotes anything unusual otherwise, and a quoted path
+ * would not match the file it names.
+ */
+async function listOtherFiles({
+  cwd,
+  directories,
+  runGitCommand,
+}: {
+  cwd: string;
+  directories?: string[];
+  runGitCommand: GitCommandRunner;
+}): Promise<string[] | null> {
+  const listing = ['ls-files', '--others', '--exclude-standard', '-z'];
+  const listed = await runGitCommand(
+    directories
+      ? // Literal, because a bare entry is a glob that would also list the
+        // untracked files of any other directory the pattern matches. The
+        // option rather than :(literal), which an inherited
+        // GIT_LITERAL_PATHSPECS makes part of the name.
+        ['--literal-pathspecs', ...listing, '--', ...directories]
+      : listing,
+    cwd,
+    undefined,
+    // Trimming would eat the leading space of a first path like " notes.md".
+    { preserveWhitespace: true }
+  );
+  return listed === null
+    ? null
+    : listed.split('\0').filter((file) => file.trim());
+}
+
+/**
+ * The untracked paths under `cwd` behind a `--untracked-files=normal` status,
+ * relative to it; null when they have to come from a full listing instead.
+ *
+ * That mode names a directory holding nothing tracked once, with a trailing
+ * slash, rather than each file in it. One `ls-files` limited to those
+ * directories lists what `ls-files` over the whole worktree would have listed
+ * below them, walking them alone.
+ */
+async function expandUntrackedStatusEntries({
+  cwd,
+  prefix,
+  runGitCommand,
+  status,
+}: {
+  cwd: string;
+  prefix: string;
+  runGitCommand: GitCommandRunner;
+  status: string;
+}): Promise<string[] | null> {
+  // `cwd` inside an untracked directory: status names the directory and says
+  // nothing of what is below it, and listing `cwd` walks only that.
+  const isCwdUntracked = parseUntrackedStatusEntries(status, '').some(
+    (entry) => entry.endsWith('/') && prefix.startsWith(entry)
+  );
+  if (isCwdUntracked) {
+    return null;
+  }
+
+  const entries = parseUntrackedStatusEntries(status, prefix);
+  const directories = entries.filter((entry) => entry.endsWith('/'));
+  if (directories.length === 0) {
+    return entries;
+  }
+  if (directories.length > MAX_UNTRACKED_DIRECTORIES_TO_EXPAND) {
+    logWarn(
+      '[Daemon] Untracked listing fell back to ls-files: too many untracked directories',
+      { count: directories.length }
+    );
+    return null;
+  }
+  // A name that is not UTF-8 was decoded with U+FFFD in place of its bytes,
+  // and no longer names the directory when handed back to git.
+  if (directories.some((directory) => directory.includes('\uFFFD'))) {
+    logWarn(
+      '[Daemon] Untracked listing fell back to ls-files: undecodable directory name'
+    );
+    return null;
+  }
+
+  const files = await listOtherFiles({ cwd, directories, runGitCommand });
+  if (files === null) {
+    logWarn(
+      '[Daemon] Untracked listing fell back to ls-files: directory expansion failed'
+    );
+    return null;
+  }
+
+  // Both listings are in path order, so each directory's files follow one
+  // another and take the directory's place.
+  const paths: string[] = [];
+  let next = 0;
+  for (const entry of entries) {
+    if (!entry.endsWith('/')) {
+      paths.push(entry);
+      continue;
+    }
+    const firstOfDirectory = next;
+    for (
+      let file = files[next];
+      file !== undefined && file.startsWith(entry);
+      file = files[next]
+    ) {
+      paths.push(file);
+      next++;
+    }
+    // Status names a directory only for the untracked files in it, so one
+    // that lists none was not the directory git was asked about.
+    if (next === firstOfDirectory) {
+      logWarn(
+        '[Daemon] Untracked listing fell back to ls-files: untracked directory listed no files'
+      );
+      return null;
+    }
+  }
+  return [...paths, ...files.slice(next)];
+}
+
+/**
+ * `core.fsmonitor` as git reads it for `cwd`: a boolean, or the path of a hook,
+ * which also turns fsmonitor on; null when unset. `--get` prints the value git
+ * applies whole, newlines included. `state` names the fsmonitor that configures,
+ * as a fixed label that is safe to log and never the hook's path. Git for
+ * Windows is the only git that still reads its older `core.useBuiltinFSMonitor`,
+ * and reads it as its fsmonitor-settings.c does: a boolean `core.fsmonitor`
+ * decides on its own, and otherwise that switch wins over a hook.
+ */
+export async function readFsmonitorConfig({
+  cwd,
+  gitVersion,
+  runGitCommand,
+}: {
+  cwd: string;
+  gitVersion: string | undefined;
+  runGitCommand: GitCommandRunner;
+}): Promise<{ setting: string | null; state: FsmonitorState }> {
+  const [setting, legacyBuiltin] = await Promise.all([
+    runGitCommand(
+      ['config', '--type=bool-or-str', '--get', 'core.fsmonitor'],
+      cwd
+    ),
+    /\.windows\./.test(gitVersion ?? '')
+      ? runGitCommand(
+          ['config', '--type=bool', '--get', 'core.useBuiltinFSMonitor'],
+          cwd
+        )
+      : null,
+  ]);
+  if (setting === 'true') return { setting, state: 'fsmonitor_builtin' };
+  if (setting === 'false') return { setting, state: 'fsmonitor_off' };
+  if (legacyBuiltin === 'true') {
+    return { setting, state: 'fsmonitor_legacy_builtin' };
+  }
+  return { setting, state: setting ? 'fsmonitor_hook' : 'fsmonitor_off' };
+}
+
+/**
+ * The untracked paths under `cwd`, relative to it, exactly as `ls-files
+ * --others --exclude-standard` lists them, or null when git could not list
+ * them; and which listing named them.
+ *
+ * `ls-files` walks the whole worktree on every call, unable to use the
+ * untracked cache or fsmonitor, and on a large checkout that walk alone can
+ * outlast the client's timeout. `git status` uses both, so it is asked instead
+ * wherever it is the cheaper of the two, in the mode the cache answers; the
+ * directories a `normal` status leaves unlisted are then listed on their own.
+ * Status names paths from the repository root, so they are narrowed to `cwd`
+ * afterwards: a pathspec would do that, but git bypasses the cache for any
+ * pathspec.
+ */
+async function listUntrackedFiles({
+  cwd,
+  fsmonitor,
+  gitVersion,
+  runGitCommand,
+}: {
+  cwd: string;
+  fsmonitor: FsmonitorState;
+  gitVersion: string | undefined;
+  runGitCommand: GitCommandRunner;
+}): Promise<UntrackedListing> {
+  const listing = await resolveStatusListing({
+    cwd,
+    fsmonitor,
+    gitVersion,
+    runGitCommand,
+  });
+  let reason: StatusListingDecline;
+  if ('declined' in listing) {
+    reason = listing.declined;
+  } else {
+    const status = await runGitCommand(
+      [
+        // Status otherwise takes index.lock to write back what it refreshed,
+        // which fails any git command the agent starts at the same moment.
+        // The cost: the untracked cache stays as of the last command that
+        // wrote it, so each call rereads the directories changed since.
+        '--no-optional-locks',
+        'status',
+        '--porcelain=v2',
+        '-z',
+        `--untracked-files=${listing.untrackedFiles}`,
+        // Neither changes which paths are untracked; both skip work that has
+        // no bearing on it, and without renames every record is one field.
+        '--ignore-submodules=all',
+        '--no-renames',
+      ],
+      cwd
+    );
+    if (status === null) {
+      // The walk below is the one that can outlast the client's timeout, so a
+      // request that silently takes it hides why it was slow.
+      logWarn(
+        '[Daemon] Untracked listing fell back to ls-files: status failed'
+      );
+      reason = 'status_failed';
+    } else if (listing.untrackedFiles === 'all') {
+      return {
+        files: parseUntrackedStatusEntries(status, listing.prefix),
+        source: 'status_all',
+      };
+    } else {
+      const expanded = await expandUntrackedStatusEntries({
+        cwd,
+        prefix: listing.prefix,
+        runGitCommand,
+        status,
+      });
+      if (expanded !== null) {
+        return { files: expanded, source: 'status_normal' };
+      }
+      reason = 'expansion_failed';
+    }
+  }
+
+  return {
+    files: await listOtherFiles({ cwd, runGitCommand }),
+    source: 'ls_files',
+    reason,
+  };
+}
+
+/**
  * The untracked set as git sees it now, or null when it cannot be listed.
  *
  * Deliberately not passed the scratch index: this has to reproduce the listing
@@ -346,20 +767,31 @@ async function stageUntrackedIntoScratchIndex({
  */
 async function relistUntrackedFiles({
   cwd,
+  fsmonitor,
+  gitVersion,
   runGitCommandWithStderr,
 }: {
   cwd: string;
+  fsmonitor: FsmonitorState;
+  gitVersion: string | undefined;
   runGitCommandWithStderr: GitCommandWithStderrRunner;
 }): Promise<Set<string> | null> {
-  const relisted = await runGitCommandWithStderr(
-    ['ls-files', '--others', '--exclude-standard', '-z'],
-    cwd
-  );
-  if (relisted.exitCode !== 0) {
-    return null;
-  }
+  const { files: relisted } = await listUntrackedFiles({
+    cwd,
+    fsmonitor,
+    gitVersion,
+    runGitCommand: async (args, dir, maxOutputSize, options) => {
+      const result = await runGitCommandWithStderr(
+        args,
+        dir,
+        maxOutputSize,
+        options
+      );
+      return result.exitCode === 0 ? result.stdout : null;
+    },
+  });
 
-  return new Set(relisted.stdout.split('\0').filter((file) => file.trim()));
+  return relisted === null ? null : new Set(relisted);
 }
 
 /**
@@ -383,6 +815,8 @@ async function relistUntrackedFiles({
  */
 async function collectUntrackedViaScratchIndex({
   cwd,
+  fsmonitor,
+  gitVersion,
   maxDiffSize,
   runGitCommandWithStderr,
   statsOnly,
@@ -390,6 +824,9 @@ async function collectUntrackedViaScratchIndex({
   branchSnapshot,
 }: {
   cwd: string;
+  /** For relisting, which a branch snapshot never does. */
+  fsmonitor?: FsmonitorState;
+  gitVersion?: string;
   maxDiffSize: number;
   runGitCommandWithStderr: GitCommandWithStderrRunner;
   statsOnly: boolean;
@@ -450,6 +887,8 @@ async function collectUntrackedViaScratchIndex({
       // listing, where conceding to the fallback costs a process per file.
       const current = await relistUntrackedFiles({
         cwd,
+        fsmonitor: fsmonitor ?? 'fsmonitor_off',
+        gitVersion,
         runGitCommandWithStderr,
       });
       if (!current) {
@@ -892,12 +1331,16 @@ async function collectUntrackedStats({
  */
 async function collectUntracked({
   cwd,
+  fsmonitor,
+  gitVersion,
   maxDiffSize,
   runGitCommandWithStderr,
   statsOnly,
   untrackedFiles,
 }: {
   cwd: string;
+  fsmonitor: FsmonitorState;
+  gitVersion: string | undefined;
   maxDiffSize: number;
   runGitCommandWithStderr: GitCommandWithStderrRunner;
   statsOnly: boolean;
@@ -911,6 +1354,8 @@ async function collectUntracked({
   const inspected = untrackedFiles.slice(0, MAX_UNTRACKED_FILES_TO_INSPECT);
   const batched = await collectUntrackedViaScratchIndex({
     cwd,
+    fsmonitor,
+    gitVersion,
     maxDiffSize,
     runGitCommandWithStderr,
     statsOnly,
@@ -940,10 +1385,12 @@ async function collectUntracked({
 async function getFileStats({
   cwd,
   diffRef,
+  pathspec,
   runGitCommand,
 }: {
   cwd: string;
   diffRef: string;
+  pathspec: string[];
   runGitCommand: GitCommandRunner;
 }): Promise<GitDiffStatMap> {
   const stats: GitDiffStatMap = new Map();
@@ -953,7 +1400,7 @@ async function getFileStats({
   // the line counts this used to spend two processes collecting. Raw lines are
   // the ones that start with ':'.
   const output = await runGitCommand(
-    ['diff', diffRef, '--no-renames', '--raw', '--numstat'],
+    ['diff', diffRef, '--no-renames', '--raw', '--numstat', ...pathspec],
     cwd
   );
 
@@ -1165,15 +1612,24 @@ export async function resolveGitDiffRefs(params: {
 
 export async function buildGitDiffData({
   baseBranch,
+  confineToCwd = false,
   cwd,
+  fsmonitor,
+  gitVersion,
   maxDiffSize,
   runGitCommand,
   runGitCommandWithStderr,
   statsOnly,
-}: GitDiffDataBuilderParams): Promise<GitDiffData & { refs: GitDiffRefs }> {
+}: GitDiffDataBuilderParams): Promise<
+  GitDiffData & { refs: GitDiffRefs; untrackedListing: UntrackedListingSummary }
+> {
   const { branchMergeBase, upstreamBranch, localDiffRef } =
     await resolveGitDiffRefs({ baseBranch, cwd, runGitCommand });
   const committedDiffRef = `${branchMergeBase}..HEAD`;
+  // `.` is `cwd`, where every command below runs. Git pairs renames only
+  // among the paths a pathspec leaves, so a file moved in from outside `cwd`
+  // reads as added and the path it had is not named.
+  const pathspec = confineToCwd ? ['--', '.'] : [];
 
   // The runner stops reading at maxDiffSize, so a large patch arrives cut at an
   // arbitrary byte and has to be rewound to a hunk a renderer can still parse.
@@ -1181,7 +1637,7 @@ export async function buildGitDiffData({
     statsOnly
       ? ''
       : truncateDiffAtHunkBoundary(
-          (await runGitCommand(['diff', ref], cwd, maxDiffSize, {
+          (await runGitCommand(['diff', ref, ...pathspec], cwd, maxDiffSize, {
             preserveWhitespace: true,
           })) || ''
         );
@@ -1199,28 +1655,34 @@ export async function buildGitDiffData({
     logOutput,
     trackedUnstagedDiff,
     unstagedStats,
-    untrackedOutput,
+    untrackedListing,
   ] = await Promise.all([
     readDiff(committedDiffRef),
-    getFileStats({ cwd, diffRef: committedDiffRef, runGitCommand }),
+    getFileStats({ cwd, diffRef: committedDiffRef, pathspec, runGitCommand }),
     readDiff(branchMergeBase),
-    getFileStats({ cwd, diffRef: branchMergeBase, runGitCommand }),
+    getFileStats({ cwd, diffRef: branchMergeBase, pathspec, runGitCommand }),
     readDiff(localDiffRef),
-    getFileStats({ cwd, diffRef: localDiffRef, runGitCommand }),
+    getFileStats({ cwd, diffRef: localDiffRef, pathspec, runGitCommand }),
     statsOnly
       ? Promise.resolve('')
-      : runGitCommand(['log', '--oneline', `${baseBranch}..HEAD`], cwd).then(
-          (value) => value || ''
-        ),
+      : runGitCommand(
+          ['log', '--oneline', `${baseBranch}..HEAD`, ...pathspec],
+          cwd
+        ).then((value) => value || ''),
     readDiff('HEAD'),
-    getFileStats({ cwd, diffRef: 'HEAD', runGitCommand }),
-    // -z keeps paths verbatim; git C-quotes anything unusual otherwise, and a
-    // quoted path would not match the file it names.
-    runGitCommand(
-      ['ls-files', '--others', '--exclude-standard', '-z'],
-      cwd
-    ).then((value) => value || ''),
+    getFileStats({ cwd, diffRef: 'HEAD', pathspec, runGitCommand }),
+    (async () => {
+      const startedAt = Date.now();
+      const listing = await listUntrackedFiles({
+        cwd,
+        fsmonitor,
+        gitVersion,
+        runGitCommand,
+      });
+      return { ...listing, durationMs: Date.now() - startedAt };
+    })(),
   ]);
+  const untrackedFiles = untrackedListing.files ?? [];
 
   const committedFiles: DaemonGetGitDiffFile[] = [];
   const committedTotals = addFilesFromStats(committedStats, committedFiles);
@@ -1236,12 +1698,10 @@ export async function buildGitDiffData({
 
   const commits = parseLogOutput(logOutput);
 
-  const untrackedFiles = untrackedOutput
-    .split('\0')
-    .filter((file) => file.trim());
-
   const untrackedDiffResult = await collectUntracked({
     cwd,
+    fsmonitor,
+    gitVersion,
     maxDiffSize: Math.max(
       Math.max(0, maxDiffSize - trackedBranchDiff.length),
       Math.max(0, maxDiffSize - trackedLocalDiff.length),
@@ -1310,5 +1770,11 @@ export async function buildGitDiffData({
     unstagedTotalAdditions,
     unstagedTotalDeletions,
     refs: { branchMergeBase, upstreamBranch, localDiffRef },
+    untrackedListing: {
+      count: untrackedFiles.length,
+      durationMs: untrackedListing.durationMs,
+      reason: untrackedListing.reason,
+      source: untrackedListing.source,
+    },
   };
 }

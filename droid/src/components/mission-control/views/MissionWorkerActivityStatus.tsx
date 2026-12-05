@@ -1,6 +1,11 @@
 import { Text } from 'ink';
 import { useTranslation } from 'react-i18next';
 
+import { useSessionDisplayState } from '@factory/daemon-sdk/messages';
+import {
+  DroidIdleActivity,
+  toTurnState,
+} from '@factory/droid-sdk-core/protocol/droid';
 import {
   formatMissionElapsedTime,
   MISSION_WORKER_DELAYED_RESPONSE_THRESHOLD_MS,
@@ -9,9 +14,10 @@ import {
 import { MC_COLORS } from '@/components/mission-control/constants';
 import { AgentStatusState } from '@/hooks/enums';
 import {
-  useSessionWorkingState,
+  mapWorkingState,
   useSessionWorkingStateChangedAt,
 } from '@/hooks/useSessionWorkingState';
+import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { useAnimationTick } from '@/utils/animationClock';
 
 interface MissionWorkerActivityStatusProps {
@@ -26,8 +32,14 @@ export function MissionWorkerActivityStatus({
   sessionId,
 }: MissionWorkerActivityStatusProps) {
   const { t } = useTranslation('common');
-  const workingState = useSessionWorkingState(sessionId);
+  const displayState = useSessionDisplayState(
+    getTuiDaemonAdapter().getSessionStateManager(),
+    sessionId
+  );
+  const workingState = mapWorkingState(toTurnState(displayState));
   const changedAtMs = useSessionWorkingStateChangedAt(sessionId);
+  const awaitingBackgroundWork =
+    displayState === DroidIdleActivity.AwaitingBackgroundWork;
   const shouldTick =
     isActive &&
     (workingState === AgentStatusState.Thinking ||
@@ -44,7 +56,9 @@ export function MissionWorkerActivityStatus({
     case AgentStatusState.Idle:
       return (
         <Text color={MC_COLORS.tertiary}>
-          {t('common:missionControl.workerActivity.starting')}
+          {awaitingBackgroundWork
+            ? t('common:missionControl.workerActivity.waitingOnBackgroundWork')
+            : t('common:missionControl.workerActivity.starting')}
         </Text>
       );
     case AgentStatusState.Thinking:

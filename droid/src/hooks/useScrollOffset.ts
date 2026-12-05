@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 
+import type { ScrollOffsetSetter } from '@/hooks/types';
 import { KeyEventKind, NamedKey } from '@/keyboard/enums';
 import { hasAltFamily } from '@/keyboard/keyEventMatcher';
 import type { KeyPress } from '@/keyboard/types';
@@ -9,6 +10,11 @@ interface UseScrollOffsetOptions {
   maxOffset: number;
   /** Rows to jump per PageUp/PageDown. */
   pageSize: number;
+  /**
+   * Offset owned outside the viewport, for a reading position that must
+   * outlive it (e.g. across close/reopen). Defaults to local state.
+   */
+  offsetState?: readonly [number, ScrollOffsetSetter];
 }
 
 interface UseScrollOffsetResult {
@@ -23,34 +29,47 @@ interface UseScrollOffsetResult {
   handleScrollKey: (event: KeyPress) => boolean;
   /** Scrolls one page up (-1) or down (1). */
   scrollPage: (direction: -1 | 1) => void;
+  /** Scrolls `rows` down (negative: up). */
+  scrollBy: (rows: number) => void;
 }
 
 /**
- * Shared scroll-offset state for fixed-height viewports. Owns the offset and
- * re-clamps it when the content shrinks; rendering and key delivery stay with
- * the caller so a windowed list and a measured/negative-margin viewport can
- * share the same scroll semantics without sharing a render strategy.
+ * Shared scroll-offset state for fixed-height viewports. Rendering and key
+ * delivery stay with the caller so a windowed list and a measured/negative-margin
+ * viewport can share the same scroll semantics without sharing a render
+ * strategy.
+ *
+ * The stored offset is never rewritten when the content shrinks: rendering
+ * clamps it, and every key moves from the clamped value. An owned offset
+ * therefore survives a transient bound (a viewport that has not measured its
+ * content yet) intact.
  */
 export function useScrollOffset({
   maxOffset,
   pageSize,
+  offsetState,
 }: UseScrollOffsetOptions): UseScrollOffsetResult {
-  const [scrollOffset, setScrollOffset] = useState(0);
+  const localOffsetState = useState(0);
+  const [scrollOffset, setScrollOffset] = offsetState ?? localOffsetState;
 
-  useEffect(() => {
-    setScrollOffset((prev) => Math.min(prev, maxOffset));
-  }, [maxOffset]);
-
-  const scrollBy = useCallback(
-    (delta: number) => {
-      setScrollOffset((prev) => Math.min(maxOffset, Math.max(0, prev + delta)));
+  const scrollTo = useCallback(
+    (next: (current: number) => number) => {
+      setScrollOffset((prev) =>
+        Math.max(0, Math.min(maxOffset, next(Math.min(prev, maxOffset))))
+      );
     },
-    [maxOffset]
+    [maxOffset, setScrollOffset]
   );
 
   const scrollPage = useCallback(
-    (direction: -1 | 1) => scrollBy(direction * pageSize),
-    [scrollBy, pageSize]
+    (direction: -1 | 1) =>
+      scrollTo((current) => current + direction * pageSize),
+    [scrollTo, pageSize]
+  );
+
+  const scrollBy = useCallback(
+    (rows: number) => scrollTo((current) => current + rows),
+    [scrollTo]
   );
 
   const handleScrollKey = useCallback(
@@ -70,10 +89,10 @@ export function useScrollOffset({
       }
       switch (event.key) {
         case NamedKey.UpArrow:
-          scrollBy(-1);
+          scrollTo((current) => current - 1);
           return true;
         case NamedKey.DownArrow:
-          scrollBy(1);
+          scrollTo((current) => current + 1);
           return true;
         case NamedKey.PageUp:
           scrollPage(-1);
@@ -82,21 +101,22 @@ export function useScrollOffset({
           scrollPage(1);
           return true;
         case NamedKey.Home:
-          setScrollOffset(0);
+          scrollTo(() => 0);
           return true;
         case NamedKey.End:
-          setScrollOffset(maxOffset);
+          scrollTo(() => maxOffset);
           return true;
         default:
           return false;
       }
     },
-    [maxOffset, scrollBy, scrollPage]
+    [maxOffset, scrollTo, scrollPage]
   );
 
   return {
-    clampedOffset: Math.min(scrollOffset, maxOffset),
+    clampedOffset: Math.max(0, Math.min(scrollOffset, maxOffset)),
     handleScrollKey,
     scrollPage,
+    scrollBy,
   };
 }

@@ -31,6 +31,8 @@ interface ServerListViewProps {
   connectorsUpdating?: boolean;
   connectorsLastUpdated?: Date;
   connectorsUpdateFailed?: boolean;
+  /** Set while the connectors list is rate limited; when to try again. */
+  connectorsRateLimitedUntil?: Date;
   entries: ServerListEntry[];
   onSelectEntry: (entry: ServerListEntry) => void;
   paneHeight?: number;
@@ -73,6 +75,7 @@ export function ServerListView({
   connectorsUpdating = false,
   connectorsLastUpdated,
   connectorsUpdateFailed = false,
+  connectorsRateLimitedUntil,
   entries,
   onSelectEntry,
   paneHeight,
@@ -137,9 +140,13 @@ export function ServerListView({
             [
               connectorsUpdating
                 ? t('mcpViews.serverList.connectorsUpdating')
-                : connectorsUpdateFailed
-                  ? t('mcpViews.serverList.connectorsUpdateFailed')
-                  : undefined,
+                : connectorsRateLimitedUntil
+                  ? t('mcpViews.serverList.connectorsRateLimited', {
+                      time: connectorsRateLimitedUntil.toLocaleTimeString(),
+                    })
+                  : connectorsUpdateFailed
+                    ? t('mcpViews.serverList.connectorsUpdateFailed')
+                    : undefined,
               connectorsLastUpdated
                 ? t('mcpViews.serverList.connectorsLastUpdated', {
                     time: connectorsLastUpdated.toLocaleTimeString(),
@@ -150,7 +157,7 @@ export function ServerListView({
               .join(' · ') || ' ',
           dimmed: true,
           suffix: (
-            <Text color={COLORS.text.muted} dimColor>
+            <Text color={COLORS.text.muted}>
               {'  '}
               {t('mcpViews.serverList.refreshHint')}
             </Text>

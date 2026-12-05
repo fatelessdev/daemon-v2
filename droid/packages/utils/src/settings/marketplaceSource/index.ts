@@ -80,18 +80,29 @@ export function redactGitUrl(url: string, onUnparseable?: () => void): string {
   return parsed.toString();
 }
 
+// Quotes delimit addresses in git messages, so host and path never consume one
+// and a rewritten message stays balanced. Passwords may contain quotes and `@`,
+// so only whitespace bounds the SCP password span.
+const GIT_URL_IN_TEXT_PATTERN =
+  /[a-z][a-z0-9+.-]*:\/\/(?:[^\s@/]+@)?[^\s'"]+|git@[^\s:]+:[^\s'"]+|[^@\s/:'"]+:\S+@[^@\s/:'"]+:[^\s'"]+/gi;
+
+/**
+ * Rewrite every git remote URL or SCP address that appears in free text, such
+ * as the clone URLs git echoes into error messages.
+ */
+export function replaceGitUrlsInText(
+  text: string,
+  replace: (url: string) => string
+): string {
+  return text.replace(GIT_URL_IN_TEXT_PATTERN, replace);
+}
+
 /**
  * Redact every URL-looking substring in free text. Git echoes clone URLs into
  * error messages and stacks, which for `url` sources may embed credentials.
  */
 export function redactGitUrlsInText(text: string): string {
-  // Quotes delimit the address in git's messages rather than belonging to it,
-  // so host and path segments never consume one and the rewritten message
-  // stays balanced. A password may legally contain quotes and `@`, so only
-  // whitespace bounds the SCP password span.
-  const urlPattern =
-    /[a-z][a-z0-9+.-]*:\/\/(?:[^\s@/]+@)?[^\s'"]+|git@[^\s:]+:[^\s'"]+|[^@\s/:'"]+:\S+@[^@\s/:'"]+:[^\s'"]+/gi;
-  return text.replace(urlPattern, (match) => redactGitUrl(match));
+  return replaceGitUrlsInText(text, (match) => redactGitUrl(match));
 }
 
 function getErrorMessage(error: unknown): string {
@@ -160,6 +171,18 @@ export function isLocalMarketplaceSource(input: string): boolean {
   return false;
 }
 
+/**
+ * The marketplace a `pluginName@marketplaceName` plugin id names, or
+ * undefined when it names none. Mirrors `parsePluginId` in
+ * @factory/runtime/plugins: the separator is the first `@` at index >= 1, so
+ * scoped plugin names (`@scope/name`) keep their leading `@`.
+ */
+export function getPluginIdMarketplace(pluginId: string): string | undefined {
+  const atIndex = pluginId.indexOf('@', 1);
+  if (atIndex === -1) return undefined;
+  return pluginId.slice(atIndex + 1) || undefined;
+}
+
 interface ParsedRefSpec {
   base: string;
   ref?: string;
@@ -193,6 +216,16 @@ function parseRefSpec(input: string): ParsedRefSpec {
 // Segments allow letters, digits, dots, underscores and hyphens.
 const BARE_REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
+/**
+ * The `owner/repo` a bare GitHub shorthand names, or `null` for anything
+ * else. A trailing `.git` (a common paste format) is dropped, since clone
+ * URLs built from the result append their own.
+ */
+export function getGitHubRepoFromShorthand(input: string): string | null {
+  const repo = input.replace(/\.git$/i, '');
+  return BARE_REPO_PATTERN.test(repo) ? repo : null;
+}
+
 function parseGitHubRepoUrl(input: string): string | null {
   if (!URL.canParse(input)) return null;
 
@@ -213,6 +246,48 @@ function parseGitHubRepoUrl(input: string): string | null {
   if (pathSegments.length !== 2 || pathSegments[1] === undefined) return null;
   const repoName = pathSegments[1].replace(/\.git$/i, '');
   const repo = `${pathSegments[0]}/${repoName}`;
+  return BARE_REPO_PATTERN.test(repo) ? repo : null;
+}
+
+// Matched literally rather than through `URL`: WHATWG repairs spellings such
+// as `https:github.com/...` that git reads as an SCP remote on another host.
+const GITHUB_CLONE_URL_PATTERN =
+  /^(https:\/\/|ssh:\/\/git@)([^/]+)\/([^/]+)\/([^/]+?)(?:\.git)?\/?$/;
+const GITHUB_DEFAULT_PORT_HOSTS: Record<string, string> = {
+  'https://': 'github.com:443',
+  'ssh://git@': 'github.com:22',
+};
+
+/**
+ * The `owner/repo` a GitHub clone URL names, or `null` for any other URL.
+ * Accepts the HTTPS form and both SSH forms (`git@github.com:owner/repo.git`
+ * and `ssh://git@github.com/owner/repo.git`), with or without the scheme's
+ * default port, which address the same repository as the `github` shorthand.
+ * Plain HTTP is excluded because git fetches that URL as written,
+ * unauthenticated.
+ *
+ * Not the settings schema's canonicalizeGitHubRepository: that parser also
+ * accepts browser links, HTTP and any userinfo, and this result keys the
+ * allowlist, so it may only equate URLs that fetch the same repository.
+ */
+export function getGitHubRepoFromGitUrl(url: string): string | null {
+  const scp = parseScpAddress(url);
+  if (scp) {
+    if (scp.userinfo !== 'git') return null;
+    const repo = scp.hostPath.match(/^github\.com:(.+?)(?:\.git)?\/?$/i)?.[1];
+    return repo !== undefined && BARE_REPO_PATTERN.test(repo) ? repo : null;
+  }
+  const [, prefix, host, owner, name] =
+    url.match(GITHUB_CLONE_URL_PATTERN) ?? [];
+  if (prefix === undefined || host === undefined) return null;
+  const hostname = host.toLowerCase();
+  if (
+    hostname !== 'github.com' &&
+    hostname !== GITHUB_DEFAULT_PORT_HOSTS[prefix]
+  ) {
+    return null;
+  }
+  const repo = `${owner}/${name}`;
   return BARE_REPO_PATTERN.test(repo) ? repo : null;
 }
 
@@ -255,16 +330,12 @@ export function parseMarketplaceSource(
 
   const { base, ref, sha } = parseRefSpec(input);
 
-  const repo = parseGitHubRepoUrl(base);
-  // Strip a trailing `.git` from bare shorthand (a common paste format);
-  // `getGitUrlFromSource` appends `.git` for github sources, so keeping it
-  // would produce `.../repo.git.git` clone URLs.
-  const normalizedBareRepo = base.replace(/\.git$/i, '');
+  const repo = parseGitHubRepoUrl(base) ?? getGitHubRepoFromShorthand(base);
 
-  if (repo || BARE_REPO_PATTERN.test(normalizedBareRepo)) {
+  if (repo) {
     return {
       source: 'github',
-      repo: repo ?? normalizedBareRepo,
+      repo,
       ...(ref ? { ref } : {}),
       ...(sha ? { sha } : {}),
     };

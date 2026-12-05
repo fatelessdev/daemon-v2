@@ -2,11 +2,13 @@ import { z } from 'zod';
 
 import {
   ModelID,
+  ReasoningEffort,
   SHIELD_MODEL_IDS,
 } from '@factory/droid-sdk-core/protocol/llm';
 
 import { ImageModelId } from '../api/image-models/enums';
 import { TranscriptionModelId } from '../api/transcription-models/enums';
+import { LLMMessageCallType } from './enums';
 
 /**
  * Model ids the shared LLM proxy routes send to an `ApiProvider` and bill:
@@ -21,6 +23,21 @@ export const ProxyModelIdSchema = z.union([
   z.nativeEnum(ImageModelId),
   z.nativeEnum(TranscriptionModelId),
 ]);
+
+/** Persisted `{ id, reasoningEffort }` model selection on agent and session configs. */
+export const SelectedModelSchema = z.object({
+  id: z.nativeEnum(ModelID),
+  reasoningEffort: z.nativeEnum(ReasoningEffort),
+});
+
+/**
+ * Message call type sent by a peer that may run a newer version: a call type
+ * this build does not know yet falls back to `UserCreated` instead of failing
+ * the whole parse.
+ */
+export const MessageCallTypeSchema = z
+  .nativeEnum(LLMMessageCallType)
+  .catch(LLMMessageCallType.UserCreated);
 
 /**
  * Canonical token-usage shape for one LLM call.

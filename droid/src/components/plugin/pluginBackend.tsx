@@ -13,6 +13,7 @@ import type {
   InstalledPluginStatus,
   PluginBackend,
   PluginInstallScope,
+  PluginLoadWarningInfo,
 } from '@/components/plugin/types';
 import type { MarketplaceInfo } from '@/hooks/types';
 import type { TuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
@@ -122,18 +123,29 @@ function parseSettingsLevel(scope: string): SettingsLevel | undefined {
 }
 
 /**
- * Routes every operation to the daemon that owns `sessionId`. That daemon
- * keeps no failure records or load warnings over RPC, so those lists are
- * empty, and marketplace auto-update has no RPC, so it is not offered.
+ * Routes every operation to the daemon that owns `sessionId`. Load warnings
+ * come from the latest listing. Failure records and marketplace auto-update
+ * have no RPC, so those lists stay empty and auto-update is not offered.
  */
 export function createDaemonPluginBackend(
   sessionId: string,
   daemon: PluginDaemonApi
 ): PluginBackend {
+  let loadWarningsByPlugin = new Map<string, PluginLoadWarningInfo[]>();
+  let latestListing = 0;
   const listMarketplaces = async () =>
     (await daemon.listMarketplaces(sessionId)).marketplaces;
   const listInstalledPlugins = async (): Promise<InstalledPluginStatus[]> => {
-    const { plugins } = await daemon.listInstalledPlugins(sessionId);
+    const listing = ++latestListing;
+    const { plugins, loadWarnings = [] } =
+      await daemon.listInstalledPlugins(sessionId);
+    // An older listing that resolves late must not replace newer warnings.
+    if (listing === latestListing) {
+      loadWarningsByPlugin = Map.groupBy(
+        loadWarnings,
+        (warning) => warning.pluginId
+      );
+    }
     return plugins.flatMap((plugin) => {
       const scope = parseSettingsLevel(plugin.scope);
       if (!scope) return [];
@@ -178,7 +190,7 @@ export function createDaemonPluginBackend(
       (await listInstalledPlugins()).map(({ id }) => id),
     listInstalledPlugins,
     getFailedPluginInstalls: () => [],
-    getPluginLoadWarnings: () => new Map(),
+    getPluginLoadWarnings: () => loadWarningsByPlugin,
     // The remote session's project directory is unknown here, so installs
     // target the remote user's settings (as the desktop app does).
     getInstallScopes: () => [{ scope: SettingsLevel.User }],

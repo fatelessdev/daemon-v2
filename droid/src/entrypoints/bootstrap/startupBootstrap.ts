@@ -40,9 +40,9 @@ import type {
 } from '@/entrypoints/bootstrap/types';
 import { getRuntimeAuthConfig } from '@/environment';
 import { requestConnectorToolsCatalog } from '@/tools/executors/client/connectors/client';
+import { refuseHeldConnectorCatalogRequest } from '@/tools/executors/client/connectors/scope';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
-import { formatStartupError } from '@/utils/format';
 import { getEmbeddedKeytar } from '@/utils/keytarEmbedded';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 import {
@@ -69,8 +69,14 @@ import type { OfferedLoad } from '@factory/utils/api';
 const PART_REQUESTS: CliBootstrapPartRequests = {
   [CliBootstrapPartName.FeatureFlags]: requestFeatureFlags,
   [CliBootstrapPartName.ManagedSettings]: getManagedSettings,
-  [CliBootstrapPartName.ConnectorCatalog]: (init, api) =>
-    requestConnectorToolsCatalog({ authenticatedOnly: true }, init, api),
+  [CliBootstrapPartName.ConnectorCatalog]: async (init, api) => {
+    await refuseHeldConnectorCatalogRequest();
+    return await requestConnectorToolsCatalog(
+      { authenticatedOnly: true },
+      init,
+      api
+    );
+  },
 };
 
 /** The two entrypoints that share the authenticated startup bootstrap. */
@@ -376,15 +382,9 @@ function startStartupBootstrap(): StartupBootstrap {
 export async function beginStartupBootstrap({
   wrapStep = (_stepName, step) => step(),
 }: StartupBootstrapOptions = {}): Promise<StartupBootstrap> {
-  try {
-    await runBlockingStartupPhase(StartupPhase.TelemetryInit, async () =>
-      CliTelemetryClient.initializeSync()
-    );
-  } catch (error) {
-    process.stderr.write(
-      `Failed to initialize telemetry client: ${formatStartupError(error)}\n`
-    );
-  }
+  await runBlockingStartupPhase(StartupPhase.TelemetryInit, async () =>
+    CliTelemetryClient.initializeSync()
+  );
   configureCredentialsStorage({ keytarLoader: getEmbeddedKeytar });
   // A load released by its bound finishes in the background: the request
   // below may then leave before the system trust store applies and fail its
@@ -395,7 +395,7 @@ export async function beginStartupBootstrap({
     )
   );
   // The flags load the bootstrap owns reads its principal through these.
-  registerOrgIdentityProviders();
+  registerOrgIdentityProviders(getRuntimeAuthConfig);
   const bootstrap = startStartupBootstrap();
   // The run module evaluates synchronously up to its first top-level await,
   // which would hold the credential read's continuations (and so the
@@ -438,7 +438,9 @@ export function failedStartupBootstrap(cause: unknown): StartupBootstrap {
  * moment the request exists, including the whole bootstrap window before a
  * handler takes the catalog over. Registered in this same tick, before the
  * first await; it lives for the process and is a no-op once the catalog
- * settled.
+ * settled. The start is logged in that tick too: a daemon never joins this
+ * preparation before ready, so a session can be measured while the outcome
+ * is pending, and the harness reads this line as the daemon's declaration.
  */
 export function startCatalogPreparation(
   bootstrap: StartupBootstrap,
@@ -452,6 +454,7 @@ export function startCatalogPreparation(
     },
     { priority: SHUTDOWN_HOOK_PRIORITY.StartupPreparation }
   );
+  logInfo(CATALOG_PREPARATION_LOG.started, { source: entrypoint });
   // Hydration only: the catalog's tool definitions are compiled, memoized per
   // catalog array, by the first session that requests them, so that CPU work
   // never sits between startup and ready.

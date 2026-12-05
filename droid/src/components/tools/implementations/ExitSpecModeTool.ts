@@ -44,7 +44,6 @@ function getPlanTitle(input: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
-// eslint-disable-next-line factory/constants-file-organization
 export const ExitSpecModeTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const title = getPlanTitle(input);

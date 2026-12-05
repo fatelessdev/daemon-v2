@@ -14,11 +14,6 @@ import type { OpenTextInEditorResult } from '@/services/types';
 import { getClearTerminalSequence } from '@/utils/clearTerminal';
 import { TUI_SETTLE_DELAY_MS } from '@/utils/constants';
 import { detectEditor } from '@/utils/editorDetection';
-import {
-  disableKittyProtocol,
-  enableKittyProtocol,
-  isKittyProtocolEnabled,
-} from '@/utils/terminalCapabilityProbe';
 import type { OpenInEditorResult } from '@/utils/types';
 
 /**
@@ -129,10 +124,6 @@ class EditorService {
       });
     }
 
-    // Kitty protocol toggling is only relevant for the sync path where the
-    // TUI yields the terminal to a CLI editor.
-    const kittyWasEnabled = !isAsyncEditor && isKittyProtocolEnabled();
-
     try {
       if (!isAsyncEditor) {
         // Suspend TUI rendering
@@ -144,11 +135,6 @@ class EditorService {
         process.stdout.write(getClearTerminalSequence(process.stdout.rows));
         process.stdout.write(ANSI.SHOW_CURSOR);
         process.stdout.write(getI18n().t('common:process.closeEditor'));
-
-        // Disable Kitty keyboard protocol if enabled (fixes nano Ctrl-X issue)
-        if (kittyWasEnabled) {
-          await disableKittyProtocol();
-        }
       }
 
       const stdio: StdioOptions =
@@ -230,11 +216,6 @@ class EditorService {
       };
     } finally {
       if (!isAsyncEditor) {
-        // Re-enable Kitty keyboard protocol if it was enabled
-        if (kittyWasEnabled) {
-          await enableKittyProtocol();
-        }
-
         process.stdout.write(ANSI.HIDE_CURSOR);
 
         // Resume TUI rendering

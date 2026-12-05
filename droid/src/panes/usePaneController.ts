@@ -2,7 +2,10 @@ import { useCallback, useMemo, useRef, useState } from 'react';
 
 import { getI18n } from '@/i18n';
 import { PaneCloseReason, PanePriority, type PaneKind } from '@/panes/enums';
-import { getPaneCommandLabel } from '@/panes/preemption';
+import {
+  getPaneCommandLabel,
+  recordsEvictionReceipt,
+} from '@/panes/preemption';
 import { PANE_REGISTRY } from '@/panes/registry';
 import type {
   PaneController,
@@ -102,16 +105,13 @@ export function usePaneController(
       const isPreemption =
         incomingPriority === PanePriority.Reserved &&
         currentPriority === PanePriority.Command;
-      const receipt = isPreemption
-        ? (
-            optionsRef.current.formatPreemptionReceipt ??
-            defaultReplacementReceipt
-          )(current, request)
-        : (
-            optionsRef.current.formatReplacementReceipt ??
-            defaultReplacementReceipt
-          )(current, request);
-      optionsRef.current.emitReceipt?.(receipt);
+      if (recordsEvictionReceipt(current.kind)) {
+        const format = isPreemption
+          ? defaultReplacementReceipt
+          : (optionsRef.current.formatReplacementReceipt ??
+            defaultReplacementReceipt);
+        optionsRef.current.emitReceipt?.(format(current, request));
+      }
       // Reverse-sync: tell the caller the displaced pane left the slot so it can
       // clear the hook-owned state that mirrored it open, otherwise a one-way
       // `hook.show -> openPane` effect would resurrect it on the next render.

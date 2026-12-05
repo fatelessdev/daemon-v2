@@ -1,6 +1,11 @@
 import { EnvironmentVariable } from '@factory/environment/constants';
+import { WORKLOAD_CGROUP_OVERRIDE_JOIN } from '@factory/runtime/shell/constants';
 
-import type { DroidCoreOverageSnapshot, ModelSlotLabel } from '@/utils/types';
+import type {
+  DroidCoreOverageSnapshot,
+  ModelSlotLabel,
+  SessionModelSource,
+} from '@/utils/types';
 
 /**
  * Pin the production renderer implementations when bundling, independently
@@ -22,6 +27,18 @@ export const PRODUCTION_BUNDLE_DEFINES = {
   'process.env.NODE_ENV': JSON.stringify('production'),
   'process.env.DEV': JSON.stringify('false'),
 } as const;
+
+/** How ripgrep is run by `executeRipgrep`; the Grep notices name the buffer by this size. */
+export const RIPGREP_DEFAULTS = {
+  TIMEOUT: 10_000, // 10 seconds
+  MAX_BUFFER: 20 * 1024 * 1024, // 20MB buffer to handle large result sets
+} as const;
+
+/**
+ * The keytar release whose prebuilt `keytar.node` files are in `assets/bin`;
+ * `scripts/download-keytar.ts` downloads this release.
+ */
+export const KEYTAR_VERSION = '7.9.0';
 
 /** Fallback cache TTL: 7 days in milliseconds (bounds the cache where stores cannot be fingerprinted) */
 export const CERTIFICATE_CACHE_FALLBACK_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -55,6 +72,46 @@ export const AUTOMATION_STATE_FILE_USER_ERROR =
   'Cannot write to the daemon-managed automation state file';
 
 /**
+ * Refusal copy for the file-write executors' automation memory and skills
+ * guards (see ./automationFileProtection.ts and the AutomationMemoryTools
+ * flag): during an automation run, files under `memory/` and `skills/`
+ * change only through the EditAutomationFiles tool, which refuses a rewrite
+ * of a file a user changed since the run read it and keeps every SKILL.md
+ * one the loader accepts. Each completes "Cannot <verb> ...".
+ */
+export const AUTOMATION_FILES_RUN_WRITE_LLM_ERROR =
+  "files under an automation's memory/ or skills/ with this tool during an " +
+  'automation run. Read them with ReadAutomationFiles and change them with ' +
+  'EditAutomationFiles (operation "replace" for a targeted edit, "write" ' +
+  'with the read\'s baseSha256 for a rewrite, "append" to add to the end, ' +
+  '"delete" for a file or a skill directory, "create" for a new skill ' +
+  'directory, "move" to rename a skill) so a change another writer made ' +
+  'since you read the file is never overwritten unseen and every skill ' +
+  'stays one the loader accepts. memory/state.json is daemon-owned and ' +
+  'never written by hand; memory/runs.json changes only through ' +
+  'SetAutomationRunOutcome.';
+
+export const AUTOMATION_FILES_RUN_WRITE_USER_ERROR =
+  'automation memory or skill files directly during a run; use EditAutomationFiles';
+
+/**
+ * Refusal copy for a write under `memory/` or `skills/` during a run whose
+ * dispatch marked the scaffold as hosted on an execution-template Computer
+ * while this droid's AutomationMemoryTools flag is off: the run's upload
+ * drops both sections, so the write would be lost, and the edit tool the
+ * flagged refusal points to is unavailable here (it is registered with that
+ * flag as its availability). Each completes "Cannot <verb> ...".
+ */
+export const AUTOMATION_FILES_CLOUD_OWNED_RUN_WRITE_LLM_ERROR =
+  "files under an automation's memory/ or skills/ during this automation " +
+  'run: they are owned by the cloud copy, so a change written here would ' +
+  'be dropped from the upload, and no automation file edit tool is ' +
+  'available in this session. They cannot be changed from this run.';
+
+export const AUTOMATION_FILES_CLOUD_OWNED_RUN_WRITE_USER_ERROR =
+  'automation memory or skill files during a run whose files are owned by the cloud copy';
+
+/**
  * Refusal copy for the Execute guard against `git clone` / `git worktree add`
  * into an automation directory (see ./automationFileProtection.ts). Like the
  * state-file copy above, it teaches the convention at the moment it is
@@ -70,10 +127,14 @@ export const AUTOMATION_DIR_CHECKOUT_LLM_ERROR =
 export const AUTOMATION_DIR_CHECKOUT_USER_ERROR =
   'Cannot create a git checkout inside an automation directory';
 
+/** Opening of the note that stands in for a refused guideline file. */
+export const SKIPPED_GUIDELINE_NOTE_PREFIX = '[Not loaded: ';
 export const DYNAMIC_GUIDELINES_HEADER =
   'Additional project instructions discovered along the accessed paths:';
 export const DYNAMIC_SKILLS_HEADER =
   'New skills discovered along the accessed paths and now available via the Skill tool:';
+export const UNTRUSTED_DISCOVERY_HEADER =
+  'Project guidelines and skills in these folders were not loaded because the folders are not trusted. The user can trust one by opening Droid in it and accepting the trust prompt:';
 export const PLUGIN_SETUP_REMINDER =
   'A project plugin is being set up in the background. Continue unless you need it; if so, wait briefly for its skills to become available.';
 
@@ -111,12 +172,7 @@ export const AGENT_CONFIG_DIR_ENV_VARS = [
   'CODEX_HOME', // Codex CLI
 ] as const;
 
-/**
- * How long session end waits for its listeners (e.g. the Local Signals
- * `session_end` pass) before exit, `/new`, or a daemon close continues. Each
- * listener bounds its own work to this; shutdown declares it as the
- * session-end hook's budget.
- */
+/** Shutdown budget for the session-end hook, which runs user SessionEnd hooks. */
 export const SESSION_END_LISTENER_TIMEOUT_MS = 10_000;
 
 export const SHUTDOWN_HOOK_PRIORITY = {
@@ -129,9 +185,6 @@ export const SHUTDOWN_HOOK_PRIORITY = {
   // Counts what a one-shot exec still owes its caller while the work is
   // still there: the hooks below kill the processes that owe it.
   OwedWorkSettlement: 3,
-  // Fence durable REPL runs before the shared process tracker terminates their
-  // workers, so a graceful exit persists "paused" rather than "failed".
-  ReplRuns: 4,
   ToolProcesses: 5,
   // After tool children are killed so in-process agents' turns can settle,
   // and before host-wide session teardown.
@@ -146,6 +199,9 @@ export const SHUTDOWN_HOOK_PRIORITY = {
   GhosttyProgress: 60,
   ProgramStatus: 60,
   Default: 100,
+  // After the daemon adapter's close, whose workers would otherwise still
+  // hold a checkout the run created and keep it from being removed.
+  WorktreeCleanup: 110,
 } as const;
 
 /**
@@ -153,12 +209,6 @@ export const SHUTDOWN_HOOK_PRIORITY = {
  * update phase such as download or verification.
  */
 export const UPDATE_ABORT_DRAIN_TIMEOUT_MS = 2_000;
-
-/**
- * Maximum time shutdown will wait once an update has entered the install
- * phase, where aborting could leave the target binary in an unsafe state.
- */
-export const UPDATE_INSTALL_DRAIN_TIMEOUT_MS = 10_000;
 
 /**
  * Fallback anchor for the startup background window: `input_mounted` has a
@@ -222,30 +272,18 @@ export const WINDOWS_PYTHON_UTF8_ENV = {
   PYTHONIOENCODING: 'utf-8',
 } as const satisfies Record<string, string>;
 
-const WORKLOAD_CGROUP = `"\${${EnvironmentVariable.FACTORY_WORKLOAD_CGROUP}:-}"`;
 const DEFERRED_BASH_ENV = EnvironmentVariable.FACTORY_DEFERRED_BASH_ENV;
 
 /**
  * First statement of every Unix shell droid spawns for a tool: the shell
- * moves its own pid into the named workload cgroup, and the tree it goes on
- * to create inherits the membership.
- * - Only an absolute path whose `cgroup.procs` already exists is joined, by
- *   append, so the join never creates or truncates a file.
- * - stderr is redirected before `cgroup.procs` is opened, so a failed join
- *   prints nothing into the tool output.
- * - `:-` and `+` expansions survive an inherited `SHELLOPTS=nounset`.
+ * joins the workload cgroup (`WORKLOAD_CGROUP_OVERRIDE_JOIN`, whose owner
+ * also reports that cgroup's limits).
+ * - The `+` expansion survives an inherited `SHELLOPTS=nounset`.
  * - The `BASH_ENV` that `toolShellEnv` (`@/sandbox/env`) moved aside comes
  *   back only after the join, so the command shell reads its startup file
  *   inside the cgroup.
  */
-export const WORKLOAD_CGROUP_JOIN = `[[ ${WORKLOAD_CGROUP} == /* && -f ${WORKLOAD_CGROUP}/cgroup.procs ]] && echo $$ 2>/dev/null >> ${WORKLOAD_CGROUP}/cgroup.procs || true; [[ -z "\${${DEFERRED_BASH_ENV}+set}" ]] || { export BASH_ENV="$${DEFERRED_BASH_ENV}"; unset ${DEFERRED_BASH_ENV}; }`;
-
-/** Start time placeholder for processes whose creation time the OS withholds. */
-export const UNKNOWN_START_TOKEN = 'unknown';
-
-/** PowerShell creation-time expression shared by Win32_Process readers. */
-export const WINDOWS_CREATION_DATE_TOKEN =
-  "$_.CreationDate.ToUniversalTime().ToString('o')";
+export const WORKLOAD_CGROUP_JOIN = `${WORKLOAD_CGROUP_OVERRIDE_JOIN}; [[ -z "\${${DEFERRED_BASH_ENV}+set}" ]] || { export BASH_ENV="$${DEFERRED_BASH_ENV}"; unset ${DEFERRED_BASH_ENV}; }`;
 
 export const STUCK_WINDOW_TURNS = 5;
 export const STUCK_THRESHOLD = 3;
@@ -260,8 +298,29 @@ export const STUCK_PHRASE_NUDGE_TEXT =
 /** OSC 7501 root-record protocol prefix shared by queries and reports. */
 export const OSC_PROGRAM_STATUS_PREFIX = '\u001b]7501;';
 
+/** ESC, the introducer of every 7-bit escape sequence. */
+export const ESC = '\u001b';
+
+/** BEL, which ends an OSC string. */
+export const BEL = '\u0007';
+
+/** ST, which ends a string sequence such as an OSC or APC. */
+export const ST = `${ESC}\\`;
+
+/** ST in its one-byte C1 form, which ends a string sequence. */
+export const C1_ST = '\u009c';
+
+/** The OSC 8 hyperlink prefix: params, `;` and the URI (empty to close) follow. */
+export const OSC8 = `${ESC}]8;`;
+
+/** `OSC8` with its one-byte C1 introducer. */
+export const C1_OSC8 = '\u009d8;';
+
+/** SGR 0, which clears every attribute. */
+export const SGR_RESET = `${ESC}[0m`;
+
 /** OSC 7501 feature query. The Kitty startup probe sends it ahead of its DA fence. */
-export const OSC_PROGRAM_STATUS_QUERY = `${OSC_PROGRAM_STATUS_PREFIX}?\u001b\\`;
+export const OSC_PROGRAM_STATUS_QUERY = `${OSC_PROGRAM_STATUS_PREFIX}?${ST}`;
 
 /** Largest settings file the pre-render startup readers accept. */
 export const MAX_STARTUP_SETTINGS_FILE_BYTES = 1024 * 1024;
@@ -297,3 +356,78 @@ export const TERMINAL_CLIPBOARD_MAX_RESPONSE_BYTES = 32 * 1024 * 1024;
  */
 export const TERMINAL_CLIPBOARD_MAX_INCOMPLETE_PACKET_CHARS =
   Math.ceil((TERMINAL_CLIPBOARD_MAX_RESPONSE_BYTES * 4) / 3) + 4096;
+
+/**
+ * Columns ToolDisplayShell draws left of a tool's result: the tool row's 3 and
+ * 1 more. MessageItem.tsx and toolOutputGrouping.ts indent by the same.
+ */
+export const TOOL_RESULT_INDENT = 4;
+
+/** The mark a Concise group's first listed call or thought starts with. */
+export const TOOL_SUMMARY_ITEM_MARK = '↳ ';
+
+/**
+ * Where the failure reason of a call a group lists starts: under its tag,
+ * past the mark, whose characters take one cell each.
+ */
+export const TOOL_SUMMARY_ITEM_REASON_INDENT =
+  TOOL_RESULT_INDENT + TOOL_SUMMARY_ITEM_MARK.length;
+
+/** Display cells `truncateLongLine` keeps when the caller passes no limit. */
+export const DEFAULT_MAX_LINE_LENGTH = 2000;
+
+/**
+ * Trailing growing rows of one class held live together. An Execute loop of
+ * up to 8 summaries can absorb at most 15 earlier rows; beyond the cap a row
+ * commits, and the rare row that grows after that replays the ledger.
+ */
+export const MAX_HELD_GROWING_UNITS = 16;
+
+/** Columns a Concise tool row is indented by, like an Expanded tool header. */
+export const TOOL_SUMMARY_ROW_INDENT = 3;
+
+/** Latest calls a live Concise group previews under its header. */
+export const TOOL_SUMMARY_PREVIEW_ROWS = 7;
+
+/** Columns the tool name takes in a Concise group's preview rows. */
+export const TOOL_SUMMARY_PREVIEW_TAG_WIDTH = 10;
+
+/** Columns a Concise row's title keeps before its tail is cut instead. */
+export const TOOL_SUMMARY_MIN_TITLE_WIDTH = 10;
+
+/**
+ * Items one Concise run groups at most before the next starts, like desktop's
+ * hard limit on one display row. It also bounds the grouping work per run.
+ */
+export const TOOL_SUMMARY_RUN_MAX_ITEMS = 100;
+
+/**
+ * Lines of one result the Detailed transcript (Ctrl+O) shows. That view
+ * renders in one synchronous Ink frame, so unbounded content stalls Yoga
+ * layout for the whole TUI (CLI-1198).
+ */
+export const DETAILED_VIEW_MAX_LINES = 200;
+
+/**
+ * UTF-16 units of one result the Detailed transcript shows. Line caps alone
+ * don't bound layout cost: wrapped rows scale with characters, so a few
+ * enormous lines could still freeze the transcript.
+ */
+export const DETAILED_VIEW_MAX_CHARS = 16 * 1024;
+
+/**
+ * Items the Ctrl+O view shows at most. With the two-level view, a latest turn
+ * over this keeps only its last items.
+ */
+export const TRANSCRIPT_VIEW_MAX_ITEMS = 50;
+
+/**
+ * Stands between a namespaced tool's namespace and its capability:
+ * "evals -> runs:read", "linear -> get_issue".
+ */
+export const TOOL_NAMESPACE_ARROW = '->';
+
+export const LOCAL_SESSION_MODELS: SessionModelSource = { machine: 'local' };
+
+/** A character after which an `@` starts no tag. */
+export const TAG_WORD_CHAR = /[A-Za-z0-9_.\-+]/;

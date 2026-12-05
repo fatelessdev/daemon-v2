@@ -9,9 +9,9 @@ import {
 } from './prem/client';
 import { getCustomerPremOrigin } from './prem/config';
 
+import type { WhoamiIdentity } from '../storage/common/types';
 import type { ActiveOrgVisibility } from './common/types';
 import type { PremRuntimeConfig } from './prem/types';
-import type { WhoamiIdentity } from '../storage/common/types';
 
 type ExternalActiveOrganizationIdProvider = () => Promise<string | null>;
 
@@ -121,7 +121,6 @@ export function pickWhoamiIdentity(user: WhoamiIdentity): WhoamiIdentity {
     region: user.region,
     inferenceRegion: user.inferenceRegion,
     isOnPrem: user.isOnPrem,
-    premBaseHost: user.premBaseHost,
     premBaseHostV2: user.premBaseHostV2,
     isEnterprise: user.isEnterprise,
     principalKind: user.principalKind,
@@ -137,7 +136,6 @@ export function isSameWhoamiIdentity(
     a.region === b.region &&
     a.inferenceRegion === b.inferenceRegion &&
     a.isOnPrem === b.isOnPrem &&
-    a.premBaseHost === b.premBaseHost &&
     a.premBaseHostV2 === b.premBaseHostV2 &&
     a.isEnterprise === b.isEnterprise &&
     a.principalKind === b.principalKind

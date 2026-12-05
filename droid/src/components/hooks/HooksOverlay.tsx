@@ -1,25 +1,23 @@
 import { Box } from 'ink';
 import { useState } from 'react';
+import { useTranslation } from 'react-i18next';
 
-import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 
 import { HookActionsFlow } from '@/components/hooks/HookActionsFlow';
 import { HookEditorFlow } from '@/components/hooks/HookEditorFlow';
 import { HooksManagerMenu } from '@/components/hooks/HooksManagerMenu';
-import { HooksFlow, MessageType } from '@/hooks/enums';
+import { HooksFlow } from '@/hooks/enums';
 import type { UseHooksManager } from '@/hooks/types';
+import { describeCopiedHooks } from '@/services/HooksManagerService';
 import type { HooksManagerScope } from '@/services/types';
+
+import type { HookSettings } from '@factory/common/settings';
 
 type Props = {
   width: number;
   controller: UseHooksManager;
   paneHeight?: number;
-  addEphemeralSystemMessage?: (
-    content: string,
-    options?: { messageType?: MessageType; visibility?: MessageVisibility }
-  ) => void;
-  onTranscriptRenderChanged?: () => void;
 };
 
 function isEditableScope(
@@ -28,13 +26,7 @@ function isEditableScope(
   return scope === SettingsLevel.User || scope === SettingsLevel.Project;
 }
 
-export function HooksOverlay({
-  width,
-  controller,
-  paneHeight,
-  addEphemeralSystemMessage,
-  onTranscriptRenderChanged,
-}: Props) {
+export function HooksOverlay({ width, controller, paneHeight }: Props) {
   const {
     flow,
     setFlow,
@@ -44,12 +36,18 @@ export function HooksOverlay({
     setSelectedHook,
     close,
   } = controller;
+  const { t } = useTranslation();
   const [refreshKey, setRefreshKey] = useState(0);
+  const [notices, setNotices] = useState<readonly string[]>([]);
 
-  const returnToBrowse = (refresh = false) => {
-    if (refresh) setRefreshKey((key) => key + 1);
+  const returnToBrowse = () => {
     setSelectedHook(null);
     setFlow(HooksFlow.Browse);
+  };
+  const completeSave = (copies: HookSettings) => {
+    setRefreshKey((key) => key + 1);
+    setNotices(describeCopiedHooks(copies, t));
+    returnToBrowse();
   };
 
   return (
@@ -58,12 +56,18 @@ export function HooksOverlay({
         <HooksManagerMenu
           activeScope={activeScope}
           paneHeight={paneHeight}
-          onScopeChange={setActiveScope}
+          notices={notices}
+          onScopeChange={(scope) => {
+            setNotices([]);
+            setActiveScope(scope);
+          }}
           onSelectHook={(hook) => {
+            setNotices([]);
             setSelectedHook(hook);
             setFlow(HooksFlow.Actions);
           }}
           onAddHook={(scope) => {
+            setNotices([]);
             setActiveScope(scope);
             setSelectedHook(null);
             setFlow(HooksFlow.Editor);
@@ -71,29 +75,29 @@ export function HooksOverlay({
           onClose={close}
           refreshKey={refreshKey}
           onRefresh={() => setRefreshKey((key) => key + 1)}
-          addEphemeralSystemMessage={addEphemeralSystemMessage}
-          onTranscriptRenderChanged={onTranscriptRenderChanged}
         />
       )}
       {flow === HooksFlow.Actions && selectedHook && (
         <HookActionsFlow
           record={selectedHook}
           onEdit={() => setFlow(HooksFlow.Editor)}
-          onComplete={() => returnToBrowse(true)}
-          onBack={() => returnToBrowse()}
+          onComplete={completeSave}
+          onBack={returnToBrowse}
         />
       )}
-      {flow === HooksFlow.Editor && isEditableScope(activeScope) && (
-        <HookEditorFlow
-          scope={activeScope}
-          existingRecord={selectedHook}
-          onCancel={() => {
-            if (selectedHook) setFlow(HooksFlow.Actions);
-            else returnToBrowse();
-          }}
-          onComplete={() => returnToBrowse(true)}
-        />
-      )}
+      {flow === HooksFlow.Editor &&
+        isEditableScope(activeScope) &&
+        (selectedHook === null || !selectedHook.readOnly) && (
+          <HookEditorFlow
+            scope={activeScope}
+            existingRecord={selectedHook}
+            onCancel={() => {
+              if (selectedHook) setFlow(HooksFlow.Actions);
+              else returnToBrowse();
+            }}
+            onComplete={completeSave}
+          />
+        )}
     </Box>
   );
 }

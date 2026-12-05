@@ -27,8 +27,6 @@ export function HooksPane({
       width={width}
       paneHeight={height}
       controller={wiring.hooksManager}
-      addEphemeralSystemMessage={wiring.addEphemeralSystemMessage}
-      onTranscriptRenderChanged={wiring.onSettingsTranscriptRenderChanged}
     />
   );
 }

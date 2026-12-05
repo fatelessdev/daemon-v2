@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { ConfigItemCategory } from '@factory/common/api/config-sync';
 import {
   MARKETPLACE_MANIFEST_PATHS,
+  MarketplaceSourceSchema,
   NpmMarketplacePluginSourceSchema,
 } from '@factory/common/settings';
 import { DaemonConfigSyncFailureReason as ConfigSyncFailureReason } from '@factory/droid-sdk-core/protocol/daemon';
@@ -10,23 +11,30 @@ import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
+import { isSupportedArchiveSource } from '../../../plugins/src/archivePluginInstaller';
+import {
+  areMarketplaceSourcesEqual,
+  MarketplaceService,
+  pinCommitRef,
+} from '../../../plugins/src/MarketplaceService';
+import { parsePluginId } from '../../../plugins/src/pluginId';
+import { getPluginVersion } from '../../../plugins/src/PluginInstaller';
+import { PluginRegistry } from '../../../plugins/src/PluginRegistry';
+import { SettingsHookFileKind } from '../enums';
+import { FactorySettingsFolder } from '../FactorySettingsFolder';
+import { mergeHookFiles } from '../mergeHooks';
+import { PluginMarketplaceManager } from '../PluginMarketplaceManager';
 import { ConfigCaptureScope } from './capture';
 import { ConfigSyncIdentity } from './ConfigSyncIdentity';
 import { CONFIG_SYNC_PLUGIN_REFERENCE_FILE } from './constants';
 import { ConfigSyncError } from './errors';
 import {
-  readConfigFile,
+  readConfigFileSync,
   parseConfigDocument,
   observeConfigInputs,
 } from './files';
 import { ConfigPluginReferenceSchema } from './schemas';
 import { configPluginBindingPath, getConfigSyncFailure } from './utils';
-import { MarketplaceService } from '../../../plugins/src/MarketplaceService';
-import { parsePluginId } from '../../../plugins/src/pluginId';
-import { getPluginVersion } from '../../../plugins/src/PluginInstaller';
-import { PluginRegistry } from '../../../plugins/src/PluginRegistry';
-import { FactorySettingsFolder } from '../FactorySettingsFolder';
-import { PluginMarketplaceManager } from '../PluginMarketplaceManager';
 
 import type {
   ConfigCaptureIssue,
@@ -54,7 +62,7 @@ export class ConfigSyncSources {
       new FactorySettingsFolder(rootPath).hookInputPaths()
     );
     const assertSettingsCurrent = observeConfigInputs(
-      manager.pluginSettingsInputPaths()
+      manager.localSettingsInputPaths()
     );
     const registry = new PluginRegistry(
       SettingsLevel.User,
@@ -96,10 +104,17 @@ export class ConfigSyncSources {
         rootPath: path.dirname(command.filePath),
         supportingFiles: [],
       });
-    if (settings.hooks && Object.keys(settings.hooks).length)
+    // settings.local.json hooks are machine-local and never published.
+    const syncedHooks = mergeHookFiles(
+      (await manager.getLevelHookFiles(SettingsLevel.User)).filter(
+        (file) => file.kind !== SettingsHookFileKind.SettingsLocal
+      )
+    );
+    signal?.throwIfAborted();
+    if (syncedHooks && Object.keys(syncedHooks).length)
       sources.push({
         category: ConfigItemCategory.HookSet,
-        hooks: settings.hooks,
+        hooks: syncedHooks,
         rootPath,
         supportingFiles: [],
       });
@@ -114,7 +129,7 @@ export class ConfigSyncSources {
         supportingFiles: [],
       });
     }
-    const marketplaces = new MarketplaceService(registry);
+    const marketplaces = new MarketplaceService(registry, undefined);
     const plugins = new PluginMarketplaceManager(manager, {
       workingDirectory: cwd,
     });
@@ -151,7 +166,7 @@ export class ConfigSyncSources {
               ),
             ])
           );
-          const file = await readConfigFile({
+          const file = readConfigFileSync({
             rootPath,
             relativePath: `plugins/config-items/${identity.itemId}/${CONFIG_SYNC_PLUGIN_REFERENCE_FILE}`,
             maxBytes: 1024 * 1024,
@@ -164,7 +179,7 @@ export class ConfigSyncSources {
               ConfigPluginReferenceSchema
             );
             const version =
-              reference.source.source === 'npm'
+              reference.source.source === 'npm' || reference.externalCommit
                 ? reference.version
                 : reference.version.slice(0, 12).toLowerCase();
             if (
@@ -200,6 +215,8 @@ export class ConfigSyncSources {
         );
         signal?.throwIfAborted();
         if (!marketplace || !info) continue;
+        // Pinned materialization refuses archive sources, so Pull could not install one.
+        if (isSupportedArchiveSource(info.source)) continue;
         const npm = NpmMarketplacePluginSourceSchema.safeParse(info.source);
         if (npm.success) {
           sources.push({
@@ -217,7 +234,23 @@ export class ConfigSyncSources {
             signal,
           });
           signal?.throwIfAborted();
-          if (!sha || !sha.startsWith(plugin.entry.version)) continue;
+          if (!sha) continue;
+          if (plugin.entry.externalCommit) {
+            // An external commit names the artifact, so any marketplace commit
+            // can attest to it while its manifest still lists the source the
+            // commit was fetched from. Pull fetches the commit from that source.
+            const listed = MarketplaceSourceSchema.safeParse(info.source);
+            if (
+              !listed.success ||
+              listed.data.source === 'local' ||
+              !plugin.entry.externalSource ||
+              !areMarketplaceSourcesEqual(
+                pinCommitRef(listed.data),
+                plugin.entry.externalSource
+              )
+            )
+              continue;
+          } else if (!sha.startsWith(plugin.entry.version)) continue;
           sources.push({
             category: ConfigItemCategory.Plugin,
             pluginId: plugin.id,

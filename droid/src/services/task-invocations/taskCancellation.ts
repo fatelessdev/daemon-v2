@@ -3,27 +3,37 @@ import { logWarn, Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 
 import { DelegationCore } from '@/services/delegation/DelegationCore';
+import { TaskGenerationCloseOutcome } from '@/services/task-invocations/enums';
 import {
-  getActiveTaskInvocationDescendantIds,
+  getTaskInvocationDescendantIds,
   getTaskInvocationById,
   getTaskInvocationByChildSessionId,
   closeTaskInvocationIfLatest,
+  isActiveTaskInvocationStatus,
 } from '@/services/task-invocations/taskInvocationStore';
 import type { TaskInvocationState } from '@/services/task-invocations/types';
 
-/** Stop one exact Task generation without racing a resumed generation. */
+/**
+ * Stop one exact Task generation without racing a resumed generation.
+ * `stoppedByUser` records that the user, not an agent, asked for the stop.
+ * A generation a resume replaced is a failed stop, since the resumed one
+ * keeps running; one that already finished is left as it is.
+ */
 export async function stopTaskInvocation(
-  invocation: TaskInvocationState
+  invocation: TaskInvocationState,
+  { stoppedByUser = false }: { stoppedByUser?: boolean } = {}
 ): Promise<{
   didStopFail: boolean;
+  outcome?: TaskGenerationCloseOutcome;
   authoritativeInvocation?: TaskInvocationState;
 }> {
-  const adapter = new DelegationCore(invocation.machineId);
+  const adapter = new DelegationCore();
   try {
-    await closeTaskInvocationIfLatest({
+    const outcome = await closeTaskInvocationIfLatest({
       taskInvocationId: invocation.taskInvocationId,
       childSessionId: invocation.childSessionId,
       completionReason: AgentTurnCompletionReason.Cancelled,
+      stoppedByUser,
       closeChild: async () => {
         try {
           await adapter.interruptSession(invocation.childSessionId);
@@ -37,7 +47,8 @@ export async function stopTaskInvocation(
       },
     });
     return {
-      didStopFail: false,
+      didStopFail: outcome === TaskGenerationCloseOutcome.Superseded,
+      outcome,
       authoritativeInvocation: getTaskInvocationById(
         invocation.taskInvocationId
       ),
@@ -73,8 +84,10 @@ export async function cancelActiveTaskDescendants(
 ): Promise<{ didAnyStopFail: boolean }> {
   let descendantSessionIds: string[];
   try {
-    descendantSessionIds =
-      getActiveTaskInvocationDescendantIds(parentSessionId);
+    descendantSessionIds = getTaskInvocationDescendantIds(
+      parentSessionId,
+      isActiveTaskInvocationStatus
+    );
   } catch (error) {
     logWarn('[Agent] Failed to resolve Task descendants', {
       sessionId: parentSessionId,

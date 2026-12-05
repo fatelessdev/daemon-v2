@@ -3,7 +3,7 @@ import { MetaError } from './errors';
 import type { RequestLocalContext } from './types';
 
 type RequestLocalStorage = {
-  run<T>(store: RequestLocalContext, cb: () => Promise<T>): Promise<T>;
+  run<T>(store: RequestLocalContext, cb: () => T): T;
   getStore(): RequestLocalContext | undefined;
 };
 
@@ -34,17 +34,20 @@ if (
     requestLocalStorage = created;
   }
 }
-export async function runRequestStore<T>(
-  store: RequestLocalContext,
-  cb: () => Promise<T>
-): Promise<T> {
+
+/**
+ * Installs the shared request scope for `cb` and everything it schedules.
+ * The callback may be async: AsyncLocalStorage propagates through the
+ * returned promise, whose identity is preserved, not wrapped.
+ */
+export function runRequestStore<T>(store: RequestLocalContext, cb: () => T): T {
   if (!requestLocalStorage) {
     throw new MetaError(
       'AsyncLocalStorage is not available in this environment'
     );
   }
 
-  return await requestLocalStorage.run(store, cb);
+  return requestLocalStorage.run(store, cb);
 }
 
 export function getRequestStore(): RequestLocalContext | undefined {

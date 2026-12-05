@@ -25,7 +25,15 @@ function isFunctionTool(
 
 /**
  * Replace Factory's ordinary ToolSearch function with OpenAI's native,
- * client-executed search tool and mark deferred function schemas.
+ * client-executed search tool and withhold deferred function schemas.
+ *
+ * In client execution Droid runs the search itself, so OpenAI never needs the
+ * unloaded catalog: a deferred schema reaches the model only once loaded,
+ * through `tool_search_output` or `additional_tools`. Declaring the catalog
+ * anyway costs no tokens, yet resends every deferred schema on each request,
+ * a payload that grows with the deferred catalog, and OpenAI echoes `tools`
+ * back three times in each streamed response. Loads never touch `tools`, so
+ * it stays byte-stable for the prompt cache.
  */
 export function buildOpenAIClientToolSearchCatalog({
   tools,
@@ -52,9 +60,9 @@ export function buildOpenAIClientToolSearchCatalog({
   const functionNames = new Set<string>();
   for (const [index, tool] of tools.entries()) {
     if (index === toolSearchIndex || !isFunctionTool(tool)) continue;
-    // The full native catalog exposes every deferred declaration at once.
-    // A sanitization collision would make that request ambiguous, so retain
-    // the legacy subset/loading path instead of sending duplicate names.
+    // Loaded deferred schemas share one function namespace with the core
+    // tools. A sanitization collision would make a load ambiguous, so retain
+    // the legacy subset/loading path instead of risking duplicate names.
     if (functionNames.has(tool.name)) {
       return undefined;
     }
@@ -81,9 +89,10 @@ export function buildOpenAIClientToolSearchCatalog({
       if (!isFunctionTool(tool)) {
         return undefined;
       }
-      const deferredTool = { ...tool, defer_loading: true as const };
-      nativeTools.push(deferredTool);
-      deferredToolsByName.set(originalName, deferredTool);
+      deferredToolsByName.set(originalName, {
+        ...tool,
+        defer_loading: true,
+      });
       continue;
     }
 

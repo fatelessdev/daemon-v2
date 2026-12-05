@@ -4,11 +4,10 @@ import { WhoamiResponseSchema } from '@factory/common/api/cli';
 
 import type { StoredCredentials } from '../storage/common/types';
 
-const WhoamiIdentitySchema = WhoamiResponseSchema.pick({
+export const WhoamiIdentitySchema = WhoamiResponseSchema.pick({
   region: true,
   inferenceRegion: true,
   isOnPrem: true,
-  premBaseHost: true,
   premBaseHostV2: true,
   isEnterprise: true,
   principalKind: true,
@@ -46,6 +45,17 @@ export const StoredCredentialsSchema: z.ZodType<
         : {}),
   })
 );
+
+/**
+ * An update the credential file could not take, kept beside it in
+ * `auth.v2.pending` and encrypted with the same key. `replaces` is the
+ * SHA-256 of the refresh token of the login the file holds: the update
+ * stands only while the file still holds that login.
+ */
+export const PendingCommitSchema = z.object({
+  replaces: z.string(),
+  credentials: StoredCredentialsSchema,
+});
 
 /**
  * Schema for WorkOS JWT payload.

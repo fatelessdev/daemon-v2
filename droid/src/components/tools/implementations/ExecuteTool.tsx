@@ -8,15 +8,18 @@ import {
 import { resolveShellSearchDisplayOverrides } from '@factory/utils/shell';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { MouseRowSourceText } from '@/components/mouse/MouseRowSources';
+import { OverflowHintText } from '@/components/OverflowHintText';
 import { ToolHeaderRenderMode } from '@/components/tools/registry/enums';
 import {
   ToolComponent,
   ToolComponentProps,
   ToolDisplayOverride,
+  ToolDisplayOverrideProps,
 } from '@/components/tools/registry/types';
 import { getI18n } from '@/i18n';
-import { getExecuteShellSearchDialect } from '@/services/ExecRuntimeConfigService';
 import { sessionConfigService } from '@/services/SessionConfigService';
+import { DETAILED_VIEW_MAX_LINES } from '@/utils/constants';
 import {
   formatExecuteCommand,
   getSanitizedExecuteCommand,
@@ -24,6 +27,7 @@ import {
 import {
   filterExitCodeZeroFromDisplay,
   formatExecutePreviewLine,
+  getExecuteFailedLabel,
   getTextLineWindow,
   isExecuteMissingRiskParamsRejection,
   truncateExecuteErrorForDisplay,
@@ -33,29 +37,22 @@ import { highlightShellCommand } from '@/utils/syntaxHighlighter/shellHighlight'
 import { truncateCommand, truncateLongLine } from '@/utils/truncate';
 import type { HeaderLabelPart } from '@/utils/types';
 
-const MAX_DETAILED_VIEW_LINES = 200;
 const MAX_COMMAND_HEADER_LINES = 8;
 const MAX_EXECUTE_RESULT_PREVIEW_LINES = 4;
 const ELLIPSIS_WIDTH = 3;
 const EXECUTE_RESULT_PREFIX = '↳ ';
 const EXECUTE_RESULT_CONTINUATION_PREFIX = '  ';
-const EXECUTE_RESULT_MARGIN_WIDTH = 4;
 
-function getExecutePreviewContentWidth(
-  contentWidth: number | undefined
-): number {
-  return Math.max(20, (contentWidth ?? 80) - EXECUTE_RESULT_MARGIN_WIDTH);
-}
-
-// eslint-disable-next-line factory/constants-file-organization
-export const ExecuteTool: ToolComponent = {
+export const ExecuteTool: ToolComponent & {
+  /** The command a header shows, cut to `availableWidth`, with no list label. */
+  getCommandParts(
+    input: Record<string, unknown>,
+    availableWidth: number,
+    renderMode?: ToolHeaderRenderMode
+  ): HeaderLabelPart[];
+} = {
   getHeaderLabel(input: Record<string, unknown>): string {
-    // Use getHeaderParts for Execute tool - this is a fallback
-    if (!getSanitizedExecuteCommand(input)) return '';
-    const parts = this.getHeaderParts?.(input) ?? [];
-    if (parts.length === 0) return '';
-    const label = parts.map((p) => p.text).join(', ');
-    return label;
+    return getSanitizedExecuteCommand(input) ?? '';
   },
 
   // Render search commands as one or more Grep/Glob/LS rows.
@@ -65,7 +62,8 @@ export const ExecuteTool: ToolComponent = {
     input,
     result,
     isError,
-  }: ToolComponentProps): ToolDisplayOverride[] | undefined {
+    shellSearchDialect,
+  }: ToolDisplayOverrideProps): ToolDisplayOverride[] | undefined {
     const cmd = getSanitizedExecuteCommand(input);
     if (!cmd) return undefined;
 
@@ -73,7 +71,7 @@ export const ExecuteTool: ToolComponent = {
       command: cmd,
       resultText: result === undefined ? '' : toolResultDisplayText(result),
       isError: Boolean(isError),
-      dialect: getExecuteShellSearchDialect(),
+      dialect: shellSearchDialect,
     });
     if (!resolved) return undefined;
 
@@ -91,34 +89,52 @@ export const ExecuteTool: ToolComponent = {
 
   getHeaderParts(
     input: Record<string, unknown>,
-    contentWidth?: number,
+    partsWidth: number,
+    renderMode?: ToolHeaderRenderMode
+  ) {
+    const cmd = getSanitizedExecuteCommand(input);
+    if (!cmd) return [];
+
+    // Check block/allow status early so we can reserve space for the right-aligned label
+    const isBlocked = sessionConfigService.isCommandBlocked(cmd);
+    const isAllowed = !isBlocked && sessionConfigService.isCommandAllowed(cmd);
+    const rightLabel = isBlocked
+      ? getI18n().t('common:toolDisplay.execute.blocked')
+      : isAllowed
+        ? getI18n().t('common:toolDisplay.execute.allowlisted')
+        : null;
+    const rightReserved = rightLabel ? rightLabel.length + 3 : 0;
+    const parts = ExecuteTool.getCommandParts(
+      input,
+      Math.max(0, partsWidth - rightReserved),
+      renderMode
+    );
+
+    if (isBlocked) {
+      parts.push({
+        text: getI18n().t('common:toolDisplay.execute.blocked'),
+        rightAligned: true,
+        color: COLORS.error,
+      });
+    } else if (isAllowed) {
+      parts.push({
+        text: getI18n().t('common:toolDisplay.execute.allowlisted'),
+        rightAligned: true,
+      });
+    }
+
+    return parts;
+  },
+
+  getCommandParts(
+    input: Record<string, unknown>,
+    availableWidth: number,
     renderMode?: ToolHeaderRenderMode
   ) {
     const cmd = getSanitizedExecuteCommand(input);
     if (!cmd) return [];
 
     const parts: HeaderLabelPart[] = [];
-
-    // Offset for tool name ("Execute ") + left margin so truncation fits on the header line
-    const HEADER_OFFSET = 12;
-
-    // Check block/deny/allow status early so we can reserve space for the right-aligned label
-    const isBlocked = sessionConfigService.isCommandBlocked(cmd);
-    const isDenied = !isBlocked && sessionConfigService.isCommandDenied(cmd);
-    const isAllowed =
-      !isBlocked && !isDenied && sessionConfigService.isCommandAllowed(cmd);
-    const rightLabel = isBlocked
-      ? getI18n().t('common:toolDisplay.execute.blocked')
-      : isDenied
-        ? getI18n().t('common:toolDisplay.execute.denylisted')
-        : isAllowed
-          ? getI18n().t('common:toolDisplay.execute.allowlisted')
-          : null;
-    const rightReserved = rightLabel ? rightLabel.length + 3 : 0;
-    const availableWidth = Math.max(
-      20,
-      (contentWidth ?? 80) - HEADER_OFFSET - rightReserved
-    );
 
     // Add linebreaks before && and || for readability in all views
     const formatted = formatExecuteCommand(cmd);
@@ -173,25 +189,6 @@ export const ExecuteTool: ToolComponent = {
       }
     }
 
-    if (isBlocked) {
-      parts.push({
-        text: getI18n().t('common:toolDisplay.execute.blocked'),
-        rightAligned: true,
-        color: COLORS.error,
-      });
-    } else if (isDenied) {
-      parts.push({
-        text: getI18n().t('common:toolDisplay.execute.denylisted'),
-        rightAligned: true,
-        color: COLORS.error,
-      });
-    } else if (isAllowed) {
-      parts.push({
-        text: getI18n().t('common:toolDisplay.execute.allowlisted'),
-        rightAligned: true,
-      });
-    }
-
     return parts;
   },
 
@@ -214,9 +211,10 @@ export const ExecuteTool: ToolComponent = {
     return (
       <Box marginLeft={1}>
         <Text color={COLORS.text.muted}>
-          {getI18n().t('common:toolDisplay.moreCtrlOToView', {
-            count: remaining,
-          })}
+          <OverflowHintText
+            hintKey="common:toolDisplay.moreCtrlOToView"
+            count={remaining}
+          />
         </Text>
       </Box>
     );
@@ -238,15 +236,16 @@ export const ExecuteTool: ToolComponent = {
 
           if (outputToShow) {
             const detailedDisplay = getTextLineWindow(outputToShow, {
-              maxLines: MAX_DETAILED_VIEW_LINES,
+              maxLines: DETAILED_VIEW_MAX_LINES,
               direction: 'end',
             });
 
             return (
               <Box flexDirection="column">
-                <Text color={COLORS.text.primary}>
-                  {detailedDisplay.displayText}
-                </Text>
+                <MouseRowSourceText
+                  text={detailedDisplay.displayText}
+                  color={COLORS.text.primary}
+                />
                 {detailedDisplay.isTruncated && (
                   <Box marginTop={1}>
                     <Text color={COLORS.text.muted}>
@@ -272,19 +271,22 @@ export const ExecuteTool: ToolComponent = {
     if (isError) {
       return (
         <Box flexDirection="column">
-          <Text color={COLORS.error}>{filteredText}</Text>
+          <MouseRowSourceText text={filteredText} color={COLORS.error} />
         </Box>
       );
     }
 
     const detailedDisplay = getTextLineWindow(filteredText, {
-      maxLines: MAX_DETAILED_VIEW_LINES,
+      maxLines: DETAILED_VIEW_MAX_LINES,
       direction: 'end',
     });
 
     return (
       <Box flexDirection="column">
-        <Text color={COLORS.text.primary}>{detailedDisplay.displayText}</Text>
+        <MouseRowSourceText
+          text={detailedDisplay.displayText}
+          color={COLORS.text.primary}
+        />
         {detailedDisplay.isTruncated && (
           <Box marginTop={1}>
             <Text color={COLORS.text.muted}>
@@ -327,7 +329,7 @@ export const ExecuteTool: ToolComponent = {
             <Text color={COLORS.text.muted}>
               {EXECUTE_RESULT_PREFIX}
               {formatExecutePreviewLine(latestLine, {
-                contentWidth: getExecutePreviewContentWidth(contentWidth),
+                contentWidth,
                 prefix: EXECUTE_RESULT_PREFIX,
               })}
             </Text>
@@ -357,7 +359,6 @@ export const ExecuteTool: ToolComponent = {
 
       const truncatedError = truncateExecuteErrorForDisplay(displayText);
       const lines = truncatedError.split('\n').filter((line) => line.trim());
-      const previewContentWidth = getExecutePreviewContentWidth(contentWidth);
 
       return (
         <Box flexDirection="column">
@@ -372,10 +373,7 @@ export const ExecuteTool: ToolComponent = {
                 color={COLORS.error}
               >
                 {prefix}
-                {formatExecutePreviewLine(line, {
-                  contentWidth: previewContentWidth,
-                  prefix,
-                })}
+                {formatExecutePreviewLine(line, { contentWidth, prefix })}
               </Text>
             );
           })}
@@ -386,8 +384,6 @@ export const ExecuteTool: ToolComponent = {
     const allLines = displayText.split('\n');
     const previewLines = allLines.slice(0, maxPreviewLines);
     const total = allLines.length;
-
-    const previewContentWidth = getExecutePreviewContentWidth(contentWidth);
 
     // Check if command was truncated in header
     const cmd = getSanitizedExecuteCommand(input) ?? '';
@@ -400,9 +396,10 @@ export const ExecuteTool: ToolComponent = {
         {!hideHeader && cmdTruncated && (
           <Text color={COLORS.text.muted}>
             {'       '}
-            {getI18n().t('common:toolDisplay.moreCtrlOToView', {
-              count: cmdRemaining,
-            })}
+            <OverflowHintText
+              hintKey="common:toolDisplay.moreCtrlOToView"
+              count={cmdRemaining}
+            />
           </Text>
         )}
         {previewLines.map((line, idx) => {
@@ -416,18 +413,16 @@ export const ExecuteTool: ToolComponent = {
               color={COLORS.text.muted}
             >
               {prefix}
-              {formatExecutePreviewLine(line, {
-                contentWidth: previewContentWidth,
-                prefix,
-              })}
+              {formatExecutePreviewLine(line, { contentWidth, prefix })}
             </Text>
           );
         })}
         {total > maxPreviewLines && (
           <Text color={COLORS.text.muted}>
-            {getI18n().t('common:toolDisplay.moreCtrlOToView', {
-              count: total - maxPreviewLines,
-            })}
+            <OverflowHintText
+              hintKey="common:toolDisplay.moreCtrlOToView"
+              count={total - maxPreviewLines}
+            />
           </Text>
         )}
       </Box>
@@ -452,12 +447,7 @@ export const ExecuteTool: ToolComponent = {
       }
 
       const exitCodeMatch = result.match(/exited with code: (\d+)/);
-      if (exitCodeMatch) {
-        return getI18n().t('common:toolDisplay.execute.summaryFailedWithCode', {
-          code: exitCodeMatch[1],
-        });
-      }
-      return getI18n().t('common:toolDisplay.execute.summaryFailed');
+      return getExecuteFailedLabel(exitCodeMatch?.[1] ?? null);
     }
 
     const outputLines = result

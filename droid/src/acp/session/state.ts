@@ -1,7 +1,6 @@
 import { AutonomyMode } from '@factory/droid-sdk-core/protocol/shared';
 
 import { buildConfigOptions } from '@/acp/session/configOptions';
-import { applyCurrentModel } from '@/acp/session/models';
 import {
   getAllowedAcpAutonomyModes,
   resolveAllowedAcpAutonomyMode,
@@ -13,7 +12,10 @@ import type {
 } from '@/acp/session/types';
 import type { SessionSettings } from '@/controllers/SessionController';
 
-import type { SessionMode, SessionModeState } from '@agentclientprotocol/sdk';
+import type {
+  SessionMode,
+  SessionModeState,
+} from '@agentclientprotocol/sdk/unstable';
 
 const MODE_DESCRIPTIONS: Record<AutonomyMode, Omit<SessionMode, 'id'>> = {
   [AutonomyMode.Normal]: {
@@ -71,10 +73,12 @@ export function buildAcpSessionConfigState(params: {
   modes: SessionModeState;
   configOptions: ConfigOptionsState;
 } {
-  const models = applyCurrentModel(
-    params.availableModels,
-    params.settings.modelId
-  );
+  // The session's own model stays current when the list leaves it out, as an
+  // organization rule can; the model option appends it.
+  const models = {
+    availableModels: params.availableModels,
+    currentModelId: params.settings.modelId,
+  };
   const modes = buildAcpSessionModeState(params.settings.autonomyMode);
   const configOptions = buildConfigOptions({
     modelId: models.currentModelId,

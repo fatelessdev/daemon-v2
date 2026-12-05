@@ -102,7 +102,7 @@ export async function fetchActiveOrganizationOptions(): Promise<ActiveOrganizati
     response = await factoryFetch(
       '/api/app/auth/me',
       { method: 'GET' },
-      getFactoryApiConfig({ omitActiveOrganization: true })
+      getFactoryApiConfig({ activeOrganizationId: null })
     );
   }
 

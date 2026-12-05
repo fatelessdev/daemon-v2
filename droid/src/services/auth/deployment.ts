@@ -2,10 +2,12 @@ import { MetaError } from '@factory/logging/errors';
 import {
   AuthDeploymentSelectionStore,
   canonicalizePremOrigin,
+  logout,
   type AuthDeployment,
+  type RuntimeAuthConfig,
 } from '@factory/runtime/auth';
 import { isBunVirtualFilesystemPath } from '@factory/runtime/cli';
-import { Updater } from '@factory/updater';
+import { resetCloudUserPreferencesAuthState } from '@factory/runtime/settings';
 
 import {
   getRuntimeAuthConfig,
@@ -15,7 +17,12 @@ import { getI18n } from '@/i18n';
 import { getValidatedWholeProcessChildLaunch } from '@/sandbox/wholeProcessSandboxState';
 import { rotateTuiDaemonAuthenticationContext } from '@/services/daemon/TuiDaemonAdapter';
 import { getExistingSessionService } from '@/services/SessionService';
-import { prepareTerminalForProcessHandoff } from '@/utils/interactiveTerminalState';
+import {
+  getSettingsService,
+  SettingsService,
+} from '@/services/SettingsService';
+import { relaunchAsChild } from '@/services/update/getUpdateService';
+import { announceAuthChange } from '@/telemetry/consent';
 
 /** Credential and deployment changes require an unsandboxed, non-airgap host. */
 export function assertAuthChangesAllowed(): void {
@@ -29,6 +36,28 @@ export function assertAuthChangesAllowed(): void {
       getI18n().t('common:deploymentLogin.airgapChangesUnavailable')
     );
   }
+}
+
+/**
+ * Runtime `logout`, after the caller has closed what runs as the account,
+ * with two additions. Preference work in flight is invalidated before the
+ * removal. The org policy retires in `logout`'s removal callback: the org
+ * snapshot's removal is attempted and the shared org-policy scopes are
+ * invalidated before their listeners are told. When the removal left no
+ * credential to read the backend's policy with, every settings service
+ * also installs its manager's org view there, and not at its next
+ * publication: the reset has emptied every manager that follows auth
+ * changes. When that callback runs, what it is told, what
+ * this promise carries and which files stay are `logout`'s contract.
+ */
+export async function signOut(config: RuntimeAuthConfig): Promise<void> {
+  resetCloudUserPreferencesAuthState();
+  await logout(config, (leftNoCredential) => {
+    const fromBackend = announceAuthChange(getSettingsService().getManager());
+    if (fromBackend && leftNoCredential) {
+      SettingsService.applyOrgAuthoritySnapshots();
+    }
+  });
 }
 
 /** Save the selected deployment after teardown, then restart without replaying a conversation. */
@@ -73,6 +102,5 @@ export async function restartForDeployment(
   if (settingsPath) args.push('--settings', settingsPath);
   if (disableBuiltinSkills) args.push('--disable-builtin-skills');
   if (useSpec) args.push('--use-spec');
-  await prepareTerminalForProcessHandoff('deployment');
-  await Updater.launchUpdatedAsChild(args);
+  await relaunchAsChild('deployment', args);
 }

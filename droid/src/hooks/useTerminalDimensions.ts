@@ -1,5 +1,10 @@
 import { useStdout } from 'ink';
-import { useMemo, useSyncExternalStore } from 'react';
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useSyncExternalStore,
+} from 'react';
 
 interface TerminalDimensions {
   width: number;
@@ -138,9 +143,18 @@ export function subscribeToTerminalDimensions(
 }
 
 /**
+ * The region a subtree draws into when it is smaller than the terminal, such
+ * as a pane drawn inside one side of a split screen. Components there size to
+ * it as they would to the terminal.
+ */
+export const TerminalDimensionsOverrideContext =
+  createContext<TerminalDimensions | null>(null);
+
+/**
  * Hook to get current terminal dimensions and listen for resize events
  */
 export function useTerminalDimensions(): TerminalDimensions {
+  const override = useContext(TerminalDimensionsOverrideContext);
   const { stdout } = useStdout();
   const terminalSizeStream = stdout as TerminalSizeStream;
 
@@ -150,5 +164,9 @@ export function useTerminalDimensions(): TerminalDimensions {
     () => DEFAULT_TERMINAL_SNAPSHOT
   );
 
-  return useMemo(() => parseTerminalDimensionsSnapshot(snapshot), [snapshot]);
+  const dimensions = useMemo(
+    () => parseTerminalDimensionsSnapshot(snapshot),
+    [snapshot]
+  );
+  return override ?? dimensions;
 }

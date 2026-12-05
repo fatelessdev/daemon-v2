@@ -38,7 +38,7 @@ export function MenuOptionRow({
           {isCurrent && <Text color={COLORS.text.muted}> {currentLabel}</Text>}
         </Box>
         <Box paddingLeft={2}>
-          <Text dimColor>{description}</Text>
+          <Text color={COLORS.text.muted}>{description}</Text>
         </Box>
       </Box>
     </Box>

@@ -1,7 +1,7 @@
 import z from 'zod';
 
-import { DaemonDroidMethod } from './enums';
 import { BugReportSourceSchema, JsonRpcBaseRequestSchema } from '../../shared';
+import { DaemonDroidMethod } from './enums';
 
 // SUBMIT_BUG_REPORT - create and upload a bug report
 const DaemonSubmitBugReportRequestParamsSchema = z.object({

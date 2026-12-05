@@ -4,6 +4,8 @@
 
 import { MetaError } from '@factory/logging/errors';
 
+import { HOOK_STOP_ERROR_NAME } from '@/hooks/constants';
+
 import type {
   ScriptFailure,
   ToolResultErrorType,
@@ -15,9 +17,17 @@ import type {
  * but are expected control flow mechanisms (not unexpected errors).
  */
 export class ToolExecutionControlError extends MetaError {
-  constructor(message: string, metadata?: Record<string, unknown>) {
+  /** What the refused call's row shows, where that is not the message the model reads. */
+  public readonly userMessage?: string;
+
+  constructor(
+    message: string,
+    metadata?: Record<string, unknown>,
+    userMessage?: string
+  ) {
     super(message, metadata);
     this.name = 'ToolExecutionControlError';
+    this.userMessage = userMessage;
   }
 }
 
@@ -49,33 +59,22 @@ export class ToolFeedbackError extends MetaError {
 }
 
 /**
- * Base error class for all hook-related errors
+ * A hook's refusal, told apart from a cancel or a timeout by `instanceof
+ * HookStopError`, never by its reason's text; across the wire its `name` is
+ * that identity, and the daemon keeps the message out of its logs by it. A
+ * consumer throws one to end the run when a hook asks it to stop (unlike a
+ * ToolExecutionControlError, which a tool call turns into a denial); a session
+ * worker reports one on the agent error event for a prompt a UserPromptSubmit
+ * hook or a SessionStart hook's stop refused. `noticeAppended` says whether the
+ * hook owner saved the notice; false does not mean none was shown.
  */
-class HookExecutionError extends ToolExecutionControlError {
-  constructor(message: string, metadata?: Record<string, unknown>) {
-    super(message, metadata);
-    this.name = 'HookExecutionError';
-  }
-}
-
-/**
- * Error thrown when a hook requests to stop execution
- * This error should be caught and handled gracefully by the agent
- */
-export class HookStopError extends HookExecutionError {
-  constructor(reason: string, metadata?: Record<string, unknown>) {
-    super(reason, metadata);
-    this.name = 'HookStopError';
-  }
-}
-
-/**
- * Error thrown when a hook requests to abort the agent entirely
- * This error should terminate the agent session
- */
-export class AgentAbortError extends HookExecutionError {
-  constructor(message: string, metadata?: Record<string, unknown>) {
-    super(message, metadata);
-    this.name = 'AgentAbortError';
+export class HookStopError extends MetaError {
+  constructor(
+    reason: string,
+    public readonly noticeAppended: boolean
+  ) {
+    super(reason);
+    Object.setPrototypeOf(this, HookStopError.prototype);
+    this.name = HOOK_STOP_ERROR_NAME;
   }
 }

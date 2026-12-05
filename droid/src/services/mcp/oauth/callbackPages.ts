@@ -125,10 +125,10 @@ function renderPage(params: {
 </html>`;
 }
 
-export function renderOAuthSuccessPage(): string {
+function renderAutoClosingPage(title: string, messageHtml = ''): string {
   return renderPage({
-    title: getI18n().t('common:mcpAuth.authorizationSuccessful'),
-    bodyHtml: `
+    title,
+    bodyHtml: `${messageHtml}
         <p id="autoclose">${getCountdownMessageHtml()}</p>
         <p id="safe-to-close" hidden>${escape(
           getI18n().t('common:mcpAuth.closeWindowHint')
@@ -159,6 +159,25 @@ export function renderOAuthSuccessPage(): string {
   });
 }
 
+export function renderOAuthSuccessPage(): string {
+  return renderAutoClosingPage(
+    getI18n().t('common:mcpAuth.authorizationSuccessful')
+  );
+}
+
+/**
+ * Page for a redirect this listener hands to a session that decides its
+ * outcome, such as one on another machine: the listener cannot tell a genuine
+ * result from a mixed-up provider's, so it reports only that it arrived.
+ */
+export function renderOAuthReceivedPage(): string {
+  const i18n = getI18n();
+  return renderAutoClosingPage(
+    i18n.t('common:mcpAuth.authorizationReceived'),
+    `<p>${escape(i18n.t('common:mcpAuth.callbackFinishing'))}</p>`
+  );
+}
+
 export function renderOAuthErrorPage(message: string): string {
   return renderPage({
     title: getI18n().t('common:mcpAuth.authorizationFailed'),
@@ -184,13 +203,18 @@ export function renderUnmatchedOAuthCallbackPage(
   reason: SettledOAuthFlowReason | undefined
 ): string {
   const i18n = getI18n();
-  // The browser side succeeded for both; only Droid's result differs.
+  // The browser side succeeded for both; only Droid's result differs, and
+  // an exchanging flow has no result yet.
   if (
     reason === SettledOAuthFlowReason.Succeeded ||
     reason === SettledOAuthFlowReason.Exchanging
   ) {
     return renderPage({
-      title: i18n.t('common:mcpAuth.authorizationSuccessful'),
+      title: i18n.t(
+        reason === SettledOAuthFlowReason.Succeeded
+          ? 'common:mcpAuth.authorizationSuccessful'
+          : 'common:mcpAuth.authorizationReceived'
+      ),
       bodyHtml: `<p>${escape(i18n.t(SETTLED_FLOW_MESSAGE_KEYS[reason]))}</p>`,
     });
   }

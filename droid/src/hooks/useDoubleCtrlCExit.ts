@@ -4,7 +4,7 @@ import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useMountEffect } from '@/hooks/useMountEffect';
 import { getI18n } from '@/i18n';
 import { matchKeyboardChord } from '@/keyboard/keyboardChords';
-import { exitWithCodeSync } from '@/utils/exitWithCode';
+import { exitByUser } from '@/utils/exitWithCode';
 
 const CTRL_C_EXIT_WINDOW_MS = 2000;
 
@@ -26,7 +26,7 @@ export function useDoubleCtrlCExit({
     (event) => {
       if (!matchKeyboardChord(event, 'ctrl-c')) return;
       if (armedTimerRef.current) {
-        exitWithCodeSync(0);
+        exitByUser(0);
         return;
       }
       process.stdout.write(getI18n().t('common:process.ctrlCToExit'));

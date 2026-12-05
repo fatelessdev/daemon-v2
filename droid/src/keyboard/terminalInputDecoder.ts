@@ -11,6 +11,8 @@ import {
 import {
   AltModifier,
   KeyEventKind,
+  MouseAction,
+  MouseButton,
   NamedKey,
   TerminalInputOutputKind,
 } from '@/keyboard/enums';
@@ -19,12 +21,14 @@ import type {
   KeyEvent,
   KeyModifiers,
   KeyPress,
+  MouseEvent,
   TerminalInputDecoder,
   TerminalInputDriver,
   TerminalInputOutput,
   TerminalInputStep,
 } from '@/keyboard/types';
 import { TERMINAL_CLIPBOARD_MAX_INCOMPLETE_PACKET_CHARS } from '@/utils/constants';
+import { appearanceFromOsc11Body } from '@/utils/terminalAppearanceDetector/backgroundColor';
 import { parseTerminalClipboardBody } from '@/utils/terminalClipboardProtocol';
 import { inspectUtf8Sequence } from '@/utils/text-utils';
 
@@ -45,8 +49,11 @@ const UPPER_O = 0x4f;
 const LEFT_BRACKET = 0x5b;
 const BACKSLASH = 0x5c;
 const RIGHT_BRACKET = 0x5d;
+const LOWER_N = 0x6e;
 const TILDE = 0x7e;
 const DEL = 0x7f;
+const UPPER_M = 0x4d;
+const LOWER_M = 0x6d;
 const ESC_TEXT = '\x1b';
 const BEL_TEXT = '\x07';
 const PASTE_START = `${ESC_TEXT}[200~`;
@@ -54,6 +61,11 @@ const PASTE_END = `${ESC_TEXT}[201~`;
 const CLIPBOARD_SELECTOR = '5522;';
 const CLIPBOARD_INTRODUCER = `${ESC_TEXT}]${CLIPBOARD_SELECTOR}`;
 const PASTE_SENTINELS = [PASTE_START, PASTE_END, CLIPBOARD_INTRODUCER];
+/** Bodies a held `ESC ]` may continue into on the next read: a clipboard packet or a background color reply. */
+const OSC_11_SELECTOR = '11;';
+const HELD_OSC_SELECTORS = [CLIPBOARD_SELECTOR, OSC_11_SELECTOR];
+/** DEC mode 2031 reports: `CSI ? 997 ; 1 n` (dark) and `CSI ? 997 ; 2 n` (light). */
+const COLOR_SCHEME_REPORTS: ReadonlySet<string> = new Set(['?997;1', '?997;2']);
 /** DCS, SOS, PM, APC and OSC. */
 const STRING_INTRODUCERS = new Set([0x50, 0x58, 0x5e, 0x5f, RIGHT_BRACKET]);
 const KITTY_FUNCTIONAL_RANGE = [57344, 63743] as const;
@@ -393,6 +405,84 @@ function mapSs3(digit: number | undefined, final: number): KeyPress {
   return named(NamedKey.Other, modifiers);
 }
 
+const SGR_MOUSE_BUTTONS = [
+  MouseButton.Left,
+  MouseButton.Middle,
+  MouseButton.Right,
+] as const;
+const SGR_MOUSE_SHIFT = 4;
+const SGR_MOUSE_ALT = 8;
+const SGR_MOUSE_CTRL = 16;
+const SGR_MOUSE_MOTION = 32;
+const SGR_MOUSE_WHEEL = 64;
+/** Buttons 8-11 and beyond. */
+const SGR_MOUSE_EXTRA = 128;
+const SGR_MOUSE_SGR = /^<(\d{1,5});(\d{1,5});(\d{1,5})$/;
+
+/**
+ * An SGR (mode 1006) mouse report, `CSI < Cb ; Cx ; Cy M` for a press,
+ * a drag (motion with a button held, mode 1002), a move (motion with none,
+ * mode 1003) or a wheel notch and `m` for a release, with one-based cells.
+ * Horizontal wheels and extra buttons are never asked for, so they decode
+ * to nothing rather than a key.
+ */
+function mapSgrMouse(params: string, final: number): MouseEvent | undefined {
+  const match = SGR_MOUSE_SGR.exec(params);
+  if (!match) return undefined;
+  const code = Number(match[1]);
+  const column = Number(match[2]);
+  const row = Number(match[3]);
+  const has = (bit: number): boolean => Math.floor(code / bit) % 2 === 1;
+  if (column < 1 || row < 1 || code >= SGR_MOUSE_EXTRA) {
+    return undefined;
+  }
+  const low = code % 4;
+  const motion = has(SGR_MOUSE_MOTION);
+  // Motion is a drag with a button held and a move with none (low 3), never
+  // a wheel or a release.
+  if (motion && (has(SGR_MOUSE_WHEEL) || final !== UPPER_M)) {
+    return undefined;
+  }
+  const shift = has(SGR_MOUSE_SHIFT);
+  const alt = has(SGR_MOUSE_ALT);
+  const ctrl = has(SGR_MOUSE_CTRL);
+  const modifiers: KeyModifiers =
+    shift || alt || ctrl
+      ? {
+          ...NO_MODIFIERS,
+          shift,
+          alt: alt ? AltModifier.Alt : AltModifier.None,
+          ctrl,
+        }
+      : NO_MODIFIERS;
+  const base = {
+    kind: KeyEventKind.Mouse,
+    column: column - 1,
+    row: row - 1,
+    modifiers,
+  } as const;
+  if (has(SGR_MOUSE_WHEEL)) {
+    // Buttons 6 and 7 scroll sideways; a notch has no release.
+    if (low > 1 || final !== UPPER_M) return undefined;
+    return {
+      ...base,
+      action: low === 0 ? MouseAction.WheelUp : MouseAction.WheelDown,
+      button: MouseButton.None,
+    };
+  }
+  return {
+    ...base,
+    action: motion
+      ? low === 3
+        ? MouseAction.Move
+        : MouseAction.Drag
+      : final === UPPER_M
+        ? MouseAction.Press
+        : MouseAction.Release,
+    button: SGR_MOUSE_BUTTONS[low] ?? MouseButton.None,
+  };
+}
+
 /** The six `ESC ESC` forms readline's successors split into Alt + key. */
 const isLegacyAltForm = (params: string, final: number): boolean =>
   (params === '' &&
@@ -412,7 +502,8 @@ enum HeldKind {
 
 interface EscapeRunHeld {
   readonly kind: HeldKind.EscapeRun;
-  readonly escapes: number;
+  /** The read each ESC arrived in; a further ESC is added in place. */
+  readonly escapes: number[];
   readonly startedAt: number;
   /** Set when the run arrived inside the post-run grace window; replaces the run's own deadline. */
   readonly graceFlushAt?: number;
@@ -420,8 +511,8 @@ interface EscapeRunHeld {
 
 interface CsiHeld {
   readonly kind: HeldKind.Csi;
-  /** ESCs opening the sequence, the token's own included. */
-  readonly escapes: number;
+  /** The read each ESC opening the sequence arrived in, the token's own included. */
+  readonly escapes: readonly number[];
   readonly params: string;
   readonly intermediate: boolean;
   readonly linux: boolean;
@@ -430,16 +521,24 @@ interface CsiHeld {
 
 interface Ss3Held {
   readonly kind: HeldKind.Ss3;
-  readonly escapes: number;
+  readonly escapes: readonly number[];
   readonly digit?: number;
 }
 
 interface StringHeld {
   readonly kind: HeldKind.String;
-  /** ESCs opening the string; folds to one once the body starts (the rest became Escapes). */
-  readonly escapes: number;
+  /** The read each ESC opening the string arrived in; folds to the string's own once the body starts (the rest became Escapes). */
+  readonly escapes: readonly number[];
   readonly introducer: number;
   readonly body: string;
+  /**
+   * The reads that carried the introducer and what follows it, each with the
+   * body's length when its first scalar arrived: an aborted body decodes as
+   * keys, and each belongs to the read that carried it. Added to in place.
+   * A string inside a paste keeps none, and no ESC's read: aborted, its body
+   * is paste text.
+   */
+  readonly arrivals: { readonly read: number; readonly from: number }[];
   readonly pendingEsc: boolean;
   readonly touchedAt: number;
 }
@@ -482,7 +581,9 @@ function deadlineOf(held: Held): number | null {
       return (
         held.graceFlushAt ??
         held.startedAt +
-          (held.escapes === 1 ? LONE_ESCAPE_TIMEOUT_MS : ESCAPE_RUN_TIMEOUT_MS)
+          (held.escapes.length === 1
+            ? LONE_ESCAPE_TIMEOUT_MS
+            : ESCAPE_RUN_TIMEOUT_MS)
       );
     case HeldKind.Csi:
       return held.touchedAt + CSI_TIMEOUT_MS;
@@ -518,6 +619,20 @@ class Tokenizer implements TerminalInputDecoder {
 
   private escapeRunEmittedAt: number | null = null;
 
+  /** How many reads have been fed: the number of the latest. */
+  private read = 0;
+
+  /** The read that carried the scalar being consumed: set while `consumeText` runs, 0 outside it. */
+  private at = 0;
+
+  /** The read that carried the first scalar of the key being decoded: a sequence's own ESC, whatever ESCs came before it. */
+  private began = 0;
+
+  /** The read that carried the first byte of `utf8Tail`. */
+  private utf8TailRead = 0;
+
+  private readsAgo: number[] = [];
+
   get idle(): boolean {
     return (
       this.held.kind === HeldKind.Ground &&
@@ -526,7 +641,31 @@ class Tokenizer implements TerminalInputDecoder {
     );
   }
 
+  get holdsReport(): boolean {
+    const { held } = this;
+    if (held.kind === HeldKind.Csi) return held.params.startsWith('?');
+    return (
+      held.kind === HeldKind.String &&
+      held.introducer === RIGHT_BRACKET &&
+      held.body.length > 0 &&
+      (OSC_11_SELECTOR.startsWith(held.body) ||
+        held.body.startsWith(OSC_11_SELECTOR))
+    );
+  }
+
+  get mayHoldMouseReport(): boolean {
+    const { held } = this;
+    if (held.kind === HeldKind.EscapeRun) return held.escapes.length === 1;
+    return (
+      held.kind === HeldKind.Csi &&
+      held.escapes.length === 1 &&
+      !held.linux &&
+      (held.params === '' || held.params.startsWith('<'))
+    );
+  }
+
   feed(bytes: Uint8Array, nowMs: number): TerminalInputStep {
+    if (bytes.length > 0) this.read += 1;
     this.begin(nowMs);
     const text = this.utf8.decode(bytes, { stream: true });
     const resumesScalar = this.utf8Tail.length > 0;
@@ -540,9 +679,19 @@ class Tokenizer implements TerminalInputDecoder {
           ? this.escapeRunEmittedAt
           : null;
       this.beginRead(text, resumesScalar);
-      this.consumeText(text);
+      // The scalar a split UTF-8 sequence completes into arrived with the
+      // sequence's first byte.
+      const resumed = !resumesScalar
+        ? 0
+        : text.codePointAt(0)! > 0xffff
+          ? 2
+          : 1;
+      this.consumeText(text.slice(0, resumed), this.utf8TailRead);
+      this.consumeText(text.slice(resumed), this.read);
       this.endRead(graceRunEmittedAt);
     }
+    // Bytes that only continued a sequence leave it where it started.
+    if (text.length > 0 || !resumesScalar) this.utf8TailRead = this.read;
     return this.finish();
   }
 
@@ -554,6 +703,7 @@ class Tokenizer implements TerminalInputDecoder {
   private begin(nowMs: number): void {
     this.now = nowMs;
     this.outputs = [];
+    this.readsAgo = [];
     this.drainOverdue();
   }
 
@@ -561,6 +711,7 @@ class Tokenizer implements TerminalInputDecoder {
     this.drainOverdue();
     return {
       outputs: this.outputs,
+      readsAgo: this.readsAgo,
       deadlineAt: deadlineOf(this.held),
       pasteOpen: this.paste !== undefined,
       idle: this.idle,
@@ -608,11 +759,12 @@ class Tokenizer implements TerminalInputDecoder {
       isClipboardPrefix(held) &&
       !resumesScalar
     ) {
-      const rest = CLIPBOARD_SELECTOR.slice(held.body.length);
-      if (!text.startsWith(rest) && !rest.startsWith(text)) {
-        this.characterToken(held.escapes, RIGHT_BRACKET);
-        this.refeed(held.body);
-      }
+      const continues = HELD_OSC_SELECTORS.some((selector) => {
+        if (!selector.startsWith(held.body)) return false;
+        const rest = selector.slice(held.body.length);
+        return text.startsWith(rest) || rest.startsWith(text);
+      });
+      if (!continues) this.abortString(held);
     }
   }
 
@@ -633,7 +785,11 @@ class Tokenizer implements TerminalInputDecoder {
       const endsAtIntroducer =
         held.body === '' && !held.pendingEsc && this.utf8Tail.length === 0;
       if (endsAtIntroducer && held.introducer !== RIGHT_BRACKET) {
-        this.characterToken(held.escapes, held.introducer);
+        this.characterToken(
+          held.escapes,
+          held.introducer,
+          held.arrivals[0]!.read
+        );
       } else if (
         heldPacketLength(held) > TERMINAL_CLIPBOARD_MAX_INCOMPLETE_PACKET_CHARS
       ) {
@@ -642,7 +798,10 @@ class Tokenizer implements TerminalInputDecoder {
     }
   }
 
-  private consumeText(text: string): void {
+  /** Decodes `text`, which `read` carried. */
+  private consumeText(text: string, read: number): void {
+    const outer = this.at;
+    this.at = read;
     let index = 0;
     while (index < text.length) {
       const resumed = this.consumePayload(text, index);
@@ -654,6 +813,7 @@ class Tokenizer implements TerminalInputDecoder {
       index += scalar > 0xffff ? 2 : 1;
       this.consume(scalar);
     }
+    this.at = outer;
   }
 
   /** Appends the run from `index` that is plain paste or string body and returns where scalar-level decisions resume. */
@@ -723,8 +883,13 @@ class Tokenizer implements TerminalInputDecoder {
   }
 
   private consumeGround(scalar: number): void {
+    this.began = this.at;
     if (scalar === ESC) {
-      this.held = { kind: HeldKind.EscapeRun, escapes: 1, startedAt: this.now };
+      this.held = {
+        kind: HeldKind.EscapeRun,
+        escapes: [this.at],
+        startedAt: this.now,
+      };
     } else if (scalar === BACKSLASH) {
       this.held = { kind: HeldKind.Backslash, startedAt: this.now };
     } else {
@@ -735,7 +900,9 @@ class Tokenizer implements TerminalInputDecoder {
   private consumeEscapeRun(held: EscapeRunHeld, scalar: number): void {
     const { escapes, startedAt } = held;
     if (scalar === ESC) {
-      this.held = { kind: HeldKind.EscapeRun, escapes: escapes + 1, startedAt };
+      escapes.push(this.at);
+      this.began = this.at;
+      this.held = { kind: HeldKind.EscapeRun, escapes, startedAt };
     } else if (scalar === LEFT_BRACKET) {
       this.held = {
         kind: HeldKind.Csi,
@@ -753,6 +920,7 @@ class Tokenizer implements TerminalInputDecoder {
         escapes,
         introducer: scalar,
         body: '',
+        arrivals: [{ read: this.at, from: 0 }],
         pendingEsc: false,
         touchedAt: this.now,
       };
@@ -761,7 +929,7 @@ class Tokenizer implements TerminalInputDecoder {
       // and keeps its count.
       this.held = scalar === RIGHT_BRACKET ? this.openedString(string) : string;
     } else {
-      this.characterToken(escapes, scalar);
+      this.characterToken(escapes, scalar, this.at);
     }
   }
 
@@ -799,7 +967,7 @@ class Tokenizer implements TerminalInputDecoder {
       return;
     }
     this.held = GROUND;
-    if (escapes >= 3) this.emitEscapes(escapes - 1);
+    if (escapes.length >= 3) this.shedEscapes(escapes);
     if (scalar === ESC) {
       this.emitKey(named(NamedKey.Other));
       this.consume(scalar);
@@ -833,8 +1001,13 @@ class Tokenizer implements TerminalInputDecoder {
 
   /** The string once a scalar follows its introducer: the ESCs before the string's own become Escapes. */
   private openedString(held: StringHeld): StringHeld {
-    if (held.escapes > 1) this.emitEscapes(held.escapes - 1);
-    return { ...held, escapes: 1, touchedAt: this.now };
+    const { escapes, arrivals, body } = held;
+    if (escapes.length > 1) this.shedEscapes(escapes);
+    const last = arrivals.at(-1);
+    if (last !== undefined && last.read !== this.at) {
+      arrivals.push({ read: this.at, from: body.length });
+    }
+    return { ...held, escapes: escapes.slice(-1), touchedAt: this.now };
   }
 
   private consumePaste(paste: PasteTransaction, scalar: number): void {
@@ -847,9 +1020,10 @@ class Tokenizer implements TerminalInputDecoder {
       this.paste = { text: paste.text, hold: '' };
       this.held = {
         kind: HeldKind.String,
-        escapes: 1,
+        escapes: [],
         introducer: RIGHT_BRACKET,
         body: CLIPBOARD_SELECTOR,
+        arrivals: [],
         pendingEsc: false,
         touchedAt: this.now,
       };
@@ -867,7 +1041,7 @@ class Tokenizer implements TerminalInputDecoder {
   private completeCsi(held: CsiHeld, final: number): void {
     const { escapes, params, intermediate } = held;
     this.held = GROUND;
-    if (escapes >= 3) this.emitEscapes(escapes - 1);
+    if (escapes.length >= 3) this.shedEscapes(escapes);
     if (intermediate) return;
     if (final === TILDE && params === '200') {
       this.paste = { text: '', hold: '' };
@@ -884,19 +1058,29 @@ class Tokenizer implements TerminalInputDecoder {
       });
       return;
     }
+    if (final === LOWER_N && COLOR_SCHEME_REPORTS.has(params)) {
+      this.outputs.push({ kind: TerminalInputOutputKind.ColorScheme });
+      return;
+    }
+    if (params.startsWith('<') && (final === UPPER_M || final === LOWER_M)) {
+      const mouse = mapSgrMouse(params, final);
+      if (mouse) this.emitKey(mouse);
+      return;
+    }
     const key = mapCsi(params, final);
     if (key === undefined) return;
-    this.emitKey(
-      escapes === 2 && isLegacyAltForm(params, final)
-        ? { ...key, modifiers: ALT }
-        : key
-    );
+    if (escapes.length === 2 && isLegacyAltForm(params, final)) {
+      // The ESC before the sequence's own is the key's Alt.
+      this.emitKey({ ...key, modifiers: ALT }, escapes[0]);
+    } else {
+      this.emitKey(key);
+    }
   }
 
   /** A CSI closed without a mappable final (Linux console final, out-of-class scalar, overflow, expiry) is one opaque key; the closing scalar is swallowed as its final, except ESC, which starts the next sequence. */
   private closeCsi({ escapes }: CsiHeld, closer?: number): void {
     this.held = GROUND;
-    if (escapes >= 3) this.emitEscapes(escapes - 1);
+    if (escapes.length >= 3) this.shedEscapes(escapes);
     this.emitKey(named(NamedKey.Other));
     if (closer === ESC) this.consume(closer);
   }
@@ -910,6 +1094,17 @@ class Tokenizer implements TerminalInputDecoder {
           held.body.slice(CLIPBOARD_SELECTOR.length)
         ),
       });
+      return;
+    }
+    const background =
+      held.introducer === RIGHT_BRACKET
+        ? appearanceFromOsc11Body(held.body)
+        : undefined;
+    if (background !== undefined) {
+      this.outputs.push({
+        kind: TerminalInputOutputKind.BackgroundColor,
+        appearance: background,
+      });
     }
   }
 
@@ -918,23 +1113,23 @@ class Tokenizer implements TerminalInputDecoder {
     this.held = GROUND;
     if (this.paste !== undefined) {
       this.paste = {
-        text:
-          this.paste.text +
-          ESC_TEXT +
-          String.fromCharCode(held.introducer) +
-          held.body,
+        text: this.paste.text + ESC_TEXT + String.fromCharCode(held.introducer),
         hold: '',
       };
+      // Paste payload begins no key, so any read serves.
+      this.consumeText(held.body, this.read);
       return;
     }
-    this.characterToken(held.escapes, held.introducer);
-    this.refeed(held.body);
+    const { arrivals, body } = held;
+    this.characterToken(held.escapes, held.introducer, arrivals[0]!.read);
+    arrivals.forEach(({ read, from }, index) =>
+      this.consumeText(body.slice(from, arrivals[index + 1]?.from), read)
+    );
   }
 
-  /** The ESC after a string body was not an ST: the string aborts and the ESC is a lone ESC from the moment it arrived. */
+  /** The ESC after a string body was not an ST: the string aborts with it after the body, a lone ESC from the moment it arrived. */
   private abortPendingEsc(held: StringHeld): void {
-    this.abortString({ ...held, pendingEsc: false });
-    this.consume(ESC);
+    this.abortString({ ...held, body: held.body + ESC_TEXT });
     if (this.held.kind === HeldKind.EscapeRun) {
       this.held = { ...this.held, startedAt: held.touchedAt };
     }
@@ -946,12 +1141,16 @@ class Tokenizer implements TerminalInputDecoder {
     this.emitKey({ kind: KeyEventKind.Paste, text });
   }
 
-  /** The scalar ending an ESC run as a character token. */
-  private characterToken(escapes: number, scalar: number): void {
+  /** The scalar ending an ESC run as a character token; `read` carried it. */
+  private characterToken(
+    escapes: readonly number[],
+    scalar: number,
+    read: number
+  ): void {
     this.held = GROUND;
-    if (escapes >= 3) {
+    if (escapes.length >= 3) {
       this.emitEscapes(escapes);
-      this.consume(scalar);
+      this.consumeText(String.fromCodePoint(scalar), read);
     } else {
       this.emitKey(altKey(scalar));
     }
@@ -987,20 +1186,21 @@ class Tokenizer implements TerminalInputDecoder {
     }
   }
 
-  private refeed(text: string): void {
-    for (const char of text) this.consume(char.codePointAt(0)!);
-  }
-
-  private emitKey(event: KeyEvent): void {
+  private emitKey(event: KeyEvent, read = this.began): void {
     this.outputs.push({ kind: TerminalInputOutputKind.Key, event });
+    this.readsAgo.push(this.read - read);
     if (!isBareEscape(event)) this.escapeRunEmittedAt = null;
   }
 
-  private emitEscapes(count: number): void {
-    for (let i = 0; i < count; i += 1) {
-      this.outputs.push({ kind: TerminalInputOutputKind.Key, event: ESCAPE });
-    }
+  /** One Escape for each ESC, given the read that carried it. */
+  private emitEscapes(escapes: readonly number[]): void {
+    for (const read of escapes) this.emitKey(ESCAPE, read);
     this.escapeRunEmittedAt = this.now;
+  }
+
+  /** The ESCs before a sequence's own become Escapes. */
+  private shedEscapes(escapes: readonly number[]): void {
+    this.emitEscapes(escapes.slice(0, -1));
   }
 }
 

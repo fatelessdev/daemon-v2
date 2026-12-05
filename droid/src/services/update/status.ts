@@ -8,6 +8,7 @@ import { hasConfiguredTokenSourceSync } from '@factory/runtime/auth';
 import { SettingsManager } from '@factory/runtime/settings';
 import { UPDATE_POLICY_FILE_NAME } from '@factory/runtime/settings/constants';
 import { resolveUserSettingsFilePath } from '@factory/runtime/settings/user-settings-files';
+import { UpdateErrorCategory, UpdateSkipReason } from '@factory/updater/enums';
 import { getErrorCode } from '@factory/utils/errors';
 import {
   isTimeoutError,
@@ -25,6 +26,9 @@ import type {
   AutoUpdateSettingsSource,
   AutoUpdateSnapshotSource,
   AutoUpdateStatus,
+  NothingInstalledReason,
+  UpdateReport,
+  UpdateRunSnapshot,
 } from '@/services/update/types';
 
 const ORG_HYDRATION_JOIN_TIMEOUT_MS = 10_000;
@@ -34,6 +38,30 @@ const orgPolicyPending: AutoUpdateStatus = {
   reason: AutoUpdateReason.OrgPolicyPending,
   source: { kind: 'org-policy-pending' },
 };
+
+/**
+ * The customer-Prem origin whose administrator distributes Droid to this
+ * machine, or undefined when this CLI updates itself. Only computers Prem
+ * provisions, which it pins with FACTORY_EXPECTED_PREM_ORIGIN, follow the
+ * deployment's approved release from its mirror; anywhere else the Prem
+ * customer's IT installs Droid.
+ */
+export function administratorDistributedOrigin(
+  { deployment }: ReturnType<typeof getRuntimeAuthConfig>,
+  expectedPremOrigin: string | undefined
+): string | undefined {
+  if (deployment?.kind !== 'customer-prem') return undefined;
+  if (expectedPremOrigin !== undefined) return undefined;
+  return deployment.origin;
+}
+
+/** {@link administratorDistributedOrigin} for this process. */
+export function getAdministratorDistributedOrigin(): string | undefined {
+  return administratorDistributedOrigin(
+    getRuntimeAuthConfig(),
+    getEnv().extras.expectedPremOrigin
+  );
+}
 
 /** Location of the last-known org update policy (`update-policy.json`). */
 export function getUpdatePolicySnapshotPath(): string {
@@ -361,6 +389,19 @@ export async function getAutoUpdateStatus(
     };
   }
 
+  const administratorOrigin = getAdministratorDistributedOrigin();
+  if (administratorOrigin !== undefined) {
+    logInfo(
+      'Auto-update disabled: the customer Prem administrator distributes Droid'
+    );
+
+    return {
+      state: 'off',
+      reason: AutoUpdateReason.AdministratorDistributed,
+      source: { kind: 'deployment', origin: administratorOrigin },
+    };
+  }
+
   if (hasConfiguredTokenSourceSync(runtimeAuthConfig)) {
     return getSignedInStatus({
       breakGlass: options.breakGlass ?? false,
@@ -421,4 +462,159 @@ export async function getAutoUpdateStatus(
   );
 
   return allowedStatus(value);
+}
+
+/**
+ * A status in words, how the reader can change it, and whether it needs the
+ * reader's attention: doctor's `updates.auto` row and a daemon that refuses to
+ * serve because it could not update.
+ */
+export function describeAutoUpdateStatus(status: AutoUpdateStatus): {
+  detail: string;
+  remediation?: string;
+  needsAttention: boolean;
+} {
+  switch (status.reason) {
+    case AutoUpdateReason.Allowed:
+      return {
+        detail:
+          status.source.kind === 'env'
+            ? `on (${status.source.variable} overrides a build that disables it)`
+            : 'on',
+        needsAttention: false,
+      };
+    case AutoUpdateReason.BuildDisabled:
+      return { detail: 'off; disabled in this build', needsAttention: true };
+    case AutoUpdateReason.EnvDisabled: {
+      const { setBy, variable, value } = status.source;
+      return setBy
+        ? {
+            detail: `off for this process; the Droid app (${setBy}) manages updates`,
+            needsAttention: false,
+          }
+        : {
+            detail: `off; forced off by ${variable}=${value}`,
+            remediation: `Unset ${variable}`,
+            needsAttention: true,
+          };
+    }
+    case AutoUpdateReason.Airgap:
+      return {
+        detail: 'off; Airgap Mode forbids update downloads',
+        needsAttention: false,
+      };
+    case AutoUpdateReason.OrgDisabled:
+      return {
+        detail: "off by your organization's policy",
+        needsAttention: false,
+      };
+    case AutoUpdateReason.UserSettingDisabled: {
+      const { level, path: settingsPath } = status.source;
+      const label = level ? `your ${level} settings` : 'your settings';
+      const where = settingsPath ? `${label} (${settingsPath})` : label;
+      return {
+        detail: `off; turned off in ${where}`,
+        remediation: 'Remove disableAutoUpdate from your settings file',
+        needsAttention: true,
+      };
+    }
+    case AutoUpdateReason.LastKnownUnreadable:
+      return {
+        detail: `off; the saved organization policy at ${status.source.path} is ${status.source.problem}`,
+        remediation: 'It is rewritten on the next signed-in launch',
+        needsAttention: true,
+      };
+    case AutoUpdateReason.AdministratorDistributed:
+      return {
+        detail: `off; the administrator of ${status.source.origin} distributes Droid updates`,
+        needsAttention: false,
+      };
+    case AutoUpdateReason.OrgPolicyPending:
+      return {
+        detail: "Organization policy not loaded yet; can't tell",
+        needsAttention: true,
+      };
+    default:
+      return status satisfies never;
+  }
+}
+
+/** Whether a run's finding is a release its updater published at its path. */
+export function isPublishedRelease(finding: UpdateReport['finding']): boolean {
+  return finding !== undefined && 'published' in finding && finding.published;
+}
+
+/** Why an update run installed nothing, as a daemon below its minimum says it. */
+const NOTHING_INSTALLED: Record<NothingInstalledReason, string> = {
+  noRelease: 'Its update source offers no other release.',
+  checkFailed: 'Its update check failed. Start it again to retry.',
+  checkTimedOut: 'Its update check timed out. Start it again to retry.',
+  unpublished: 'Its deployment publishes no approved droid release.',
+  decisionFailed:
+    'It could not determine whether auto-update was allowed. Start it again to retry.',
+  [UpdateSkipReason.Rollback]:
+    'Its update source offers only an older release, and rollbacks are off.',
+  [UpdateSkipReason.NotWritable]: 'Its install directory is not writable.',
+  [UpdateSkipReason.InProgress]:
+    'The update lock for this home was unavailable. Start it again later to retry.',
+  [UpdateSkipReason.NotInstalled]:
+    'It is not running as an installed droid binary, so it cannot update itself.',
+};
+
+const RETRY = ' Start it again to retry.';
+
+/**
+ * What a reader must do after a failed update. A release that failed
+ * verification fails it again, so its advice is not a retry.
+ */
+const FAILED_UPDATE_ADVICE: Partial<Record<UpdateErrorCategory, string>> = {
+  [UpdateErrorCategory.DiskFull]: ` Free up disk space.${RETRY}`,
+  [UpdateErrorCategory.PermissionDenied]: ` Ask the install owner to restore the updater's access.${RETRY}`,
+  [UpdateErrorCategory.VerificationFailed]:
+    ' Report this verification failure to the release provider. Do not run the downloaded file.',
+};
+
+/**
+ * What a start below its minimum says of its update run, in one sentence.
+ * `ended`: the exit's conclusion is asking. `cause`: what failed its start.
+ * A check still held has no sentence: the policy it waits on may yet deny
+ * the update, and a refusal's first line is always its reason.
+ */
+export function describeUpdateRun(
+  { finding, retained, failed }: UpdateRunSnapshot,
+  ended: boolean,
+  cause?: string
+): string | undefined {
+  const inFlight = retained && !ended;
+  if (finding === undefined) {
+    return cause === undefined
+      ? 'It did not check for an update.'
+      : `It did not check for an update: ${cause}`;
+  }
+  if ('checking' in finding) {
+    if (inFlight) return undefined;
+    return cause === undefined
+      ? 'It did not finish checking for an update. Start it again to retry.'
+      : `It did not finish checking for an update: ${cause}`;
+  }
+  if ('status' in finding) {
+    const { detail, remediation } = describeAutoUpdateStatus(finding.status);
+    return `Auto-update: ${detail}.${remediation ? ` ${remediation}.` : ''}`;
+  }
+  if ('nothing' in finding) return NOTHING_INSTALLED[finding.nothing];
+  if (finding.published) {
+    return `This file held droid ${finding.release} during this start.`;
+  }
+  if (failed !== undefined) {
+    const reason =
+      failed === UpdateErrorCategory.Unknown
+        ? ''
+        : ` (${failed.replaceAll('_', ' ')})`;
+    const advice = FAILED_UPDATE_ADVICE[failed] ?? RETRY;
+    return `Its update to droid ${finding.release} failed${reason}.${advice}`;
+  }
+  if (inFlight) {
+    return `Its update to droid ${finding.release} has not finished yet.`;
+  }
+  return `Its update to droid ${finding.release} did not finish. Start it again to retry.`;
 }

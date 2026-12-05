@@ -1,5 +1,6 @@
 import { Box, Text } from 'ink';
 
+import { findToolSearchSelectLoadedLines } from '@factory/droid-core/tools/definitions';
 import { toolResultDisplayText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
@@ -17,14 +18,19 @@ interface ToolSearchResultSummary {
 }
 
 class ToolSearchToolRenderer {
-  renderSummary({ result, isError }: ToolComponentProps) {
+  renderSummary({ result, isError, contentWidth }: ToolComponentProps) {
     const resultString = toolResultDisplayText(result) || '';
     const summary = isError
       ? this.getSummaryFromText(resultString)
       : this.getSummaryFromToolSearchResult(resultString);
 
     if (!summary) {
-      return DefaultTool.renderDetailedView?.({ result, isError, input: {} });
+      return DefaultTool.renderDetailedView?.({
+        result,
+        isError,
+        contentWidth,
+        input: {},
+      });
     }
 
     return (
@@ -61,15 +67,15 @@ class ToolSearchToolRenderer {
   private getSummaryFromToolSearchResult(
     result: string
   ): ToolSearchResultSummary | null {
-    const loadedLineMatch = result.match(/^Loaded \d+ tool\(s\):.*$/m);
+    const loadedLines = findToolSearchSelectLoadedLines(result);
     const toolNames = Array.from(result.matchAll(/^Tool:\s*(.+)$/gm)).map(
       (match) => match[1]?.trim()
     );
     const notFoundMatch = result.match(/^Not found:.*$/m);
     const lines: string[] = [];
 
-    if (loadedLineMatch) {
-      lines.push(loadedLineMatch[0]);
+    if (loadedLines.length > 0) {
+      lines.push(...loadedLines);
       lines.push(...toolNames.filter(Boolean).map((name) => `Tool: ${name}`));
     }
 

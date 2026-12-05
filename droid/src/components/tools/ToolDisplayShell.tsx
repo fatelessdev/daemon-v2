@@ -3,97 +3,79 @@ import { Box, Text } from 'ink';
 import { AssociatedHooksSummary } from '@/components/AssociatedHooksSummary';
 import { ABORT_NOTICE_DISPLAY_TEXT } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
-import { ToolHeaderState } from '@/components/enums';
-import { resolveToolHeaderState } from '@/components/toolHeaderState';
+import { NeverRunRowKind, ToolHeaderState } from '@/components/enums';
+import type { ToolCallPresentation } from '@/components/tools/registry/types';
 import { ToolHeader } from '@/components/tools/ToolHeader';
-import { ToolCallStatus } from '@/hooks/enums';
 import { ProfiledRegion } from '@/profiling/ProfiledRegion';
 import type { AssociatedHooksByPlacement } from '@/types/types';
-import { isUserCancellationMessage } from '@/utils/error-messages';
+import { TOOL_RESULT_INDENT } from '@/utils/constants';
 
-import type { ComponentProps, ReactNode } from 'react';
+import type { ReactNode } from 'react';
 
-type ToolDisplayShellProps = Pick<
-  ComponentProps<typeof ToolHeader>,
-  | 'toolName'
-  | 'headerLabel'
-  | 'headerParts'
-  | 'overflowText'
-  | 'badge'
-  | 'contentWidth'
-> &
-  Parameters<typeof resolveToolHeaderState>[0] & {
-    toolInput?: Record<string, unknown>;
-    hideHeader?: boolean;
-    preview?: ReactNode;
-    children?: ReactNode;
-  };
+interface ToolDisplayShellProps {
+  presentation: ToolCallPresentation;
+  contentWidth: number;
+  isApprovalPreview?: boolean;
+  hideHeader?: boolean;
+  /** Under `hideHeader`, still draws the header's input, muted. */
+  showHeaderInput?: boolean;
+  preview?: ReactNode;
+  children?: ReactNode;
+}
 
-export function shouldAnimateToolHeader(
-  toolName: string,
-  status: ToolCallStatus,
-  toolInput: Record<string, unknown> = {},
-  isAwaitingPermission = false
-): boolean {
-  const isActiveTool =
-    status === ToolCallStatus.Pending || status === ToolCallStatus.Executing;
-  if (!isActiveTool || isAwaitingPermission) {
-    return false;
-  }
+const SHELL_MARGIN_LEFT = 3;
 
-  if (toolName === 'ExitSpecMode') {
-    return typeof toolInput.plan !== 'string';
-  }
+/** The width of the header row the shell draws for a tool `contentWidth` wide. */
+export function getToolDisplayHeaderWidth(contentWidth: number): number {
+  return Math.max(0, contentWidth - SHELL_MARGIN_LEFT);
+}
 
-  if (toolName === 'AskUser') {
-    return typeof toolInput.questionnaire !== 'string';
-  }
-
-  return true;
+/** The columns a result may fill inside the shell of a tool `contentWidth` wide. */
+export function getToolDisplayResultWidth(contentWidth: number): number {
+  return Math.max(0, contentWidth - TOOL_RESULT_INDENT);
 }
 
 /** Shared invocation layout and lifecycle presentation, including per-file rows. */
 export function ToolDisplayShell({
-  toolName,
-  toolInput,
-  status,
-  result,
-  isError = false,
-  executionPhase,
-  isAwaitingPermission = false,
-  renderRegion,
+  presentation,
+  isApprovalPreview = false,
   hideHeader = false,
-  headerLabel,
-  headerParts,
-  overflowText,
-  badge,
+  showHeaderInput = false,
   contentWidth,
   preview,
   children,
 }: ToolDisplayShellProps) {
-  const headerState = resolveToolHeaderState({
-    status,
-    executionPhase,
-    result,
-    isError,
-    isAwaitingPermission,
-    renderRegion,
-  });
+  const {
+    toolName,
+    label: headerLabel,
+    parts: headerParts,
+    overflowText,
+    badge,
+    headerState,
+    animate,
+    neverRunRow,
+  } = presentation;
   const shouldRenderAbortNotice =
-    isError &&
-    typeof result === 'string' &&
-    isUserCancellationMessage(result) &&
-    toolName !== 'StartMissionRun' &&
-    toolName !== 'Task';
-  const marginLeft = 3;
-  const headerWidth = contentWidth
-    ? Math.max(20, contentWidth - marginLeft)
-    : undefined;
+    neverRunRow?.kind === NeverRunRowKind.Interrupted;
+  const headerWidth = getToolDisplayHeaderWidth(contentWidth);
 
   return (
     <ProfiledRegion id={`ToolDisplay:${toolName}`}>
-      <Box flexDirection="row" marginLeft={marginLeft}>
+      <Box flexDirection="row" marginLeft={SHELL_MARGIN_LEFT}>
         <Box flexGrow={1} flexDirection="column">
+          {hideHeader &&
+          showHeaderInput &&
+          (headerLabel || headerParts?.length) ? (
+            <ToolHeader
+              toolName={toolName}
+              headerLabel={headerLabel}
+              headerParts={headerParts}
+              isPending={false}
+              paramColor={COLORS.text.muted}
+              contentWidth={headerWidth}
+              hideName
+            />
+          ) : null}
           {!hideHeader && (
             <ToolHeader
               toolName={toolName}
@@ -101,16 +83,9 @@ export function ToolDisplayShell({
               headerParts={headerParts}
               overflowText={overflowText}
               badge={badge}
-              isPending={
-                headerState === ToolHeaderState.Active &&
-                shouldAnimateToolHeader(
-                  toolName,
-                  status,
-                  toolInput,
-                  isAwaitingPermission
-                )
-              }
+              isPending={animate}
               nameColor={
+                !isApprovalPreview &&
                 headerState === ToolHeaderState.NotExecuted
                   ? COLORS.text.muted
                   : undefined
@@ -121,7 +96,11 @@ export function ToolDisplayShell({
           {!hideHeader && preview}
           {(shouldRenderAbortNotice ||
             (children != null && children !== false)) && (
-            <Box flexDirection="column" marginLeft={1} marginTop={0}>
+            <Box
+              flexDirection="column"
+              marginLeft={TOOL_RESULT_INDENT - SHELL_MARGIN_LEFT}
+              marginTop={0}
+            >
               {shouldRenderAbortNotice ? (
                 <Text color={COLORS.text.muted}>
                   {ABORT_NOTICE_DISPLAY_TEXT}
@@ -146,7 +125,7 @@ export function ToolDisplayGroup({
 }: {
   associatedHooks?: AssociatedHooksByPlacement;
   isDetailedView?: boolean;
-  contentWidth?: number;
+  contentWidth: number;
   children: ReactNode;
 }) {
   return (

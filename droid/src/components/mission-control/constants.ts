@@ -16,6 +16,9 @@ export const MISSION_CONTROL_FOOTER_HINT_SEPARATOR = '    ';
 
 export const MISSION_CONTROL_SCROLL_INPUT_STALE_AFTER_MS = 100;
 
+/** Rows a message keeps in a compact transcript before it is cut with "…". */
+export const COMPACT_TRANSCRIPT_MESSAGE_MAX_LINES = 3;
+
 /**
  * Mission Control color palette – always sourced from the ThemeEngine.
  */

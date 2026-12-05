@@ -9,28 +9,22 @@ import { generateUUID } from '@/utils/uuid';
 
 import type { Base64ImageSource } from '@factory/droid-sdk-core/protocol/sessionV2';
 
-function convertAttachmentsToBase64ImagesWithData(
-  images: ImageAttachment[] | undefined,
-  getData: (image: ImageAttachment) => string
-): Base64ImageSource[] | undefined {
-  const base64Images = images
-    ?.filter((image) => image.base64Data)
-    .map((image) => ({
-      type: 'base64' as const,
-      data: getData(image),
-      mediaType: normalizeImageMediaType(image.mimeType) ?? 'image/png',
-    }));
-
-  return base64Images && base64Images.length > 0 ? base64Images : undefined;
-}
-
 export function convertAttachmentsToBase64Images(
   images?: ImageAttachment[]
 ): Base64ImageSource[] | undefined {
-  return convertAttachmentsToBase64ImagesWithData(
-    images,
-    (image) => image.base64Data ?? ''
+  const base64Images = images?.flatMap((image) =>
+    image.base64Data
+      ? [
+          {
+            type: 'base64' as const,
+            data: image.base64Data,
+            mediaType: normalizeImageMediaType(image.mimeType) ?? 'image/png',
+          },
+        ]
+      : []
   );
+
+  return base64Images && base64Images.length > 0 ? base64Images : undefined;
 }
 
 export function getImageMediaTypeFromPath(
@@ -67,12 +61,6 @@ export async function loadImagePathsAsBase64Images(
       mediaType: getImageMediaTypeFromPath(imagePath),
     }))
   );
-}
-
-export function convertAttachmentsToPlaceholderBase64Images(
-  images?: ImageAttachment[]
-): Base64ImageSource[] | undefined {
-  return convertAttachmentsToBase64ImagesWithData(images, () => '');
 }
 
 export function convertBase64ImagesToAttachments(

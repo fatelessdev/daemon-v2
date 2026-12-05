@@ -6,13 +6,14 @@
  * ACP `session/update` payloads by AcpSessionUpdateTranslator.
  */
 import fs from 'fs';
+import { isDeepStrictEqual } from 'node:util';
 import path from 'path';
 
 import {
   CreateElicitationResponse,
   PROTOCOL_VERSION,
   RequestError,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
 import { v4 as uuidv4 } from 'uuid';
 
 import {
@@ -23,6 +24,7 @@ import {
   MultiMissionStateManager,
   MultiSessionStateManager,
   type FactoryDaemonConfig,
+  type FactoryDroidEvents,
   type PendingAskUserRequest,
   type PendingPermission,
 } from '@factory/daemon-sdk';
@@ -39,6 +41,7 @@ import {
   SessionNotificationType,
   TaskInvocationStatus,
   ToolConfirmationOutcome,
+  getHandedBackRequestIds,
   type InitializeSessionResult,
   type UpdateSessionSettingsParams,
 } from '@factory/droid-sdk-core/protocol/droid';
@@ -51,20 +54,19 @@ import {
 import { logInfo, logWarn } from '@factory/logging';
 import { AuthenticationError } from '@factory/logging/errors';
 import {
+  getAuthStatus,
   getAuthToken,
   getAuthTokenOrThrow,
   getCustomerPremAuthSnapshot,
   loginWithDeviceCode,
-  logout,
   requestDeviceAuthorization,
+  type AuthStatus,
   type DeviceAuthorizationResponse,
 } from '@factory/runtime/auth';
 import {
-  clearFeatureFlagDiskCache,
   fetchFeatureFlags,
   resetFeatureFlagCache,
 } from '@factory/runtime/feature-flags';
-import { resetCloudUserPreferencesAuthState } from '@factory/runtime/settings';
 import {
   deriveAutonomyMode,
   isNewSessionOutcome,
@@ -72,14 +74,24 @@ import {
 } from '@factory/utils';
 import { isRouterModel } from '@factory/utils/llm';
 import { buildSubagentSessionTitle } from '@factory/utils/session';
+import { truncateString } from '@factory/utils/text';
 
 import packageJson from '../../package.json';
+import type { SetSessionModelRequest } from '@/acp/protocol/schemas';
 import { AcpSessionUpdateTranslator } from '@/acp/protocol/sessionUpdates';
 import {
-  buildToolCallFields,
+  buildToolCallDescriptor,
   extractImagesFromPrompt,
   formatPromptForExec,
 } from '@/acp/protocol/translator';
+import type {
+  AcpUsageEvent,
+  AcpV1SessionUpdateFrame,
+} from '@/acp/protocol/types';
+import {
+  AcpV1SessionUpdateEncoder,
+  toV1ToolCallFields,
+} from '@/acp/protocol/v1SessionUpdateEncoder';
 import { buildAcpAvailableCommands } from '@/acp/session/availableCommands';
 import {
   isValidAutonomyMode,
@@ -112,7 +124,7 @@ import type { AcpSessionUpdate } from '@/acp/types';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getI18n } from '@/i18n';
 import { customerLoginRequiredMessage } from '@/i18n/authMessages';
-import { assertAuthChangesAllowed } from '@/services/auth/deployment';
+import { assertAuthChangesAllowed, signOut } from '@/services/auth/deployment';
 import {
   buildSameProcessDaemonConnection,
   createSameProcessDaemonClient,
@@ -138,7 +150,7 @@ import { getForkSessionTitle } from '@/utils/sessionFork';
 import { canViewTokenUsage } from '@/utils/tokenUsageVisibility';
 
 import type {
-  Agent,
+  AgentAuthCapabilities,
   AgentContext,
   AgentRequestContext,
   ClientCapabilities,
@@ -168,7 +180,11 @@ import type {
   SetSessionConfigOptionResponse,
   SetSessionModeRequest,
   SetSessionModeResponse,
-} from '@agentclientprotocol/sdk';
+} from '@agentclientprotocol/sdk/unstable';
+import type {
+  ListModelsOptions,
+  ListModelsResult,
+} from '@factory/droid-sdk-core/protocol/models';
 import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 interface AcpSessionState {
@@ -176,15 +192,6 @@ interface AcpSessionState {
   models: AcpSessionModelState;
   modes: SessionModeState;
   configOptions: ConfigOptionsState;
-}
-
-/**
- * The ACP SDK replaced `session/set_model` with the `model` config option.
- * Older clients still send it; the SDK passes it to `extMethod`.
- */
-interface SetSessionModelRequest {
-  sessionId: string;
-  modelId: string;
 }
 
 type DaemonNotification = DaemonSessionNotificationParams['notification'];
@@ -201,13 +208,57 @@ interface AcpSessionSettings {
   specModeModelId?: string;
 }
 
-interface ActiveTurn {
-  turnId: string;
-  abort: AbortController;
-  errorMessage: string | null;
+/** How far a prompt's message has got into the daemon. */
+enum PromptDelivery {
+  /**
+   * Not sent yet: the prompt waits for the controller or for an earlier
+   * cancel's interrupt, so no daemon turn will report on it.
+   */
+  Pending = 'pending',
+  /** Sent: the daemon reports on it, and may hold it queued until then. */
+  Sent = 'sent',
+  /**
+   * A notice reported that the daemon took the message into the turn now
+   * running, so that turn's completion ends the prompt although it names only
+   * the message that started the turn.
+   */
+  Admitted = 'admitted',
+}
+
+/** A `session/prompt` waiting on the session's daemon turn. */
+interface TurnPrompt {
+  delivery: PromptDelivery;
+  settle: (result: PromptResponse | RequestError) => void;
+  settled: Promise<PromptResponse | RequestError>;
+}
+
+/**
+ * How the daemon turn that just ended reported itself. One of these belongs to
+ * each turn: it describes that turn's failure, not the prompts that outlive
+ * it, so the next turn starts with a clean one.
+ */
+interface TurnOutcome {
+  message: string | null;
   /** The model provider refused the request (a safety or policy block). */
   refused: boolean;
-  complete: (reason: AgentTurnCompletionReason) => void;
+}
+
+/**
+ * The prompts this session is still waiting on. A batch outlives the daemon
+ * turns its prompts run in: one turn ends with prompts still queued for the
+ * next. A cancel detaches the batch and holds the prompts it sent until the
+ * daemon reports on each, so a cancelled prompt's response follows every
+ * update of the turn that ran it.
+ */
+interface PromptBatch {
+  /**
+   * Aborted when the client stops waiting for the batch: its dialogs are
+   * cancelled, and a prompt it still holds ends `cancelled`.
+   */
+  abort: AbortController;
+  /** Prompts in flight by message id: the turn's own and any sent to steer it. */
+  prompts: Map<string, TurnPrompt>;
+  outcome: TurnOutcome;
 }
 
 type AcpRequestContext = Pick<
@@ -217,21 +268,18 @@ type AcpRequestContext = Pick<
 
 type SettingsUpdate = Pick<
   UpdateSessionSettingsParams,
-  | 'modelId'
-  | 'reasoningEffort'
-  | 'autonomyMode'
-  | 'interactionMode'
-  | 'autonomyLevel'
-  | 'specModeModelId'
-> &
-  Pick<DaemonSessionSettings, 'routedModelId'>;
+  'modelId' | 'reasoningEffort' | 'interactionMode' | 'autonomyLevel'
+>;
 
-/**
- * A settings notification always carries the session's current spec model,
- * so one without a spec model reports that none is set.
- */
-function notifiedSettingsUpdate(settings: SettingsUpdate): SettingsUpdate {
-  return { ...settings, specModeModelId: settings.specModeModelId ?? null };
+/** What the controller reports of a session's settings. */
+type SettingsReport = Parameters<
+  FactoryDroidEvents['sessionSettingsUpdated']
+>[0]['settings'];
+
+/** A settings report, with the session's directory scope when it arrived. */
+interface ReceivedReport {
+  report: SettingsReport;
+  scope: number;
 }
 
 interface AcpSession {
@@ -239,19 +287,68 @@ interface AcpSession {
   settings: AcpSessionSettings;
   /** Working directory of the daemon session, when known. */
   cwd: string | undefined;
-  /** Settings requests from this agent that wait for a daemon response. */
-  settingsRequestsInFlight: number;
+  /**
+   * The model list of the latest report `settings` took that carried one,
+   * which ACP advertises instead of the daemon's catalog; undefined until
+   * one arrives, and again after the working directory changes.
+   */
+  models: SettingsReport['availableModels'];
+  /**
+   * Whether a response or an update has carried the session's configuration
+   * to the client. Until one has, the response that first does carries the
+   * latest model list, so a list arriving before it is nothing to re-advertise.
+   */
+  modelsShown: boolean;
+  /**
+   * Counts the session's directory changes. A list reported before the
+   * latest one names the old directory's models, however late it is
+   * delivered.
+   */
+  scope: number;
+  /**
+   * The model of the latest report received. A request decides on it, as the
+   * session's state does, while the client may still be reading the updates
+   * that tell it.
+   */
+  reportedModelId: string;
   /** Serializes settings changes through their response snapshots. */
   settingsRequests: Promise<void>;
-  /** Daemon settings notifications received while a request is in flight. */
-  heldSettingsEchoes: SettingsUpdate[];
+  /**
+   * The settings reports received while a request of this agent is in
+   * flight; null while none is.
+   */
+  heldSettingsReports: ReceivedReport[] | null;
+  encoder: AcpV1SessionUpdateEncoder;
   translator: AcpSessionUpdateTranslator;
   /** Delivers session updates one at a time, in notification order. */
   updates: Promise<void>;
-  turn: ActiveTurn | null;
-  cancelRequested: boolean;
+  turn: PromptBatch | null;
+  /**
+   * Prompts that left the live batch while a daemon report for them can still
+   * arrive, by message id, with the batch each left. A cancel leaves the
+   * prompts it sent here, and the daemon's report on each is what ends it; a
+   * hand-back or drain leaves the prompt it settled, so the late report of
+   * the turn that refused it ends nothing. A report naming one of them goes
+   * to that batch, never to the live one. An id is dropped when its prompt
+   * ends, or, for a prompt a hand-back or drain settled, at the session's
+   * next turn report.
+   */
+  endedTurns: Map<string, PromptBatch>;
+  /**
+   * The cancel this session asked for, until its interrupt has settled and
+   * the cancelled turn has reported its end. A prompt that arrives meanwhile
+   * must not reach the daemon: the interrupt drains a message queued before
+   * it lands, and the cancelled turn can take in one queued after it, then
+   * end under its own id without a report for that message.
+   */
+  cancelPending: Promise<void> | null;
   /** Tokens in the context window as of the last model call, when known. */
   contextTokens: number | null;
+  /**
+   * Share of the context window the last model call filled (0-1), for when
+   * its token counts are hidden from the viewer and arrive as zeros.
+   */
+  contextUsageRatio: number | null;
   /** Factory credits the session has spent, including its subagents. */
   factoryCredits: number | null;
   /** The last `usage_update` sent, to skip repeats. */
@@ -260,7 +357,10 @@ interface AcpSession {
   usageTotals: string | null;
 }
 
-type UsageSnapshot = Pick<AcpSession, 'contextTokens' | 'factoryCredits'>;
+type UsageSnapshot = Pick<
+  AcpSession,
+  'contextTokens' | 'contextUsageRatio' | 'factoryCredits'
+>;
 
 /**
  * A Task subagent's session, which the client shows beside its parent. The
@@ -281,6 +381,14 @@ interface SessionEpoch {
 
 const SESSION_LIST_PAGE_SIZE = 50;
 
+/**
+ * `status` advertises `auth/status` from the draft ACP auth status RFD,
+ * which the SDK schema does not model yet.
+ */
+const AUTH_CAPABILITIES: AgentAuthCapabilities & {
+  status: Record<string, never>;
+} = { logout: {}, status: {} };
+
 // Max number of most-recent messages replayed when loading a session.
 // Long-running sessions accumulate thousands of messages; the client only
 // renders history, so cap the replay to a deliverable window.
@@ -296,13 +404,28 @@ const SUCCESSFUL_TURN_REASONS: ReadonlySet<AgentTurnCompletionReason> = new Set(
   ]
 );
 
+/**
+ * The mode id a session shows, read as the session state reads it: from the
+ * interaction mode and the autonomy level, each kept from `held` when a
+ * report leaves it out.
+ */
+function reportedAutonomyMode(
+  {
+    interactionMode,
+    autonomyLevel,
+  }: Pick<SettingsReport, 'interactionMode' | 'autonomyLevel'>,
+  held: AutonomyMode = AutonomyMode.Normal
+): AutonomyMode {
+  const { mode, level } = parseAutonomyMode(held);
+  return deriveAutonomyMode(interactionMode ?? mode, autonomyLevel ?? level);
+}
+
 function toAcpSessionSettings(
   settings: Pick<
     DaemonSessionSettings,
     | 'modelId'
     | 'routedModelId'
     | 'reasoningEffort'
-    | 'autonomyMode'
     | 'interactionMode'
     | 'autonomyLevel'
     | 'specModeModelId'
@@ -314,14 +437,29 @@ function toAcpSessionSettings(
       routedModelId: settings.routedModelId,
     }),
     reasoningEffort: settings.reasoningEffort,
-    autonomyMode:
-      settings.interactionMode !== undefined &&
-      settings.autonomyLevel !== undefined
-        ? deriveAutonomyMode(settings.interactionMode, settings.autonomyLevel)
-        : (settings.autonomyMode ?? AutonomyMode.Normal),
+    autonomyMode: reportedAutonomyMode(settings),
     ...(settings.specModeModelId !== undefined && {
       specModeModelId: settings.specModeModelId,
     }),
+  };
+}
+
+/**
+ * The settings a session shows after a report of its state. A report names
+ * the routed and spec models the session has, so one that names neither
+ * says none is set; any other field it leaves out keeps its value.
+ */
+function withSettingsReport(
+  settings: AcpSessionSettings,
+  report: SettingsReport
+): AcpSessionSettings {
+  const { routedModelId, specModeModelId } = report;
+  return {
+    modelId: report.modelId ?? settings.modelId,
+    ...(routedModelId !== undefined && { routedModelId }),
+    reasoningEffort: report.reasoningEffort ?? settings.reasoningEffort,
+    autonomyMode: reportedAutonomyMode(report, settings.autonomyMode),
+    ...(specModeModelId !== undefined && { specModeModelId }),
   };
 }
 
@@ -343,7 +481,7 @@ function requireAllowedAutonomyMode(params: {
 
 function autonomyModeSettingsUpdate(
   autonomyMode: AutonomyMode
-): UpdateSessionSettingsParams {
+): SettingsUpdate {
   const { mode, level } = parseAutonomyMode(autonomyMode);
   return { interactionMode: mode, autonomyLevel: level };
 }
@@ -386,7 +524,10 @@ function readTaskLedger(
   }
 }
 
-/** A remote child's transcript lives on its computer, so it is not linked. */
+/**
+ * A child an older CLI ran on another computer has no transcript here, so it
+ * is not linked.
+ */
 function findLocalSubagentSessionId(
   parentSessionId: string,
   parentToolUseId: string
@@ -501,8 +642,33 @@ function toRequestError(error: unknown, sessionId?: string): unknown {
   return error;
 }
 
-export class AcpAgent implements Agent {
+/** Longest editor name or version the session log lines keep. */
+const CLIENT_INFO_LOG_MAX_LENGTH = 64;
+
+/**
+ * The editor's name and version from initialize, cut to a fixed length because
+ * the editor chooses them. The rest of `clientInfo` is not logged.
+ */
+function toClientInfoLogFields(clientInfo: InitializeRequest['clientInfo']): {
+  name?: string;
+  version?: string;
+} {
+  const bounded = (value: unknown) =>
+    typeof value === 'string' && value.length > 0
+      ? truncateString(value, CLIENT_INFO_LOG_MAX_LENGTH)
+      : undefined;
+  const name = bounded(clientInfo?.name);
+  const version = bounded(clientInfo?.version);
+  return {
+    ...(name !== undefined && { name }),
+    ...(version !== undefined && { version }),
+  };
+}
+
+export class AcpAgent {
   private clientCapabilities: ClientCapabilities = {};
+
+  private clientInfoLogFields: ReturnType<typeof toClientInfoLogFields> = {};
 
   private authenticationPromise?: Promise<void>;
 
@@ -514,6 +680,9 @@ export class AcpAgent implements Agent {
 
   /** Epochs of the daemon loads in flight for each session. */
   private readonly loadingSessions = new Map<string, Set<SessionEpoch>>();
+
+  /** Permissions awaiting an editor answer; a re-announcement widening one's surfaces is not a new prompt. */
+  private readonly openPermissionIds = new Set<string>();
 
   private controllerPromise: Promise<DaemonSessionController> | null = null;
 
@@ -533,6 +702,15 @@ export class AcpAgent implements Agent {
   private pendingDeviceAuth: DeviceAuthorizationResponse | null = null;
 
   private pendingDeviceAuthTimestamp: number | null = null;
+
+  /**
+   * The auth status this client last received, as JSON. Null until the
+   * client reads `auth/status`: only a client that reads it gets updates.
+   */
+  private sentAuthStatus: string | null = null;
+
+  /** Serializes status reads so the last update reports the latest state. */
+  private authStatusReads: Promise<void> = Promise.resolve();
 
   private disposed = false;
 
@@ -561,9 +739,11 @@ export class AcpAgent implements Agent {
   }
 
   private async applyAuthenticatedToken(token: string): Promise<void> {
+    const tokenChanged = this.authToken !== token;
     const shouldReloadOrgSettings =
-      this.authToken !== token || !this.hasReloadedOrgSettingsForAuth;
+      tokenChanged || !this.hasReloadedOrgSettingsForAuth;
     this.authToken = token;
+    if (tokenChanged) await this.syncAuthStatus();
 
     if (!shouldReloadOrgSettings) return;
 
@@ -591,6 +771,7 @@ export class AcpAgent implements Agent {
     ) {
       const snapshot = await getCustomerPremAuthSnapshot(config);
       if (!snapshot?.activeOrganizationId) {
+        await this.syncAuthStatus();
         throw RequestError.authRequired(
           undefined,
           customerLoginRequiredMessage()
@@ -604,6 +785,7 @@ export class AcpAgent implements Agent {
       await this.applyAuthenticatedToken(token);
       return;
     }
+    await this.syncAuthStatus();
 
     if (context && this.clientCapabilities.elicitation?.url) {
       this.authenticationPromise ??= this.authenticateWithElicitation(
@@ -783,16 +965,50 @@ export class AcpAgent implements Agent {
       assertAuthChangesAllowed();
     }
     await this.closeDaemon();
-    clearFeatureFlagDiskCache();
-    getSettingsService().getManager().notifyAuthRefreshed();
-    resetCloudUserPreferencesAuthState();
-    await logout(config);
+    await signOut(config);
     this.authToken = null;
     this.hasReloadedOrgSettingsForAuth = false;
     this.pendingDeviceAuth = null;
     this.pendingDeviceAuthTimestamp = null;
     logInfo('[Daemon] ACP logged out');
+    await this.syncAuthStatus();
     return {};
+  }
+
+  /**
+   * `auth/status`: whether this process holds credentials, and whose, read
+   * without refreshing or validating them.
+   */
+  authStatus(): Promise<AuthStatus> {
+    return this.enqueueAuthStatusRead(async () => {
+      const status = await getAuthStatus(getRuntimeAuthConfig());
+      this.sentAuthStatus = JSON.stringify(status);
+      return status;
+    });
+  }
+
+  /**
+   * Send `auth/status_update` when the status differs from the one this
+   * client last received.
+   */
+  private syncAuthStatus(): Promise<void> {
+    return this.enqueueAuthStatusRead(async () => {
+      if (this.sentAuthStatus === null) return;
+      const status = await getAuthStatus(getRuntimeAuthConfig());
+      const serialized = JSON.stringify(status);
+      if (serialized === this.sentAuthStatus) return;
+      this.sentAuthStatus = serialized;
+      await this.connection.notify('auth/status_update', status);
+    });
+  }
+
+  private enqueueAuthStatusRead<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.authStatusReads.then(task);
+    this.authStatusReads = result.then(
+      () => {},
+      () => {}
+    );
+    return result;
   }
 
   // ==========================================================================
@@ -803,7 +1019,9 @@ export class AcpAgent implements Agent {
     if (!this.daemonConnectionPromise) {
       // Authentication refreshes flags before daemon startup, including device
       // login. Use the TUI host resolver and retain its sandbox process fallback.
-      configureDaemonAgentHostFactory(resolveDaemonAgentHostFactory());
+      configureDaemonAgentHostFactory(
+        Promise.resolve(resolveDaemonAgentHostFactory())
+      );
       this.daemonConnectionPromise = buildSameProcessDaemonConnection(
         'ACP'
       ).catch((error) => {
@@ -869,33 +1087,9 @@ export class AcpAgent implements Agent {
     controller.on(DroidEvent.AskUserRequested, (request) => {
       void this.handleAskUserRequested(controller, request);
     });
-    controller.on(
-      DroidEvent.SessionSettingsUpdated,
-      ({ sessionId, settings }) => {
-        // A load that logout or session/close made stale must not register
-        // the session again; only a current load owns the registration.
-        const loads = this.loadingSessions.get(sessionId) ?? [];
-        if (
-          ![...loads].some((epoch) => this.isCurrentEpoch(epoch, sessionId))
-        ) {
-          return;
-        }
-        const { modelId, reasoningEffort } = settings;
-        if (modelId === undefined || reasoningEffort === undefined) return;
-        // The SDK emits this before it restores permission and AskUser requests.
-        const cwd =
-          controller
-            .getSessionStateManager()
-            .getSessionManager(sessionId)
-            ?.getStore()
-            .getCwd() ?? undefined;
-        this.registerSession(
-          sessionId,
-          { ...settings, modelId, reasoningEffort },
-          cwd
-        );
-      }
-    );
+    controller.on(DroidEvent.SessionSettingsUpdated, (params) => {
+      this.handleSessionSettingsUpdated(controller, params);
+    });
     controller.on('disconnected', () => {
       this.failActiveTurns('The Droid daemon connection closed');
     });
@@ -943,14 +1137,7 @@ export class AcpAgent implements Agent {
     this.disposed = true;
     this.lifetimeAbort.abort();
     this.failActiveTurns('The ACP agent stopped');
-    const controller = await this.controllerPromise?.catch(() => null);
-    controller?.disconnect();
-    const daemonConnection = await this.daemonConnectionPromise?.catch(
-      () => null
-    );
-    await daemonConnection?.shutdown();
-    this.sessions.clear();
-    this.subagentViews.clear();
+    await this.closeDaemon();
   }
 
   // ==========================================================================
@@ -960,29 +1147,32 @@ export class AcpAgent implements Agent {
   private registerSession(
     sessionId: string,
     settings: Parameters<typeof toAcpSessionSettings>[0],
-    cwd: string | undefined
+    cwd: string | undefined,
+    models: SettingsReport['availableModels']
   ): AcpSession {
-    const existing = this.sessions.get(sessionId);
-    if (existing) {
-      existing.settings = toAcpSessionSettings(settings);
-      existing.cwd = cwd ?? existing.cwd;
-      return existing;
-    }
+    const acpSettings = toAcpSessionSettings(settings);
+    const { encoder, translator } = this.createSessionUpdates(
+      sessionId,
+      () => this.sessions.get(sessionId)?.cwd
+    );
     const session: AcpSession = {
       sessionId,
-      settings: toAcpSessionSettings(settings),
+      settings: acpSettings,
       cwd,
-      settingsRequestsInFlight: 0,
+      models,
+      modelsShown: false,
+      scope: 0,
+      reportedModelId: acpSettings.modelId,
       settingsRequests: Promise.resolve(),
-      heldSettingsEchoes: [],
-      translator: this.createTranslator(
-        sessionId,
-        () => this.sessions.get(sessionId)?.cwd
-      ),
+      heldSettingsReports: null,
+      encoder,
+      translator,
       updates: Promise.resolve(),
       turn: null,
-      cancelRequested: false,
+      endedTurns: new Map(),
+      cancelPending: null,
       contextTokens: null,
+      contextUsageRatio: null,
       factoryCredits: null,
       sentUsage: null,
       usageTotals: null,
@@ -991,23 +1181,102 @@ export class AcpAgent implements Agent {
     return session;
   }
 
-  private createTranslator(
+  /**
+   * The session a load or resume answered for. A tracked one keeps the
+   * settings and model list its state reported and takes the reply's
+   * directory, which the reply's report already moved it to. The reply's
+   * report registers an untracked one during the load; one that a failed
+   * load of the same session removed meanwhile is created from the reply.
+   */
+  private loadedSession(
+    sessionId: string,
+    result: Awaited<ReturnType<DaemonSessionController['loadSession']>>
+  ): AcpSession {
+    const tracked = this.sessions.get(sessionId);
+    if (!tracked) {
+      return this.registerSession(
+        sessionId,
+        result.settings,
+        result.cwd,
+        result.availableModels
+      );
+    }
+    if (result.cwd) this.moveSession(tracked, result.cwd);
+    return tracked;
+  }
+
+  /**
+   * A model list belongs to the directory the session reported it in, so a
+   * move drops it and every list received before it: until the session
+   * reports one in the new directory, ACP shows the daemon's catalog for it.
+   */
+  private moveSession(session: AcpSession, cwd: string): void {
+    if (session.cwd && isSamePath(cwd, session.cwd)) return;
+    session.cwd = cwd;
+    session.scope += 1;
+    session.models = undefined;
+  }
+
+  private async deliverV1Frame(
+    sessionId: string,
+    frame: AcpV1SessionUpdateFrame
+  ): Promise<void> {
+    if (frame.kind === 'retract_message') {
+      await this.connection.notify('_factory/message_retracted', {
+        sessionId,
+        messageId: frame.messageId,
+      });
+      return;
+    }
+    await this.sendSessionUpdate(sessionId, frame.update);
+  }
+
+  private async deliverV1Frames(
+    sessionId: string,
+    frames: AcpV1SessionUpdateFrame[]
+  ): Promise<void> {
+    for (const frame of frames) {
+      await this.deliverV1Frame(sessionId, frame);
+    }
+  }
+
+  private createSessionUpdates(
     sessionId: string,
     getCwd: () => string | undefined,
     { readOnly = false }: { readOnly?: boolean } = {}
-  ): AcpSessionUpdateTranslator {
+  ): {
+    encoder: AcpV1SessionUpdateEncoder;
+    translator: AcpSessionUpdateTranslator;
+  } {
+    const encoder = new AcpV1SessionUpdateEncoder({
+      terminalOutput: this.clientCapabilities._meta?.terminal_output === true,
+      echoLiveUserText: readOnly,
+    });
     const translator: AcpSessionUpdateTranslator =
       new AcpSessionUpdateTranslator(
-        async (update) => {
-          // A replay or notification still queued when its session or view
-          // closed, or that an older view of a reopened child started, must
-          // not reach the client.
-          if (!this.isOpenTranslator(sessionId, translator)) return;
-          await this.sendSessionUpdate(sessionId, update);
+        async (event) => {
+          // Encode before gating so encoder state (paragraph breaks) advances
+          // even when a frame is dropped for a closed translator.
+          for (const frame of encoder.encode(event)) {
+            // A replay or notification still queued when its session or view
+            // closed, or that an older view of a reopened child started, must
+            // not reach the client.
+            if (!this.isOpenTranslator(sessionId, translator)) continue;
+            try {
+              await this.deliverV1Frame(sessionId, frame);
+            } catch (error) {
+              logWarn(
+                frame.kind === 'retract_message'
+                  ? '[Daemon] ACP failed to send message retraction'
+                  : '[Daemon] ACP failed to send session update',
+                frame.kind === 'retract_message'
+                  ? { cause: error }
+                  : { cause: error, type: frame.update.sessionUpdate }
+              );
+            }
+          }
         },
         {
-          terminalOutput:
-            this.clientCapabilities._meta?.terminal_output === true,
           getCwd,
           getSubagentSessionId: (toolUseId) =>
             findLocalSubagentSessionId(sessionId, toolUseId),
@@ -1021,10 +1290,9 @@ export class AcpAgent implements Agent {
                 parentToolUseId: toolUseId,
               })
             )?.taskInvocationId,
-          showLiveUserText: readOnly,
         }
       );
-    return translator;
+    return { encoder, translator };
   }
 
   private isOpenTranslator(
@@ -1121,6 +1389,15 @@ export class AcpAgent implements Agent {
       session.translator.handleNotification(notification)
     );
 
+    // The daemon announces a move by any client before it answers the one
+    // that asked, and before the session reports a list in the new directory.
+    if (
+      notification.type ===
+      SessionNotificationType.SESSION_WORKING_DIRECTORY_CHANGED
+    ) {
+      this.moveSession(session, notification.cwd);
+    }
+
     if (
       notification.type ===
         SessionNotificationType.SESSION_TOKEN_USAGE_CHANGED &&
@@ -1130,6 +1407,7 @@ export class AcpAgent implements Agent {
         session.contextTokens = computeLastCallCompactionTokens(
           notification.lastCallTokenUsage
         );
+        session.contextUsageRatio = notification.contextUsageRatio ?? null;
       }
       const totals =
         notification.inclusiveTokenUsage ?? notification.tokenUsage;
@@ -1150,69 +1428,341 @@ export class AcpAgent implements Agent {
       }
     }
 
-    if (notification.type === SessionNotificationType.SETTINGS_UPDATED) {
-      // The daemon reports each changed field in its own notification, so a
-      // mode change arrives in parts. Hold them until the request settles to
-      // avoid reporting an intermediate mode.
-      if (session.settingsRequestsInFlight > 0) {
-        session.heldSettingsEchoes.push(
-          notifiedSettingsUpdate(notification.settings)
-        );
-      } else {
-        this.enqueueUpdate(session, () =>
-          this.applySettings(
-            session,
-            notifiedSettingsUpdate(notification.settings)
-          )
-        );
-      }
+    if (
+      notification.type === SessionNotificationType.QUEUED_MESSAGES_DISCARDED ||
+      notification.type === SessionNotificationType.QUEUED_MESSAGE_HANDED_BACK
+    ) {
+      this.settleDiscardedPrompt(session, notification);
     }
 
     this.trackTurnCompletion(session, notification);
+  }
+
+  /**
+   * The one way a tracked session's settings reach this agent: the controller
+   * reports them for a daemon notification, for the settle of a request of
+   * this agent, and for a load reply. A tracked session takes each report as
+   * the controller emitted it, so it holds what the session's state was
+   * given and nothing of its own, in the directory the state has when it
+   * reports: a load reply can name another one. An untracked session is
+   * registered by a report that carries a model and a reasoning effort.
+   */
+  private handleSessionSettingsUpdated(
+    controller: DaemonSessionController,
+    {
+      sessionId,
+      settings,
+    }: Parameters<FactoryDroidEvents['sessionSettingsUpdated']>[0]
+  ): void {
+    // The SDK emits a load's report before it restores permission and
+    // AskUser requests.
+    const cwd =
+      controller
+        .getSessionStateManager()
+        .getSessionManager(sessionId)
+        ?.getStore()
+        .getCwd() ?? undefined;
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      if (cwd) this.moveSession(session, cwd);
+      this.receiveSettings(session, settings);
+      return;
+    }
+    // A load that logout or session/close made stale must not register
+    // the session again; only a current load owns the registration.
+    const loads = this.loadingSessions.get(sessionId) ?? [];
+    if (![...loads].some((epoch) => this.isCurrentEpoch(epoch, sessionId))) {
+      return;
+    }
+    const { modelId, reasoningEffort } = settings;
+    if (modelId === undefined || reasoningEffort === undefined) return;
+    this.registerSession(
+      sessionId,
+      { ...settings, modelId, reasoningEffort },
+      cwd,
+      settings.availableModels
+    );
+  }
+
+  /**
+   * The daemon reports each changed field in its own notification, so a mode
+   * change arrives in parts. Reports wait for a request of this agent to
+   * settle, so the client is told no intermediate mode and no value the
+   * daemon has not answered for.
+   */
+  private receiveSettings(session: AcpSession, report: SettingsReport): void {
+    session.reportedModelId = report.modelId ?? session.reportedModelId;
+    const received = { report, scope: session.scope };
+    if (session.heldSettingsReports) {
+      session.heldSettingsReports.push(received);
+    } else {
+      this.enqueueUpdate(session, () =>
+        this.applySettings(session, [received])
+      );
+    }
+  }
+
+  /**
+   * Ends the prompt whose queued message the daemon consumed without running.
+   * The hand-back is that prompt's one outcome, and it carries why: a refusal's
+   * notice carries no request id, so it cannot be mistaken for the prompt, the
+   * prompt it refuses is never stored, and the hand-back can arrive before the
+   * turn that refused the prompt ends. That turn's ERROR and completion then
+   * come late, so the prompt is recorded as ended for `settlePrompts` to
+   * recognize them. A hand-back with a reason fails the prompt the way a
+   * failed turn does; the discarded copy Stop sends, and a hand-back from a
+   * daemon that gives no reason, end it with a fixed one. A prompt of a
+   * cancelled batch ends cancelled.
+   */
+  private settleDiscardedPrompt(
+    session: AcpSession,
+    notification: Extract<
+      DaemonNotification,
+      {
+        type:
+          | SessionNotificationType.QUEUED_MESSAGES_DISCARDED
+          | SessionNotificationType.QUEUED_MESSAGE_HANDED_BACK;
+      }
+    >
+  ): void {
+    const reason =
+      notification.type === SessionNotificationType.QUEUED_MESSAGE_HANDED_BACK
+        ? notification.message
+        : undefined;
+    for (const requestId of getHandedBackRequestIds(notification)) {
+      const turn = this.findBatch(session, requestId);
+      const prompt = turn?.prompts.get(requestId);
+      if (!turn || !prompt) continue;
+      turn.prompts.delete(requestId);
+      session.endedTurns.set(requestId, turn);
+      prompt.settle(
+        turn.abort.signal.aborted
+          ? { stopReason: 'cancelled' }
+          : reason === undefined
+            ? RequestError.internalError(
+                { sessionId: session.sessionId },
+                'The prompt was not sent: the daemon discarded it before running it'
+              )
+            : this.promptResult(
+                session,
+                { message: reason, refused: false },
+                AgentTurnCompletionReason.Error
+              )
+      );
+      this.detachBatchIfEmpty(session, turn);
+    }
+  }
+
+  /**
+   * One rule for when a batch stops owning the session: once it holds no
+   * prompt, the next prompt starts a new batch, and a completion that names a
+   * turn in the old one can no longer reach it.
+   */
+  private detachBatchIfEmpty(session: AcpSession, turn: PromptBatch): void {
+    if (turn.prompts.size === 0 && session.turn === turn) session.turn = null;
+  }
+
+  /**
+   * The batch holding the prompt a daemon notice names: the live one, or the
+   * one a cancel holds.
+   */
+  private findBatch(
+    session: AcpSession,
+    messageId: string
+  ): PromptBatch | undefined {
+    return session.turn?.prompts.has(messageId)
+      ? session.turn
+      : session.endedTurns.get(messageId);
+  }
+
+  /**
+   * Every batch with prompts still waiting: those cancels hold, and the live
+   * one.
+   */
+  private waitingBatches(session: AcpSession): PromptBatch[] {
+    const batches = new Set(session.endedTurns.values());
+    if (session.turn) batches.add(session.turn);
+    return [...batches].filter((turn) => turn.prompts.size > 0);
   }
 
   private trackTurnCompletion(
     session: AcpSession,
     notification: DaemonNotification
   ): void {
-    const turn = session.turn;
-    if (!turn) return;
-
+    if (notification.type === SessionNotificationType.CREATE_MESSAGE) {
+      // The only report that the running turn took in a steering message is
+      // the message itself. A refusal notice about it is persisted under its
+      // own id and no request id, so it matches nothing here and the prompt it
+      // refuses settles from the hand-back instead.
+      for (const id of [notification.message.id, notification.requestId]) {
+        const prompt =
+          id === undefined
+            ? undefined
+            : this.findBatch(session, id)?.prompts.get(id);
+        if (prompt) prompt.delivery = PromptDelivery.Admitted;
+      }
+      return;
+    }
     if (
       notification.type ===
       DaemonSpecificNotificationType.SESSION_PROCESS_EXITED
     ) {
-      turn.complete(AgentTurnCompletionReason.ProcessExit);
+      this.settlePrompts(session, AgentTurnCompletionReason.ProcessExit);
       return;
     }
     const classification = classifyChildSessionNotification(notification);
-    if (notification.type === SessionNotificationType.ERROR) {
-      turn.errorMessage = notification.message;
-      turn.refused = isContentModerationError(
+    const turn = session.turn;
+    if (notification.type === SessionNotificationType.ERROR && turn) {
+      turn.outcome.message = notification.message;
+      turn.outcome.refused = isContentModerationError(
         notification.error ?? { message: notification.message }
       );
     }
     if (classification.kind !== ChildSessionNotificationKind.Terminal) return;
-    if (
-      notification.type === SessionNotificationType.AGENT_TURN_COMPLETED &&
-      notification.turnId &&
-      notification.turnId !== turn.turnId
-    ) {
-      return;
-    }
-    turn.complete(
+    this.settlePrompts(
+      session,
       classification.processExit
         ? AgentTurnCompletionReason.ProcessExit
-        : (classification.reason ?? AgentTurnCompletionReason.Error)
+        : (classification.reason ?? AgentTurnCompletionReason.Error),
+      notification.type === SessionNotificationType.AGENT_TURN_COMPLETED
+        ? notification.turnId
+        : undefined
+    );
+  }
+
+  /**
+   * Ends the prompts whose turn reached `reason`. A completion names the
+   * message that started its turn: that prompt and the ones the turn folded
+   * into itself end, and the rest wait for the turn that runs them next. A
+   * report naming no turn ends every prompt the session waits on, as a close
+   * does. A completion naming a prompt that left the live batch goes to the
+   * batch it left: a cancelled prompt ends there, after the last update of
+   * its turn, and a handed-back prompt's turn reports late and ends nothing.
+   */
+  private settlePrompts(
+    session: AcpSession,
+    reason: AgentTurnCompletionReason,
+    endedTurnId?: string
+  ): void {
+    if (endedTurnId === undefined) {
+      for (const turn of this.waitingBatches(session)) {
+        this.endPrompts(session, turn, reason, () => true);
+      }
+      return;
+    }
+    const turn = this.findBatch(session, endedTurnId);
+    if (session.endedTurns.delete(endedTurnId) && session.turn) {
+      // That turn's ERROR carries no turn id, so it may have been read into
+      // the live batch's outcome; the outcome ends here rather than failing a
+      // prompt of the turn the live batch is actually running.
+      session.turn.outcome = { message: null, refused: false };
+    }
+    // Only a prompt refused as its own turn's opener is named by a report
+    // after its hand-back, and the worker runs one queued message at a time,
+    // so that report is the next turn report it sends. Once any turn reports,
+    // a prompt that left its batch before then has nothing left to route.
+    for (const [id, left] of session.endedTurns) {
+      if (!left.prompts.has(id)) session.endedTurns.delete(id);
+    }
+    if (turn?.prompts.has(endedTurnId)) {
+      this.endPrompts(
+        session,
+        turn,
+        reason,
+        (id, prompt) =>
+          id === endedTurnId || prompt.delivery === PromptDelivery.Admitted
+      );
+      return;
+    }
+    if (turn) return;
+    // A turn no prompt started is running and may have folded prompts into
+    // itself — a resumed turn or a background completion does — so the
+    // prompts it admitted end with it.
+    for (const waiting of this.waitingBatches(session)) {
+      this.endPrompts(
+        session,
+        waiting,
+        reason,
+        (_, prompt) => prompt.delivery === PromptDelivery.Admitted
+      );
+    }
+  }
+
+  /**
+   * Ends the batch's prompts that `ends` picks, all with one response, so a
+   * failure is told once. A batch the client stopped waiting for ends
+   * cancelled, whatever ended its turn.
+   */
+  private endPrompts(
+    session: AcpSession,
+    turn: PromptBatch,
+    reason: AgentTurnCompletionReason,
+    ends: (messageId: string, prompt: TurnPrompt) => boolean
+  ): void {
+    const ended = [...turn.prompts].filter(([id, prompt]) => ends(id, prompt));
+    if (ended.length === 0) return;
+    const result = this.promptResult(
+      session,
+      turn.outcome,
+      turn.abort.signal.aborted ? AgentTurnCompletionReason.Cancelled : reason
+    );
+    for (const [id, prompt] of ended) {
+      turn.prompts.delete(id);
+      session.endedTurns.delete(id);
+      prompt.settle(result);
+    }
+    if (turn.prompts.size === 0) {
+      this.detachBatchIfEmpty(session, turn);
+      return;
+    }
+    // The prompts that remain have not run the turn just told about, so the
+    // next turn starts with a clean outcome.
+    turn.outcome = { message: null, refused: false };
+  }
+
+  /** The response every prompt of the ended turn gets; a failure is told once. */
+  private promptResult(
+    session: AcpSession,
+    outcome: TurnOutcome,
+    reason: AgentTurnCompletionReason
+  ): PromptResponse | RequestError {
+    if (reason === AgentTurnCompletionReason.Cancelled) {
+      return { stopReason: 'cancelled' };
+    }
+    if (SUCCESSFUL_TURN_REASONS.has(reason)) {
+      return { stopReason: 'end_turn' };
+    }
+    // A recognized moderation error is a refusal whatever the turn's reason
+    // (a provider can block with HTTP 403, which reads as an auth failure).
+    // Other rejected requests (too large, invalid) remain errors. Droid has
+    // no source for max_tokens or max_turn_requests: the agent loop continues
+    // past truncated responses and has no per-turn request limit.
+    if (outcome.refused) {
+      this.enqueueUpdate(session, () =>
+        session.translator.sendAgentText(
+          getI18n().t('errors:agent.contentModeration')
+        )
+      );
+      return { stopReason: 'refusal' };
+    }
+    const message = outcome.message ?? `Agent turn ended: ${reason}`;
+    this.enqueueUpdate(session, () =>
+      session.translator.sendAgentText(`Error: ${message}`)
+    );
+    return RequestError.internalError(
+      { sessionId: session.sessionId, reason },
+      message
     );
   }
 
   private failActiveTurns(message: string): void {
     for (const session of this.sessions.values()) {
-      if (!session.turn) continue;
-      session.turn.abort.abort();
-      session.turn.errorMessage ??= message;
-      session.turn.complete(AgentTurnCompletionReason.ProcessExit);
+      const turn = session.turn;
+      if (turn) turn.outcome.message ??= message;
+      this.settlePrompts(session, AgentTurnCompletionReason.ProcessExit);
+      // Only after its prompts end: they would end cancelled from an aborted
+      // batch, and the client did not cancel them.
+      turn?.abort.abort();
     }
   }
 
@@ -1223,29 +1773,42 @@ export class AcpAgent implements Agent {
    * as `/cost` shows them, go in `_meta.factory.credits` and only to users
    * who may see credits. Sessions without credits (custom and BYOK models)
    * send none. ACP `cost` stays unset: its currency must be an ISO 4217
-   * code, and credits are not money.
+   * code, and credits are not money. When the viewer may not see the last
+   * call's token counts, `used` is the meter's whole-percent ratio applied to
+   * the same `size`, so used/size reads right without exposing the count,
+   * and the ratio also goes in `_meta.factory.contextUsageRatio`.
    */
   private async sendUsageUpdate(
     session: AcpSession,
-    { contextTokens, factoryCredits }: UsageSnapshot = session
+    {
+      contextTokens,
+      contextUsageRatio,
+      factoryCredits,
+    }: UsageSnapshot = session
   ): Promise<void> {
     // A turn that outlives session/close must not report into the closed
     // session, or into a reopened one under the same id.
     if (this.sessions.get(session.sessionId) !== session) return;
     if (contextTokens === null) return;
     const credits = this.visibleCredits(factoryCredits);
-    const update: AcpSessionUpdate = {
-      sessionUpdate: 'usage_update',
-      used: contextTokens,
-      size: getSettingsService().getCompactionTokenLimitForModel(
-        compactionModelId(session.settings)
-      ),
-      ...(credits !== undefined && { _meta: { factory: { credits } } }),
+    const countsHidden = contextTokens === 0 && contextUsageRatio !== null;
+    const size = getSettingsService().getCompactionTokenLimitForModel(
+      compactionModelId(session.settings)
+    );
+    const update: AcpUsageEvent = {
+      type: 'usage',
+      used: countsHidden ? Math.round(contextUsageRatio * size) : contextTokens,
+      size,
+      ...(credits !== undefined && { credits }),
+      ...(countsHidden && { contextUsageRatio }),
     };
     const usage = JSON.stringify(update);
     if (usage === session.sentUsage) return;
     session.sentUsage = usage;
-    await this.sendSessionUpdate(session.sessionId, update);
+    await this.deliverV1Frames(
+      session.sessionId,
+      session.encoder.encode(update)
+    );
   }
 
   /**
@@ -1256,6 +1819,7 @@ export class AcpAgent implements Agent {
   private enqueueUsageUpdate(session: AcpSession): void {
     const usage: UsageSnapshot = {
       contextTokens: session.contextTokens,
+      contextUsageRatio: session.contextUsageRatio,
       factoryCredits: session.factoryCredits,
     };
     this.enqueueUpdate(session, () => this.sendUsageUpdate(session, usage));
@@ -1269,65 +1833,59 @@ export class AcpAgent implements Agent {
   }
 
   /**
-   * Apply a settings change to the ACP view of the session and tell the
-   * client about it. Settings echoed back by the daemon after a change this
-   * agent already applied are a no-op.
+   * Takes settings reports, in the order the session's state took them, into
+   * the ACP view of the session, and tells the client once what they changed.
    */
   private async applySettings(
     session: AcpSession,
-    update: SettingsUpdate
+    reports: ReceivedReport[]
   ): Promise<void> {
     const previous = session.settings;
-    const current = parseAutonomyMode(previous.autonomyMode);
-    // The legacy autonomyMode field cannot express spec mode, so the
-    // interaction mode and autonomy level win when the update carries them.
-    const autonomyMode =
-      update.interactionMode !== undefined || update.autonomyLevel !== undefined
-        ? deriveAutonomyMode(
-            update.interactionMode ?? current.mode,
-            update.autonomyLevel ?? current.level
-          )
-        : (update.autonomyMode ?? previous.autonomyMode);
-    const modelId = update.modelId ?? previous.modelId;
-    // A model change makes the previous routed pick stale until the daemon
-    // reports a new one.
-    const routedModelId =
-      update.routedModelId ??
-      (modelId === previous.modelId ? previous.routedModelId : undefined);
-    // null clears the spec model; a request that leaves it out keeps it.
-    const specModeModelId =
-      update.specModeModelId === undefined
-        ? previous.specModeModelId
-        : (update.specModeModelId ?? undefined);
-    const next: AcpSessionSettings = {
-      modelId,
-      ...(routedModelId !== undefined && { routedModelId }),
-      reasoningEffort: update.reasoningEffort ?? previous.reasoningEffort,
-      autonomyMode,
-      ...(specModeModelId !== undefined && { specModeModelId }),
-    };
+    let next = previous;
+    let listed = false;
+    for (const { report, scope } of reports) {
+      next = withSettingsReport(next, report);
+      if (report.availableModels !== undefined && scope === session.scope) {
+        // A load repeats the list the session already reported; only a
+        // changed one the client was shown has options to re-advertise.
+        listed ||=
+          session.modelsShown &&
+          !isDeepStrictEqual(report.availableModels, session.models);
+        session.models = report.availableModels;
+      }
+    }
     session.settings = next;
 
     if (next.autonomyMode !== previous.autonomyMode) {
-      await this.sendSessionUpdate(session.sessionId, {
-        sessionUpdate: 'current_mode_update',
-        currentModeId: next.autonomyMode,
-      });
+      await this.deliverV1Frames(
+        session.sessionId,
+        session.encoder.encode({
+          type: 'session_settings',
+          currentModeId: next.autonomyMode,
+        })
+      );
     }
 
     if (
       next.autonomyMode !== previous.autonomyMode ||
       next.modelId !== previous.modelId ||
-      next.reasoningEffort !== previous.reasoningEffort
+      next.reasoningEffort !== previous.reasoningEffort ||
+      // The daemon reports the model list when it changes, which includes an
+      // organization policy disabling or restoring reasoning levels while
+      // the selection stays valid.
+      listed
     ) {
       // Per the ACP Session Config Options spec, the update carries the full
       // configuration, so a model change also refreshes the model-dependent
       // reasoning_effort options.
       const { configOptions } = await this.buildSessionState(session);
-      await this.sendSessionUpdate(session.sessionId, {
-        sessionUpdate: 'config_option_update',
-        configOptions,
-      });
+      await this.deliverV1Frames(
+        session.sessionId,
+        session.encoder.encode({
+          type: 'session_settings',
+          configOptions,
+        })
+      );
     }
 
     // The context window size depends on the model.
@@ -1346,8 +1904,12 @@ export class AcpAgent implements Agent {
     ].find((id) => this.sessions.has(id));
     const session = acpSessionId ? this.sessions.get(acpSessionId) : undefined;
     if (!session) return;
+    if (this.openPermissionIds.has(permission.requestId)) return;
+    this.openPermissionIds.add(permission.requestId);
 
     let outcome = ToolConfirmationOutcome.Cancel;
+    // Read before the wait below, which can outlast the turn that asked.
+    const signal = this.turnSignal(session);
     try {
       // The tool_call card must exist before the permission prompt refers to it.
       await session.updates;
@@ -1367,12 +1929,18 @@ export class AcpAgent implements Agent {
             options,
             toolCall: {
               toolCallId: toolUse.id,
-              ...buildToolCallFields(toolUse.name, toolUse.input, session.cwd),
+              ...toV1ToolCallFields(
+                buildToolCallDescriptor(
+                  toolUse.name,
+                  toolUse.input,
+                  session.cwd
+                )
+              ),
               name: toolUse.name,
               rawInput: toolUse.input,
             },
           },
-          { cancellationSignal: session.turn?.abort.signal }
+          { cancellationSignal: signal }
         );
         outcome = permissionResponseToOutcome(
           response,
@@ -1397,6 +1965,8 @@ export class AcpAgent implements Agent {
         cause: error,
         sessionId: session.sessionId,
       });
+    } finally {
+      this.openPermissionIds.delete(permission.requestId);
     }
   }
 
@@ -1404,9 +1974,14 @@ export class AcpAgent implements Agent {
     controller: DaemonSessionController,
     request: PendingAskUserRequest
   ): Promise<void> {
+    // A non-blocking (async) AskUser set (`blocking: false`) stays pending
+    // for a client that declared it holds one: this client declares nothing,
+    // no agent waits on the set, and both a form answer and a cancel would be
+    // recorded as the user's.
+    if (request.blocking === false) return;
     const session = this.sessions.get(request.sessionId);
     if (!session) return;
-    const signal = session.turn?.abort.signal;
+    const signal = this.turnSignal(session);
     let result: Parameters<
       DaemonSessionController['respondToAskUser']
     >[0]['result'] = { cancelled: true, answers: [] };
@@ -1449,6 +2024,7 @@ export class AcpAgent implements Agent {
 
   async initialize(request: InitializeRequest): Promise<InitializeResponse> {
     this.clientCapabilities = request.clientCapabilities ?? {};
+    this.clientInfoLogFields = toClientInfoLogFields(request.clientInfo);
 
     return {
       protocolVersion: PROTOCOL_VERSION,
@@ -1468,12 +2044,15 @@ export class AcpAgent implements Agent {
           http: true,
           sse: true,
         },
-        auth: {
-          logout: {},
-        },
-        // UNSTABLE: _meta extension for terminal-auth (Zed only)
+        auth: AUTH_CAPABILITIES,
         _meta: {
+          // UNSTABLE: terminal-auth extension (Zed only)
           'terminal-auth': true,
+          factory: {
+            modelsList: true,
+            promptWhileRunning: true,
+            messageRetraction: true,
+          },
         },
       },
       agentInfo: {
@@ -1535,14 +2114,18 @@ export class AcpAgent implements Agent {
     }
     this.assertSessionEpoch(epoch, result.sessionId);
 
+    // The list the session was created with carries the organization's
+    // rules; a separate catalog fetch can predate them.
     const session = this.registerSession(
       result.sessionId,
       result.settings,
-      params.cwd
+      params.cwd,
+      result.availableModels
     );
     logInfo('[Daemon] ACP created new session', {
       sessionId: session.sessionId,
       count: params.mcpServers?.length ?? 0,
+      ...this.clientInfoLogFields,
     });
 
     return this.prepareSession(controller, session, async () => ({
@@ -1555,7 +2138,10 @@ export class AcpAgent implements Agent {
     params: LoadSessionRequest,
     context?: AcpRequestContext
   ): Promise<LoadSessionResponse> {
-    logInfo('[Daemon] ACP loadSession called', { sessionId: params.sessionId });
+    logInfo('[Daemon] ACP loadSession called', {
+      sessionId: params.sessionId,
+      ...this.clientInfoLogFields,
+    });
     await this.ensureAuthenticated(context);
     if (params.cwd) requireExistingCwd(params.cwd);
     const subagent = this.findSubagentViewInvocation(params.sessionId);
@@ -1580,11 +2166,7 @@ export class AcpAgent implements Agent {
     }
     this.assertSessionEpoch(epoch, params.sessionId);
 
-    const session = this.registerSession(
-      params.sessionId,
-      result.settings,
-      result.cwd
-    );
+    const session = this.loadedSession(params.sessionId, result);
     const history = this.changeCwdIfNeeded(
       controller,
       session,
@@ -1642,6 +2224,7 @@ export class AcpAgent implements Agent {
     const respond = (session: AcpSession) => {
       logInfo('[Daemon] ACP resuming session (without message replay)', {
         sessionId: params.sessionId,
+        ...this.clientInfoLogFields,
       });
       return this.buildSessionState(session);
     };
@@ -1675,11 +2258,7 @@ export class AcpAgent implements Agent {
       throw toRequestError(error, params.sessionId);
     }
     this.assertSessionEpoch(epoch, params.sessionId);
-    const session = this.registerSession(
-      params.sessionId,
-      result.settings,
-      result.cwd
-    );
+    const session = this.loadedSession(params.sessionId, result);
     const releaseUpdates = this.holdUpdatesUntilResponse(session);
     try {
       // The command list depends on the directory, so move it first.
@@ -1826,12 +2405,13 @@ export class AcpAgent implements Agent {
   ): Promise<void> {
     const { childSessionId: sessionId, parentSessionId, cwd } = invocation;
     const epoch = this.sessionEpoch(sessionId);
+    const { translator } = this.createSessionUpdates(sessionId, () => cwd, {
+      readOnly: true,
+    });
     const view: SubagentView = {
       sessionId,
       parentSessionId,
-      translator: this.createTranslator(sessionId, () => cwd, {
-        readOnly: true,
-      }),
+      translator,
       updates: Promise.resolve(),
     };
     // The view registers before any await: closing its parent then closes
@@ -1920,18 +2500,10 @@ export class AcpAgent implements Agent {
     controller: DaemonSessionController,
     session: AcpSession
   ): Promise<void> {
-    const turn = session.turn;
-    if (turn) {
-      session.cancelRequested = true;
-      turn.abort.abort();
-      turn.complete(AgentTurnCompletionReason.Cancelled);
-    }
+    session.turn?.abort.abort();
+    this.settlePrompts(session, AgentTurnCompletionReason.Cancelled);
     try {
-      // The daemon deletes a session without messages on close unless told
-      // otherwise, and an ACP session must stay loadable after close.
-      await controller.closeSession(session.sessionId, {
-        preserveEmptyDraft: true,
-      });
+      await controller.closeSession(session.sessionId);
     } catch (error) {
       throw toRequestError(error, session.sessionId);
     }
@@ -1984,9 +2556,12 @@ export class AcpAgent implements Agent {
     // so it must not read as a spend commit.
     if (totals) session.usageTotals = JSON.stringify(totals);
     const lastCallTokenUsage = store?.getLastCallTokenUsage();
-    if (lastCallTokenUsage) {
-      session.contextTokens =
-        computeLastCallCompactionTokens(lastCallTokenUsage);
+    const contextUsageRatio = store?.getContextUsageRatio() ?? null;
+    if (lastCallTokenUsage || contextUsageRatio !== null) {
+      session.contextTokens = lastCallTokenUsage
+        ? computeLastCallCompactionTokens(lastCallTokenUsage)
+        : 0;
+      session.contextUsageRatio = contextUsageRatio;
       session.factoryCredits = totals?.factoryCredits ?? null;
       // A reload rebuilds the client's view, so unchanged usage is sent again.
       session.sentUsage = null;
@@ -2025,12 +2600,17 @@ export class AcpAgent implements Agent {
     session: AcpSession
   ): Promise<void> {
     try {
-      const { skills } = await controller.listSkills(session.sessionId);
+      const { skills } = await controller.listSkills(session.sessionId, {
+        includeContent: false,
+      });
       this.enqueueUpdate(session, () =>
-        this.sendSessionUpdate(session.sessionId, {
-          sessionUpdate: 'available_commands_update',
-          availableCommands: buildAcpAvailableCommands(skills),
-        })
+        this.deliverV1Frames(
+          session.sessionId,
+          session.encoder.encode({
+            type: 'available_commands',
+            commands: buildAcpAvailableCommands(skills),
+          })
+        )
       );
     } catch (error) {
       logWarn('[Daemon] ACP failed to send available commands update', {
@@ -2054,18 +2634,37 @@ export class AcpAgent implements Agent {
     } catch (error) {
       throw toRequestError(error, session.sessionId);
     }
-    session.cwd = cwd;
+    this.moveSession(session, cwd);
   }
 
   private async buildSessionState(
     session: AcpSession
   ): Promise<AcpSessionState> {
+    session.modelsShown = true;
     return buildAcpSessionConfigState({
       settings: session.settings,
-      availableModels: await buildModelState(() =>
-        this.getSessionModels(session)
+      availableModels: await buildModelState(
+        async () => session.models ?? (await this.getSessionModels(session))
       ),
     });
+  }
+
+  /**
+   * `_factory/models/list`: the model catalog the daemon serves, without a
+   * session. Session responses project the same catalog, resolved against
+   * the session's working directory.
+   */
+  async listModels(
+    params: ListModelsOptions,
+    context?: AcpRequestContext
+  ): Promise<ListModelsResult> {
+    await this.ensureAuthenticated(context);
+    const controller = await this.ensureController();
+    try {
+      return { models: await controller.listModels(params) };
+    } catch (error) {
+      throw toRequestError(error);
+    }
   }
 
   private async getSessionModels(session: AcpSession) {
@@ -2074,7 +2673,12 @@ export class AcpAgent implements Agent {
     return defaults.availableModels ?? [];
   }
 
-  private async requireAllowedModelOption(
+  /**
+   * Re-applying the model the session runs switches nothing, so it needs
+   * neither the catalog, which can refuse a model the session still runs,
+   * nor the daemon.
+   */
+  private async switchModel(
     session: AcpSession,
     params: {
       modelId: string;
@@ -2082,6 +2686,7 @@ export class AcpAgent implements Agent {
       unrecognizedMessage: string;
     }
   ): Promise<void> {
+    if (params.modelId === session.reportedModelId) return;
     const models = await this.getSessionModels(session);
     const model = models.find((entry) => entry.id === params.modelId);
     if (!model || model.disabled) {
@@ -2090,6 +2695,7 @@ export class AcpAgent implements Agent {
         model?.disabled ? model.disabledReason : params.unrecognizedMessage
       );
     }
+    await this.updateSettings(session, { modelId: params.modelId });
   }
 
   async listSessions(
@@ -2130,33 +2736,26 @@ export class AcpAgent implements Agent {
     context?: Pick<AcpRequestContext, 'signal'>
   ): Promise<PromptResponse> {
     const session = this.requireSession(params.sessionId);
-    if (session.turn) {
-      throw RequestError.invalidRequest(
-        { sessionId: params.sessionId },
-        'A prompt is already running for this session'
-      );
-    }
-    const turnId = uuidv4();
-    const completion = new Promise<AgentTurnCompletionReason>((resolve) => {
-      session.turn = {
-        turnId,
-        abort: new AbortController(),
-        errorMessage: null,
-        refused: false,
-        complete: resolve,
-      };
+    const messageId = uuidv4();
+    // A prompt sent while a turn runs steers it: the daemon folds the message
+    // into that turn at its next step, or runs it as the following turn when
+    // the running one ends first. Either way the prompt ends with the turn
+    // that ran its message.
+    const turn = session.turn ?? this.startTurn(session);
+    const { promise: settled, resolve: settle } = Promise.withResolvers<
+      PromptResponse | RequestError
+    >();
+    turn.prompts.set(messageId, {
+      delivery: PromptDelivery.Pending,
+      settle,
+      settled,
     });
-    session.cancelRequested = false;
     // `$/cancel_request` for this prompt aborts the request signal; it stops
-    // the turn the same way `session/cancel` does.
+    // the session's turn the same way `session/cancel` does. A prompt leaves
+    // the turn once it ends, so a late cancel of its request stops nothing.
     const signal = context?.signal;
-    // After a close and reload the session ID names a new turn, which this
-    // request must not cancel.
     const cancelOnAbort = (): void => {
-      if (
-        this.sessions.get(params.sessionId) === session &&
-        session.turn?.turnId === turnId
-      ) {
+      if (session.turn?.prompts.has(messageId)) {
         void this.cancel({ sessionId: params.sessionId });
       }
     };
@@ -2164,89 +2763,144 @@ export class AcpAgent implements Agent {
     if (signal?.aborted) cancelOnAbort();
 
     try {
-      const controller = await this.ensureController();
-      if (session.cancelRequested) return { stopReason: 'cancelled' };
-      const images = extractImagesFromPrompt(params);
-      await controller.addUserMessage(
-        params.sessionId,
-        {
-          messageId: turnId,
-          text: formatPromptForExec(params) || 'Process request',
-          ...(images.length > 0 && { images }),
-        },
-        turnId
-      );
-      const reason = await completion;
+      await this.sendPrompt(session, turn, messageId, params);
+      const result = await settled;
       // A call that never committed its spend still held its context size.
       this.enqueueUsageUpdate(session);
       // Everything the turn produced reaches the client before the response.
       await session.updates;
-      return await this.toPromptResponse(session, reason);
+      if (result instanceof RequestError) throw result;
+      return result;
+    } finally {
+      signal?.removeEventListener('abort', cancelOnAbort);
+      // A prompt that never reached the daemon leaves the turn here; one the
+      // daemon ran already left it when its turn ended.
+      turn.prompts.delete(messageId);
+      this.detachBatchIfEmpty(session, turn);
+    }
+  }
+
+  /**
+   * Send a prompt's message to the daemon, unless the prompt ended first. A
+   * prompt sent during a cancel waits for that cancel to finish (see
+   * `cancelPending`), or for its own end. The prompt already belongs to the
+   * session's turn while it waits, so a cancel or close then ends it like any
+   * other prompt. A send that fails ends the prompt, except one that already
+   * ended, which keeps that result, and one a cancel holds, which ends
+   * cancelled.
+   */
+  private async sendPrompt(
+    session: AcpSession,
+    turn: PromptBatch,
+    messageId: string,
+    params: PromptRequest
+  ): Promise<void> {
+    try {
+      // The controller first: the wait below can end in a logout or dispose,
+      // and a prompt that ended then must not start the daemon again.
+      const controller = await this.ensureController();
+      const prompt = turn.prompts.get(messageId);
+      if (!prompt) return;
+      await Promise.race([session.cancelPending, prompt.settled]);
+      if (!turn.prompts.has(messageId)) return;
+      const images = extractImagesFromPrompt(params);
+      prompt.delivery = PromptDelivery.Sent;
+      await controller.addUserMessage(
+        params.sessionId,
+        {
+          messageId,
+          text: formatPromptForExec(params) || 'Process request',
+          ...(images.length > 0 && { images }),
+        },
+        messageId
+      );
     } catch (error) {
+      if (!turn.prompts.has(messageId)) return;
+      if (turn.abort.signal.aborted) {
+        // The daemon never took the message, so no report will end it.
+        this.endPrompts(
+          session,
+          turn,
+          AgentTurnCompletionReason.Cancelled,
+          (id) => id === messageId
+        );
+        return;
+      }
       if (error instanceof RequestError) throw error;
-      if (session.cancelRequested) return { stopReason: 'cancelled' };
       const message = error instanceof Error ? error.message : 'Unknown error';
       throw RequestError.internalError(
         { sessionId: params.sessionId },
         message
       );
-    } finally {
-      signal?.removeEventListener('abort', cancelOnAbort);
-      session.turn = null;
-      session.cancelRequested = false;
     }
   }
 
-  private async toPromptResponse(
-    session: AcpSession,
-    reason: AgentTurnCompletionReason
-  ): Promise<PromptResponse> {
-    if (
-      session.cancelRequested ||
-      reason === AgentTurnCompletionReason.Cancelled
-    ) {
-      return { stopReason: 'cancelled' };
-    }
-    if (SUCCESSFUL_TURN_REASONS.has(reason)) {
-      return { stopReason: 'end_turn' };
-    }
-    // A recognized moderation error is a refusal whatever the turn's reason
-    // (a provider can block with HTTP 403, which reads as an auth failure).
-    // Other rejected requests (too large, invalid) remain errors. Droid has
-    // no source for max_tokens or max_turn_requests: the agent loop continues
-    // past truncated responses and has no per-turn request limit.
-    if (session.turn?.refused) {
-      await session.translator.sendAgentText(
-        getI18n().t('errors:agent.contentModeration')
-      );
-      return { stopReason: 'refusal' };
-    }
+  /**
+   * The signal that tells a dialog whether the client still waits for it: the
+   * cancelled batch's until its turn reports its end, otherwise the live
+   * batch's. No prompt is sent until a cancelled turn reports its end, so a
+   * dialog raised meanwhile is the cancelled turn's.
+   */
+  private turnSignal(session: AcpSession): AbortSignal | undefined {
+    return (
+      this.waitingBatches(session).find((turn) => turn.abort.signal.aborted) ??
+      session.turn
+    )?.abort.signal;
+  }
 
-    const message = session.turn?.errorMessage ?? `Agent turn ended: ${reason}`;
-    await session.translator.sendAgentText(`Error: ${message}`);
-    throw RequestError.internalError(
-      { sessionId: session.sessionId, reason },
-      message
-    );
+  private startTurn(session: AcpSession): PromptBatch {
+    session.turn = {
+      abort: new AbortController(),
+      outcome: { message: null, refused: false },
+      prompts: new Map(),
+    };
+    return session.turn;
   }
 
   async cancel(params: CancelNotification): Promise<void> {
     const session = this.sessions.get(params.sessionId);
-    if (!session?.turn) return;
-    const turn = session.turn;
-    session.cancelRequested = true;
+    const turn = session?.turn;
+    if (!session || !turn) return;
+    // A cancelled batch never takes another prompt, whatever it still holds:
+    // a prompt sent now starts its own. What the batch still raises while
+    // winding down — a permission request, an AskUser form — is told it was
+    // cancelled through this signal.
     turn.abort.abort();
-    try {
-      const controller = await this.ensureController();
-      if (session.turn === turn) {
+    session.turn = null;
+    // A prompt whose message was never sent has no turn to wait for.
+    this.endPrompts(
+      session,
+      turn,
+      AgentTurnCompletionReason.Cancelled,
+      (_, prompt) => prompt.delivery === PromptDelivery.Pending
+    );
+    if (turn.prompts.size === 0) return;
+    // The daemon reports on every prompt it was sent, after the last update of
+    // the turn that ran it, so that report is what ends a sent prompt.
+    const held = [...turn.prompts];
+    for (const [messageId] of held) session.endedTurns.set(messageId, turn);
+    // A failed interrupt is no proof the turn stopped, so the prompts keep
+    // waiting for its report; a close, logout, dispose or process exit still
+    // ends them.
+    const interrupt = (async () => {
+      try {
+        const controller = await this.ensureController();
         await controller.interruptSession(params.sessionId);
+      } catch (error) {
+        logWarn('[Daemon] ACP failed to cancel session', {
+          cause: error,
+          sessionId: params.sessionId,
+        });
       }
-    } catch (error) {
-      logWarn('[Daemon] ACP failed to cancel session', {
-        cause: error,
-        sessionId: params.sessionId,
-      });
-    }
+    })();
+    const cancelled: Promise<void> = Promise.all([
+      interrupt,
+      ...held.map(([, prompt]) => prompt.settled),
+    ]).then(() => {
+      if (session.cancelPending === cancelled) session.cancelPending = null;
+    });
+    session.cancelPending = cancelled;
+    await interrupt;
   }
 
   // ==========================================================================
@@ -2268,29 +2922,24 @@ export class AcpAgent implements Agent {
 
   private async updateSettings(
     session: AcpSession,
-    update: UpdateSessionSettingsParams
+    update: SettingsUpdate
   ): Promise<void> {
     const controller = await this.ensureController();
-    session.settingsRequestsInFlight++;
-    let succeeded = false;
+    // enqueueSettingsRequest runs one request of a session at a time, so
+    // this list is the only one open.
+    const held: ReceivedReport[] = [];
+    session.heldSettingsReports = held;
     try {
       await controller.updateSessionSettings(session.sessionId, update);
-      succeeded = true;
     } catch (error) {
       throw toRequestError(error, session.sessionId);
     } finally {
-      session.settingsRequestsInFlight--;
-      if (session.settingsRequestsInFlight === 0) {
-        // Use requested values only as a fallback when no echo supplies them.
-        // The daemon can clamp a requested value to a model-supported value.
-        const merged: SettingsUpdate = Object.assign(
-          {},
-          succeeded ? update : {},
-          ...session.heldSettingsEchoes
-        );
-        session.heldSettingsEchoes = [];
-        this.enqueueUpdate(session, () => this.applySettings(session, merged));
-      }
+      session.heldSettingsReports = null;
+      // Held in the order the session's state took them: a load reply as
+      // the controller emitted it, the daemon's answer, which can clamp a
+      // requested value, and last the settle the state publishes for a
+      // request the daemon did not answer.
+      this.enqueueUpdate(session, () => this.applySettings(session, held));
       await session.updates;
     }
   }
@@ -2300,12 +2949,11 @@ export class AcpAgent implements Agent {
   ): Promise<Record<string, never>> {
     const session = this.requireSession(params.sessionId);
     return this.enqueueSettingsRequest(session, async () => {
-      await this.requireAllowedModelOption(session, {
+      await this.switchModel(session, {
         modelId: params.modelId,
         errorParams: { modelId: params.modelId },
         unrecognizedMessage: 'Model not recognized',
       });
-      await this.updateSettings(session, { modelId: params.modelId });
       return {};
     });
   }
@@ -2373,14 +3021,13 @@ export class AcpAgent implements Agent {
         }
 
         case CONFIG_OPTION_MODEL: {
-          await this.requireAllowedModelOption(session, {
+          // The daemon re-clamps the reasoning effort for the new model and
+          // reports both, so the config options sent at the settle carry them.
+          await this.switchModel(session, {
             modelId: value,
             errorParams: { configId, value },
             unrecognizedMessage: `Invalid model: ${value}`,
           });
-          // The daemon re-clamps reasoning effort for the new model and reports
-          // it in SETTINGS_UPDATED, which refreshes the config options again.
-          await this.updateSettings(session, { modelId: value });
           break;
         }
 

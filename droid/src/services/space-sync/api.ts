@@ -4,6 +4,7 @@ import {
   createContextFile,
   createContextDocument,
   createContextSpace,
+  deleteContextDocument,
   deleteContextFile,
   getContextDocument,
   getContextDocumentByPath,
@@ -21,18 +22,20 @@ import {
 import { localContextApiOrigin } from '@factory/daemon-core/context-store/origin';
 import { MetaError } from '@factory/logging/errors';
 import { getAuthTokenOrThrow, getPremBaseHost } from '@factory/runtime/auth';
+import { AirgapBlockedError } from '@factory/utils/api';
 
 import { getAuthHeadersOrThrow } from '@/api/config';
 import { getRuntimeAuthConfig } from '@/environment';
-import type { SpaceSyncApi } from '@/services/space-sync/types';
-
 import type {
-  ContextSpace,
-  ListContextDocumentsResponse,
-} from '@factory/droid-sdk-core/protocol/context';
+  DocumentListingPage,
+  SpaceSyncApi,
+} from '@/services/space-sync/types';
+
+import type { ContextSpace } from '@factory/droid-sdk-core/protocol/context';
 import type {
   ContextApiOptions,
   ListContextDocumentsOptions,
+  ListContextDocumentsResult,
 } from '@factory/droid-sdk-ext/node';
 
 /**
@@ -43,8 +46,16 @@ export async function resolveContextApiOptions(
   baseUrl?: string
 ): Promise<ContextApiOptions> {
   const runtimeAuthConfig = getRuntimeAuthConfig();
-  // Airgapped, the shared folders are this computer's: `droid daemon`
-  // serves the Context API (`packages/daemon-core/src/context-store`).
+  // Our build: airgapped, the shared folders are this computer's: `droid daemon`
+  // serves the Context API (`packages/daemon-core/src/context-store`). A host
+  // an attachment recorded before Airgap Mode was turned on is never called.
+  if (
+    runtimeAuthConfig.airgapEnabled &&
+    baseUrl !== undefined &&
+    new URL(baseUrl).origin !== new URL(localContextApiOrigin()).origin
+  ) {
+    throw new AirgapBlockedError(baseUrl);
+  }
   const host =
     baseUrl ??
     (runtimeAuthConfig.airgapEnabled
@@ -68,29 +79,46 @@ const KINDS_RECHECK_MS = 10 * 60_000;
 /** Hosts that rejected `kinds`, until when to stop asking. */
 const kindsUnsupportedUntil = new Map<string, number>();
 
+const EVERY_KIND = ['text', 'binary'] as const;
+
+/** A page from Prem that predates images and PDFs, which holds only text. */
+function textOnlyPage(page: ListContextDocumentsResult): DocumentListingPage {
+  return { ...page, textOnly: true };
+}
+
+/** Prem without binary documents answers `kinds` with a 400. */
+function isKindsRejection(error: unknown): boolean {
+  return error instanceof ContextApiError && error.status === 400;
+}
+
 /**
  * Lists text and binary documents. Prem without binary documents rejects
  * `kinds` with a 400 and holds only text, so the page is read again without
- * it. That answer is remembered per host for a while and then checked again,
- * so a Prem upgrade is picked up without a restart.
+ * it, and marked text-only. That answer is remembered per host for a while
+ * and then checked again, so a Prem upgrade is picked up without a restart.
  */
 export async function listDocumentsOfEveryKind(
   options: ListContextDocumentsOptions
-): Promise<ListContextDocumentsResponse> {
+): Promise<DocumentListingPage> {
   if ((kindsUnsupportedUntil.get(options.baseUrl) ?? 0) > Date.now()) {
-    return await listContextDocuments(options);
+    return textOnlyPage(await listContextDocuments(options));
   }
   try {
-    return await listContextDocuments({
-      ...options,
-      kinds: ['text', 'binary'],
-    });
+    return await listContextDocuments({ ...options, kinds: EVERY_KIND });
   } catch (error) {
-    if (!(error instanceof ContextApiError && error.status === 400)) {
-      throw error;
+    if (!isKindsRejection(error)) throw error;
+    // That Prem's 400 doesn't name the parameter. Only the same page
+    // succeeding without `kinds` and then failing with it again shows the
+    // 400 was about `kinds` rather than a one-off; another 400 propagates
+    // and nothing is remembered.
+    const page = await listContextDocuments(options);
+    try {
+      return await listContextDocuments({ ...options, kinds: EVERY_KIND });
+    } catch (retryError) {
+      if (!isKindsRejection(retryError)) throw retryError;
     }
     kindsUnsupportedUntil.set(options.baseUrl, Date.now() + KINDS_RECHECK_MS);
-    return await listContextDocuments(options);
+    return textOnlyPage(page);
   }
 }
 
@@ -105,8 +133,14 @@ export function createSpaceSyncApi(
   const space = async () => ({ ...(await getOptions()), spaceId });
   return {
     getSpace: async () => getContextSpace(await space()),
-    listDocuments: async (cursor) =>
-      listDocumentsOfEveryKind({ ...(await space()), limit: 100, cursor }),
+    listDocuments: async (cursor, options) =>
+      listDocumentsOfEveryKind({
+        ...(await space()),
+        limit: 100,
+        cursor,
+        ...(options?.includeDeleted ? { state: 'all' as const } : {}),
+        ...(options?.pathPrefix ? { pathPrefix: options.pathPrefix } : {}),
+      }),
     getDocument: async (documentId) =>
       getContextDocument({ ...(await space()), documentId }),
     getDocumentByPath: async (path) =>
@@ -121,6 +155,12 @@ export function createSpaceSyncApi(
         body,
         // Local-copy publishers reconcile conflicts themselves and retain the submitted body.
         merge: 'strict',
+      }),
+    retireDocument: async (documentId, expectedVersion) =>
+      deleteContextDocument({
+        ...(await space()),
+        documentId,
+        expectedVersion,
       }),
     createBinaryDocument: async (path, fileId) =>
       createContextDocument({ ...(await space()), path, fileId }),
@@ -198,6 +238,22 @@ const UNKNOWN_OUTCOME_MESSAGES = {
     'The write may have been applied. Resending the same request is safe: the server ignores records it already has.',
 } as const;
 
+/** The error for a write that may have been applied, from the `cause` that left it unknown. */
+export function unknownOutcome(
+  recovery: keyof typeof UNKNOWN_OUTCOME_MESSAGES,
+  cause: unknown
+): MetaError {
+  return new MetaError(UNKNOWN_OUTCOME_MESSAGES[recovery], {
+    reason: 'unknown_outcome',
+    errorMessage: cause instanceof Error ? cause.message : String(cause),
+    // `status` isn't a LogMetadata key, so only a spread can carry it.
+    ...(cause instanceof ContextApiError
+      ? { status: cause.status, requestId: cause.requestId }
+      : {}),
+    cause,
+  });
+}
+
 /**
  * Runs one write. A 4xx is rethrown as is; anything else after the request
  * was sent (5xx, network failure, timeout, unreadable response) leaves the
@@ -211,14 +267,8 @@ export async function runWrite<T>(
     return await write();
   } catch (error) {
     if (isDefiniteRejection(error)) throw error;
-    throw new MetaError(UNKNOWN_OUTCOME_MESSAGES[recovery], {
-      reason: 'unknown_outcome',
-      errorMessage: error instanceof Error ? error.message : String(error),
-      ...(error instanceof ContextApiError
-        ? { status: error.status, requestId: error.requestId }
-        : {}),
-      cause: error,
-    });
+
+    throw unknownOutcome(recovery, error);
   }
 }
 

@@ -1,4 +1,4 @@
-import { InboxItemQueue } from './enums';
+import { InboxItemQueue, InboxItemType } from './enums';
 
 export const INBOX_SCHEMA_VERSION = 1;
 export const ATTENTION_EVENT_SCHEMA_VERSION = 1;
@@ -26,6 +26,21 @@ export const ATTENTION_SNAPSHOT_MAX_PENDING = 500;
  */
 export const ATTENTION_INGEST_MAX_BODY_BYTES = 256 * 1024;
 
+/** Bound on every inbox id and key: item, dedupe, scope, request, tool call. */
+export const INBOX_ID_MAX_LENGTH = 256;
+
+/** Dedupe-key and `originId` prefix of a session mention item. */
+export const INBOX_SESSION_MENTION_KEY_PREFIX = 'mention:';
+
+/** Dedupe-key and `originId` prefix of a session reaction item. */
+export const INBOX_SESSION_REACTION_KEY_PREFIX = `${InboxItemType.Reaction}:`;
+
+/**
+ * The `utm_source` every link in an inbox email carries; the web app counts
+ * a landing as an email visit only when it matches, with `utm_campaign`
+ * naming the template (`InboxEmailCampaign`).
+ */
+export const INBOX_EMAIL_UTM_SOURCE = 'inbox-email';
 export const INBOX_TITLE_MAX_LENGTH = 200;
 /**
  * Stored bound of `summary`, the one-line context the queue shows under an
@@ -41,22 +56,9 @@ export const INBOX_SUMMARY_MAX_LENGTH = 280;
  */
 export const INBOX_SUMMARY_LINE_MAX_LENGTH = 140;
 /**
- * Stored bound of `detail`, the body the reader shows beneath the title: a
- * pull request description, a specification, an error report, the
- * questions asked. A producer truncates to it on the write path; the read
- * schema carries no bound, so a stored item reads whatever its producer
- * wrote. Raising it is a two-step change: a reader deployed with a bound
- * in its read schema throws on a longer stored row, and a rollback to one
- * would break the recipient's list for good once such rows exist, so the
- * read schema is loosened in one release and the value raised only once
- * every deployed reader (Prem and hosted) carries that loosening.
- */
-export const INBOX_DETAIL_MAX_LENGTH = 2_000;
-/**
  * What a daemon writes into `detail`: a concise snapshot built from safe
  * fields (the questions asked, the tools awaiting approval, why a run
- * stopped), never a prompt body, tool argument, or file content. Separate
- * from `INBOX_DETAIL_MAX_LENGTH`, and never above it, because it is also
+ * stopped), never a prompt body, tool argument, or file content. It is also
  * the bound the ingest routes enforce on the attention wire: a daemon
  * writing past what a deployed server accepts has that event rejected, so
  * raising it is a server change first and a daemon change only once every
@@ -69,15 +71,42 @@ export const ATTENTION_DISPLAY_DETAIL_MAX_LENGTH = 2_000;
  */
 export const INBOX_ORIGIN_LABEL_MAX_LENGTH = 128;
 /**
- * The link an item's pull request pill opens: the request page itself
- * (origin and path), with no query or fragment the source text carried. A
- * producer omits a longer URL rather than cutting it into a dead link.
+ * Display name of the person who resolved a request, as the daemon read it
+ * from the answering connection's verified identity. A snapshot, not a
+ * lookup key: the user id beside it is.
  */
-export const INBOX_PULL_REQUEST_URL_MAX_LENGTH = 512;
+export const INBOX_ACTOR_NAME_MAX_LENGTH = 128;
 /** Joins the typed title label and the subject: `Response needed: <subject>`. */
 export const INBOX_TITLE_SEPARATOR = ': ';
 
+/**
+ * Markdown body of a message an agent composed; the reader's body, so it
+ * may run well past the daemon's attention detail. The item it writes keeps
+ * the whole body, which the client renders as Markdown.
+ */
+export const INBOX_MESSAGE_BODY_MAX_LENGTH = 8_000;
+/** Members one message addresses; a wider audience is a broadcast, not a note. */
+export const INBOX_MESSAGE_RECIPIENTS_MAX = 20;
+/** One recipient token, bounded at the longest address the mailbox standards allow. */
+export const INBOX_MESSAGE_RECIPIENT_MAX_LENGTH = 320;
+/** The recipient token that names the caller's own inbox. */
+export const INBOX_MESSAGE_SELF_RECIPIENT = 'me';
+
 export const INBOX_API_PATH = '/api/inbox';
 export const INBOX_COUNTS_API_PATH = `${INBOX_API_PATH}/counts`;
+export const INBOX_SCOPE_SUMMARIES_API_PATH = `${INBOX_API_PATH}/scope-summaries`;
+/**
+ * Scopes one scope-summaries read may name: two per row (its mission and its
+ * session scope) for a 50-row page.
+ */
+export const INBOX_SCOPE_SUMMARIES_MAX_SCOPES = 100;
 export const INBOX_READ_ALL_API_PATH = `${INBOX_API_PATH}/read-all`;
 export const INBOX_ARCHIVE_RESOLVED_API_PATH = `${INBOX_API_PATH}/archive-resolved`;
+
+/**
+ * Error code of the 409 refusing a bare client-side `resolve` (`opened` /
+ * `ignored`) on a pending session or workstream invite that requires explicit
+ * acceptance or decline.
+ */
+export const INBOX_INVITE_REQUIRES_DECISION_ERROR_CODE =
+  'inbox_invite_requires_decision';

@@ -109,15 +109,17 @@ export function getTranscriptHistoryUiMessages(
  * apart from the newest, are fetched again when the viewport returns.
  */
 export function useTranscriptHistoryPaging(params: {
-  maxRows: number;
+  /** The viewport's rows while the history shows `error`, or none. */
+  maxRows: (error: string | undefined) => number;
   /** Runs before the history surface first mounts. */
   onOpen: () => void;
   /** Runs before the history surface unmounts back to live chat. */
   onExit: () => void;
 }) {
-  const { maxRows, onOpen, onExit } = params;
+  const { onOpen, onExit } = params;
   const [transcriptHistory, setTranscriptHistory] =
     useState<TranscriptHistoryState>();
+  const maxRows = params.maxRows(transcriptHistory?.error);
   // Fetch completions and measurements act on the latest state, not the one
   // captured by the render that started them.
   const stateRef = useRef<TranscriptHistoryState | undefined>(undefined);
@@ -334,5 +336,6 @@ export function useTranscriptHistoryPaging(params: {
     resetTranscriptHistory,
     exitTranscriptHistory,
     recordTranscriptHistoryPageHeight,
+    maxRows,
   };
 }

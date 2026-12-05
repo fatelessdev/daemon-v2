@@ -204,6 +204,26 @@ After any page-changing action, pick one:
 
 Avoid bare `wait 2000` except when debugging — it makes scripts slow and flaky. Timeouts default to 25 seconds.
 
+## Check a UI change and show the result
+
+Before you report a UI or frontend change as done, open the page and use the feature:
+
+```bash
+agent-browser open http://localhost:3000/settings
+agent-browser wait --text "Notifications"    # what the change adds; polling pages may never reach networkidle
+agent-browser snapshot -i                    # the changed element is there
+# ... use the main path and the edge cases the change affects ...
+agent-browser snapshot -i                    # the expected state after each action
+agent-browser errors --json                  # uncaught page errors; --json lists them reliably
+agent-browser console                        # console warnings and errors
+agent-browser screenshot --full settings-after.png
+```
+
+- Read the screenshot to look at it before you rely on it. A blank, unstyled, or error-overlay frame means the page did not render, whatever the snapshot says.
+- When the result is visual, show it to the user: save the screenshot inside the workspace, embed it in your response with Markdown using its absolute path, and do not commit it. When the change is an interaction rather than a static state, such as a multi-step flow or an animation, record a short video instead (see [Record a video of the workflow](#record-a-video-of-the-workflow)).
+- When the result is not visual, quote the snapshot lines, page text, or console output that show it.
+- If you could not open or use the page, for example because the dev server would not start or the page needs a login you do not have, say so instead of claiming the UI works.
+
 ## Common workflows
 
 ### Log in

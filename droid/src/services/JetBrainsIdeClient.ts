@@ -11,16 +11,13 @@ import { JETBRAINS_IDE_NOT_CONNECTED_MESSAGE } from '@factory/common/cli';
 import { logException } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
-import { IdeFileInfo, IdeSelection, IdeDiagnostic } from '@/hooks/types';
+import { IdeFileInfo, IdeSelection } from '@/hooks/types';
 import type { McpTool } from '@/mcp/schema';
+import type { IdeToolCallResult } from '@/services/types';
 
 interface JetBrainsIdeClientOptions {
   onActiveFileChange?: (file: IdeFileInfo, selection: IdeSelection) => void;
   onOpenFilesChange?: (files: IdeFileInfo[]) => void;
-  onDiagnosticsChange?: (
-    filePath: string,
-    diagnostics: IdeDiagnostic[]
-  ) => void;
 }
 
 const ActiveFileNotificationSchema = z.object({
@@ -40,41 +37,6 @@ const ActiveFileNotificationSchema = z.object({
   }),
 });
 
-const DiagnosticItemSchema = z.object({
-  severity: z.union([z.number(), z.string()]),
-  message: z.string(),
-  source: z.string().optional(),
-  range: z.object({
-    start: z.object({ line: z.number(), character: z.number() }),
-    end: z.object({ line: z.number(), character: z.number() }),
-  }),
-  code: z.any().optional(),
-});
-
-// Accept both per-file format ({ filePath, diagnostics }) and aggregate format
-// ({ allDiagnostics }) sent by the JetBrains plugin's DiagnosticsManager.getState()
-const DiagnosticsNotificationSchema = z.object({
-  method: z.literal('notifications/diagnostics'),
-  params: z.object({
-    filePath: z.string().optional(),
-    diagnostics: z.array(DiagnosticItemSchema).optional(),
-    allDiagnostics: z
-      .array(
-        z.object({
-          filePath: z.string(),
-          diagnostics: z.array(DiagnosticItemSchema).optional(),
-          errorCount: z.number().optional(),
-          warningCount: z.number().optional(),
-          infoCount: z.number().optional(),
-          hintCount: z.number().optional(),
-        })
-      )
-      .optional(),
-    totalErrors: z.number().optional(),
-    totalWarnings: z.number().optional(),
-  }),
-});
-
 const OpenFilesNotificationSchema = z.object({
   method: z.literal('notifications/openFiles'),
   params: z.object({
@@ -90,27 +52,19 @@ const OpenFilesNotificationSchema = z.object({
 });
 
 type ActiveFileNotification = z.infer<typeof ActiveFileNotificationSchema>;
-type DiagnosticsNotification = z.infer<typeof DiagnosticsNotificationSchema>;
 type OpenFilesNotification = z.infer<typeof OpenFilesNotificationSchema>;
 
-/**
- * Convert JetBrains severity strings ("ERROR", "WARNING", etc.) to the
- * numeric DiagnosticSeverity values used by IdeDiagnostic.
- * Values follow the LSP DiagnosticSeverity enum (1=Error, 2=Warning, 3=Info, 4=Hint).
- */
-function severityStringToNumber(severity: string): number {
-  switch (severity.toUpperCase()) {
-    case 'ERROR':
-      return 1;
-    case 'WARNING':
-      return 2;
-    case 'INFO':
-    case 'INFORMATION':
-      return 3;
-    case 'HINT':
-      return 4;
-    default:
-      return 3; // Default to Info
+/** Whether an editor reply body is `{ "success": true }`; any other body, JSON or not, is a failure. */
+function reportsSuccess(text: string): boolean {
+  try {
+    const reply: unknown = JSON.parse(text);
+    return (
+      typeof reply === 'object' &&
+      reply !== null &&
+      Reflect.get(reply, 'success') === true
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -229,54 +183,6 @@ export class JetBrainsIdeClient {
       }
     );
 
-    // Handle diagnostics changes
-    // The JetBrains plugin may send either per-file format ({ filePath, diagnostics })
-    // or aggregate format ({ allDiagnostics: [{ filePath, diagnostics, ... }] })
-    this.client.setNotificationHandler(
-      DiagnosticsNotificationSchema,
-      (notification: DiagnosticsNotification) => {
-        try {
-          const { params } = notification;
-
-          const toIdeDiagnostics = (
-            items: DiagnosticsNotification['params']['diagnostics']
-          ): IdeDiagnostic[] =>
-            (items ?? []).map((d) => ({
-              severity:
-                typeof d.severity === 'string'
-                  ? severityStringToNumber(d.severity)
-                  : d.severity,
-              message: d.message,
-              source: d.source,
-              range: d.range,
-              code: d.code,
-            }));
-
-          if (params.filePath && params.diagnostics) {
-            // Per-file format (same as VSCode)
-            this.options.onDiagnosticsChange?.(
-              params.filePath,
-              toIdeDiagnostics(params.diagnostics)
-            );
-          } else if (params.allDiagnostics) {
-            // Aggregate format from DiagnosticsManager.getState()
-            for (const entry of params.allDiagnostics) {
-              this.options.onDiagnosticsChange?.(
-                entry.filePath,
-                toIdeDiagnostics(entry.diagnostics)
-              );
-            }
-          }
-          // If neither format matched, silently ignore — no fields to process
-        } catch (error) {
-          logException(
-            error,
-            '[JetBrains IDE Client] Error handling diagnostics notification'
-          );
-        }
-      }
-    );
-
     // Handle open files changes
     this.client.setNotificationHandler(
       OpenFilesNotificationSchema,
@@ -320,7 +226,10 @@ export class JetBrainsIdeClient {
     return this.availableTools;
   }
 
-  async callTool(name: string, args: Record<string, unknown>): Promise<string> {
+  async callTool(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<IdeToolCallResult> {
     if (!this.client || !this.connected) {
       throw new MetaError(JETBRAINS_IDE_NOT_CONNECTED_MESSAGE, {
         type: 'callTool',
@@ -339,74 +248,38 @@ export class JetBrainsIdeClient {
       CallToolResultSchema
     );
 
-    // Convert response to string format (matching IdeClient behavior)
-    if (response.content && response.content.length > 0) {
-      const firstContent = response.content[0];
-      if (firstContent.type === 'text') {
-        return firstContent.text;
-      }
-    }
-    return JSON.stringify(response);
+    const firstContent = response.content?.[0];
+    return {
+      text:
+        firstContent?.type === 'text'
+          ? firstContent.text
+          : JSON.stringify(response),
+      isError: response.isError === true,
+    };
   }
 
-  async getIdeDiagnostics(uri: string): Promise<IdeDiagnostic[]> {
-    try {
-      const result = await this.callTool('getIdeDiagnostics', { uri });
-
-      // Result is now a string (JSON)
-      try {
-        const diagnosticsData = JSON.parse(result);
-        return diagnosticsData.diagnostics || [];
-      } catch (parseError) {
-        logException(
-          parseError,
-          '[JetBrains IDE Client] Failed to parse diagnostics'
-        );
-        return [];
-      }
-    } catch (error) {
-      logException(
-        error,
-        '[JetBrains IDE Client] Failed to get IDE diagnostics'
-      );
-      return [];
+  /**
+   * The editor reports a diff request's outcome in its reply body
+   * (`{ success: boolean }`), not through `isError`, so a request it could not
+   * carry out resolves unless that body is read.
+   */
+  private async callDiffTool(
+    name: 'openDiff' | 'closeDiff',
+    args: Record<string, unknown>
+  ): Promise<void> {
+    const { text, isError } = await this.callTool(name, args);
+    if (isError || !reportsSuccess(text)) {
+      throw new MetaError('JetBrains IDE did not complete the diff request', {
+        toolName: name,
+      });
     }
   }
 
-  async openDiff(
-    filePath: string,
-    newContent: string
-  ): Promise<{ success: boolean }> {
-    try {
-      const result = await this.callTool('openDiff', { filePath, newContent });
-
-      // Result is now a string (JSON)
-      try {
-        const response = JSON.parse(result);
-        return { success: response.success || false };
-      } catch {
-        return { success: false };
-      }
-    } catch (error) {
-      logException(error, '[JetBrains IDE Client] Failed to open diff');
-      return { success: false };
-    }
+  async openDiff(filePath: string, newContent: string): Promise<void> {
+    await this.callDiffTool('openDiff', { filePath, newContent });
   }
 
-  async closeDiff(filePath: string): Promise<{ success: boolean }> {
-    try {
-      const result = await this.callTool('closeDiff', { filePath });
-
-      // Result is now a string (JSON)
-      try {
-        const response = JSON.parse(result);
-        return { success: response.success || false };
-      } catch {
-        return { success: false };
-      }
-    } catch (error) {
-      logException(error, '[JetBrains IDE Client] Failed to close diff');
-      return { success: false };
-    }
+  async closeDiff(filePath: string): Promise<void> {
+    await this.callDiffTool('closeDiff', { filePath });
   }
 }

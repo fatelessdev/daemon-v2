@@ -1,11 +1,5 @@
-import os from 'os';
-
 import { BackendRoute } from '@factory/common/api/backend';
-import {
-  Computer,
-  ComputerSchema,
-  UpdateComputerRequestSchema,
-} from '@factory/common/api/v0/computers';
+import { Computer, ComputerSchema } from '@factory/common/api/v0/computers';
 import {
   DaemonRelayMethod,
   DaemonRelayStartRequestSchema,
@@ -18,15 +12,16 @@ import {
   JsonRpcErrorCode,
 } from '@factory/droid-sdk-core/protocol/shared';
 import { logInfo, logWarn } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
 import {
   getActiveOrganizationId,
   getFreshTokenWithSourceOrThrowTransient,
   TokenSourceType,
 } from '@factory/runtime/auth';
-import { isByomProvider } from '@factory/utils/computers';
+import { resolveByomRemoteUserUpdate } from '@factory/runtime/computer';
 
-import { BaseRequestHandler } from './base-request-handler';
 import { getApiClient } from '../../services/ApiClient';
+import { BaseRequestHandler } from './base-request-handler';
 
 import type { IAuthedDaemonConnection } from '../types';
 import type { BaseResponse, RelayControl } from './types';
@@ -103,12 +98,20 @@ export class RelayRequestHandler extends BaseRequestHandler {
       };
     }
     const { timeoutMs } = parsed.data.params;
-    const signal =
-      timeoutMs === undefined
-        ? undefined
-        : AbortSignal.timeout(
-            Math.max(timeoutMs - RELAY_START_REPLY_MARGIN_MS, 0)
-          );
+    let signal: AbortSignal | undefined;
+    let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
+    if (timeoutMs !== undefined) {
+      const deadline = new AbortController();
+      // The relay start rejects with this reason, which becomes the reply.
+      deadlineTimer = setTimeout(
+        () =>
+          deadline.abort(
+            new MetaError('Relay did not start before the deadline')
+          ),
+        Math.max(timeoutMs - RELAY_START_REPLY_MARGIN_MS, 0)
+      );
+      signal = deadline.signal;
+    }
     try {
       const computerRegistration =
         await this.relayControl.getComputerRegistration();
@@ -177,6 +180,8 @@ export class RelayRequestHandler extends BaseRequestHandler {
           message: getErrorMessage(error, 'Failed to start relay connection'),
         },
       };
+    } finally {
+      clearTimeout(deadlineTimer);
     }
   }
 
@@ -212,30 +217,28 @@ export class RelayRequestHandler extends BaseRequestHandler {
     return computer?.relayAgentUrl;
   }
 
-  private static async backfillRemoteUserIfNeeded(
+  private static async syncRemoteUserIfNeeded(
     computer: Computer,
     apiClient: NonNullable<ReturnType<typeof getApiClient>>
   ): Promise<void> {
-    if (!isByomProvider(computer.providerType) || computer.remoteUser) {
+    const remoteUser = resolveByomRemoteUserUpdate(computer);
+    if (!remoteUser) {
       return;
     }
 
-    const remoteUser = os.userInfo().username;
-    const body = UpdateComputerRequestSchema.parse({ remoteUser });
-    const response = await apiClient.requestRoute<Computer>(
-      {
-        route: BackendRoute.UpdateComputer,
-        params: { computerId: computer.id },
-      },
-      { body }
-    );
-    if (!response.ok) {
-      logWarn(
-        '[Relay] Failed to backfill remoteUser on computer while fetching computer',
+    try {
+      await apiClient.requestRoute<Computer>(
         {
-          computerId: computer.id,
-        }
+          route: BackendRoute.UpdateComputer,
+          params: { computerId: computer.id },
+        },
+        { body: { remoteUser } }
       );
+    } catch (error) {
+      logWarn('[Relay] Failed to sync remoteUser on computer', {
+        computerId: computer.id,
+        cause: error,
+      });
     }
   }
 
@@ -256,13 +259,7 @@ export class RelayRequestHandler extends BaseRequestHandler {
       return undefined;
     }
 
-    if (!parsed.data.remoteUser) {
-      // Backfill remoteUser for existing computers that don't have it
-      await RelayRequestHandler.backfillRemoteUserIfNeeded(
-        parsed.data,
-        apiClient
-      );
-    }
+    await RelayRequestHandler.syncRemoteUserIfNeeded(parsed.data, apiClient);
 
     return parsed.data;
   }

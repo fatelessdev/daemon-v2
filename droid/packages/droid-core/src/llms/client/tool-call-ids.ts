@@ -2,6 +2,8 @@
 
 import { createHash } from 'crypto';
 
+import { parseClaudeCodeMcpToolName } from '@factory/droid-sdk-core/protocol/tools';
+
 import { PROVIDER_SAFE_TOOL_NAME_MAX_LENGTH } from './constants';
 
 /** Sanitize `id` to Anthropic's `^[a-zA-Z0-9_-]+$`; deterministic. */
@@ -11,54 +13,15 @@ export function sanitizeToolCallId(id: string | undefined): string {
 }
 
 const HASH_LENGTH = 8;
-const TOOL_CALL_HASH_LENGTH = 16;
 const SEPARATOR = '_';
 const INVALID_TOOL_NAME_CHAR_PATTERN = /[^a-zA-Z0-9_-]/g;
-const POSITIONAL_TOOL_CALL_ID_PATTERN =
-  /^(?:functions\.)?[a-zA-Z_][a-zA-Z0-9_-]*:\d+$/;
-const POSITIONAL_SUFFIX_PATTERN = /^[^a-zA-Z0-9]\d+$/;
-const FUNCTIONS_NAMESPACE_PREFIXES = ['functions.', 'functions_'];
+const HASHED_TOOL_NAME_TAIL_PATTERN = new RegExp(
+  `${SEPARATOR}[0-9a-f]{${HASH_LENGTH}}$`
+);
 
-export function isPositionalToolCallId(
-  id: string | undefined,
-  toolName?: string
-): boolean {
-  if (typeof id !== 'string') {
-    return false;
-  }
-
-  const trimmedId = id.trim();
-  if (POSITIONAL_TOOL_CALL_ID_PATTERN.test(trimmedId)) {
-    return true;
-  }
-  if (!toolName) {
-    return false;
-  }
-
-  const candidateIds = [trimmedId];
-  for (const prefix of FUNCTIONS_NAMESPACE_PREFIXES) {
-    if (trimmedId.startsWith(prefix)) {
-      candidateIds.push(trimmedId.slice(prefix.length));
-    }
-  }
-
-  return candidateIds.some(
-    (candidateId) =>
-      candidateId.startsWith(toolName) &&
-      POSITIONAL_SUFFIX_PATTERN.test(candidateId.slice(toolName.length))
-  );
-}
-
-export function createTurnScopedToolCallId(
-  rawId: string,
-  turnSeed: string
-): string {
-  const hash = createHash('sha256')
-    .update(`${turnSeed}\0${rawId.trim()}`)
-    .digest('hex')
-    .slice(0, TOOL_CALL_HASH_LENGTH);
-
-  return `tc-${hash}`;
+/** The eight hex digits a derived tool name ends in: sha256 of `seed`. */
+function toolNameHash(seed: string): string {
+  return createHash('sha256').update(seed).digest('hex').slice(0, HASH_LENGTH);
 }
 
 /**
@@ -79,15 +42,10 @@ export function sanitizeToolNameForProvider(
     return charSanitized;
   }
 
-  const hash = createHash('sha256')
-    .update(charSanitized)
-    .digest('hex')
-    .slice(0, HASH_LENGTH);
-
   const prefixLength = maxLength - HASH_LENGTH - SEPARATOR.length;
   const prefix = charSanitized.slice(0, prefixLength);
 
-  return `${prefix}${SEPARATOR}${hash}`;
+  return `${prefix}${SEPARATOR}${toolNameHash(charSanitized)}`;
 }
 
 /**
@@ -105,33 +63,42 @@ export function disambiguateToolNameForProvider(
 ): string {
   const charSanitized = name.replace(INVALID_TOOL_NAME_CHAR_PATTERN, SEPARATOR);
 
-  const hash = createHash('sha256')
-    .update(seed)
-    .digest('hex')
-    .slice(0, HASH_LENGTH);
-
   const prefixLength = maxLength - HASH_LENGTH - SEPARATOR.length;
   const prefix = charSanitized.slice(0, prefixLength);
 
-  return `${prefix}${SEPARATOR}${hash}`;
+  return `${prefix}${SEPARATOR}${toolNameHash(seed)}`;
 }
 
 /**
- * Stateful mapper from arbitrary tool-call ids to OpenAI `call_…` ids,
- * deterministic within a single conversion pass. Ids already starting
- * with `call_` pass through unchanged.
+ * Whether `name` is a Claude Code MCP tool name (`mcp__<server>__<tool>`)
+ * that no Droid could have sent to a model. Droid matches hooks against these
+ * names but sends MCP tools as `<server>___<tool>`, and current CLIs cap
+ * server names at 32 characters, so shortening a name never reaches its
+ * `___`. Older CLIs, still supported, named tools after raw server keys,
+ * where shortening can cut the separator off. As defense in depth for them, a
+ * name at the provider limit ending in the hash tail the two functions above
+ * add when they cut a name is never counted.
  */
-export function createCallIdTranslator(): (id: string) => string {
-  const callIdMap = new Map<string, string>();
-  let syntheticCallCounter = 0;
+export function isForeignClaudeCodeMcpToolName(name: string): boolean {
+  const parsed = parseClaudeCodeMcpToolName(name);
+  if (parsed === undefined || parsed.toolName === '') return false;
+  return !(
+    name.length === PROVIDER_SAFE_TOOL_NAME_MAX_LENGTH &&
+    HASHED_TOOL_NAME_TAIL_PATTERN.test(name)
+  );
+}
 
-  return function toOpenAICallId(id: string): string {
-    if (id.startsWith('call_')) return id;
-    let mapped = callIdMap.get(id);
-    if (!mapped) {
-      mapped = `call_${id.replace(/^toolu_/, '').slice(0, 24)}_${syntheticCallCounter++}`;
-      callIdMap.set(id, mapped);
-    }
-    return mapped;
-  };
+// The shape of the hash below; an id that passes never has it.
+const HASHED_CALL_ID_PATTERN = /^call_[0-9a-f]{16}$/;
+
+/**
+ * The OpenAI wire id of a tool call. A `call_` id passes as it is: a
+ * `toolCallId` or an id OpenAI issued itself, which keep OpenAI models calling
+ * tools structurally. Any other id (`toolu_…`, `tc-…`, a 46-character
+ * `chatcmpl-tool-…`) takes a fixed-length hash of itself, and so does an id
+ * of the hash's own shape, so a hash never equals an id that passed.
+ */
+export function toOpenAICallId(id: string): string {
+  if (id.startsWith('call_') && !HASHED_CALL_ID_PATTERN.test(id)) return id;
+  return `call_${createHash('sha256').update(id).digest('hex').slice(0, 16)}`;
 }

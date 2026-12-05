@@ -13,14 +13,17 @@ import { logWarn } from '@factory/logging';
 import { OtelTracing } from '@factory/logging/tracing';
 import { inspectJsonRpcEnvelope } from '@factory/utils/protocol';
 
+import {
+  ChannelServerTransport,
+  getJsonRpcTelemetryMethod,
+} from '../server/channel-server-transport';
+import { CLIENT_FRAME_TARGET_BYTES } from '../server/constants/constants';
+import { serializeDaemonMessage } from '../server/envelope-helpers';
 import { MAX_CLIENT_FRAME_BYTES } from './constants';
 import {
   extractMessageTraceMeta,
   injectMessageTraceMeta,
 } from './trace-context';
-import { ChannelServerTransport } from '../server/channel-server-transport';
-import { CLIENT_FRAME_TARGET_BYTES } from '../server/constants/constants';
-import { serializeDaemonMessage } from '../server/envelope-helpers';
 
 import type { ServerChannel } from '../transport-protocol/ServerChannel';
 import type { JsonRpcMessage } from '@factory/droid-sdk-core/protocol/shared';
@@ -84,7 +87,13 @@ function guardOversizedClientFrame(
       error: {
         code: JsonRpcErrorCode.INTERNAL_ERROR,
         message: `Response payload (${byteLength} bytes) exceeds the relay frame limit (${MAX_CLIENT_FRAME_BYTES} bytes)`,
-        data: { byteLength, maxBytes: MAX_CLIENT_FRAME_BYTES },
+        // The reason daemon refusals give an oversized payload, so a client
+        // that reads data.reason handles this one the same way.
+        data: {
+          byteLength,
+          maxBytes: MAX_CLIENT_FRAME_BYTES,
+          reason: 'too_large',
+        },
       },
     });
   }
@@ -104,7 +113,7 @@ export class RelayServerTransport extends ChannelServerTransport {
   private readonly clientId: string;
 
   constructor(channel: ServerChannel, clientId: string) {
-    super(channel);
+    super(channel, false);
     this.clientId = clientId;
   }
 
@@ -119,7 +128,10 @@ export class RelayServerTransport extends ChannelServerTransport {
       extractMessageTraceMeta(guarded)
     );
     context.with(parentContext ?? OtelTracing.getCurrentContext(), () => {
-      this.sendSerialized(guarded);
+      this.sendSerialized(
+        guarded,
+        getJsonRpcTelemetryMethod(message, requestMethod)
+      );
     });
   }
 

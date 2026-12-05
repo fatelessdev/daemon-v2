@@ -7,6 +7,11 @@ export function formatPluginId(
   return `${pluginName}@${marketplaceName}`;
 }
 
+/** The one message for a plugin ID that `parsePluginId` rejects. */
+export function invalidPluginIdError(pluginId: string): string {
+  return `"${pluginId}" isn't a valid plugin name. Use plugin-name@marketplace, for example review-tools@team-tools.`;
+}
+
 /**
  * Split a plugin id into its plugin name and marketplace name on the first `@`
  * at index >= 1, so a leading `@` (scoped plugin names like `@scope/name`) is

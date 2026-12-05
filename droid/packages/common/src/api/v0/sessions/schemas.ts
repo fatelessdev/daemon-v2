@@ -1,11 +1,16 @@
 import { z } from 'zod';
 
 import {
+  MissionV2SessionKind,
   SessionArtifactsSchema,
   SessionTagSchema,
 } from '@factory/droid-sdk-core/protocol/session';
+import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
 
-import { DroidExecutionStatus } from '../../../session/enums';
+import {
+  DroidExecutionStatus,
+  MissionAgentAttentionKind,
+} from '../../../session/enums';
 import {
   MissionAgentAttentionSchema,
   SessionUsageSummarySchema,
@@ -14,8 +19,22 @@ import {
   LOCAL_ONLY_SESSION_SETTINGS_KEYS,
   SessionSettingsSchema,
 } from '../../../session/settings';
-import { CloudSyncSessionArtifactsReadSchema } from '../../prem/schemas';
-import { ComputerSchema } from '../computers/schemas';
+import { isPostgresText } from '../../../shared';
+import {
+  CloudSyncSessionArtifactsReadSchema,
+  CloudSyncSessionIdsQuerySchema,
+} from '../../prem/schemas';
+import { sessionMetadataTimestampSchema } from '../../sessions/schemas';
+import {
+  ComputerResourcesRequestSchema,
+  ComputerSchema,
+} from '../computers/schemas';
+import {
+  DroidComputerTargetSchema,
+  DroidEnvironmentTargetSchema,
+  EnvironmentTargetSizingConstraintSchema,
+} from '../droid/schemas';
+import { MISSION_TITLE_MAX_LENGTH } from '../missions/constants';
 import {
   PaginationMetaSchema,
   PaginationQuerySchema,
@@ -45,6 +64,7 @@ const TOKEN_USAGE_SETTINGS_KEYS = {
  */
 const DAEMON_OWNED_SETTINGS_KEYS = {
   effectiveFactoryRouterModel: true,
+  missionMachinesPromptBaseline: true,
   // Resolution bookkeeping; callers set the mode through `toolExecutionMode`.
   toolExecutionModeOverride: true,
   toolExecutionModeModelId: true,
@@ -53,6 +73,18 @@ const DAEMON_OWNED_SETTINGS_KEYS = {
   // Surfaced as the top-level `artifacts` field on the session, never inside
   // settings.
   artifacts: true,
+  // Pinned by the daemon at session creation or an older session's first user
+  // turn; changing it would change the requested thinking display and the
+  // AskUser description mid-session.
+  thinkingDisplay: true,
+  // Saved by older daemons, which still read it to pick the session's AskUser
+  // tool; this daemon never reads it, and clients never set it.
+  claudeAskUserQuestions: true,
+  // Set by the daemon at session creation; changing it would change the
+  // session's system prompt mid-session.
+  claudeProgressUpdateCadence: true,
+  // Saved by older daemons and no longer read; clients never set it.
+  workstreamTasks: true,
 } as const;
 
 const CreateSessionSettingsSchema = SessionSettingsSchema.omit({
@@ -79,9 +111,68 @@ export const SessionComputerQuerySchema = z
   })
   .strict();
 
+export const GetSessionQuerySchema = SessionComputerQuerySchema.extend({
+  includePinned: z
+    .enum(['true', 'false'])
+    .optional()
+    .describe(
+      'Set to true to add pinned to the answer: true when your pinned list holds this session, false when it does not.'
+    ),
+});
+
+// A plain decimal string, so JavaScript number spellings such as `1e3`,
+// `0x10` or ` 1` cannot select a different window than the caller wrote.
+// It stays a string like `limit`: route query schemas must output strings.
+// The stored-timestamp schema owns the range, which ends at year 9999 because
+// Postgres rejects the extended years that later instants serialize to.
+function epochMillisecondsQuerySchema(minimum: number) {
+  const range = sessionMetadataTimestampSchema.min(minimum);
+  return z
+    .string()
+    .regex(
+      /^(0|[1-9]\d{0,15})$/,
+      'Must be a Unix timestamp in whole milliseconds'
+    )
+    .refine(
+      (val) => range.safeParse(Number(val)).success,
+      `Must be between ${range.minValue} and ${range.maxValue}`
+    );
+}
+
 export const ListSessionsQuerySchema = PaginationQuerySchema.extend({
   computerId: z.string().optional().describe('Computer ID to query directly'),
-}).strict();
+  sessionIds: CloudSyncSessionIdsQuerySchema.optional().describe(
+    'Comma-separated set of 1–100 session UUIDs, counted before deduplication. Unknown or inaccessible IDs are omitted. Returns only normally listable matches in last-update order, not input order. Use limit=100 for up to 100 matches; repeat the same IDs with each cursor and time window. Older storage that cannot apply this filter returns 503, never an unfiltered list. Not supported with a nonempty computerId or on the workstreams list.'
+  ),
+  excludeSubagents: z
+    .enum(['true', 'false'])
+    .optional()
+    .describe(
+      "`excludeSubagents=true` omits sessions with a public `parent_session_id`. Mission and legacy child sessions without that public parent remain listed. Filtering can produce short or empty pages with `hasMore=true`; continue using `nextCursor`. A fork of a child session inherits that child's parent lineage, so it is omitted when the child is. When supplied, `excludeSubagents` cannot be combined with `sessionIds` or a non-empty `computerId`, even when it is `false`."
+    ),
+  updatedAfter: epochMillisecondsQuerySchema(0)
+    .optional()
+    .describe(
+      'List only sessions whose last update time (Unix ms) is at or after this time'
+    ),
+  // Prem treats a zero upper bound as unset.
+  updatedBefore: epochMillisecondsQuerySchema(1)
+    .optional()
+    .describe(
+      'List only sessions whose last update time (Unix ms) is before this time; at least 1 and later than updatedAfter'
+    ),
+}).strip();
+
+// Prem resolves the cursor among all of the caller's sessions and restarts
+// the list for an id it cannot find, so the backend cannot reject one.
+export const ListWorkstreamsQuerySchema = PaginationQuerySchema.extend({
+  cursor: z
+    .string()
+    .optional()
+    .describe(
+      'The nextCursor of the previous page. Workstreams are ordered by last update, so one updated while you page can move to an earlier page. A cursor that names none of your sessions starts the list again from the most recently updated workstream.'
+    ),
+}).strip();
 
 export const DroidExecutionStatusSchema = z
   .nativeEnum(DroidExecutionStatus)
@@ -100,17 +191,39 @@ export const SessionSchema = z
     status: DroidExecutionStatusSchema,
     messageCount: z.number().int().describe('Number of messages in session'),
 
-    createdAt: z.number().int().describe('Creation timestamp (Unix ms)'),
-    updatedAt: z.number().int().describe('Last update timestamp (Unix ms)'),
+    createdAt: z
+      .number()
+      .int()
+      .describe(
+        "Creation timestamp (Unix ms). Read from a computer with computerId, a single session reports its earliest message's creation time (the request time when it has no messages), and a list reports when the session file was created (its last update time when the computer did not record that)"
+      ),
+    updatedAt: z
+      .number()
+      .int()
+      .describe(
+        "Last update timestamp (Unix ms). Read from a computer with computerId, a single session reports its latest message's update time (the request time when it has no messages)"
+      ),
     completedAt: z
       .number()
       .int()
       .optional()
       .describe('Completion timestamp (Unix ms)'),
 
-    computerId: z.string().optional().describe('Connected computer ID'),
+    computerId: z
+      .string()
+      .optional()
+      .describe(
+        "The computer the session runs on: your computer on the session's host, otherwise the computer the session records. Absent when its host has none of your computers and it records none. Read from a computer with computerId, that computer"
+      ),
 
     sessionSettings: PublicSessionSettingsSchema.optional(),
+
+    tags: z
+      .array(SessionTagSchema)
+      .optional()
+      .describe(
+        'Session tags. A workstream carries a mission-v2 tag whose metadata has kind "orchestrator" and a missionId equal to its own sessionId; spaceId appears once its shared folder is attached'
+      ),
 
     artifacts: CloudSyncSessionArtifactsReadSchema.optional().describe(
       'Integration artifacts (pull requests, issues, pages) the session touched, oldest first'
@@ -130,6 +243,22 @@ export const SessionSchema = z
   })
   .strict();
 
+/**
+ * A session detail body the backend builds. Clients read the published
+ * document, not this schema.
+ */
+export const SessionDetailSchema = wireRole(
+  SessionSchema.extend({
+    pinned: z
+      .boolean()
+      .optional()
+      .describe(
+        'Pin preference reported by this operation. Present on a successful getSession response when includePinned=true, or on a successful updateSession response when its body supplied pinned. Absence means not reported, not unpinned.'
+      ),
+  }),
+  'write'
+);
+
 // Create session request
 export const CreateSessionRequestSchema = z
   .object({
@@ -141,8 +270,62 @@ export const CreateSessionRequestSchema = z
       .optional()
       .describe('Working directory for the session on the computer.'),
     sessionSettings: CreateSessionSettingsSchema.optional(),
+    blockOnStartupLoad: z
+      .boolean()
+      .optional()
+      .describe(
+        'Wait up to 5 more seconds before responding so the session can be read back from the API, and make each turn wait for MCP servers and connectors to load before it starts. The session is created either way: if its record is not stored within that time, or cannot be stored, reading it returns 404 until it is.'
+      ),
   })
   .strict();
+
+// POST /sessions/workstreams. The server sets the mission mode and identity;
+// the target reuses the Droid Execution API's selectors.
+export const CreateWorkstreamRequestSchema = z
+  .object({
+    target: z
+      .discriminatedUnion('kind', [
+        DroidEnvironmentTargetSchema,
+        DroidComputerTargetSchema,
+      ])
+      .describe(
+        'Where the workstream runs: a fresh computer from an environment, or an existing computer you own'
+      ),
+    title: z
+      .string()
+      .trim()
+      .min(1)
+      .max(MISSION_TITLE_MAX_LENGTH)
+      .refine(
+        isPostgresText,
+        'Title cannot contain a NUL character or an unpaired surrogate'
+      )
+      .describe(
+        'Workstream title. It cannot contain a NUL character or an unpaired surrogate'
+      ),
+    brief: z
+      .string()
+      .trim()
+      .min(1)
+      .describe('First message to the workstream orchestrator'),
+    computerResources: ComputerResourcesRequestSchema.optional().describe(
+      "Size of the orchestrator's fresh computer. Only allowed with an environment target."
+    ),
+    // Staged: published documents leave this field out until Top-Level Droid
+    // launches (STAGED_OPENAPI_ENUM_VALUES), and the server answers 403 for it
+    // while the flag is off. Omitted, the start is an orchestrator.
+    sessionKind: z
+      .literal(MissionV2SessionKind.TopLevel)
+      .optional()
+      .describe(
+        "Start a top-level session instead of an orchestrator: one session that oversees all of your work and can't edit code or run a shell"
+      ),
+  })
+  .superRefine((request, context) => {
+    const sizing = EnvironmentTargetSizingConstraintSchema.safeParse(request);
+    if (!sizing.success)
+      for (const issue of sizing.error.issues) context.addIssue(issue);
+  });
 
 // List sessions response
 export const SessionListResponseSchema = z
@@ -152,6 +335,217 @@ export const SessionListResponseSchema = z
   })
   .strict();
 
+// GET /sessions/work and /sessions/work/{sessionId}. Staged behind the
+// top_level_droid flag, so these stay out of the public spec until it ships.
+export const ListOwnedWorkQuerySchema = ListWorkstreamsQuerySchema.extend({
+  cursor: z
+    .string()
+    .optional()
+    .describe(
+      'The nextCursor of the previous page. Sessions are ordered by last update, so one updated while you page can move to an earlier page. A cursor that names none of your sessions starts the list again.'
+    ),
+  startedByTopLevel: z
+    .enum(['true', 'false'])
+    .optional()
+    .describe(
+      '`true` to keep only the sessions and workstreams a top-level session started for you. Filtering happens per page, so a page can hold fewer items than `limit`, or none, while `hasMore` is true. Kept for older clients; use `watching` instead.'
+    ),
+  watching: z
+    .enum(['true', 'false'])
+    .optional()
+    .describe(
+      '`true` to list only the sessions on the watch list of your top-level session `topLevelSessionId`.'
+    ),
+  topLevelSessionId: z
+    .string()
+    .uuid()
+    .optional()
+    .describe(
+      'Your top-level session whose watch list `watching` reads. Required when `watching` is `true`.'
+    ),
+});
+
+/**
+ * What a piece of work waits on, read tolerantly: a kind this client does
+ * not know still reads as waiting on something, and only an unreadable
+ * value reads as absent, never as null (not blocked).
+ */
+const OwnedWorkAttentionSchema = z
+  .object({
+    kind: z
+      .nativeEnum(MissionAgentAttentionKind)
+      .optional()
+      .catch(undefined)
+      .describe(
+        'What the session waits on; absent for a kind this client does not know'
+      ),
+    since: z
+      .number()
+      .optional()
+      .catch(undefined)
+      .describe('When the wait began (Unix ms)'),
+  })
+  .strip();
+
+/** What a piece of the caller's work is: a plain session, a workstream, or one of its agents. */
+export const OwnedWorkKindSchema = z.enum(['session', 'workstream', 'agent']);
+
+export const OwnedWorkItemSchema = z.object({
+  sessionId: z.string().min(1).describe('Session ID'),
+  title: z.string().describe('Session title; empty until the session has one'),
+  status: DroidExecutionStatusSchema.nullable()
+    .catch(null)
+    .describe(
+      'What the session is doing; null for a status this client does not know'
+    ),
+  kind: OwnedWorkKindSchema.catch('session').describe(
+    '`session` for a plain session, `workstream` for a workstream orchestrator, `agent` for an agent a workstream started. More values may be added; a value this client does not know reads as a plain session'
+  ),
+  workstreamId: z
+    .string()
+    .min(1)
+    .nullable()
+    .describe(
+      "The workstream the session belongs to: a workstream's own id, an agent's orchestrator id, null for a plain session"
+    ),
+  attention: OwnedWorkAttentionSchema.nullable()
+    .optional()
+    .catch(undefined)
+    .describe(
+      'What the session is waiting on (a permission prompt or a question), or null when it is not blocked; absent when session storage could not say'
+    ),
+  computerId: z
+    .string()
+    .min(1)
+    .nullable()
+    .describe('The computer the session runs on, or null when none is known'),
+  createdAt: z.number().int().describe('Creation timestamp (Unix ms)'),
+  updatedAt: z.number().int().describe('Last update timestamp (Unix ms)'),
+  artifacts: CloudSyncSessionArtifactsReadSchema.optional().describe(
+    'Integration artifacts (pull requests, issues, pages) the session touched, oldest first'
+  ),
+  drivenDirectly: z
+    .boolean()
+    .nullable()
+    .optional()
+    .describe(
+      'Whether a person, not your top-level session, sent the latest human message, or null when the synced messages could not be read. Only reading one item reports it, and only when the synced messages say or could not be read'
+    ),
+});
+
+export const ListOwnedWorkResponseSchema = z.object({
+  sessions: z.array(OwnedWorkItemSchema),
+  pagination: PaginationMetaSchema,
+  filters: z
+    .object({
+      startedByTopLevel: z
+        .boolean()
+        .optional()
+        .describe('True when only work a top-level session started is listed'),
+      watching: z
+        .boolean()
+        .optional()
+        .describe('True when only watched sessions are listed'),
+    })
+    .optional()
+    .describe(
+      'The filters the server applied to this page. A server that ignores a filter leaves it out, so clients can tell it was not applied'
+    ),
+});
+
+// GET /sessions/workstreams/home
+const LIST_HOME_WORKSTREAMS_MAX_LIMIT = 50;
+
+export const ListHomeWorkstreamsQuerySchema = z
+  .object({
+    limit: z
+      .string()
+      .default('20')
+      .refine((val) => {
+        const num = Number(val);
+        return (
+          !Number.isNaN(num) &&
+          num >= 1 &&
+          num <= LIST_HOME_WORKSTREAMS_MAX_LIMIT
+        );
+      }, `Limit must be a number between 1 and ${LIST_HOME_WORKSTREAMS_MAX_LIMIT}`)
+      .transform((val) => String(Math.floor(Number(val))))
+      .describe(
+        `Maximum number of workstreams to return (1-${LIST_HOME_WORKSTREAMS_MAX_LIMIT})`
+      ),
+    cursor: z
+      .string()
+      .optional()
+      .describe(
+        'The nextCursor of the previous page. Workstreams are ordered by last update, so one updated while you page can move to an earlier page.'
+      ),
+  })
+  .strip();
+
+/** Whose workstream a home row is: the caller's own, or one shared with them. */
+const HomeWorkstreamAccessSchema = z.enum(['owner', 'member']);
+
+export const HomeWorkstreamSchema = z.object({
+  sessionId: z
+    .string()
+    .min(1)
+    .describe("The workstream's id: its orchestrator session ID"),
+  title: z.string().describe('Workstream title; empty until it has one'),
+  status: DroidExecutionStatusSchema.nullable()
+    .catch(null)
+    .describe(
+      'What the orchestrator is doing; null for a status this client does not know'
+    ),
+  access: HomeWorkstreamAccessSchema.catch('member').describe(
+    '`owner` for a workstream you started, `member` for one shared with you. More values may be added; treat a value you do not know as `member`'
+  ),
+  attention: OwnedWorkAttentionSchema.nullable()
+    .optional()
+    .catch(undefined)
+    .describe(
+      'What the orchestrator is waiting on (a permission prompt or a question), or null when it is not blocked; absent when session storage could not say, and for a workstream shared with you'
+    ),
+  needsActionCount: z
+    .number()
+    .int()
+    .nullable()
+    .describe(
+      'Items in your inbox from this workstream that need your action; null when your inbox could not be read (it is not enabled for you, or it is unavailable)'
+    ),
+  preview: z
+    .object({
+      text: z
+        .string()
+        .describe(
+          "One line about the workstream's latest activity: the text your inbox shows for the newest item it has there, collapsed to one line of at most 140 characters"
+        ),
+      at: z.number().int().describe('When that item was last active (Unix ms)'),
+    })
+    .nullable()
+    .describe(
+      'The newest item this workstream has in your inbox; null when it has none or your inbox could not be read'
+    ),
+  createdAt: z.number().int().describe('Creation timestamp (Unix ms)'),
+  updatedAt: z.number().int().describe('Last update timestamp (Unix ms)'),
+});
+
+export const ListHomeWorkstreamsResponseSchema = z.object({
+  workstreams: z.array(HomeWorkstreamSchema),
+  pagination: PaginationMetaSchema,
+});
+
+export const SetSessionWatchRequestSchema = z.object({
+  topLevelSessionId: z
+    .string()
+    .uuid()
+    .describe('Your top-level session that hears about the session'),
+  sessionId: z.string().uuid().describe('One of your own live sessions'),
+  watching: z.boolean().describe('True to add the watch, false to remove it'),
+});
+
+export const SetSessionWatchResponseSchema = z.object({
+  changed: z.boolean().describe('False when the watch list already said so'),
+});
 // Update session request (PATCH)
 export const UpdateSessionRequestSchema = z
   .object({
@@ -162,6 +556,12 @@ export const UpdateSessionRequestSchema = z
     })
       .strip()
       .optional(),
+    pinned: z
+      .boolean()
+      .optional()
+      .describe(
+        "true pins the session for you and false unpins it; omit it to leave the pin unchanged. Only a person can change their own session's pin preference."
+      ),
   })
   .strict();
 
@@ -204,7 +604,7 @@ export const ChildSessionsQuerySchema = z.object({
     .enum(['true', 'false'])
     .optional()
     .describe(
-      'Whether to include archived child sessions, each with archivedAt. The response sets archivedIncluded when it does.'
+      'Whether to include archived child sessions, such as a mission agent whose computer was reclaimed, each with its archivedAt. The response sets archivedIncluded when it does.'
     ),
 });
 
@@ -234,21 +634,22 @@ export const ChildSessionSchema = z.object({
   usage: SessionUsageSummarySchema.nullable()
     .optional()
     .describe(
-      'Token usage and Factory Standard Credits for the session and its Task subagents, or null when it has not reported any; factoryCredits is omitted when the organization hides billable usage. Only returned when includeUsage=true'
+      'Token usage and Factory Standard Credits for the session and its Task subagents, or null when it has not reported any; factoryCredits is omitted when the organization hides billable usage. For enterprise organizations tokenCountsScope is byok_only and the token counts cover only calls the client reported as BYOK; managed-inference calls, and usage reported before clients tagged BYOK calls, count as zero. Only returned when includeUsage=true'
     ),
   archivedAt: z
     .number()
     .int()
+    .nullable()
     .optional()
     .describe(
-      'When the session was archived (Unix ms); only returned for an archived session listed with includeArchived=true'
+      'When the session was archived (Unix ms), or null when it is archived but its stored marker has no readable time; absent for a live session. Only returned when includeArchived=true'
     ),
   computerId: z
     .string()
     .min(1)
     .nullable()
     .describe(
-      "The computer the session records; null when it runs on the parent's own machine"
+      'The computer id the session records, or null when it records none, as for an agent an orchestrator starts on its own machine. Act on an agent by its session id: session operations find the machine it runs on, and GET /api/v0/sessions/{sessionId} reports it'
     ),
   computer: ComputerSchema.pick({
     id: true,
@@ -262,7 +663,7 @@ export const ChildSessionSchema = z.object({
     })
     .nullable()
     .describe(
-      "The recorded computer when the caller owns it, or null when there is none, it is gone, or it is someone else's; compare with computerId to tell these apart"
+      "The computer that computerId names, when the caller owns it; null when computerId is null, that computer is gone, or it is someone else's. Compare with computerId to tell these apart"
     ),
 });
 
@@ -274,4 +675,8 @@ export const ListChildSessionsResponseSchema = z.object({
     .describe(
       'Present when the list includes archived child sessions, as includeArchived=true asks for'
     ),
+});
+
+export const SessionElicitationParamsSchema = SessionIdSchema.extend({
+  requestId: z.string().min(1).describe('Pending elicitation ID'),
 });

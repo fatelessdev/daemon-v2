@@ -1,3 +1,4 @@
+import { stripHiddenUserTextTags } from '@factory/daemon-sdk';
 import { logException } from '@factory/logging';
 
 import { customCommandsLoader } from '@/commands/custom/CustomCommandsLoader';
@@ -13,11 +14,13 @@ import type {
 } from '@/commands/types';
 import {
   bindAgentRuntimeScope,
+  captureAgentLiveness,
   getAgentRuntimeScope,
   getAgentScopedService,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
+import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 
 interface DeferredPromptCommandDiscovery {
   skillsCount?: number;
@@ -174,9 +177,9 @@ async function registerDeferredPromptCommands(): Promise<DeferredPromptCommandDi
 }
 
 function trackDeferredPromptCommandGeneration(
+  state: DeferredPromptCommandState,
   generation: Promise<DeferredPromptCommandDiscovery>
 ): Promise<DeferredPromptCommandDiscovery> {
-  const state = getDeferredPromptCommandState();
   const trackedGeneration = generation.catch((error) => {
     if (state.readyPromise === trackedGeneration) {
       state.readyPromise = null;
@@ -201,12 +204,12 @@ function startRefreshGeneration(
   }
   const previousGeneration = state.readyPromise ?? Promise.resolve();
   const generation = trackDeferredPromptCommandGeneration(
+    state,
     previousGeneration
       .catch(() => ({}))
       .then(async () => {
-        if (state.queuedRefresh === generation) {
-          state.queuedRefresh = null;
-        }
+        // The slot holds this generation: no other starts while it is set.
+        state.queuedRefresh = null;
         return await registerDeferredPromptCommands();
       })
   );
@@ -229,12 +232,16 @@ interface DeferredPromptSettingsSubscription {
  */
 function subscribeToSettingsChanges(): DeferredPromptSettingsSubscription {
   const state = getDeferredPromptCommandState();
+  const isAgentLive = captureAgentLiveness();
   const subscription: DeferredPromptSettingsSubscription = {
     invalidationListeners: new Set(),
   };
   getAgentSettingsManager().on(
     'settings-changed',
     bindAgentRuntimeScope(() => {
+      // A disposing scope retires the command state before its settings
+      // manager, which can still report a change in between.
+      if (!isAgentLive()) return;
       void startRefreshGeneration(state).catch((error: unknown) => {
         logException(
           error,
@@ -268,6 +275,18 @@ function getSettingsSubscription(): DeferredPromptSettingsSubscription {
   return processSettingsSubscription;
 }
 
+/**
+ * Forgets the process-level generations and settings subscription. Listeners
+ * the old subscription registered stay on their settings manager.
+ */
+export function resetDeferredPromptCommandsForTesting(): void {
+  Object.assign(
+    processDeferredPromptCommandState,
+    createDeferredPromptCommandState()
+  );
+  processSettingsSubscription = null;
+}
+
 /** Runs `listener` after a settings change has started a new command generation. */
 export function onDeferredPromptCommandsInvalidated(
   listener: () => void
@@ -279,6 +298,7 @@ export function ensureDeferredPromptCommandsReady(): Promise<DeferredPromptComma
   getSettingsSubscription();
   const state = getDeferredPromptCommandState();
   state.readyPromise ??= trackDeferredPromptCommandGeneration(
+    state,
     registerDeferredPromptCommands()
   );
   state.executablePromise ??= state.readyPromise;
@@ -297,6 +317,37 @@ export function refreshDeferredPromptCommands(): Promise<DeferredPromptCommandDi
   const generation = startRefreshGeneration(state);
   state.executablePromise = generation;
   return generation;
+}
+
+/** The generation prompt resolution reads, not a newer background refresh. */
+function joinExecutableGeneration(): Promise<DeferredPromptCommandDiscovery> {
+  getSettingsSubscription();
+  // A background settings refresh replaces each source atomically, so the
+  // current registry stays executable and submission never waits on discovery.
+  return (
+    getDeferredPromptCommandState().executablePromise ??
+    ensureDeferredPromptCommandsReady()
+  );
+}
+
+/**
+ * Whether the command a prompt opens with is registered now. Only the leading
+ * name is checked, so long trailing text cannot hide a registered skill.
+ */
+export function isLeadingPromptCommandInRegistry(text: string): boolean {
+  const name = /^\/(\S+)/.exec(text.trim())?.[1];
+  return name !== undefined && commandRegistry.getCommand(name) !== undefined;
+}
+
+/**
+ * Whether the command a prompt opens with is registered in the generation
+ * resolution reads.
+ */
+export async function isLeadingPromptCommandRegistered(
+  text: string
+): Promise<boolean> {
+  await joinExecutableGeneration();
+  return isLeadingPromptCommandInRegistry(text);
 }
 
 async function resolveEmbeddedSkillPrompts(
@@ -343,11 +394,7 @@ export async function resolveDeferredPromptFromRawText(
     return { status: 'unresolved' };
   }
 
-  getSettingsSubscription();
-  // A background settings refresh replaces each source atomically, so the
-  // current registry stays executable and submission never waits on discovery.
-  await (getDeferredPromptCommandState().executablePromise ??
-    ensureDeferredPromptCommandsReady());
+  await joinExecutableGeneration();
   // Skill tokens resolve in place wherever they appear, including a leading
   // skill; any other leading command owns the whole prompt.
   const skillResolution = await resolveEmbeddedSkillPrompts(rawText, context);
@@ -375,8 +422,14 @@ export async function resolveDeferredPromptFromRawText(
     };
   }
 
+  // The resolved text replaces the stored prompt, and chat hides its hidden
+  // blocks, so an expansion made only of them keeps the typed prompt ahead of
+  // it, as skills do, or the prompt vanishes from the transcript.
+  const messageText = stripHiddenUserTextTags(result.messageText).trim()
+    ? result.messageText
+    : `${escapeUserMessageSystemTags(rawText)}\n\n${result.messageText}`;
   return {
     status: 'resolved',
-    result: { ...result, messageText: result.messageText },
+    result: { ...result, messageText },
   };
 }

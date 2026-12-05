@@ -2,7 +2,7 @@ import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
 
 import { SKILL_TRIGGER_MAX_CHARS } from '@/skills/constants';
 import type { SkillListingOptions } from '@/skills/types';
-import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
+import { toSafeReminderLine } from '@/utils/escapeUserMessageSystemTags';
 
 import type { Skill } from '@factory/common/settings';
 
@@ -10,13 +10,12 @@ const SKILL_LISTING_BUDGET_FRACTION = 0.015;
 const SKILL_LISTING_CHARS_PER_TOKEN = 4;
 const SKILL_LISTING_FALLBACK_BUDGET_CHARS = 8000;
 
-function collapseToSafeLine(text: string): string {
-  return escapeUserMessageSystemTags(text).replace(/\s+/g, ' ').trim();
+export function formatSkillName(skill: Skill): string {
+  return toSafeReminderLine(skill.metadata.name);
 }
 
-export function formatSkillName(skill: Skill): string {
-  return collapseToSafeLine(skill.metadata.name);
-}
+/** Ends every cut description any version of this renderer has shown. */
+const TRIGGER_CUT_MARKER = '\u2026';
 
 /**
  * The description as one safe line in author order, capped at
@@ -26,12 +25,49 @@ export function formatSkillName(skill: Skill): string {
  * follows a short summary stays in as long as it fits.
  */
 function formatSkillTrigger(skill: Skill): string | undefined {
-  const description = collapseToSafeLine(skill.metadata.description ?? '');
+  const description = toSafeReminderLine(skill.metadata.description ?? '');
   if (!description) return undefined;
   const chars = Array.from(description);
   return chars.length <= SKILL_TRIGGER_MAX_CHARS
     ? description
-    : `${chars.slice(0, SKILL_TRIGGER_MAX_CHARS - 1).join('')}\u2026`;
+    : `${chars.slice(0, SKILL_TRIGGER_MAX_CHARS - 1).join('')}${TRIGGER_CUT_MARKER}`;
+}
+
+/**
+ * Lengths, marker included, of every cut a version of this renderer produced:
+ * the original 1024 cap counted UTF-16 code units; later caps (100, 200, and
+ * the current one, kept here so a cap change cannot orphan its cuts) count
+ * code points.
+ */
+const CUT_TRIGGER_CODE_UNITS = 1024;
+const CUT_TRIGGER_CODE_POINTS = new Set([100, 200, SKILL_TRIGGER_MAX_CHARS]);
+
+function isCutTrigger(trigger: string): boolean {
+  return (
+    trigger.endsWith(TRIGGER_CUT_MARKER) &&
+    (trigger.length === CUT_TRIGGER_CODE_UNITS ||
+      CUT_TRIGGER_CODE_POINTS.has(Array.from(trigger).length))
+  );
+}
+
+/**
+ * Whether a trigger shown by any version of this renderer still says what the
+ * skill's description says: the whole normalized description, or a cut whose
+ * kept prefix the description still starts with, so a cap that changed
+ * between versions never reads as an edit.
+ * An edit past a cut is not detected; the shown prefix is still accurate.
+ * A complete description ending in the marker at a cut length reads as a cut.
+ */
+export function isShownTriggerCurrent(
+  skill: Skill,
+  shownTrigger: string
+): boolean {
+  const description = toSafeReminderLine(skill.metadata.description ?? '');
+  return (
+    shownTrigger === description ||
+    (isCutTrigger(shownTrigger) &&
+      description.startsWith(shownTrigger.slice(0, -TRIGGER_CUT_MARKER.length)))
+  );
 }
 
 /**

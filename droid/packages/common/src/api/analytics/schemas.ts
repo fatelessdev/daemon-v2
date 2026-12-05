@@ -1,18 +1,25 @@
 import { z } from 'zod';
 
 import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
-import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  filterInvalidArrayEntries,
+  wireRole,
+} from '@factory/droid-sdk-core/protocol/shared';
 
+import { OnboardingWorkRole } from '../../organization/onboarding/enums';
+import { PrincipalKindSchema } from '../service-accounts/schemas';
 import {
   ADVANCED_ANALYTICS_USAGE_SOURCE,
   ANALYTICS_USAGE_SOURCES,
   BUG_ATTRIBUTION_METHODS,
   PROJECTS_EXPORT_DEFAULT_LIMIT,
   PRS_EXPORT_DEFAULT_LIMIT,
-  SESSION_ATTRIBUTION_EXPORT_DEFAULT_LIMIT,
+  PRS_EXPORT_DEFAULT_STATE,
+  SESSIONS_EXPORT_DEFAULT_LIMIT,
   TICKETS_EXPORT_DEFAULT_LIMIT,
   TOOL_USAGE_BREAKDOWN_LIMIT,
   TOOL_USAGE_PER_USER_LIMIT,
+  TOOL_USAGE_USER_ITEMS_MAX_LIMIT,
   UNKNOWN_WORK_ROLE,
 } from './constants';
 import {
@@ -20,8 +27,6 @@ import {
   ToolUsageCategory,
   UsageSource,
 } from './enums';
-import { OnboardingWorkRole } from '../../organization/onboarding/enums';
-import { PrincipalKindSchema } from '../service-accounts/schemas';
 
 // Date format: YYYY-MM-DD
 const DateStringSchema = z
@@ -52,11 +57,18 @@ export const AnalyticsQuerySchema = z
   })
   .strict();
 
+/** Preserve the v1 validators and inferred types; v2 composes them below. */
 export const BugAttributionSourceKindSchema = z.nativeEnum(
   BugAttributionSourceKind
 );
 
 export const BugAttributionMethodSchema = z.enum(BUG_ATTRIBUTION_METHODS);
+
+/** The engine's methods: v1's and the model-pick rung, which v1 does not list. */
+export const BugAttributionEngineMethodSchema = z.enum([
+  ...BUG_ATTRIBUTION_METHODS,
+  'llm_pick',
+]);
 
 export const BugAttributionSummarySchema = z
   .object({
@@ -100,7 +112,7 @@ export const BugAttributionSourceSchema = z
   })
   .strict();
 
-export const BugAttributionRowBaseSchema = z
+const BugAttributionRowBaseSchema = z
   .object({
     attribution_id: z.string(),
     bug_id: z.string(),
@@ -148,6 +160,93 @@ export const BugAttributionResponseSchema = z
       .strict(),
   })
   .strict();
+
+/**
+ * `attribution_rate_pct` divides by every harvested bug. The attributable
+ * fields drop bugs with an exclusion reason (no linked fix, a Sentry
+ * redetection, a non-defect fix, or a cause that never reached production)
+ * from both sides; bugs published before those checks existed have no reason
+ * and count as attributable. Optional because older servers omit them.
+ */
+export const BugAttributionV2SummarySchema =
+  BugAttributionSummarySchema.strip().extend({
+    attributable_bugs: z.number().optional(),
+    /** Attributable bugs with an attribution at any confidence. */
+    attributed_attributable_bugs: z.number().optional(),
+    attributable_attribution_rate_pct: z.number().nullable().optional(),
+    /** Attributable bugs with an attribution at or above the high-confidence threshold. */
+    confident_attributed_bugs: z.number().optional(),
+    confident_attribution_rate_pct: z.number().nullable().optional(),
+    /** Bugs published before exclusion checks existed; counted as attributable. */
+    unclassified_bugs: z.number().optional(),
+    /**
+     * `bug_inducing_prs` and `revert_free_rate_pct` with each implicated PR
+     * weighted by its largest share of a bug it induced with other PRs, so the
+     * count can be fractional. Optional because older servers omit them.
+     */
+    share_weighted_bug_inducing_prs: z.number().optional(),
+    share_weighted_revert_free_rate_pct: z.number().nullable().optional(),
+  });
+
+export const BugAttributionV2MethodBreakdownSchema =
+  BugAttributionMethodBreakdownSchema.strip().extend({
+    /** Readers retain methods added by newer producers. */
+    method: z.string(),
+  });
+
+export const BugAttributionExclusionSchema = z.object({
+  /** A BugAttributionExclusionReason today; readers must tolerate new reasons. */
+  reason: z.string(),
+  /** A BugAttributionExclusionSource today; older servers omit it. */
+  source: z.string().optional(),
+  bugs: z.number(),
+});
+
+export const BugAttributionV2SourceSchema =
+  BugAttributionSourceSchema.strip().extend({
+    /** Readers retain kinds added by newer producers. */
+    source: z.string(),
+    /** HTTPS policy belongs to the server writer and link-rendering boundary. */
+    url: z.string().url(),
+  });
+
+export const BugAttributionV2RowSchema = BugAttributionRowBaseSchema.strip()
+  .extend({
+    method: z.string(),
+    /**
+     * This row's part of the bug's blame: a bug with several inducing PRs has
+     * one row per PR, and their shares sum to 1. A sole inducer is 1; older
+     * servers omit it.
+     */
+    inducer_share: z.number().optional(),
+    bug_sources: z.array(BugAttributionV2SourceSchema).nullish(),
+    confidence_reason: z.string().nullable().optional(),
+  })
+  .transform((row) => ({
+    ...row,
+    confidence_reason: row.confidence_reason ?? null,
+    bug_sources: row.bug_sources ?? [],
+    bug_source_count: row.bug_source_count ?? row.bug_sources?.length ?? 0,
+  }));
+
+export const BugAttributionV2DataSchema =
+  BugAttributionDataSchema.strip().extend({
+    summary: BugAttributionV2SummarySchema.nullable(),
+    methods: z.array(BugAttributionV2MethodBreakdownSchema),
+    confidence_bands: z.array(BugAttributionConfidenceBandSchema.strip()),
+    /** Bugs left out of the attributable rates, by reason; older servers omit it. */
+    exclusions: z.array(BugAttributionExclusionSchema).optional(),
+    attributions: z.array(BugAttributionV2RowSchema),
+  });
+
+export const BugAttributionV2ResponseSchema =
+  BugAttributionResponseSchema.strip().extend({
+    data: BugAttributionV2DataSchema,
+    meta: BugAttributionResponseSchema.shape.meta.strip().extend({
+      start_date: z.string().optional(),
+      end_date: z.string().optional(),
+    }),
+  });
 
 // Endpoint-specific groupBy options
 // Tokens: 'model' (by_model JSON column), 'reasoning_effort' (by_reasoning_effort)
@@ -231,6 +330,16 @@ export const ToolUsageUsersQuerySchema = ToolUsageQuerySchema.extend({
   offset: z.coerce.number().int().nonnegative().safe().default(0),
 }).strict();
 
+export const ToolUsageUserItemsQuerySchema = ToolUsageUsersQuerySchema.extend({
+  limit: z.coerce
+    .number()
+    .int()
+    .min(1)
+    .max(TOOL_USAGE_USER_ITEMS_MAX_LIMIT)
+    .default(20),
+  userId: z.string().trim().min(1).max(200),
+}).strip();
+
 export const ToolUsageInactiveQuerySchema = ToolUsageQuerySchema.extend({
   limit: z.coerce.number().int().min(1).max(100).default(20),
   offset: z.coerce.number().int().nonnegative().safe().default(0),
@@ -257,6 +366,13 @@ export const AnalyticsMetaSchema = z.object({
   org_id: z.string(),
   start_date: z.string(),
   end_date: z.string(),
+  other_user_usage_restricted: z.boolean().optional(),
+});
+
+/** Internal product count, matching the users endpoint's range-distinct count. */
+export const AnalyticsUsersCountResponseSchema = z.object({
+  data: z.object({ total_users: z.number() }),
+  meta: AnalyticsMetaSchema,
 });
 
 /** Freshness metadata for the session-attribution spend and intents endpoints. */
@@ -277,32 +393,42 @@ export const AnalyticsPaginationMetaSchema = AnalyticsMetaSchema.extend({
 });
 
 // Row schemas matching BigQuery tables (ungrouped - full daily aggregates)
+// Raw token fields are omitted from entries without BYOK usage for orgs whose
+// analytics hide Factory-managed token counts.
 export const TokensDailySchema = z.object({
   date: z.string(),
   billable_tokens: z.number(),
-  input_tokens: z.number(),
-  output_tokens: z.number(),
-  cache_read_tokens: z.number().nullable(),
-  cache_write_tokens: z.number().nullable(),
+  input_tokens: z.number().optional(),
+  output_tokens: z.number().optional(),
+  cache_read_tokens: z.number().nullable().optional(),
+  cache_write_tokens: z.number().nullable().optional(),
   by_model: z.array(z.any()).nullable(),
   by_user: z.array(z.any()).nullable(),
 });
 
 export const TokensDailyHiddenSchema = z.object({
   date: z.string(),
-  input_tokens: z.number(),
-  output_tokens: z.number(),
-  cache_read_tokens: z.number().nullable(),
-  cache_write_tokens: z.number().nullable(),
+  input_tokens: z.number().optional(),
+  output_tokens: z.number().optional(),
+  cache_read_tokens: z.number().nullable().optional(),
+  cache_write_tokens: z.number().nullable().optional(),
 });
+
+/** Original daily totals, including Compute FSC, without the people breakdown. */
+export const AggregateTokensDailySchema = wireRole(
+  TokensDailySchema.omit({
+    by_user: true,
+  }),
+  'read'
+);
 
 // Grouped response schemas
 export const TokensGroupedSchema = z.object({
   date: z.string(),
   group_key: z.string(),
   billable_tokens: z.number(),
-  input_tokens: z.number(),
-  output_tokens: z.number(),
+  input_tokens: z.number().optional(),
+  output_tokens: z.number().optional(),
 });
 
 export const ToolsDailySchema = z.object({
@@ -459,6 +585,16 @@ const ToolUsageItemSchema = z.object({
   invocations: z.number().nonnegative(),
 });
 
+/** Full selected-user totals, independent of the requested item page. */
+export const ToolUsageUserItemsDataSchema = wireRole(
+  z.object({
+    items: z.array(ToolUsageItemSchema),
+    total_items: z.number().int().nonnegative(),
+    total_invocations: z.number().nonnegative(),
+  }),
+  'read'
+);
+
 const ToolUsageDailySchema = z.object({
   date: DateStringSchema,
   invocations: z.number().nonnegative(),
@@ -511,6 +647,39 @@ export const ToolUsageUserSchema = UsersSummarySchema.pick({
   items: z.array(ToolUsageItemSchema).max(TOOL_USAGE_PER_USER_LIMIT),
 });
 
+const AggregateToolUsageDailySchema = ToolUsageDailySchema.extend({
+  date: z.string(),
+});
+
+const AggregateToolUsageSeriesSchema = ToolUsageSeriesSchema.extend({
+  daily: z.array(AggregateToolUsageDailySchema),
+});
+
+export const AggregateToolUsageOverviewDataSchema = wireRole(
+  ToolUsageOverviewDataSchema.pick({
+    total_invocations: true,
+    total_users: true,
+    total_items: true,
+    daily: true,
+    daily_by_item: true,
+    daily_by_account_type: true,
+    items: true,
+    inactive_items: true,
+  }).extend({
+    daily: z.array(AggregateToolUsageDailySchema),
+    daily_by_item: z.array(AggregateToolUsageSeriesSchema),
+    daily_by_account_type: filterInvalidArrayEntries(
+      AggregateToolUsageSeriesSchema.extend({
+        id: UsersSummarySchema.shape.principal_kind,
+      })
+    ),
+    inactive_items: z.array(
+      InactiveToolUsageItemSchema.extend({ last_observed: z.string() })
+    ),
+  }),
+  'read'
+);
+
 // One row per distinct Factory user active in the range (collapsed from the
 // per-day users mart). Backs the Agent Effectiveness member filter, which only
 // needs the roster identity, so this carries no per-day metrics.
@@ -536,22 +705,13 @@ export const MemberActivityBucketSchema = z.object({
   sessions: z.number().int().nonnegative(),
 });
 
-// One row per (organization_id, author_identity_id, UTC date); organization_id
-// is stripped from responses (redundant with meta).
+// One row per (organization_id, author user_id, is_bot, UTC merge day),
+// aggregated at query time from the per-PR `api_pull_requests` mart;
+// organization_id is stripped from responses (redundant with meta).
 export const MergedPrsDailySchema = z.object({
   date: z.string(),
-  /** Provider-scoped identity id of the PR author (e.g. `github:octocat`); the row grain key. */
-  author_identity_id: z.string(),
-  /**
-   * SCM provider login of the PR author (e.g. GitHub username). 1:1 with
-   * `author_identity_id` per org today, but logins can collide across
-   * providers, so the identity id is authoritative.
-   */
-  author_login: z.string(),
-  /** Factory user id linked to the author identity; null until resolved. */
+  /** Factory user id linked to the PR author; null until the identity is resolved. */
   user_id: z.string().nullable(),
-  /** Email associated with the author identity; null until resolved. */
-  author_email: z.string().nullable(),
   /** User-declared onboarding work role of the linked user; null when unlinked/unlabeled. */
   work_role: WorkRoleSchema.nullable(),
   is_bot: z.boolean(),
@@ -574,14 +734,13 @@ export const MergedPrsDailySchema = z.object({
    * How many of the day's merged PRs actually carried line stats. Equal to
    * `merged_pr_count` under full coverage, `0` when the sums are null, and
    * anything between when coverage is partial (the case a bare sum hides).
-   * Null only when served by a mart predating the column.
+   * Kept nullable for readers that still tolerate the pre-aggregated mart.
    */
   prs_with_line_stats: z.number().nullable(),
   /**
-   * Merged PRs on that day whose delivery is attributed to an AI session (a
-   * subset of `merged_pr_count`). Optional-and-nullable because the field can
-   * be absent when the mart has not been rebuilt for AUT-1460 yet, and the
-   * backend nulls it when it falls back to the pre-attributed projection.
+   * Merged PRs on that day with at least one linked root session (a subset of
+   * `merged_pr_count`). Kept optional-and-nullable for readers that still
+   * tolerate the pre-aggregated mart, which could serve it absent.
    */
   attributed_merged_pr_count: z.number().nullable().optional(),
 });
@@ -725,56 +884,6 @@ export const LinearProjectsDailySchema = z.object({
   attributed_completed_project_count: z.number().nullable().optional(),
 });
 
-// One row per completed epic or project, not per day: cycle time is a property
-// of the delivered unit of work, so there is nothing to aggregate daily. Only
-// the fields the cycle-time metric needs are projected — the mart also carries
-// names, URLs and owners, which no caller needs and which would put issue-tracker
-// content on the wire for no benefit.
-export const ProjectCompletionSchema = z.object({
-  /**
-   * Issue-tracker the unit of work came from. `'linear'` (projects) today;
-   * `'jira'` (epics) once the Jira half of the mart lands (AUT-1456). Callers
-   * should treat this as an open string set rather than switch on it, so new
-   * providers appear in the metric without a client change.
-   */
-  provider: z.string(),
-  /** UTC day the epic or project was completed; the range filter key. */
-  completed_day: z.string(),
-  /**
-   * Days from `started_at` to `completed_at`. Null when the tracker never
-   * recorded a start (a project moved straight to done), which is why the mean
-   * is taken over non-null values rather than over every completed row.
-   */
-  duration_days_started_to_completed: z.number().nullable(),
-  /**
-   * Days from `created_at` to `completed_at`. Always present for a completed
-   * row, so it is the denominator-stable alternative to the started-to-completed
-   * duration.
-   */
-  duration_days_created_to_completed: z.number().nullable(),
-  /**
-   * True when the completed unit of work is attributed to an AI session; the
-   * boolean per-project flag that drives the attributed slice of the cycle-time
-   * chart. Optional-and-nullable because the field can be absent when the mart
-   * has not been rebuilt for AUT-1460 yet, and the backend nulls it when it
-   * falls back to the pre-attributed projection.
-   */
-  is_attributed: z.boolean().nullable().optional(),
-});
-
-// One row per delivered Linear issue or non-epic Jira ticket. The serving mart
-// resolves configured status boundaries before this reaches the API, so the
-// client receives only the duration and assignee-scoped attribution fields it
-// needs, never issue titles, URLs, or workflow labels.
-export const WorkItemCompletionSchema = z.object({
-  provider: z.string(),
-  /** UTC day of the selected end-status transition; the range filter key. */
-  end_day: z.string(),
-  /** Days between the selected start and end status transitions. */
-  duration_days: z.number(),
-  is_attributed: z.boolean().nullable().optional(),
-});
-
 export const SessionAttributionIntentSchema = z.enum([
   'coding',
   'review',
@@ -805,7 +914,7 @@ export const SessionAttributionPrimaryIntentSchema = z.enum([
   'unknown',
 ]);
 
-export const SessionAttributionReadinessLevelSchema = z
+const SessionAttributionReadinessLevelSchema = z
   .number()
   .int()
   .min(0)
@@ -851,20 +960,6 @@ export const SessionAttributionIntentBreakdownItemSchema = z.object({
 });
 
 /**
- * One primary/sub intent slice of a project's FSC spend: the managed-service
- * credits spent inside checkpoint sections tagged with this intent pair,
- * summed across the project's attributed sessions. FSC-weighted (unlike the
- * per-session `signal_count` breakdown) so long segments count for their
- * cost, not one checkpoint. Sections can overlap, so slices are proportions,
- * not an exact partition of the projects' FSC totals.
- */
-export const SessionAttributionProjectIntentBreakdownItemSchema = z.object({
-  primary_intent: SessionAttributionPrimaryIntentSchema,
-  sub_intent: z.string(),
-  fsc: z.number().nonnegative(),
-});
-
-/**
  * Session owner identity surfaced on the Manager-gated admin endpoint so the
  * sessions list can attribute rows to a person (name + avatar). Service
  * accounts resolve to their configured name with no avatar.
@@ -882,7 +977,7 @@ export const SessionAttributionOwnerSchema = z.object({
  * `automation` is a synthetic group header standing in for an automation, so
  * its run sessions nest beneath it.
  */
-export const SessionAttributionRowTypeSchema = z.enum([
+const SessionAttributionRowTypeSchema = z.enum([
   'session',
   'mission',
   'automation',
@@ -916,7 +1011,8 @@ export const SessionAttributionWorkItemStatusStateSchema = z.enum([
 ]);
 
 export const SessionAttributionWorkItemStatusSchema = z.object({
-  state: SessionAttributionWorkItemStatusStateSchema,
+  // A state added later renders as unknown rather than failing the whole row.
+  state: SessionAttributionWorkItemStatusStateSchema.catch('unknown'),
   /** Provider-native status name, e.g. "In Review", "Merged", or "Paused". */
   label: z.string().min(1),
   /**
@@ -1033,7 +1129,7 @@ const sessionAttributionRowBase = {
  * sub-agent subtree under its top-level root, so children are always one level
  * deep.
  */
-export const SessionAttributionChildSessionSchema = z.object(
+const SessionAttributionChildSessionSchema = z.object(
   sessionAttributionRowBase
 );
 
@@ -1046,75 +1142,11 @@ export const SessionAttributionSessionSchema = z.object({
   sub_sessions: z.array(SessionAttributionChildSessionSchema).optional(),
 });
 
-/**
- * Session-list sort column. `user` orders by resolved owner display name, which
- * is not a mart column (names come from Firestore post-query), so the backend
- * pages `user` by completed_at and the client re-orders the loaded rows by
- * name; `date` and `fsc` are mart columns and are ordered server-side.
- */
-const SessionAttributionSortKeySchema = z.enum(['date', 'user', 'fsc']);
-const SessionAttributionSortDirectionSchema = z.enum(['asc', 'desc']);
-
 /** Provider whose grouping container is a Linear project or Jira epic. */
 export const SessionAttributionProjectProviderSchema = z.enum([
   'linear',
   'jira',
 ]);
-
-export const SessionAttributionQuerySchema = AnalyticsQuerySchema.extend({
-  /** Include standalone PR-linked sessions in the bounded inventory scan. */
-  include_pull_requests: z.enum(['true', 'false']).optional(),
-  provider: SessionAttributionProjectProviderSchema.optional(),
-  cursor: z.string().optional(),
-  // Page size (1-100); the UI pages with a cursor. Validated in
-  // parseSessionAttributionParams.
-  limit: z.string().optional().default('25'),
-  primary_intent: SessionAttributionPrimaryIntentSchema.optional(),
-  readiness_level: z.string().optional(),
-  /**
-   * Case-insensitive substring search applied server-side across a session's
-   * safe fields (session id, coarse/primary intent, PR/issue URLs, and titles
-   * visible to the current scope). Personal scope searches caller-owned titles;
-   * Manager-gated admin scope searches organization-wide titles. Bound as a
-   * parameterized `LIKE` value so it can never alter the query structure.
-   */
-  search: z.string().trim().max(200).optional(),
-  /**
-   * Comma-separated Factory user ids the frontend resolved from the same search
-   * term against the loaded member directory. OR'd with the text predicate so
-   * typing a person's name finds their sessions even though owner display names
-   * are not a mart column. Ignored on the personal endpoint.
-   */
-  search_owner_ids: z.string().optional(),
-  /** Sort column for the sessions list; defaults to `date`. */
-  sort_key: SessionAttributionSortKeySchema.optional().default('date'),
-  /** Sort direction for the sessions list; defaults to `desc`. */
-  sort_dir: SessionAttributionSortDirectionSchema.optional().default('desc'),
-  /**
-   * Restrict admin-scope results to a single session owner (Factory user id).
-   * Ignored on the personal endpoint, which is already scoped to the caller.
-   */
-  user_id: z.string().optional(),
-  /**
-   * Comma-separated Factory user ids. Admin-scope results are restricted to
-   * sessions owned by these users. Ignored on the personal endpoint, which is
-   * already scoped to the caller.
-   */
-  user_ids: z.string().optional(),
-  /**
-   * Comma-separated onboarding work roles. Admin-scope results are restricted
-   * to sessions whose owner carries one of these roles; when combined with
-   * `user_ids`, both filters apply (AND). Ignored on the personal endpoint.
-   */
-  work_roles: z.string().optional(),
-  /**
-   * Projects endpoint only. `inventory` omits the legacy per-project session
-   * groups from the response (`projects` is returned empty) for callers that
-   * read only `inventory` and `intent_buckets`; the groups are the bulk of the
-   * payload. Ignored by the sessions endpoints.
-   */
-  view: z.enum(['inventory']).optional(),
-}).strip();
 
 /**
  * Aggregate-only filters accepted by the intent treemap endpoint. The selected
@@ -1135,41 +1167,6 @@ export const SessionAttributionIntentsResponseSchema = z.object({
   meta: SessionAttributionAggregateMetaSchema.extend({
     scope: z.literal('admin'),
   }),
-});
-
-/**
- * One project (Linear project or Jira epic) grouping the sessions attributed
- * to its issues via their `safe_urls`. `project_id` is the provider-native
- * grouping id (Linear project id / Jira epic key). A session referencing
- * issues in multiple projects appears under each, so per-project totals are
- * honest per-project attributions rather than a partition of org spend.
- * Sessions with no resolvable project are omitted entirely.
- */
-export const SessionAttributionProjectSchema = z.object({
-  provider: SessionAttributionProjectProviderSchema,
-  project_id: z.string(),
-  project_name: z.string(),
-  /** Canonical project/epic URL when the provider exposes one. */
-  url: z.string().url().optional(),
-  /** The project's lead (Linear projects with a synced lead only). */
-  lead: SessionAttributionOwnerSchema.optional(),
-  /** Latest synced lifecycle status of the Linear project or Jira epic. */
-  status: SessionAttributionWorkItemStatusSchema.optional(),
-  /**
-   * FSC attributed to each (primary, sub) intent across the project's
-   * sessions, from the Local Signals spend mart (per-checkpoint section
-   * spend), so the drill-down charts where the project's credits went rather
-   * than what fraction of checkpoints saw an intent.
-   */
-  intent_breakdown: z
-    .array(SessionAttributionProjectIntentBreakdownItemSchema)
-    .optional(),
-  session_count: z.number().int().nonnegative(),
-  productive_fsc: z.number().nonnegative(),
-  factory_standard_credits: z.number().nonnegative(),
-  /** ISO timestamp of the most recently completed session in the project. */
-  latest_completed_at: z.string(),
-  sessions: z.array(SessionAttributionSessionSchema),
 });
 
 /**
@@ -1244,6 +1241,11 @@ export const SessionAttributionInventoryTicketSchema =
 export const SessionAttributionInventorySessionSchema = z.object({
   session_id: z.string(),
   session_title: z.string(),
+  /**
+   * Sessions folded into the row, the root included, when the row comes from
+   * the root-session export. Absent from the per-session inventory.
+   */
+  session_count: z.number().int().positive().optional(),
   /** Present when this session was launched by an automation. */
   automation_id: z.string().optional(),
   /** Viewer-safe automation name when available. */
@@ -1273,6 +1275,8 @@ export const SessionAttributionInventorySessionSchema = z.object({
 });
 
 export const SessionAttributionInventoryUserSchema = z.object({
+  /** Stable Factory user id, when the source carries one; drilldowns scope by it. */
+  user_id: z.string().optional(),
   owner: SessionAttributionOwnerSchema.optional(),
   session_count: z.number().int().nonnegative(),
   ticket_count: z.number().int().nonnegative(),
@@ -1289,14 +1293,6 @@ export const SessionAttributionInventorySchema = z.object({
 });
 
 // Usage chart schemas (Orb subscription usage for bar charts)
-export const UsageChartQuerySchema = z.object({
-  startDate: z.string(),
-  endDate: z.string().optional(),
-  groupBy: z.enum(['userEmail', 'modelId']).optional(),
-  userEmail: z.string().optional(),
-  modelId: z.string().optional(),
-});
-
 export const UsageChartDataPointSchema = z.object({
   date: z.string(),
   tokens: z.number(),
@@ -1309,20 +1305,6 @@ export const UsageChartMetaSchema = z.object({
   endDate: z.string(),
   groupBy: z.string().optional(),
   aggregationMessage: z.string().optional(),
-});
-
-// Usage chart options schemas (for dropdown population)
-export const UsageChartBillingPeriodSchema = z.object({
-  id: z.string(),
-  label: z.string(),
-  startDate: z.string(),
-  endDate: z.string().nullable(),
-});
-
-export const UsageChartOptionsResponseSchema = z.object({
-  userEmails: z.array(z.string()),
-  modelIds: z.array(z.string()),
-  billingPeriods: z.array(UsageChartBillingPeriodSchema),
 });
 
 export const UsageQuerySchema = AnalyticsQuerySchema.extend({
@@ -1480,6 +1462,13 @@ export const SubOrganizationUsageRequestSchema = z
 
 export const UsageEventsChartOptionsResponseSchema = z.object({
   userEmails: z.array(z.string()),
+  /**
+   * The name to show for an entry in `userEmails` that people do not know by
+   * its email: an agent profile's label, for the account the profile runs
+   * as. The email stays the value a filter sends. An older backend sends no
+   * names.
+   */
+  userNameByEmail: z.record(z.string(), z.string()).optional(),
   modelIds: z.array(z.string()),
   /**
    * Provider of each entry in `modelIds`, as the provider filter and grouping
@@ -1490,6 +1479,16 @@ export const UsageEventsChartOptionsResponseSchema = z.object({
   authTypes: z.array(z.string()),
   usageSources: z.array(AnalyticsUsageSourceSchema),
 });
+
+export const AggregateUsageEventsChartOptionsResponseSchema =
+  UsageEventsChartOptionsResponseSchema.pick({
+    modelIds: true,
+    providerByModelId: true,
+    authTypes: true,
+    usageSources: true,
+  }).extend({
+    usageSources: filterInvalidArrayEntries(AnalyticsUsageSourceSchema),
+  });
 
 /**
  * Query for the attributed-spend series. Mirrors the page's other scoping
@@ -1521,7 +1520,7 @@ export const AttributedSpendDailySchema = z.object({
 });
 
 // ---------------------------------------------------------------------------
-// Session attribution export (preview), GET /api/v1/analytics/session-attribution
+// Sessions export (preview), GET /api/v1/analytics/sessions
 // ---------------------------------------------------------------------------
 //
 // The response schemas below are read schemas (docs/api-compatibility.md):
@@ -1529,18 +1528,19 @@ export const AttributedSpendDailySchema = z.object({
 // and numeric policy (positivity, integrality) is enforced by the producer,
 // not here, so a newer server never fails an older reader's parse.
 
+/** Aggregations the sessions export can serve instead of rows. */
+const SessionsExportGroupBySchema = wireRole(z.enum(['user']), 'write');
+
 /**
- * Filters for the session attribution export. Every row is a root session
+ * Filters for the sessions export. Every row is a root session
  * with its Task sub-agents folded in, so `session_ids` match root ids and
  * `issue_key` / `pull_request_url` match any link carried by the subtree.
- * `include_subagents` is reserved for a future per-session mode and is
- * rejected by the route until that mode ships.
+ * There is no work-role filter: `work_role` is served on the row, and a
+ * `work_roles=` query is stripped like any other unknown parameter.
  */
-export const SessionAttributionExportQuerySchema = AnalyticsQuerySchema.extend({
+export const SessionsExportQuerySchema = AnalyticsQuerySchema.extend({
   /** Comma-separated Factory user ids; filters on the root's owner. */
   user_ids: z.string().optional(),
-  /** Comma-separated onboarding work roles, `unknown` included. */
-  work_roles: z.string().optional(),
   /** Comma-separated root session ids. */
   session_ids: z.string().optional(),
   /** Returns the orchestrator row and every worker row of one mission. */
@@ -1550,12 +1550,22 @@ export const SessionAttributionExportQuerySchema = AnalyticsQuerySchema.extend({
   /** Pull request URL; canonicalised server-side before matching. */
   pull_request_url: z.string().trim().url().max(2048).optional(),
   /** `true` keeps only rows with at least one issue or PR; `false` the rest. */
-  linked: z.enum(['true', 'false']).optional(),
-  /** Page size (1-500). Validated in parseSessionAttributionExportParams. */
-  limit: z
-    .string()
-    .optional()
-    .default(String(SESSION_ATTRIBUTION_EXPORT_DEFAULT_LIMIT)),
+  attributed: z.enum(['true', 'false']).optional(),
+  /** Keeps rows with at least one issue from this tracker. */
+  provider: SessionAttributionProjectProviderSchema.optional(),
+  /** Keeps rows whose rolled-up primary intent is this value. */
+  primary_intent: SessionAttributionPrimaryIntentSchema.optional(),
+  /** Comma-separated expansions ({@link SessionsExportIncludeSchema}). */
+  include: z.string().optional(),
+  /**
+   * `user` folds the matching roots into one row per owner
+   * ({@link SessionsExportUserRowSchema}) instead of listing them. The other
+   * filters still select the roots that are folded; of the expansions only
+   * `include=owners` applies.
+   */
+  group_by: SessionsExportGroupBySchema.optional(),
+  /** Page size (1-500). Validated in parseSessionsExportParams. */
+  limit: z.string().optional().default(String(SESSIONS_EXPORT_DEFAULT_LIMIT)),
   cursor: z.string().optional(),
 }).strip();
 
@@ -1566,7 +1576,7 @@ export const SessionAttributionExportQuerySchema = AnalyticsQuerySchema.extend({
  * parent epic when one exists. Linear entries always carry null `epic_*`,
  * because a Linear project is the feature-level analog of a Jira epic.
  */
-export const SessionAttributionExportIssueSchema = z.object({
+export const SessionsExportIssueSchema = z.object({
   /** `linear` or `jira` today; readers must tolerate new providers. */
   provider: z.string(),
   issue_id: z.string(),
@@ -1579,10 +1589,12 @@ export const SessionAttributionExportIssueSchema = z.object({
   epic_name: z.string().nullable(),
   /** Provider-native status category at mart-build time. */
   status_category: z.string().nullable(),
+  /** Synced issue title; null when the issue is not synced. `include=link_metadata` only. */
+  title: z.string().nullable().optional(),
 });
 
-/** One pull request linked anywhere in the root's subtree; metadata-free. */
-export const SessionAttributionExportPullRequestSchema = z.object({
+/** One pull request linked anywhere in the root's subtree. */
+export const SessionsExportPullRequestSchema = z.object({
   /** Canonical URL: lower-cased host and path, no query or fragment. */
   url: z.string(),
   /** `github` or `gitlab` today; readers must tolerate new providers. */
@@ -1590,66 +1602,95 @@ export const SessionAttributionExportPullRequestSchema = z.object({
   /** `owner/name` for GitHub, the full namespace path for GitLab; lower-cased. */
   repo: z.string(),
   number: z.number(),
+  /** Synced PR title; null when the PR is not synced. `include=link_metadata` only. */
+  title: z.string().nullable().optional(),
+  /** Synced PR lifecycle status; null when the PR is not synced. `include=link_metadata` only. */
+  status: SessionAttributionWorkItemStatusSchema.nullable().optional(),
+  /** PR author login; null when the PR is not synced. `include=link_metadata` only. */
+  author: SessionAttributionOwnerSchema.nullable().optional(),
 });
 
 /**
  * One root session. `session_id` is a real session id; `session_count` says
  * how many sessions (root included) are folded into the row. Mission
  * orchestrators and workers are separate rows sharing `mission_id`.
+ *
+ * The Local Signals fields (`primary_intent`, `issues`, `pull_requests`) are
+ * null when an API key's organization lacks Advanced Analytics consent; an
+ * empty array means signals found no link. Each expansion key is present only
+ * when its `include=` value was requested, so a request without `include=`
+ * yields none of them.
  */
-export const SessionAttributionExportRowSchema = z.object({
-  session_id: z.string(),
-  owner_user_id: z.string().nullable(),
-  work_role: z.string().nullable(),
-  started_at: z.string(),
-  completed_at: z.string(),
-  /** Sessions folded into the row, the root included; always at least 1. */
-  session_count: z.number(),
-  mission_id: z.string().nullable(),
-  /** A role this reader does not know reads as null. */
-  mission_role: SessionAttributionMissionRoleSchema.nullable().catch(null),
-  automation_id: z.string().nullable(),
-  /** Lifetime FSC summed over the whole subtree, not windowed. */
-  factory_standard_credits: z.number(),
-  /** An intent this reader does not know reads as `unknown`. */
-  primary_intent: SessionAttributionPrimaryIntentSchema.catch('unknown'),
-  issues: z.array(SessionAttributionExportIssueSchema),
-  pull_requests: z.array(SessionAttributionExportPullRequestSchema),
-});
+export const SessionsExportRowSchema = wireRole(
+  z.object({
+    session_id: z.string(),
+    owner_user_id: z.string().nullable(),
+    work_role: z.string().nullable(),
+    started_at: z.string(),
+    completed_at: z.string(),
+    /** Sessions folded into the row, the root included; always at least 1. */
+    session_count: z.number(),
+    mission_id: z.string().nullable(),
+    /** A role this reader does not know reads as null. */
+    mission_role: SessionAttributionMissionRoleSchema.nullable().catch(null),
+    automation_id: z.string().nullable(),
+    /** Lifetime FSC summed over the whole subtree, not windowed. */
+    factory_standard_credits: z.number(),
+    /** An intent this reader does not know reads as `unknown`. */
+    primary_intent:
+      SessionAttributionPrimaryIntentSchema.nullable().catch('unknown'),
+    issues: z.array(SessionsExportIssueSchema).nullable(),
+    pull_requests: z.array(SessionsExportPullRequestSchema).nullable(),
+    /** Root session title; null when the session has none. `include=titles` only. */
+    session_title: z.string().nullable().optional(),
+    /** Resolved owner; null when the id cannot be resolved. `include=owners` only. */
+    owner: SessionAttributionOwnerSchema.nullable().optional(),
+    /** `completed_at - started_at` in whole seconds. `include=duration` only. */
+    duration_seconds: z.number().int().nonnegative().nullable().optional(),
+  }),
+  'read'
+);
 
-/**
- * Which table served the page. `root_session_mart` is the precomputed
- * `api_root_session_attribution` mart.
- */
-export const SessionAttributionExportSourceSchema = z.enum([
-  'root_session_mart',
-]);
-
-/**
- * What `completed_at` measures. The mart uses the last user-driven billed
- * activity across the subtree, so background rows (title generation, routing)
- * do not move it.
- */
-export const SessionAttributionExportCompletedAtBasisSchema = z.enum([
-  'last_user_driven_activity',
-]);
-
-const SessionAttributionExportMetaSchema = AnalyticsMetaSchema.extend({
+const SessionsExportMetaSchema = AnalyticsMetaSchema.extend({
   has_more: z.boolean(),
   next_cursor: z.string().nullable(),
   /** Matching rows across the whole window; present on the first page only. */
   total_count: z.number().nullable(),
-  /** One of {@link SessionAttributionExportSourceSchema}; new sources may appear. */
-  source: z.string(),
-  /** `lifetime_subtree` today. */
-  fsc_basis: z.string(),
-  /** One of {@link SessionAttributionExportCompletedAtBasisSchema}; new bases may appear. */
-  completed_at_basis: z.string(),
 });
 
-export const SessionAttributionExportResponseSchema = z.object({
-  data: z.array(SessionAttributionExportRowSchema),
-  meta: SessionAttributionExportMetaSchema,
+export const SessionsExportResponseSchema = z.object({
+  data: z.array(SessionsExportRowSchema),
+  meta: SessionsExportMetaSchema,
+});
+
+/**
+ * One owner's roots folded into a row (`group_by=user`). Roots with no
+ * owner are not served. Counts are over the roots the request's filters
+ * selected: `session_count` is the roots; `ticket_count`, `project_count`
+ * and `pr_count` the distinct issues, containers (Linear project or Jira
+ * epic) and pull requests linked anywhere in their subtrees. The link counts
+ * are null when an API key's organization lacks Advanced Analytics consent.
+ */
+export const SessionsExportUserRowSchema = wireRole(
+  z.object({
+    user_id: z.string(),
+    session_count: z.number(),
+    ticket_count: z.number().nullable(),
+    project_count: z.number().nullable(),
+    pr_count: z.number().nullable(),
+    /** The newest `completed_at` among the owner's roots. */
+    latest_completed_at: z.string(),
+    /** Lifetime subtree FSC summed over the owner's roots. */
+    factory_standard_credits: z.number(),
+    /** Resolved owner; null when the id cannot be resolved. `include=owners` only. */
+    owner: SessionAttributionOwnerSchema.nullable().optional(),
+  }),
+  'read'
+);
+
+export const SessionsExportUsersResponseSchema = z.object({
+  data: z.array(SessionsExportUserRowSchema),
+  meta: SessionsExportMetaSchema,
 });
 
 // ---------------------------------------------------------------------------
@@ -1659,14 +1700,12 @@ export const SessionAttributionExportResponseSchema = z.object({
 // Read schemas again: `provider` and `state` are plain strings on the row so
 // a provider or state the server adds later never fails an older reader.
 
-/** Which PR timestamp the date window and the page order apply to. */
-export const PrsExportDateBasisSchema = z.enum(['merged', 'opened']);
-
 /**
  * `draft` is an open PR the provider flags as a draft, so `open` means
- * open and not draft; `closed` means closed without merging. Only
- * `date_basis=opened` can select states, since `merged` already implies
- * one.
+ * open and not draft; `closed` means closed without merging. A PR is in
+ * exactly one state, and entered it at one moment: `merged_at`,
+ * `closed_at`, or `opened_at` for the two open states. The export
+ * windows and orders every row on that moment (`state_at` on the row).
  */
 export const PrsExportStateSchema = z.enum([
   'open',
@@ -1683,8 +1722,19 @@ export const PrsExportStateSchema = z.enum([
 export const PrsExportProviderSchema = z.enum(['github', 'gitlab']);
 
 /**
+ * Aggregations the PR export can serve instead of rows: one bucket per UTC
+ * day, or per UTC day and author. A bucket's day is the day its PRs entered
+ * their state, the same moment the row mode windows on.
+ */
+export const PrsExportGroupBySchema = wireRole(
+  z.enum(['day', 'day,author']),
+  'write'
+);
+
+/**
  * Filters for the PR attribution export. One row per pull request the org
- * has synced, windowed by date and narrowed by dimension columns only:
+ * has synced, windowed on the moment it entered its current state (see
+ * `state`) and narrowed by dimension columns only:
  * `user_ids` selects on the PR's author, and `work_roles` does too, resolved
  * at query time against the users mart rather than stored on the PR row, so
  * a role change applies without a rebuild. A PR's identity is its canonical
@@ -1693,10 +1743,22 @@ export const PrsExportProviderSchema = z.enum(['github', 'gitlab']);
  * whose rows already carry `pull_requests[]`.
  */
 export const PrsExportQuerySchema = AnalyticsQuerySchema.extend({
-  /** `merged` (default) windows on `merged_at` and keeps merged PRs only; `opened` windows on `opened_at`. */
-  date_basis: PrsExportDateBasisSchema.default('merged'),
-  /** Comma-separated states; `date_basis=opened` only. A 400 with `merged`, which already selects merged PRs. */
-  state: z.string().optional(),
+  /**
+   * Comma-separated states the page lists; any combination. Each row is
+   * windowed and ordered on the moment it entered its state (merged:
+   * `merged_at`; closed: `closed_at`; open and draft: `opened_at`), so
+   * the default lists the PRs that finished in the window, whichever way.
+   * An unknown state is a 400. The cohort question (PRs opened in the
+   * window, whatever happened to them since) has no spelling here.
+   */
+  state: z.string().default(PRS_EXPORT_DEFAULT_STATE),
+  /**
+   * Serves daily buckets instead of rows; every filter still selects the PRs
+   * that are counted. An aggregate has no page and no row text, so `limit`,
+   * `cursor` and `include` are a 400 with it, and an omitted `state`
+   * means `merged` rather than the row default.
+   */
+  group_by: PrsExportGroupBySchema.optional(),
   provider: PrsExportProviderSchema.optional(),
   /** Comma-separated lower-cased `owner/name` (GitLab: namespace path). */
   repo: z.string().optional(),
@@ -1704,12 +1766,14 @@ export const PrsExportQuerySchema = AnalyticsQuerySchema.extend({
   user_ids: z.string().optional(),
   /** Comma-separated onboarding work roles of the author, `unknown` included; joined from the users mart at query time. */
   work_roles: z.string().optional(),
+  /** Comma-separated Factory user ids; keeps PRs with at least one linked root owned by one of them (`attribution.contributor_user_ids`). */
+  contributor_user_ids: z.string().optional(),
   /** `true` keeps PRs at least one root session linked; `false` the rest. */
   attributed: z.enum(['true', 'false']).optional(),
   /** Bot-authored PRs (dependabot, renovate) are excluded unless `true`. */
   include_bots: z.enum(['true', 'false']).default('false'),
-  /** `true` adds the provider-reported `title` to every row. Access-token (product UI) callers only; API keys get 400. */
-  include_title: z.enum(['true', 'false']).default('false'),
+  /** Comma-separated expansions ({@link AttributionExportIncludeSchema}): `titles` adds the provider-reported `title` to every row. */
+  include: z.string().optional(),
   /** Page size (1-500). Validated in parsePrsExportParams. */
   limit: z.string().optional().default(String(PRS_EXPORT_DEFAULT_LIMIT)),
   cursor: z.string().optional(),
@@ -1736,6 +1800,8 @@ export const PrsExportAuthorSchema = z.object({
  * column over PRs is not a share of org consumption.
  */
 export const PrsExportAttributionSchema = z.object({
+  /** Optional additive count of the distinct contributor_user_ids. */
+  contributor_count: z.number().int().nonnegative().optional(),
   /** Length of `root_session_ids`; 0 when unattributed. Floors at the cap when `session_ids_truncated`. */
   session_count: z.number(),
   /** Distinct owners of the linked roots, sorted. */
@@ -1751,7 +1817,7 @@ export const PrsExportAttributionSchema = z.object({
 
 /**
  * The canonical pull request URL is the identifier across the Analytics API:
- * `url` here equals `pull_requests[].url` on the session attribution export
+ * `url` here equals `pull_requests[].url` on the sessions export
  * byte for byte, so the two join on the string. `provider`, `host` and
  * `repo` describe the PR; they are not a second key, and the row carries no
  * provider number or id (the number is the last path segment of `url`).
@@ -1767,7 +1833,9 @@ export const PrsExportRowSchema = z.object({
   repo: z.string().nullable(),
   /** One of {@link PrsExportStateSchema} (`draft` is an open draft); readers must tolerate new states. */
   state: z.string(),
-  /** Present only when an access-token caller set `include_title=true`; null when unsynced. */
+  /** When the PR entered `state`: `merged_at`, `closed_at` or `opened_at`. The window and the page order apply to it. */
+  state_at: z.string(),
+  /** Present only with `include=titles`; null when unsynced. */
   title: z.string().nullable().optional(),
   opened_at: z.string(),
   merged_at: z.string().nullable(),
@@ -1782,25 +1850,79 @@ export const PrsExportRowSchema = z.object({
   source_updated_at: z.string(),
 });
 
-/** Which table served the page. `pull_requests_mart` is `api_pull_requests`. */
-export const PrsExportSourceSchema = z.enum(['pull_requests_mart']);
-
 const PrsExportMetaSchema = AnalyticsMetaSchema.extend({
-  /** One of {@link PrsExportDateBasisSchema}, as applied to the window and order. */
-  date_basis: z.string(),
+  /** The normalised `state` set the window was applied to; each one of {@link PrsExportStateSchema}. */
+  state: z.array(z.string()),
   has_more: z.boolean(),
   next_cursor: z.string().nullable(),
   /** Matching rows across the whole window; present on the first page only. */
   total_count: z.number().nullable(),
-  /** One of {@link PrsExportSourceSchema}; new sources may appear. */
-  source: z.string(),
-  /** `linked_root_sessions_lifetime` today. */
-  fsc_basis: z.string(),
 });
 
 export const PrsExportResponseSchema = z.object({
   data: z.array(PrsExportRowSchema),
   meta: PrsExportMetaSchema,
+});
+
+export const AggregatePrsExportAttributionSchema =
+  PrsExportAttributionSchema.omit({
+    contributor_user_ids: true,
+    root_session_ids: true,
+  }).extend({
+    contributor_count: z.number().int().nonnegative(),
+  });
+
+export const AggregatePrsExportRowSchema = PrsExportRowSchema.omit({
+  author: true,
+}).extend({ attribution: AggregatePrsExportAttributionSchema });
+
+export const AggregatePrsExportResponseSchema = PrsExportResponseSchema.extend({
+  data: z.array(AggregatePrsExportRowSchema),
+});
+
+/**
+ * One UTC day of pull requests (`group_by=day`). Days with no matching PR
+ * are absent.
+ */
+export const PrsDailyRowSchema = z.object({
+  date: z.string(),
+  pr_count: z.number(),
+  /** PRs of the day with at least one linked root session; the `attributed=true` predicate. */
+  attributed_pr_count: z.number(),
+  /**
+   * Line-count sums over the day's PRs, or null when none of them carry
+   * line stats: a provider can decline to report a diff, and a bare sum
+   * would serve "no data" as a confident 0. `prs_with_line_stats` tells a
+   * real zero-line day apart from an uncovered or partly covered one.
+   */
+  total_additions: z.number().nullable(),
+  total_deletions: z.number().nullable(),
+  total_changed_files: z.number().nullable(),
+  prs_with_line_stats: z.number(),
+});
+
+/** One author's UTC day of pull requests (`group_by=day,author`). */
+export const PrsDailyAuthorRowSchema = PrsDailyRowSchema.extend({
+  author: PrsExportAuthorSchema,
+  /** The linked member's onboarding work role as of now; null when unlinked or undeclared. */
+  work_role: z.string().nullable(),
+});
+
+const PrsDailyMetaSchema = AnalyticsMetaSchema.extend({
+  /** The normalised `state` set that was counted; each one of {@link PrsExportStateSchema}. */
+  state: z.array(z.string()),
+  /** One of {@link PrsExportGroupBySchema}. */
+  group_by: z.string(),
+});
+
+export const PrsDailyResponseSchema = z.object({
+  data: z.array(PrsDailyRowSchema),
+  meta: PrsDailyMetaSchema,
+});
+
+export const PrsDailyAuthorResponseSchema = z.object({
+  data: z.array(PrsDailyAuthorRowSchema),
+  meta: PrsDailyMetaSchema,
 });
 
 /**
@@ -1870,9 +1992,10 @@ export const ProjectsExportStateSchema = wireRole(
 /**
  * Filters for the project attribution export. One row per container (Linear
  * project, Jira epic) the org has synced, windowed by date and narrowed by
- * dimension columns only. A container's identity is its URL, but the export
- * takes no identity or reverse lookup: those need no window and belong to
- * `/session-attribution`, whose rows carry `issues[]` per root.
+ * dimension columns. A container's identity is its URL: `project` looks
+ * containers up by it (a ticket row's `project.url` resolves to its name
+ * here) and then the date window does not apply. Reverse lookups by session
+ * belong to `/session-attribution`, whose rows carry `issues[]` per root.
  */
 export const ProjectsExportQuerySchema = AnalyticsQuerySchema.extend({
   /** `active` (default) selects containers worked on in the window; `completed` and `created` window on the matching timestamp. */
@@ -1881,10 +2004,23 @@ export const ProjectsExportQuerySchema = AnalyticsQuerySchema.extend({
   state: z.string().optional(),
   /** A container is a Linear project or a Jira epic. */
   provider: SessionAttributionProjectProviderSchema.optional(),
+  /**
+   * Comma-separated container URLs (at most `PROJECTS_EXPORT_MAX_URLS`).
+   * A lookup: keeps those containers whatever the date window, which then
+   * applies to nothing; the other filters still narrow.
+   */
+  project: z.string().trim().min(1).optional(),
+  /**
+   * Comma-separated Factory user ids; keeps containers with at least one
+   * linked root owned by one of them (`attribution.contributor_user_ids`).
+   * A container has no assignee, so there is no `user_ids` here: that name
+   * selects on a dimension of the row itself on `/prs` and `/tickets`.
+   */
+  contributor_user_ids: z.string().optional(),
   /** `true` keeps containers at least one root session linked; `false` the rest. */
   attributed: z.enum(['true', 'false']).optional(),
-  /** `true` adds the provider-reported `name` to every row. Access-token (product UI) callers only; API keys get 400. */
-  include_title: z.enum(['true', 'false']).default('false'),
+  /** Comma-separated expansions ({@link AttributionExportIncludeSchema}): `titles` adds the provider-reported `title` to every row. */
+  include: z.string().optional(),
   /** Page size (1-500). Validated in parseProjectsExportParams. */
   limit: z.string().optional().default(String(PROJECTS_EXPORT_DEFAULT_LIMIT)),
   cursor: z.string().optional(),
@@ -1896,11 +2032,11 @@ export const ProjectsExportQuerySchema = AnalyticsQuerySchema.extend({
  * lifetime subtree FSC, so a root that touched several items counts fully
  * under each; summing this column over rows is not a share of org
  * consumption.
- *
- * @see api/tickets-projects-spec.md §3.2
  */
 export const WorkItemAttributionSchema = wireRole(
   z.object({
+    /** Optional additive count of the distinct contributor_user_ids. */
+    contributor_count: z.number().int().nonnegative().optional(),
     /** Length of `root_session_ids`; 0 when unattributed. Floors at the cap when `session_ids_truncated`. */
     session_count: z.number(),
     /** Distinct owners of the linked roots, sorted. */
@@ -1917,7 +2053,8 @@ export const WorkItemAttributionSchema = wireRole(
 /**
  * A container's roots are the DISTINCT union over every root that linked
  * the container itself or any work item under it, so a root touching two
- * tickets of the same project counts once here (PROJECTS_EXPORT_COST_RULE).
+ * tickets of the same project counts once here; a container's FSC is never
+ * the sum of its tickets' FSC.
  */
 export const ProjectsExportAttributionSchema = WorkItemAttributionSchema.extend(
   {
@@ -1953,18 +2090,12 @@ export const ProjectsExportRowSchema = z.object({
   kind: z.string(),
   /** One of {@link ProjectsExportStateSchema}; readers must tolerate new states. */
   state: z.string(),
-  /** Present only when an access-token caller set `include_title=true`; null when unsynced. */
-  name: z.string().nullable().optional(),
+  /** Present only with `include=titles`; null when unsynced. */
+  title: z.string().nullable().optional(),
   created_at: z.string(),
   completed_at: z.string().nullable(),
   attribution: ProjectsExportAttributionSchema,
 });
-
-/** Which table served the page. `projects_mart` is `api_projects`. The meta's `source` is an open string. */
-export const ProjectsExportSourceSchema = wireRole(
-  z.enum(['projects_mart']),
-  'write'
-);
 
 const ProjectsExportMetaSchema = AnalyticsMetaSchema.extend({
   /** One of {@link ProjectsExportDateBasisSchema}, as applied to the window and order. */
@@ -1973,18 +2104,30 @@ const ProjectsExportMetaSchema = AnalyticsMetaSchema.extend({
   next_cursor: z.string().nullable(),
   /** Matching rows across the whole window; present on the first page only. */
   total_count: z.number().nullable(),
-  /** One of {@link ProjectsExportSourceSchema}; new sources may appear. */
-  source: z.string(),
-  /** `linked_root_sessions_lifetime` today. */
-  fsc_basis: z.string(),
-  /** PROJECTS_EXPORT_COST_RULE today. */
-  project_cost_rule: z.string(),
 });
 
 export const ProjectsExportResponseSchema = z.object({
   data: z.array(ProjectsExportRowSchema),
   meta: ProjectsExportMetaSchema,
 });
+
+export const AggregateWorkItemAttributionSchema =
+  WorkItemAttributionSchema.omit({
+    contributor_user_ids: true,
+    root_session_ids: true,
+  }).extend({ contributor_count: z.number().int().nonnegative() });
+
+export const AggregateProjectsExportRowSchema = ProjectsExportRowSchema.extend({
+  attribution: AggregateWorkItemAttributionSchema.extend({
+    linked_ticket_count:
+      ProjectsExportAttributionSchema.shape.linked_ticket_count,
+  }),
+});
+
+export const AggregateProjectsExportResponseSchema =
+  ProjectsExportResponseSchema.extend({
+    data: z.array(AggregateProjectsExportRowSchema),
+  });
 
 // ---------------------------------------------------------------------------
 // Ticket attribution export (preview), GET /api/v1/analytics/tickets
@@ -2040,10 +2183,12 @@ export const TicketsExportQuerySchema = AnalyticsQuerySchema.extend({
   user_ids: z.string().optional(),
   /** Comma-separated onboarding work roles of the assignee, `unknown` included. */
   work_roles: z.string().optional(),
+  /** Comma-separated Factory user ids; keeps work items with at least one linked root owned by one of them (`attribution.contributor_user_ids`). */
+  contributor_user_ids: z.string().optional(),
   /** `true` keeps work items at least one root session linked; `false` the rest. */
   attributed: z.enum(['true', 'false']).optional(),
-  /** `true` adds the provider-reported `title` to every row. Access-token (product UI) callers only; API keys get 400. */
-  include_title: z.enum(['true', 'false']).default('false'),
+  /** Comma-separated expansions ({@link AttributionExportIncludeSchema}): `titles` adds the provider-reported `title` to every row. */
+  include: z.string().optional(),
   /** Page size (1-500). Validated in parseTicketsExportParams. */
   limit: z.string().optional().default(String(TICKETS_EXPORT_DEFAULT_LIMIT)),
   cursor: z.string().optional(),
@@ -2051,7 +2196,7 @@ export const TicketsExportQuerySchema = AnalyticsQuerySchema.extend({
 
 /**
  * A row is addressed by `id` (stable) or `url` (human); `url` equals
- * `issues[].url` on the session attribution export. `provider` and `kind`
+ * `issues[].url` on the sessions export. `provider` and `kind`
  * describe what the row is.
  */
 export const TicketsExportRowSchema = z.object({
@@ -2082,23 +2227,17 @@ export const TicketsExportRowSchema = z.object({
   project: z.object({ url: z.string() }).nullable(),
   /** One of {@link TicketsExportStateSchema}; readers must tolerate new states. */
   state: z.string(),
-  /** Present only when an access-token caller set `include_title=true`; null when unsynced. */
+  /** Present only with `include=titles`; null when unsynced. */
   title: z.string().nullable().optional(),
   /** Linear estimate or Jira story points; null when unset. */
   story_points: z.number().nullable(),
-  /** The assignee as a Factory member; null when unassigned or the identity is unlinked. */
+  /** The assignee as a Factory member; null when unassigned or unlinked. */
   assignee: z.object({ user_id: z.string() }).nullable(),
   created_at: z.string(),
   completed_at: z.string().nullable(),
   /** Direct attribution: the roots whose subtree linked this work item. */
   attribution: WorkItemAttributionSchema,
 });
-
-/** Which table served the page. `tickets_mart` is `api_tickets`. The meta's `source` is an open string. */
-export const TicketsExportSourceSchema = wireRole(
-  z.enum(['tickets_mart']),
-  'write'
-);
 
 const TicketsExportMetaSchema = AnalyticsMetaSchema.extend({
   /** One of {@link TicketsExportDateBasisSchema}, as applied to the window and order. */
@@ -2107,13 +2246,496 @@ const TicketsExportMetaSchema = AnalyticsMetaSchema.extend({
   next_cursor: z.string().nullable(),
   /** Matching rows across the whole window; present on the first page only. */
   total_count: z.number().nullable(),
-  /** One of {@link TicketsExportSourceSchema}; new sources may appear. */
-  source: z.string(),
-  /** `linked_root_sessions_lifetime` today. */
-  fsc_basis: z.string(),
 });
 
 export const TicketsExportResponseSchema = z.object({
   data: z.array(TicketsExportRowSchema),
   meta: TicketsExportMetaSchema,
 });
+
+export const AggregateTicketsExportRowSchema = TicketsExportRowSchema.omit({
+  assignee: true,
+}).extend({ attribution: AggregateWorkItemAttributionSchema });
+
+export const AggregateTicketsExportResponseSchema =
+  TicketsExportResponseSchema.extend({
+    data: z.array(AggregateTicketsExportRowSchema),
+  });
+
+/**
+ * Expansions a caller may request with `include=`: `titles` the root's
+ * session title, `owners` the resolved owner identity, `link_metadata` synced
+ * PR/issue details, and `duration` the wall-clock span of the root.
+ */
+export const SessionsExportIncludeSchema = wireRole(
+  z.enum(['titles', 'owners', 'link_metadata', 'duration']),
+  'write'
+);
+
+/** Expansions `/prs`, `/tickets` and `/projects` accept with `include=`: `titles` adds each row's provider-reported `title`. */
+export const AttributionExportIncludeSchema = wireRole(
+  z.enum(['titles']),
+  'write'
+);
+
+export const TokenUsageQuerySchema = z
+  .object({
+    measure: z.literal('tokens').default('tokens'),
+    view: z.enum(['daily', 'breakdown']).default('daily'),
+    scope: z.literal('organization').default('organization'),
+    start_date: DateStringSchema,
+    end_date: DateStringSchema,
+    group_by: z
+      .enum([
+        'model',
+        'reasoning_effort',
+        'usage_source',
+        'auth_type',
+        'principal_kind',
+        'principal',
+      ])
+      .optional(),
+    model_id: z.string().min(1).max(512).optional(),
+    model_tier: z.string().min(1).max(512).optional(),
+    reasoning_effort: z.string().min(1).max(512).optional(),
+    usage_source: z.string().min(1).max(512).optional(),
+    auth_type: z.string().min(1).max(512).optional(),
+    principal_id: z.string().min(1).max(512).optional(),
+    limit: z.coerce.number().int().min(1).max(1000).default(200),
+    cursor: z.string().min(1).max(16384).optional(),
+  })
+  .superRefine((value, ctx) => {
+    if ((value.view === 'breakdown') !== (value.group_by !== undefined)) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'group_by is required only for breakdown',
+      });
+    }
+  });
+
+const TokenUsageCounterCoverageReadSchema = z.object({
+  eligible_record_count: z.string(),
+  unavailable_record_count: z.string(),
+});
+const TokenUsageCounterQualityReadSchema = z.object({
+  numeric_record_count: z.string(),
+  unavailable_record_count: z.string(),
+  semantic_eligibility_counts: z.record(z.string()),
+  parse_state_counts: z.record(z.string()),
+  reporting_quality_counts: z.record(z.string()),
+});
+const TokenUsageQualityReadSchema = z.object({
+  input_tokens: TokenUsageCounterQualityReadSchema,
+  output_tokens: TokenUsageCounterQualityReadSchema,
+  total_tokens: TokenUsageCounterQualityReadSchema,
+  cache_read_tokens: TokenUsageCounterQualityReadSchema.optional(),
+  cache_write_tokens: TokenUsageCounterQualityReadSchema.optional(),
+});
+export const TokenUsageMetricSetSchema = z.object({
+  raw_input_tokens: z.string().nullable(),
+  raw_output_tokens: z.string().nullable(),
+  raw_cache_read_tokens: z.string().nullable(),
+  raw_cache_write_tokens: z.string().nullable(),
+  raw_total_tokens: z.string().nullable(),
+  recorded_preview: z.object({
+    recorded_input_tokens: z.string().nullable(),
+    recorded_output_tokens: z.string().nullable(),
+    recorded_cache_read_tokens: z.string().nullable(),
+    recorded_cache_write_tokens: z.string().nullable(),
+    recorded_total_tokens: z.string().nullable(),
+    quality: TokenUsageQualityReadSchema,
+  }),
+});
+export const TokenUsageResponseSchema = z.object({
+  data: z.array(
+    TokenUsageMetricSetSchema.extend({
+      date: z.string().optional(),
+      dimensions: z.record(z.string().nullable()),
+    })
+  ),
+  summary: TokenUsageMetricSetSchema,
+  coverage: z.object({
+    record_count: z.string(),
+    counters: z.object({
+      input_tokens: TokenUsageCounterCoverageReadSchema,
+      output_tokens: TokenUsageCounterCoverageReadSchema,
+      total_tokens: TokenUsageCounterCoverageReadSchema,
+      cache_read_tokens: TokenUsageCounterCoverageReadSchema.optional(),
+      cache_write_tokens: TokenUsageCounterCoverageReadSchema.optional(),
+    }),
+  }),
+  meta: z.object({
+    measure: z.string(),
+    mode: z.string(),
+    metric_basis: z.string(),
+    canonical_metric_basis: z.string(),
+    recorded_total_definition: z.string(),
+    population: z.string(),
+    clock: z.string(),
+    start_date: z.string(),
+    end_date: z.string(),
+    end_exclusive: z.string(),
+    scope: z.string(),
+    org_id: z.string(),
+    cache_visible: z.boolean(),
+    canonical_status: z.string(),
+    recorded_preview_status: z.string(),
+    last_observed_publication: z.string().nullable(),
+    limitations: z.array(z.string()),
+  }),
+  pagination: z.object({
+    limit: z.number(),
+    next_cursor: z.string().nullable(),
+  }),
+});
+
+export const AnalyticsMetricsV2QuerySchema = z.object({
+  metrics_version: z.literal('2'),
+  measure: z.enum(['tokens', 'customer_usd', 'tokens_and_customer_usd']),
+});
+
+export const AnalyticsTokenCapabilitiesResponseSchema = z.object({
+  metrics_version: z.string(),
+  measure: z.string(),
+  scope: z.string(),
+  presentation_enabled: z.boolean().optional().catch(undefined),
+  queries: z.array(
+    z.object({
+      query_key: z.string(),
+      supports_tokens: z.boolean().optional().catch(undefined),
+      presentation_enabled: z.boolean().optional().catch(undefined),
+      supported_filter_keys: z.array(z.string()).optional(),
+    })
+  ),
+  meta: z.object({
+    org_id: z.string(),
+    payer_org_id: z.string(),
+    presentation_cohort: z.string(),
+    other_user_usage_restricted: z.boolean().optional(),
+  }),
+});
+
+export const AnalyticsTokenCapabilitiesResponseWriteSchema = wireRole(
+  z.object({
+    metrics_version: z.literal('2'),
+    measure: z.literal('tokens'),
+    scope: z.enum(['company', 'personal', 'enterprise']),
+    presentation_enabled: z.boolean(),
+    queries: z.array(
+      z.object({
+        query_key: z.string(),
+        supports_tokens: z.boolean(),
+        presentation_enabled: z.boolean(),
+        supported_filter_keys: z.array(z.string()).optional(),
+      })
+    ),
+    meta: z.object({
+      org_id: z.string(),
+      payer_org_id: z.string(),
+      presentation_cohort: z.enum(['legacy', 'tokens']),
+      other_user_usage_restricted: z.boolean().optional(),
+    }),
+  }),
+  'write'
+);
+
+const UsageMetricIntegerSchema = z.string().regex(/^(0|[1-9][0-9]*)$/);
+const UsageMetricAvailabilitySchema = z.enum([
+  'empty',
+  'unavailable',
+  'partial',
+  'available',
+  'not_applicable',
+]);
+const UsageSourceCompletenessSchema = z.enum([
+  'complete',
+  'partial',
+  'unknown',
+]);
+
+const CanonicalCounterCoverageWriteSchema =
+  TokenUsageCounterCoverageReadSchema.extend({
+    eligible_record_count: UsageMetricIntegerSchema,
+    unavailable_record_count: UsageMetricIntegerSchema,
+  });
+
+const CanonicalCounterQualityWriteSchema =
+  TokenUsageCounterQualityReadSchema.extend({
+    numeric_record_count: UsageMetricIntegerSchema,
+    unavailable_record_count: UsageMetricIntegerSchema,
+    semantic_eligibility_counts: z.record(UsageMetricIntegerSchema),
+    parse_state_counts: z.record(UsageMetricIntegerSchema),
+    reporting_quality_counts: z.record(UsageMetricIntegerSchema),
+  });
+
+const CanonicalTokenQualityWriteSchema = TokenUsageQualityReadSchema.extend({
+  input_tokens: CanonicalCounterQualityWriteSchema,
+  output_tokens: CanonicalCounterQualityWriteSchema,
+  total_tokens: CanonicalCounterQualityWriteSchema,
+  cache_read_tokens: CanonicalCounterQualityWriteSchema.optional(),
+  cache_write_tokens: CanonicalCounterQualityWriteSchema.optional(),
+});
+
+const CanonicalTokenCoverageWriteShape = {
+  resource_observation_count: UsageMetricIntegerSchema,
+  input: CanonicalCounterCoverageWriteSchema,
+  output: CanonicalCounterCoverageWriteSchema,
+  total: CanonicalCounterCoverageWriteSchema,
+  cache_read: CanonicalCounterCoverageWriteSchema.optional(),
+  cache_write: CanonicalCounterCoverageWriteSchema.optional(),
+};
+
+const CanonicalTokenMetricsWriteShape = {
+  input: UsageMetricIntegerSchema.nullable(),
+  output: UsageMetricIntegerSchema.nullable(),
+  total: UsageMetricIntegerSchema.nullable(),
+  cache_read: UsageMetricIntegerSchema.nullable().optional(),
+  cache_write: UsageMetricIntegerSchema.nullable().optional(),
+  quality: TokenUsageQualityReadSchema.optional(),
+};
+
+export const CanonicalTokenMetricsWriteSchema = wireRole(
+  z
+    .object({
+      ...CanonicalTokenMetricsWriteShape,
+      quality: CanonicalTokenQualityWriteSchema.optional(),
+      state: UsageMetricAvailabilitySchema,
+      coverage: z.object({
+        ...CanonicalTokenCoverageWriteShape,
+        source_completeness: UsageSourceCompletenessSchema,
+      }),
+    })
+
+    .superRefine((metrics, context) => {
+      const observed = UsageMetricIntegerSchema.safeParse(
+        metrics.coverage.resource_observation_count
+      );
+      if (!observed.success) return;
+      const count = BigInt(observed.data);
+      const counters: Array<
+        'input' | 'output' | 'total' | 'cache_read' | 'cache_write'
+      > = ['input', 'output', 'total', 'cache_read', 'cache_write'];
+      for (const counter of counters) {
+        const value = metrics[counter];
+        const coverage = metrics.coverage[counter];
+        if ((value === undefined) !== (coverage === undefined)) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [counter],
+            message: 'Counter and coverage visibility must agree.',
+          });
+        }
+        if (!coverage) continue;
+        const parsedEligible = UsageMetricIntegerSchema.safeParse(
+          coverage.eligible_record_count
+        );
+        const parsedUnavailable = UsageMetricIntegerSchema.safeParse(
+          coverage.unavailable_record_count
+        );
+        if (!parsedEligible.success || !parsedUnavailable.success) continue;
+        const eligible = BigInt(parsedEligible.data);
+        if (eligible + BigInt(parsedUnavailable.data) !== count) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['coverage', counter],
+            message: 'Counter coverage must partition the observed population.',
+          });
+        }
+        if ((eligible === BigInt(0)) !== (value === null)) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [counter],
+            message:
+              'Counter availability must agree with eligible observations.',
+          });
+        }
+        if (metrics.state === 'unavailable' && value !== null) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: [counter],
+            message: 'Unavailable counters must be null.',
+          });
+        }
+      }
+      if (metrics.state === 'empty' && count !== BigInt(0)) {
+        context.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['state'],
+          message: 'An empty scope cannot contain observations.',
+        });
+      }
+      if (metrics.quality) {
+        if (
+          metrics.cache_read === undefined &&
+          metrics.quality.cache_read_tokens !== undefined
+        ) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['quality', 'cache_read_tokens'],
+            message: 'Hidden cache quality must be absent.',
+          });
+        }
+        if (
+          metrics.cache_write === undefined &&
+          metrics.quality.cache_write_tokens !== undefined
+        ) {
+          context.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['quality', 'cache_write_tokens'],
+            message: 'Hidden cache quality must be absent.',
+          });
+        }
+      }
+    }),
+  'write'
+);
+
+/** Unknown future states must never become an available count or zero. */
+export const CanonicalTokenMetricsSchema = z
+  .object({
+    input: z.string().nullable(),
+    output: z.string().nullable(),
+    total: z.string().nullable(),
+    cache_read: z.string().nullable().optional(),
+    cache_write: z.string().nullable().optional(),
+    quality: TokenUsageQualityReadSchema.optional(),
+    state: UsageMetricAvailabilitySchema.catch('unavailable'),
+    coverage: z.object({
+      resource_observation_count: z.string(),
+      input: TokenUsageCounterCoverageReadSchema,
+      output: TokenUsageCounterCoverageReadSchema,
+      total: TokenUsageCounterCoverageReadSchema,
+      cache_read: TokenUsageCounterCoverageReadSchema.optional(),
+      cache_write: TokenUsageCounterCoverageReadSchema.optional(),
+      source_completeness: UsageSourceCompletenessSchema.catch('unknown'),
+    }),
+  })
+  .transform((metrics) => {
+    if (metrics.state !== 'unavailable') return metrics;
+    return {
+      ...metrics,
+      input: null,
+      output: null,
+      total: null,
+      ...(metrics.cache_read === undefined ? {} : { cache_read: null }),
+      ...(metrics.cache_write === undefined ? {} : { cache_write: null }),
+    };
+  });
+
+const AnalyticsTokenMetricsMetaSchema = z.object({
+  other_user_usage_restricted: z.boolean().optional(),
+  metrics_version: z.string(),
+  requested_measure: z.string(),
+  org_id: z.string(),
+  start_date: z.string(),
+  end_date: z.string(),
+  clock: z.string(),
+  population: z.string(),
+  as_of: z.string().nullable(),
+  derived_metric_basis: z.record(z.string()).optional(),
+  native_count_basis: z
+    .object({
+      sessions: z.string().optional(),
+      messages: z.string().optional(),
+      merged_prs: z.string().optional(),
+      completed_tickets: z.string().optional(),
+    })
+    .optional(),
+});
+
+// Preserve native count fields without tying them to eligible token counters.
+const AnalyticsTokenNativeCountShape = {
+  sessions: z.number().nullable().optional(),
+  messages: z.number().nullable().optional(),
+  merged_prs: z.number().nullable().optional(),
+  completed_tickets: z.number().nullable().optional(),
+};
+export const AnalyticsTokenNativeCountsSchema = wireRole(
+  z.object(AnalyticsTokenNativeCountShape),
+  'read'
+);
+const NativeCountWriteSchema = z
+  .number()
+  .int()
+  .nonnegative()
+  .max(Number.MAX_SAFE_INTEGER)
+  .nullable()
+  .optional();
+const AnalyticsTokenNativeCountWriteShape = {
+  sessions: NativeCountWriteSchema,
+  messages: NativeCountWriteSchema,
+  merged_prs: NativeCountWriteSchema,
+  completed_tickets: NativeCountWriteSchema,
+};
+
+const TokenBreakdownCountWriteSchema = NativeCountWriteSchema.unwrap();
+const TokenBreakdownStatisticsSchema = z
+  .record(z.string().nullable())
+  .optional();
+const TokenBreakdownStatisticsWriteSchema = z
+  .record(
+    z
+      .string()
+      .regex(/^(0|[1-9][0-9]*)(\.[0-9]+)?$/)
+      .nullable()
+  )
+  .optional();
+const TokenBreakdownRelatedSchema = z.object({
+  relation: z.string(),
+  id: z.string().nullable(),
+  dimensions: z.record(z.string().nullable()),
+  native_counts: z.record(z.number().nullable()).optional(),
+  usage_metrics: z.object({ tokens: CanonicalTokenMetricsSchema }).optional(),
+});
+const TokenBreakdownRelatedWriteSchema = TokenBreakdownRelatedSchema.extend({
+  native_counts: z.record(TokenBreakdownCountWriteSchema).optional(),
+  usage_metrics: z
+    .object({ tokens: CanonicalTokenMetricsWriteSchema })
+    .optional(),
+});
+
+export const AnalyticsTokenMetricsResponseSchema = z.object({
+  data: z.array(
+    z.object({
+      ...AnalyticsTokenNativeCountShape,
+      date: z.string().nullable().optional(),
+      dimensions: z.record(z.string().nullable()),
+      native_counts: z.record(z.number().nullable()).optional(),
+      statistics: TokenBreakdownStatisticsSchema,
+      related: z.array(TokenBreakdownRelatedSchema).optional(),
+      usage_metrics: z.object({ tokens: CanonicalTokenMetricsSchema }),
+    })
+  ),
+  summary: z.object({
+    ...AnalyticsTokenNativeCountShape,
+    native_counts: z.record(z.number().nullable()).optional(),
+    statistics: TokenBreakdownStatisticsSchema,
+    usage_metrics: z.object({ tokens: CanonicalTokenMetricsSchema }),
+  }),
+  meta: AnalyticsTokenMetricsMetaSchema,
+});
+
+export const AnalyticsTokenMetricsResponseWriteSchema = wireRole(
+  AnalyticsTokenMetricsResponseSchema.extend({
+    data: z.array(
+      AnalyticsTokenMetricsResponseSchema.shape.data.element.extend({
+        ...AnalyticsTokenNativeCountWriteShape,
+        native_counts: z.record(TokenBreakdownCountWriteSchema).optional(),
+        statistics: TokenBreakdownStatisticsWriteSchema,
+        related: z.array(TokenBreakdownRelatedWriteSchema).optional(),
+        usage_metrics: z.object({ tokens: CanonicalTokenMetricsWriteSchema }),
+      })
+    ),
+    summary: AnalyticsTokenMetricsResponseSchema.shape.summary.extend({
+      ...AnalyticsTokenNativeCountWriteShape,
+      native_counts: z.record(TokenBreakdownCountWriteSchema).optional(),
+      statistics: TokenBreakdownStatisticsWriteSchema,
+      usage_metrics: z.object({ tokens: CanonicalTokenMetricsWriteSchema }),
+    }),
+    meta: AnalyticsTokenMetricsMetaSchema.extend({
+      metrics_version: z.literal('2'),
+      requested_measure: z.literal('tokens'),
+    }),
+  }),
+  'write'
+);

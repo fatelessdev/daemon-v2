@@ -42,6 +42,14 @@ const SYSTEM_BLOCK_PATTERN = new RegExp(
   'g'
 );
 
+/**
+ * Untrusted text as one line that cannot open or close a system block inside
+ * the reminder it is written into.
+ */
+export function toSafeReminderLine(text: string): string {
+  return escapeUserMessageSystemTags(text).replace(/\s+/g, ' ').trim();
+}
+
 /** Recovers what the user typed from a persisted user message. */
 export function stripUserMessageSystemBlocks(text: string): string {
   return text.replace(SYSTEM_BLOCK_PATTERN, '');

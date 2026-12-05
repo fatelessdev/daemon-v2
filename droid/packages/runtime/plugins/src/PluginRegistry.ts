@@ -21,7 +21,9 @@ import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode, isErrnoException } from '@factory/utils/errors';
+import { toClassifiedError } from '@factory/utils/settings';
 
+import { withFileLock } from '../../file-lock/src';
 import {
   INSTALLED_PLUGINS_DIR,
   INSTALLED_PLUGINS_FILE,
@@ -30,12 +32,30 @@ import {
   PLUGIN_SCOPE_PRECEDENCE_RANK,
   PLUGINS_DIR,
 } from './constants';
-import { withFileLock } from '../../auth/src';
+import { formatPluginId } from './pluginId';
 
 import type { PluginOperationOptions } from './types';
 
+/**
+ * Creates a plugin's data directory just before a process that uses it
+ * starts, as Claude Code does. The process still starts when this fails.
+ */
+export async function ensurePluginDataDir(dataPath: string): Promise<void> {
+  try {
+    await fs.promises.mkdir(dataPath, { recursive: true });
+  } catch (error) {
+    logWarn('Failed to create plugin data directory', {
+      cause: toClassifiedError(
+        error,
+        'Plugin data directory could not be created'
+      ),
+    });
+  }
+}
+
 const MARKETPLACES_DIR = 'marketplaces';
 const CACHE_DIR = 'cache';
+const DATA_DIR = 'data';
 const UNREADABLE_REGISTRY_SUFFIX = '.unreadable';
 const MIGRATED_REGISTRY_SUFFIX = '.migrated';
 const ENTRY_FILE_SUFFIX = '.json';
@@ -150,10 +170,10 @@ type LegacyRegistryFile<T> = {
 
 /**
  * The digest of the exact key keeps distinct keys in distinct slots even
- * where the filesystem folds case. Readers take the key from the envelope,
- * so the slug is only for humans.
+ * where the filesystem folds case or the slug maps two keys alike. Readers
+ * never parse the name, so the slug is only for humans.
  */
-function entryFileName(exactKey: string, label: string): string {
+function slotName(exactKey: string, label: string): string {
   const digest = createHash('sha256')
     .update(exactKey, 'utf8')
     .digest('hex')
@@ -163,9 +183,11 @@ function entryFileName(exactKey: string, label: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 40);
-  return slug.length > 0
-    ? `${slug}-${digest}${ENTRY_FILE_SUFFIX}`
-    : `${digest}${ENTRY_FILE_SUFFIX}`;
+  return slug.length > 0 ? `${slug}-${digest}` : digest;
+}
+
+function entryFileName(exactKey: string, label: string): string {
+  return `${slotName(exactKey, label)}${ENTRY_FILE_SUFFIX}`;
 }
 
 // The empty-key guards keep a mutation from writing an envelope the entry
@@ -628,24 +650,28 @@ export class PluginRegistry {
    * clients contend on the same lock while both versions run on one machine.
    */
   private async withKnownMarketplacesLock<T>(
-    operation: () => Promise<T>
+    operation: () => Promise<T>,
+    signal?: AbortSignal
   ): Promise<T> {
     return withFileLock(`${this.getKnownMarketplacesPath()}.lock`, operation, {
       waitMs: INSTALLED_PLUGINS_LOCK_WAIT_MS,
       staleMs: INSTALLED_PLUGINS_LOCK_STALE_MS,
       pollMs: 25,
+      signal,
     });
   }
 
   /**
-   * Serializes a marketplace mutation against every other one in any
-   * process: add, remove, update, and install all move shared clone and
-   * cache directories. The whole clone-publish-write `operation` runs inside
-   * one hold so crash recovery sees a consistent state.
+   * Serializes marketplace mutations across processes. Anything that deletes
+   * or replaces a shared clone or cache directory, or publishes a record
+   * naming one, holds this lock from its read of the registry to its write.
+   * The whole clone-publish-write `operation` runs inside one hold so crash
+   * recovery sees a consistent state.
    */
   async withMarketplaceMutationLock<T>(
     _marketplaceName: string,
-    operation: () => Promise<T>
+    operation: () => Promise<T>,
+    signal?: AbortSignal
   ): Promise<T> {
     return withFileLock(
       path.join(
@@ -658,6 +684,7 @@ export class PluginRegistry {
         waitMs: MARKETPLACE_LOCK_WAIT_MS,
         staleMs: MARKETPLACE_LOCK_STALE_MS,
         pollMs: 50,
+        signal,
       }
     );
   }
@@ -681,7 +708,7 @@ export class PluginRegistry {
         { name, entry },
         options
       );
-    });
+    }, options.signal);
   }
 
   async removeMarketplace(name: string): Promise<boolean> {
@@ -731,6 +758,40 @@ export class PluginRegistry {
     return (await this.getMarketplaceRegistration(name)) !== null;
   }
 
+  /**
+   * The install error for an unregistered marketplace name. Pinned sources
+   * register under `name@pin`, which a lookup by the bare name misses, so the
+   * error suggests the plugin ID on each such registration.
+   */
+  async getMarketplaceNotFoundError(
+    marketplaceName: string,
+    pluginName: string
+  ): Promise<string> {
+    const registry = await this.loadKnownMarketplaces();
+    const pinnedNames = Object.keys(registry)
+      .filter((registeredName) => {
+        const atIndex = registeredName.indexOf('@', 1);
+        return (
+          atIndex !== -1 &&
+          areMarketplaceNamesEquivalent(
+            registeredName.slice(0, atIndex),
+            marketplaceName
+          )
+        );
+      })
+      .sort();
+    const notFound = `Marketplace "${marketplaceName}" not found.`;
+    if (pinnedNames.length === 0) {
+      return `${notFound} Add the marketplace first.`;
+    }
+    const suggestions = pinnedNames
+      .map((name) => `"${formatPluginId(pluginName, name)}"`)
+      .join(', ');
+    return pinnedNames.length === 1
+      ? `${notFound} Did you mean ${suggestions}?`
+      : `${notFound} Did you mean one of ${suggestions}?`;
+  }
+
   // ===========================================================================
   // Installed Plugins Registry
   // ===========================================================================
@@ -745,6 +806,18 @@ export class PluginRegistry {
 
   getPluginsCachePath(): string {
     return path.join(this.getPluginsBasePath(), CACHE_DIR);
+  }
+
+  /**
+   * A plugin's persistent data directory, kept across updates. It is created
+   * on first use; see ensurePluginDataDir.
+   */
+  getPluginDataPath(pluginId: string): string {
+    return path.join(
+      this.getPluginsBasePath(),
+      DATA_DIR,
+      slotName(pluginId, pluginId)
+    );
   }
 
   /**

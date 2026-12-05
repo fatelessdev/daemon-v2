@@ -44,6 +44,8 @@ type StartupPhaseOptions<T> = {
    * phase as cancelled rather than errored.
    */
   signal?: AbortSignal;
+  /** A completed operation can still report that it skipped its work. */
+  outcome?: (result: T) => StartupOperationOutcome;
 };
 
 const recordedRootEvents = new Set<StartupBoundary | StartupMilestone>();
@@ -133,7 +135,7 @@ export async function runBlockingStartupPhase<T>(
         : { [SpanAttribute.FACTORY_STARTUP_STATE_DIGEST]: stateDigest }),
     };
     operationScope.end({
-      outcome: StartupOperationOutcome.Success,
+      outcome: options.outcome?.(result) ?? StartupOperationOutcome.Success,
       ...(Object.keys(attributes).length > 0 ? { attributes } : {}),
     });
     return result;

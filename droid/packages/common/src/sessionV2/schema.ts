@@ -5,7 +5,14 @@ import {
   SessionTagSchema,
   SessionWorktreeMetadataSchema,
 } from '@factory/droid-sdk-core/protocol/session';
-import { FactoryDroidMessageSchema } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  FactoryDroidMessageSchema,
+  MessageReactionSchema,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  readableListSchema,
+  tolerantPinnedOptional,
+} from '@factory/droid-sdk-core/protocol/shared';
 
 import { PrincipalKindSchema } from '../api/service-accounts/schemas';
 import { BulkSessionFilterSchema } from '../api/sessions/schemas';
@@ -76,6 +83,13 @@ export const FactoryDroidSessionSchema =
   FactoryDroidSessionListItemSchema.extend({
     messages: z.array(FactoryDroidMessageSchema),
     droidRequestId: z.string().nullable().optional(),
+    /**
+     * The cloud copy of every reaction on the session's messages, absent
+     * until its computer first syncs one. Unreadable entries are skipped.
+     */
+    messageReactions: tolerantPinnedOptional(
+      readableListSchema(MessageReactionSchema).optional()
+    ),
   });
 
 export const SessionPaginationSchema = z

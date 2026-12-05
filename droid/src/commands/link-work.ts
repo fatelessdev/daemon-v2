@@ -5,10 +5,10 @@ import { FetchError } from '@factory/logging/errors';
 import { type ParsedWorkItem, parseWorkItemUrl } from '@factory/utils/workItem';
 
 import { isSessionInBackend } from '@/api/sessions';
+import { getCommandSessionId } from '@/commands/_helpers/commandSession';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
-import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
 
 const CLEAR_KEYWORD = 'clear';
@@ -70,7 +70,7 @@ function createLinkWorkCommand(): SlashCommand {
         });
 
       const input = (rawArgs ?? args.join(' ')).trim();
-      const sessionId = getSessionService().getCurrentSessionId();
+      const sessionId = getCommandSessionId(context);
       const { remoteDroid } = context;
 
       if (sessionId && remoteDroid) {

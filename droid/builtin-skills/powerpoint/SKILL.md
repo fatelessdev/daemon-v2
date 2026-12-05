@@ -1,6 +1,6 @@
 ---
 name: powerpoint
-description: Produce polished PowerPoint presentations (decks, slide shows, pitch decks, any "export to PowerPoint" deliverable). Use whenever the user asks for a PowerPoint, a slide deck, or a presentation.
+description: Create or change PowerPoint decks (.pptx), such as presentations, pitch decks or any "export to PowerPoint" deliverable. Use when the user asks for a slide deck, or to change an existing .pptx.
 ---
 
 # Authoring PowerPoint presentations
@@ -13,6 +13,20 @@ Each slide is a `<section class="slide">` frame of plain HTML styled with inline
 CSS. It is pure content (no scripts, no remote resources), which keeps generation
 safe. Factory validates it, renders each slide, and shows it inline while you
 iterate.
+
+## Changing an existing file
+
+When the user asks to change or fill in an existing `.pptx`, skip the HTML
+source and conversion steps below and work on the user's file.
+
+{{EDIT_EXISTING_FILE}}
+
+For a deck:
+
+- Edit it with python-pptx, which keeps the layouts and formatting of the
+  parts it does not change.
+- After saving, reopen it and check that the slides you changed show the new
+  content and the slide count is what you expect.
 
 ## How to produce the deck
 
@@ -41,8 +55,9 @@ iterate.
 
 ## What to tell the user
 
-Talk about it as a **PowerPoint** and link the finished `outputs/*.pptx` path.
-Never mention HTML, CSS, the conversion script, or the slide markup format.
+Talk about it as a **PowerPoint**. For a new deck, link the finished
+`outputs/*.pptx` path; for a changed one, link the path you saved it to. Never
+mention HTML, CSS, the conversion script, or the slide markup format.
 
 ## Slide rules (these are enforced — stay within them)
 

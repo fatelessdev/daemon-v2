@@ -1,6 +1,14 @@
 import type { ExecCommandOptions } from '@/commands/types';
 
 /**
+ * How long exec's shutdown waits for the files of the worktree it removed
+ * to be deleted before it says where they are. Also what its removal hook
+ * declares to the shutdown chain, whose own timeout would otherwise end the
+ * wait first and fail a run that finished.
+ */
+export const EXEC_WORKTREE_DELETION_WAIT_MS = 30_000;
+
+/**
  * Exec flags that have no effect under `--input-format stream-jsonrpc`, where
  * the JSON-RPC client configures each session through its own requests. They
  * are still validated, so a malformed value fails before the server starts.
@@ -10,6 +18,8 @@ import type { ExecCommandOptions } from '@/commands/types';
 export const STREAM_JSONRPC_IGNORED_FLAGS: readonly {
   flag: string;
   isSet: (options: ExecCommandOptions) => boolean;
+  /** Warned about when set, but left out of help with the flag itself. */
+  hiddenFromHelp?: boolean;
 }[] = [
   { flag: '-m/--model', isSet: (options) => options.model !== undefined },
   { flag: '--auto', isSet: (options) => options.auto !== undefined },
@@ -49,5 +59,10 @@ export const STREAM_JSONRPC_IGNORED_FLAGS: readonly {
   {
     flag: '--session-title',
     isSet: (options) => options.sessionTitle !== undefined,
+  },
+  {
+    flag: '--fusion',
+    isSet: (options) => options.fusion === true,
+    hiddenFromHelp: true,
   },
 ];

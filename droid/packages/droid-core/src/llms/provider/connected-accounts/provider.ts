@@ -1,4 +1,5 @@
 import { MetaError } from '@factory/logging/errors';
+import { mergeHeaders } from '@factory/utils/api/fetch';
 import { CREDENTIAL_SOURCE_BASE_URLS } from '@factory/utils/llm';
 import { isBedrockCustomModel } from '@factory/utils/models';
 
@@ -7,6 +8,7 @@ import { LeasedCredentialError } from './errors';
 import { getCredentialSourceLabel, isCredentialSourceBaseUrl } from './utils';
 
 import type {
+  LeasedCredential,
   LeasedCredentialProvider,
   ResolveLeasedCredentialModelRequest,
 } from '../../client/types';
@@ -23,6 +25,23 @@ interface ConnectedAccountCredentialProviderOptions {
   isRefusal?: (error: unknown) => boolean;
   /** True when a failure means the cached token's grant is gone. */
   shouldInvalidateCredential?: (error: unknown) => boolean;
+  /**
+   * Headers the provider's route requires on every request. They replace a
+   * model's own `extraHeaders` of the same name in any letter case.
+   */
+  extraHeaders?: Readonly<Record<string, string>>;
+  /**
+   * Headers derived from the person's lease, such as the team they bill to.
+   * They replace `extraHeaders` and the model's own headers of the same name.
+   */
+  leaseHeaders?: (
+    credential: LeasedCredential
+  ) => Readonly<Record<string, string>>;
+  /**
+   * Request header the provider's route derives prompt cache affinity from.
+   * It carries the request's prompt cache key.
+   */
+  sessionAffinityHeader?: string;
 }
 
 /**
@@ -43,12 +62,23 @@ export class ConnectedAccountCredentialProvider implements LeasedCredentialProvi
 
   private readonly invalidatesCredential: (error: unknown) => boolean;
 
+  private readonly extraHeaders: Readonly<Record<string, string>> | undefined;
+
+  private readonly leaseHeaders:
+    | ((credential: LeasedCredential) => Readonly<Record<string, string>>)
+    | undefined;
+
+  private readonly sessionAffinityHeader: string | undefined;
+
   constructor({
     credentialSource,
     supportsClientToolSearch = true,
     unsupportedResponsesFields = [],
     isRefusal = () => false,
     shouldInvalidateCredential = () => false,
+    extraHeaders,
+    leaseHeaders,
+    sessionAffinityHeader,
   }: ConnectedAccountCredentialProviderOptions) {
     this.credentialSource = credentialSource;
     this.supportsClientToolSearch = supportsClientToolSearch;
@@ -56,6 +86,9 @@ export class ConnectedAccountCredentialProvider implements LeasedCredentialProvi
     this.unsupportedResponsesFields = unsupportedResponsesFields;
     this.refusal = isRefusal;
     this.invalidatesCredential = shouldInvalidateCredential;
+    this.extraHeaders = extraHeaders;
+    this.leaseHeaders = leaseHeaders;
+    this.sessionAffinityHeader = sessionAffinityHeader;
   }
 
   appliesTo(customModel: CustomModel): boolean {
@@ -67,7 +100,8 @@ export class ConnectedAccountCredentialProvider implements LeasedCredentialProvi
 
   /**
    * Returns the model with the leased access token in `apiKey`, so the
-   * request path sends it as a bearer credential exactly like a static key.
+   * request path sends it as a bearer credential exactly like a static key,
+   * and with the provider's required headers in `extraHeaders`.
    * The base URL is re-checked here, after settings resolution, because a
    * historical settings row can bypass the schema refinement and the token
    * must never leave for another host.
@@ -94,12 +128,26 @@ export class ConnectedAccountCredentialProvider implements LeasedCredentialProvi
         `${this.label} is not available in this environment.`
       );
     }
-    const accessToken = await credentials.getAccessToken({
-      forceRefresh,
-      rejectedAccessToken,
-      signal,
-    });
-    return { ...customModel, apiKey: accessToken };
+    const request = { forceRefresh, rejectedAccessToken, signal };
+    if (this.leaseHeaders) {
+      const credential = await credentials.getCredential(request);
+      return {
+        ...customModel,
+        apiKey: credential.accessToken,
+        extraHeaders: mergeHeaders(
+          customModel.extraHeaders,
+          this.extraHeaders,
+          this.leaseHeaders(credential)
+        ),
+      };
+    }
+    const accessToken = await credentials.getAccessToken(request);
+    if (!this.extraHeaders) return { ...customModel, apiKey: accessToken };
+    return {
+      ...customModel,
+      apiKey: accessToken,
+      extraHeaders: mergeHeaders(customModel.extraHeaders, this.extraHeaders),
+    };
   }
 
   shapeResponsesParams<T extends object>(params: T): T {
@@ -109,6 +157,11 @@ export class ConnectedAccountCredentialProvider implements LeasedCredentialProvi
       Reflect.deleteProperty(copy, field);
     }
     return copy;
+  }
+
+  sessionAffinityHeaders(promptCacheKey: string): Record<string, string> {
+    if (!this.sessionAffinityHeader || !promptCacheKey) return {};
+    return { [this.sessionAffinityHeader]: promptCacheKey };
   }
 
   isRefusal(error: unknown): boolean {

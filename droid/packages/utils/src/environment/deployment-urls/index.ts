@@ -76,11 +76,13 @@ export function isManagedPremBaseHost(
 ): boolean {
   const normalized = HttpBaseHostSchema.safeParse(configuredBaseHost);
   if (!normalized.success) return false;
+  // Compare origins, not spellings: case and explicit default ports name
+  // the same managed server, while a non-default port stays distinct.
+  const origin = new URL(normalized.data).origin;
   return (
-    normalized.data === getManagedPremBaseUrl(tier.deploymentEnv, region) ||
+    origin === getManagedPremBaseUrl(tier.deploymentEnv, region) ||
     (tier.isProductionTier &&
-      normalized.data ===
-        getManagedPremBaseUrl(DeploymentEnv.Production, region))
+      origin === getManagedPremBaseUrl(DeploymentEnv.Production, region))
   );
 }
 

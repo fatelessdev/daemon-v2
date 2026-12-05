@@ -2,10 +2,16 @@ import { Box, Text } from 'ink';
 
 import { MissionV2SessionKind } from '@factory/common/session';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
-import { resolveMissionOrchestratorCompactionTokenLimit } from '@factory/utils/mission';
+import { SettingsOrigin } from '@factory/runtime/settings';
+import {
+  isCustomModelOfferedToMissionAgents,
+  resolveMissionOrchestratorCompactionTokenLimit,
+} from '@factory/utils/mission';
+import { clampReasoningEffortForConfig } from '@factory/utils/models/policy';
 import {
   getMissionV2SessionTagMetadata,
-  setMissionV2AgentModelSettings,
+  missionV2AgentModelSettingsPatch,
+  upsertMissionV2SessionTag,
 } from '@factory/utils/session';
 
 import { getMissionDefaultsAccess } from '@/api/missionDefaults';
@@ -23,13 +29,13 @@ import type { MissionSettingsProps } from '@/components/mission-roster/types';
 import {
   getMissionAgentMachinesValue,
   getMissionModelName,
-  getMissionModelReasoning,
   getMissionSettingsRows,
   getMissionSettingText,
   getMissionSettingsRowBudget,
   insertMissionRosterActionHints,
   nextAgentModelSettings,
   nextOrchestratorModelSettings,
+  useMissionAgentMachines,
 } from '@/components/mission-roster/utils';
 import { ModelSelector } from '@/components/ModelSelector';
 import { ReasoningEffortSelector } from '@/components/ReasoningEffortSelector';
@@ -37,7 +43,6 @@ import { KeypressLayer } from '@/contexts/enums';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useMissionDefaults } from '@/hooks/useMissionDefaults';
 import {
-  useDefaultSessionSettings,
   useLoadedSessionSettings,
   useSessionAvailableModels,
 } from '@/hooks/useSessionSettings';
@@ -47,9 +52,15 @@ import { isKey } from '@/keyboard/keyEventMatcher';
 import { useAvailableModels } from '@/models/availability';
 import { getReasoningEffortDisplayName } from '@/models/config';
 import { getRemoteDaemonMachineId } from '@/services/droids-view/droidState';
+import { getSettingsService } from '@/services/SettingsService';
+import { LOCAL_SESSION_MODELS } from '@/utils/constants';
 import { displayWidth, padEndByDisplayWidth } from '@/utils/displayWidth';
+import {
+  getRemoteSessionModelSource,
+  getSessionModelReasoning,
+} from '@/utils/modelUtils';
 
-import type { MissionV2AgentModelSettings } from '@factory/common/session';
+import type { MissionV2AgentModelSettings } from '@factory/droid-sdk-core/protocol/session';
 
 const LABEL_GAP = 2;
 
@@ -84,8 +95,11 @@ export function MissionSettings({
   const sessionModels = useSessionAvailableModels(
     isRemote ? lead.sessionId : null
   );
-  const localDefaultModelId = useDefaultSessionSettings().model;
+  const modelSource = isRemote
+    ? getRemoteSessionModelSource(sessionModels)
+    : LOCAL_SESSION_MODELS;
   const builtInModels = useAvailableModels();
+  const settingsService = getSettingsService();
 
   const {
     tags,
@@ -100,47 +114,72 @@ export function MissionSettings({
         agentReasoningEffort: metadata.agentReasoningEffort,
       }
     : {};
-  // Each agent's machine picks for Default; the orchestrator's machine
-  // default is the best guess at what that will be, known only for this one.
-  const agentDefaultModelId = isRemote
-    ? undefined
-    : (localDefaultModelId ?? undefined);
-  const agentModelId = agentSettings.agentModel ?? agentDefaultModelId;
+  // Unpinned agents start on the orchestrator's current model and effort.
+  const agentModelId = agentSettings.agentModel ?? orchestratorModelId;
   const agentModelReasoning =
     agentModelId === undefined
       ? undefined
-      : getMissionModelReasoning(agentModelId, sessionModels);
+      : getSessionModelReasoning(agentModelId, modelSource);
   const modelName = (modelId: string) =>
     safeDroidText(getMissionModelName(modelId, sessionModels));
-  const defaultLabel = (name: string | undefined) =>
+  const inheritLabel = (name: string | undefined) =>
     name
-      ? t('common:missionSettings.defaultOption', { name })
-      : t('common:missionSettings.defaultOptionUnknown');
+      ? t('common:missionSettings.inheritOption', { name })
+      : t('common:missionSettings.inheritOptionUnknown');
   // The roster's lead lists no machines, so they come from the orchestrator's
-  // own tags, or the mission on screen's when that is its orchestrator.
-  const orchestratorMetadata = isOrchestrator
-    ? metadata
+  // own tags, or the mission on screen's identity when that is its
+  // orchestrator, placed the same way.
+  const orchestratorTags = isOrchestrator
+    ? tags
     : model.identity?.kind === MissionV2SessionKind.Orchestrator
-      ? model.identity
+      ? upsertMissionV2SessionTag(undefined, { metadata: model.identity })
       : undefined;
+  const orchestratorMachines = useMissionAgentMachines(orchestratorTags);
+  const agentMachines = orchestratorTags ? orchestratorMachines : undefined;
+  // The custom models the model picker lists: the remote orchestrator's, or
+  // this machine's. A custom model only the orchestrator's machine configures
+  // is offered to agents only while every agent runs there.
+  const agentModelIds = [
+    ...builtInModels,
+    ...(
+      sessionModels?.filter((sessionModel) => sessionModel.isCustom) ??
+      settingsService.getCustomModels()
+    )
+      .filter((customModel) =>
+        isCustomModelOfferedToMissionAgents({
+          model: customModel,
+          isOrganizationModel:
+            settingsService.getModelSource(customModel.id) ===
+            SettingsOrigin.OrgRemote,
+          machines: agentMachines?.machines ?? [],
+          orchestratorComputerId: getRemoteDaemonMachineId(lead.machineId),
+        })
+      )
+      .map((customModel) => customModel.id),
+  ];
   const canSave = orchestratorModelId !== undefined && !roster.settingsSaving;
   const canSaveAgents = canSave && isOrchestrator;
 
   const saveAgentSettings = (next: MissionV2AgentModelSettings) => {
-    const nextTags = setMissionV2AgentModelSettings(tags, next);
-    if (nextTags) void roster.saveSettings({ tags: nextTags });
+    const tagPatch = missionV2AgentModelSettingsPatch(tags, next);
+    if (tagPatch) void roster.saveSettings({ tagPatch, tagPatchBase: tags });
   };
   const closePicker = closeSettingsPicker;
 
   const label = (row: MissionSettingsRow) => getMissionSettingText(row).label;
-  const agentModelDefaultLabel = defaultLabel(
-    agentDefaultModelId === undefined
+  const agentModelDefaultLabel = inheritLabel(
+    orchestratorModelId === undefined
       ? undefined
-      : modelName(agentDefaultModelId)
+      : modelName(orchestratorModelId)
   );
-  const agentEffortDefaultLabel = defaultLabel(
-    agentModelReasoning &&
-      getReasoningEffortDisplayName(agentModelReasoning.defaultReasoningEffort)
+  // A pinned model that lacks the orchestrator's effort starts on its own
+  // default, as the agent's daemon fits it at spawn.
+  const inheritedAgentEffort =
+    orchestratorEffort && agentModelReasoning
+      ? clampReasoningEffortForConfig(agentModelReasoning, orchestratorEffort)
+      : orchestratorEffort;
+  const agentEffortDefaultLabel = inheritLabel(
+    inheritedAgentEffort && getReasoningEffortDisplayName(inheritedAgentEffort)
   );
   const values: Record<MissionSettingsRow, string> = {
     [MissionSettingsRow.OrchestratorModel]: orchestratorModelId
@@ -224,7 +263,7 @@ export function MissionSettings({
             nextOrchestratorModelSettings({
               modelId,
               currentEffort: orchestratorEffort,
-              sessionModels,
+              modelSource,
             })
           );
         }}
@@ -236,14 +275,16 @@ export function MissionSettings({
     picker === MissionSettingsRow.OrchestratorReasoning &&
     orchestratorModelId
   ) {
+    const orchestratorModelReasoning = getSessionModelReasoning(
+      orchestratorModelId,
+      modelSource
+    );
     return (
       <ReasoningEffortSelector
         title={label(picker)}
         currentEffort={orchestratorEffort}
-        supportedEfforts={
-          getMissionModelReasoning(orchestratorModelId, sessionModels)
-            .supportedReasoningEfforts
-        }
+        supportedEfforts={orchestratorModelReasoning.supportedReasoningEfforts}
+        disabledEfforts={orchestratorModelReasoning.disabledReasoningEfforts}
         onSelect={(reasoningEffort) => {
           closePicker();
           void roster.saveSettings({ reasoningEffort });
@@ -260,9 +301,8 @@ export function MissionSettings({
           agentSettings.agentModel ?? MISSION_SETTINGS_DEFAULT_OPTION_ID
         }
         currentReasoningEffort={agentSettings.agentReasoningEffort}
-        // An agent's machine starts it on a custom model it has no
-        // configuration for, which fails at its first model call.
-        compatibleModelsOnly={builtInModels}
+        sessionModels={sessionModels}
+        compatibleModelsOnly={agentModelIds}
         additionalOptions={[
           {
             id: MISSION_SETTINGS_DEFAULT_OPTION_ID,
@@ -284,7 +324,7 @@ export function MissionSettings({
             nextAgentModelSettings({
               current: agentSettings,
               modelId,
-              sessionModels,
+              modelSource,
             })
           );
         }}
@@ -308,6 +348,7 @@ export function MissionSettings({
             ? supported
             : [...supported, agentReasoningEffort]
         }
+        disabledEfforts={agentModelReasoning?.disabledReasoningEfforts}
         defaultOption={{
           label: agentEffortDefaultLabel,
           onSelect: () => {
@@ -334,12 +375,7 @@ export function MissionSettings({
   const inherited = [
     {
       label: t('common:missionSettings.agentsRunOn'),
-      value: orchestratorMetadata
-        ? getMissionAgentMachinesValue({
-            machines: orchestratorMetadata.machines ?? [],
-            defaultMachineLabel: orchestratorMetadata.defaultMachineLabel,
-          })
-        : '',
+      value: agentMachines ? getMissionAgentMachinesValue(agentMachines) : '',
       note: t('common:missionSettings.agentsRunOnNote'),
     },
     {

@@ -18,6 +18,7 @@ import {
   AIRGAP_AGENT_TOOL_IDS,
   AIRGAP_BASE_TOOL_IDS,
   AIRGAP_LEAD_TOOL_IDS,
+  AIRGAP_LOOP_TOOL_IDS,
   AIRGAP_SUBAGENT_TOOL_IDS,
   airgapPathDenial,
   buildAirgapBwrapArgv,
@@ -129,7 +130,6 @@ describe('hackbot-airgap', () => {
       ...AIRGAP_LEAD_TOOL_IDS,
       'fetch_url',
       'web_search',
-      'create-listener',
       'ask-user',
       'propose-workstream',
       'search_sessions_cli',
@@ -157,13 +157,14 @@ describe('hackbot-airgap', () => {
           ]);
           const allowed = resolveAirgapRestrictToolIds(requested, kind);
           expect(allowed.length).toBeGreaterThan(0);
-          // No page body ever reaches an airgapped run; create-listener &
-          // loop-cli are allowed only for Orchestrator leads (offline local
-          // disk listeners); WebSearch stays unless narrowed away.
+          // No page body ever reaches an airgapped run; the loop tools are
+          // allowed only for Orchestrator leads; WebSearch stays unless
+          // narrowed away.
           expect(allowed).not.toContain('fetch_url');
           if (kind !== MissionV2SessionKind.Orchestrator) {
-            expect(allowed).not.toContain('create-listener');
-            expect(allowed).not.toContain('loop-cli');
+            for (const loop of AIRGAP_LOOP_TOOL_IDS) {
+              expect(allowed).not.toContain(loop);
+            }
           }
           if (requested.length === 0 || requested.includes('web_search')) {
             expect(allowed).toContain('web_search');

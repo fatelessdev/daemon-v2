@@ -3,14 +3,19 @@ import {
   DELEGATED_SESSION_TASK_TOOL_DESCRIPTION,
   DELEGATION_CUSTOM_DROID_BULLET,
   DELEGATION_PROMPT_SECTION,
-  TASK_REMOTE_EXECUTION_HEADING,
+  DELEGATION_PROMPT_SECTION_OPENAI,
+  FUSION_TASK_TOOL_DESCRIPTION,
 } from '@factory/droid-core/tools/definitions/cli/constants';
+import { ComplexityTier } from '@factory/droid-core/tools/enums';
 import {
   SYSTEM_REMINDER_END,
   SYSTEM_REMINDER_START,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { logException } from '@factory/logging';
 
+import { getTuiModelConfig, modelSupportsImages } from '@/models/config';
+import { isFusionActive } from '@/models/fusion';
+import { getFusionHelperModelId } from '@/models/fusionSidekick';
 import {
   buildBuiltInDroidsDescriptionSection,
   getBuiltInDroidConfigs,
@@ -19,15 +24,14 @@ import {
   getCustomDroidPaths,
   getDroidLoaderSingleton,
 } from '@/services/droids/CustomDroidRegistry';
-import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import {
   isDroidAvailableInSession,
   isDelegatedTurnExitSession,
   isMissionOrchestratorSession,
   isMissionWorkerSession,
 } from '@/services/mission/sessionTags';
-import { getSettingsService } from '@/services/SettingsService';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
+import { isReminderWithSentinel } from '@/utils/systemReminderUtils';
 
 import type { CustomDroid } from '@factory/common/settings';
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
@@ -82,54 +86,33 @@ function truncateDescriptionToBudget(
 }
 
 /**
- * Best-effort check for whether the current session is a mission session.
- * Mission orchestrators/workers must not be nudged toward the Task tool, so
- * the delegation guidance is suppressed for them. Uses a dynamic import to
- * avoid a static dependency on the heavy SessionService module.
+ * Whether the session is a mission session. Mission orchestrators/workers
+ * must not be nudged toward the Task tool, so the delegation guidance is
+ * suppressed for them.
+ */
+function isMissionSession(
+  sessionTags: SessionTag[] | undefined,
+  missionMode: boolean
+): boolean {
+  return (
+    missionMode ||
+    isMissionOrchestratorSession(sessionTags) ||
+    isMissionWorkerSession(sessionTags)
+  );
+}
+
+/**
+ * Best-effort {@link isMissionSession} for the current session. Uses a dynamic
+ * import to avoid a static dependency on the heavy SessionService module.
  */
 async function isMissionSessionActive(): Promise<boolean> {
   try {
     const { getSessionService } = await import('@/services/SessionService');
     const svc = getSessionService();
-    const tags = svc.getCurrentSessionTags?.();
-    return (
-      svc.isMissionMode?.() === true ||
-      isMissionOrchestratorSession(tags) ||
-      isMissionWorkerSession(tags)
+    return isMissionSession(
+      svc.getCurrentSessionTags?.(),
+      svc.isMissionMode?.() === true
     );
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Best-effort check for whether the current session is a delegated session
- * whose host process exits as soon as its turn completes (mission worker or
- * subagent exec). Those sessions cannot deliver a background Task's completed
- * report — the grandchild dies with the exiting host — so their Task
- * description must not promise automatic delivery.
- */
-async function isDelegatedTurnExitSessionActive(): Promise<boolean> {
-  try {
-    const { getSessionService } = await import('@/services/SessionService');
-    const tags = getSessionService().getCurrentSessionTags?.();
-    return isDelegatedTurnExitSession(tags);
-  } catch {
-    return false;
-  }
-}
-
-/**
- * Best-effort check for whether builtin skills are available this session.
- * The remote-execution section only points at the `handoff-to-droid-computer`
- * builtin skill when it will actually be loadable, so the nudge is suppressed
- * when the session disabled builtin skills. Dynamic import keeps this off the
- * static SessionService dependency path.
- */
-async function areBuiltinSkillsEnabled(): Promise<boolean> {
-  try {
-    const { getSessionService } = await import('@/services/SessionService');
-    return getSessionService().areBuiltinSkillsDisabled?.() !== true;
   } catch {
     return false;
   }
@@ -219,42 +202,6 @@ function buildDroidSection(
 
   return lines.join('\n');
 }
-/**
- * Builds the remote execution section of the task tool description. Names the
- * user's preferred computer when configured and directs the model to the
- * ListComputers tool for discovery, so the description never embeds a
- * point-in-time computer list that could go stale.
- */
-function buildRemoteExecutionSection(builtinSkillsEnabled: boolean): string {
-  const preferredComputer = getSettingsService().getPreferredComputer();
-  const targetingLines = preferredComputer
-    ? [
-        `The user's preferred computer is "${preferredComputer}". Pass machine_name: "${preferredComputer}" when the user asks for remote execution without naming a specific computer.`,
-        'To discover other computers, call the ListComputers tool (load it via ToolSearch first if it is not in your current tool list).',
-      ]
-    : [
-        'To discover the available computer names, call the ListComputers tool (load it via ToolSearch first if it is not in your current tool list).',
-      ];
-
-  // Our build removes the skill Factory's handoff line names.
-  const handoffLine: string[] = [];
-
-  return [
-    '',
-    TASK_REMOTE_EXECUTION_HEADING,
-    '',
-    "Subagents can run on one of the org's cloud computers by passing machine_name.",
-    '',
-    ...targetingLines,
-    '',
-    'GUIDANCE:',
-    '- Omit machine_name to run on the local machine. Local execution is the default; only target a cloud computer when the user asks for it or the task clearly requires that machine.',
-    "- Remote subagents operate on the remote machine's filesystem: local file paths mentioned in the prompt do not exist there (image_paths are forwarded automatically and still work).",
-    ...handoffLine,
-    '- If a launch fails because the computer is unavailable, report it to the user.',
-    '- If the user wants remote execution but the target computer is ambiguous, use AskUser to confirm which computer to use before launching.',
-  ].join('\n');
-}
 
 /**
  * Best-effort read of the current session's tags, used to scope
@@ -270,11 +217,12 @@ async function getCurrentSessionTagsSafe(): Promise<SessionTag[] | undefined> {
   }
 }
 
-async function loadValidDroids(): Promise<CustomDroid[]> {
+async function loadValidDroids(
+  sessionTags: SessionTag[] | undefined
+): Promise<CustomDroid[]> {
   try {
     const loader = getDroidLoaderSingleton();
     const droids = await loader.loadAllDroids();
-    const sessionTags = await getCurrentSessionTagsSafe();
     return droids.filter(
       (droid) =>
         droid.validationResult.valid &&
@@ -287,6 +235,7 @@ async function loadValidDroids(): Promise<CustomDroid[]> {
 }
 
 interface DroidCatalogState {
+  sessionTags: SessionTag[] | undefined;
   validDroids: CustomDroid[];
   // On-disk custom droids shadow same-named built-ins at runtime, so this set
   // is used to hide the shadowed built-ins from counts and sections.
@@ -296,70 +245,115 @@ interface DroidCatalogState {
 
 /**
  * Loads the custom-droid catalog once and derives the shadowed-name set and
- * built-in count from that single snapshot, so the Task description and the
- * subagents reminder are computed the same way from one read.
+ * built-in count from that single snapshot. The session tags are read once so
+ * custom and built-in gating see the same session.
  */
 async function loadDroidCatalogState(): Promise<DroidCatalogState> {
-  const validDroids = await loadValidDroids();
+  const sessionTags = await getCurrentSessionTagsSafe();
+  const validDroids = await loadValidDroids(sessionTags);
   const customDroidNames = new Set(
     validDroids
       .map((droid) => droid.metadata.name)
       .filter((name): name is string => Boolean(name))
   );
-  const builtInCount = getBuiltInDroidConfigs(customDroidNames).length;
-  return { validDroids, customDroidNames, builtInCount };
+  const builtInCount = getBuiltInDroidConfigs(
+    sessionTags,
+    customDroidNames
+  ).length;
+  return { sessionTags, validDroids, customDroidNames, builtInCount };
 }
 
 /**
- * Loads once and returns both count and description to avoid duplicate I/O.
- * Built-in droids (worker, explorer) are always available so count >= 2 unless
- * a same-named custom droid shadows one of them.
- *
- * Pass `enableRemoteExecution` when the caller also derives other state from
- * the flag (the Task schema), so description and schema are built from one
- * captured value even if the flag flips mid-registration.
+ * How many droids the current session can launch: its custom droids plus the
+ * built-ins they do not shadow.
  */
-export async function getDroidState(options?: {
-  enableRemoteExecution?: boolean;
-}): Promise<{
-  count: number;
-  description: string | null;
-}> {
+export async function countAvailableDroids(): Promise<number> {
   const { validDroids, builtInCount } = await loadDroidCatalogState();
+  return validDroids.length + builtInCount;
+}
 
-  const count = validDroids.length + builtInCount;
-  if (count === 0) return { count: 0, description: null };
+/** Whether a custom droid is available to a session with these tags. */
+export async function hasCustomDroidsForSession(
+  sessionTags: SessionTag[] | undefined
+): Promise<boolean> {
+  return (await loadValidDroids(sessionTags)).length > 0;
+}
 
-  // Delegated sessions get foreground-only guidance: their host exits with
-  // the turn, so their Tasks run in the foreground.
-  const baseDescription = (await isDelegatedTurnExitSessionActive())
+/**
+ * The Task tool description for one session's turn. Everything that differs
+ * between sessions, or changes within one, is a parameter: the turn's tool
+ * catalog composes the description from current values, so a mode, tag, or
+ * model change is reflected on the next request.
+ */
+export function composeTaskToolDescription({
+  sessionTags,
+  missionMode,
+  hasCustomDroids,
+  useOpenAIDelegationGuidance,
+  fusion,
+}: {
+  sessionTags: SessionTag[] | undefined;
+  missionMode: boolean;
+  hasCustomDroids: boolean;
+  useOpenAIDelegationGuidance: boolean;
+  fusion: boolean;
+}): string {
+  if (fusion) return FUSION_TASK_TOOL_DESCRIPTION;
+  // A delegated session's host exits with the turn and takes any background
+  // grandchild with it, so its description must not promise a later delivery.
+  const baseDescription = isDelegatedTurnExitSession(sessionTags)
     ? DELEGATED_SESSION_TASK_TOOL_DESCRIPTION
     : DEFAULT_TASK_TOOL_DESCRIPTION;
-  const remoteSection =
-    (options?.enableRemoteExecution ??
-    getExecRuntimeConfig().isSubagentsRemoteExecutionEnabled())
-      ? buildRemoteExecutionSection(await areBuiltinSkillsEnabled())
-      : '';
-
-  const delegationActive = !(await isMissionSessionActive());
-  const delegationSection = delegationActive
-    ? DELEGATION_PROMPT_SECTION +
-      (validDroids.length > 0 ? DELEGATION_CUSTOM_DROID_BULLET : '')
-    : '';
-
-  return {
-    count,
-    description: baseDescription + delegationSection + remoteSection,
-  };
+  const delegationSection = isMissionSession(sessionTags, missionMode)
+    ? ''
+    : (useOpenAIDelegationGuidance
+        ? DELEGATION_PROMPT_SECTION_OPENAI
+        : DELEGATION_PROMPT_SECTION) +
+      (hasCustomDroids ? DELEGATION_CUSTOM_DROID_BULLET : '');
+  return baseDescription + delegationSection;
 }
 
 /**
- * Header that identifies a CLI-authored available-subagents reminder. Matched
+ * Header that opens a CLI-authored available-subagents reminder. Matched
  * by header rather than full text because the catalog drifts with custom-droid
  * changes and mission state; consumers only need to know a copy is present.
  */
 const SUBAGENTS_REMINDER_HEADER =
   'Available subagents for the Task tool are listed below.';
+
+/**
+ * Lists the complexity tiers and model-pinned custom droids whose model cannot
+ * view images in a Fusion session.
+ */
+function buildFusionImageSupportSection(validDroids: CustomDroid[]): string {
+  const entries = [
+    ...Object.values(ComplexityTier).map((tier) => ({
+      label: `${tier} complexity`,
+      modelId: getFusionHelperModelId(tier),
+    })),
+    ...validDroids.flatMap((droid) =>
+      droid.metadata.model && droid.metadata.model !== 'inherit'
+        ? [
+            {
+              label: escapeUserMessageSystemTags(droid.metadata.name ?? ''),
+              modelId: droid.metadata.model,
+            },
+          ]
+        : []
+    ),
+  ].filter(({ modelId }) => !modelSupportsImages(modelId));
+  if (entries.length === 0) return '';
+
+  return [
+    '',
+    '',
+    'These subagents run on a model that cannot view images, so do not give them steps that require looking at an image:',
+    ...entries.map(
+      ({ label, modelId }) =>
+        `- ${label}: ${getTuiModelConfig(modelId).displayName}`
+    ),
+  ].join('\n');
+}
 
 /**
  * Builds the available-subagents system reminder, which surfaces the built-in
@@ -374,9 +368,12 @@ export async function buildAvailableSubagentsReminder(options?: {
   // budget when omitted (see `computeCustomDroidListingBudgetChars`).
   workingTokenLimit?: number;
 }): Promise<string> {
-  const { validDroids, customDroidNames, builtInCount } =
+  const { sessionTags, validDroids, customDroidNames, builtInCount } =
     await loadDroidCatalogState();
-  const builtInSection = buildBuiltInDroidsDescriptionSection(customDroidNames);
+  const builtInSection = buildBuiltInDroidsDescriptionSection(
+    sessionTags,
+    customDroidNames
+  );
 
   const count = validDroids.length + builtInCount;
   if (count === 0) return '';
@@ -391,7 +388,12 @@ export async function buildAvailableSubagentsReminder(options?: {
         )
       : '';
 
-  const catalog = builtInSection + customSection;
+  const { getSessionService } = await import('@/services/SessionService');
+  const imageSupportSection = isFusionActive(getSessionService())
+    ? buildFusionImageSupportSection(validDroids)
+    : '';
+
+  const catalog = builtInSection + customSection + imageSupportSection;
   if (catalog.trim() === '') return '';
 
   return `${SYSTEM_REMINDER_START}
@@ -402,8 +404,5 @@ ${SYSTEM_REMINDER_END}`;
 
 /** Whether a text block is a CLI-authored available-subagents reminder. */
 export function isAvailableSubagentsReminder(text: string): boolean {
-  return (
-    text.startsWith(SYSTEM_REMINDER_START) &&
-    text.includes(SUBAGENTS_REMINDER_HEADER)
-  );
+  return isReminderWithSentinel(text, SUBAGENTS_REMINDER_HEADER);
 }

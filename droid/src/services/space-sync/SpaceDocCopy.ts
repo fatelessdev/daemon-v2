@@ -1,20 +1,34 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+import {
+  ContextPathPortabilityProblem,
+  findContextPathPortabilityProblem,
+} from '@factory/droid-sdk-core/protocol/context';
+import { ContextApiError } from '@factory/droid-sdk-ext/node';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
+import { nextRetryDelay } from '@factory/utils/function';
 
 import { isNotFound } from '@/services/space-sync/api';
-import { DocSyncOutcome } from '@/services/space-sync/enums';
+import { FILE_RETRY_SCHEDULE } from '@/services/space-sync/constants';
 import {
+  DocSyncOutcome,
+  LocalCopyGap,
+  LocalCopyKind,
+} from '@/services/space-sync/enums';
+import {
+  CopyGapTracker,
   downloadFile,
   ensureDirectory,
+  errorMessage,
   ensurePrivateDirectory,
   isFileMismatch,
   makeWritable,
   permissionBits,
   readJsonFile,
   removeAll,
+  removeTempFiles,
   resolveInside,
   scanFiles,
   sha256,
@@ -30,6 +44,7 @@ import {
 } from '@/services/space-sync/schema';
 import type {
   CopiedDocument,
+  CopyGapCounts,
   DocCopySyncResult,
   SpaceLayout,
   SpaceSyncApi,
@@ -44,12 +59,66 @@ const READ_ONLY_MODE = 0o444;
 
 const DEFAULT_APPLY_LOCK_WAIT_MS = 5_000;
 
-function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+/** An empty document-copy sync result with fresh arrays on each call. */
+export function emptyDocCopySyncResult(): DocCopySyncResult {
+  return { updated: [], restored: [], removed: [], skipped: [], locked: false };
 }
 
-function emptyResult(): DocCopySyncResult {
-  return { updated: [], restored: [], removed: [], skipped: [], locked: false };
+/** Why syncing one document failed: on the server's side, or writing it here. */
+function gapOf(error: unknown): LocalCopyGap {
+  if (isFileMismatch(error)) return LocalCopyGap.FileMismatch;
+  if (
+    error instanceof MetaError &&
+    error.metadata?.reason === LocalCopyGap.FileRetryPending
+  ) {
+    return LocalCopyGap.FileRetryPending;
+  }
+  if (error instanceof ContextApiError) return LocalCopyGap.ReadFailed;
+  // File system errors carry an errno code such as EACCES or ENOTDIR.
+  return /^E[A-Z]+$/.test(getErrorCode(error) ?? '')
+    ? LocalCopyGap.WriteFailed
+    : LocalCopyGap.ReadFailed;
+}
+
+/**
+ * Windows doesn't refuse all of these: Node writes `name:x` to a hidden
+ * stream of `name`, and creates names like `CON.md` or `drafts.` that most
+ * Windows programs can't open. A name over 255 UTF-8 bytes is left to the
+ * write, since NTFS limits names by UTF-16 code units instead.
+ */
+function windowsCannotStore(docPath: string): boolean {
+  if (process.platform !== 'win32') return false;
+  const problem = findContextPathPortabilityProblem(docPath);
+  return (
+    problem !== undefined &&
+    problem !== ContextPathPortabilityProblem.NameTooLong
+  );
+}
+
+/**
+ * Lowercased paths that are also folders of other paths, and the paths
+ * inside them. Letter case is ignored, as macOS and Windows disks keep
+ * `Notes` and `notes/plan.md` in one place.
+ */
+function fileFolderConflicts(paths: ReadonlySet<string>): Set<string> {
+  const lowered = new Set(
+    Array.from(paths, (docPath) => docPath.toLowerCase())
+  );
+  const conflicts = new Set<string>();
+  for (const docPath of lowered) {
+    for (
+      let end = docPath.indexOf('/');
+      end !== -1;
+      end = docPath.indexOf('/', end + 1)
+    ) {
+      const folder = docPath.slice(0, end);
+      if (lowered.has(folder)) {
+        conflicts.add(folder);
+        conflicts.add(docPath);
+      }
+    }
+  }
+  return conflicts;
 }
 
 /** rmdir, never recursive deletion, preserves nonempty conflicting paths. */
@@ -85,12 +154,15 @@ export class SpaceDocCopy {
 
   private queue: Promise<unknown> = Promise.resolve();
 
+  private readonly gaps: CopyGapTracker;
+
   constructor(
     readonly spaceId: string,
     private readonly api: SpaceSyncApi,
     root?: string
   ) {
     this.layout = getSpaceLayout(spaceId, root);
+    this.gaps = new CopyGapTracker(spaceId, LocalCopyKind.Documents);
   }
 
   private get manifestPath(): string {
@@ -136,49 +208,96 @@ export class SpaceDocCopy {
       const outcome = await withFileLock(this.lockPath, lockWaitMs, () =>
         this.syncLocked()
       );
-      return outcome?.value ?? { ...emptyResult(), locked: true };
+      return outcome?.value ?? { ...emptyDocCopySyncResult(), locked: true };
     });
   }
 
   private async syncLocked(): Promise<DocCopySyncResult> {
-    const result = emptyResult();
+    const result = emptyDocCopySyncResult();
     const manifest = (await this.loadManifest()) ?? {
       version: 1,
       documents: {},
     };
     const remote: ContextDocumentMetadata[] = [];
+    let textOnly = false;
+    let omittedItems = 0;
+    const omittedPaths = new Set<string>();
+    let unnamedOmissions = 0;
     let cursor: string | undefined;
     do {
       const page = await this.api.listDocuments(cursor);
       remote.push(...page.items);
+      textOnly ||= page.textOnly === true;
+      omittedItems += page.omittedItems ?? 0;
+      for (const docPath of page.omittedPaths ?? []) omittedPaths.add(docPath);
+      unnamedOmissions +=
+        (page.omittedItems ?? 0) - (page.omittedPaths?.length ?? 0);
       cursor = page.nextCursor;
     } while (cursor);
     // Code-unit order, so which case-colliding path wins never depends on
     // the machine's locale.
     remote.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
+    // An incomplete listing can't say a missing document was deleted: a
+    // text-only one never names images and PDFs, and an omitted entry is
+    // still that path's document. Their copies stay until a complete listing
+    // settles it. Only an omitted entry without a readable path could be
+    // any document, so then every unlisted copy stays.
+    const remotePaths = new Set(remote.map((item) => item.path));
+    const keptUnlisted = Object.entries(manifest.documents)
+      .filter(
+        ([docPath, entry]) =>
+          !remotePaths.has(docPath) &&
+          (unnamedOmissions > 0 ||
+            omittedPaths.has(docPath) ||
+            (textOnly && entry.contentType !== undefined))
+      )
+      .map(([docPath]) => docPath)
+      .sort();
+    if (keptUnlisted.length > 0) result.keptUnlisted = keptUnlisted;
+    const unlisted = new Set(keptUnlisted);
+
     await ensureDirectory(this.layout.docsDir);
     // Remove obsolete blockers before writes so file/directory transitions
     // converge in one pass. Keep every live remote path, including conflicts.
-    const remotePaths = new Set(remote.map((item) => item.path));
-    result.removed.push(...(await this.removeStrays(remotePaths)));
+    const strays = await this.removeStrays(
+      new Set([...remotePaths, ...unlisted])
+    );
+    result.removed.push(...strays.removed);
+    if (strays.temps > 0) result.orphanTempsRemoved = strays.temps;
     // Paths that differ only by letter case cannot coexist on
-    // case-insensitive file systems (macOS, Windows); the first one wins.
-    const caseOwners = new Map<string, string>();
-    const kept = new Set<string>();
+    // case-insensitive file systems (macOS, Windows); the first one wins,
+    // and a kept copy came first.
+    const caseOwners = new Map(
+      keptUnlisted.map((docPath) => [docPath.toLowerCase(), docPath])
+    );
+    const kept = new Set(unlisted);
+    let conflicts: Set<string> | undefined;
     for (const metadata of remote) {
+      if (windowsCannotStore(metadata.path)) {
+        result.skipped.push({
+          path: metadata.path,
+          reason: "Windows can't store this path",
+          code: LocalCopyGap.NonPortablePath,
+        });
+        continue;
+      }
       const key = metadata.path.toLowerCase();
       const owner = caseOwners.get(key);
       if (owner !== undefined) {
         result.skipped.push({
           path: metadata.path,
           reason: `differs only by letter case from ${owner}`,
+          code: LocalCopyGap.CaseCollision,
         });
         continue;
       }
       caseOwners.set(key, metadata.path);
       try {
         const outcome = await this.syncDocument(metadata, manifest);
+        if (outcome !== DocSyncOutcome.Unchanged) {
+          delete manifest.unreadable?.[metadata.path];
+        }
         if (outcome === DocSyncOutcome.Updated) {
           result.updated.push({
             path: metadata.path,
@@ -190,19 +309,40 @@ export class SpaceDocCopy {
         if (outcome !== DocSyncOutcome.Gone) kept.add(metadata.path);
       } catch (error) {
         if (isFileMismatch(error)) {
+          const previous = manifest.unreadable?.[metadata.path];
+          const attempts =
+            previous?.documentId === metadata.id &&
+            previous.version === metadata.version
+              ? (previous.attempts ?? 1) + 1
+              : 1;
           manifest.unreadable ??= {};
           manifest.unreadable[metadata.path] = {
             documentId: metadata.id,
             version: metadata.version,
+            attempts,
+            // The schedule counts retries from zero, so the first failed
+            // download (`attempts` 1) waits its base delay.
+            retryAt:
+              Date.now() +
+              (nextRetryDelay(FILE_RETRY_SCHEDULE, error, attempts - 1) ??
+                FILE_RETRY_SCHEDULE.maxDelay),
           };
         }
         // One unwritable path (e.g. a document named like an existing
         // directory) must not stop the rest of the copy from syncing. A
         // failed read keeps the previous version rather than dropping it.
         if (manifest.documents[metadata.path]) kept.add(metadata.path);
+        let code = gapOf(error);
+        if (code === LocalCopyGap.WriteFailed) {
+          conflicts ??= fileFolderConflicts(remotePaths);
+          if (conflicts.has(metadata.path.toLowerCase())) {
+            code = LocalCopyGap.PathConflict;
+          }
+        }
         result.skipped.push({
           path: metadata.path,
           reason: errorMessage(error),
+          code,
         });
       }
     }
@@ -214,6 +354,7 @@ export class SpaceDocCopy {
     // A failed version is forgotten once the space holds a different one.
     const live = new Map(remote.map((item) => [item.path, item]));
     for (const [docPath, failed] of Object.entries(manifest.unreadable ?? {})) {
+      if (unlisted.has(docPath)) continue;
       const item = live.get(docPath);
       if (item?.id !== failed.documentId || item.version !== failed.version) {
         delete manifest.unreadable?.[docPath];
@@ -222,38 +363,76 @@ export class SpaceDocCopy {
     if (Object.keys(manifest.unreadable ?? {}).length === 0) {
       delete manifest.unreadable;
     }
-    result.removed.push(
-      ...(await this.removeStrays(new Set(Object.keys(manifest.documents))))
+    const finalStrays = await this.removeStrays(
+      new Set(Object.keys(manifest.documents))
     );
+    result.removed.push(...finalStrays.removed);
     result.removed.sort();
     await writeJsonFile(this.manifestPath, manifest);
+    this.reportGaps(result, { textOnly, omittedItems });
     return result;
   }
 
-  private async removeStrays(kept: ReadonlySet<string>): Promise<string[]> {
+  /** Logs the pass's gaps, by count only, when they changed since the last pass logged. */
+  private reportGaps(
+    result: DocCopySyncResult,
+    listing: { textOnly: boolean; omittedItems: number }
+  ): void {
+    const counts: CopyGapCounts = {};
+    for (const { code } of result.skipped)
+      counts[code] = (counts[code] ?? 0) + 1;
+    if (listing.textOnly) counts[LocalCopyGap.TextOnlyListing] = 1;
+    if (listing.omittedItems > 0) {
+      counts[LocalCopyGap.OmittedListingEntries] = listing.omittedItems;
+    }
+    if (result.keptUnlisted) {
+      counts[LocalCopyGap.KeptUnlisted] = result.keptUnlisted.length;
+    }
+    this.gaps.report(counts, result.skipped.length);
+  }
+
+  /** Removes local files that aren't kept documents, and leftover temp files; returns what it removed. */
+  private async removeStrays(
+    kept: ReadonlySet<string>
+  ): Promise<{ removed: string[]; temps: number }> {
     const removed: string[] = [];
     const scan = await scanFiles(this.layout.docsDir);
-    const localPaths = new Set(scan.files.map((file) => file.relativePath));
+    const localPaths = new Set([
+      ...scan.files.map((file) => file.relativePath),
+      ...scan.temps,
+    ]);
     const caseOwners = new Map(
       Array.from(kept, (docPath) => [docPath.toLowerCase(), docPath])
+    );
+    // Case-insensitive filesystems may retain the old spelling on rename,
+    // such as a directory's, so a path that differs only by case from a kept
+    // one is that document while the kept spelling is absent. On
+    // case-sensitive filesystems, remove a loser beside the exact winner.
+    const isKept = (relativePath: string): boolean => {
+      if (kept.has(relativePath)) return true;
+      const owner = caseOwners.get(relativePath.toLowerCase());
+      return owner !== undefined && !localPaths.has(owner);
+    };
+    // A document may be named like a temp file; only unkept ones are leftovers.
+    const temps = await removeTempFiles(
+      this.spaceId,
+      scan.temps
+        .filter((temp) => !isKept(temp))
+        .map((temp) => this.docFile(temp))
     );
     for (const stray of scan.symlinks) {
       await fs.promises.rm(this.docFile(stray), { force: true });
       removed.push(stray);
     }
     for (const { relativePath } of scan.files) {
-      if (kept.has(relativePath)) continue;
-      // Case-insensitive filesystems may retain the old spelling on rename.
-      // On case-sensitive filesystems, remove a loser beside the exact winner.
-      const owner = caseOwners.get(relativePath.toLowerCase());
-      if (owner !== undefined && !localPaths.has(owner)) continue;
+      if (isKept(relativePath)) continue;
       const filePath = this.docFile(relativePath);
       await makeWritable(filePath);
       await fs.promises.rm(filePath, { force: true });
       removed.push(relativePath);
     }
     await pruneEmptyDirectories(this.layout.docsDir);
-    return removed;
+    return { removed, temps };
   }
 
   private async prepareParents(docPath: string): Promise<void> {
@@ -282,11 +461,13 @@ export class SpaceDocCopy {
     const failed = manifest.unreadable?.[metadata.path];
     if (
       failed?.documentId === metadata.id &&
-      failed.version === metadata.version
+      failed.version === metadata.version &&
+      failed.retryAt !== undefined &&
+      Date.now() < failed.retryAt
     ) {
       throw new MetaError(
-        'The file did not match its recorded size and SHA-256 when downloaded, so it is not downloaded again until the document changes',
-        { reason: 'file_mismatch' }
+        'The file did not match its recorded size and SHA-256 when downloaded, so it is downloaded again later',
+        { reason: LocalCopyGap.FileRetryPending }
       );
     }
     let document: ContextDocument;
@@ -335,7 +516,7 @@ export class SpaceDocCopy {
   }
 
   /**
-   * Writes a text document's body, or an image or PDF's bytes. The bytes are
+   * Writes a text document's body, or an image, PDF or ZIP's bytes. The bytes are
    * downloaded unless the caller already has them; either way the file is
    * only replaced once they are complete.
    */
@@ -408,12 +589,22 @@ export class SpaceDocCopy {
   }
 
   /**
+   * Why this machine's copy can never hold a document at `docPath`, so
+   * neither `apply` nor a later sync writes it; undefined when they can.
+   */
+  unstorableReason(docPath: string): string | undefined {
+    return windowsCannotStore(docPath)
+      ? 'Windows cannot store this path'
+      : undefined;
+  }
+
+  /**
    * Writes a version the caller just published or read into the copy.
    * Does nothing when the copy has not been synced on this machine, already
-   * holds this version intact or a newer one, or holds a document whose path
-   * differs only by letter case, which sync resolves. Returns true when the
-   * copy was updated.
-   * `bytes`, the content of an image or PDF the caller just uploaded, saves
+   * holds this version intact or a newer one, holds a document whose path
+   * differs only by letter case, which sync resolves, or can't store the
+   * path on this platform. Returns true when the copy was updated.
+   * `bytes`, the content of an image, PDF or ZIP the caller just uploaded, saves
    * downloading it again.
    */
   async apply(
@@ -430,7 +621,7 @@ export class SpaceDocCopy {
         lockWaitMs,
         async () => {
           const manifest = await this.loadManifest();
-          if (!manifest) return false;
+          if (!manifest || windowsCannotStore(document.path)) return false;
           const key = document.path.toLowerCase();
           const caseClash = Object.keys(manifest.documents).some(
             (docPath) =>

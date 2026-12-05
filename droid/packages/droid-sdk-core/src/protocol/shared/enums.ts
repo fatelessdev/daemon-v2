@@ -50,6 +50,21 @@ export enum ToolExecutionMode {
   ScriptOnly = 'script_only',
 }
 
+/**
+ * How long Anthropic conversation cache entries live for sessions that wait
+ * on the user. The system prompt is always cached for one hour.
+ * - FiveMinutes: every turn writes five-minute breakpoints
+ * - OneHour: every turn writes one-hour breakpoints
+ * - FiveMinutesWithOneHourKeepalive: turns write five-minute breakpoints, and
+ *   a session left idle sends one keepalive that writes the conversation with
+ *   one-hour breakpoints before the five-minute entry expires
+ */
+export enum AnthropicConversationCacheMode {
+  FiveMinutes = '5m',
+  OneHour = '1h',
+  FiveMinutesWithOneHourKeepalive = '5m-1h-keepalive',
+}
+
 export enum JsonRpcMessageType {
   Request = 'request',
   Response = 'response',
@@ -124,6 +139,24 @@ export enum InvalidCwdReason {
   NotFound = 'not_found',
 }
 
+/** Explicit droid exec input flag; omitted for one-shot prompt input. */
+export enum ExecInputFormat {
+  StreamJson = 'stream-json',
+  StreamJsonrpc = 'stream-jsonrpc',
+}
+
+/** Selected droid exec output flag, independent of the initiating product. */
+export enum ExecOutputFormat {
+  Text = 'text',
+  Json = 'json',
+  StreamJson = 'stream-json',
+  StreamJsonrpc = 'stream-jsonrpc',
+  Acp = 'acp',
+  AcpDaemon = 'acp-daemon',
+  /** Deprecated CLI alias for stream-json; retain the selected spelling. */
+  Debug = 'debug',
+}
+
 export enum ClientType {
   WebDesktop = 'web-desktop',
   WebApp = 'web-app',
@@ -132,6 +165,8 @@ export enum ClientType {
   CLI = 'cli',
   SDK = 'sdk',
   Backend = 'backend',
+  /** Factory iOS app. */
+  Ios = 'ios',
 }
 
 /**
@@ -206,6 +241,34 @@ export enum RelayCloseCode {
    * reject it as a malformed envelope, so the daemon sends `Unauthorized`.
    */
   TamperDetected = 4017,
+  /**
+   * A tunnel client finished its stream: the local socket it was forwarding
+   * sent FIN, so every byte it meant to send has been handed to the relay.
+   * Originates in the CLI and is forwarded by the relay on
+   * `TunnelClientDisconnected`, which is the only way the daemon can tell this
+   * apart from a client that vanished mid-stream — the envelope carries no
+   * other evidence, and the wrong answer either truncates a complete upload or
+   * makes a truncated one look complete. Peers that predate this code send
+   * nothing, the same as a client that cannot tell, and either way the daemon
+   * gets no stream verdict.
+   *
+   * The daemon sends it the other way when its target closed cleanly, and the
+   * relay closes the tunnel client with it. Daemons that predate this send no
+   * code, which the relay delivers as `NORMAL_CLOSURE`.
+   */
+  TunnelStreamEnded = 4018,
+  /**
+   * A tunnel client failed with its stream unfinished: its local socket died
+   * without FIN, or the CLI's own forward failed. The daemon cuts the target's
+   * stream, so the target sees a broken stream instead of a short one that
+   * looks complete. Peers that predate this code send nothing, so the daemon
+   * gets no stream verdict instead of a guess either way.
+   *
+   * The daemon sends it the other way when its target failed, could not be
+   * dialed, or stopped reading, so the client does not take the cut reply for
+   * a whole one.
+   */
+  TunnelStreamAborted = 4019,
 }
 
 export enum Platform {

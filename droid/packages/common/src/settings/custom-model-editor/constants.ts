@@ -2,8 +2,8 @@ import { ModelProvider } from '@factory/droid-sdk-core/protocol/llm';
 
 import { CustomModelEditorGroup } from './enums';
 
+import type { CustomModelConfiguration } from '../types';
 import type { CustomModelProviderPreset } from './types';
-import type { CustomModelConfiguration } from '@factory/droid-sdk-core/protocol/settings';
 
 /** Distinct from empty input because Select options cannot have an empty value. */
 export const CUSTOM_MODEL_DEFAULT_OPTION = '__use-default__';
@@ -34,7 +34,17 @@ export const CUSTOM_MODEL_BEDROCK_PROVIDER_PRESET = {
   modelPlaceholder: 'anthropic.model',
 } satisfies CustomModelProviderPreset;
 
-export const CUSTOM_MODEL_PROVIDER_PRESETS: CustomModelProviderPreset[] = [
+/** Offered only when the editor state enables Azure AI Foundry. */
+export const CUSTOM_MODEL_AZURE_PROVIDER_PRESET = {
+  id: 'azure',
+  label: 'Azure AI Foundry',
+  modelPlaceholder: 'deployment-name',
+} satisfies CustomModelProviderPreset;
+
+export const CUSTOM_MODEL_PROVIDER_PRESETS: Exclude<
+  CustomModelProviderPreset,
+  { id: 'azure' }
+>[] = [
   CUSTOM_MODEL_DEFAULT_PROVIDER_PRESET,
   {
     id: 'openai',
@@ -65,7 +75,10 @@ export const CUSTOM_MODEL_PROVIDER_PRESETS: CustomModelProviderPreset[] = [
   CUSTOM_MODEL_OTHER_PROVIDER_PRESET,
 ];
 
-/** Every canonical field must have an explicit authoring surface on both platforms. */
+/**
+ * Every canonical field must have an explicit authoring surface on both
+ * platforms. New fields belong in Advanced; a test pins the primary form.
+ */
 export const CUSTOM_MODEL_FIELD_SURFACES = {
   model: CustomModelEditorGroup.Model,
   id: CustomModelEditorGroup.Advanced,
@@ -90,7 +103,8 @@ export const CUSTOM_MODEL_FIELD_SURFACES = {
   noImageSupport: CustomModelEditorGroup.Advanced,
   // The Provider picker and nested fields own this container in Form.
   bedrock: CustomModelEditorGroup.Model,
-  baseModelId: 'json',
+  azure: CustomModelEditorGroup.Model,
+  baseModelId: CustomModelEditorGroup.Advanced,
   useInRouter: 'json',
 } as const satisfies Record<
   keyof CustomModelConfiguration,
@@ -107,5 +121,15 @@ export const CUSTOM_MODEL_BEDROCK_FIELD_SURFACES = {
   requestMetadata: CustomModelEditorGroup.Advanced,
 } as const satisfies Record<
   keyof NonNullable<CustomModelConfiguration['bedrock']>,
+  CustomModelEditorGroup | 'json'
+>;
+
+export const CUSTOM_MODEL_AZURE_FIELD_SURFACES = {
+  resource: CustomModelEditorGroup.Model,
+  endpoint: CustomModelEditorGroup.Model,
+  authMethod: CustomModelEditorGroup.Authentication,
+  tenantId: CustomModelEditorGroup.Authentication,
+} as const satisfies Record<
+  keyof NonNullable<CustomModelConfiguration['azure']>,
   CustomModelEditorGroup | 'json'
 >;

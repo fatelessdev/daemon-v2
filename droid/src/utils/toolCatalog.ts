@@ -1,8 +1,11 @@
 import { z } from 'zod';
 import zodToJsonSchema from 'zod-to-json-schema';
 
+import { withoutCatch } from '@factory/utils/schema-docs';
+
 import type { ToolSelectionResult } from '@/commands/types';
 import { buildToolGroups } from '@/exec/tool-groups';
+import { formatToolId, isMcpSelector, resolveMcpSelector } from '@/mcp/utils';
 import { getTUIToolRegistry } from '@/tools/registry';
 import { ToolCategory } from '@/utils/toolCatalog/enums';
 
@@ -55,20 +58,64 @@ export function getToolCategory(toolId: string): ToolCategory {
   return getToolCategoryFromSets(toolId, getCategorySets());
 }
 
+/**
+ * The tools each identifier names, by lower-cased id and llmId. An MCP tool is
+ * also named by the registry id its server and tool names spell, which is its
+ * id unless another live pair spells the same one; then each carries its
+ * `mcp:` selector as its id and the bare spelling names them all.
+ */
 export function buildIdentifierMap(
-  tools: FactoryTool[]
-): Map<string, FactoryTool> {
-  const map = new Map<string, FactoryTool>();
+  tools: readonly FactoryTool[]
+): Map<string, FactoryTool[]> {
+  const map = new Map<string, FactoryTool[]>();
+  const name = (identifier: string, tool: FactoryTool) => {
+    const key = identifier.toLowerCase();
+    const named = map.get(key);
+    if (!named) {
+      map.set(key, [tool]);
+    } else if (!named.includes(tool)) {
+      named.push(tool);
+    }
+  };
   for (const tool of tools) {
-    map.set(tool.id.toLowerCase(), tool);
-    const llmId = tool.llmId ?? tool.id;
-    map.set(llmId.toLowerCase(), tool);
+    name(tool.id, tool);
+    name(tool.llmId, tool);
+    if (tool.mcpIdentity) {
+      name(
+        formatToolId(tool.mcpIdentity.serverName, tool.mcpIdentity.toolName),
+        tool
+      );
+    }
   }
   return map;
 }
 
+/**
+ * The tools `raw` names: the tools an `mcp:<server>[/<tool>]` selector
+ * names by identity ({@link resolveMcpSelector}, which `foldCase` reaches), else
+ * the one tool whose registry id it is, else every tool it names by folded
+ * id, llmId, or the registry id an MCP pair spells, which several live tools
+ * can share. A tool's own id names it alone even where another tool's
+ * provider name folds to the same string.
+ */
+export function resolveToolsByIdentifier(
+  raw: string,
+  identifierMap: ReadonlyMap<string, FactoryTool[]>,
+  tools: readonly FactoryTool[],
+  { foldCase = false }: { foldCase?: boolean } = {}
+): FactoryTool[] {
+  if (isMcpSelector(raw)) {
+    return resolveMcpSelector(raw, tools, { foldCase });
+  }
+  const own = tools.find((tool) => tool.id === raw);
+  if (own) {
+    return [own];
+  }
+  return identifierMap.get(raw.trim().toLowerCase()) ?? [];
+}
+
 function toJsonSchema(schema: z.ZodType): ToolJsonSchema {
-  return zodToJsonSchema(schema, {
+  return zodToJsonSchema(withoutCatch(schema), {
     $refStrategy: 'none',
     target: 'jsonSchema7',
   });
@@ -144,10 +191,9 @@ export function buildToolCatalogResponse(
     const identifierMap = buildIdentifierMap(selection.tools);
     tools = [
       ...new Set(
-        options.toolIds.flatMap((id) => {
-          const tool = identifierMap.get(id.toLowerCase());
-          return tool ? [tool] : [];
-        })
+        options.toolIds.flatMap((id) =>
+          resolveToolsByIdentifier(id, identifierMap, selection.tools)
+        )
       ),
     ];
   }

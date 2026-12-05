@@ -1,6 +1,6 @@
 import { DecisionModelId } from '@factory/common/api/decision-models';
 
-import { DECISION_MODEL_REGISTRY } from './constants';
+import { DECISION_MODEL_REGISTRY, DEFAULT_DECISION_MODEL } from './constants';
 
 import type { DecisionModelConfig } from './types';
 import type { InferenceRegion } from '@factory/common/shared';
@@ -23,6 +23,16 @@ export function getDecisionModel(
   modelId: DecisionModelId
 ): DecisionModelConfig {
   return DECISION_MODEL_REGISTRY[modelId];
+}
+
+/** Resolves an optional caller model ID to its registry config, or undefined when unknown. */
+export function resolveDecisionModel(
+  modelId?: string
+): DecisionModelConfig | undefined {
+  const resolvedId = modelId ?? DEFAULT_DECISION_MODEL;
+  return isDecisionModelId(resolvedId)
+    ? DECISION_MODEL_REGISTRY[resolvedId]
+    : undefined;
 }
 
 /** Whether the model's provider may serve an org inferring in `inferenceRegion`. */

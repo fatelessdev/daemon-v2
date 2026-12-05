@@ -1,72 +1,137 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 
-import type { PermissionQueueEntry } from '@/hooks/types';
+import type { ApprovalDraft, PermissionQueueEntry } from '@/hooks/types';
+import type { BatchToolConfirmationDetails } from '@/types/types';
+
+type Entries = readonly PermissionQueueEntry[];
+
+interface PermissionQueue {
+  entries: Entries;
+  /** Most entries waiting at once since none was: M in "Approval N of M". */
+  total: number;
+}
+
+/** Identifies the form that draws `details`; a new key starts it afresh. */
+export function approvalFormKey(details: BatchToolConfirmationDetails): string {
+  return details.tools.map((tool) => tool.toolUseId).join('\u0000');
+}
 
 /**
- * Maintains the FIFO queue of daemon permission prompts shown by the TUI.
- * Use when multiple relayed permissions can arrive before the first is answered.
+ * One field of an approval's draft as state of the form drawn from it: read
+ * when the form mounts, written with each change and with each draw. A draw
+ * gives it to the entry of a request the daemon asked again while the form
+ * was on screen. A write draws the form and not the app, which holds the
+ * entry.
+ */
+export function useDraft<Field extends keyof ApprovalDraft>(
+  draft: ApprovalDraft | undefined,
+  field: Field
+): [ApprovalDraft[Field], (value: ApprovalDraft[Field]) => void] {
+  const [value, setValue] = useState(draft?.[field]);
+  if (draft) {
+    draft[field] = value;
+  }
+  const write = useCallback(
+    (next: ApprovalDraft[Field]) => {
+      if (draft) {
+        draft[field] = next;
+      }
+      setValue(next);
+    },
+    [draft, field]
+  );
+  return [value, write];
+}
+
+/**
+ * Maintains the FIFO queue of daemon permission prompts shown by the TUI. An
+ * answered entry stays, sent, until the daemon takes the answer, and is not
+ * shown or counted meanwhile; its draft stays with it.
  */
 export function usePermissionQueue() {
-  const [permissionQueue, setPermissionQueue] = useState<
-    PermissionQueueEntry[]
-  >([]);
-  const pendingConfirmation = useMemo(
-    () => permissionQueue[0]?.details ?? null,
-    [permissionQueue]
-  );
-  const pendingPermissionCount = permissionQueue.length;
-
-  // High-water mark of the queue size for the current burst. It provides a
-  // stable denominator so the "Approval N of M" indicator advances
-  // (1 of 3 -> 2 of 3 -> 3 of 3) instead of shrinking as entries resolve.
-  const permissionQueueTotalRef = useRef(0);
-  const [pendingPermissionTotal, setPendingPermissionTotal] = useState(0);
-  useEffect(() => {
-    if (permissionQueue.length === 0) {
-      permissionQueueTotalRef.current = 0;
-      setPendingPermissionTotal((prev) => (prev === 0 ? prev : 0));
-      return;
-    }
-    if (permissionQueue.length > permissionQueueTotalRef.current) {
-      permissionQueueTotalRef.current = permissionQueue.length;
-      setPendingPermissionTotal(permissionQueue.length);
-    }
-  }, [permissionQueue]);
-
-  const removePermissionFromQueue = useCallback((requestId: string) => {
-    setPermissionQueue((prev) =>
-      prev.filter((entry) => entry.requestId !== requestId)
-    );
+  // A send settles between renders and must read the queue it settles in.
+  const queueRef = useRef<PermissionQueue>({ entries: [], total: 0 });
+  const [queue, setQueue] = useState(queueRef.current);
+  const update = useCallback((change: (entries: Entries) => Entries) => {
+    const entries = change(queueRef.current.entries);
+    const waiting = entries.filter((entry) => !entry.sent).length;
+    queueRef.current = {
+      entries,
+      total: waiting === 0 ? 0 : Math.max(queueRef.current.total, waiting),
+    };
+    setQueue(queueRef.current);
   }, []);
+  const waiting = queue.entries.filter((entry) => !entry.sent);
 
   const clearPermissionQueue = useCallback(() => {
-    setPermissionQueue([]);
-  }, []);
+    update(() => []);
+  }, [update]);
 
-  const clearResolvedPermission = useCallback((requestId: unknown) => {
-    if (typeof requestId === 'string') {
-      setPermissionQueue((prev) =>
-        prev.filter((entry) => entry.requestId !== requestId)
+  const clearResolvedPermission = useCallback(
+    (requestId: unknown) => {
+      update((entries) =>
+        typeof requestId === 'string'
+          ? entries.filter((entry) => entry.requestId !== requestId)
+          : []
       );
-      return;
-    }
-    setPermissionQueue([]);
-  }, []);
+    },
+    [update]
+  );
 
-  const enqueuePermission = useCallback((entry: PermissionQueueEntry) => {
-    setPermissionQueue((prev) => {
-      const withoutDuplicate = prev.filter(
-        (existing) => existing.requestId !== entry.requestId
+  const enqueuePermission = useCallback(
+    (delivery: Omit<PermissionQueueEntry, 'sent' | 'draft'>) => {
+      update((entries) => [
+        ...entries.filter((entry) => entry.requestId !== delivery.requestId),
+        { ...delivery, sent: false, draft: {} },
+      ]);
+    },
+    [update]
+  );
+
+  /**
+   * Sends an answer a form gave, unless one to the request is on its way:
+   * the form stays on screen until the next commit, where a second click of
+   * the same read still reaches it. A rejected send returns the approval to
+   * where it stands in the queue.
+   */
+  const answerPermission = useCallback(
+    async (requestId: string, respond: () => Promise<void>) => {
+      const mark = (sent: boolean) => {
+        update((entries) =>
+          entries.map((entry) =>
+            entry.requestId === requestId ? { ...entry, sent } : entry
+          )
+        );
+      };
+      if (
+        queueRef.current.entries.some(
+          (entry) => entry.requestId === requestId && entry.sent
+        )
+      ) {
+        return;
+      }
+      mark(true);
+      try {
+        await respond();
+      } catch (error) {
+        mark(false);
+        throw error;
+      }
+      update((entries) =>
+        entries.filter((entry) => entry.requestId !== requestId)
       );
-      return [...withoutDuplicate, entry];
-    });
-  }, []);
+    },
+    [update]
+  );
 
   return {
-    pendingConfirmation,
-    pendingPermissionCount,
-    pendingPermissionTotal,
-    removePermissionFromQueue,
+    pendingConfirmation: waiting[0]?.details ?? null,
+    /** The request the approval shown asks for. */
+    pendingConfirmationRequestId: waiting[0]?.requestId,
+    pendingConfirmationDraft: waiting[0]?.draft,
+    pendingPermissionCount: waiting.length,
+    pendingPermissionTotal: queue.total,
+    answerPermission,
     clearPermissionQueue,
     clearResolvedPermission,
     enqueuePermission,

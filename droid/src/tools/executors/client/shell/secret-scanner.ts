@@ -1,4 +1,4 @@
-import { execFile } from 'child_process';
+import { spawn } from 'child_process';
 import {
   copyFile,
   mkdir,
@@ -11,14 +11,15 @@ import {
 } from 'fs/promises';
 import { tmpdir } from 'os';
 import path from 'path';
-import { promisify } from 'util';
 
+import { ScanLimitExceededError } from '@factory/utils/secretScrubber';
 import {
   parseGitleaksAllowlistPathPatterns,
   scanGitCommandForSecretContexts as scanGitCommandForSecretContextsShared,
 } from '@factory/utils/secretScrubber/gitDiffScanner';
 
 import { SECRET_SCANNER_MAX_BUFFER } from '@/tools/executors/client/shell/constants';
+import { GitFailureClass } from '@/tools/executors/client/shell/enums';
 import { ScanUnavailableError } from '@/tools/executors/client/shell/errors';
 import type {
   FailedGitExec,
@@ -28,43 +29,14 @@ import type {
 import type {
   GitExecutor,
   GitScanOperation,
+  GitStreamExecutor,
   SecretScanWithContextsResult,
 } from '@factory/utils/secretScrubber/types';
 
-const execFileAsync = promisify(execFile);
 const GITLEAKS_CONFIG_FILE = '.gitleaks.toml';
 const GIT_READ_TIMEOUT_MS = 15_000;
 // Pushes read every unpublished commit's patch, not just a ref or tree.
 const GIT_HISTORY_TIMEOUT_MS = 60_000;
-
-/**
- * Heuristic: was the error raised because execFile's stdout/stderr buffer
- * overflowed? Node sets `code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'` on
- * recent versions; older versions only expose a matching message string.
- */
-function isMaxBufferError(error: unknown): boolean {
-  if (!error || typeof error !== 'object') return false;
-  const err = error as { code?: unknown; message?: unknown };
-  if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return true;
-  if (typeof err.message === 'string' && err.message.includes('maxBuffer')) {
-    return true;
-  }
-  return false;
-}
-
-function isOkExit(
-  error: unknown,
-  okExitCodes: number[] | undefined
-): error is { stdout: string } {
-  return (
-    error instanceof Error &&
-    'code' in error &&
-    typeof error.code === 'number' &&
-    (okExitCodes ?? []).includes(error.code) &&
-    'stdout' in error &&
-    typeof error.stdout === 'string'
-  );
-}
 
 function failedGitExec(
   command: string | undefined,
@@ -85,65 +57,140 @@ function failedGitExec(
   };
 }
 
+// Git's own (English) messages; checked in order, first match wins.
+const GIT_FAILURE_PATTERNS: ReadonlyArray<[GitFailureClass, RegExp]> = [
+  [GitFailureClass.AmbiguousArgument, /both revision and filename/],
+  [GitFailureClass.DubiousOwnership, /detected dubious ownership/],
+  [GitFailureClass.IndexLock, /\.lock': File exists/],
+  [GitFailureClass.UnmergedIndex, /error building trees|: unmerged \(/],
+  [GitFailureClass.NotARepository, /not a git repository/],
+  [GitFailureClass.OutsideRepository, /is outside repository/],
+  [
+    GitFailureClass.MissingObject,
+    /unable to read [0-9a-f]{40}|invalid object [0-7]{6}|could not fetch [0-9a-f]+ from promisor|missing (?:blob|tree|commit) object/,
+  ],
+  [
+    GitFailureClass.BadRevision,
+    /unknown revision|bad revision|bad object|Needed a single revision|not a valid object name|invalid object name/,
+  ],
+];
+
+function classifyGitFailure(stderr: string): GitFailureClass {
+  return (
+    GIT_FAILURE_PATTERNS.find(([, pattern]) => pattern.test(stderr))?.[0] ??
+    GitFailureClass.Other
+  );
+}
+
+// Git ends a refusal with its `fatal:` line; the tail is enough to classify.
+const STDERR_TAIL_LENGTH = 4096;
+
 /**
- * Node.js-specific git executor implementation
+ * Streams a git read to `onChunk`. The deadline covers the whole read,
+ * including the time `onChunk` spends on the output.
  */
-const gitExecutor =
-  (env: NodeJS.ProcessEnv, gitArgs: string[] = []): GitExecutor =>
-  async ({ args, cwd, okExitCodes }) => {
+const gitStreamExecutor =
+  (env: NodeJS.ProcessEnv, gitArgs: string[] = []): GitStreamExecutor =>
+  async ({ args, cwd, okExitCodes }, onChunk) => {
     const timeoutMs =
       args[0] === 'log' ? GIT_HISTORY_TIMEOUT_MS : GIT_READ_TIMEOUT_MS;
+    const deadline = AbortSignal.timeout(timeoutMs);
     const startedAt = performance.now();
-    try {
-      const pending = execFileAsync('git', [...gitArgs, ...args], {
-        cwd,
-        env,
-        encoding: 'utf8',
-        timeout: timeoutMs,
-        maxBuffer: SECRET_SCANNER_MAX_BUFFER,
+    // The deadline cannot fire inside `onChunk`, and time after it is spent
+    // shutting down, which a helper holding stdout open can stretch.
+    let deadlineAt = 0;
+    deadline.addEventListener(
+      'abort',
+      () => {
+        deadlineAt = performance.now();
+      },
+      { once: true }
+    );
+    // Whether a failed read leaves content unscanned is the caller's call:
+    // staging replays, line remaps and base-material probes tolerate one.
+    // The hook reports a failure where it declares the scan unavailable;
+    // `args` and `cwd` never reach telemetry from this security path.
+    const exec = (outcome?: unknown) =>
+      failedGitExec(args[0], outcome, performance.now() - startedAt, timeoutMs);
+    const child = spawn('git', [...gitArgs, ...args], {
+      cwd,
+      env,
+      signal: deadline,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    // stderr can name private paths: it stays in this function and only its
+    // failure class leaves it, never the text.
+    let stderrTail = '';
+    let outputLength = 0;
+    let scanMs = 0;
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderrTail = (stderrTail + chunk).slice(-STDERR_TAIL_LENGTH);
+    });
+    const exited = new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => {
+        if (code === 0 || (code !== null && okExitCodes?.includes(code))) {
+          resolve();
+        } else {
+          reject(Object.assign(new Error('git failed'), { code, signal }));
+        }
       });
-      // Scanner commands never consume interactive input.
-      pending.child?.stdin?.end();
-      const { stdout } = await pending;
-      return stdout || '';
-    } catch (error) {
-      if (isOkExit(error, okExitCodes)) return error.stdout;
-      // Whether a failed read leaves content unscanned is the caller's call:
-      // staging replays, line remaps and base-material probes tolerate one.
-      // The hook reports a failure where it declares the scan unavailable;
-      // `args` and `cwd` never reach telemetry from this security path.
-      const exec = failedGitExec(
-        args[0],
-        error,
-        performance.now() - startedAt,
-        timeoutMs
-      );
-      if (isMaxBufferError(error)) {
-        const joinedArgs = args.join(' ');
-        const message = `Droid-Shield secret scanner could not buffer the full output of \`git ${joinedArgs}\` (diff exceeded the configured buffer size).`;
-        throw new ScanUnavailableError(message, 'maxBuffer', exec);
+    });
+    // Awaited in `finally`; observed now so an early spawn error is handled.
+    exited.catch(() => {});
+    try {
+      child.stdout.setEncoding('utf8');
+      for await (const chunk of child.stdout) {
+        deadline.throwIfAborted();
+        const scanStartedAt = performance.now();
+        onChunk(chunk as string);
+        scanMs += performance.now() - scanStartedAt;
+        outputLength += (chunk as string).length;
       }
-      // execFile does not give deadline kills a distinct error code. Do not
-      // mislabel another SIGTERM before the deadline as a scanner timeout.
-      if (
-        error instanceof Error &&
-        'killed' in error &&
-        error.killed === true &&
-        exec.signal === 'SIGTERM' &&
-        exec.durationMs >= timeoutMs
-      ) {
+      await exited;
+    } catch (error) {
+      if (error instanceof ScanLimitExceededError) {
+        throw new ScanUnavailableError(
+          `Droid-Shield stopped reading \`git ${args.join(' ')}\` at its size limit.`,
+          'maxBuffer',
+          exec()
+        );
+      }
+      if (deadline.aborted) {
         throw new ScanUnavailableError(
           `Droid-Shield's Git ${args[0]} scan exceeded its ${timeoutMs / 1000}-second time limit.`,
           'gitTimeout',
-          exec
+          {
+            ...exec({ signal: 'SIGTERM' }),
+            outputLength,
+            waitedMs: Math.round(deadlineAt - startedAt - scanMs),
+          }
         );
       }
       throw new ScanUnavailableError(
         `Droid-Shield could not read the Git content for \`git ${args[0]}\`.`,
         'gitFailure',
-        exec
+        { ...exec(error), failureClass: classifyGitFailure(stderrTail) }
       );
+    } finally {
+      child.kill();
+      await exited.catch(() => {});
     }
+  };
+
+const gitExecutor =
+  (streamGit: GitStreamExecutor): GitExecutor =>
+  async (params) => {
+    let output = '';
+    await streamGit(params, (chunk) => {
+      output += chunk;
+      if (output.length > SECRET_SCANNER_MAX_BUFFER) {
+        throw new ScanLimitExceededError();
+      }
+    });
+    return output;
   };
 
 const REPLAY_DIR_PREFIX = 'droid-shield-index-';
@@ -181,9 +228,9 @@ function replayUnavailable(): never {
 async function withReplayedIndex<T>(
   { cwd, gitArgs }: Pick<ScopedGitCommand, 'cwd' | 'gitArgs'>,
   operation: Extract<GitScanOperation, { kind: 'commit' }>,
-  read: (git: GitExecutor) => Promise<T>
+  read: (git: GitExecutor, streamGit: GitStreamExecutor) => Promise<T>
 ): Promise<T> {
-  const execGit = gitExecutor(process.env, gitArgs);
+  const execGit = gitExecutor(gitStreamExecutor(process.env, gitArgs));
   const root = tmpdir();
   await removeStaleReplayDirs(root);
   const [indexPath, objectsPath] = (
@@ -219,7 +266,7 @@ async function withReplayedIndex<T>(
         replayUnavailable
       );
     }
-    const git = gitExecutor(
+    const streamGit = gitStreamExecutor(
       {
         ...process.env,
         GIT_INDEX_FILE: index,
@@ -229,9 +276,10 @@ async function withReplayedIndex<T>(
       },
       gitArgs
     );
+    const git = gitExecutor(streamGit);
     // A failed index-only operation leaves the snapshot as it was.
     for (const step of operation.stage) await git(step).catch(() => {});
-    return await read(git);
+    return await read(git, streamGit);
   } finally {
     await rm(dir, { recursive: true, force: true, maxRetries: 3 }).catch(
       () => {}
@@ -243,11 +291,17 @@ async function loadGitleaksAllowlistPathPatterns(
   cwd: string,
   execGit: GitExecutor
 ): Promise<string[]> {
+  // `--show-toplevel` exits 128 without a worktree (a bare repository, or
+  // cwd inside the Git directory), where no worktree config can apply.
+  // `--show-cdup` is no substitute: Git computes it from the physical cwd,
+  // so it misplaces the root when cwd is reached through a symlink.
+  const insideWorkTree = await execGit({
+    args: ['rev-parse', '--is-inside-work-tree'],
+    cwd,
+  });
+  if (insideWorkTree.trim() !== 'true') return [];
   const repoRoot = (
-    await execGit({
-      args: ['rev-parse', '--show-toplevel'],
-      cwd,
-    })
+    await execGit({ args: ['rev-parse', '--show-toplevel'], cwd })
   ).trim();
   const configPath = path.join(repoRoot, GITLEAKS_CONFIG_FILE);
 
@@ -284,7 +338,8 @@ export async function scanGitCommandForSecretContexts({
 }: ScopedGitCommand): Promise<
   SecretScanWithContextsResult & { indexIdentity: string | undefined }
 > {
-  const execGit = gitExecutor(process.env, gitArgs);
+  const streamGit = gitStreamExecutor(process.env, gitArgs);
+  const execGit = gitExecutor(streamGit);
   let operation = requestedOperation;
   if (
     operation.kind === 'push' &&
@@ -315,6 +370,9 @@ export async function scanGitCommandForSecretContexts({
       cwd,
       execGit
     ),
+    excludeSkippedPaths:
+      process.env.GIT_LITERAL_PATHSPECS === undefined &&
+      process.env.GIT_ICASE_PATHSPECS === undefined,
   };
   if (operation.kind === 'push' || operation.stage.length === 0) {
     return {
@@ -322,20 +380,26 @@ export async function scanGitCommandForSecretContexts({
         operation,
         cwd,
         execGit,
+        streamGit,
         options
       )),
       indexIdentity: undefined,
     };
   }
-  return await withReplayedIndex({ cwd, gitArgs }, operation, async (git) => ({
-    ...(await scanGitCommandForSecretContextsShared(
-      operation,
-      cwd,
-      git,
-      options
-    )),
-    indexIdentity: await indexIdentity(cwd, operation.paths, git),
-  }));
+  return await withReplayedIndex(
+    { cwd, gitArgs },
+    operation,
+    async (git, stream) => ({
+      ...(await scanGitCommandForSecretContextsShared(
+        operation,
+        cwd,
+        git,
+        stream,
+        options
+      )),
+      indexIdentity: await indexIdentity(cwd, operation.paths, git),
+    })
+  );
 }
 
 /** Recompute the opaque identity of selected index content after staging. */

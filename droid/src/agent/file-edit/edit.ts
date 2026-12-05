@@ -2,6 +2,7 @@ import {
   validateChange,
   applyChangeByOffset,
   preserveNewlineEnding,
+  soleMatchSpan,
 } from '@factory/droid-core/tools/utils/file-tools-utils';
 import { FileEditChange } from '@factory/droid-core/tools/utils/types';
 import { TOOL_LLM_ID_EDIT } from '@factory/droid-sdk-core/protocol/tools';
@@ -9,8 +10,13 @@ import { MetaError } from '@factory/logging';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 
 import { FileDiffFormat, FileEditFailureKind } from '@/agent/file-edit/enums';
-import type { EditFileWithDiffResult } from '@/agent/file-edit/types';
+import type {
+  ApprovedWrite,
+  EditFileWithDiffResult,
+  FileReadWithMetadata,
+} from '@/agent/file-edit/types';
 import {
+  modifiedSinceReadError,
   validateFileForEdit,
   readFileWithMetadata,
   writeFileContent,
@@ -20,7 +26,7 @@ type PreparedEdit =
   | { success: false; message: string; oldContent?: string }
   | {
       success: true;
-      file: Awaited<ReturnType<typeof readFileWithMetadata>>;
+      file: FileReadWithMetadata;
       oldContent: string;
       newContent: string;
       changesApplied: number;
@@ -29,19 +35,41 @@ type PreparedEdit =
 /**
  * Computes the exact content an Edit would write, without writing it. The
  * confirmation prompt shows this so that what the user approves is what
- * {@link editFileWithDiff} then writes.
+ * {@link editFileWithDiff} then writes; it passes a `read` that records
+ * nothing, so a declined edit leaves no trace in the session.
+ *
+ * With `changedSinceRead`, the file changed on disk since it was last read
+ * (a formatter, a git command, an earlier edit), and the edit is prepared
+ * only where old_str names one place in its current content; anything else
+ * may rest on text the model has not seen and is refused until it reads the
+ * file again.
  */
 export async function prepareEdit(params: {
   filePath: string;
   oldStr: string;
   newStr: string;
   changeAll?: boolean;
+  read?: (filePath: string) => Promise<FileReadWithMetadata>;
+  changedSinceRead?: boolean;
 }): Promise<PreparedEdit> {
-  const { filePath, oldStr, newStr, changeAll = false } = params;
+  const {
+    filePath,
+    oldStr,
+    newStr,
+    changeAll = false,
+    read = readFileWithMetadata,
+    changedSinceRead = false,
+  } = params;
+  const staleRefusal = {
+    success: false,
+    message: modifiedSinceReadError(filePath),
+  } as const;
 
-  const file = await readFileWithMetadata(filePath);
+  const file = await read(filePath);
   if (file.error) {
-    return { success: false, message: file.error };
+    return changedSinceRead
+      ? staleRefusal
+      : { success: false, message: file.error };
   }
 
   const oldContent = file.content!;
@@ -56,9 +84,26 @@ export async function prepareEdit(params: {
   // scrubbed view; splice into the original.
   const matchingContent = scrubSecrets(oldContent);
 
+  if (changedSinceRead) {
+    // Checked before any replacement is built. A span the scrubber masked
+    // does not pin the bytes: an external change can rotate a secret to
+    // another value under the same mask.
+    const span = soleMatchSpan(matchingContent, change);
+    if (
+      span === undefined ||
+      oldContent.length !== matchingContent.length ||
+      oldContent.slice(span.start, span.end) !==
+        matchingContent.slice(span.start, span.end)
+    ) {
+      return staleRefusal;
+    }
+  }
+
   const validation = validateChange(matchingContent, change);
   if (!validation.success) {
-    return { success: false, message: validation.message, oldContent };
+    return changedSinceRead
+      ? staleRefusal
+      : { success: false, message: validation.message, oldContent };
   }
 
   const newContent = applyChangeByOffset(oldContent, matchingContent, change);
@@ -86,14 +131,26 @@ export async function editFileWithDiff(params: {
    * executor can forward an actionable error to the LLM.
    */
   validateContent?: (content: string) => { ok: boolean; llmError?: string };
+  /** What the confirmation showed for this edit; see `writeFileContent`. */
+  approved?: ApprovedWrite | null;
 }): Promise<EditFileWithDiffResult> {
-  const { filePath, oldStr, newStr, changeAll, toolCallId, validateContent } =
-    params;
+  const {
+    filePath,
+    oldStr,
+    newStr,
+    changeAll,
+    toolCallId,
+    validateContent,
+    approved,
+  } = params;
 
   try {
-    // Validate file for editing (includes external change detection)
     const validation = await validateFileForEdit(filePath, toolCallId);
-    if (!validation.success) {
+    // Refused only because the file changed since it was last read: Edit
+    // matches old_str against the current content, so prepareEdit decides.
+    const changedSinceRead =
+      !validation.success && validation.changedSinceRead === true;
+    if (!validation.success && !changedSinceRead) {
       return {
         success: false,
         message: validation.message,
@@ -101,7 +158,13 @@ export async function editFileWithDiff(params: {
       };
     }
 
-    const prepared = await prepareEdit({ filePath, oldStr, newStr, changeAll });
+    const prepared = await prepareEdit({
+      filePath,
+      oldStr,
+      newStr,
+      changeAll,
+      changedSinceRead,
+    });
     if (!prepared.success) {
       return { ...prepared, filePath };
     }
@@ -132,8 +195,8 @@ export async function editFileWithDiff(params: {
 
     // Write the file with toolCallId for timestamp tracking.
     // Pass encoding metadata so the original encoding, line endings,
-    // and BOM are preserved on disk. Pin the bytes we read so the write
-    // aborts if the file changed on disk in the meantime (TOCTOU guard).
+    // and BOM are preserved on disk. Pin the write to the file the edit was
+    // computed from, so it replaces that file or nothing.
     const writeResult = await writeFileContent({
       filePath,
       content: newContent,
@@ -142,8 +205,9 @@ export async function editFileWithDiff(params: {
       legacyEncoding: file.legacyEncoding,
       lineEndings: file.lineEndings,
       hadBOM: file.hadBOM,
-      expectedOldContentBuffer: file.rawBuffer,
+      decided: file.decided,
       toolName: TOOL_LLM_ID_EDIT,
+      approved,
     });
     if (!writeResult.success) {
       return {
@@ -169,8 +233,10 @@ export async function editFileWithDiff(params: {
       oldContentBuffer: writeResult.oldContentBuffer,
       newContent,
       filePath,
+      target: writeResult.target,
       changesApplied,
       diffLines: writeResult.diffLines,
+      ...(changedSinceRead && { appliedAfterExternalChange: true }),
     };
   } catch (error) {
     return {

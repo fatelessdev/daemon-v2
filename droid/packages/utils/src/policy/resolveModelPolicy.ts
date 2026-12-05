@@ -5,7 +5,10 @@ import type {
   PolicyModelId,
   ResolvedModelPolicy,
 } from '@factory/common/policy';
-import type { ModelID } from '@factory/droid-sdk-core/protocol/llm';
+import type {
+  ModelID,
+  ReasoningEffort,
+} from '@factory/droid-sdk-core/protocol/llm';
 
 // Accepts both the strict @factory/common/policy ModelPolicy and the lenient
 // @factory/common/settings ModelPolicy (where allowCustomModels is optional).
@@ -31,6 +34,29 @@ export function canonicalizeModelIds<TModelId extends PolicyModelId>(
   ];
 }
 
+/**
+ * Key every per-model reasoning rule by its canonical registry id, merging
+ * the rules of ids that name the same model and dropping empty ones. Returns
+ * undefined when no model has a disabled level.
+ */
+export function canonicalizeDisabledReasoningEfforts(
+  rules: Readonly<Record<string, readonly ReasoningEffort[]>> | null | undefined
+): Record<string, ReasoningEffort[]> | undefined {
+  if (rules == null) return undefined;
+  const byModelId = new Map<string, Set<ReasoningEffort>>();
+  for (const [modelId, efforts] of Object.entries(rules)) {
+    if (!Array.isArray(efforts) || efforts.length === 0) continue;
+    const canonicalId = resolveModelId(modelId) ?? modelId;
+    const merged = byModelId.get(canonicalId) ?? new Set<ReasoningEffort>();
+    for (const effort of efforts) merged.add(effort);
+    byModelId.set(canonicalId, merged);
+  }
+  if (byModelId.size === 0) return undefined;
+  return Object.fromEntries(
+    [...byModelId].map(([modelId, efforts]) => [modelId, [...efforts]])
+  );
+}
+
 // Interpret a raw ModelPolicy as a normalized ResolvedModelPolicy (allow-all /
 // allowlist / denylist) whose model lists are canonical; see tests for the
 // priority rules.
@@ -46,6 +72,9 @@ export function parseModelPolicy(
     ),
     allowFactoryRouterByok: raw?.allowFactoryRouterByok,
     factoryRouterByokOnly: raw?.factoryRouterByokOnly,
+    disabledReasoningEfforts: canonicalizeDisabledReasoningEfforts(
+      raw?.disabledReasoningEfforts
+    ),
   };
 
   if (!raw) {
@@ -107,6 +136,9 @@ export function serializeModelPolicy(
       : {}),
     ...(resolved.factoryRouterByokOnly !== undefined
       ? { factoryRouterByokOnly: resolved.factoryRouterByokOnly }
+      : {}),
+    ...(resolved.disabledReasoningEfforts !== undefined
+      ? { disabledReasoningEfforts: resolved.disabledReasoningEfforts }
       : {}),
     ...(resolved.blockedModelIds !== undefined &&
     resolved.blockedModelIds.length > 0

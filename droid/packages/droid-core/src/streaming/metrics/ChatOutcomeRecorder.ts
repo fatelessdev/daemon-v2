@@ -1,5 +1,4 @@
 import { UsageSource } from '@factory/common/api/analytics';
-import { LLM_PROXY_UPSTREAM_ERROR_HEADER } from '@factory/common/api/llm-proxy';
 import { PremDeploymentMode } from '@factory/common/api/prem';
 import { ModelID, ApiProvider } from '@factory/droid-sdk-core/protocol/llm';
 import {
@@ -12,23 +11,23 @@ import {
 import { UpstreamTransportFailure } from '@factory/logging/enums';
 import { MetaError, ResponseError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
+import { scrubSecrets } from '@factory/utils/secretScrubber';
 
+import { ChatFailureReason } from '../../core/enums';
+import {
+  classifyLlmFailureReason,
+  classifyLlmRequestFailure,
+  extractHttpStatus,
+  isQuotaExhaustedError,
+} from '../../llms/errors';
 import {
   ChatOutcomeRecorderOptions,
   RecordOutcomeParams,
   RequestMetadata,
   type RequestDiagnostics,
 } from './types';
-import { ChatFailureReason } from '../../core/enums';
-import {
-  classifyLlmFailureReason,
-  extractErrorHeaders,
-  extractHttpStatus,
-  isQuotaExhaustedError,
-} from '../../llms/errors';
-import { RESPONSES_WS_REJECTION_HEADER } from '../../llms/errors/constants';
-import { classifyNetworkFailureCause } from '../../llms/errors/utils';
 
+import type { InferenceRegion } from '@factory/common/shared';
 import type { MetricLabels } from '@factory/logging';
 
 /**
@@ -54,6 +53,8 @@ export class ChatOutcomeRecorder {
 
   private deploymentMode: PremDeploymentMode | undefined;
 
+  private inferenceRegion: InferenceRegion | undefined;
+
   private readonly usageSource: UsageSource | undefined;
 
   private successMetric: Metric;
@@ -70,9 +71,12 @@ export class ChatOutcomeRecorder {
 
   private refusalCategory?: string;
 
-  private byok = false;
+  /** Set only for a custom (BYOK) model: `<configured provider>_byok`. */
+  private byokApiProvider: string | undefined;
 
   private requestDiagnostics?: () => RequestDiagnostics;
+
+  private readonly omitErrorDetailFromLogs: boolean;
 
   constructor(options?: ChatOutcomeRecorderOptions) {
     this.successMetric = options?.successMetric ?? Metric.CHAT_SUCCESS_COUNT;
@@ -82,6 +86,7 @@ export class ChatOutcomeRecorder {
     this.metadata = options?.metadata ?? {};
     this.deploymentMode = options?.deploymentMode;
     this.usageSource = options?.usageSource;
+    this.omitErrorDetailFromLogs = options?.omitErrorDetailFromLogs ?? false;
   }
 
   public setModelId(model: ModelID | string) {
@@ -96,9 +101,15 @@ export class ChatOutcomeRecorder {
     this.metadata = metadata;
   }
 
-  /** Marks a custom (BYOK) model, whose own endpoint bypasses the Factory proxy. */
-  public setByok(byok: boolean) {
-    this.byok = byok;
+  /**
+   * Marks a custom (BYOK) model by its configured provider, which a failure
+   * before any attempt is attributed to. Cancellations record as success.
+   */
+  public setByok(configuredProvider: string | undefined) {
+    this.byokApiProvider =
+      configuredProvider === undefined
+        ? undefined
+        : `${configuredProvider}_byok`;
   }
 
   /** Inspect the final request only when recording a client byte-size failure. */
@@ -112,6 +123,15 @@ export class ChatOutcomeRecorder {
 
   public setDeploymentMode(deploymentMode: PremDeploymentMode) {
     this.deploymentMode = deploymentMode;
+  }
+
+  /**
+   * The inference region admission resolved for the turn. Outcomes recorded
+   * before the region is resolved, or reported without one, stay unlabeled
+   * rather than defaulting to Global.
+   */
+  public setInferenceRegion(inferenceRegion: InferenceRegion | undefined) {
+    this.inferenceRegion = inferenceRegion;
   }
 
   /**
@@ -292,13 +312,17 @@ export class ChatOutcomeRecorder {
       : (reason ?? classifyLlmFailureReason(error));
 
     const metric = success ? this.successMetric : this.failureMetric;
+    const apiProvider =
+      this.apiProvider ??
+      (success ? undefined : this.byokApiProvider) ??
+      'notYetSet';
     const clientFailureLabels =
       !success && metric === Metric.DROID_CHAT_CLIENT_FAILURE_COUNT
         ? this.getClientFailureLabels(error, finalReason)
         : {};
     const labels = {
       modelId: this.modelId ?? 'notYetSet',
-      modelProvider: this.apiProvider ?? 'notYetSet',
+      modelProvider: apiProvider,
       reason: finalReason,
       ...(!success
         ? {
@@ -325,6 +349,9 @@ export class ChatOutcomeRecorder {
       ...this.additionalMetricLabels,
       ...(this.deploymentMode ? { deploymentMode: this.deploymentMode } : {}),
       ...(this.usageSource ? { usageSource: this.usageSource } : {}),
+      ...(this.inferenceRegion
+        ? { inferenceRegion: this.inferenceRegion }
+        : {}),
       ...clientFailureLabels,
       ...(this.refusalCategory
         ? { refusalCategory: this.refusalCategory }
@@ -334,11 +361,14 @@ export class ChatOutcomeRecorder {
 
     // Also record optional count metric with isError label
     if (this.countMetric) {
-      const errorMessage =
-        error instanceof Error
-          ? error.message
+      // Metric labels skip the logger's scrubbing, and provider errors can
+      // echo the credential they rejected.
+      const errorMessage = this.omitErrorDetailFromLogs
+        ? undefined
+        : error instanceof Error
+          ? scrubSecrets(error.message, { redactTelemetryContent: true })
           : error
-            ? String(error)
+            ? scrubSecrets(String(error), { redactTelemetryContent: true })
             : undefined;
       Metrics.addToCounter(this.countMetric, 1, {
         ...labels,
@@ -363,7 +393,8 @@ export class ChatOutcomeRecorder {
       // `error.metadata` would never reach Axiom. Mirrors the extraction
       // pattern used by `logException` in `@factory/logging`.
       const errorMetadata =
-        error instanceof MetaError || error instanceof ResponseError
+        !this.omitErrorDetailFromLogs &&
+        (error instanceof MetaError || error instanceof ResponseError)
           ? error.metadata
           : undefined;
       logWarn('[LLM] Chat route failure', {
@@ -371,9 +402,11 @@ export class ChatOutcomeRecorder {
         ...this.metadata,
         ...this.additionalMetricLabels,
         reason: finalReason,
-        error,
+        ...(this.omitErrorDetailFromLogs
+          ? { errorName: error instanceof Error ? error.name : undefined }
+          : { error }),
         modelId: this.modelId ?? 'notYetSet',
-        apiProvider: this.apiProvider ?? 'notYetSet',
+        apiProvider,
         ...clientFailureLabels,
         ...(metric === Metric.DROID_CHAT_CLIENT_FAILURE_COUNT &&
         finalReason === ChatFailureReason.RequestTooLarge
@@ -390,21 +423,14 @@ export class ChatOutcomeRecorder {
 
   // Client counter only: server counters feed adaptive routing.
   private getClientFailureLabels(error: unknown, reason: string | undefined) {
-    const statusCode = extractHttpStatus(error);
+    const { status, networkCause, upstreamErrorHeader } =
+      classifyLlmRequestFailure(error, {
+        isCustomModel: this.byokApiProvider !== undefined,
+      });
     const errorType =
-      reason === ChatFailureReason.NetworkError
-        ? classifyNetworkFailureCause(error)
-        : undefined;
-    // Only managed HTTP error responses carry it (not BYOK, mid-stream or WS).
-    const headers = extractErrorHeaders(error);
-    const upstreamErrorHeader =
-      this.byok ||
-      statusCode === undefined ||
-      headers?.has(RESPONSES_WS_REJECTION_HEADER)
-        ? undefined
-        : headers?.has(LLM_PROXY_UPSTREAM_ERROR_HEADER);
+      reason === ChatFailureReason.NetworkError ? networkCause : undefined;
     return {
-      ...(statusCode !== undefined && { statusCode }),
+      ...(status !== undefined && { statusCode: status }),
       ...(errorType && { errorType }),
       ...(upstreamErrorHeader !== undefined && { upstreamErrorHeader }),
     };

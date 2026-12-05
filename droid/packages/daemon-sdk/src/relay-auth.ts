@@ -4,8 +4,10 @@ import {
   RelayAuthenticateResponseSchema,
 } from '@factory/droid-sdk-core/protocol/daemon';
 
-import { logWarn, MetaError, OtelTracing } from './deps';
+import { RELAY_AUTH_TIMEOUT_MS } from './constants';
+import { logWarn, OtelTracing } from './deps';
 import {
+  MetaError,
   RelayAuthRejectedError,
   RelayAuthTimeoutError,
   WebSocketConnectionError,
@@ -14,8 +16,6 @@ import {
 import type { DaemonAuthenticationCredential } from './session/types';
 import type { RelayAuthTransport } from './types';
 import type { Context } from '@opentelemetry/api';
-
-const AUTH_TIMEOUT_MS = 10_000;
 
 /**
  * Authenticates an open transport with the relay.
@@ -35,6 +35,7 @@ export function authenticateRelay({
   credential,
   traceContext,
   sharedSessionId,
+  awaitComputerMs,
   signal,
 }: {
   transport: RelayAuthTransport;
@@ -42,8 +43,15 @@ export function authenticateRelay({
   traceContext: Context;
   /** Shared session a member connection drives; see the transport config. */
   sharedSessionId?: string;
+  /**
+   * How long the relay may hold the handshake until the computer's daemon
+   * connects, for a dial made while the computer wakes. Extends the timeout
+   * by the same amount. Relays that predate it answer at once.
+   */
+  awaitComputerMs?: number;
   signal?: AbortSignal;
 }): Promise<{ clientId?: string }> {
+  const timeoutMs = RELAY_AUTH_TIMEOUT_MS + (awaitComputerMs ?? 0);
   return new Promise<{ clientId?: string }>((resolve, reject) => {
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -130,8 +138,8 @@ export function authenticateRelay({
       transport.addErrorListener(handlers.onError);
 
     timer = setTimeout(() => {
-      handlers.settle(() => reject(new RelayAuthTimeoutError(AUTH_TIMEOUT_MS)));
-    }, AUTH_TIMEOUT_MS);
+      handlers.settle(() => reject(new RelayAuthTimeoutError(timeoutMs)));
+    }, timeoutMs);
 
     const _meta: { traceparent?: string; tracestate?: string } =
       OtelTracing.injectContext({}, traceContext);
@@ -149,6 +157,7 @@ export function authenticateRelay({
                   : {}),
               }),
           ...(sharedSessionId ? { sharedSessionId } : {}),
+          ...(awaitComputerMs ? { awaitComputerMs } : {}),
           ...(_meta.traceparent ? { _meta } : {}),
         })
       );

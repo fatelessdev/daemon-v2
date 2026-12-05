@@ -19,6 +19,43 @@ export const CONTEXT_LINE_PREFIX = ' ';
 export const MAX_OLD_STR_MATCH_ERRORS = 50;
 
 /**
+ * Typographic lookalikes models swap for the ASCII characters a file holds
+ * (or the reverse), each mapped to its ASCII form. Every key and value is a
+ * single UTF-16 code unit, so replacing them keeps string offsets aligned.
+ */
+export const TYPOGRAPHIC_EQUIVALENTS: Readonly<Record<string, string>> = {
+  '\u2010': '-',
+  '\u2011': '-',
+  '\u2012': '-',
+  '\u2013': '-',
+  '\u2014': '-',
+  '\u2212': '-',
+  '\u201C': '"',
+  '\u201D': '"',
+  '\u201E': '"',
+  '\u00AB': '"',
+  '\u00BB': '"',
+  '\u2018': "'",
+  '\u2019': "'",
+  '\u201B': "'",
+  '\u00A0': ' ',
+  '\u202F': ' ',
+};
+
+/** Script namespace of every MCP tool: `tools.mcp.<server>.<tool>`. */
+export const MCP_SCRIPT_PATH_ROOT = 'mcp';
+/** Script namespace of every connector tool: `tools.app.<app>.<tool>`. */
+export const CONNECTOR_SCRIPT_PATH_ROOT = 'app';
+/** Script namespace of every editor tool: `tools.ide.<tool>`. */
+export const IDE_SCRIPT_PATH_ROOT = 'ide';
+
+/** How a tool input schema is applied: unknown keys stripped, defaults filled. */
+export const TOOL_INPUT_SCHEMA_POLICY = {
+  removeAdditional: true,
+  useDefaults: true,
+} as const;
+
+/**
  * Model-facing byte budget for a tool result, direct or echoed by a Script's
  * text(), unless the tool declares a wider tier. Over budget, the result
  * keeps its head and tail around one notice (large-output.ts).
@@ -47,6 +84,10 @@ export const SCRUB_CONTEXT_BYTES = 4 * 1024;
  * is identified by the result block's `isError` flag, never by this text.
  */
 export const TOOL_ERROR_PREFIX = 'Error: ';
+
+/** A `cutNotice` where `boundText` placed it, between the kept head and tail. */
+export const CUT_NOTICE_PATTERN =
+  /\n\n\[\.\.\. \d+ bytes cut from the middle of \d+; whole output: [^\n]*\]/u;
 
 /**
  * Comprehensive mapping of file extensions to programming languages.

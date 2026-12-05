@@ -1,15 +1,13 @@
 import Anthropic from '@anthropic-ai/sdk';
 
-import { classifyAnthropicError } from './classifyAnthropicError';
-import { StreamErrorBodySchema } from './schemas';
 import {
   extractHttpStatus,
   LLMError,
   mapStreamReaderError,
 } from '../../errors';
-
-const MODEL_NOT_FOUND_MESSAGE =
-  'Requested model was not found on the API provider';
+import { MODEL_NOT_FOUND_MESSAGE } from '../../errors/constants';
+import { classifyAnthropicError } from './classifyAnthropicError';
+import { StreamErrorBodySchema } from './schemas';
 
 /**
  * The SDK raises an SSE `error` event as a status-less APIError carrying the

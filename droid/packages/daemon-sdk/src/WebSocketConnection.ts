@@ -6,14 +6,8 @@ import { ConnectionState } from '@factory/droid-sdk-core/protocol/daemon';
 import { WebSocketCloseCode } from '@factory/droid-sdk-core/protocol/shared';
 import { TransportFrameType } from '@factory/droid-sdk-core/transport-protocol';
 
-import {
-  logWarn,
-  OtelTracing,
-  SpanName,
-  SpanEvent,
-  SpanAttribute,
-  toError,
-} from './deps';
+import { logWarn, OtelTracing, toError } from './deps';
+import { SpanName, SpanEvent, SpanAttribute } from './enums';
 import { WebSocketConnectionError } from './errors';
 import { raceWithAbort, toWebSocketFrame } from './utils';
 
@@ -30,6 +24,7 @@ interface PhysicalConnectionAttempt {
   controller: AbortController;
   connectionId: string;
   detachAbort: () => void;
+  established: boolean;
   socket?: WebSocket;
   cleanupSocket?: () => void;
 }
@@ -72,6 +67,7 @@ export class WebSocketConnection extends EventEmitter<WebSocketConnectionEvents>
       controller: new AbortController(),
       connectionId: uuidv4(),
       detachAbort: () => {},
+      established: false,
     };
     const onAbort = () => this.endAttempt(attempt, signal?.reason);
     attempt.detachAbort = () => signal?.removeEventListener('abort', onAbort);
@@ -184,6 +180,7 @@ export class WebSocketConnection extends EventEmitter<WebSocketConnectionEvents>
             onOpen: (): void => {
               if (settled || !this.isCurrent(attempt, socket)) return;
               settled = true;
+              attempt.established = true;
               handlers.cleanup();
               span.addEvent(SpanEvent.CONNECTED);
               this.setupOngoingHandlers(attempt, socket);
@@ -297,20 +294,27 @@ export class WebSocketConnection extends EventEmitter<WebSocketConnectionEvents>
   }
 
   private closeSocket(socket: WebSocket): void {
-    if (socket.readyState === WebSocket.OPEN) {
-      socket.close(WebSocketCloseCode.NORMAL_CLOSURE, 'Client disconnect');
-    } else if (socket.readyState === WebSocket.CONNECTING) {
-      // Node's `ws` emits an error before close when a pending dial is
-      // cancelled. Keep that error observed after the attempt's normal
-      // listeners have been detached, then remove the guard on close.
-      const onError = () => {};
-      const onClose = () => {
-        socket.removeEventListener('error', onError);
-        socket.removeEventListener('close', onClose);
-      };
-      socket.addEventListener('error', onError);
-      socket.addEventListener('close', onClose);
-      socket.close();
+    try {
+      if (socket.readyState === WebSocket.OPEN) {
+        socket.close(WebSocketCloseCode.NORMAL_CLOSURE, 'Client disconnect');
+      } else if (socket.readyState === WebSocket.CONNECTING) {
+        // Node's `ws` emits an error before close when a pending dial is
+        // cancelled. Keep that error observed after the attempt's normal
+        // listeners have been detached, then remove the guard on close.
+        const onError = () => {};
+        const onClose = () => {
+          socket.removeEventListener('error', onError);
+          socket.removeEventListener('close', onClose);
+        };
+        socket.addEventListener('error', onError);
+        socket.addEventListener('close', onClose);
+        socket.close();
+      }
+    } catch (error) {
+      // Best-effort close on an already-broken or half-open socket.
+      logWarn('[Daemon] WebSocketConnection error closing socket', {
+        cause: error,
+      });
     }
   }
 
@@ -336,6 +340,14 @@ export class WebSocketConnection extends EventEmitter<WebSocketConnectionEvents>
         new WebSocketConnectionError('WebSocket connection was disconnected')
       );
     }
+  }
+
+  /**
+   * True once the current physical socket has opened and until it closes or is
+   * torn down, including while closing on a half-open socket.
+   */
+  isEstablished(): boolean {
+    return this.attempt?.established === true;
   }
 
   /**

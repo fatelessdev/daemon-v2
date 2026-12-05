@@ -3,9 +3,17 @@ import {
   SLACK_CHANNEL_PATTERN_MIN_LITERAL_LENGTH,
   SlackChannelPatternError,
   SlackMessageSource,
+  SlackTriggerEvent,
 } from '@factory/common/integrations';
 import { MetaError } from '@factory/logging/errors';
-import { validateSlackChannelPattern } from '@factory/utils/integrations';
+import {
+  isValidSlackEmojiName,
+  normalizeSlackEmojiName,
+  resolveSlackTriggerEvents,
+  SlackTriggerConfigProblem,
+  slackTriggerConfigProblem,
+  validateSlackChannelPattern,
+} from '@factory/utils/integrations';
 
 import { fetchSlackChannelDirectory } from '@/api/slackChannels';
 
@@ -21,18 +29,19 @@ import type {
 import type {
   SlackAutomationEditFields,
   SlackMessageSourceInput,
+  SlackTriggerEventInput,
 } from '@factory/droid-sdk-core/protocol/droid';
 
 // Shapes the Slack `triggerConfig` the automation tools create and edit:
 // resolving channel references, validating wildcard rules, mapping the tool's
-// sender filter to the API enum, and merging add/remove edits into a stored
-// config. `automationService` coordinates when these run; the rules for what
-// they produce live here.
+// trigger events and sender filter to the API enums, and merging add/remove
+// edits into a stored config. `automationService` coordinates when these
+// run; the rules for what they produce live here.
 
 // Tool inputs reach the executor unparsed, so the enum the schema advertises
 // is enforced again here: an unknown value must fail rather than widen the
 // trigger to every message.
-export function toSlackMessageSource(
+function toSlackMessageSource(
   source: SlackMessageSourceInput
 ): SlackMessageSource {
   switch (source) {
@@ -159,9 +168,15 @@ export async function resolveSlackChannels(
       continue;
     }
     const normalizedName = query.toLowerCase();
-    const matches = channels.filter(
-      (channel) => channel.name.toLowerCase() === normalizedName
-    );
+    // The directory does not promise unique ids, so a channel it lists twice
+    // is one match, not an ambiguous name.
+    const matches = [
+      ...new Map(
+        channels
+          .filter((channel) => channel.name.toLowerCase() === normalizedName)
+          .map((channel) => [channel.id, channel])
+      ).values(),
+    ];
     if (matches.length === 1) {
       resolved.set(matches[0].id, toSlackChannelConfig(matches[0]));
       continue;
@@ -259,6 +274,146 @@ function mergeSlackList(edit: {
   return edit.existing === undefined && kept.length === 0 ? undefined : kept;
 }
 
+function toSlackTriggerEvents(
+  triggerOn: SlackTriggerEventInput[]
+): SlackTriggerEvent[] {
+  if (triggerOn.length === 0) {
+    throw new MetaError(
+      'triggerOn must list at least one of "user_messages", "bot_messages", or "emoji_reactions"',
+      { reason: 'remote_automation_slack_trigger_on_empty' }
+    );
+  }
+  const events = new Set<SlackTriggerEvent>();
+  for (const event of triggerOn) {
+    switch (event) {
+      case 'user_messages':
+        events.add(SlackTriggerEvent.UserMessages);
+        break;
+      case 'bot_messages':
+        events.add(SlackTriggerEvent.BotMessages);
+        break;
+      case 'emoji_reactions':
+        events.add(SlackTriggerEvent.EmojiReactions);
+        break;
+      default:
+        throw new MetaError(
+          `triggerOn entry "${String(event)}" must be one of "user_messages", "bot_messages", or "emoji_reactions"`,
+          {
+            reason: 'remote_automation_slack_invalid_trigger_event',
+            data: { triggerEvent: event },
+          }
+        );
+    }
+  }
+  return [...events];
+}
+
+function normalizeReactionEmojis(names: string[]): string[] {
+  return names.map((raw) => {
+    const name = normalizeSlackEmojiName(raw);
+    if (!name) {
+      throw new MetaError(
+        `Emoji name "${raw.trim()}" is empty once colons and skin tones are removed; name the emoji, such as "ticket".`,
+        { reason: 'remote_automation_slack_emoji_name_empty' }
+      );
+    }
+    return name;
+  });
+}
+
+/**
+ * Applies the trigger-event inputs to a Slack `triggerConfig` (`{}` on a
+ * create). Emoji names are normalized the way Slack reports a reaction and
+ * merged like the other lists. A `messageSource` input is written as
+ * `triggerOn`, keeping emoji reactions on; the backend derives the stored
+ * `messageSource` from `triggerOn`, so it is dropped whenever `triggerOn`
+ * is written.
+ */
+export function applySlackTriggerEvents(
+  config: NonNullable<AutomationTriggerConfig>,
+  input: Pick<
+    SlackAutomationEditFields,
+    'messageSource' | 'triggerOn' | 'addReactionEmojis' | 'removeReactionEmojis'
+  >
+): NonNullable<AutomationTriggerConfig> {
+  if (input.messageSource !== undefined && input.triggerOn !== undefined) {
+    throw new MetaError(
+      'messageSource and triggerOn cannot be combined; pass only triggerOn, which supersedes messageSource',
+      { reason: 'remote_automation_slack_trigger_on_with_message_source' }
+    );
+  }
+  const addedEmojis =
+    input.addReactionEmojis && normalizeReactionEmojis(input.addReactionEmojis);
+  const invalidEmoji = addedEmojis?.find(
+    (name) => !isValidSlackEmojiName(name)
+  );
+  if (invalidEmoji !== undefined) {
+    throw new MetaError(
+      `Emoji name "${invalidEmoji}" is not a Slack emoji name; Slack names use only letters, digits, _, -, +, and '.`,
+      { reason: 'remote_automation_slack_emoji_name_invalid' }
+    );
+  }
+  const removedEmojis =
+    input.removeReactionEmojis &&
+    normalizeReactionEmojis(input.removeReactionEmojis);
+  // Compared after normalization, so an alias pair such as `+1` and
+  // `thumbsup` conflicts as well.
+  const conflict = addedEmojis?.find((name) => removedEmojis?.includes(name));
+  if (conflict !== undefined) {
+    throw new MetaError(
+      `Reaction emoji "${conflict}" is in both addReactionEmojis and removeReactionEmojis; list it in one or the other.`,
+      { reason: 'remote_automation_slack_reaction_emoji_add_and_remove' }
+    );
+  }
+  const reactionEmojis = mergeSlackList({
+    label: 'reaction emoji',
+    existing: config.reactionEmojis,
+    add: addedEmojis,
+    remove: removedEmojis,
+  });
+  const next: AutomationTriggerConfig = {
+    ...config,
+    ...(reactionEmojis !== undefined ? { reactionEmojis } : {}),
+  };
+  if (input.triggerOn !== undefined) {
+    next.triggerOn = toSlackTriggerEvents(input.triggerOn);
+    delete next.messageSource;
+  } else if (input.messageSource !== undefined) {
+    next.triggerOn = [
+      ...resolveSlackTriggerEvents({
+        messageSource: toSlackMessageSource(input.messageSource),
+      }),
+      ...resolveSlackTriggerEvents(config).filter(
+        (event) => event === SlackTriggerEvent.EmojiReactions
+      ),
+    ];
+    delete next.messageSource;
+  }
+  const problem = slackTriggerConfigProblem(next);
+  if (problem === SlackTriggerConfigProblem.MissingReactionEmojis) {
+    throw new MetaError(
+      'triggerOn includes "emoji_reactions", so at least one reaction emoji is required; name the emojis whose reaction should start a run.',
+      { reason: 'remote_automation_slack_reaction_emojis_missing' }
+    );
+  }
+  if (problem === SlackTriggerConfigProblem.InvalidReactionEmoji) {
+    throw new MetaError(
+      "A configured reaction emoji is not a Slack emoji name (Slack names use only letters, digits, _, -, +, and '); remove it with removeReactionEmojis.",
+      { reason: 'remote_automation_slack_stored_emoji_name_invalid' }
+    );
+  }
+  const reactsToEmoji = resolveSlackTriggerEvents(next).includes(
+    SlackTriggerEvent.EmojiReactions
+  );
+  if (!reactsToEmoji && input.addReactionEmojis?.length) {
+    throw new MetaError(
+      'Reaction emojis only start runs when triggerOn includes "emoji_reactions"; add it to triggerOn.',
+      { reason: 'remote_automation_slack_reaction_emojis_unused' }
+    );
+  }
+  return next;
+}
+
 function describeConfiguredChannel(channel: SlackChannelConfig): string {
   const visibility =
     channel.isPrivate === undefined
@@ -342,8 +497,8 @@ type SlackTriggerConfigEditInput = SlackAutomationEditFields & {
 export async function buildSlackTriggerConfigUpdate(
   existing: Pick<Automation, 'id' | 'triggerConfig' | 'triggerChannelPatterns'>,
   input: SlackTriggerConfigEditInput
-): Promise<AutomationTriggerConfig> {
-  const config = existing.triggerConfig ?? {};
+): Promise<NonNullable<AutomationTriggerConfig>> {
+  const config = applySlackTriggerEvents(existing.triggerConfig ?? {}, input);
   // Validated before the channel merge so a malformed pattern fails without
   // the Slack lookup, matching the create path.
   const addedChannelPatterns = input.addSlackChannelPatterns
@@ -396,9 +551,6 @@ export async function buildSlackTriggerConfigUpdate(
     ...(keywords !== undefined ? { keywords } : {}),
     ...(excludedKeywords !== undefined ? { excludedKeywords } : {}),
     ...(excludedAuthors !== undefined ? { excludedAuthors } : {}),
-    ...(input.messageSource !== undefined
-      ? { messageSource: toSlackMessageSource(input.messageSource) }
-      : {}),
     // Slack runs read `customPrompt`, not the top-level prompt; the web edit
     // page writes both, and a prompt edit that skipped this one would report
     // a change no run ever sees.

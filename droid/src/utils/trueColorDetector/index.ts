@@ -22,6 +22,7 @@ import { getProcessEnvironment } from '@factory/runtime/environment';
 import { getErrorKind } from '@factory/utils/errors/errorCode';
 
 import { deferStartupWarning } from '@/utils/startupTrace';
+import { expectTerminalReply } from '@/utils/terminalGiveBack';
 import type {
   TrueColorDetectOptions,
   TrueColorForceOptions,
@@ -86,17 +87,13 @@ function queryViaDecrqss(
     // Resume for the probe window and restore the paused state on finish.
     const originalPaused = stdin.isPaused?.() ?? false;
 
-    let buffer = '';
     let finished = false;
-    let listener: ((data: Buffer) => void) | null = null;
+    let reply: ReturnType<typeof expectTerminalReply>;
 
     const finish = (result: boolean): void => {
       if (finished) return;
       finished = true;
-      if (listener) {
-        stdin.removeListener('data', listener);
-        listener = null;
-      }
+      reply.cancel();
       if (originalPaused) {
         stdin.pause?.();
       }
@@ -111,14 +108,14 @@ function queryViaDecrqss(
       resolve(result);
     };
 
-    listener = (data: Buffer): void => {
-      buffer += data.toString('binary');
-      const supported = parseDecrqssSgrResponse(buffer);
-      if (supported === null) return;
-      finish(supported);
-    };
-
-    stdin.on('data', listener);
+    reply = expectTerminalReply({
+      input: stdin,
+      timeoutMs,
+      parse: parseDecrqssSgrResponse,
+      hear: (_sequence, supported) => {
+        if (supported !== null) finish(supported);
+      },
+    });
     if (originalPaused) {
       stdin.resume?.();
     }

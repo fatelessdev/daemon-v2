@@ -1,9 +1,18 @@
-import { OtelTracing, SpanAttribute, SpanName } from './deps';
-import { retry } from './deps';
-import { isRetryableConnectionError } from './session/connection-failure';
+import { getComputerSpanIdentity } from './computer-connect-sli';
+import {
+  type DaemonClient,
+  onDaemonClientConnectionChange,
+} from './DaemonClient';
+import { OtelTracing, retry } from './deps';
+import { DaemonClientErrorCode, SpanAttribute, SpanName } from './enums';
+import { DaemonClientError, RelayConnectionError } from './errors';
+import {
+  failureReasonFromCloseCode,
+  isRetryableConnectionError,
+} from './session/connection-failure';
+import { waitForPeerClose } from './utils';
 
-import type { DaemonClient } from './DaemonClient';
-import type { ComputerConnectAttemptContext } from './types';
+import type { Attributes, ComputerConnectAttemptContext } from './types';
 import type { DaemonAuthenticateRequestParams } from '@factory/droid-sdk-core/protocol/daemon';
 
 const DEFAULT_MAX_RETRIES = 10;
@@ -29,12 +38,112 @@ interface ConnectWithRetryParams {
    * span so provider-segmented reliability dashboards can attribute it.
    */
   providerType?: string;
+  /**
+   * Computer identity known before the wake (computer, org, deployment), so
+   * an ensure-running span that fails early still carries it.
+   */
+  ensureRunningAttributes?: Attributes;
   maxRetries?: number;
   connectAttemptContext?: ComputerConnectAttemptContext;
   /** Reports attempts when at least one connect attempt ran. */
   onAttempts?: (attempts: number) => void;
 }
 
+function isTransportNotConnected(error: unknown): boolean {
+  return (
+    error instanceof DaemonClientError &&
+    error.code === DaemonClientErrorCode.TransportNotConnected
+  );
+}
+
+/**
+ * Connects and authenticates once, disconnecting on failure.
+ *
+ * A relay that refuses the route (ComputerOffline, for one) acks relay auth
+ * and then closes. The close frame takes the socket out of OPEN before the
+ * close event carrying the code is dispatched, so daemon.authenticate can
+ * fail as not connected first. Disconnecting then would swallow that event
+ * (an intentional close emits none), so the peer's close gets a bounded wait
+ * to classify the failure. Only a close code with a classified reason
+ * replaces the error; anything else keeps the original failure.
+ *
+ * Close capture, the peer-close wait, and cleanup disconnect are fenced to
+ * this attempt's connection ID so a caller that disconnects or replaces the
+ * client mid-wait neither loses its replacement nor lends its close code to
+ * the superseded attempt.
+ */
+async function connectThenAuthenticate(
+  client: DaemonClient,
+  url: string,
+  authenticate: () => Promise<unknown>
+): Promise<void> {
+  let connectionId: string | null = null;
+  let connected = false;
+  let superseded = false;
+  let peerCloseCode: number | undefined;
+  let settleWait: (() => void) | undefined;
+
+  const stopObservingClose = client.onConnectionClose((code) => {
+    const currentId = client.getConnectionId();
+    if (!superseded && (currentId === null || currentId === connectionId)) {
+      peerCloseCode ??= code;
+      settleWait?.();
+    }
+  });
+  let stopObservingChange: (() => void) | undefined;
+
+  try {
+    await client.connect(url);
+    connectionId = client.getConnectionId();
+    connected = true;
+    if (connectionId === null) {
+      superseded = true;
+    } else {
+      stopObservingChange = onDaemonClientConnectionChange(client, (nextId) => {
+        if (nextId !== connectionId) {
+          superseded = true;
+          settleWait?.();
+        }
+      });
+    }
+    await authenticate();
+  } catch (error) {
+    const ownsConnection = () =>
+      connected &&
+      !superseded &&
+      connectionId !== null &&
+      client.getConnectionId() === connectionId;
+    if (
+      peerCloseCode === undefined &&
+      isTransportNotConnected(error) &&
+      !client.isConnected() &&
+      ownsConnection()
+    ) {
+      await waitForPeerClose((settle) => {
+        settleWait = settle;
+        return () => {
+          if (settleWait === settle) settleWait = undefined;
+        };
+      });
+    }
+    if (ownsConnection()) {
+      client.disconnect();
+    }
+    const reason = isTransportNotConnected(error)
+      ? failureReasonFromCloseCode(peerCloseCode)
+      : undefined;
+    if (reason !== undefined) {
+      throw new RelayConnectionError(
+        reason,
+        error instanceof Error ? error : undefined
+      );
+    }
+    throw error;
+  } finally {
+    stopObservingChange?.();
+    stopObservingClose();
+  }
+}
 export async function connectAndAuthenticate({
   client,
   url,
@@ -43,13 +152,9 @@ export async function connectAndAuthenticate({
   ConnectWithRetryParams,
   'ensureRunning' | 'maxRetries' | 'onAttempts'
 >): Promise<void> {
-  try {
-    await client.connect(url);
-    await client.authenticate(authParams);
-  } catch (error) {
-    client.disconnect();
-    throw error;
-  }
+  await connectThenAuthenticate(client, url, () =>
+    client.authenticate(authParams)
+  );
 }
 
 /**
@@ -68,6 +173,7 @@ export async function connectWithRetry({
   authParams,
   ensureRunning,
   providerType,
+  ensureRunningAttributes,
   maxRetries = DEFAULT_MAX_RETRIES,
   connectAttemptContext,
   onAttempts,
@@ -75,9 +181,8 @@ export async function connectWithRetry({
   if (ensureRunning) {
     await OtelTracing.trace(SpanName.COMPUTER_ENSURE_RUNNING, ensureRunning, {
       attributes: {
-        ...(providerType && {
-          [SpanAttribute.FACTORY_MACHINE_PROVIDER]: providerType,
-        }),
+        ...getComputerSpanIdentity({ provider: providerType }),
+        ...ensureRunningAttributes,
       },
     });
   }
@@ -102,18 +207,14 @@ export async function connectWithRetry({
       await OtelTracing.trace(
         SpanName.WEB_DAEMON_CONNECT_ATTEMPT,
         async () => {
-          try {
-            await client.connect(url);
-            await client.authenticate({
+          await connectThenAuthenticate(client, url, () =>
+            client.authenticate({
               ...authParams,
               metadata: {
                 tracing: tracingMetadata,
               },
-            });
-          } catch (error) {
-            client.disconnect();
-            throw error;
-          }
+            })
+          );
         },
         {
           attributes: {
@@ -141,12 +242,12 @@ export async function connectWithRetry({
     OtelTracing.setActiveSpanAttributes({
       [SpanAttribute.FACTORY_DAEMON_CONNECT_ATTEMPTS]: attempts,
     });
-    if (attempts > 0) {
-      try {
-        onAttempts?.(attempts);
-      } catch {
-        // Observability must never change connection behavior.
-      }
+    if (attempts > 0 && onAttempts) {
+      // Observability must never change connection behavior: the observer runs
+      // detached, so nothing it throws can replace the connection's outcome.
+      void Promise.resolve(attempts)
+        .then(onAttempts)
+        .catch(() => {});
     }
   }
 }

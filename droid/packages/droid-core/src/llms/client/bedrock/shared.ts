@@ -41,6 +41,7 @@ import { findUnresolvedEnvVarRefs } from '@factory/runtime/settings';
 import {
   applyBedrockCrossRegionPrefix,
   buildBedrockCustomModelBaseUrl,
+  isBedrockMantleUrl,
 } from '@factory/utils/models';
 
 import {
@@ -55,6 +56,7 @@ import {
   startAbortableInFlight,
   waitForAbortableInFlight,
 } from '../abortableInFlight';
+import { AWS_STS_ORIGIN } from '../constants';
 import {
   AuthCommandFailureReason,
   type AmbientBedrockAuthReason,
@@ -67,6 +69,7 @@ import {
   throwIfAborted,
 } from '../shellAuthCommand';
 
+import type { AbortableInFlight } from '../types';
 import type {
   BedrockClientConfig,
   CachedCredentials,
@@ -74,8 +77,8 @@ import type {
   ResolveBedrockClientConfigParams,
   ScopedAwsCredentialResolver,
 } from './types';
-import type { AbortableInFlight, FetchLike } from '../types';
 import type { CustomModelBedrockConfig } from '@factory/common/settings';
+import type { FetchLike } from '@factory/utils/api/types';
 import type { AwsCredentialIdentity } from '@smithy/types';
 
 /**
@@ -800,7 +803,7 @@ async function isCallerIdentityValid(
 ): Promise<boolean> {
   throwIfAborted(signal);
   const body = 'Action=GetCallerIdentity&Version=2011-06-15';
-  const hostname = 'sts.amazonaws.com';
+  const { hostname } = new URL(AWS_STS_ORIGIN);
   const signer = new SignatureV4({
     service: 'sts',
     region: 'us-east-1',
@@ -819,7 +822,7 @@ async function isCallerIdentityValid(
       },
       body,
     });
-    const response = await fetchImpl(`https://${hostname}/`, {
+    const response = await fetchImpl(`${AWS_STS_ORIGIN}/`, {
       method: 'POST',
       headers: signed.headers,
       body,
@@ -1472,14 +1475,6 @@ async function resolveBedrockClientConfigForEndpoint({
 
 const BEDROCK_MANTLE_MESSAGES_PATH = /^(\/anthropic(\/v1\/messages)?)?\/?$/;
 
-/** Identifies the AWS Mantle host, not customer proxies or Runtime endpoints. */
-export function isBedrockMantleUrl(baseURL: string): boolean {
-  return (
-    URL.canParse(baseURL) &&
-    /^bedrock-mantle\.[a-z0-9-]+\.api\.aws$/.test(new URL(baseURL).hostname)
-  );
-}
-
 /**
  * Resolves everything needed to build a Bedrock SDK client without
  * actually allocating one, so callers can cache the SDK instance
@@ -1590,7 +1585,7 @@ export async function resolveBedrockOpenAIClientConfig({
  * The fetch the Bedrock SDK clients (Anthropic, OpenAI-compatible, Converse)
  * use for a custom model.
  *
- * It first applies the cross-origin redirect guard (`redirectGuard.ts`): with
+ * It first applies the cross-origin redirect guard (`redirectGuard/index.ts`): with
  * `BlockCustomModelCrossOriginRedirectCredentials` off it only records a
  * redirect that ended on another origin; with it on a cross-origin redirect is
  * never followed and comes back as a guard-produced 400 (see

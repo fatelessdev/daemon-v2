@@ -1,3 +1,7 @@
+import { WorkstreamArchiveVerdict } from './enums';
+
+import type { WorkstreamArchive } from './types';
+
 /**
  * Tag prefix stamped on automations that belong to a Software Factory
  * workstream (`sf-workstream:<workstreamId>`), written by the workstream
@@ -47,20 +51,79 @@ export function getAutomationWorkstreamId(automation: {
 }
 
 /**
- * Whether an automation is linked to the given Software Factory workstream,
- * resolved through `getAutomationWorkstreamId`: the durable `workstreamId`
- * field when present, otherwise the legacy `sf-workstream:<id>` lifecycle tag.
- *
- * The field and the tag are deliberately not OR-ed. Tags round-trip from the
- * automation's on-disk files, so a scaffold written by another workstream can
- * leave a foreign `sf-workstream:` tag behind; OR-ing let that tag claim an
- * automation the durable field assigns elsewhere, listing it under two
- * workstreams at once.
+ * What archiving a workstream means for an automation one of its agents
+ * created: the archive pauses it, unless its owner resumed it after the
+ * archive (`workstreamArchiveResumedAt`, stamped by every owner resume,
+ * `workstreamArchiveResumeUpdate`), which keeps it running until the
+ * workstream is archived again. `archive` must be the workstream's archive
+ * as its orchestrator's lifecycle read reports it now.
  */
-export function isWorkstreamAutomation(
-  automation: { workstreamId?: string | null; tags?: readonly string[] },
-  workstreamId: string
+export function judgeWorkstreamArchive(
+  automation: {
+    ownerId: string;
+    ownerPrincipalKind?: string | null;
+    workstreamArchiveResumedAt?: number;
+  },
+  archive: WorkstreamArchive
+): WorkstreamArchiveVerdict {
+  if (
+    archive.ownerId !== automation.ownerId ||
+    archive.ownerPrincipalKind !== (automation.ownerPrincipalKind ?? 'human')
+  ) {
+    return WorkstreamArchiveVerdict.OrchestratorOwnerDiffers;
+  }
+  return (automation.workstreamArchiveResumedAt ?? -Infinity) >=
+    archive.archivedAtMs
+    ? WorkstreamArchiveVerdict.Resumed
+    : WorkstreamArchiveVerdict.Pause;
+}
+
+/**
+ * The archive of a workstream whose orchestrator session's lifecycle read is
+ * `session`, or `undefined` while it is not archived. An orchestrator that is
+ * missing, deleted or purged reads as not archived. An `archivedAt` that does
+ * not parse dates the archive at the epoch, so any owner resume outlasts it.
+ */
+export function workstreamArchiveOf(
+  session: {
+    owner: string;
+    ownerPrincipalKind: string;
+    archivedAt?: string | null;
+    deletedAt?: string | null;
+    purgedAt?: string | null;
+  } | null
+): WorkstreamArchive | undefined {
+  if (!session?.archivedAt || session.deletedAt || session.purgedAt) {
+    return undefined;
+  }
+  const archivedAtMs = Date.parse(session.archivedAt);
+  return {
+    ownerId: session.owner,
+    ownerPrincipalKind: session.ownerPrincipalKind,
+    archivedAtMs: Number.isFinite(archivedAtMs) ? archivedAtMs : 0,
+  };
+}
+
+/**
+ * Whether an automation belongs to a workstream (a Missions v2 mission): it
+ * delivers into one of the workstream's sessions (the orchestrator or an
+ * agent), or an agent of the workstream created it (`creationWorkstreamId`,
+ * stamped server-side). Unrelated to the Software Factory `workstreamId`
+ * above. Callers own `sessionIds`, which must include the orchestrator's id.
+ */
+export function isMissionAutomation(
+  automation: {
+    targetSessionId?: string | null;
+    creationWorkstreamId?: string | null;
+  },
+  {
+    missionId,
+    sessionIds,
+  }: { missionId: string; sessionIds: ReadonlySet<string> }
 ): boolean {
-  if (!workstreamId) return false;
-  return getAutomationWorkstreamId(automation) === workstreamId;
+  return (
+    (!!automation.targetSessionId &&
+      sessionIds.has(automation.targetSessionId)) ||
+    automation.creationWorkstreamId === missionId
+  );
 }

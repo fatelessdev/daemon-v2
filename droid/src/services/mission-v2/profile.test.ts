@@ -105,7 +105,7 @@ const agent: MissionV2SessionTagMetadata = {
   kind: MissionV2SessionKind.Agent,
   missionId: 'lead-1',
 } as MissionV2SessionTagMetadata;
-const roleOptions = { missionTitle: 'Audit libfoo', sessionId: 'agent-7' };
+const roleOptions = { missionTitle: 'Audit libfoo' };
 
 describe('hackbot-hq profile', () => {
   test("only a Hackbot session on a custom model replaces Droid's identity block", () => {
@@ -170,7 +170,6 @@ describe('hackbot-hq profile', () => {
     for (const kept of [
       '# Workstream orchestrator',
       '## Workstream brief',
-      'Title: Audit libfoo',
       '### Machines',
       'SpawnAgent({',
       ...[
@@ -225,7 +224,7 @@ describe('hackbot-hq profile', () => {
       '## Workstream brief',
       '[From orchestrator]',
       'SendMessage({ sessionId: "lead-1", message })',
-      'Your own session id is agent-7.',
+      'Title: Audit libfoo',
       'Messages without a header come from the human.',
       'active skill and opening prompt',
     ]) {
@@ -274,13 +273,19 @@ describe('hackbot-hq profile', () => {
           const notice = getFailedTurnNotice(
             reason,
             failedTurns,
+            { toTopLevel: false },
             source(profiles)
           );
           if (isHackbot(profiles)) {
             expect(notice).not.toContain('tell the user');
           } else {
             expect(notice).toBe(
-              getFailedTurnNotice(reason, failedTurns, standard)
+              getFailedTurnNotice(
+                reason,
+                failedTurns,
+                { toTopLevel: false },
+                standard
+              )
             );
           }
         }
@@ -290,6 +295,7 @@ describe('hackbot-hq profile', () => {
       getFailedTurnNotice(
         AgentTurnCompletionReason.ModelRequestRejected,
         1,
+        { toTopLevel: false },
         standard
       )
     ).toContain('so tell the user');

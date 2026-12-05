@@ -16,6 +16,53 @@ export function fileLines(text: string): string[] {
 }
 
 /**
+ * Stands in for the items a compacted tool-result preview dropped from an
+ * array; a diff cut short ends with it as an unnumbered unchanged line.
+ */
+export function formatTruncatedItemsMarker(removedCount: number): string {
+  return `[... truncated ${removedCount} items]`;
+}
+
+export function getTruncatedItemsCount(value: unknown): number | undefined {
+  if (typeof value !== 'string') return undefined;
+  const match = /^\[\.\.\. truncated (\d+) items\]$/.exec(value);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * Stands in for the unchanged lines a diff skips between two changed regions;
+ * a diff carries it as an unnumbered unchanged line.
+ */
+function formatUnchangedLinesMarker(hiddenCount: number): string {
+  return `... ${hiddenCount} unchanged lines ...`;
+}
+
+/** The unchanged lines a separator stands for; undefined for any other text. */
+export function getUnchangedLinesCount(value: string): number | undefined {
+  const match = /^\.\.\. (\d+) unchanged lines \.\.\.$/.exec(value);
+  return match ? Number(match[1]) : undefined;
+}
+
+/**
+ * Whether a diff line stands for lines the diff leaves out (the separator
+ * between two changed regions, or the marker that ends a diff cut short)
+ * rather than for a line of the file. A line of the file may come without a
+ * number, so a marker is told by what it says.
+ */
+export function isOmittedLinesMarker(line: {
+  type: string;
+  content: string;
+  lineNumber?: unknown;
+}): boolean {
+  return (
+    line.type === 'unchanged' &&
+    !line.lineNumber &&
+    (getUnchangedLinesCount(line.content) !== undefined ||
+      getTruncatedItemsCount(line.content) !== undefined)
+  );
+}
+
+/**
  * Generate a unified diff between two strings
  * @param oldContent Original content
  * @param newContent Modified content
@@ -162,7 +209,7 @@ export function generateUnifiedDiff(
       if (hiddenLines > 0) {
         diffLines.push({
           type: 'unchanged',
-          content: `... ${hiddenLines} unchanged lines ...`,
+          content: formatUnchangedLinesMarker(hiddenLines),
         });
         oldLineNum += hiddenLines;
         newLineNum += hiddenLines;
@@ -260,7 +307,7 @@ export function smartTruncateDiff(
             result.push(...unchangedBuffer.slice(0, contextLines));
             result.push({
               type: 'unchanged',
-              content: `... ${hiddenCount - contextLines} unchanged lines ...`,
+              content: formatUnchangedLinesMarker(hiddenCount - contextLines),
             });
           }
 
@@ -283,7 +330,7 @@ export function smartTruncateDiff(
           if (hiddenCount > 0) {
             result.push({
               type: 'unchanged',
-              content: `... ${hiddenCount} unchanged lines ...`,
+              content: formatUnchangedLinesMarker(hiddenCount),
             });
           }
           result.push(...unchangedBuffer.slice(-contextLines));
@@ -304,7 +351,7 @@ export function smartTruncateDiff(
       if (hiddenCount > 0) {
         result.push({
           type: 'unchanged',
-          content: `... ${hiddenCount} unchanged lines ...`,
+          content: formatUnchangedLinesMarker(hiddenCount),
         });
       }
     }

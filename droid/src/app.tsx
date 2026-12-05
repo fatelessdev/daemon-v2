@@ -19,25 +19,19 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type SetStateAction,
   type ReactNode,
 } from 'react';
 
 import { MissionReadinessGateState } from '@factory/common/agentReadiness';
-import { TodoDisplayMode } from '@factory/common/cli';
-import {
-  MissionMachineTargetKind,
-  MissionV2SessionKind,
-} from '@factory/common/session';
+import { TodoDisplayMode, TuiDisplay } from '@factory/common/cli';
+import { MissionV2SessionKind } from '@factory/common/session';
 import { SlashCommandName } from '@factory/common/slash-commands';
 import {
   DroidEvent,
-  QueuedUserMessageDisplayGroup,
+  JsonRpcRequestError,
   QueuedUserMessageKind,
-  getQueuedUserMessageDisplayGroup,
-  getQueuedUserMessageReviewPriority,
-  isDaemonQueuedMessageKind,
-  isReviewableQueuedMessageKind,
+  RequestFailureKind,
+  classifyRequestFailure,
   type QueuedUserMessageState,
 } from '@factory/daemon-sdk';
 import { useSessionLoadState } from '@factory/daemon-sdk/messages';
@@ -48,13 +42,11 @@ import {
   DroidWorkingState,
   McpStatus,
   MissionState,
-  QueuePlacement,
-  ResolveQueuedUserMessageAction,
   SessionNotificationType,
-  ToolConfirmationOutcome,
   ToolConfirmationType,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
+import { MissionMachineTargetKind } from '@factory/droid-sdk-core/protocol/session';
 import {
   FactoryDroidMessage,
   MessageContentBlockType,
@@ -79,68 +71,75 @@ import {
   resetFeatureFlagCache,
 } from '@factory/runtime/feature-flags';
 import { isSessionIndexDiskFull } from '@factory/runtime/session-index';
-import {
-  getMcpOAuthReconnectionBannerStatus,
-  getMcpOAuthReconnectionBannerStatusSync,
-} from '@factory/runtime/settings';
+import { getMcpOAuthReconnectionBannerStatus } from '@factory/runtime/settings';
 import { expandTilde, findGitRoot } from '@factory/runtime/shell';
 import { getNextAutonomyLevelInCycle } from '@factory/utils/autonomy';
 import { isUserVisibleCron } from '@factory/utils/crons';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever } from '@factory/utils/errors';
+import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import {
-  isAbortError,
-  isTimeoutError,
-  withTimeout,
-} from '@factory/utils/function';
-import {
+  FUSION_PRESET,
   isRouterModel,
   MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS,
   MISSION_ORCHESTRATOR_MODEL_WARNING,
-  MISSION_ORCHESTRATOR_RECOMMENDED_MODELS,
 } from '@factory/utils/llm';
-import {
-  getPermissionToolInputForDisplay,
-  hasMissionV2SessionTag,
-} from '@factory/utils/session';
+import { isMissionOrchestratorRecommendedModel } from '@factory/utils/models';
+import { hasMissionV2SessionTag } from '@factory/utils/session';
 
+import { hasExpandableDiff } from '@/agent/tool-confirmation';
 import type { ApprovedSpecNewSessionPayload } from '@/agent/types';
+import { getCommandSessionStore } from '@/commands/_helpers/commandSession';
+import { withSessionStartFeedback } from '@/commands/_helpers/startNewSession';
 import { ensureSlashCommandExecutionReady } from '@/commands/commandCatalog';
+import { compactionFailureNotice } from '@/commands/compact';
+import { REMOTE_DROID_HIDDEN_COMMANDS } from '@/commands/constants';
 import { getSkillCreatorMessage } from '@/commands/create-skill';
-import { SlashBusyDispatch, SlashCommandSource } from '@/commands/enums';
+import { getCwdErrorMessage } from '@/commands/cwd';
+import {
+  SlashBusyDispatch,
+  TuiDisplayFallback,
+  TuiDisplayNotice,
+  TuiDisplaySwitch,
+} from '@/commands/enums';
 import { applyLanguage } from '@/commands/language';
-import { formatLoopScheduledMessage } from '@/commands/loop';
+import {
+  formatLoopScheduledMessage,
+  loopsOutliveSession,
+} from '@/commands/loop';
 import {
   extractSlashCommandName,
   isSlashCommandInput,
 } from '@/commands/parseCommandText';
 import { commandRegistry } from '@/commands/registry';
-import type {
-  CommandContext,
-  SlashCommandPresentation,
-} from '@/commands/types';
+import {
+  applyTuiDisplay,
+  getTuiDisplayFallbackNotice,
+  getTuiDisplayNoMouseNotice,
+  switchTuiDisplay,
+} from '@/commands/tui';
+import type { CommandContext } from '@/commands/types';
 import {
   getRemoteCommandOffMessage,
-  getRemoteDroidHiddenCommands,
   isHiddenOnRemoteDroid,
 } from '@/commands/visibility';
-import { createAskUserFormState } from '@/components/askUser/state';
-import { AskUserConfirmation } from '@/components/AskUserConfirmation';
-import { AskUserReadOnlyPreview } from '@/components/AskUserReadOnlyPreview';
+import { ApprovalDetailsView } from '@/components/ApprovalDetailsView';
+import { PENDING_USER_INPUT_INDENT } from '@/components/askUser/constants';
+import { PendingUserInputPrompt } from '@/components/askUser/PendingUserInputPrompt';
+import { QueuedAskUserForm } from '@/components/askUser/QueuedAskUserForm';
 import { AuthenticationCheck } from '@/components/AuthenticationCheck';
 import { BackgroundTasksPanel } from '@/components/BackgroundTasksPanel';
 import { Banner } from '@/components/Banner';
 import { BatchToolConfirmationMessage } from '@/components/BatchToolConfirmationMessage';
-import { BgProcessManager } from '@/components/BgProcessManager';
 import { ChatInput } from '@/components/chat/ChatInput';
-import { ANSI } from '@/components/chat/constants';
+import { MESSAGE_CONTENT_INSET } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
 import type {
   ChatFileSearch,
-  ChatInputApi,
   RenderedInputRegion,
 } from '@/components/chat/types';
 import {
+  resolveFullscreenTranscriptHistoryMaxRows,
   resolvePinnedTodoMaxRows,
   resolveStreamingLiveTailMaxRows,
   resolveTranscriptHistoryMaxRows,
@@ -163,9 +162,10 @@ import {
   getDroidsFooterHint,
   getNewDroidModel,
   getRemoteDroidLocation,
-  getRemoteSkillCommands,
+  getRemoteDroidStatusLine,
   safeDroidText,
   safeErrorText,
+  splitAutonomyLabel,
   toNewDroidModelSettings,
 } from '@/components/droids-view/utils';
 import {
@@ -174,18 +174,43 @@ import {
   CopyQuickItem,
   CopySelectionKind,
   FileRestoreChoice,
+  FolderTrustPromptState,
+  FooterNoticeTone,
+  MissionsListTab,
+  SettingsRowId,
+  SettingsTab,
 } from '@/components/enums';
 import { FileRestoreChoiceMenu } from '@/components/FileRestoreChoiceMenu';
-import { FileRestoreMenu } from '@/components/FileRestoreMenu';
+import {
+  FileRestoreMenu,
+  resolveRewindRoot,
+} from '@/components/FileRestoreMenu';
 import { FolderTrustPrompt } from '@/components/FolderTrustPrompt';
 import {
   FooterStatusRow,
   getFooterPullRequest,
   useUpdateNoticeDisplay,
 } from '@/components/FooterStatusRow';
+import {
+  takeFullscreenExitTranscript,
+  useFullscreenExitTranscript,
+} from '@/components/fullscreen-chat/exitTranscript';
+import { FullscreenChat } from '@/components/fullscreen-chat/FullscreenChat';
+import {
+  FullscreenDetailHint,
+  FullscreenDetailScreen,
+} from '@/components/fullscreen-chat/FullscreenDetailScreen';
+import type {
+  FullscreenChatRef,
+  FullscreenKeptView,
+} from '@/components/fullscreen-chat/types';
+import { getFullscreenPinnedRows } from '@/components/fullscreen-chat/utils';
+import { Header } from '@/components/Header';
 import { InlineModelCyclePicker } from '@/components/InlineModelCyclePicker';
-import { InvalidApiKeyExit } from '@/components/InvalidApiKeyExit';
-import { MessageList } from '@/components/MessageList';
+import {
+  applyPendingPermissionToolInputs,
+  MessageList,
+} from '@/components/MessageList';
 import { MigrationStatusRow } from '@/components/MigrationStatusRow';
 import {
   MissionControlOverlay,
@@ -194,15 +219,19 @@ import {
 import { ComposerNavigationAction } from '@/components/mission-roster/enums';
 import { MissionIntro } from '@/components/mission-roster/MissionIntro';
 import { MissionRosterLine } from '@/components/mission-roster/MissionRosterLine';
-import type { NewMissionV2Draft } from '@/components/mission-roster/types';
+import type {
+  ComposerNavigationHandlers,
+  NewMissionV2Draft,
+} from '@/components/mission-roster/types';
 import {
+  getChatInputNavigation,
   getComposerNavigation,
   getMissionComposerTitle,
+  getMissionMachineKeptAwake,
   shouldShowMissionIntro,
   showsMissionRosterLine,
 } from '@/components/mission-roster/utils';
 import { MissionOnboardingModal } from '@/components/MissionOnboardingModal';
-import { OptionsPicker } from '@/components/OptionsPicker';
 import { OrganizationOnboardingRedirect } from '@/components/OrganizationOnboardingRedirect';
 import {
   buildMissionPaneCallbacks,
@@ -238,15 +267,25 @@ import { ReviewPresetType, ReviewStep } from '@/components/review/enums';
 import { ApprovalDetailsScreen } from '@/components/screens/ApprovalDetailsScreen';
 import { ChatScreen } from '@/components/screens/ChatScreen';
 import { MissionControlScreen } from '@/components/screens/MissionControlScreen';
-import { PlanDetailsScreen } from '@/components/screens/PlanDetailsScreen';
+import {
+  PlanDetailsScreen,
+  PlanDetailsView,
+} from '@/components/screens/PlanDetailsScreen';
 import { TranscriptScreen } from '@/components/screens/TranscriptScreen';
 import { SessionSpecModeModelConfigurator } from '@/components/SessionSpecModeModelConfigurator';
 import { openSettingsFileForEditing } from '@/components/SettingsList';
 import { Spinner } from '@/components/Spinner';
-import { StaticDetailedTranscriptPanel } from '@/components/StaticDetailedTranscriptPanel';
+import {
+  AskedQuestionReader,
+  StaticDetailedTranscriptPanel,
+} from '@/components/StaticDetailedTranscriptPanel';
 import { StatusLine } from '@/components/StatusLine';
 import { createTerminalSetupNudgeMessage } from '@/components/TerminalSetupNudgeRow';
-import { TranscriptHistoryPanel } from '@/components/TranscriptHistoryPanel';
+import type { MissionToolsMission } from '@/components/tools/implementations/types';
+import {
+  getTranscriptHistoryFooterRows,
+  TranscriptHistoryPanel,
+} from '@/components/TranscriptHistoryPanel';
 import type {
   SettingsListInitialRow,
   AppStartup,
@@ -257,20 +296,53 @@ import type {
   TimerPersistentState,
   RewindOption,
   SpecModeModelConfiguratorRef,
+  TuiDisplayControl,
+  FooterNotice,
 } from '@/components/types';
+import { UnverifiedApiKeyExit } from '@/components/UnverifiedApiKeyExit';
 import {
   filterMainChatMessages,
   useUiMessages,
 } from '@/components/useUiMessages';
 import { VSCodeExtensionPrompt } from '@/components/VSCodeExtensionPrompt';
+import {
+  WorkstreamControlKeyAction,
+  type WorkstreamRunState,
+} from '@/components/workstream-control/enums';
+import type {
+  WorkstreamCommandTarget,
+  WorkstreamControlOverlayRef,
+  WorkstreamOnScreenPrompts,
+} from '@/components/workstream-control/types';
+import { useWorkstreamLanding } from '@/components/workstream-control/useWorkstreamLanding';
+import {
+  getLeadCompactConfirmation,
+  getRosterAgentNamesKey,
+  getWorkstreamRunState,
+  isListedInRoster,
+  resolveWorkstreamControlKey,
+  runLeadSessionCommand,
+} from '@/components/workstream-control/utils';
+import { WorkstreamControlOverlay } from '@/components/workstream-control/WorkstreamControlOverlay';
 import { KeypressLayer } from '@/contexts/enums';
 import {
   useEarlyInputParserTransferAdoption,
   useKeypressProvider,
 } from '@/contexts/KeypressProvider';
+import {
+  moveIntoSessionFolder,
+  type CreateSessionParams,
+} from '@/controllers/SessionController';
 import type { StartupResume } from '@/entrypoints/tui/types';
-import { getRuntimeAuthConfig } from '@/environment';
-import { areMissionsHidden } from '@/feature-flags/service';
+import { getEnv, getRuntimeAuthConfig } from '@/environment';
+import {
+  areMissionsHidden,
+  isTuiFullscreenAvailable,
+} from '@/feature-flags/service';
+import {
+  selectComposerBashMode,
+  useComposerDraftField,
+} from '@/hooks/composerStore';
 import {
   AgentStatusState,
   AuthStatus,
@@ -278,7 +350,9 @@ import {
   MessageRole,
   MessageSubmissionOutcome,
   MessageType,
+  MissionControlSurface,
 } from '@/hooks/enums';
+import { approvalFormKey } from '@/hooks/permissionQueue';
 import {
   createRemoteSkillSession,
   createSkillSession,
@@ -286,18 +360,19 @@ import {
 import type { SkillCreatorMessageComponents } from '@/hooks/skill-creation/types';
 import { createSpecHandoffSession } from '@/hooks/spec-mode/createSpecImplementationSession';
 import type {
+  ComposerPort,
   ConfirmInterruptRequestOptions,
   DroidsViewEntryOptions,
   HistoryMessage,
+  NoticePort,
   PerformAction,
-  QueuedUserMessage,
   UiMessageOptions,
 } from '@/hooks/types';
 import { useAgentSession } from '@/hooks/useAgentSession';
 import { useAuthentication } from '@/hooks/useAuthentication';
-import { createLiveToolExecutionsGetter } from '@/hooks/useBackgroundTasks';
+import { createBackgroundTaskCallsGetter } from '@/hooks/useBackgroundTasks';
 import { useBashMode, formatBashCommandMessage } from '@/hooks/useBashMode';
-import { useBtwEntries } from '@/hooks/useBtwEntries';
+import { useChatDraft } from '@/hooks/useChatDraft';
 import { useCliScreenController } from '@/hooks/useCliScreenController';
 import { useConfirmInterrupt } from '@/hooks/useConfirmInterrupt';
 import { useDaemonAgent } from '@/hooks/useDaemonAgent';
@@ -305,8 +380,11 @@ import { useDaemonMcp } from '@/hooks/useDaemonMcp';
 import { useDroidsExitConfirm } from '@/hooks/useDroidsExitConfirm';
 import { useDroidsMenu } from '@/hooks/useDroidsMenu';
 import { useDroidsView, useMachineEntry } from '@/hooks/useDroidsView';
+import { useFolderTrustPrompt } from '@/hooks/useFolderTrustPrompt';
+import { useHasActiveSubscription } from '@/hooks/useHasActiveSubscription';
 import { useHooksManager } from '@/hooks/useHooksManager';
 import { useIdeContext } from '@/hooks/useIdeContext';
+import { useKeepComputersAwake } from '@/hooks/useKeepComputersAwake';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useMissionDefaultModelSettings } from '@/hooks/useMissionDefaultModelSettings';
 import { useMissionRoster } from '@/hooks/useMissionRoster';
@@ -315,12 +393,17 @@ import { useMountEffect } from '@/hooks/useMountEffect';
 import { useOptionsPickerFormState } from '@/hooks/useOptionsPickerFormState';
 import { usePendingAskUser } from '@/hooks/usePendingAskUser';
 import { usePendingStoreDefaults } from '@/hooks/usePendingStoreDefaults';
+import { usePermissionTranscriptSnapshots } from '@/hooks/usePermissionTranscriptSnapshots';
 import { usePluginMenu } from '@/hooks/usePluginMenu';
 import { usePrIndicator } from '@/hooks/usePrIndicator';
+import { useProgramResumeReporting } from '@/hooks/useProgramResumeReporting';
 import { useProgramStatusReporting } from '@/hooks/useProgramStatusReporting';
+import { useQueuedAskUser } from '@/hooks/useQueuedAskUser';
 import { useQueuedMessageDrain } from '@/hooks/useQueuedMessageDrain';
+import { useQueuedMessageReview } from '@/hooks/useQueuedMessageReview';
 import { useQueuedMessageWriters } from '@/hooks/useQueuedMessageWriters';
 import { useRemoteCheckoutBranch } from '@/hooks/useRemoteCheckoutBranch';
+import { useRemoteSkillCommands } from '@/hooks/useRemoteSkillCommands';
 import { useReviewManager } from '@/hooks/useReviewManager';
 import { useScreenResizeRepaint } from '@/hooks/useScreenResizeRepaint';
 import { useSessionConversationEmpty } from '@/hooks/useSessionConversationEmpty';
@@ -334,7 +417,10 @@ import {
   useSessionSettings,
 } from '@/hooks/useSessionSettings';
 import { useSessionTodos } from '@/hooks/useSessionTodos';
-import { useSessionTokenUsage } from '@/hooks/useSessionTokenUsage';
+import {
+  useSessionContextUsageRatio,
+  useSessionTokenUsage,
+} from '@/hooks/useSessionTokenUsage';
 import {
   mapWorkingState,
   useSessionDroidWorkingState,
@@ -349,17 +435,12 @@ import {
 } from '@/hooks/useTranscriptHistoryPaging';
 import { useVSCodeExtension } from '@/hooks/useVSCodeExtension';
 import { getI18n } from '@/i18n';
-import {
-  invalidApiKeyMessage,
-  loginSavedToDiskMessage,
-} from '@/i18n/authMessages';
-import { NamedKey } from '@/keyboard/enums';
+import { loginSavedToDiskMessage } from '@/i18n/authMessages';
 import {
   formatChordLabelForFooter,
   getKeyboardChords,
   matchKeyboardChord,
 } from '@/keyboard/keyboardChords';
-import { isKey } from '@/keyboard/keyEventMatcher';
 import type { KeyEvent } from '@/keyboard/types';
 import { useAvailableModels } from '@/models/availability';
 import {
@@ -368,14 +449,20 @@ import {
   getTuiModelConfig,
   getTuiModelDisplayInfo,
 } from '@/models/config';
+import { FusionEntryOutcome } from '@/models/enums';
 import { resolveIfFactoryRouterOrFallback } from '@/models/factoryRouterAvailability';
 import {
-  PANE_HOST_DEFAULT_RESERVED_ROWS,
+  enterFusion,
+  getFusionDisplayName,
+  switchModelLeavingFusion,
+  withFusionExit,
+} from '@/models/fusion';
+import {
+  DEGRADED_TERMINAL_MIN_ROWS,
   QUEUED_MESSAGES_RESERVE_CAP,
   STREAMING_TAIL_RESERVE_ROWS,
 } from '@/panes/constants';
 import { PaneCloseReason, PaneKind, PanePriority } from '@/panes/enums';
-import { computeQueuedMessagesReservedRows } from '@/panes/heightBudget';
 import { PaneHost } from '@/panes/PaneHost';
 import { getPaneCommandLabel } from '@/panes/preemption';
 import { PANE_REGISTRY } from '@/panes/registry';
@@ -385,17 +472,16 @@ import { usePanePreemption } from '@/panes/usePanePreemption';
 import { usePaneStateMirror } from '@/panes/usePaneStateMirror';
 import { ProfiledRegion } from '@/profiling/ProfiledRegion';
 import { ProfilerOverlay } from '@/profiling/ProfilerOverlay';
+import { getScriptOracle } from '@/repl/scriptOracle';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
-import {
-  resolveAskUserAnswers,
-  resolvePickerSelection,
-  rejectAskUserAnswers,
-} from '@/services/AskUserAnswerStore';
+import type { QueuedAskUserPrompt } from '@/services/askUser/types';
 import { listLocalAutomations } from '@/services/automations/automationActions';
 import { fetchBanners } from '@/services/BannerService';
 import {
+  describeBtwSideChatTag,
   disposeBtwManager,
   getBtwManager,
+  selectBtwSideChatTag,
   type BtwManager,
 } from '@/services/btw/BtwManager';
 import {
@@ -406,6 +492,7 @@ import {
 } from '@/services/ChangelogService';
 import { listSessionCrons } from '@/services/crons/cronActions';
 import { createScheduledTaskLeaveWarningGate } from '@/services/crons/leaveWarning';
+import { getSettingsUpdateErrorMessage } from '@/services/daemon/daemonErrorMessages';
 import { getCurrentSessionSettingsSnapshot } from '@/services/daemon/session-settings/store';
 import {
   getTuiDaemonAdapter,
@@ -415,16 +502,21 @@ import {
   archiveDroid,
   getRememberedDroidsExitImpact,
   renameDroid,
+  unarchiveDroid,
 } from '@/services/droids-view/droidActions';
 import { isDroidsViewEnabled } from '@/services/droids-view/droidState';
-import { DroidGroup } from '@/services/droids-view/enums';
+import { DroidGroup, DroidSource } from '@/services/droids-view/enums';
+import { toRemoteDroid } from '@/services/droids-view/RemoteDroidCatalog';
 import { getRemoteSessionWarmer } from '@/services/droids-view/RemoteSessionWarmer';
-import type { DroidSwitchPreparation } from '@/services/droids-view/types';
+import type {
+  DroidSwitchPreparation,
+  DroidToOpen,
+} from '@/services/droids-view/types';
 import { getEditorService } from '@/services/EditorService';
 import { TokenLimitAction, VSCodeExtensionStatus } from '@/services/enums';
+import { getExecuteShellSearchDialect } from '@/services/ExecRuntimeConfigService';
 import { getFolderTrustService } from '@/services/FolderTrustService';
 import { IdeContextManager } from '@/services/IdeContextManager';
-import { MachineKind } from '@/services/machines/enums';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import {
   assertMissionEntryAllowed,
@@ -433,7 +525,6 @@ import {
 import {
   MissionErrorType,
   MissionV2EntryAvailability,
-  MissionVersion,
 } from '@/services/mission/enums';
 import { gracefulMissionExit } from '@/services/mission/gracefulMissionExit';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
@@ -451,6 +542,7 @@ import {
   prepareLocalMissionLeadSession,
   startMissionLeadSession,
 } from '@/services/mission-v2/lead';
+import { missionComputerPresence } from '@/services/mission-v2/machines';
 import type { NewMissionV2Request } from '@/services/mission-v2/types';
 import {
   acknowledgeMissionReadinessWarningForCwd,
@@ -460,51 +552,68 @@ import { processTracker } from '@/services/ProcessTracker';
 import { getSandboxService } from '@/services/SandboxService';
 import { buildSessionTree } from '@/services/session-tree/buildSessionTree';
 import { collectSessionFamily } from '@/services/session-tree/collectSessionFamily';
+import { settleBranch } from '@/services/session-tree/treeRows';
 import type { SessionTreeSelection } from '@/services/session-tree/types';
 import { getSessionService } from '@/services/SessionService';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToSettingsAndFlags,
+} from '@/services/SettingsService';
 import { getFileSnapshotService } from '@/services/snapshots/FileSnapshotService';
 import { playCompletionSoundIfRegistered } from '@/services/soundCallbacks';
 import { getTerminalService } from '@/services/TerminalService';
-import type { BannerContent, SessionMetadata } from '@/services/types';
-import { SESSION_SELECTOR_MAX_OTHER_SESSIONS } from '@/session-selector/constants';
+import { shouldShowNoPlanNotice } from '@/services/TokenLimitService';
+import type {
+  BannerContent,
+  SelectableSession,
+  SelectorSession,
+  SessionMetadata,
+} from '@/services/types';
+import {
+  listSessionsElsewhere,
+  mergeSelectorSessions,
+} from '@/session-selector/sessionsElsewhere';
 import { suspendFactoryTelemetryConsent } from '@/telemetry/consent';
 import { applyThemeSelection } from '@/theme/applyThemeChange';
 import { getThemeEngine } from '@/theme/ThemeEngine';
 import {
   BatchToolConfirmationDetails,
-  ChatDraftAttachments,
   ChatSubmitOptions,
   ImageAttachment,
-  ToolExecution as UiToolExecution,
 } from '@/types/types';
 import { getAutonomyIndicatorColor } from '@/utils/autonomyIndicatorColor';
-import {
-  buildChatDraftAttachments,
-  createEmptyChatDraftAttachments,
-  hasChatDraftAttachments,
-} from '@/utils/chatDraftAttachments';
+import { hasChatDraftAttachments } from '@/utils/chatDraftAttachments';
 import {
   clearTerminal,
   getClearTerminalSequence,
-  getExplicitClearTerminalSequence,
   getTerminalRows,
 } from '@/utils/clearTerminal';
 import { copyToClipboard } from '@/utils/clipboard';
+import { LOCAL_SESSION_MODELS } from '@/utils/constants';
 import {
   buildConversationTurns,
   countLines,
   findLastTextByRole,
   formatTurnRangeTranscript,
   getConversationHistoryForCopy,
+  loadConversationHistoryForCopy,
   loadFullConversationHistoryForCopy,
 } from '@/utils/conversationCopy';
-import { displayWidth as getDisplayWidth } from '@/utils/displayWidth';
+import {
+  displayWidth as getDisplayWidth,
+  getWrappedTextRowCount,
+} from '@/utils/displayWidth';
 import {
   claimEarlyInputHandoff,
   detachEarlyInputShellForProcessHandoff,
 } from '@/utils/earlyInput';
-import { ExitStage, ShutdownTrigger } from '@/utils/enums';
+import {
+  ExitStage,
+  ShutdownTrigger,
+  TranscriptHistoryStepUnit,
+  TranscriptViewAction,
+  TranscriptViewTrigger,
+} from '@/utils/enums';
 import {
   escapeUserMessageSystemTags,
   stripUserMessageSystemBlocks,
@@ -512,10 +621,19 @@ import {
 import { saveSpecFile } from '@/utils/factoryPaths';
 import { clearInkOutput, refreshInkStaticOutput } from '@/utils/inkRendering';
 import {
+  applyKittyProtocolIfSupported,
   armProcessHandoffExitSignal,
+  isAlternateScreenActive,
   registerTerminalProcessHandoffPreparer,
-  restoreInteractiveTerminalState,
+  ownsInteractiveTerminal,
   restoreShellTerminalState,
+  restoreSuspendedKeyboard,
+  restoreSuspendedTerminalState,
+  takeAlternateScreenExit,
+  takeAlternateScreenExitToStderr,
+  takeSuspendTerminalState,
+  writeInputModesOffBeforeUiExit,
+  writeMainKeyboardChange,
   writeUpdateRestartNotice,
 } from '@/utils/interactiveTerminalState';
 import { isWindowsLike } from '@/utils/isWsl';
@@ -525,12 +643,15 @@ import {
   shouldQueueBehindLocalPausedMessages,
   shouldRestoreLocalPausedQueuedHeadAfterInterrupt,
 } from '@/utils/localPausedQueueRestore';
-import { resolveQueuePlacement } from '@/utils/messageUtils';
+import { createRemoteImageScope } from '@/utils/mentionedImages';
+import { getSystemNoticeId, resolveQueuePlacement } from '@/utils/messageUtils';
 import {
   calculateNextReasoningEffort,
   getDeprecatedModelNotice,
   getExpensiveModelNotice,
   getModelActivationMessage,
+  getRemoteSessionModelSource,
+  getSessionTurnReasoningEffort,
   isLastMessageText,
   resolveActiveModel,
 } from '@/utils/modelUtils';
@@ -556,18 +677,34 @@ import {
 } from '@/utils/slashBusyPolicy';
 import { recordStartupBoundary } from '@/utils/startupLatency';
 import { getStatusBannerHint } from '@/utils/statusBannerHint';
-import { applyKittyProtocolIfSupported } from '@/utils/terminalCapabilityProbe';
 import {
   renderTerminalLine,
   renderTwoSidedTerminalRow,
+  segmentsWidth,
   textSegment,
+  truncateSegments,
 } from '@/utils/terminalSegments';
 import type { TerminalSegment } from '@/utils/terminalSegments/types';
 import { setTerminalTabScreenTitle } from '@/utils/terminalTitle';
-import { isExitSpecModeProposalInput } from '@/utils/transcriptLiveness';
+import { hasOlderTranscriptHistoryPages } from '@/utils/transcriptHistoryWindow';
+import { isToolExecution } from '@/utils/transcriptLiveness';
+import {
+  getOtherTranscriptViewLevel,
+  getTranscriptViewFooterLines,
+  readsTranscriptViewFromHistory,
+  recordTranscriptViewAction,
+  snapshotTranscriptView,
+  TranscriptShellSearchDialectContext,
+} from '@/utils/transcriptView';
 import { startTuiExit } from '@/utils/tuiExit';
 import { resolveTuiSpinnerStatusBanner } from '@/utils/tuiSpinner/status';
-import type { TuiExit, ConversationTurn } from '@/utils/types';
+import type {
+  TuiExit,
+  ConversationTurn,
+  RemoteImageScope,
+  TranscriptReplayReason,
+  TranscriptViewSnapshot,
+} from '@/utils/types';
 import {
   reconcileTranscriptLiveness,
   selectNewlyHealedLiveItems,
@@ -581,11 +718,16 @@ import type {
   DaemonCronStateChangedNotificationParams,
   DaemonSessionArchiveStateChangedNotificationParams,
 } from '@factory/droid-sdk-core/protocol/daemon';
-import type { LoadSessionResult } from '@factory/droid-sdk-core/protocol/droid';
+import type {
+  AskUserQuestion,
+  LoadSessionResult,
+  SessionStartCause,
+} from '@factory/droid-sdk-core/protocol/droid';
 import type { MissionReadinessGateResult } from '@factory/utils/agentReadiness';
 
 const REWIND_PREVIEW_LENGTH = 90;
-const ASK_USER_INDENT = 3;
+// The column a tool approval's heading and key hints start on.
+const APPROVAL_TEXT_INDENT = 2;
 
 /** A chat notice only the user sees; the model never reads it. */
 const USER_NOTICE = {
@@ -595,6 +737,7 @@ const USER_NOTICE = {
 
 // A wedged Ink exit continuation must never deadlock an update restart.
 const PROCESS_HANDOFF_EXIT_TIMEOUT_MS = 2_000;
+const NO_DETAILED_TRANSCRIPT = { messages: [] };
 
 const MCP_OAUTH_RECONNECTION_BANNER_TITLE = 'MCP OAuth reconnection required';
 const MCP_OAUTH_RECONNECTION_BANNER_BODY =
@@ -622,7 +765,7 @@ function getStartupMcpConfigFilePaths(): string[] {
 function shouldShowStartupMcpOAuthReconnectionBanner(): boolean {
   try {
     return (
-      getMcpOAuthReconnectionBannerStatusSync({
+      getMcpOAuthReconnectionBannerStatus({
         oauthDataFilePath: getStartupMcpOAuthDataFilePath(),
         mcpConfigFilePaths: getStartupMcpConfigFilePaths(),
       }).shouldShow && !getSettingsService().getReauthBannerShownTui()
@@ -645,6 +788,13 @@ function getLoginSavedToDiskNotice(): string | null {
     getSecureStorageFailure(getRuntimeAuthConfig())
     ? loginSavedToDiskMessage()
     : null;
+}
+
+/** A Workstream Control tab's session for /copy, with the history it read. */
+interface CopySelectorTarget {
+  sessionId: string;
+  notice: (text: string) => void;
+  history: FactoryDroidMessage[];
 }
 
 function extractTextFromLLMMessage(message: FactoryDroidMessage): string {
@@ -707,6 +857,34 @@ function formatCompactModelLabel(
   return `${displayName}${formattedReasoning}`;
 }
 
+/**
+ * A session on a remote droid's machine, such as a mission or an automation
+ * run listed there, to open as a droid on that machine. No list placed it,
+ * so it lists as started now.
+ */
+function toListedNowDroid(
+  machineId: string,
+  { sessionId, cwd, title }: RemoteMissionSession
+): DroidToOpen {
+  const openedAt = Date.now();
+  return {
+    sessionId,
+    parentSessionId: null,
+    cwd: cwd ?? '',
+    machineId,
+    title: title ?? '',
+    lastActivityAt: openedAt,
+    joinOrdinal: openedAt,
+    source: DroidSource.Elsewhere,
+  };
+}
+
+/** Asks before a switch to another session stops the loops of the one left. */
+const SESSION_SWITCH_LEAVE_WARNING = {
+  actionKey: 'session-switch',
+  repeatInstruction: 'Select this session again to switch.',
+};
+
 function areSessionListsEquivalent(
   current: SessionMetadata[],
   next: SessionMetadata[]
@@ -739,73 +917,11 @@ function areSessionListsEquivalent(
   });
 }
 
-/** What opening a session from the picker or `/sessions <id>` reads. */
-type SelectableSession = Pick<
-  SessionMetadata,
-  'id' | 'decompSessionType' | 'archivedAt'
->;
-
-interface StickyProposalPermissionState {
-  sessionId: string | null | undefined;
-  toolIds: Set<string>;
-  toolInputsById: Map<string, Record<string, unknown>>;
-}
-
-function shouldKeepPermissionToolStaticAfterResolution(
-  confirmationType: ToolConfirmationType
-): boolean {
-  return (
-    confirmationType === ToolConfirmationType.ExitSpecMode ||
-    confirmationType === ToolConfirmationType.ProposeMission
-  );
-}
-
-function hasStaticPermissionToolInput(
-  tool: BatchToolConfirmationDetails['tools'][number]
-): boolean {
-  return (
-    tool.confirmationType !== ToolConfirmationType.ExitSpecMode ||
-    isExitSpecModeProposalInput('ExitSpecMode', tool.toolInput)
-  );
-}
-
-function resetStickyProposalPermissionState(
-  state: StickyProposalPermissionState,
-  sessionId: string | null | undefined
-): void {
-  state.sessionId = sessionId;
-  state.toolIds = new Set();
-  state.toolInputsById = new Map();
-}
-
-function updateStickyProposalPermissionState(
-  state: StickyProposalPermissionState,
-  sessionId: string | null | undefined,
-  pendingConfirmation: BatchToolConfirmationDetails | null
-): void {
-  if (state.sessionId !== sessionId) {
-    resetStickyProposalPermissionState(state, sessionId);
-  }
-
-  if (!pendingConfirmation) {
-    return;
-  }
-
-  for (const tool of pendingConfirmation.tools) {
-    if (!shouldKeepPermissionToolStaticAfterResolution(tool.confirmationType)) {
-      continue;
-    }
-    if (!hasStaticPermissionToolInput(tool)) {
-      continue;
-    }
-
-    state.toolIds.add(tool.toolUseId);
-    state.toolInputsById.set(
-      tool.toolUseId,
-      getPermissionToolInputForDisplay(tool)
-    );
-  }
-}
+/**
+ * The open picker's sessions on other machines, or where looking for them
+ * stands. Signed out or in Airgap Mode there are none.
+ */
+type SessionsElsewhere = readonly SelectorSession[] | 'loading' | 'unavailable';
 
 interface AppContentProps {
   /** Submitted through the composer's own path once the session is idle. */
@@ -826,11 +942,19 @@ interface AppContentProps {
   originalCwd?: string;
   daemonStartupFailed?: boolean;
   incrementalRenderingEnabled: boolean;
+  initialTuiDisplay: TuiDisplay;
+  /** The display changed; a remount after logout starts in it. */
+  onTuiDisplayChange: (display: TuiDisplay) => void;
+  /** Why a launch that asked for fullscreen runs in scrollback. */
+  fullscreenFallback?: TuiDisplayFallback;
+  /** This process's frames reach the terminal; see useCliScreenController. */
+  ownsTerminal: boolean;
   showSessionPickerOnStartup?: boolean;
   onStartupSessionResolved?: () => void;
   /** This mount took the startup input; App withholds it from later mounts. */
   onStartupInputConsumed: () => void;
-  onLoggedOut: () => void | Promise<void>;
+  /** Resolves with the status a logout leaves; this mount stays while it is Authenticated. */
+  onLoggedOut: () => Promise<AuthStatus>;
   /** Shown once on mount, for the startup login that preceded it. */
   loginNotice?: string | null;
 }
@@ -857,6 +981,45 @@ export function hasSubmittedPromptContent({
 }
 
 /**
+ * Main's status line while a pane holds the input slot, or null when main is
+ * idle with nothing queued. The pane takes the queue chords there, so the
+ * queue is only counted: the count keeps its cells and the status is cut to
+ * fit the rest.
+ */
+export function paneStatusLine({
+  status,
+  hint,
+  queuedCount,
+  width,
+}: {
+  /** The running-turn status text; undefined while main is idle. */
+  status: string | undefined;
+  hint: string;
+  queuedCount: number;
+  width: number;
+}): TerminalSegment[] | null {
+  const muted = { color: COLORS.text.muted };
+  const queued =
+    queuedCount > 0
+      ? getI18n().t('common:panes.queuedCount', { count: queuedCount })
+      : '';
+  if (status === undefined) {
+    return queued ? [textSegment(queued, muted)] : null;
+  }
+  const count = queued ? [textSegment(` · ${queued}`, muted)] : [];
+  return [
+    ...truncateSegments(
+      [
+        textSegment(status.trimEnd(), { color: COLORS.primary }),
+        ...(hint ? [textSegment(` ${hint}`, muted)] : []),
+      ],
+      width - segmentsWidth(count)
+    ),
+    ...count,
+  ];
+}
+
+/**
  * Joins slash-command readiness before reading the live agent state used for
  * busy-policy classification.
  */
@@ -868,8 +1031,14 @@ export async function getAgentRunningAfterSlashReadiness(
   return isAgentRunning();
 }
 
-function ProgramStatusReporter({ sessionId }: { sessionId: string | null }) {
-  useProgramStatusReporting(sessionId);
+function ProgramStatusReporter({
+  sessionId,
+  workstream,
+}: {
+  sessionId: string | null;
+  workstream?: WorkstreamRunState;
+}) {
+  useProgramStatusReporting(sessionId, workstream);
   return null;
 }
 
@@ -881,8 +1050,8 @@ function getCommandRemoteDroid(
         machine: string;
         computerName: string;
         templateName?: string;
+        daemonVersion?: string;
         cwd?: string;
-        machineKind?: MachineKind;
       }
     | undefined,
   refreshSkills: (sessionId: string) => void
@@ -894,8 +1063,8 @@ function getCommandRemoteDroid(
     machine,
     computerName,
     templateName,
+    daemonVersion,
     cwd,
-    machineKind,
   } = remote;
   return {
     sessionId,
@@ -903,8 +1072,8 @@ function getCommandRemoteDroid(
     machine,
     computerName,
     templateName,
+    daemonVersion,
     cwd,
-    machineKind,
     changeWorkingDirectory: async (workingDirectory) => {
       const resolved = await getTuiDaemonAdapter().changeWorkingDirectory(
         sessionId,
@@ -916,6 +1085,14 @@ function getCommandRemoteDroid(
     },
   };
 }
+
+const FUSION_ENTRY_MESSAGE_KEYS: Record<FusionEntryOutcome, string> = {
+  [FusionEntryOutcome.Entered]: 'common:appMessages.fusionSelected',
+  [FusionEntryOutcome.Ineligible]: 'common:appMessages.fusionUnavailable',
+  [FusionEntryOutcome.ModelSwitchFailed]:
+    'common:appMessages.modelSwitchFailed',
+  [FusionEntryOutcome.Rejected]: 'common:appMessages.fusionUnavailable',
+};
 
 function AppContent({
   initialPrompt: startupPrompt,
@@ -929,6 +1106,10 @@ function AppContent({
   originalCwd,
   daemonStartupFailed,
   incrementalRenderingEnabled,
+  initialTuiDisplay,
+  onTuiDisplayChange,
+  fullscreenFallback,
+  ownsTerminal,
   showSessionPickerOnStartup: startupSessionPicker,
   onStartupSessionResolved,
   onStartupInputConsumed,
@@ -966,45 +1147,19 @@ function AppContent({
     header: null,
     footer: null,
   });
-  const [showMcpOAuthReconnectionBanner, setShowMcpOAuthReconnectionBanner] =
-    useState(shouldShowStartupMcpOAuthReconnectionBanner);
+  const [showMcpOAuthReconnectionBanner] = useState(
+    shouldShowStartupMcpOAuthReconnectionBanner
+  );
   useEffect(() => {
     void fetchBanners().then(setBannerContent);
   }, []);
   useEffect(() => {
-    let isMounted = true;
-    const bannerShownThisLaunch = showMcpOAuthReconnectionBanner;
     if (
-      bannerShownThisLaunch &&
+      showMcpOAuthReconnectionBanner &&
       !getSettingsService().getReauthBannerShownTui()
     ) {
       getSettingsService().setReauthBannerShownTui(true);
     }
-    void getMcpOAuthReconnectionBannerStatus({
-      oauthDataFilePath: getStartupMcpOAuthDataFilePath(),
-      mcpConfigFilePaths: getStartupMcpConfigFilePaths(),
-    })
-      .then((status) => {
-        if (!isMounted) {
-          return;
-        }
-        const shouldShow =
-          status.shouldShow &&
-          (bannerShownThisLaunch ||
-            !getSettingsService().getReauthBannerShownTui());
-        setShowMcpOAuthReconnectionBanner(shouldShow);
-        if (shouldShow) {
-          getSettingsService().setReauthBannerShownTui(true);
-        }
-      })
-      .catch((error) => {
-        logWarn('[App] Failed to resolve MCP OAuth reconnection banner', {
-          cause: error,
-        });
-      });
-    return () => {
-      isMounted = false;
-    };
   }, []);
 
   // Static refresh key for re-rendering messages
@@ -1051,8 +1206,7 @@ function AppContent({
   // Declared here for scope visibility; assigned after useAgentSession().
 
   // Bash mode functionality for executing shell commands
-  const { bashMode, toggleBashMode, executeBashCommand, cancelBashCommand } =
-    useBashMode();
+  const { bashMode, executeBashCommand, cancelBashCommand } = useBashMode();
 
   const AUTONOMY_INDICATOR_COLOR = getAutonomyIndicatorColor();
 
@@ -1061,18 +1215,29 @@ function AppContent({
   const [sessionSelectorData, setSessionSelectorData] = useState<
     SessionMetadata[] | null
   >(null);
+  // Apart from `sessionSelectorData`, so the refreshes and optimistic writes
+  // of this machine's index never touch them.
+  const [sessionsElsewhere, setSessionsElsewhere] =
+    useState<SessionsElsewhere>('loading');
+  // What a pick of a session elsewhere says while the picker stays open.
+  const [sessionPickLine, setSessionPickLine] = useState<string>();
+  // Aborted as the picker's current open closes, which calls off the
+  // listing and any pick made in that open.
+  const sessionPickerOpenRef = useRef<AbortSignal | null>(null);
   const [sessionListMode, setSessionListMode] = useState<
     'browse' | 'rename' | 'archive-confirm'
   >('browse');
-  // Current-tab, search-independent session count reported up from SessionList
-  // so the host content-sizes the /sessions pane. Undefined until the open pane
-  // reports it; reset on close so a reopen re-reports before sizing.
+  // Current-tab row count reported up from SessionList so the host
+  // content-sizes the /sessions pane: the tab's unsearched rows with the
+  // subagents the user unfolded, grown while a search unfolds callers to more.
+  // Undefined until the open pane reports it; reset on close so a reopen
+  // re-reports before sizing.
   const [sessionRowCount, setSessionRowCount] = useState<number | undefined>(
     undefined
   );
   const [isRewindProcessing, setIsRewindProcessing] = useState(false);
-  // True while /new or /clear tear down and recreate the session; drives the
-  // "Starting new session..." status banner so the wait never looks stuck.
+  // True while /new, /clear or a signed-in /logout replaces the session; drives
+  // the "Starting new session..." status banner so the wait never looks stuck.
   const [isStartingNewSession, setIsStartingNewSession] = useState(false);
   const [fileRestoreData, setFileRestoreData] = useState<{
     snapshotInfo: {
@@ -1084,6 +1249,7 @@ function AppContent({
       createdFiles: Array<{ filePath: string }>;
       evictedFiles: Array<{ filePath: string; reason: string }>;
     };
+    cwd: string;
     pendingRewind: RewindOption;
     showFileSelection: boolean; // true = show file picker, false = show choice menu
   } | null>(null);
@@ -1147,19 +1313,18 @@ function AppContent({
   const copySelectorContextRef = useRef<{
     turns: ConversationTurn[];
     sessionId: string | null;
+    /** Where the outcome shows; the main chat when unset. */
+    notice?: (text: string) => void;
+    /** The history read when it opened; read again on a pick when unset. */
+    history?: FactoryDroidMessage[];
+  } | null>(null);
+  // The Workstream Control tab session /create-skill was typed against, so
+  // the skill creator forks it rather than the main chat's.
+  const createSkillTargetRef = useRef<{
+    sessionId: string;
+    remote: boolean;
   } | null>(null);
 
-  // Mid-session folder trust prompt (e.g. /cwd into an untrusted folder).
-  // When set, the trust prompt renders as a full-screen takeover; resolving
-  // or cancelling settles the pending requestFolderTrust() promise via the
-  // stored resolver.
-  const [cwdTrustPrompt, setCwdTrustPrompt] = useState<{
-    targetPath: string;
-    resolve: (trusted: boolean) => void;
-  } | null>(null);
-
-  // Background process manager overlay
-  const [showBgProcessManager, setShowBgProcessManager] = useState(false);
   const [composerFocus, setComposerFocus] = useState(
     ComposerFocusTarget.Composer
   );
@@ -1172,14 +1337,14 @@ function AppContent({
   const [showMcpManager, setShowMcpManager] = useState(false);
 
   const missionControlRef = useRef<MissionControlOverlayRef>(null);
+  const workstreamControlRef = useRef<WorkstreamControlOverlayRef>(null);
+  const fullscreenChatRef = useRef<FullscreenChatRef>(null);
+  const fullscreenKeptViewRef = useRef<FullscreenKeptView>(undefined);
+  const [fullscreenNotice, setFullscreenNotice] = useState<FooterNotice>();
 
   // Ink-safe stdout writer. We use this for alternate-screen transitions so Ink stays
   // in sync with the terminal when the screen buffer changes.
   const { stdout, write: writeToStdout, invalidateOutput } = useStdout();
-  const explicitClearTerminalSeq = useMemo(
-    () => getExplicitClearTerminalSequence(),
-    []
-  );
   // A layout effect so the remount is batched into the same re-render as the
   // parent's claim, which runs after this and invalidates Ink's diff state:
   // the bridge publishes that one commit as a full frame, header included.
@@ -1194,9 +1359,15 @@ function AppContent({
     isApprovalDetailsScreen: showApprovalDetails,
     isPlanDetailsScreen: showPlanDetails,
     isMissionControlScreen: showMissionControl,
+    isWorkstreamControlScreen: showWorkstreamControl,
     isTranscriptScreen: showDetailedTranscript,
     missionControlScreenRef: showMissionControlRef,
     pendingMissionControlExit,
+    isFullscreen,
+    pendingFullscreenExit,
+    pendingLaunchEntry,
+    setDisplay,
+    getFullClearSequence,
     openTranscript,
     closeTranscript,
     openApprovalDetails,
@@ -1205,7 +1376,8 @@ function AppContent({
     closePlanDetails,
     openMissionControl,
     closeMissionControl,
-    restoreMissionControlScreen,
+    restoreAlternateScreen,
+    takeScreenExit,
     isDroidsViewScreen: showDroidsView,
     isListScreen: showListScreen,
     openListScreen,
@@ -1213,7 +1385,25 @@ function AppContent({
   } = useCliScreenController({
     stdout,
     writeToStdout,
+    initialDisplay: initialTuiDisplay,
+    ownsTerminal,
   });
+  const tuiDisplayControl = useMemo<TuiDisplayControl | undefined>(() => {
+    if (!isTuiFullscreenAvailable()) return undefined;
+    const current = isFullscreen
+      ? TuiDisplay.Fullscreen
+      : TuiDisplay.Scrollback;
+    return {
+      current,
+      set: (display, source) =>
+        switchTuiDisplay(display, {
+          current,
+          source,
+          setDisplay,
+          onSwitch: onTuiDisplayChange,
+        }),
+    };
+  }, [isFullscreen, onTuiDisplayChange, setDisplay]);
   // Sized from the live height at write time so the erase covers exactly the
   // current viewport after any resize.
   const clearInkTerminal = useCallback(() => {
@@ -1223,13 +1413,6 @@ function AppContent({
       invalidateOutput,
     });
   }, [stdout, invalidateOutput, writeToStdout]);
-  const explicitlyClearInkTerminal = useCallback(() => {
-    clearInkOutput({
-      clearTerminalSequence: explicitClearTerminalSeq,
-      writeToStdout,
-      invalidateOutput,
-    });
-  }, [explicitClearTerminalSeq, invalidateOutput, writeToStdout]);
   // Full replacement surfaces start a new terminal epoch: the incoming
   // surface re-emits its own Static output (a detailed transcript can run to
   // many viewports), so the chat transcript it replaces must leave the
@@ -1240,17 +1423,81 @@ function AppContent({
   // `clearInkTerminal` instead.
   const clearInkTerminalForSurfaceHandoff = useCallback(() => {
     clearInkOutput({
-      clearTerminalSequence: explicitClearTerminalSeq,
+      clearTerminalSequence: getFullClearSequence(),
       writeToStdout,
       invalidateOutput,
       resetStaticOutput: true,
     });
-  }, [explicitClearTerminalSeq, invalidateOutput, writeToStdout]);
-  const handleInteractivePromptPending = useCallback(() => {
-    if (showMissionControlRef.current) {
-      closeMissionControl();
-    }
-  }, [closeMissionControl, showMissionControlRef]);
+  }, [getFullClearSequence, invalidateOutput, writeToStdout]);
+  // The single full-replacement path: remove the transcript currently in the
+  // terminal (screen and scrollback, via the explicit clear) and replay the
+  // Static transcript from scratch. The replay re-emits every committed row,
+  // so anything short of a full clear leaves the previous copy stacked above
+  // the new one in scrollback. Every caller wants the same bytes:
+  // - a settled width burst: committed Static rows were laid out at another
+  //   width during the drag and only a component replay lays them out again
+  //   at the settled one. This is the one O(history) operation for the whole
+  //   burst; patched Ink's intermediate resize paints stay O(viewport) and
+  //   never take this path.
+  // - a full-screen surface handing the terminal back: it may have emitted
+  //   more than one viewport of output, so the chat replaces it.
+  // - another session taking the chat: its rows replace the previous
+  //   session's.
+  // - anything that changes how committed rows render (theme, a retracted
+  //   streaming segment, a Static order violation).
+  // Viewport-only paints (overlay open/close, post-auth cleanup) must not
+  // use this: they keep Static rows in place and take `clearInkTerminal`.
+  const replaySession = useCallback(
+    (replayReason: TranscriptReplayReason) => {
+      // While Mission Control owns the alternate screen, skip redrawing
+      // the base-chat session to avoid any leaked content.
+      if (showMissionControlRef.current) {
+        return;
+      }
+      refreshInkStaticOutput({
+        clearTerminalSequence: getFullClearSequence(),
+        writeToStdout,
+        invalidateOutput,
+        bumpStaticKey: () => setStaticKey((prev) => prev + 1),
+        replayReason,
+      });
+    },
+    [
+      getFullClearSequence,
+      invalidateOutput,
+      showMissionControlRef,
+      writeToStdout,
+    ]
+  );
+  const redrawSession = useCallback(
+    () => replaySession('base-key'),
+    [replaySession]
+  );
+  // Replays chat only while it is the screen. Any other screen replays chat
+  // when it hands the terminal back, and a replay under it would clear what
+  // that screen shows.
+  const redrawShownChat = useCallback(() => {
+    if (showChatScreen) redrawSession();
+  }, [redrawSession, showChatScreen]);
+  // The sessions the chat committed under since a switch last published one,
+  // and that one. No single id can say whose rows are on screen in the tick
+  // that publishes: while the hook's id is null the chat follows the session
+  // service, which names an incoming session from the moment a switch selects
+  // it and a precreated one whenever its creation finishes.
+  const shownSessionIdsRef = useRef(new Set<string>());
+  // The one owner of "another session took the chat". It clears and replays
+  // in the tick that publishes the session's id, so the commit that shows the
+  // session prints its rows once: a replay any later prints them under the
+  // previous session's first, and one any earlier replays the previous
+  // session's. A chat that showed no session keeps what it printed.
+  const replayForSession = useCallback(
+    (sessionId: string) => {
+      const shown = shownSessionIdsRef.current;
+      shownSessionIdsRef.current = new Set([sessionId]);
+      if ([...shown].some((id) => id !== sessionId)) redrawShownChat();
+    },
+    [redrawShownChat]
+  );
   const setShowDetailedTranscript = useCallback(
     (show: boolean) => {
       if (show) {
@@ -1283,8 +1530,7 @@ function AppContent({
   missionsMenuDataRef.current = missionsMenuData;
   // The /missions open whose New Mission machines and templates have loaded.
   const missionTargetsLoadedForRef = useRef<symbol>(undefined);
-  const [missionsPickedVersion, setMissionsPickedVersion] =
-    useState<MissionVersion>();
+  const [missionsPickedTab, setMissionsPickedTab] = useState<MissionsListTab>();
   const [isMissionResumeInProgress, setIsMissionResumeInProgress] =
     useState(false);
   /**
@@ -1310,7 +1556,6 @@ function AppContent({
   const [showSpecModeConfigurator, setShowSpecModeConfigurator] =
     useState(false);
   const specModeConfiguratorRef = useRef<SpecModeModelConfiguratorRef>(null);
-  const compactionAbortRef = useRef<AbortController | null>(null);
 
   // Conversation compaction state - for summarizing long conversations
   const [showCompactConfirm, setShowCompactConfirm] = useState(false);
@@ -1331,9 +1576,15 @@ function AppContent({
 
   // Ctrl+O expands only the currently loaded transcript. Durable history is
   // paged separately so opening detailed view never scans the whole session.
-  const [detailedTranscriptMessages, setDetailedTranscriptMessages] = useState<
-    Array<HistoryMessage | UiToolExecution>
-  >([]);
+  // Its rows keep the image scope of the session they were taken from.
+  const [detailedTranscript, setDetailedTranscript] = useState<
+    TranscriptViewSnapshot & {
+      imageScope?: RemoteImageScope;
+      askedQuestion?: AskUserQuestion;
+    }
+  >(NO_DETAILED_TRANSCRIPT);
+  const transcriptViewLevelRef = useRef(detailedTranscript.level);
+  transcriptViewLevelRef.current = detailedTranscript.level;
 
   // Helper to reset compression state
   const resetCompressionState = useCallback(() => {
@@ -1370,6 +1621,13 @@ function AppContent({
   const [missionGateEvaluating, setMissionGateEvaluating] = useState(false);
   const [missionGate, setMissionGate] =
     useState<MissionReadinessGateResult | null>(null);
+  // The branch of `inputAreaFallback` below that draws Workstream Control.
+  // It stays over the session's own prompts, which it answers in place.
+  const workstreamControlShown =
+    !showDetailedTranscript &&
+    !missionGateEvaluating &&
+    !showMissionOnboarding &&
+    showWorkstreamControl;
 
   // Droids menu state (moved to hook)
   const droidsMenu = useDroidsMenu();
@@ -1392,120 +1650,49 @@ function AppContent({
       ? (getSessionService().getCurrentSessionId() ?? undefined)
       : undefined
   );
-  const [askUserFormState, setAskUserFormState] = useState(
-    createAskUserFormState
-  );
   const optionsPickerForm = useOptionsPickerFormState(
     pendingAskUser && 'picker' in pendingAskUser ? pendingAskUser : null
   );
 
-  // Reset AskUser state when the pending request changes
-  const prevAskUserToolCallIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    const currentId = pendingAskUser?.toolCallId ?? null;
-    if (currentId !== prevAskUserToolCallIdRef.current) {
-      prevAskUserToolCallIdRef.current = currentId;
-      if (currentId !== null) {
-        setAskUserFormState(createAskUserFormState());
-      }
-    }
-  }, [pendingAskUser?.toolCallId]);
-
-  // Chat input API ref (for interrupt behavior)
-  const chatInputApiRef = useRef<ChatInputApi | null>(null);
-  const chatDraftRef = useRef(initialDraft ?? '');
-  const [isChatDraftTextEmpty, setIsChatDraftTextEmpty] = useState(
-    chatDraftRef.current === ''
-  );
-  const chatCursorPositionRef = useRef(
-    initialCursorPosition ?? chatDraftRef.current.length
-  );
-  const [chatDraftAttachments, setChatDraftAttachmentsState] =
-    useState<ChatDraftAttachments>(() => createEmptyChatDraftAttachments());
-  const chatDraftAttachmentsRef =
-    useRef<ChatDraftAttachments>(chatDraftAttachments);
-  // Single owner of the composer's pasted blocks; ChatInput reads and writes
-  // it directly so collapsed paste labels still expand after a remount.
-  const chatDraftPastedBlocksRef = useRef<Map<string, string>>(new Map());
   const [queuedReviewActive, setQueuedReviewActive] = useState(false);
-  const [selectedQueuedMessageIndex, setSelectedQueuedMessageIndex] =
-    useState(0);
-  const queuedReviewResolvingRef = useRef(false);
-  const restoredQueuedHeadTextRef = useRef<string | null>(null);
 
-  const setChatInputValue = useCallback(
-    (value: string, options?: { updateInput?: boolean }) => {
-      chatDraftRef.current = value;
-      setIsChatDraftTextEmpty(value === '');
-      if (options?.updateInput === false) {
-        return;
-      }
-      chatInputApiRef.current?.setInput?.(value);
-    },
-    []
+  const {
+    chatInputApiRef,
+    composerStore,
+    promptStash,
+    draftNotice,
+    isChatDraftTextEmpty,
+    chatDraftAttachments,
+    restoredQueuedHeadTextRef,
+    setChatInputValue,
+    setChatDraftAttachments,
+    restorePromptIntoChatDraft,
+    restoreDiscardedQueuedMessages,
+    routeHandBack,
+    keepHandedBackDraft,
+    saveConversationDraft,
+    restoreConversationDraft,
+    runWithChatDraftSetAside,
+  } = useChatDraft({
+    initialDraft,
+    initialCursorPosition,
+    setQueuedReviewActive,
+  });
+  const composerPort = useMemo<ComposerPort>(
+    () => ({
+      store: composerStore,
+      stash: promptStash,
+      restoreDraft: restorePromptIntoChatDraft,
+    }),
+    [composerStore, promptStash, restorePromptIntoChatDraft]
   );
-
-  // Callers must pass normalized attachments (buildChatDraftAttachments or
-  // createEmptyChatDraftAttachments); this wrapper only keeps the ref in sync.
-  const setChatDraftAttachments = useCallback(
-    (value: SetStateAction<ChatDraftAttachments>) => {
-      setChatDraftAttachmentsState((prev) => {
-        const next = typeof value === 'function' ? value(prev) : value;
-        if (next === prev) {
-          return prev;
-        }
-        chatDraftAttachmentsRef.current = next;
-        return next;
-      });
-    },
-    []
+  const isBashMode = useComposerDraftField(
+    composerStore,
+    selectComposerBashMode
   );
-
-  const setChatInputTextFromDaemon = useCallback(
-    (
-      value: string,
-      options?: {
-        fromQueuedDiscard?: boolean;
-        requestId?: string;
-        sessionId?: string;
-      }
-    ) => {
-      if (options?.fromQueuedDiscard) {
-        let textToRestore = value;
-        let attachmentsToRestore = createEmptyChatDraftAttachments();
-        if (options.requestId && options.sessionId) {
-          const manager = getTuiDaemonAdapter()
-            .getSessionStateManager()
-            .getSessionManager(options.sessionId);
-          const queuedMessage = manager?.getQueuedMessage(options.requestId);
-          if (queuedMessage) {
-            const { text, images, files } = extractQueuedPromptContent(
-              queuedMessage.content
-            );
-            if ((files?.length ?? 0) > 0) {
-              restoredQueuedHeadTextRef.current = null;
-              setQueuedReviewActive(true);
-              return;
-            }
-            textToRestore = text;
-            attachmentsToRestore = buildChatDraftAttachments({
-              images: images ?? [],
-              files: [],
-            });
-            manager?.clearQueuedMessage(options.requestId);
-          }
-        }
-
-        const restoredText = textToRestore.trim();
-        restoredQueuedHeadTextRef.current = restoredText || null;
-        setChatInputValue(textToRestore);
-        setChatDraftAttachments(attachmentsToRestore);
-        return;
-      }
-      setChatInputValue(value);
-    },
-    [setChatDraftAttachments, setChatInputValue]
-  );
+  const toggleBashMode = useCallback(() => {
+    composerStore.setBashMode(!composerStore.getState().active.isBashMode);
+  }, [composerStore]);
 
   const initialPromptSubmittedRef = useRef(false);
 
@@ -1515,12 +1702,15 @@ function AppContent({
     settings: _sessionSettings,
     workingState: _workingState,
     setWorkingState: _setWorkingState,
+    applySettings,
     switchModel,
     switchSpecModeModel,
+    applyFusionSelection,
+    leaveFusion,
     loadSession: loadSessionViaController,
     reloadRemoteSession,
     createSession: createSessionViaController,
-  } = useAgentSession();
+  } = useAgentSession({ onSessionId: replayForSession });
 
   // ── SSM-backed state hooks ──
   // Read messages, working state, and settings directly from the daemon's
@@ -1531,39 +1721,25 @@ function AppContent({
   // empty session) can be rendered before the daemon session is created.
   const effectiveSessionId =
     activeSessionId ?? getSessionService().getCurrentSessionId();
+  useProgramResumeReporting(effectiveSessionId);
+  // Where the main chat's prompts are answered: the session on screen, which
+  // is also its tab's in Workstream Control.
+  const promptPlace = effectiveSessionId ?? undefined;
+  useLayoutEffect(() => {
+    if (effectiveSessionId) shownSessionIdsRef.current.add(effectiveSessionId);
+  }, [effectiveSessionId]);
   // A droid or mission participant on another machine: the footer names its
   // machine and folder, and bash mode and commands that act on this machine
   // stay off.
   const remoteDroidMachineId = effectiveSessionId
     ? getTuiDaemonAdapter().getRemoteDroidMachineId(effectiveSessionId)
     : undefined;
-  const [remoteSkills, setRemoteSkills] = useState<{
-    sessionId: string;
-    commands: SlashCommandPresentation[];
-  }>();
-  const refreshRemoteSkills = useCallback((sessionId: string) => {
-    void getTuiDaemonAdapter()
-      // The slash menu needs names and descriptions, not each SKILL.md body.
-      .listSkills(sessionId, { includeContent: false })
-      .then(({ skills }) =>
-        setRemoteSkills({
-          sessionId,
-          commands: getRemoteSkillCommands(skills, (name) => {
-            const command = commandRegistry.getCommand(name);
-            return (
-              command !== undefined &&
-              command.source !== SlashCommandSource.Skill
-            );
-          }),
-        })
-      )
-      .catch((error: unknown) => {
-        logWarn('[DroidsView] Could not list remote skills', {
-          sessionId,
-          cause: error,
-        });
-      });
-  }, []);
+  // Its transcript reads Execute searches in its machine's shell.
+  const shellSearchDialect = effectiveSessionId
+    ? getTuiDaemonAdapter().getShellSearchDialect(effectiveSessionId)
+    : getExecuteShellSearchDialect();
+  const { listed: remoteSkills, list: refreshRemoteSkills } =
+    useRemoteSkillCommands();
   const {
     interactionMode,
     autonomyLevel,
@@ -1576,6 +1752,7 @@ function AppContent({
     compactionThresholdCheckEnabled,
     missionSettings,
     tags: sessionTags,
+    fusion: sessionFusion,
   } = useSessionSettings(effectiveSessionId);
   const effectiveSessionTags =
     sessionTags ??
@@ -1583,23 +1760,69 @@ function AppContent({
       ? getSessionService().getCurrentSessionTags()
       : undefined);
   const isMissionV2 = hasMissionV2SessionTag(effectiveSessionTags ?? undefined);
+  // A mission's roster nests the Task subagents of the participant on
+  // screen; any other session lists them as its own roster.
+  const sessionRosterModel = useSessionRoster(effectiveSessionId);
   const missionRosterModel = useMissionRoster(
     effectiveSessionId,
-    effectiveSessionTags
-  );
-  // Any other session lists its Task subagents in the same roster.
-  const sessionRosterModel = useSessionRoster(
-    isMissionV2 ? null : effectiveSessionId
+    effectiveSessionTags,
+    sessionRosterModel
   );
   const rosterModel = missionRosterModel ?? sessionRosterModel;
+  const fullscreenMissionId = missionRosterModel?.identity?.missionId;
+  const rosterAgentNames = missionRosterModel
+    ? getRosterAgentNamesKey(missionRosterModel.listedAgents)
+    : '';
+  // Scrollback's rows read the roster as they draw; the fullscreen chat's
+  // are built ahead, so a new value on a rename rebuilds them.
+  const fullscreenToolsMission = useMemo(
+    (): MissionToolsMission | undefined =>
+      fullscreenMissionId ? { missionId: fullscreenMissionId } : undefined,
+    [fullscreenMissionId, rosterAgentNames]
+  );
+  // The open session's computer, and its mission lead's when it belongs to
+  // one, stay awake for as long as the session is the one open here, input
+  // or not.
+  useKeepComputersAwake([
+    remoteDroidMachineId,
+    getMissionMachineKeptAwake(missionRosterModel),
+  ]);
   const remoteSessionId = remoteDroidMachineId ? effectiveSessionId : null;
-  // The statusLine command runs in this process, so for a session on another
-  // machine it would report this machine's folder, git state, and settings.
   const isRemoteSession = Boolean(
     effectiveSessionId &&
     getTuiDaemonAdapter().isRemoteSession(effectiveSessionId)
   );
-  const showStatusLine = !isRemoteSession;
+  // Even after the Droids view forgets it, a session on another machine
+  // runs with that machine's models and rules.
+  const remoteSessionModels = useSessionAvailableModels(
+    isRemoteSession ? effectiveSessionId : null
+  );
+  const sessionModelSource = useMemo(
+    () =>
+      isRemoteSession
+        ? getRemoteSessionModelSource(remoteSessionModels)
+        : LOCAL_SESSION_MODELS,
+    [isRemoteSession, remoteSessionModels]
+  );
+  // The level a turn runs follows the organization's rules, which a settings
+  // pull or flag change can replace while the footer and status line stay
+  // mounted.
+  const modelPolicy = useSyncExternalStore(subscribeToSettingsAndFlags, () =>
+    getSettingsService().getModelPolicy()
+  );
+  // The main slot's level a turn runs, which the status line command is told
+  // and runs again on: a local session's as this machine's session service
+  // resolves it, the getter the command's input reads; a remote session's
+  // stepped by its daemon's rules.
+  const mainRunningReasoningEffort = isRemoteSession
+    ? mainModel
+      ? getSessionTurnReasoningEffort(
+          mainModel,
+          mainReasoningEffort,
+          sessionModelSource
+        )
+      : mainReasoningEffort
+    : getSessionService().getReasoningEffort();
   const searchRemoteFiles = useMemo<ChatFileSearch | undefined>(
     () =>
       remoteSessionId
@@ -1635,10 +1858,10 @@ function AppContent({
             remoteDroidMachine,
             droidsView.templateNames
           ),
+          daemonVersion: remoteDroidMachine?.daemonVersion,
           cwd:
             remoteDroidRow?.cwd ??
             getTuiDaemonAdapter().getDroidCwd(effectiveSessionId),
-          machineKind: remoteDroidMachine?.kind,
           skills:
             remoteSkills?.sessionId === effectiveSessionId
               ? remoteSkills.commands
@@ -1647,7 +1870,14 @@ function AppContent({
       : undefined;
   const remoteDroidRef = useRef(remoteDroid);
   remoteDroidRef.current = remoteDroid;
-  const remoteDroidMachineKind = remoteDroid?.machineKind;
+  // Keyed by session, like the messages on screen, so a transcript keeps its
+  // scope until the next session's messages replace it.
+  const [remoteImageScopes, setRemoteImageScopes] = useState<
+    ReadonlyMap<string, RemoteImageScope>
+  >(new Map());
+  const remoteImageScope = effectiveSessionId
+    ? remoteImageScopes.get(effectiveSessionId)
+    : undefined;
   const remoteDroidBranch = useRemoteCheckoutBranch(
     remoteDroid?.machineId,
     remoteDroid?.cwd
@@ -1657,7 +1887,25 @@ function AppContent({
     getRemoteDroidLocation({
       machine: remoteDroid.machine,
       cwd: remoteDroid.cwd,
+      daemonVersion: remoteDroidMachine?.daemonVersion,
     });
+  // The status line command runs here, so it is told what the footer reads
+  // of a session another machine runs.
+  const remoteAsShown =
+    isRemoteSession && effectiveSessionId
+      ? getRemoteDroidStatusLine({
+          sessionId: effectiveSessionId,
+          machine: remoteDroidMachine,
+          cwd: remoteDroid?.cwd,
+          model: mainModel ?? '',
+          reasoningEffort: mainRunningReasoningEffort,
+          routedReasoningEffort,
+        })
+      : undefined;
+  // One object until a value in it changes: the row asks for a run when its
+  // object does.
+  const remoteAsShownKey = JSON.stringify(remoteAsShown);
+  const statusLineRemote = useMemo(() => remoteAsShown, [remoteAsShownKey]);
   const sessionMessages = useSessionMessages(effectiveSessionId);
   // Latest committed message count, mirrored to a ref so the drain callbacks can
   // snapshot it synchronously (without listing sessionMessages as a dep and
@@ -1675,8 +1923,11 @@ function AppContent({
   // Status is derived from daemon notifications — the daemon owns the
   // MCPService — and scoped to the active session so subagent sessions
   // loading their own MCP servers do not repaint the parent's indicator.
-  const { status: mcpStatus, retry: _retryMcp } =
-    useDaemonMcp(effectiveSessionId);
+  const {
+    status: mcpStatus,
+    summary: mcpSummary,
+    retry: _retryMcp,
+  } = useDaemonMcp(effectiveSessionId);
   const mcpVisible =
     mcpStatus !== McpStatus.NoServers && mcpStatus !== McpStatus.NotInitialized;
 
@@ -1767,14 +2018,9 @@ function AppContent({
   };
   const cronsRequestRef = useRef(0);
   const refreshScheduledTasks = useCallback(() => {
-    const remote = remoteDroidRef.current;
     const { machineId, sessionId } = loopTargetRef.current;
     const requestId = ++cronsRequestRef.current;
-    if (
-      !sessionId ||
-      (remote &&
-        isHiddenOnRemoteDroid(SlashCommandName.Loop, remote.machineKind))
-    ) {
+    if (!sessionId) {
       setCronList((previous) =>
         previous.machineId === machineId &&
         previous.sessionId === sessionId &&
@@ -1794,17 +2040,9 @@ function AppContent({
         logWarn('[App] Failed to refresh crons', { cause: error });
       });
   }, []);
-  // Rerun when the session or its machine changes, and once the inventory
-  // resolves the machine's kind: a BYOM droid opened before then lists its
-  // loops only after this.
   useEffect(() => {
     refreshScheduledTasks();
-  }, [
-    loopSessionId,
-    loopMachineId,
-    remoteDroidMachineKind,
-    refreshScheduledTasks,
-  ]);
+  }, [loopSessionId, loopMachineId, refreshScheduledTasks]);
   const scheduledTaskLeaveWarningGateRef = useRef<
     ReturnType<typeof createScheduledTaskLeaveWarningGate> | undefined
   >(undefined);
@@ -1813,18 +2051,40 @@ function AppContent({
     (scheduledTaskLeaveWarningGateRef.current =
       createScheduledTaskLeaveWarningGate());
   // Counts loops that stop when this TUI leaves the session; a remote droid's
-  // keep firing on its machine.
-  const scheduledTaskCount = remoteSessionId ? 0 : scheduledTasks.length;
+  // keep firing on its machine, and a Computer's keep firing until stopped or
+  // expired.
+  const scheduledTaskCount =
+    remoteSessionId || loopsOutliveSession(remoteDroid)
+      ? 0
+      : scheduledTasks.length;
   const ssmQueuedMessages = useSessionQueuedMessages(effectiveSessionId);
   const sessionTodos = useSessionTodos(effectiveSessionId);
   const showRenderablePlanDetails = showPlanDetails && !!sessionTodos;
+  // A plan screen whose plan left renders chat, so it hands the terminal back
+  // as its close keys do.
+  useEffect(() => {
+    if (!showPlanDetails || sessionTodos) {
+      return;
+    }
+    redrawSession();
+    closePlanDetails();
+  }, [closePlanDetails, redrawSession, sessionTodos, showPlanDetails]);
   const sessionTokenUsage = useSessionTokenUsage(effectiveSessionId);
+  const sessionContextUsageRatio =
+    useSessionContextUsageRatio(effectiveSessionId);
   const isConversationEmpty = useSessionConversationEmpty(effectiveSessionId);
+  const hasActiveSubscription = useHasActiveSubscription(
+    effectiveSessionId,
+    isConversationEmpty
+  );
 
   // Populate the pending store with resolved defaults from SessionService
   // before useSessionSettings reads from it. This ensures the status bar
   // shows correct model/autonomy values on the very first render.
-  usePendingStoreDefaults(effectiveSessionId);
+  // Keyed by the selected session, not effectiveSessionId: precreation only
+  // names the pending conversation, and reseeding then would overwrite a
+  // setting chosen before the id existed.
+  usePendingStoreDefaults(activeSessionId);
 
   // ── /btw side-question support ──
   // A hidden, lazy-created fork of the main session that answers side
@@ -1853,25 +2113,56 @@ function AppContent({
       void disposeBtwManager(effectiveSessionId);
     };
   }, [effectiveSessionId]);
-  const { entries: btwEntries } = useBtwEntries(btwManager);
-  const handleSubmitBtwQuestion = useCallback(
-    async (question: string): Promise<void> => {
-      const mgr = btwManagerRef.current;
-      if (!mgr) return;
-      await mgr.submit(question);
-    },
-    []
+  // Disposal unregisters the old manager before its async teardown, so the
+  // replacement is fresh and the session-change cleanup later disposes it.
+  const handleClearBtw = useCallback(() => {
+    if (!effectiveSessionId) return;
+    void disposeBtwManager(effectiveSessionId);
+    const manager = getBtwManager(effectiveSessionId);
+    setBtwManager(manager);
+    btwManagerRef.current = manager;
+  }, [effectiveSessionId]);
+  // Selecting the tag keeps streamed answer text from re-rendering the app.
+  const subscribeBtwTag = useCallback(
+    (onChange: () => void) => btwManager?.subscribe(onChange) ?? (() => {}),
+    [btwManager]
   );
+  const btwTag = useSyncExternalStore(subscribeBtwTag, () =>
+    btwManager ? selectBtwSideChatTag(btwManager.getState()) : null
+  );
+  const handleSubmitBtwQuestion = useCallback((question: string): void => {
+    btwManagerRef.current?.submit(question);
+  }, []);
+  // A Workstream Control tab's side chat, about that tab's session rather
+  // than the main chat's. Null while the side chat is the main chat's.
+  const [workstreamBtwManager, setWorkstreamBtwManager] =
+    useState<BtwManager | null>(null);
+  const workstreamBtwRef = useRef<BtwManager | null>(null);
+  const setWorkstreamBtw = useCallback((manager: BtwManager | null) => {
+    const previous = workstreamBtwRef.current;
+    if (previous === manager) return;
+    workstreamBtwRef.current = manager;
+    setWorkstreamBtwManager(manager);
+    if (previous) void disposeBtwManager(previous.getMainSessionId());
+  }, []);
+  const sideChatManager = workstreamBtwManager ?? btwManager;
+  const sideChatManagerRef = useRef(sideChatManager);
+  sideChatManagerRef.current = sideChatManager;
+  const handleClearSideChat = useCallback(() => {
+    const workstream = workstreamBtwRef.current;
+    if (!workstream) {
+      handleClearBtw();
+      return;
+    }
+    const sessionId = workstream.getMainSessionId();
+    workstreamBtwRef.current = null;
+    void disposeBtwManager(sessionId);
+    setWorkstreamBtw(getBtwManager(sessionId));
+  }, [handleClearBtw, setWorkstreamBtw]);
 
   const missionV2Identity = missionRosterModel?.identity;
+  const hasMissionV2Identity = missionV2Identity != null;
   const missionV2Kind = missionV2Identity?.kind;
-  const missionV2Orchestrator =
-    missionV2Identity?.kind === MissionV2SessionKind.Orchestrator
-      ? missionV2Identity
-      : undefined;
-  const missionV2Machines = missionV2Orchestrator?.machines ?? [];
-  const missionV2DefaultMachineLabel =
-    missionV2Orchestrator?.defaultMachineLabel;
   const sessionLoadState = useSessionLoadState(
     getTuiDaemonAdapter().getSessionStateManager(),
     effectiveSessionId
@@ -1915,20 +2206,6 @@ function AppContent({
   const missionValidatorReasoningEffort =
     effectiveMissionSettings.validationWorkerReasoningEffort;
   const missionDefaults = useMissionDefaultModelSettings();
-  const updateMissionSessionSettings = useCallback(
-    async (updates: MissionModelSettings) => {
-      if (!effectiveSessionId) {
-        return;
-      }
-
-      await getTuiDaemonAdapter().updateSessionSettings({
-        sessionId: effectiveSessionId,
-        missionSettings: updates,
-      });
-    },
-    [effectiveSessionId]
-  );
-
   // While the `droid resume` startup picker or a session resumed on another
   // machine is unresolved, ephemeral system messages (e.g. startup tips)
   // must not run the no-session fallback below: its ensureCurrentSession()
@@ -1944,6 +2221,13 @@ function AppContent({
       options?: UiMessageOptions & { sessionId?: string };
     }>
   >([]);
+  // Notices no session could hold because creating one failed (often the
+  // failure they report). They head the transcript only while no session is
+  // bound and are dropped once one binds, so no later session inherits them.
+  const [unboundNotices, setUnboundNotices] = useState<HistoryMessage[]>([]);
+  if (effectiveSessionId && unboundNotices.length > 0) {
+    setUnboundNotices([]);
+  }
 
   // Add an ephemeral system message to the SSM so it appears in
   // sessionMessages at the correct chronological position. All messages
@@ -1962,7 +2246,9 @@ function AppContent({
         }
         const mgr = ssm.getSessionManager(sessionId);
         if (mgr) {
-          const id = `system-${generateUUID()}`;
+          const id = options?.noticeKey
+            ? getSystemNoticeId(options.noticeKey, generateUUID())
+            : `system-${generateUUID()}`;
           mgr.getStore().addMessage({
             role: ProtocolMessageRole.System,
             content: [{ type: MessageContentBlockType.Text, text: content }],
@@ -1998,14 +2284,47 @@ function AppContent({
           appendMessage(createdSessionId);
           setSessionBindingTick((tick) => tick + 1);
         })
-        .catch((error) =>
+        .catch((error) => {
           logException(
             error,
             '[App] Failed to create session for system message'
-          )
-        );
+          );
+          setUnboundNotices((notices) => [
+            ...notices,
+            {
+              id: options?.noticeKey
+                ? getSystemNoticeId(options.noticeKey, generateUUID())
+                : `system-${generateUUID()}`,
+              role: MessageRole.System,
+              content,
+              messageType: options?.messageType ?? MessageType.Text,
+              visibility: options?.visibility ?? MessageVisibility.UserOnly,
+            },
+          ]);
+        });
     },
     []
+  );
+  const updateMissionSessionSettings = useCallback(
+    async (updates: MissionModelSettings) => {
+      if (!effectiveSessionId) {
+        return;
+      }
+
+      try {
+        await getTuiDaemonAdapter().updateSessionSettings({
+          sessionId: effectiveSessionId,
+          missionSettings: updates,
+        });
+      } catch (error) {
+        logWarn('[App] Failed to update mission settings', { cause: error });
+        addEmphemeralSystemMessage(getSettingsUpdateErrorMessage(error), {
+          messageType: MessageType.SystemNotification,
+          visibility: MessageVisibility.UserOnly,
+        });
+      }
+    },
+    [addEmphemeralSystemMessage, effectiveSessionId]
   );
 
   // Marks the startup session as resolved (a picker select, dismiss, no
@@ -2024,6 +2343,33 @@ function AppContent({
       addEmphemeralSystemMessage(content, options);
     }
   }, [addEmphemeralSystemMessage, onStartupSessionResolved]);
+
+  /**
+   * Opens the session picker on this machine's index, empty or not; sessions
+   * on other machines join it once it is open. Says why when the index can't
+   * be read.
+   */
+  const openSessionPicker = useCallback(async () => {
+    try {
+      setSessionSelectorData(
+        await getSessionService().getSessionsForSelector(
+          getAgentWorkingDirectory()
+        )
+      );
+    } catch (error) {
+      logException(error, 'Failed to open the session picker');
+      // The startup picker resolves as it closes, and this one never opened.
+      resolveStartupSession();
+      addEmphemeralSystemMessage(
+        getI18n().t(
+          isSessionIndexDiskFull()
+            ? 'commands:slashMessages.errorLoadingSessionsDiskFull'
+            : 'commands:slashMessages.errorLoadingSessions'
+        ),
+        USER_NOTICE
+      );
+    }
+  }, [addEmphemeralSystemMessage, resolveStartupSession]);
 
   // Shared idle-only receipt for mutators blocked mid-run: both the busy
   // dispatch's RejectBusy path and the /limits Droid-Core guard surface the
@@ -2081,7 +2427,34 @@ function AppContent({
   // live pane without re-subscribing when the active pane changes.
   const paneControllerRef = useRef(paneController);
   paneControllerRef.current = paneController;
-
+  // Mid-session folder trust prompt (e.g. /cwd into an untrusted folder).
+  // While a folder awaits a decision, the trust prompt holds the pane slot.
+  // Every path into another folder asks here before that folder's project
+  // hooks, MCP servers, and plugins can load.
+  const {
+    trustPromptPath: cwdTrustPromptPath,
+    trustPromptState: cwdTrustPromptState,
+    setTrustPromptState: setCwdTrustPromptState,
+    requestFolderTrust,
+    settleFolderTrust,
+  } = useFolderTrustPrompt(paneControllerRef);
+  // Mission Control leaves for the main chat's prompt. Workstream Control
+  // answers it in place, and closes a command pane itself for its
+  // orchestrator's prompts, which the pane acts on.
+  const handleInteractivePromptPending = useCallback(() => {
+    if (!workstreamControlShown && showMissionControlRef.current) {
+      closeMissionControl();
+    }
+  }, [closeMissionControl, showMissionControlRef, workstreamControlShown]);
+  const preemptWorkstreamPane = useCallback(() => {
+    const { activePane } = paneControllerRef.current;
+    if (
+      activePane &&
+      PANE_REGISTRY[activePane.kind].priority === PanePriority.Command
+    ) {
+      paneControllerRef.current.closePane(PaneCloseReason.Preempted);
+    }
+  }, []);
   const {
     confirmDroidsExit,
     onDroidsExitConfirm: handleDroidsExitConfirm,
@@ -2107,7 +2480,10 @@ function AppContent({
         .catch((error: unknown) => {
           logException(error, '[App] Render flush before exit failed');
         })
-        .finally(() => appExit());
+        .finally(() => {
+          writeInputModesOffBeforeUiExit();
+          appExit();
+        });
     },
     [appExit, effectiveSessionId, sessionStatus, waitUntilRenderFlush]
   );
@@ -2150,15 +2526,11 @@ function AppContent({
   // consults this ref instead to avoid closing a pane an on-decline reopened.
   const confirmInterruptOpenRef = useRef(false);
 
-  const handleShowBtwScrollView = useCallback(() => {
+  const handleOpenSideChat = useCallback(() => {
+    setWorkstreamBtw(null);
     paneController.openPane({ kind: PaneKind.Btw });
-  }, [paneController]);
-  const handleDismissBtwScrollView = useCallback(() => {
-    if (paneController.activePane?.kind === PaneKind.Btw) {
-      paneController.closePane();
-    }
-  }, [paneController]);
-  // Close the /btw scroll-view pane whenever the active session changes.
+  }, [paneController, setWorkstreamBtw]);
+  // Close the /btw side chat whenever the active session changes.
   useEffect(() => {
     if (paneControllerRef.current.activePane?.kind === PaneKind.Btw) {
       paneControllerRef.current.closePane();
@@ -2283,44 +2655,6 @@ function AppContent({
     [addEmphemeralSystemMessage, maybeShowModelNotices]
   );
 
-  // Switch receipts name the literal user choice (Auto Model stays "Auto
-  // Model"), never the engine-resolved concrete pick behind it.
-  const switchModelWithNotice = useCallback(
-    async (model: string, effort?: ReasoningEffort) => {
-      const sessionService = getSessionService();
-      const previousDisplayModel = sessionService.getDisplayActiveModel();
-      const result = await switchModel(model, effort);
-      const nextDisplayModel = sessionService.getDisplayActiveModel();
-      if (result.success && nextDisplayModel !== previousDisplayModel) {
-        showModelActivationNotices(nextDisplayModel, {
-          messageKey: 'common:appMessages.modelSwitched',
-          // The subsequent daemon settings update persists model notices for
-          // every client path. Keep the TUI-owned message to the switch receipt
-          // so the same high-cost or deprecation notice is not emitted twice.
-          includeModelNotices: false,
-        });
-      }
-      return result;
-    },
-    [switchModel, showModelActivationNotices]
-  );
-
-  const switchSpecModeModelWithNotice = useCallback(
-    async (model: string, effort?: ReasoningEffort) => {
-      const sessionService = getSessionService();
-      const previousDisplayModel = sessionService.getDisplayActiveModel();
-      const result = await switchSpecModeModel(model, effort);
-      const nextDisplayModel = sessionService.getDisplayActiveModel();
-      if (result.success && nextDisplayModel !== previousDisplayModel) {
-        showModelActivationNotices(nextDisplayModel, {
-          messageKey: 'common:appMessages.modelSwitched',
-        });
-      }
-      return result;
-    },
-    [switchSpecModeModel, showModelActivationNotices]
-  );
-
   useEffect(() => {
     // Show first-time onboarding for sessions that enter Mission mode through a
     // path other than handleNewMission (e.g. resuming an orchestrator session).
@@ -2344,65 +2678,52 @@ function AppContent({
   const terminalSafeWidth = Math.max(1, terminalWidth);
   const contentBoxWidth = terminalSafeWidth;
   const inputBoxWidth = terminalSafeWidth;
-  const contentWidth = Math.max(1, terminalSafeWidth - 6);
+  const contentWidth = Math.max(1, terminalSafeWidth - MESSAGE_CONTENT_INSET);
+  const contentWidthRef = useRef(contentWidth);
+  contentWidthRef.current = contentWidth;
   const chatInputAreaRef = useRef<DOMElement | null>(null);
   const [transcriptHistoryInputAreaRows, setTranscriptHistoryInputAreaRows] =
     useState<number>();
-  const transcriptHistoryMaxRows = resolveTranscriptHistoryMaxRows({
-    terminalHeight,
-    renderedInputRegion,
-    inputAreaRows: transcriptHistoryInputAreaRows,
-  });
+  const [fullscreenTranscriptRows, setFullscreenTranscriptRows] =
+    useState<number>();
+  const resolveHistoryMaxRows = (error: string | undefined) =>
+    isFullscreen
+      ? resolveFullscreenTranscriptHistoryMaxRows(
+          fullscreenTranscriptRows ?? terminalHeight,
+          getTranscriptHistoryFooterRows(terminalSafeWidth, error)
+        )
+      : resolveTranscriptHistoryMaxRows({
+          terminalHeight,
+          renderedInputRegion,
+          inputAreaRows: transcriptHistoryInputAreaRows,
+        });
   const pinnedTodoMaxRows = resolvePinnedTodoMaxRows({
     terminalHeight,
     isAgentActive,
     renderedInputRegion,
   });
+  // The display the history opened in. The fullscreen chat draws it in its
+  // transcript area, so nothing leaves the screen as it opens or closes.
+  const transcriptHistoryFullscreenRef = useRef(false);
+  const openTranscriptHistorySurface = useCallback(() => {
+    transcriptHistoryFullscreenRef.current = isFullscreen;
+    if (!isFullscreen) clearInkTerminalForSurfaceHandoff();
+  }, [isFullscreen, clearInkTerminalForSurfaceHandoff]);
+  const closeTranscriptHistorySurface = useCallback(() => {
+    if (!isFullscreen) redrawSession();
+  }, [isFullscreen, redrawSession]);
 
-  // The single full-replacement path: remove the transcript currently in the
-  // terminal (screen and scrollback, via the explicit clear) and replay the
-  // Static transcript from scratch. The replay re-emits every committed row,
-  // so anything short of a full clear leaves the previous copy stacked above
-  // the new one in scrollback. Every caller wants the same bytes:
-  // - a settled width burst: committed Static rows were laid out at another
-  //   width during the drag and only a component replay lays them out again
-  //   at the settled one. This is the one O(history) operation for the whole
-  //   burst; patched Ink's intermediate resize paints stay O(viewport) and
-  //   never take this path.
-  // - a full-screen surface handing the terminal back: it may have emitted
-  //   more than one viewport of output, so the chat replaces it.
-  // - anything that changes how committed rows render (theme, org settings,
-  //   a retracted streaming segment, a Static order violation).
-  // Viewport-only paints (overlay open/close, post-auth cleanup) must not
-  // use this: they keep Static rows in place and take `clearInkTerminal`.
-  const redrawSession = useCallback(() => {
-    // While Mission Control owns the alternate screen, skip redrawing
-    // the base-chat session to avoid any leaked content.
-    if (showMissionControlRef.current) {
-      return;
-    }
-    refreshInkStaticOutput({
-      clearTerminalSequence: explicitClearTerminalSeq,
-      writeToStdout,
-      invalidateOutput,
-      bumpStaticKey: () => setStaticKey((prev) => prev + 1),
-    });
-  }, [
-    explicitClearTerminalSeq,
-    invalidateOutput,
-    showMissionControlRef,
-    writeToStdout,
-  ]);
   const {
     transcriptHistory,
     pageTranscriptHistory,
     resetTranscriptHistory,
     exitTranscriptHistory: exitTranscriptHistoryToLiveChat,
     recordTranscriptHistoryPageHeight,
-  } = useTranscriptHistoryPaging({
     maxRows: transcriptHistoryMaxRows,
-    onOpen: clearInkTerminalForSurfaceHandoff,
-    onExit: redrawSession,
+  } = useTranscriptHistoryPaging({
+    maxRows: resolveHistoryMaxRows,
+    onOpen: openTranscriptHistorySurface,
+    onExit: closeTranscriptHistorySurface,
   });
   // Every commit, since status, plan, queue and draft rows below the history
   // change height without a common owner to report it.
@@ -2426,17 +2747,29 @@ function AppContent({
       payload: {
         interactionMode: interactionMode ?? undefined,
         autonomyLevel: autonomyLevel ?? undefined,
+        canStashDraft: true,
+        fullscreen: isFullscreen,
       },
     });
-  }, [showChatScreen, paneController, interactionMode, autonomyLevel]);
-  // Resize-repaint coordinator (CLI-1253): patched Ink repaints the viewport
-  // on every resize event, so chat stays correct mid-drag. Once a burst that
+  }, [
+    showChatScreen,
+    paneController,
+    interactionMode,
+    autonomyLevel,
+    isFullscreen,
+  ]);
+  // Resize-repaint coordinator: patched Ink repaints the viewport on every
+  // resize event, so chat stays correct mid-drag. Once a burst that
   // delivered any width change settles (a drag ending at its starting width
   // included: its intermediate repaints already relaid committed rows), chat
   // replaces the terminal transcript (explicit clear + one full Static replay
   // at the settled width); transcript/details surfaces take the same clear +
   // remount, and Mission Control owns the alternate buffer (no-op here).
   // Height-only bursts stay renderer-owned and never reach either path.
+  // A live Auto theme switch repaints the current screen through the same
+  // policy, rebuilding chat regardless of width, and so does a change to which
+  // transcript rows render (hook output, thinking, inline images) on the chat
+  // and transcript screens.
   useScreenResizeRepaint({
     stdout,
     getScreenName: () => currentScreen,
@@ -2470,9 +2803,10 @@ function AppContent({
       ...(terminalNudgeText
         ? [createTerminalSetupNudgeMessage(terminalNudgeText)]
         : []),
+      ...unboundNotices,
       ...sessionMessages,
     ],
-    [sessionMessages, terminalNudgeText]
+    [sessionMessages, terminalNudgeText, unboundNotices]
   );
   const rawUiMessages = useUiMessages(
     showMissionControl || pendingMissionControlExit
@@ -2538,9 +2872,16 @@ function AppContent({
     () => shouldShowInvokingToolsStatus(sessionStatus, uiMessages),
     [sessionStatus, uiMessages]
   );
+  // A streaming Script's rows live in the oracle, not in the messages, so
+  // the count follows the oracle's version as well.
+  const scriptOracle = getScriptOracle();
+  const scriptOracleVersion = useSyncExternalStore(
+    (listener) => scriptOracle.subscribe(listener),
+    () => scriptOracle.getVersion()
+  );
   const plannedActionCount = useMemo(
-    () => getPlannedActionCount(sessionStatus, uiMessages),
-    [sessionStatus, uiMessages]
+    () => getPlannedActionCount(effectiveSessionId, sessionStatus, uiMessages),
+    [effectiveSessionId, sessionStatus, uiMessages, scriptOracleVersion]
   );
   const isPendingSpecEditConfirmation = useMemo(
     () =>
@@ -2554,8 +2895,8 @@ function AppContent({
   // Derive tool executions from SSM-sourced uiMessages for BackgroundTasksPanel.
   // In daemon mode the local CSM is empty, so the panel reads the ToolExecution
   // items that useUiMessages already produces.
-  const getDaemonToolExecutions = useMemo(
-    () => createLiveToolExecutionsGetter(uiMessages),
+  const getBackgroundTaskCalls = useMemo(
+    () => createBackgroundTaskCallsGetter(uiMessages),
     [uiMessages]
   );
 
@@ -2566,13 +2907,6 @@ function AppContent({
     null
   );
   const pendingAutonomyLevelRef = useRef<AutonomyLevel | null>(null);
-  const latestAutonomyLevelRef = useRef<AutonomyLevel | null>(null);
-  const stickyProposalPermissionStateRef =
-    useRef<StickyProposalPermissionState>({
-      sessionId: effectiveSessionId,
-      toolIds: new Set(),
-      toolInputsById: new Map(),
-    });
 
   // Timeout ref for deferred UI expansion after session load
   const expandUiTimeoutRef = useRef<NodeJS.Timeout | null>(null);
@@ -2598,6 +2932,18 @@ function AppContent({
         return;
       }
 
+      // In the side chat, Ctrl+C clears its draft, then stops its answer,
+      // before it arms the exit.
+      const btw =
+        paneControllerRef.current.activePane?.kind === PaneKind.Btw
+          ? sideChatManagerRef.current
+          : null;
+      if (btw && btw.getState().draft !== '') {
+        btw.setDraft('');
+        return;
+      }
+      if (btw?.stop()) return;
+
       if (bashMode.isExecuting) {
         if (ctrlCTimerRef.current) {
           clearTimeout(ctrlCTimerRef.current);
@@ -2608,13 +2954,17 @@ function AppContent({
         return;
       }
 
-      // Close file/command suggestions dropdown
-      chatInputApiRef.current?.closeSuggestions?.();
+      if (showWorkstreamControl) {
+        workstreamControlRef.current?.clearDraft();
+      } else {
+        // Close file/command suggestions dropdown
+        chatInputApiRef.current?.closeSuggestions?.();
 
-      // Clear input if it exists
-      const currentInput = chatInputApiRef.current?.getInput?.() || '';
-      if (currentInput.trim()) {
-        chatInputApiRef.current?.setInput?.('');
+        // Clear input if it exists
+        const currentInput = chatInputApiRef.current?.getInput?.() || '';
+        if (currentInput.trim()) {
+          chatInputApiRef.current?.clearInput?.();
+        }
       }
 
       // Mirror Ink Ctrl+C handling (always handle exit timer)
@@ -2639,7 +2989,8 @@ function AppContent({
         const hasSpecConfirmation = pendingConfirmationRef.current?.tools.some(
           (t) => t.confirmationType === ToolConfirmationType.ExitSpecMode
         );
-        if (!hasSpecConfirmation) {
+        // Workstream Control says so in its own footer.
+        if (!hasSpecConfirmation && !showWorkstreamControl) {
           const scheduledTaskWarning =
             scheduledTaskCount > 0
               ? ` ${scheduledTaskCount === 1 ? 'A loop' : 'Loops'} will stop when this session closes.`
@@ -2664,6 +3015,7 @@ function AppContent({
   }, [
     keypressProvider,
     ctrlCPressed,
+    showWorkstreamControl,
     bashMode.isExecuting,
     confirmDroidsExit,
     handleDroidsExitConfirm,
@@ -2675,6 +3027,11 @@ function AppContent({
     stdout,
   ]);
 
+  // Only Ctrl+Z's released hold is owed back; an editor or external CONT acquires nothing.
+  const suspendReleasedRawMode = useRef(false);
+  // An editor's resume restores what its suspend took; a CONT in between would
+  // hand the editor Kitty-encoded keys.
+  const editorHoldsTerminal = useRef(false);
   // Ctrl+Z handling (suspend process like vim/neovim)
   useEffect(() => {
     if (!keypressProvider) return;
@@ -2685,24 +3042,26 @@ function AppContent({
       if (!matchKeyboardChord(event, 'ctrl-z')) return;
 
       // Suspend the process (like vim Ctrl+Z)
-      // 1. If Mission Control is open (in alternate screen buffer), leave the
-      // alternate screen before suspending. Ink's Static cache stays in its
-      // emptied isolation state: nothing renders while suspended, and the
-      // SIGCONT handler re-enters isolation (idempotent) before returning to
-      // Mission Control.
-      if (showMissionControl) {
-        process.stdout.write(ANSI.EXIT_ALTERNATE_SCREEN);
-      }
-      // 2. Show cursor
-      process.stdout.write(ANSI.SHOW_CURSOR);
+      // 1. If Mission Control or the fullscreen chat holds the alternate
+      // screen, leave it before suspending (empty otherwise). Ink's Static
+      // cache stays in its emptied isolation state: nothing renders while
+      // suspended, and the SIGCONT handler re-enters isolation (idempotent)
+      // before returning. Marked left, so an exit while suspended doesn't
+      // leave it again; SIGCONT re-enters it.
+      // 2. Show cursor and stop appearance and mouse reports, which the
+      // shell would otherwise receive as typed text; SIGCONT re-enables them.
+      process.stdout.write(takeSuspendTerminalState());
 
       // 3. Disable raw mode
       setRawMode(false);
+      suspendReleasedRawMode.current = true;
 
       // 4. Send SIGTSTP to suspend self
       try {
         process.kill(process.pid, 'SIGTSTP');
       } catch (error) {
+        suspendReleasedRawMode.current = false;
+        restoreSuspendedTerminalState({ setRawMode });
         logWarn('[App] Failed to suspend process with SIGTSTP', {
           cause: error,
         });
@@ -2713,7 +3072,7 @@ function AppContent({
     return () => {
       keypressProvider?.unsubscribe(handler);
     };
-  }, [keypressProvider, setRawMode, showMissionControl]);
+  }, [keypressProvider, setRawMode]);
 
   // Handle SIGCONT to resume after Ctrl+Z suspend
   useEffect(() => {
@@ -2721,16 +3080,19 @@ function AppContent({
 
     let redrawTimer: ReturnType<typeof setTimeout> | undefined;
     const handleContinue = () => {
-      restoreInteractiveTerminalState({ setRawMode });
+      // A `bg` leaves the terminal to the shell; keep what Ctrl+Z owes for
+      // the SIGCONT its `fg` sends.
+      if (editorHoldsTerminal.current || !ownsInteractiveTerminal()) return;
+      const restoreRawMode = suspendReleasedRawMode.current;
+      suspendReleasedRawMode.current = false;
+      restoreSuspendedTerminalState(restoreRawMode ? { setRawMode } : {});
 
-      // If Mission Control was open when suspended, re-enter the alternate
-      // screen buffer and blank it (redraw-safe; the controller owns the
-      // byte contract). Skip redrawSession to avoid writing base-chat
+      // Re-enter the alternate screen if Mission Control or the fullscreen
+      // chat held it (redraw-safe; the controller owns the byte contract).
+      // Mission Control skips redrawSession to avoid writing base-chat
       // content.
-      if (showMissionControl) {
-        restoreMissionControlScreen();
-        return;
-      }
+      restoreAlternateScreen();
+      if (showMissionControl) return;
 
       // Clear screen to remove any cursor artifacts from shell
       clearInkTerminal();
@@ -2755,24 +3117,78 @@ function AppContent({
   }, [
     setRawMode,
     showMissionControl,
-    restoreMissionControlScreen,
+    restoreAlternateScreen,
     redrawSession,
     clearInkTerminal,
   ]);
 
+  // Opening a saved session on this machine moves this TUI and the session's
+  // droid into the folder it last ran in. A transcript the loader cannot
+  // read fails here the same way it would fail to load.
+  const requestSessionFolderTrust = useCallback(
+    async (
+      sessionId: string
+    ): Promise<{ trusted: boolean; folder?: string }> => {
+      const cwd =
+        await getSessionService().getSessionWorkingDirectory(sessionId);
+      if (cwd === undefined) return { trusted: true };
+      const folder = expandTilde(cwd);
+      return { trusted: await requestFolderTrust(folder), folder };
+    },
+    [requestFolderTrust]
+  );
+
+  // Says where this TUI is, when it is no longer in `cwdBefore`.
+  const announceRestoredWorkingDir = useCallback(
+    (cwdBefore: string) => {
+      const cwd = getAgentWorkingDirectory();
+      if (cwd === cwdBefore) return;
+      addEmphemeralSystemMessage(
+        getI18n().t('common:appMessages.restoredWorkingDir', { dir: cwd }),
+        {
+          messageType: MessageType.SystemNotification,
+          visibility: MessageVisibility.UserOnly,
+        }
+      );
+    },
+    [addEmphemeralSystemMessage]
+  );
+
+  // A session opened while its folder was missing left this TUI in the
+  // folder it was in. Before that session's load is tried again, this asks
+  // about the folder as the open did and moves into the folder it asked
+  // about. A folder still missing is left for the load to refuse.
+  const askAndEnterSessionFolder = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      const { trusted, folder } = await requestSessionFolderTrust(sessionId);
+      if (!trusted) return false;
+      if (folder !== undefined) {
+        const cwdBefore = getAgentWorkingDirectory();
+        await moveIntoSessionFolder(sessionId, folder);
+        announceRestoredWorkingDir(cwdBefore);
+      }
+      return true;
+    },
+    [announceRestoredWorkingDir, requestSessionFolderTrust]
+  );
+
   const {
     runAgent,
     addUserMessage,
+    submitAnsweredQueuedAskUserSets,
     stopAgent,
     stopAgentWithTimeout,
     isCancelling,
     isSubmissionPending,
     pendingConfirmation,
+    pendingConfirmationRequestId,
+    pendingConfirmationDraft,
     pendingPermissionCount,
     pendingPermissionTotal,
     mcpAuthPending,
     loadConversationHistory: loadSession,
     isAgentRunning,
+    getDroidWorkingState,
     tokenLimitChoice,
     handleTokenLimitChoice,
     showTokenLimitChoice,
@@ -2780,6 +3196,7 @@ function AppContent({
     subscribeToSession,
     attachDroidSession,
     updateSettings,
+    hasLiveDaemonSession,
     initializeDaemonSession,
     ensureDaemonSession,
     forkDaemonSession,
@@ -2788,10 +3205,155 @@ function AppContent({
     loadConversationHistory,
     onSessionLoaded: maybeShowLoadedSessionModelNotices,
     activeSessionId,
-    onUnsentMessageRemoved: redrawSession,
-    setChatInputText: setChatInputTextFromDaemon,
+    onOptimisticMessageWithdrawn: redrawShownChat,
+    restoreDiscardedQueuedMessages,
     onInteractivePromptPending: handleInteractivePromptPending,
+    askAndEnterSessionFolder,
   });
+
+  // A model switch lands only once the daemon, which owns the session's
+  // settings, accepts it: until then there is no receipt, and a refusal
+  // (which `updateSettings` reports) puts the previous model back. Receipts
+  // name the literal user choice (Auto Model stays "Auto Model"), never the
+  // engine-resolved concrete pick behind it. Resolves whether it landed.
+  const switchModelWithNotice = useCallback(
+    async (model: string, effort?: ReasoningEffort): Promise<boolean> => {
+      const sessionService = getSessionService();
+      const previousDisplayModel = sessionService.getDisplayActiveModel();
+      const previous = {
+        modelId: sessionService.getDisplayModel(),
+        reasoningEffort: sessionService.getDisplayReasoningEffort(),
+      };
+      // Picking a model leaves Fusion; the daemon leaves it through the
+      // settings update below.
+      const result = await switchModelLeavingFusion({
+        switchModel: () => switchModel(model, effort),
+        leaveFusion,
+      });
+      if (!result.success) {
+        logWarn('[App] Model switch failed', {
+          cause: result.error || 'Unknown error',
+        });
+        addEmphemeralSystemMessage(
+          getI18n().t('common:appMessages.modelSwitchFailed'),
+          {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+          }
+        );
+        return false;
+      }
+      if (
+        !(await updateSettings(
+          withFusionExit(
+            { modelId: model, reasoningEffort: effort },
+            sessionFusion
+          )
+        ))
+      ) {
+        applySettings(previous);
+        return false;
+      }
+      const nextDisplayModel = sessionService.getDisplayActiveModel();
+      if (nextDisplayModel !== previousDisplayModel) {
+        showModelActivationNotices(nextDisplayModel, {
+          messageKey: 'common:appMessages.modelSwitched',
+          // The daemon settings update persists model notices for every
+          // client path. Keep the TUI-owned message to the switch receipt so
+          // the same high-cost or deprecation notice is not emitted twice.
+          includeModelNotices: false,
+        });
+      }
+      return true;
+    },
+    [
+      addEmphemeralSystemMessage,
+      applySettings,
+      leaveFusion,
+      sessionFusion,
+      showModelActivationNotices,
+      switchModel,
+      updateSettings,
+    ]
+  );
+
+  const switchSpecModeModelWithNotice = useCallback(
+    async (model: string, effort?: ReasoningEffort): Promise<boolean> => {
+      const sessionService = getSessionService();
+      const previousDisplayModel = sessionService.getDisplayActiveModel();
+      const hasSpecModeModel = sessionService.hasSpecModeModel();
+      const previous = {
+        specModeModelId: hasSpecModeModel
+          ? sessionService.getDisplaySpecModeModel()
+          : null,
+        specModeReasoningEffort: hasSpecModeModel
+          ? sessionService.getDisplaySpecModeReasoningEffort()
+          : null,
+      };
+      const result = await switchSpecModeModel(model, effort);
+      if (!result.success) {
+        logWarn('[App] Spec mode model switch failed', {
+          cause: result.error || 'Unknown error',
+        });
+        return false;
+      }
+      if (
+        !(await updateSettings({
+          specModeModelId: model,
+          specModeReasoningEffort: effort,
+          ...(interactionMode !== null && { interactionMode }),
+        }))
+      ) {
+        applySettings(previous);
+        return false;
+      }
+      const nextDisplayModel = sessionService.getDisplayActiveModel();
+      if (nextDisplayModel !== previousDisplayModel) {
+        showModelActivationNotices(nextDisplayModel, {
+          messageKey: 'common:appMessages.modelSwitched',
+        });
+      }
+      return true;
+    },
+    [
+      applySettings,
+      interactionMode,
+      showModelActivationNotices,
+      switchSpecModeModel,
+      updateSettings,
+    ]
+  );
+
+  const queuedAskUser = useQueuedAskUser({
+    sessionId: promptPlace,
+    submitAnsweredSets: submitAnsweredQueuedAskUserSets,
+  });
+  // processAndRun is a memoized callback, so the command context it builds
+  // would keep a stale `open`; /answer reads the latest one through the ref.
+  const openQueuedAskUserRef = useRef(queuedAskUser.open);
+  openQueuedAskUserRef.current = queuedAskUser.open;
+
+  // A change of who is signed in, or of their organization, ends the session
+  // on screen. Org-managed settings reload first, so their policies apply to
+  // the session that replaces it, which starts from defaults unless `kept`
+  // says otherwise. Rejects with `loadFailure` when the daemon does not load
+  // that session.
+  const startSessionAfterAuthChange = useCallback(
+    async (
+      loadFailure: string,
+      kept?: Pick<CreateSessionParams, 'preserveSessionSettings'>
+    ) => {
+      await getSettingsService().reloadOrgSettings();
+      const sessionId = await createSessionViaController({
+        ...kept,
+        startCause: { source: 'startup' },
+      });
+      if (!(await initializeDaemonSession(sessionId))) {
+        throw new MetaError(loadFailure, { sessionId });
+      }
+    },
+    [createSessionViaController, initializeDaemonSession]
+  );
 
   const refreshManagedSettingsAfterOrgChange = useCallback(async () => {
     // The previous org's telemetry permission must not cover the flag fetch
@@ -2801,16 +3363,38 @@ function AppContent({
     // must see the selected org's flags rather than the previous org's.
     resetFeatureFlagCache();
     await fetchFeatureFlags();
-    await getSettingsService().reloadOrgSettings();
-    const newSessionId = await createSessionViaController();
-    if (!(await initializeDaemonSession(newSessionId))) {
-      throw new MetaError(
-        getI18n().t('errors:sessionInitForSelectedOrganizationFailed'),
-        { sessionId: newSessionId }
-      );
-    }
-    redrawSession();
-  }, [createSessionViaController, initializeDaemonSession, redrawSession]);
+    await startSessionAfterAuthChange(
+      getI18n().t('errors:sessionInitForSelectedOrganizationFailed')
+    );
+  }, [startSessionAfterAuthChange]);
+
+  // A logout that leaves the app signed in, by an API key or in airgap mode,
+  // keeps this chat mounted on the session it closed. The session that
+  // replaces it is created from that session's settings, as after /clear,
+  // under the remaining credential's organization policy: a model the policy
+  // forbids moves to one it allows, and where it allows none the creation
+  // throws and no session starts. A replacement that does not start is told
+  // as /new tells it, and is not the logout's failure: the stored login is
+  // already removed.
+  const replaceSessionAfterLogout = useCallback(async () => {
+    const status = await onLoggedOut();
+    if (status !== AuthStatus.Authenticated) return status;
+    await withSessionStartFeedback(
+      {
+        addEphemeralSystemMessage: addEmphemeralSystemMessage,
+        setIsStartingNewSession,
+      },
+      SlashCommandName.Logout,
+      (showProgress) =>
+        showProgress(() =>
+          startSessionAfterAuthChange(
+            getI18n().t('commands:slashMessages.errorCreatingSession'),
+            { preserveSessionSettings: true }
+          )
+        )
+    );
+    return status;
+  }, [addEmphemeralSystemMessage, onLoggedOut, startSessionAfterAuthChange]);
 
   // Confirm-interrupt policy for run-abandoning actions (architecture §4.2, §6):
   // session load, mission switch/exit, account switch, and create-skill start
@@ -2870,16 +3454,15 @@ function AppContent({
   );
 
   useEffect(() => {
-    latestAutonomyLevelRef.current = autonomyLevel;
     if (pendingAutonomyLevelRef.current === autonomyLevel) {
       pendingAutonomyLevelRef.current = null;
     }
   }, [autonomyLevel]);
 
   pendingConfirmationRef.current = pendingConfirmation;
-  const pendingApprovalDetailsKey =
-    pendingConfirmation?.tools.map((tool) => tool.toolUseId).join('\u0000') ??
-    null;
+  const pendingApprovalDetailsKey = pendingConfirmation
+    ? approvalFormKey(pendingConfirmation)
+    : null;
   const approvalDetailsConfirmation =
     pendingConfirmation &&
     approvalDetailsRequestKey === pendingApprovalDetailsKey
@@ -2903,12 +3486,6 @@ function AppContent({
     showApprovalDetails,
   ]);
 
-  updateStickyProposalPermissionState(
-    stickyProposalPermissionStateRef.current,
-    effectiveSessionId,
-    pendingConfirmation
-  );
-
   // After /cwd, refresh the daemon child so execution-boundary slash prompt
   // resolution uses the same cwd-local custom commands and skills as the TUI.
   const handleWorkingDirectoryChanged = useCallback(
@@ -2926,46 +3503,36 @@ function AppContent({
           cause: error,
         });
         throw error;
-      } finally {
-        setTimeout(() => {
-          redrawSession();
-        }, 25);
       }
     },
-    [effectiveSessionId, redrawSession]
+    [effectiveSessionId]
   );
 
   const [permissionExecuteToolIds, setPermissionExecuteToolIds] = useState<
     ReadonlySet<string>
   >(() => new Set());
 
-  const stickyProposalPermissionState =
-    stickyProposalPermissionStateRef.current;
-  const toolInputOverridesById = new Map(
-    stickyProposalPermissionState.toolInputsById
+  const {
+    staticToolIds: permissionStaticToolIds,
+    pendingPermissionToolIds,
+    toolInputOverridesById: permissionToolInputOverridesById,
+  } = usePermissionTranscriptSnapshots(effectiveSessionId, pendingConfirmation);
+  // Scrollback shows a call awaiting approval with the input its confirmation
+  // carries, such as a proposal's body; the fullscreen display and its exit
+  // print show the same.
+  const fullscreenChatItems = useMemo(
+    () =>
+      applyPendingPermissionToolInputs(
+        mainChatMessages,
+        permissionToolInputOverridesById
+      ),
+    [mainChatMessages, permissionToolInputOverridesById]
   );
-  const staticToolIds = new Set(stickyProposalPermissionState.toolIds);
-  const pendingPermissionToolIds = pendingConfirmation
-    ? new Set(pendingConfirmation.tools.map((tool) => tool.toolUseId))
-    : undefined;
-
-  if (pendingConfirmation) {
-    for (const tool of pendingConfirmation.tools) {
-      if (!hasStaticPermissionToolInput(tool)) {
-        continue;
-      }
-
-      toolInputOverridesById.set(
-        tool.toolUseId,
-        getPermissionToolInputForDisplay(tool)
-      );
-    }
-  }
-
-  const permissionToolInputOverridesById =
-    toolInputOverridesById.size > 0 ? toolInputOverridesById : undefined;
-  const permissionStaticToolIds =
-    staticToolIds.size > 0 ? staticToolIds : undefined;
+  const onMainScreenCommit = useFullscreenExitTranscript(fullscreenChatItems, {
+    isFullscreen,
+    chatHidden: showMissionControl || pendingMissionControlExit,
+    shellSearchDialect,
+  });
 
   const pendingPermissionExecuteToolIds = useMemo(() => {
     if (!pendingConfirmation) {
@@ -2978,6 +3545,14 @@ function AppContent({
 
     return executeToolIds.length > 0 ? new Set(executeToolIds) : undefined;
   }, [pendingConfirmation]);
+  const waitingToolIds = useMemo(
+    () =>
+      new Set([
+        ...(pendingPermissionToolIds ?? []),
+        ...(pendingAskUser ? [pendingAskUser.toolCallId] : []),
+      ]),
+    [pendingPermissionToolIds, pendingAskUser]
+  );
 
   useEffect(() => {
     setPermissionExecuteToolIds(new Set());
@@ -3059,7 +3634,7 @@ function AppContent({
   // Eagerly init the daemon session after /new or /clear so daemon RPCs
   // (e.g. listMcpServers from /mcp) work before the user's first message.
   const handleCreateSessionWithDaemon = useCallback(
-    async (options?: {
+    async (options: {
       skipScheduledTaskLeaveWarning?: boolean;
       scheduledTaskLeaveWarning?: {
         actionKey: string;
@@ -3073,11 +3648,13 @@ function AppContent({
       cwd?: string;
       /** A title the user chose, kept instead of a generated one. */
       title?: string;
+      /** What the new session reports on its first SessionStart run. */
+      startCause: SessionStartCause;
     }): Promise<string | null> => {
       if (
-        !options?.skipScheduledTaskLeaveWarning &&
+        !options.skipScheduledTaskLeaveWarning &&
         !confirmScheduledTaskLeave(
-          options?.scheduledTaskLeaveWarning ?? {
+          options.scheduledTaskLeaveWarning ?? {
             actionKey: 'create-session',
             repeatInstruction: 'Repeat the action to start a new session.',
           }
@@ -3089,7 +3666,7 @@ function AppContent({
       // A Missions 2.0 lead started here was picked to run on this machine,
       // whichever droid is on screen; New Mission starts a lead elsewhere on
       // its own machine.
-      const remote = options?.missionV2 ? undefined : remoteDroidRef.current;
+      const remote = options.missionV2 ? undefined : remoteDroidRef.current;
       if (remote) {
         // The new session starts on the remote droid's machine and folder.
         const { cwd } = remote;
@@ -3100,7 +3677,7 @@ function AppContent({
             })
           );
         }
-        const settings = options?.preserveSessionSettings
+        const settings = options.preserveSessionSettings
           ? getCurrentSessionSettingsSnapshot()
           : undefined;
         const { sessionId } = await getTuiDaemonAdapter().initializeTuiSession({
@@ -3116,19 +3693,21 @@ function AppContent({
           missionSettings: settings?.missionSettings ?? undefined,
           compactionThresholdCheckEnabled:
             settings?.compactionThresholdCheckEnabled,
+          startCause: options.startCause,
         });
         await showDroidSessionRef.current(sessionId);
         return sessionId;
       }
-      const missionLead = options?.missionV2
+      const missionLead = options.missionV2
         ? await prepareLocalMissionLeadSession()
         : undefined;
       const newSessionId = await createSessionViaController({
-        ...(options?.preserveSessionSettings
+        ...(options.preserveSessionSettings
           ? { preserveSessionSettings: true }
           : {}),
-        ...(options?.cwd ? { cwd: options.cwd } : {}),
-        ...(options?.title ? { title: options.title } : {}),
+        ...(options.cwd ? { cwd: options.cwd } : {}),
+        ...(options.title ? { title: options.title } : {}),
+        startCause: options.startCause,
         ...missionLead,
       });
       await initializeDaemonSession(newSessionId);
@@ -3149,7 +3728,9 @@ function AppContent({
 
   // Same pattern for the /copy selector so processAndRun can call it without
   // needing the handler to be defined earlier.
-  const handleOpenCopySelectorRef = useRef<() => boolean>(() => false);
+  const handleOpenCopySelectorRef = useRef<
+    (target?: CopySelectorTarget) => boolean
+  >(() => false);
 
   // Same forward-ref pattern for the compaction action, so the /compress
   // confirm-interrupt fold (§4.1) can run compaction directly from the command
@@ -3165,46 +3746,6 @@ function AppContent({
   // open a session the way the picker does before that routing is defined.
   const selectSessionRef = useRef<(session: SelectableSession) => void>(
     () => {}
-  );
-
-  // Resolves whether this TUI may enter a folder: at once when it needs no
-  // trust decision, otherwise once the user answers the mid-session trust
-  // prompt. Every path into another folder asks here before that folder's
-  // project hooks, MCP servers, and plugins can load.
-  const requestFolderTrust = useCallback(
-    (targetPath: string): Promise<boolean> =>
-      getFolderTrustService().needsTrustPromptForPath(targetPath)
-        ? new Promise<boolean>((resolve) => {
-            setCwdTrustPrompt({ targetPath, resolve });
-          })
-        : Promise.resolve(true),
-    []
-  );
-
-  // Opening a saved session on this machine moves this TUI and the session's
-  // droid into the folder it last ran in. A transcript the loader cannot
-  // read fails here the same way it would fail to load.
-  const requestSessionFolderTrust = useCallback(
-    async (sessionId: string): Promise<boolean> => {
-      const cwd =
-        await getSessionService().getSessionWorkingDirectory(sessionId);
-      return cwd === undefined ? true : requestFolderTrust(expandTilde(cwd));
-    },
-    [requestFolderTrust]
-  );
-
-  const settleCwdTrustPrompt = useCallback(
-    (trusted: boolean) => {
-      // Clear the full-screen prompt before unmounting so its lines don't
-      // linger behind the redrawn chat (and the subsequent cwd-change
-      // notification). Mirrors the startup gate's onTrust handler. A trust
-      // prompt is a surface exit, not a user-requested clear, so it uses the
-      // scrollback-preserving redraw sequence.
-      clearInkTerminal();
-      cwdTrustPrompt?.resolve(trusted);
-      setCwdTrustPrompt(null);
-    },
-    [clearInkTerminal, cwdTrustPrompt]
   );
 
   // Single CommandContext construction site (architecture §3 pillar 2):
@@ -3225,13 +3766,24 @@ function AppContent({
         messageType: MessageType.Text,
       }),
     busyInterruptConfirmed: commandExecutionOptions?.busyInterruptConfirmed,
-    showSessionSelector: setSessionSelectorData,
+    openSessionPicker: () => {
+      void openSessionPicker();
+    },
     resumeSession: (session) => selectSessionRef.current(session),
     showSettingsSelector: setSettingsSelectorData,
     showRemoteSettings: setRemoteSettingsTarget,
     showThemeSelector: () => {
       paneController.openPane({ kind: PaneKind.Themes });
     },
+    tuiDisplay: tuiDisplayControl,
+    showTuiDisplaySelector:
+      tuiDisplayControl &&
+      (() => {
+        paneController.openPane({
+          kind: PaneKind.TuiDisplay,
+          payload: { current: tuiDisplayControl.current },
+        });
+      }),
     showLanguageSelector: () => {
       paneController.openPane({ kind: PaneKind.Language });
     },
@@ -3239,7 +3791,7 @@ function AppContent({
     showLoginSelector: () => {
       paneController.openPane({ kind: PaneKind.Login });
     },
-    onLoggedOut,
+    onLoggedOut: replaceSessionAfterLogout,
     showIdeExtensionPrompt: (extensionPromptOptions) =>
       setIdeExtensionPromptState({
         show: true,
@@ -3255,8 +3807,6 @@ function AppContent({
     showSkillsMenu: skillsMenu.open,
     showHooksManager: hooksManager.open,
     showReviewFlow: handleReviewFlow,
-    clearTerminal: explicitlyClearInkTerminal,
-    forceUIRefresh: redrawSession,
     onWorkingDirectoryChanged: handleWorkingDirectoryChanged,
     requestFolderTrust,
     showCommandsManager: () => {
@@ -3268,7 +3818,6 @@ function AppContent({
       }
     },
     showPluginMenu: pluginMenu.open,
-    showBgProcessManager: () => setShowBgProcessManager(true),
     showMissionControl: openMissionControl,
     showMissionsPicker: (missions, context, pickerOptions) => {
       const requestId =
@@ -3350,6 +3899,7 @@ function AppContent({
       });
     },
     showCreateSkillFlow: (description: string) => {
+      createSkillTargetRef.current = null;
       paneController.openPane({
         kind: PaneKind.CreateSkill,
         payload: { draft: description } satisfies CreateSkillPanePayload,
@@ -3357,6 +3907,7 @@ function AppContent({
     },
     showRewindMenu: async () => handleOpenRewindMenuRef.current(),
     showCopySelector: () => handleOpenCopySelectorRef.current(),
+    openQueuedAskUser: () => openQueuedAskUserRef.current(),
     submitBugReport: async (userComment, tuiLogs) => {
       const sid = getSessionService().getCurrentSessionId();
       if (!sid) throw new Error('No active session');
@@ -3372,7 +3923,7 @@ function AppContent({
       refreshRemoteSkills
     ),
     submitBtwQuestion: handleSubmitBtwQuestion,
-    showBtwScrollView: handleShowBtwScrollView,
+    openSideChat: handleOpenSideChat,
     ideClient,
     appExit: exitTui,
     showTokenLimitChoice,
@@ -3393,10 +3944,18 @@ function AppContent({
       text: string,
       images?: ImageAttachment[],
       options?: ChatSubmitOptions,
-      // Set only on the confirm-interrupt perform path (§4.1): tells a command
-      // with its own interactive confirm (e.g. /compress) that the user already
-      // consented to stop the run, so it runs directly instead of re-prompting.
-      commandExecutionOptions?: { busyInterruptConfirmed?: boolean }
+      {
+        busyInterruptConfirmed,
+        onPromptTaken,
+      }: {
+        // Set only on the confirm-interrupt perform path (§4.1): tells a
+        // command with its own interactive confirm (e.g. /compress) that the
+        // user already consented to stop the run, so it runs directly instead
+        // of re-prompting.
+        busyInterruptConfirmed?: boolean;
+        /** The session took a prompt this submission sent it */
+        onPromptTaken?: () => void;
+      } = {}
     ): Promise<MessageSubmissionOutcome> => {
       const trimmedText = text.trim();
       const files = options?.files;
@@ -3410,7 +3969,7 @@ function AppContent({
       const commandName = isSlashInput
         ? (extractSlashCommandName(trimmedText) ?? '')
         : '';
-      if (remote && isHiddenOnRemoteDroid(commandName, remote.machineKind)) {
+      if (remote && isHiddenOnRemoteDroid(commandName)) {
         setChatInputValue('');
         addEmphemeralSystemMessage(
           getRemoteCommandOffMessage(commandName, remote.machine),
@@ -3430,11 +3989,15 @@ function AppContent({
         queuePlacement: resolveQueuePlacement(options?.queuePlacement),
         draft: options?.draft,
       };
+      const sendPrompt = async (message: string) => {
+        const outcome = await runAgent({ message, ...sendOptions });
+        if (outcome === MessageSubmissionOutcome.Accepted) {
+          onPromptTaken?.();
+        }
+        return outcome;
+      };
       const runAgentWithEscapedUserMessage = (message: string) =>
-        runAgent({
-          message: escapeUserMessageSystemTags(message),
-          ...sendOptions,
-        });
+        sendPrompt(escapeUserMessageSystemTags(message));
       // The remote droid's daemon expands its own skills.
       const isRemoteSkill = Boolean(
         commandName &&
@@ -3447,12 +4010,12 @@ function AppContent({
         (isSlashInput &&
           commandRegistry.hasDeferredPromptResolver(trimmedText.slice(1)))
       ) {
-        return runAgent({ message: trimmedText, ...sendOptions });
+        return sendPrompt(trimmedText);
       }
 
       // Alias "quit" or "exit" to /quit command
       const lowerText = trimmedText.toLowerCase();
-      const commandContext = buildCommandContext(commandExecutionOptions);
+      const commandContext = buildCommandContext({ busyInterruptConfirmed });
 
       if (lowerText === 'quit' || lowerText === 'exit') {
         const result = await commandRegistry.execute('quit', commandContext);
@@ -3513,10 +4076,7 @@ function AppContent({
 
           try {
             if (result.messageText) {
-              return await runAgent({
-                message: result.messageText,
-                ...sendOptions,
-              });
+              return await sendPrompt(result.messageText);
             }
             if (result.shouldRunAgent) {
               return await runAgentWithEscapedUserMessage(trimmedText);
@@ -3616,10 +4176,7 @@ function AppContent({
 
           try {
             if (result.messageText) {
-              return await runAgent({
-                message: result.messageText,
-                ...sendOptions,
-              });
+              return await sendPrompt(result.messageText);
             }
             if (result.shouldRunAgent) {
               return await runAgentWithEscapedUserMessage(trimmedText);
@@ -3648,7 +4205,7 @@ function AppContent({
       runAgent,
       addEmphemeralSystemMessage,
       showModelActivationNotices,
-      setSessionSelectorData,
+      openSessionPicker,
       setSettingsSelectorData,
       setRemoteSettingsTarget,
       droidsMenu.open,
@@ -3656,11 +4213,10 @@ function AppContent({
       exitTui,
       confirmScheduledTaskLeave,
       handleReviewFlow,
-      explicitlyClearInkTerminal,
       mainModel,
       refreshAutomations,
       refreshScheduledTasks,
-      onLoggedOut,
+      replaceSessionAfterLogout,
     ]
   );
 
@@ -3669,6 +4225,15 @@ function AppContent({
       addEmphemeralSystemMessage(loginNotice, {
         messageType: MessageType.SystemNotification,
       });
+    }
+    if (fullscreenFallback) {
+      addEmphemeralSystemMessage(
+        getTuiDisplayFallbackNotice(fullscreenFallback),
+        {
+          messageType: MessageType.SystemNotification,
+          noticeKey: TuiDisplayNotice.Fallback,
+        }
+      );
     }
   });
 
@@ -3683,11 +4248,7 @@ function AppContent({
       const target = loopTargetRef.current;
       if (
         machineId !== target.machineId ||
-        crons?.every(
-          (cron) =>
-            cron.scope.type !== 'session' ||
-            cron.scope.sessionId !== target.sessionId
-        )
+        crons?.every((cron) => cron.scope.sessionId !== target.sessionId)
       ) {
         return;
       }
@@ -3709,10 +4270,8 @@ function AppContent({
     takeManualCompactionQueuedMessages,
   } = useQueuedMessageWriters({
     effectiveSessionId,
-    restoredQueuedHeadTextRef,
     manualCompactionQueueSessionIdRef,
-    setChatInputValue,
-    setChatDraftAttachments,
+    restorePromptIntoChatDraft,
     setQueuedReviewActive,
   });
 
@@ -3780,51 +4339,54 @@ function AppContent({
   const specHandoffInProgressRef = useRef(false);
 
   const pendingQueuedMessages = ssmQueuedMessages;
-  const { reviewableQueuedMessages, pullableQueuedMessages } = useMemo(() => {
-    const reviewPriorityBuckets: [QueuedUserMessage[], QueuedUserMessage[]] = [
-      [],
-      [],
-    ];
-    const nextPullableQueuedMessages: QueuedUserMessage[] = [];
-
-    for (const item of pendingQueuedMessages) {
-      if (!isReviewableQueuedMessageKind(item.kind)) {
-        continue;
-      }
-
-      const priority = getQueuedUserMessageReviewPriority(item.kind) ?? 0;
-      reviewPriorityBuckets[priority <= 0 ? 0 : 1].push(item);
-
-      if (
-        getQueuedUserMessageDisplayGroup(item.kind) ===
-        QueuedUserMessageDisplayGroup.Queued
-      ) {
-        nextPullableQueuedMessages.push(item);
-      }
-    }
-
-    return {
-      reviewableQueuedMessages: reviewPriorityBuckets.flat(),
-      pullableQueuedMessages: nextPullableQueuedMessages,
-    };
-  }, [pendingQueuedMessages]);
-  useEffect(() => {
-    if (reviewableQueuedMessages.length === 0) {
-      setQueuedReviewActive(false);
-      setSelectedQueuedMessageIndex(0);
-      return;
-    }
-    setSelectedQueuedMessageIndex((current) =>
-      Math.min(current, reviewableQueuedMessages.length - 1)
-    );
-  }, [reviewableQueuedMessages.length]);
-
-  const queuedReviewModeActive =
-    queuedReviewActive && reviewableQueuedMessages.length > 0;
   // Tool approvals and AskUser prompts belong to the session and survive
   // leaving it, so they are the only blocking surfaces the Droids view may
   // open over.
-  const isSessionPromptActive = Boolean(pendingConfirmation || pendingAskUser);
+  // An open queued AskUser form takes the input area like a blocking prompt,
+  // and steps aside while Droid waits on one.
+  const isQueuedAskUserActive =
+    queuedAskUser.isShown && !pendingConfirmation && !pendingAskUser;
+  const isSessionPromptActive = Boolean(
+    pendingConfirmation || pendingAskUser || isQueuedAskUserActive
+  );
+  const waitingAskUser =
+    pendingAskUser && !('picker' in pendingAskUser)
+      ? pendingAskUser
+      : undefined;
+  const askUserForm = isQueuedAskUserActive
+    ? queuedAskUser.current && {
+        kind: 'queued' as const,
+        call: queuedAskUser.current,
+        state: queuedAskUser.formState,
+      }
+    : waitingAskUser && !pendingConfirmation
+      ? {
+          kind: 'waiting' as const,
+          call: waitingAskUser,
+          state: queuedAskUser.formStateFor(waitingAskUser.toolCallId),
+        }
+      : undefined;
+  const askUserTypingGuard = queuedAskUser.typingGuardFor(
+    askUserForm?.call.toolCallId
+  );
+  // The question the form shows; none on its review step.
+  const askedQuestion = askUserForm?.call.questions.at(
+    askUserForm.state.questionIndex
+  );
+  const askedCallId = askedQuestion && askUserForm?.call.toolCallId;
+  // The fullscreen chat has no Ctrl+O view of its own to end on the form's
+  // question, so the form opens a reader of the question alone.
+  const readAskedQuestionInFull =
+    isFullscreen && askedQuestion
+      ? () => {
+          setDetailedTranscript({
+            ...NO_DETAILED_TRANSCRIPT,
+            askedQuestion,
+            imageScope: remoteImageScope,
+          });
+          setShowDetailedTranscript(true);
+        }
+      : undefined;
   // Consolidated overlay/pane gate. Replaces the two former hand-maintained
   // block-lists (`inputBlockedByOverlay` and the `useBlockingOverlay` hook):
   // `activePane !== null` is the successor query for every migrated surface,
@@ -3838,7 +4400,6 @@ function AppContent({
     showDetailedTranscript ||
     showMissionControl ||
     showMissionOnboarding ||
-    showBgProcessManager ||
     showInlineModelPicker ||
     showSpecModeConfigurator ||
     fileRestoreData ||
@@ -3854,383 +4415,40 @@ function AppContent({
     paneController.activePane !== null &&
     PANE_REGISTRY[paneController.activePane.kind].priority ===
       PanePriority.Reserved;
-  const queuedReviewInputActive =
-    queuedReviewModeActive && !(isBlockingSurfaceActive || composerFocusAway);
-  useEffect(() => {
-    if (queuedReviewActive && !queuedReviewInputActive) {
-      setQueuedReviewActive(false);
-    }
-  }, [queuedReviewActive, queuedReviewInputActive]);
-  const selectedQueuedReviewIndex =
-    reviewableQueuedMessages.length === 0
-      ? 0
-      : Math.min(
-          selectedQueuedMessageIndex,
-          reviewableQueuedMessages.length - 1
-        );
-  const selectedQueuedReviewMessage =
-    reviewableQueuedMessages[selectedQueuedReviewIndex] ?? null;
-
-  const handleOpenQueuedMessageReview = useCallback(() => {
-    if (reviewableQueuedMessages.length === 0) {
-      return;
-    }
-    setSelectedQueuedMessageIndex(0);
-    setQueuedReviewActive(true);
-  }, [reviewableQueuedMessages.length]);
-
-  const handlePullTopQueuedMessageIntoInput = useCallback(async () => {
-    if (!effectiveSessionId || pullableQueuedMessages.length === 0) {
-      return;
-    }
-
-    const item = pullableQueuedMessages[0];
-    if (!item) {
-      return;
-    }
-
-    const manager = getOrCreateSessionQueueManager(effectiveSessionId);
-    const queuedMessage = manager?.getQueuedMessage(item.id);
-    if (!manager || !queuedMessage) {
-      return;
-    }
-
-    const { text, images, files } = extractQueuedPromptContent(
-      queuedMessage.content
-    );
-    if ((files?.length ?? 0) > 0) {
-      const reviewIndex = reviewableQueuedMessages.findIndex(
-        (queuedItem) => queuedItem.id === item.id
-      );
-      setSelectedQueuedMessageIndex(Math.max(0, reviewIndex));
-      setQueuedReviewActive(true);
-      return;
-    }
-
-    try {
-      if (!isDaemonQueuedMessageKind(item.kind)) {
-        manager.clearQueuedMessage(item.id);
-      } else {
-        await getTuiDaemonAdapter().resolveQueuedUserMessage({
-          sessionId: effectiveSessionId,
-          requestId: item.id,
-          action: ResolveQueuedUserMessageAction.Delete,
-        });
-      }
-    } catch (error) {
-      logWarn('[App] Failed to pull queued message into input', {
-        cause: error,
-      });
-      addEmphemeralSystemMessage('Failed to pull queued message.', {
-        visibility: MessageVisibility.UserOnly,
-      });
-      return;
-    }
-
-    const currentDraft = chatDraftRef.current;
-    const nextDraft =
-      currentDraft.trim().length > 0 && text.trim().length > 0
-        ? `${currentDraft}\n\n${text}`
-        : currentDraft || text;
-
-    const queuedImages = images ?? [];
-    const nextAttachments =
-      queuedImages.length > 0
-        ? buildChatDraftAttachments({
-            images: [
-              ...chatDraftAttachmentsRef.current.images,
-              ...queuedImages,
-            ],
-            files: chatDraftAttachmentsRef.current.files,
-          })
-        : chatDraftAttachmentsRef.current;
-
-    if (!nextDraft.trim() && !hasChatDraftAttachments(nextAttachments)) {
-      return;
-    }
-
-    restoredQueuedHeadTextRef.current = nextDraft.trim() || null;
-    setChatInputValue(nextDraft);
-    setChatDraftAttachments(nextAttachments);
-    setQueuedReviewActive(false);
-  }, [
-    effectiveSessionId,
-    pullableQueuedMessages,
-    getOrCreateSessionQueueManager,
-    reviewableQueuedMessages,
-    setChatDraftAttachments,
-    setChatInputValue,
-    addEmphemeralSystemMessage,
-  ]);
-
-  const handleResolveQueuedMessage = useCallback(
-    async (
-      item: (typeof reviewableQueuedMessages)[number],
-      action: ResolveQueuedUserMessageAction,
-      queuePlacement: QueuePlacement = QueuePlacement.EndOfTurn
-    ): Promise<boolean> => {
-      if (!effectiveSessionId) {
-        return false;
-      }
-
-      try {
-        if (!isDaemonQueuedMessageKind(item.kind)) {
-          const manager = getOrCreateSessionQueueManager(effectiveSessionId);
-          const queuedMessage = manager?.getQueuedMessage(item.id);
-          if (!manager || !queuedMessage) {
-            return true;
-          }
-
-          const { text, images, files } = extractQueuedPromptContent(
-            queuedMessage.content
-          );
-
-          manager.clearQueuedMessage(item.id);
-          if (action === ResolveQueuedUserMessageAction.Delete) {
-            return true;
-          }
-
-          const outcome = await processAndRun(text, images, {
-            files,
-            queuePlacement,
-          });
-          if (outcome !== MessageSubmissionOutcome.Accepted) {
-            manager.restoreQueuedMessageToFront(queuedMessage);
-            return false;
-          }
-
-          setQueuedReviewActive(false);
-          return true;
-        }
-
-        if (action === ResolveQueuedUserMessageAction.UpdateQueue) {
-          await getTuiDaemonAdapter().resolveQueuedUserMessage({
-            sessionId: effectiveSessionId,
-            requestId: item.id,
-            action,
-            queuePlacement,
-          });
-        } else {
-          await getTuiDaemonAdapter().resolveQueuedUserMessage({
-            sessionId: effectiveSessionId,
-            requestId: item.id,
-            action,
-          });
-        }
-        if (
-          action === ResolveQueuedUserMessageAction.UpdateQueue &&
-          queuePlacement === QueuePlacement.EndOfTurn
-        ) {
-          setQueuedReviewActive(false);
-        }
-        return true;
-      } catch (error) {
-        logWarn('[App] Failed to resolve queued message', {
-          cause: error,
-        });
-        addEmphemeralSystemMessage('Failed to update queued message.', {
+  const queuedReviewNotices = useMemo<NoticePort>(
+    () => ({
+      notify: (message) => {
+        addEmphemeralSystemMessage(message, {
           visibility: MessageVisibility.UserOnly,
         });
-        return false;
-      }
-    },
-    [
-      effectiveSessionId,
-      addEmphemeralSystemMessage,
-      getOrCreateSessionQueueManager,
-      processAndRun,
-    ]
+      },
+    }),
+    [addEmphemeralSystemMessage]
   );
-
-  const handleSendNowSelectedQueuedMessage = useCallback(() => {
-    if (!selectedQueuedReviewMessage || queuedReviewResolvingRef.current) {
-      return;
-    }
-
-    queuedReviewResolvingRef.current = true;
-    void handleResolveQueuedMessage(
-      selectedQueuedReviewMessage,
-      ResolveQueuedUserMessageAction.UpdateQueue,
-      QueuePlacement.EndOfTurn
-    ).finally(() => {
-      queuedReviewResolvingRef.current = false;
-    });
-  }, [handleResolveQueuedMessage, selectedQueuedReviewMessage]);
-
-  const handleDeleteSelectedQueuedMessage = useCallback(() => {
-    if (!selectedQueuedReviewMessage || queuedReviewResolvingRef.current) {
-      return;
-    }
-
-    queuedReviewResolvingRef.current = true;
-    void handleResolveQueuedMessage(
-      selectedQueuedReviewMessage,
-      ResolveQueuedUserMessageAction.Delete
-    )
-      .then((success) => {
-        if (!success) {
-          return;
-        }
-        if (reviewableQueuedMessages.length <= 1) {
-          setQueuedReviewActive(false);
-          setSelectedQueuedMessageIndex(0);
-          return;
-        }
-        setSelectedQueuedMessageIndex((current) =>
-          Math.min(current, reviewableQueuedMessages.length - 2)
-        );
-      })
-      .finally(() => {
-        queuedReviewResolvingRef.current = false;
-      });
-  }, [
-    handleResolveQueuedMessage,
-    reviewableQueuedMessages.length,
-    selectedQueuedReviewMessage,
-  ]);
-
-  const handleClearQueuedMessages = useCallback(async () => {
-    if (
-      !effectiveSessionId ||
-      reviewableQueuedMessages.length === 0 ||
-      queuedReviewResolvingRef.current
-    ) {
-      return;
-    }
-
-    queuedReviewResolvingRef.current = true;
-    const manager = getOrCreateSessionQueueManager(effectiveSessionId);
-    try {
-      const localKindsToClear = new Set<QueuedUserMessageKind>();
-      const daemonDeletePromises: Promise<void>[] = [];
-      for (const item of reviewableQueuedMessages) {
-        if (!isDaemonQueuedMessageKind(item.kind)) {
-          localKindsToClear.add(item.kind);
-          continue;
-        }
-
-        daemonDeletePromises.push(
-          getTuiDaemonAdapter().resolveQueuedUserMessage({
-            sessionId: effectiveSessionId,
-            requestId: item.id,
-            action: ResolveQueuedUserMessageAction.Delete,
-          })
-        );
-      }
-
-      if (localKindsToClear.size > 0) {
-        manager?.clearQueuedMessages(Array.from(localKindsToClear));
-      }
-
-      const results = await Promise.allSettled(daemonDeletePromises);
-      const rejection = results.find(
-        (result): result is PromiseRejectedResult =>
-          result.status === 'rejected'
-      );
-      if (rejection) {
-        throw rejection.reason instanceof Error
-          ? rejection.reason
-          : new Error(String(rejection.reason));
-      }
-
-      setQueuedReviewActive(false);
-      setSelectedQueuedMessageIndex(0);
-    } catch (error) {
-      logWarn('[App] Failed to clear queued messages', {
-        cause: error,
-      });
-      addEmphemeralSystemMessage('Failed to clear queued messages.', {
-        visibility: MessageVisibility.UserOnly,
-      });
-    } finally {
-      queuedReviewResolvingRef.current = false;
-    }
-  }, [
-    effectiveSessionId,
+  const {
     reviewableQueuedMessages,
-    getOrCreateSessionQueueManager,
-    addEmphemeralSystemMessage,
-  ]);
-
-  useEffect(() => {
-    if (!keypressProvider) return;
-
-    const handler = (event: KeyEvent) => {
-      if (!queuedReviewInputActive) {
-        return;
-      }
-
-      if (
-        matchKeyboardChord(event, 'ctrl-r') ||
-        matchKeyboardChord(event, 'escape')
-      ) {
-        setQueuedReviewActive(false);
-        return;
-      }
-
-      if (isKey(event, NamedKey.UpArrow)) {
-        setSelectedQueuedMessageIndex((current) => Math.max(0, current - 1));
-        return;
-      }
-
-      if (isKey(event, NamedKey.DownArrow)) {
-        setSelectedQueuedMessageIndex((current) =>
-          Math.min(reviewableQueuedMessages.length - 1, current + 1)
-        );
-        return;
-      }
-
-      if (matchKeyboardChord(event, 'ctrl-d')) {
-        handleDeleteSelectedQueuedMessage();
-        return;
-      }
-
-      if (isKey(event, NamedKey.Return)) {
-        handleSendNowSelectedQueuedMessage();
-      }
-    };
-
-    keypressProvider.subscribe(handler);
-    return () => {
-      keypressProvider?.unsubscribe(handler);
-    };
-  }, [
-    handleDeleteSelectedQueuedMessage,
-    handleSendNowSelectedQueuedMessage,
+    queuedReviewModeActive,
+    selectedQueuedReviewMessage,
+    handleOpenQueuedMessageReview,
+    handlePullTopQueuedMessageIntoInput,
+  } = useQueuedMessageReview({
+    queue: {
+      sessionId: effectiveSessionId,
+      messages: pendingQueuedMessages,
+      getManager: getOrCreateSessionQueueManager,
+      runNow: processAndRun,
+    },
+    restoreDraft: composerPort.restoreDraft,
+    notices: queuedReviewNotices,
+    ui: {
+      active: queuedReviewActive,
+      setActive: setQueuedReviewActive,
+      inputBlocked: isBlockingSurfaceActive || composerFocusAway,
+      clearBlocked:
+        isBlockingSurfaceActive || composerFocusAway || commandMenuVisible,
+    },
     keypressProvider,
-    queuedReviewInputActive,
-    reviewableQueuedMessages.length,
-  ]);
-
-  useEffect(() => {
-    if (!keypressProvider) return;
-
-    const handler = (event: KeyEvent) => {
-      if (
-        !matchKeyboardChord(event, 'ctrl-x') ||
-        reviewableQueuedMessages.length === 0 ||
-        isBlockingSurfaceActive ||
-        composerFocusAway ||
-        commandMenuVisible
-      ) {
-        return;
-      }
-
-      void handleClearQueuedMessages();
-    };
-
-    keypressProvider.subscribe(handler);
-    return () => {
-      keypressProvider?.unsubscribe(handler);
-    };
-  }, [
-    composerFocusAway,
-    commandMenuVisible,
-    handleClearQueuedMessages,
-    isBlockingSurfaceActive,
-    keypressProvider,
-    reviewableQueuedMessages.length,
-  ]);
+  });
 
   const {
     localPausedAutoDrainArmedRef,
@@ -4239,8 +4457,7 @@ function AppContent({
     shouldBlockForLocalPausedAfterEscQueuedMessages,
   } = useQueuedMessageDrain({
     sessionMessageCountRef,
-    chatDraftRef,
-    chatDraftAttachmentsRef,
+    composerStore,
     getOrCreateSessionQueueManager,
     processAndRun,
     setQueuedReviewActive,
@@ -4446,44 +4663,56 @@ function AppContent({
   ]);
   handleOpenRewindMenuRef.current = handleOpenRewindMenu;
 
-  const handleOpenCopySelector = useCallback((): boolean => {
-    if (
-      pendingConfirmation ||
-      paneController.activePane !== null ||
-      showCompactConfirm ||
-      fileRestoreData
-    ) {
-      return false;
-    }
+  /** `target` names a Workstream Control tab's session; else the main chat's. */
+  const handleOpenCopySelector = useCallback(
+    (target?: CopySelectorTarget): boolean => {
+      if (
+        pendingConfirmation ||
+        paneController.activePane !== null ||
+        showCompactConfirm ||
+        fileRestoreData
+      ) {
+        return false;
+      }
 
-    const history = getConversationHistoryForCopy();
-    const turns = buildConversationTurns(history);
-    const hasLastAssistant =
-      findLastTextByRole(history, MessageRole.Assistant) !== null;
-    const hasLastUser = findLastTextByRole(history, MessageRole.User) !== null;
-    const sessionId = getSessionService().getCurrentSessionId();
+      const sessionId =
+        target?.sessionId ?? getSessionService().getCurrentSessionId();
+      const history =
+        target?.history ?? getConversationHistoryForCopy(sessionId);
+      const turns = buildConversationTurns(history);
+      const hasLastAssistant =
+        findLastTextByRole(history, MessageRole.Assistant) !== null;
+      const hasLastUser =
+        findLastTextByRole(history, MessageRole.User) !== null;
 
-    if (!hasLastAssistant && !hasLastUser && !sessionId && turns.length === 0) {
-      return false;
-    }
+      if (
+        !hasLastAssistant &&
+        !hasLastUser &&
+        !sessionId &&
+        turns.length === 0
+      ) {
+        return false;
+      }
 
-    copySelectorContextRef.current = { turns, sessionId };
-    paneController.openPane({
-      kind: PaneKind.Copy,
-      payload: {
+      copySelectorContextRef.current = {
         turns,
-        hasLastAssistant,
-        hasLastUser,
-        hasSessionId: !!sessionId,
-      } satisfies CopyPanePayload,
-    });
-    return true;
-  }, [
-    pendingConfirmation,
-    paneController,
-    showCompactConfirm,
-    fileRestoreData,
-  ]);
+        sessionId,
+        notice: target?.notice,
+        history: target?.history,
+      };
+      paneController.openPane({
+        kind: PaneKind.Copy,
+        payload: {
+          turns,
+          hasLastAssistant,
+          hasLastUser,
+          hasSessionId: !!sessionId,
+        } satisfies CopyPanePayload,
+      });
+      return true;
+    },
+    [pendingConfirmation, paneController, showCompactConfirm, fileRestoreData]
+  );
   handleOpenCopySelectorRef.current = handleOpenCopySelector;
 
   const handleCopySelectorSelect = useCallback(
@@ -4492,8 +4721,16 @@ function AppContent({
       copySelectorContextRef.current = null;
       if (!data) return;
 
+      const notice =
+        data.notice ??
+        ((noticeText: string) =>
+          addEmphemeralSystemMessage(noticeText, {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+          }));
       let textToCopy: string | null = null;
-      const history = getConversationHistoryForCopy();
+      const history =
+        data.history ?? getConversationHistoryForCopy(data.sessionId);
 
       if (selection.kind === CopySelectionKind.Quick) {
         switch (selection.quickItem) {
@@ -4510,7 +4747,9 @@ function AppContent({
             // Read the full transcript from disk so compaction-hidden turns are
             // included even though the in-memory store prunes pre-cutoff
             // messages under CLI progressive rendering.
-            const fullHistory = await loadFullConversationHistoryForCopy();
+            const fullHistory = await loadFullConversationHistoryForCopy(
+              data.sessionId
+            );
             const allTurns = buildConversationTurns(fullHistory);
             if (allTurns.length > 0) {
               textToCopy = formatTurnRangeTranscript(
@@ -4537,37 +4776,20 @@ function AppContent({
       }
 
       if (!textToCopy) {
-        addEmphemeralSystemMessage(
-          getI18n().t('commands:slashMessages.copy.noContent'),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
+        notice(getI18n().t('commands:slashMessages.copy.noContent'));
         return;
       }
 
       const copied = await copyToClipboard(textToCopy);
       if (!copied) {
-        addEmphemeralSystemMessage(
-          getI18n().t('commands:slashMessages.copy.clipboardFailed'),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
+        notice(getI18n().t('commands:slashMessages.copy.clipboardFailed'));
         return;
       }
 
-      const lineCount = countLines(textToCopy);
-      addEmphemeralSystemMessage(
+      notice(
         getI18n().t('commands:slashMessages.copy.copied', {
-          count: lineCount,
-        }),
-        {
-          messageType: MessageType.SystemNotification,
-          visibility: MessageVisibility.UserOnly,
-        }
+          count: countLines(textToCopy),
+        })
       );
     },
     [addEmphemeralSystemMessage]
@@ -4580,21 +4802,23 @@ function AppContent({
     !queuedReviewModeActive;
 
   const hasEagerlyCreatedDaemonSession = useRef(false);
-  const resumeSession = useCallback(
+  /** Loads a session and puts it on screen, for a switch that admitted it. */
+  const hydrateSession = useCallback(
     async ({
       sessionId,
-      isInitialResume = false,
       skipDaemonEnsure = false,
       skipScheduledTaskLeaveWarning = false,
-      scheduledTaskLeaveActionKey = 'session-switch',
-      scheduledTaskLeaveRepeatInstruction = 'Select this session again to switch.',
+      scheduledTaskLeaveActionKey = SESSION_SWITCH_LEAVE_WARNING.actionKey,
+      scheduledTaskLeaveRepeatInstruction = SESSION_SWITCH_LEAVE_WARNING.repeatInstruction,
+      onShow,
     }: {
       sessionId: string;
-      isInitialResume?: boolean;
       skipDaemonEnsure?: boolean;
       skipScheduledTaskLeaveWarning?: boolean;
       scheduledTaskLeaveActionKey?: string;
       scheduledTaskLeaveRepeatInstruction?: string;
+      /** Runs once the session loaded, as it goes on screen. */
+      onShow: () => void;
     }): Promise<boolean> => {
       if (
         !skipScheduledTaskLeaveWarning &&
@@ -4606,7 +4830,7 @@ function AppContent({
       ) {
         return false;
       }
-      if (!(await requestSessionFolderTrust(sessionId))) return false;
+      if (!(await requestSessionFolderTrust(sessionId)).trusted) return false;
       resetTranscriptHistory();
 
       // Resume owns initialization before publishing the selected session ID.
@@ -4629,40 +4853,13 @@ function AppContent({
       const session = await loadSessionViaController({
         sessionId,
       });
+      onShow();
 
-      const effectiveCwd = session.cwd;
-      const didChangeDirectory =
-        effectiveCwd !== undefined && effectiveCwd !== cwdBeforeSwitch;
       loadSession({
         id: session.sessionId,
         messages: session.messages,
         uiRenderCutoffMessageId: session.uiRenderCutoffMessageId,
       });
-
-      if (session.wasTruncatedAtCompaction) {
-        const adapter = getTuiDaemonAdapter();
-        const ssm = adapter.getSessionStateManager();
-        const mgr = ssm.getSessionManager(sessionId);
-        if (mgr) {
-          const id = generateUUID();
-          // Use createdAt=0 so this sorts before all real messages
-          mgr.addOptimisticMessage(id, {
-            id: `system-${id}`,
-            role: ProtocolMessageRole.System,
-            content: [
-              {
-                type: MessageContentBlockType.Text,
-                text: getI18n().t(
-                  'common:appMessages.restoredSincePreviousCompressionCheckpoint'
-                ),
-              },
-            ],
-            createdAt: 0,
-            updatedAt: 0,
-            visibility: MessageVisibility.UserOnly,
-          });
-        }
-      }
 
       // Eagerly load the session in the daemon now that SSM state is populated.
       // loadSession() above defers the daemon spawn to avoid races during
@@ -4680,12 +4877,6 @@ function AppContent({
             })
           );
         });
-      }
-
-      if (!isInitialResume) {
-        setTimeout(() => {
-          redrawSession();
-        }, 25);
       }
 
       // Progressively load older messages after initial fast render (doubling)
@@ -4715,22 +4906,8 @@ function AppContent({
       };
       scheduleExpansion();
 
-      if (didChangeDirectory) {
-        addEmphemeralSystemMessage(
-          getI18n().t('common:appMessages.restoredWorkingDir', {
-            dir: effectiveCwd,
-          }),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
-      }
-
-      logInfo('[Session] Changed directory on session load', {
-        sessionId,
-        after: effectiveCwd,
-      });
+      // The session's folder may be gone, which leaves this TUI where it was.
+      announceRestoredWorkingDir(cwdBeforeSwitch);
       return true;
     },
     [
@@ -4739,6 +4916,7 @@ function AppContent({
       loadSession,
       loadSessionViaController,
       addEmphemeralSystemMessage,
+      announceRestoredWorkingDir,
       requestSessionFolderTrust,
       resetTranscriptHistory,
       runAgent,
@@ -4760,7 +4938,7 @@ function AppContent({
     showChatScreen &&
     !isNonPromptBlockingSurfaceActive &&
     !composerFocusAway &&
-    !bashMode.isActive &&
+    !isBashMode &&
     !missionHoldsScreen &&
     !missionGateEvaluating;
   // The prompt replaces the chat input, so the input's ← and Alt/Option+S
@@ -4790,8 +4968,7 @@ function AppContent({
   const { markSeen: markDroidSeen } = droidsView;
   // Other screens, such as the plan or the Droids view, replace the
   // conversation while its droid keeps working.
-  const conversationOnScreen =
-    (showChatScreen || showDetailedTranscript) && !cwdTrustPrompt;
+  const conversationOnScreen = showChatScreen || showDetailedTranscript;
   // The conversation on screen stays seen, and leaving it counts as seeing
   // it then.
   useEffect(() => {
@@ -4865,23 +5042,52 @@ function AppContent({
     },
     { isActive: canOpenDroidsViewFromPrompt, layer: KeypressLayer.System }
   );
-  const droidsViewPromptHint = canOpenDroidsViewFromPrompt ? (
-    <Box marginTop={1}>
-      <Text color={COLORS.text.muted}>
-        {getI18n().t('common:droidsView.footerHint', {
-          key: formatChordLabelForFooter(
-            getKeyboardChords().droidsViewToggle.label
-          ),
-        })}
-      </Text>
-    </Box>
-  ) : null;
+  // A prompt replaces the composer and its footer, so its hint also carries
+  // the side chat's state, without Ctrl+Y: the side chat cannot open over it.
+  // A degraded terminal shows no hints, so the prompt keeps every row.
+  const promptHints =
+    terminalHeight < DEGRADED_TERMINAL_MIN_ROWS
+      ? []
+      : [
+          canOpenDroidsViewFromPrompt
+            ? getI18n().t('common:droidsView.footerHint', {
+                key: formatChordLabelForFooter(
+                  getKeyboardChords().droidsViewToggle.label
+                ),
+              })
+            : null,
+          btwTag ? describeBtwSideChatTag(btwTag) : null,
+        ].filter((hint) => hint !== null);
+  const promptHintText = promptHints.join(' · ');
+  const promptHint =
+    promptHints.length > 0 ? (
+      <Box marginTop={1}>
+        <Text color={COLORS.text.muted}>{promptHintText}</Text>
+      </Box>
+    ) : null;
+  const askUserPromptHintRows = promptHint
+    ? 1 +
+      getWrappedTextRowCount(
+        promptHintText,
+        Math.max(1, terminalWidth - PENDING_USER_INPUT_INDENT)
+      )
+    : 0;
 
   const handleCloseDroidsView = useCallback(() => {
     closeListScreen('droidsView');
     setTerminalTabScreenTitle(null);
     redrawSession();
   }, [closeListScreen, redrawSession]);
+
+  const openWorkstreamControlHelp = useCallback(
+    (ctrlOCyclesFolds: boolean) => {
+      paneController.openPane({
+        kind: PaneKind.Shortcuts,
+        payload: { fullscreen: ctrlOCyclesFolds, ctrlHomeEnd: true },
+      });
+    },
+    [paneController]
+  );
 
   const openDroidsViewHelp = useCallback(() => {
     paneController.openPane({
@@ -4893,31 +5099,33 @@ function AppContent({
     });
   }, [droidsView.context, paneController]);
 
-  const restoreConversationDraft = useCallback(
+  const restoreDroidConversationDraft = useCallback(
     (sessionId: string) => {
-      const saved = droidsView.conversationDrafts.current.get(sessionId);
-      droidsView.conversationDrafts.current.delete(sessionId);
-      setChatInputValue(saved?.text ?? '', { updateInput: false });
-      chatCursorPositionRef.current = saved?.cursor ?? 0;
-      const attachments =
-        saved?.attachments ?? createEmptyChatDraftAttachments();
-      // The next droid switch may save the draft before React applies the
-      // state update, so the ref changes now, like the text and cursor refs.
-      chatDraftAttachmentsRef.current = attachments;
-      setChatDraftAttachments(attachments);
-      // Saved conversation drafts do not carry pastes; the current ones
-      // belong to the conversation being left.
-      chatDraftPastedBlocksRef.current = new Map();
+      restoreConversationDraft(
+        droidsView.conversationDrafts.current,
+        sessionId
+      );
     },
-    [droidsView, setChatDraftAttachments, setChatInputValue]
+    [droidsView.conversationDrafts, restoreConversationDraft]
   );
 
   const droidScreenSwitches = droidsView.screenSwitches;
+  /** Resumes a session as a switch of the screen, admitted like a pick. */
+  const resumeSession = useCallback(
+    (params: Omit<Parameters<typeof hydrateSession>[0], 'onShow'>) =>
+      droidScreenSwitches.resume(
+        params.sessionId,
+        () => getSessionService().getCurrentSessionId(),
+        (sessionId, onShow) => hydrateSession({ ...params, sessionId, onShow })
+      ),
+    [droidScreenSwitches, hydrateSession]
+  );
+
   /**
    * Loads a session and puts it on screen. `beforeShow` runs once its
    * machine has loaded it; when it resolves false the session stays loaded
    * but off screen, and this resolves false. `onShow` runs once this TUI
-   * has loaded it too, right before the screen switches.
+   * has loaded it too, as the screen switches.
    */
   const showDroidSession = useCallback(
     async (
@@ -4952,6 +5160,18 @@ function AppContent({
           },
         });
         if (!(await beforeShow())) return false;
+        setRemoteImageScopes((scopes) => {
+          const shown = remoteDroidRef.current?.sessionId;
+          const shownScope = shown ? scopes.get(shown) : undefined;
+          // Showing the session already on screen again keeps what it read.
+          if (shown === sessionId && shownScope?.machineId === machineId) {
+            return scopes;
+          }
+          return new Map([
+            ...(shown && shownScope ? [[shown, shownScope] as const] : []),
+            [sessionId, createRemoteImageScope(sessionId, machineId)],
+          ]);
+        });
         const session = await loadSessionViaController({
           sessionId,
           remoteSnapshot: reloadedSnapshot ?? remoteSnapshot,
@@ -4965,7 +5185,7 @@ function AppContent({
       }
       // Retention may have closed a Ready droid; load it back first.
       if (!adapter.getSessionStateManager().getSessionManager(sessionId)) {
-        if (!(await requestSessionFolderTrust(sessionId))) return false;
+        if (!(await requestSessionFolderTrust(sessionId)).trusted) return false;
         await adapter.loadSession({ sessionId, sessionOriginHint: undefined });
       }
       if (!(await beforeShow())) return false;
@@ -4992,6 +5212,29 @@ function AppContent({
   );
   showDroidSessionRef.current = showDroidSession;
 
+  /** The switch a pick makes to a session; the draft follows the screen. */
+  const droidSwitchRequest = useCallback(
+    (sessionId: string, onFailed: (error: unknown) => void) => ({
+      sessionId,
+      getCurrentSessionId: () => getSessionService().getCurrentSessionId(),
+      show: showDroidSession,
+      saveDraft: (previousId: string) => {
+        saveConversationDraft(
+          droidsView.conversationDrafts.current,
+          previousId
+        );
+      },
+      restoreDraft: restoreDroidConversationDraft,
+      onFailed,
+    }),
+    [
+      droidsView.conversationDrafts,
+      restoreDroidConversationDraft,
+      saveConversationDraft,
+      showDroidSession,
+    ]
+  );
+
   /**
    * Makes a session the conversation on screen. The session that was on
    * screen keeps running and keeps its draft for when the user comes back.
@@ -5009,47 +5252,66 @@ function AppContent({
       stillWanted?: () => boolean
     ): Promise<boolean> =>
       droidScreenSwitches.switchTo({
-        sessionId,
+        ...droidSwitchRequest(sessionId, onFailed),
         prepare,
-        getCurrentSessionId: () => getSessionService().getCurrentSessionId(),
-        show: showDroidSession,
-        saveDraft: (previousId) => {
-          droidsView.conversationDrafts.current.set(previousId, {
-            text: chatDraftRef.current,
-            cursor: chatCursorPositionRef.current,
-            attachments: chatDraftAttachmentsRef.current,
-          });
-        },
-        restoreDraft: restoreConversationDraft,
-        onFailed,
         stillWanted,
       }),
+    [droidScreenSwitches, droidSwitchRequest]
+  );
+
+  // A session closed while on screen is shown again the way a pick shows it.
+  useEffect(
+    () =>
+      droidScreenSwitches.reopenWith((sessionId) => {
+        const request = droidSwitchRequest(sessionId, (error) => {
+          logException(error, 'Failed to put the closed session back');
+          addEmphemeralSystemMessage(
+            getI18n().t('common:appMessages.errorLoadingSession', {
+              error: getCwdErrorMessage(error),
+            }),
+            { messageType: MessageType.Text }
+          );
+        });
+        return {
+          ...request,
+          show: async (...args) => {
+            const shown = await request.show(...args);
+            // Static only appends: the reloaded rows replay over the old ones.
+            if (shown) redrawSession();
+            return shown;
+          },
+        };
+      }),
     [
+      addEmphemeralSystemMessage,
       droidScreenSwitches,
-      droidsView,
-      restoreConversationDraft,
-      showDroidSession,
+      droidSwitchRequest,
+      redrawSession,
     ]
   );
 
-  /** Opens a droid from the Droids view, which closes once it is on screen. */
+  /**
+   * Opens a droid, closing the Droids view once it is on screen. `onFailed`
+   * hears why it didn't open, in place of the view.
+   */
   const openDroid = useCallback(
     async (
       sessionId: string,
       prepare?: DroidSwitchPreparation,
-      onFailed?: (error: unknown) => void
+      onFailed?: (error: unknown) => void,
+      stillWanted?: () => boolean
     ): Promise<boolean> => {
       const opened = await switchToSession(
         sessionId,
-        (error) => {
-          droidsView.setFeedback(
-            getI18n().t('common:droidsView.openFailed', {
-              error: error instanceof Error ? error.message : String(error),
-            })
-          );
-          onFailed?.(error);
-        },
-        prepare
+        onFailed ??
+          ((error) =>
+            droidsView.setFeedback(
+              getI18n().t('common:droidsView.openFailed', {
+                error: error instanceof Error ? error.message : String(error),
+              })
+            )),
+        prepare,
+        stillWanted
       );
       // A newer pick closes the view once it opens, so the composer mounts
       // with the draft of the droid that ends up on screen. After Esc stopped
@@ -5062,6 +5324,21 @@ function AppContent({
     [droidScreenSwitches, droidsView, handleCloseDroidsView, switchToSession]
   );
 
+  // Opening a droid to answer the question its row names, the AskUser call
+  // `toolCallId`: that question's form takes keys at once when it shows
+  // there, as one opened with /answer does. A non-blocking (async) AskUser
+  // set the person put aside with Esc stays put aside until /answer.
+  const { bringUpIn } = queuedAskUser;
+  const openDroidToAnswer = useCallback(
+    (toolCallId: string): typeof openDroid =>
+      async (...args) => {
+        const opened = await openDroid(...args);
+        if (opened) bringUpIn(args[0], toolCallId);
+        return opened;
+      },
+    [bringUpIn, openDroid]
+  );
+
   /**
    * Closes the Droids view other than by opening a droid. Picks still
    * switching are dropped and a switch already taking the screen finishes
@@ -5072,84 +5349,37 @@ function AppContent({
     handleCloseDroidsView();
   }, [droidScreenSwitches, handleCloseDroidsView]);
 
-  /**
-   * Opens a session on a remote droid's machine, such as a mission or an
-   * automation run listed there, as a droid on that machine.
-   */
-  const openRemoteMachineSession = useCallback(
-    async (
-      machineId: string,
-      session: RemoteMissionSession
-    ): Promise<boolean> => {
-      const adapter = getTuiDaemonAdapter();
-      if (!adapter.ownsDroid(session.sessionId)) {
-        // No list placed this session, so it lists as started now.
-        const openedAt = Date.now();
-        adapter.joinDroid({
-          sessionId: session.sessionId,
-          parentSessionId: null,
-          cwd: session.cwd ?? '',
-          machineId,
-          title: session.title ?? '',
-          lastActivityAt: openedAt,
-          joinOrdinal: openedAt,
-        });
-      }
-      if (await openDroid(session.sessionId)) return true;
-      // A pick that came meanwhile may still open it.
-      if (!droidScreenSwitches.isShownOrPending(session.sessionId)) {
-        adapter.forgetJoinedDroid(session.sessionId);
-      }
-      return false;
-    },
-    [droidScreenSwitches, openDroid]
+  const sayToUser = useCallback(
+    (line: string) => addEmphemeralSystemMessage(line, USER_NOTICE),
+    [addEmphemeralSystemMessage]
   );
 
   const handleRemoteMissionOpen = useCallback(
     (remote: RemoteMissionsMachine, mission: RemoteMissionSession) => {
       setMissionsMenuData(null);
-      void openRemoteMachineSession(remote.machineId, mission).then(
-        (opened) => {
-          if (opened) return;
-          addEmphemeralSystemMessage(
-            getI18n().t('common:missions.remoteOpenFailed', {
-              machine: remote.machine,
-            }),
-            {
-              messageType: MessageType.SystemNotification,
-              visibility: MessageVisibility.UserOnly,
-            }
-          );
-        }
+      void droidsView.openDroid(
+        toListedNowDroid(remote.machineId, mission),
+        openDroid,
+        { say: sayToUser }
       );
     },
-    [openRemoteMachineSession, addEmphemeralSystemMessage]
+    [droidsView, openDroid, sayToUser]
   );
 
   // ── Mission roster ──
-  /**
-   * Closes the pane. The chat replays its transcript when `switched` put
-   * another session on screen: Static only appends, so without a replay the
-   * new session's rows land under the old ones while a turn streams.
-   */
-  const closeMissionRoster = useCallback(
-    (switched = false) => {
-      if (
-        paneControllerRef.current.getActivePane()?.kind ===
-        PaneKind.MissionRoster
-      ) {
-        paneControllerRef.current.closePane(PaneCloseReason.Programmatic);
-      }
-      if (switched) redrawSession();
-    },
-    [redrawSession]
-  );
+  const closeMissionRoster = useCallback(() => {
+    if (
+      paneControllerRef.current.getActivePane()?.kind === PaneKind.MissionRoster
+    ) {
+      paneControllerRef.current.closePane(PaneCloseReason.Programmatic);
+    }
+  }, []);
 
   const missionRoster = useMissionV2Navigation({
     model: rosterModel,
     currentSessionId: effectiveSessionId,
     switchToSession,
-    isNewestPickPending: () => droidScreenSwitches.isNewestPickPending(),
+    screenSwitches: droidScreenSwitches,
     registerSession: (sessionId, machineId) =>
       getTuiDaemonAdapter().registerMissionSession(sessionId, machineId),
     connectMachine: droidsView.connectMachine,
@@ -5158,6 +5388,31 @@ function AppContent({
     onOpened: closeMissionRoster,
   });
   const hasMissionRoster = missionRoster.model !== null;
+  const prepareMissionRoster = missionRoster.prepare;
+  const openWorkstreamControl = useCallback(() => {
+    prepareMissionRoster();
+    // A row under the composer would otherwise keep Esc, and Mission
+    // Control's screen doesn't draw that row.
+    setComposerFocus(ComposerFocusTarget.Composer);
+    openMissionControl(MissionControlSurface.WorkstreamControl);
+  }, [prepareMissionRoster, openMissionControl]);
+  // A workstream session picked in fullscreen opens in Workstream Control on
+  // its tab, as the Workstream Control key opens it. It waits for the roster
+  // to list the session, which would otherwise open the orchestrator's tab.
+  const landingRosterReady = useMemo(
+    () =>
+      hasMissionV2Identity &&
+      isListedInRoster(missionRosterModel, effectiveSessionId),
+    [hasMissionV2Identity, missionRosterModel, effectiveSessionId]
+  );
+  const landInWorkstreamControl = useWorkstreamLanding({
+    fullscreen: isFullscreen,
+    sessionId: effectiveSessionId,
+    rosterReady: landingRosterReady,
+    open: () => {
+      if (!showMissionControlRef.current) openWorkstreamControl();
+    },
+  });
 
   // However the roster closes, Esc or a surface taking the pane's place, an
   // open still connecting must not switch the screen afterwards.
@@ -5168,12 +5423,21 @@ function AppContent({
     if (!missionRosterShown) cancelMissionRosterOpen();
   }, [missionRosterShown, cancelMissionRosterOpen]);
 
-  // The roster belongs to the session on screen: it goes when the session
-  // leaves the mission, missions_v2 turns off, or the session on screen has
-  // no subagents.
+  // The roster belongs to the session on screen. When the session leaves
+  // the mission, or missions_v2 turns off, the mission's roster gives way to
+  // the roster of the session's Task subagents, which goes once the session
+  // has none.
+  // Workstream Control, which shows the same roster, closes with it.
   useEffect(() => {
-    if (!hasMissionRoster) closeMissionRoster();
-  }, [hasMissionRoster, closeMissionRoster]);
+    if (hasMissionRoster) return;
+    closeMissionRoster();
+    if (showWorkstreamControl) closeMissionControl();
+  }, [
+    hasMissionRoster,
+    closeMissionRoster,
+    showWorkstreamControl,
+    closeMissionControl,
+  ]);
 
   // The pane can show over the chat; it opens from the composer only, and
   // only while the line under the composer lists someone to open.
@@ -5182,7 +5446,7 @@ function AppContent({
     showsMissionRosterLine(missionRoster.model) &&
     showChatScreen &&
     !isBlockingSurfaceActive &&
-    !bashMode.isActive;
+    !isBashMode;
   const canOpenMissionRoster = canShowMissionRosterPane && !composerFocusAway;
 
   /** Alt+S in the pane: the Droids view takes its place. */
@@ -5190,6 +5454,29 @@ function AppContent({
     paneControllerRef.current.closePane(PaneCloseReason.Programmatic);
     openDroidsView({ expandMission: true });
   }, [openDroidsView]);
+
+  // A tab's side chat is about a workstream session, so it goes with the
+  // screen; the main chat's stays.
+  useEffect(() => {
+    if (!showWorkstreamControl) setWorkstreamBtw(null);
+  }, [showWorkstreamControl, setWorkstreamBtw]);
+
+  /** Closes Workstream Control; `onExited` runs once the chat is back. */
+  const closeWorkstreamControl = useCallback(
+    (onExited?: () => void) => {
+      // A pane it hosts acts on its orchestrator, so it closes with it.
+      if (paneControllerRef.current.activePane) {
+        paneControllerRef.current.closePane();
+      }
+      closeMissionControl(onExited);
+    },
+    [closeMissionControl]
+  );
+
+  /** ← on an empty composer in Workstream Control, which closes for the view. */
+  const handleOpenDroidsViewFromWorkstreamControl = useCallback(() => {
+    closeWorkstreamControl(() => openDroidsView({ expandMission: true }));
+  }, [closeWorkstreamControl, openDroidsView]);
 
   /** ↓ from the composer; `keepSelection` comes back up from below the pane. */
   const handleOpenMissionRosterPane = useCallback(
@@ -5214,10 +5501,7 @@ function AppContent({
     droidsViewEnabled,
     canOpenDroidsView,
   });
-  const composerNavigationHandlers: Record<
-    ComposerNavigationAction,
-    (() => void) | undefined
-  > = {
+  const composerNavigationHandlers: ComposerNavigationHandlers = {
     [ComposerNavigationAction.None]: undefined,
     [ComposerNavigationAction.OpenDroidsView]: handleOpenDroidsView,
     [ComposerNavigationAction.OpenMissionRosterPane]: () =>
@@ -5257,11 +5541,12 @@ function AppContent({
           // 2. Save spec file
           const filePath = await saveSpecFile(payload.plan, payload.title);
 
-          // 3. Create new session via SessionController
-          const { newSessionId, handoff } = await createSpecHandoffSession({
-            ...payload,
-            filePath,
-          });
+          // 3. Create new session via SessionController. No tool restrictions:
+          // this process's session copy does not hold the worker's current ones.
+          const { newSessionId, handoff } = await createSpecHandoffSession(
+            { ...payload, filePath },
+            {}
+          );
 
           // 4. Resume session (handles all session switching, SSM population, cwd changes)
           await resumeSession({
@@ -5274,7 +5559,6 @@ function AppContent({
           await initializeDaemonSession(newSessionId);
 
           // 6. Show opening line and run agent
-          redrawSession();
           addEmphemeralSystemMessage(handoff.openingLine, {
             messageType: MessageType.SystemNotification,
             visibility: MessageVisibility.UserOnly,
@@ -5304,7 +5588,6 @@ function AppContent({
       initializeDaemonSession,
       addEmphemeralSystemMessage,
       runAgent,
-      redrawSession,
     ]
   );
 
@@ -5314,18 +5597,30 @@ function AppContent({
 
     editorService.registerCallbacks({
       onSuspend: async () => {
+        editorHoldsTerminal.current = true;
         // IMPORTANT: Turn off raw mode and pause stdin synchronously BEFORE state updates
         // This prevents vim from swallowing input characters
         setRawMode(false);
         if (!stdin.isPaused()) {
           stdin.pause();
         }
+        // The editor leaves the alternate screen on exit, so whichever
+        // surface holds it hands it over as Ctrl+Z does and takes it back on
+        // resume.
+        process.stdout.write(takeScreenExit());
         setIsTUISuspended(true);
         await keypressProvider?.setEnabledAndWait?.(false);
       },
       onResume: async () => {
+        editorHoldsTerminal.current = false;
+        // Until input takes raw mode back the TTY is cooked, and only Kitty's
+        // encoding keeps a Ctrl+C from being a SIGINT that skips the
+        // two-press guard.
+        restoreSuspendedKeyboard();
         await keypressProvider?.setEnabledAndWait?.(true);
-        restoreInteractiveTerminalState({ setRawMode });
+        // Modes only: re-enabling the provider already acquired Ink's raw-mode hold.
+        restoreSuspendedTerminalState({});
+        restoreAlternateScreen();
         stdin.resume();
         setIsTUISuspended(false);
 
@@ -5335,7 +5630,14 @@ function AppContent({
         }, 50);
       },
     });
-  }, [keypressProvider, stdin, redrawSession, setRawMode]);
+  }, [
+    keypressProvider,
+    stdin,
+    redrawSession,
+    setRawMode,
+    takeScreenExit,
+    restoreAlternateScreen,
+  ]);
 
   // Handle a local resume prop for CLI --resume flag
   const hasResumedSession = useRef(false);
@@ -5347,16 +5649,14 @@ function AppContent({
     if (resumeSessionId && !hasResumedSession.current) {
       hasResumedSession.current = true;
       void (async () => {
-        // Pass true to indicate this is initial resume - session already loaded by index.ts
         try {
-          await resumeSession({
-            sessionId: resumeSessionId,
-            isInitialResume: true,
-          });
+          await resumeSession({ sessionId: resumeSessionId });
         } catch (error) {
           logException(error, 'Failed to resume session at startup');
           addEmphemeralSystemMessage(
-            getI18n().t('commands:slashMessages.errorLoadingSession'),
+            getI18n().t('common:appMessages.errorLoadingSession', {
+              error: getCwdErrorMessage(error),
+            }),
             {
               messageType: MessageType.Text,
               visibility: MessageVisibility.UserOnly,
@@ -5369,80 +5669,27 @@ function AppContent({
 
         // If we changed directories before rendering (via index.ts), show the
         // receipt only after historical messages have been restored.
-        if (originalCwd && originalCwd !== getAgentWorkingDirectory()) {
-          addEmphemeralSystemMessage(
-            getI18n().t('common:appMessages.restoredWorkingDir', {
-              dir: getAgentWorkingDirectory(),
-            }),
-            {
-              messageType: MessageType.SystemNotification,
-              visibility: MessageVisibility.UserOnly,
-            }
-          );
-        }
+        if (originalCwd) announceRestoredWorkingDir(originalCwd);
       })();
     }
-  }, [resumeSessionId, resumeSession, originalCwd, addEmphemeralSystemMessage]);
+  }, [
+    resumeSessionId,
+    resumeSession,
+    originalCwd,
+    addEmphemeralSystemMessage,
+    announceRestoredWorkingDir,
+  ]);
 
   // Handle bare `droid resume` / `droid --resume`: open the session picker
   // (the same surface as /sessions) so the user chooses what to resume.
   useMountEffect(() => {
-    if (!showSessionPickerOnStartup) {
-      return;
-    }
-    void (async () => {
-      try {
-        const sessions = await getSessionService().getSessionsForSelector(
-          getAgentWorkingDirectory()
-        );
-        if (sessions.length === 0) {
-          // Resolve first so the notice is appended directly instead of
-          // being buffered and immediately flushed.
-          resolveStartupSession();
-          // With a list to show, the picker carries this line itself.
-          if (isSessionIndexDiskFull()) {
-            addEmphemeralSystemMessage(
-              getI18n().t(
-                'commands:slashMessages.errorLoadingSessionsDiskFull'
-              ),
-              {
-                messageType: MessageType.SystemNotification,
-                visibility: MessageVisibility.UserOnly,
-              }
-            );
-          }
-          addEmphemeralSystemMessage(
-            getI18n().t('commands:slashMessages.noSessionsFound'),
-            {
-              messageType: MessageType.SystemNotification,
-              visibility: MessageVisibility.UserOnly,
-            }
-          );
-          return;
-        }
-        setSessionSelectorData(sessions);
-      } catch (error) {
-        logException(error, 'Failed to open session picker on startup');
-        resolveStartupSession();
-        addEmphemeralSystemMessage(
-          getI18n().t(
-            isSessionIndexDiskFull()
-              ? 'commands:slashMessages.errorLoadingSessionsDiskFull'
-              : 'commands:slashMessages.errorLoadingSessions'
-          ),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
-      }
-    })();
+    if (showSessionPickerOnStartup) void openSessionPicker();
   });
 
   // Resolve the startup picker on its open -> closed transition, which
-  // covers every close path (select via Enter, Esc dismissal, etc.). The
-  // branches that never open it (no sessions, load failure) resolve
-  // directly from the mount effect above.
+  // covers every close path (select via Enter, Esc dismissal, etc.). A
+  // picker that never opens, as when the index can't be read, resolves as
+  // it fails.
   const startupPickerOpenedRef = useRef(false);
   useEffect(() => {
     if (!showSessionPickerOnStartup) {
@@ -5562,10 +5809,8 @@ function AppContent({
         }
 
         if (adapter.getRemoteDroidMachineId(currentSessionId!)) {
-          // The rewound fork lives on the droid's machine. Static only
-          // appends, so the rows rewound away stay printed without a replay.
+          // The rewound fork lives on the droid's machine.
           await showDroidSession(result.newSessionId);
-          redrawSession();
         } else {
           await resumeSession({
             sessionId: result.newSessionId,
@@ -5613,7 +5858,6 @@ function AppContent({
       confirmScheduledTaskLeave,
       resumeSession,
       showDroidSession,
-      redrawSession,
       setChatInputValue,
       addEmphemeralSystemMessage,
     ]
@@ -5627,10 +5871,10 @@ function AppContent({
         const currentSessionId = sessionService.getCurrentSessionId();
         if (currentSessionId) {
           const adapter = getTuiDaemonAdapter();
-          const snapshotInfo = await adapter.getRewindInfo(
-            currentSessionId,
-            option.messageId
-          );
+          const [snapshotInfo, cwd] = await Promise.all([
+            adapter.getRewindInfo(currentSessionId, option.messageId),
+            resolveRewindRoot(getAgentWorkingDirectory()),
+          ]);
 
           logInfo('[Rewind] Snapshot info for boundary', {
             sessionId: currentSessionId,
@@ -5650,6 +5894,7 @@ function AppContent({
           ) {
             setFileRestoreData({
               snapshotInfo,
+              cwd,
               pendingRewind: option,
               showFileSelection: false,
             });
@@ -5668,8 +5913,13 @@ function AppContent({
     [executeRewind]
   );
 
-  const handleSessionTreeSelect = useCallback(
-    async (selection: SessionTreeSelection) => {
+  /**
+   * `fromWorkstream`: picked in Workstream Control, so a cut in the main
+   * chat's session branches rather than rewinding a session the workstream's
+   * tasks and agents follow.
+   */
+  const applySessionTreeSelection = useCallback(
+    async (selection: SessionTreeSelection, fromWorkstream: boolean) => {
       if (selection.type === 'resume') {
         try {
           await resumeSession({
@@ -5681,7 +5931,9 @@ function AppContent({
         } catch (error) {
           logException(error, 'Failed to resume session from session tree');
           addEmphemeralSystemMessage(
-            getI18n().t('commands:slashMessages.errorLoadingSession'),
+            getI18n().t('common:appMessages.errorLoadingSession', {
+              error: getCwdErrorMessage(error),
+            }),
             {
               messageType: MessageType.Text,
               visibility: MessageVisibility.UserOnly,
@@ -5699,6 +5951,7 @@ function AppContent({
       // available. Cross-session cuts use the local fork service because the
       // daemon rewind RPC only operates on its own active session.
       if (
+        !fromWorkstream &&
         forkPoint.sessionId === currentSessionId &&
         forkPoint.beforeMessageId
       ) {
@@ -5767,6 +6020,19 @@ function AppContent({
       addEmphemeralSystemMessage,
     ]
   );
+  // A pick from Workstream Control opens in the main chat, so it closes first.
+  const handleSessionTreeSelect = useCallback(
+    async (selection: SessionTreeSelection) => {
+      if (showWorkstreamControl) {
+        closeWorkstreamControl(() => {
+          void applySessionTreeSelection(selection, true);
+        });
+        return;
+      }
+      await applySessionTreeSelection(selection, false);
+    },
+    [showWorkstreamControl, closeWorkstreamControl, applySessionTreeSelection]
+  );
 
   // Global Escape handling: closes open submenus and overlays.
   useEffect(() => {
@@ -5782,7 +6048,13 @@ function AppContent({
           return true;
         }
 
-        if (pendingConfirmation && pendingApprovalDetailsKey) {
+        // The details never open over Workstream Control, whose card answers
+        // the confirmation, so the key must not clear the terminal for them.
+        if (
+          pendingConfirmation &&
+          pendingApprovalDetailsKey &&
+          !workstreamControlShown
+        ) {
           clearInkTerminalForSurfaceHandoff();
           openApprovalDetails(pendingApprovalDetailsKey);
           return true;
@@ -5825,8 +6097,16 @@ function AppContent({
       }
       if (showDetailedTranscript) {
         redrawSession();
+        if (transcriptViewLevelRef.current) {
+          recordTranscriptViewAction(
+            TranscriptViewAction.Close,
+            TranscriptViewTrigger.Esc,
+            transcriptViewLevelRef.current,
+            getSettingsService().getToolOutputDisplay()
+          );
+        }
         setShowDetailedTranscript(false);
-        setDetailedTranscriptMessages([]);
+        setDetailedTranscript(NO_DETAILED_TRANSCRIPT);
         return true;
       }
       if (showMissionOnboarding) {
@@ -5882,11 +6162,10 @@ function AppContent({
         }
         return true;
       }
-      if (showBgProcessManager) {
-        setShowBgProcessManager(false);
-        return true;
-      }
       if (showMissionControl) {
+        if (showWorkstreamControl) {
+          return workstreamControlRef.current?.handleEsc() ?? true;
+        }
         missionControlRef.current?.handleEsc();
         return true;
       }
@@ -5916,22 +6195,7 @@ function AppContent({
         setFileRestoreData(null);
         return true;
       }
-      if (pendingConfirmation) {
-        const hasInternalEscHandling = pendingConfirmation.tools.some(
-          (t) =>
-            t.confirmationType === ToolConfirmationType.ProposeMission ||
-            t.confirmationType === ToolConfirmationType.ExitSpecMode
-        );
-        if (hasInternalEscHandling) {
-          return false;
-        }
-        void pendingConfirmation.onConfirm?.(
-          ToolConfirmationOutcome.Cancel,
-          []
-        );
-        return true;
-      }
-      if (pendingAskUser || tokenLimitChoice) {
+      if (pendingConfirmation || pendingAskUser || tokenLimitChoice) {
         return false;
       }
       if (transcriptHistory) {
@@ -5978,8 +6242,8 @@ function AppContent({
     reviewManager.preset,
     reviewManager.close,
     reviewManager.setStep,
-    showBgProcessManager,
     showMissionControl,
+    showWorkstreamControl,
     showMissionOnboarding,
     pendingMissionEntry,
     showInlineModelPicker,
@@ -5990,6 +6254,7 @@ function AppContent({
     isMissionResumeInProgress,
     fileRestoreData,
     pendingConfirmation,
+    workstreamControlShown,
     pendingAskUser,
     isChatInputFocused,
     pendingMissionControlExit,
@@ -6054,9 +6319,31 @@ function AppContent({
     if (!keypressProvider) return;
 
     const handler = (event: KeyEvent) => {
+      const viewLevel = showDetailedTranscript
+        ? transcriptViewLevelRef.current
+        : undefined;
+      // The view is frozen; Tab redraws the same rows at the other level.
+      if (viewLevel && matchKeyboardChord(event, 'tab')) {
+        const level = getOtherTranscriptViewLevel(viewLevel);
+        clearInkTerminalForSurfaceHandoff();
+        setDetailedTranscript((current) => ({ ...current, level }));
+        setTranscriptStaticKey((prev) => prev + 1);
+        recordTranscriptViewAction(
+          TranscriptViewAction.SwitchLevel,
+          TranscriptViewTrigger.Tab,
+          level,
+          getSettingsService().getToolOutputDisplay()
+        );
+        return;
+      }
       const isTranscriptKey = matchKeyboardChord(event, 'ctrl-o');
       const isPlanKey = matchKeyboardChord(event, 'plan-screen');
       if (!isTranscriptKey && !isPlanKey) {
+        return;
+      }
+      // The fullscreen chat opens and folds its tool calls on Ctrl+O; its
+      // AskUser form opens the reader itself, which Ctrl+O closes here.
+      if (isTranscriptKey && isFullscreen && !showDetailedTranscript) {
         return;
       }
 
@@ -6064,7 +6351,7 @@ function AppContent({
       if (isPlanKey && showRenderablePlanDetails) {
         redrawSession();
         closePlanDetails();
-        return;
+        return true;
       }
       if (isTranscriptKey && showRenderablePlanDetails) {
         return;
@@ -6093,31 +6380,84 @@ function AppContent({
         return;
       }
 
+      // Claim the plan chord only when it opens the plan, so macOS Option+P
+      // still types π into the composer when there is no plan to show.
       if (isPlanKey) {
         if (!sessionTodos) {
           return;
         }
         clearInkTerminalForSurfaceHandoff();
         openPlanDetails();
-        return;
+        return true;
       }
 
-      if (sessionMessages.length === 0) {
+      const togglingToDetailed = !showDetailedTranscript;
+      // A form can show over a session with no messages; its entry is the view.
+      if (
+        togglingToDetailed &&
+        sessionMessages.length === 0 &&
+        !askedQuestion
+      ) {
         return;
       }
-      const togglingToDetailed = !showDetailedTranscript;
+      const chatMode = getSettingsService().getToolOutputDisplay();
       if (togglingToDetailed) {
         clearInkTerminalForSurfaceHandoff();
-        setDetailedTranscriptMessages(
-          (transcriptHistory?.window
-            ? getTranscriptHistoryUiMessages(transcriptHistory.window)
+        const historyWindow =
+          transcriptHistory?.window &&
+          readsTranscriptViewFromHistory(transcriptHistory.window)
+            ? transcriptHistory.window
+            : undefined;
+        const sessionManager = effectiveSessionId
+          ? getTuiDaemonAdapter()
+              .getSessionStateManager()
+              .getSessionManager(effectiveSessionId)
+          : undefined;
+        // Live chat holds only the newest messages after a resume (the
+        // daemon's trailing window, or a load from the previous compaction's
+        // anchor), and compaction pruning drops the rows before that anchor
+        // and hides it.
+        const hasEarlierHistory = historyWindow
+          ? hasOlderTranscriptHistoryPages(historyWindow)
+          : getSessionService().isHistoryTruncatedAtCompaction() ||
+            (sessionManager?.getHasOlderMessages() ?? false) ||
+            (sessionManager?.hasHiddenHistory() ?? false);
+        // The form's question is the entry after these rows, so its call's
+        // own row stays out.
+        const snapshot = snapshotTranscriptView(
+          (historyWindow
+            ? getTranscriptHistoryUiMessages(historyWindow)
             : uiMessagesRef.current
-          ).slice(-50)
+          ).filter((item) => !isToolExecution(item) || item.id !== askedCallId),
+          contentWidthRef.current,
+          chatMode,
+          hasEarlierHistory
         );
+        setDetailedTranscript({
+          ...snapshot,
+          imageScope: remoteImageScope,
+          askedQuestion,
+        });
         resetTranscriptHistory();
+        if (snapshot.level) {
+          recordTranscriptViewAction(
+            TranscriptViewAction.Open,
+            TranscriptViewTrigger.CtrlO,
+            snapshot.level,
+            chatMode
+          );
+        }
       } else {
         redrawSession();
-        setDetailedTranscriptMessages([]);
+        if (transcriptViewLevelRef.current) {
+          recordTranscriptViewAction(
+            TranscriptViewAction.Close,
+            TranscriptViewTrigger.CtrlO,
+            transcriptViewLevelRef.current,
+            chatMode
+          );
+        }
+        setDetailedTranscript(NO_DETAILED_TRANSCRIPT);
       }
       setShowDetailedTranscript(togglingToDetailed);
     };
@@ -6145,9 +6485,14 @@ function AppContent({
     setShowDetailedTranscript,
     sessionMessages.length,
     redrawSession,
+    isFullscreen,
     clearInkTerminalForSurfaceHandoff,
     resetTranscriptHistory,
     transcriptHistory,
+    remoteImageScope,
+    effectiveSessionId,
+    askedQuestion,
+    askedCallId,
   ]);
 
   // Global Ctrl+R (queue review) while a command pane occupies the input slot.
@@ -6199,7 +6544,14 @@ function AppContent({
 
     const handler = (event: KeyEvent) => {
       const keyStep = getTranscriptHistoryKeyStep(event);
-      if (!keyStep) {
+      if (!keyStep) return;
+      // Outside the history, the fullscreen chat scrolls its own transcript
+      // by user message.
+      if (
+        isFullscreen &&
+        !transcriptHistory &&
+        keyStep.unit !== TranscriptHistoryStepUnit.Page
+      ) {
         return;
       }
 
@@ -6226,18 +6578,21 @@ function AppContent({
     transcriptHistory,
     isBlockingSurfaceActive,
     pageTranscriptHistory,
+    isFullscreen,
   ]);
 
   // Exit transcript history automatically when the Ctrl+O detailed view,
-  // the Alt/Option+P plan screen, or Mission Control open so the chat view is not
-  // left in an inconsistent state when the user returns.
+  // the Alt/Option+P plan screen, or Mission Control open, or the display
+  // switches, so the chat view is not left in an inconsistent state when the
+  // user returns.
   useEffect(() => {
     if (!transcriptHistory) return;
     if (
       showDetailedTranscript ||
       showApprovalDetails ||
       showRenderablePlanDetails ||
-      showMissionControl
+      showMissionControl ||
+      transcriptHistoryFullscreenRef.current !== isFullscreen
     ) {
       resetTranscriptHistory();
     }
@@ -6247,6 +6602,7 @@ function AppContent({
     showApprovalDetails,
     showRenderablePlanDetails,
     showMissionControl,
+    isFullscreen,
     resetTranscriptHistory,
   ]);
 
@@ -6289,12 +6645,19 @@ function AppContent({
     updateSettings,
   ]);
 
-  // Global Ctrl+T handler - toggle Mission Control in orchestrator sessions
+  // Global Ctrl+T handler - toggle Mission Control in orchestrator sessions,
+  // and Workstream Control (Ctrl+Q on Windows) in Missions 2.0 sessions
   useEffect(() => {
     if (!keypressProvider) return;
 
     const handler = (event: KeyEvent) => {
-      if (!matchKeyboardChord(event, 'ctrl-t')) {
+      const workstreamKey = hasMissionV2Identity
+        ? resolveWorkstreamControlKey(event, isWindowsLike())
+        : WorkstreamControlKeyAction.None;
+      if (
+        workstreamKey === WorkstreamControlKeyAction.None &&
+        !matchKeyboardChord(event, 'ctrl-t')
+      ) {
         return;
       }
 
@@ -6304,13 +6667,21 @@ function AppContent({
 
       // If Mission Control is already open, close it directly (from any subview)
       if (showMissionControl) {
+        // Workstream Control has no mode to toggle and closes on its own chord.
+        if (workstreamKey === WorkstreamControlKeyAction.ModeToggle) return;
         closeMissionControl();
         return;
       }
 
+      // Workstream Control's card answers the session's own prompt in place
+      // of the main chat's.
+      const opensWorkstreamControl =
+        hasMissionV2Identity &&
+        workstreamKey !== WorkstreamControlKeyAction.ModeToggle;
       // Block the Mission Control shortcut when other overlays are active (not
-      // Mission Control). As a surface-opening chord, Ctrl+T yields to command
-      // panes (PaneHost closes them) and blocks only on reserved panes (§3.1).
+      // Mission Control). As surface-opening chords, Ctrl+T and Ctrl+Q yield to
+      // command panes (PaneHost closes them) and block only on reserved panes
+      // (§3.1).
       const hasBlockingOverlay =
         showDetailedTranscript ||
         queuedReviewModeActive ||
@@ -6318,14 +6689,24 @@ function AppContent({
         showRenderablePlanDetails ||
         activePaneIsReserved ||
         showListScreen ||
-        showBgProcessManager ||
         showSpecModeConfigurator ||
         showCompactConfirm ||
         !!fileRestoreData ||
-        !!pendingConfirmation ||
-        !!pendingAskUser;
+        (!opensWorkstreamControl &&
+          (!!pendingConfirmation || !!pendingAskUser));
 
       if (hasBlockingOverlay) {
+        return;
+      }
+
+      // Any Missions 2.0 session, the lead or an agent it started, opens
+      // Workstream Control on the same alternate screen Mission Control uses.
+      if (hasMissionV2Identity) {
+        if (workstreamKey === WorkstreamControlKeyAction.ModeToggle) {
+          if (isChatInputFocused && !isMissionMode) handleModeToggle();
+          return;
+        }
+        openWorkstreamControl();
         return;
       }
 
@@ -6374,7 +6755,6 @@ function AppContent({
     showApprovalDetails,
     showRenderablePlanDetails,
     activePaneIsReserved,
-    showBgProcessManager,
     showSpecModeConfigurator,
     showCompactConfirm,
     fileRestoreData,
@@ -6388,9 +6768,11 @@ function AppContent({
     addEmphemeralSystemMessage,
     openMissionControl,
     closeMissionControl,
+    hasMissionV2Identity,
+    openWorkstreamControl,
   ]);
 
-  // Ctrl+Y handling to open /btw scroll view
+  // Ctrl+Y opens or closes the /btw side chat
   useEffect(() => {
     if (!keypressProvider) return;
 
@@ -6409,7 +6791,6 @@ function AppContent({
         showRenderablePlanDetails ||
         paneController.activePane !== null ||
         showListScreen ||
-        showBgProcessManager ||
         showInlineModelPicker ||
         showSpecModeConfigurator ||
         showCompactConfirm ||
@@ -6420,6 +6801,16 @@ function AppContent({
 
       if (hasBlockingOverlay) return;
 
+      // A Workstream Control tab's side chat is about the tab on screen now,
+      // not the one it was last opened from, which may have closed since.
+      const shownSessionId = showWorkstreamControl
+        ? workstreamControlRef.current?.getShownSessionId()
+        : undefined;
+      setWorkstreamBtw(
+        shownSessionId === undefined || shownSessionId === effectiveSessionId
+          ? null
+          : getBtwManager(shownSessionId)
+      );
       paneController.openPane({ kind: PaneKind.Btw });
     };
 
@@ -6435,7 +6826,6 @@ function AppContent({
     queuedReviewModeActive,
     showApprovalDetails,
     showRenderablePlanDetails,
-    showBgProcessManager,
     showInlineModelPicker,
     showSpecModeConfigurator,
     showCompactConfirm,
@@ -6443,6 +6833,9 @@ function AppContent({
     pendingConfirmation,
     pendingAskUser,
     tokenLimitChoice,
+    showWorkstreamControl,
+    effectiveSessionId,
+    setWorkstreamBtw,
   ]);
 
   // Ctrl+J handling to dismiss changelog
@@ -6470,22 +6863,27 @@ function AppContent({
   }, [keypressProvider, redrawSession]);
 
   const handleSessionSelect = useCallback(
-    async (sessionId: string) => {
+    async (sessionId: string): Promise<boolean> => {
       try {
         const didResume = await resumeSession({ sessionId });
         if (!didResume) {
-          return;
+          return false;
         }
       } catch (error) {
         logException(error, 'Failed to load session from session selector');
         addEmphemeralSystemMessage(
-          getI18n().t('commands:slashMessages.errorLoadingSession'),
+          getI18n().t('common:appMessages.errorLoadingSession', {
+            error: getCwdErrorMessage(error),
+          }),
           {
             messageType: MessageType.Text,
           }
         );
+        setSessionSelectorData(null);
+        return false;
       }
       setSessionSelectorData(null);
+      return true;
     },
     [resumeSession, addEmphemeralSystemMessage]
   );
@@ -6495,9 +6893,11 @@ function AppContent({
       // A remote machine's run opens there as a droid; the one on screen
       // keeps running.
       if (automationsMachine) {
-        const opened = await openRemoteMachineSession(automationsMachine.id, {
-          sessionId,
-        });
+        const opened = await droidsView.openDroid(
+          toListedNowDroid(automationsMachine.id, { sessionId }),
+          openDroid,
+          { say: sayToUser }
+        );
         if (opened) paneControllerRef.current.closePane();
         return opened;
       }
@@ -6513,13 +6913,12 @@ function AppContent({
       paneControllerRef.current.closePane();
       return true;
     },
-    [automationsMachine, openRemoteMachineSession, resumeSession]
+    [automationsMachine, droidsView, openDroid, resumeSession, sayToUser]
   );
 
   // Whether the ACTIVE session is archived: drives the muted "Archived" label
   // in the footer status row. Hydrated from the session settings on session
-  // switch; mutated by /archive, by the /sessions picker acting on the current
-  // session, and by the auto-restore on continue in handleSubmit.
+  // switch, then set from the daemon's archive notifications below.
   const [isCurrentSessionArchived, setIsCurrentSessionArchived] =
     useState(false);
 
@@ -6564,12 +6963,9 @@ function AppContent({
       if (options?.syncPinned) {
         await sessionService.syncPinnedSessions();
       }
-      const sessions = await sessionService.getAllNonEmptySessions({
-        currentCwd: getAgentWorkingDirectory(),
-        fetchOutsideCWD: true,
-        maxOtherSessions: SESSION_SELECTOR_MAX_OTHER_SESSIONS,
-        includeArchived: true,
-      });
+      const sessions = await sessionService.getSessionsForSelector(
+        getAgentWorkingDirectory()
+      );
 
       if (generation !== sessionSelectorRefreshGenerationRef.current) {
         return;
@@ -6607,20 +7003,25 @@ function AppContent({
   );
 
   const handleSessionArchive = useCallback(
-    async (sessionId: string) => {
-      // Optimistic: drop the row from the open picker before touching disk or
+    async (sessionIds: readonly string[]) => {
+      // Optimistic: drop the rows from the open picker before touching disk or
       // network, so the confirm settles instantly. The catch-up refresh below
-      // reconciles; on failure the row is restored from the index. Bumping the
-      // generation first invalidates any in-flight refresh that snapshotted
-      // the pre-archive list, which would otherwise resurrect the row.
+      // reconciles; on failure the rows are restored from the index. Bumping
+      // the generation first invalidates any in-flight refresh that
+      // snapshotted the pre-archive list, which would otherwise resurrect them.
       sessionSelectorRefreshGenerationRef.current += 1;
       setSessionSelectorData((current) =>
         current === null
           ? current
-          : current.filter((session) => session.id !== sessionId)
+          : current.filter((session) => !sessionIds.includes(session.id))
       );
       try {
-        await getTuiDaemonAdapter().archiveSession(sessionId, { force: true });
+        const adapter = getTuiDaemonAdapter();
+        await settleBranch(
+          sessionIds.map((sessionId) =>
+            adapter.archiveSession(sessionId, { force: true })
+          )
+        );
         void refreshSessionSelectorData().catch((error) => {
           logWarn('[App] Failed to refresh session selector after archive', {
             cause: error,
@@ -6641,22 +7042,25 @@ function AppContent({
   );
 
   const handleSessionRestore = useCallback(
-    async (sessionId: string) => {
+    async (sessionIds: readonly string[]) => {
       // Optimistic mirror of handleSessionArchive: clearing archivedAt drops
-      // the row from the Archived tab immediately, and the generation bump
+      // the rows from the Archived tab immediately, and the generation bump
       // invalidates any in-flight refresh holding the pre-restore list.
       sessionSelectorRefreshGenerationRef.current += 1;
       setSessionSelectorData((current) =>
         current === null
           ? current
           : current.map((session) =>
-              session.id === sessionId
+              sessionIds.includes(session.id)
                 ? { ...session, archivedAt: undefined }
                 : session
             )
       );
       try {
-        await getTuiDaemonAdapter().unarchiveSession(sessionId);
+        const adapter = getTuiDaemonAdapter();
+        await settleBranch(
+          sessionIds.map((sessionId) => adapter.unarchiveSession(sessionId))
+        );
         void refreshSessionSelectorData().catch((error) => {
           logWarn('[App] Failed to refresh session selector after restore', {
             cause: error,
@@ -6677,8 +7081,8 @@ function AppContent({
   );
 
   // /archive confirm pane (§4 Confirm variant): archive the session in place.
-  // Archiving is a pure label — the session stays usable, and the next
-  // submitted prompt restores it (see handleSubmit).
+  // Archiving is a pure label — the session stays usable, and its next
+  // message restores it before it is sent (see runAgent in useDaemonAgent).
   const handleArchiveConfirm = useCallback(
     async (sessionId: string) => {
       try {
@@ -6769,13 +7173,14 @@ function AppContent({
       return;
     }
 
-    let cancelled = false;
+    const open = new AbortController();
+    sessionPickerOpenRef.current = open.signal;
 
     const refresh = async (options?: { syncPinned?: boolean }) => {
       try {
         await refreshSessionSelectorData(options);
       } catch (error) {
-        if (!cancelled) {
+        if (!open.signal.aborted) {
           logWarn('[App] Failed to refresh session selector', {
             cause: error,
           });
@@ -6783,7 +7188,19 @@ function AppContent({
       }
     };
 
-    void refresh({ syncPinned: true });
+    const pinned = refresh({ syncPinned: true });
+    listSessionsElsewhere(open.signal, pinned).then(
+      (sessions) => {
+        if (!open.signal.aborted) setSessionsElsewhere(sessions);
+      },
+      (error: unknown) => {
+        if (open.signal.aborted) return;
+        logWarn('[App] Failed to list sessions on other machines', {
+          cause: error,
+        });
+        setSessionsElsewhere('unavailable');
+      }
+    );
 
     // Registered after the mount-time archive listener, which notes the change
     // in the discovery index this refresh reads.
@@ -6795,8 +7212,12 @@ function AppContent({
     );
 
     return () => {
-      cancelled = true;
+      open.abort();
+      sessionPickerOpenRef.current = null;
       unsubscribe();
+      // The next open looks again and has picked nothing yet.
+      setSessionsElsewhere('loading');
+      setSessionPickLine(undefined);
     };
   }, [isSessionSelectorOpen, refreshSessionSelectorData]);
 
@@ -6952,20 +7373,17 @@ function AppContent({
    */
   const openMissionLeadSession = useCallback(
     async (sessionId: string) => {
-      const opened = await switchToSession(sessionId, reportMissionOpenFailure);
+      await switchToSession(sessionId, reportMissionOpenFailure);
       setMissionsMenuData(null);
-      // Closing the Missions pane keeps the committed rows, which still
-      // show the previous conversation.
-      if (opened) redrawSession();
     },
-    [switchToSession, reportMissionOpenFailure, redrawSession]
+    [switchToSession, reportMissionOpenFailure]
   );
 
   /**
    * Puts a Missions 2.0 session on another computer on screen once that
    * computer is reachable, or says why it isn't. `onSettled` hears whether
-   * it opened once the switch settles, before the screen redraws. Once
-   * `stillWanted` returns false the screen stays as it is.
+   * it opened once the switch settles. Once `stillWanted` returns false the
+   * screen stays as it is.
    */
   const openRemoteMission = useCallback(
     async (
@@ -6994,19 +7412,19 @@ function AppContent({
         stillWanted
       );
       onSettled(opened);
-      // Closing the Missions pane keeps the committed rows, which still
-      // show the previous conversation.
-      if (opened) redrawSession();
       // A later pick of the same session, or a failed switch putting it back
       // on screen, still needs the registration.
-      else if (registered && !droidScreenSwitches.isShownOrPending(sessionId)) {
+      if (
+        !opened &&
+        registered &&
+        !droidScreenSwitches.isShownOrPending(sessionId)
+      ) {
         adapter.forgetMissionSessions([sessionId]);
       }
     },
     [
       connectMissionMachine,
       droidScreenSwitches,
-      redrawSession,
       reportMissionOpenFailure,
       switchToSession,
     ]
@@ -7014,38 +7432,19 @@ function AppContent({
 
   // A session resumed at launch on another machine was opened there before
   // this mount, so it goes on screen without a fresh session first. Should
-  // it fail to show, the fresh session opens and says why.
+  // it fail to show, the fresh session opens and says why, and the session
+  // stays loaded and routed to its machine, where other clients may use it.
   const hasShownRemoteResume = useRef(false);
   useEffect(() => {
     if (!resume || resume.kind === 'local' || hasShownRemoteResume.current)
       return;
     if (!showChatScreen || isBlockingSurfaceActive) return;
     hasShownRemoteResume.current = true;
-    const sessionId =
-      resume.kind === 'remote' ? resume.droid.sessionId : resume.sessionId;
-    void switchToSession(sessionId, (error) => {
-      if (resume.kind === 'remoteMission') {
-        reportMissionOpenFailure(error);
-        return;
-      }
-      addEmphemeralSystemMessage(
-        getI18n().t('common:droidsView.openFailed', {
-          error: safeErrorText(error),
-        }),
-        USER_NOTICE
-      );
-    }).then((opened) => {
-      // Nothing was on screen before it, so no redraw. A session that
-      // didn't show is routed to its machine no longer.
-      if (!opened) {
-        const adapter = getTuiDaemonAdapter();
-        if (resume.kind === 'remote') adapter.forgetJoinedDroid(sessionId);
-        else adapter.forgetMissionSessions([sessionId]);
-      }
-      resolveStartupSession();
-    });
+    // Nothing was on screen before it, so no redraw.
+    void switchToSession(resume.row.id, reportMissionOpenFailure).then(() =>
+      resolveStartupSession()
+    );
   }, [
-    addEmphemeralSystemMessage,
     isBlockingSurfaceActive,
     reportMissionOpenFailure,
     resolveStartupSession,
@@ -7053,6 +7452,175 @@ function AppContent({
     showChatScreen,
     switchToSession,
   ]);
+
+  /**
+   * The archive-state change in flight per mission, with the ones waiting on
+   * it: a mission has one archive state, so archiving and restoring it must
+   * not interleave.
+   */
+  const missionArchiveStateOps = useRef(new Map<string, Promise<unknown>>());
+
+  /**
+   * Runs `change` once the mission's earlier archive-state change settled,
+   * whether or not it failed.
+   */
+  const runMissionArchiveStateChange = useCallback(
+    <Result,>(
+      sessionId: string,
+      change: () => Promise<Result>
+    ): Promise<Result> => {
+      const ops = missionArchiveStateOps.current;
+      const next = (ops.get(sessionId) ?? Promise.resolve()).then(
+        change,
+        change
+      );
+      ops.set(sessionId, next);
+      void next
+        .then(
+          () => undefined,
+          () => undefined
+        )
+        .then(() => {
+          if (ops.get(sessionId) === next) ops.delete(sessionId);
+        });
+      return next;
+    },
+    []
+  );
+
+  /**
+   * The mission's row as the picker has it now, or `fallback`: a change ran
+   * after the pick that named the mission, so that row may be stale.
+   */
+  const currentMissionRow = useCallback(
+    (fallback: MissionV2SessionMetadata): MissionV2SessionMetadata =>
+      missionsMenuDataRef.current?.missionsV2.find(
+        ({ sessionId }) => sessionId === fallback.sessionId
+      ) ?? fallback,
+    []
+  );
+
+  /**
+   * Restores an archived mission's lead through its machine's daemon, the
+   * mirror of {@link handleMissionV2Archive}. A lead whose computer was
+   * deleted has no daemon to restore it: its history stays readable in the
+   * app, which the message points at. `isNewest` is false once the pick that
+   * asked for the restore was cancelled or superseded, which stops it before
+   * it changes anything. Resolves to whether the lead is live.
+   */
+  const handleMissionV2Restore = useCallback(
+    async (
+      mission: MissionV2SessionMetadata,
+      isNewest: () => boolean = () => true
+    ): Promise<boolean> => {
+      const requestId = missionsMenuData?.requestId;
+      const showRow = (row: MissionV2SessionMetadata) =>
+        setMissionsMenuData((current) =>
+          withMissionV2Listed(current, requestId, row)
+        );
+      // Read at its turn: an earlier archive or restore moved this row.
+      return await runMissionArchiveStateChange(mission.sessionId, async () => {
+        const row = currentMissionRow(mission);
+        const { sessionId, machineId } = row;
+        try {
+          // Read again: the list cached the answer when it was shown, and
+          // the computer may have been deleted since.
+          if (
+            machineId &&
+            !(await missionComputerPresence.check(machineId, {
+              fresh: true,
+            }))
+          ) {
+            if (isNewest()) {
+              addEmphemeralSystemMessage(
+                getI18n().t('commands:slashMessages.missionComputerDeleted', {
+                  url: `${getEnv().appBaseUrl}/sessions/${sessionId}`,
+                }),
+                { messageType: MessageType.Text }
+              );
+            }
+            return false;
+          }
+          if (
+            machineId &&
+            !(await connectMissionMachine(machineId, isNewest))
+          ) {
+            return false;
+          }
+          if (!isNewest()) return false;
+          showRow({ ...row, archivedAt: undefined });
+          await unarchiveDroid({
+            sessionId,
+            machineId: machineId ?? LOCAL_MACHINE_ID,
+          });
+          return true;
+        } catch (error) {
+          logException(error, 'Failed to restore Mission V2 session');
+          showRow(row);
+          if (isNewest()) {
+            addEmphemeralSystemMessage(
+              getI18n().t('commands:slashMessages.errorRestoringSession'),
+              { messageType: MessageType.Text }
+            );
+          }
+          return false;
+        }
+      });
+    },
+    [
+      addEmphemeralSystemMessage,
+      connectMissionMachine,
+      currentMissionRow,
+      missionsMenuData,
+      runMissionArchiveStateChange,
+    ]
+  );
+
+  /**
+   * Archives a mission's lead as /archive does; its agents are left as they
+   * are. The row moves to the Archived view at once and comes back if
+   * archiving fails. Runs in turn with the mission's restores, so the two
+   * neither interleave nor hand each other a stale row.
+   */
+  const handleMissionV2Archive = useCallback(
+    async (mission: MissionV2SessionMetadata) => {
+      const requestId = missionsMenuData?.requestId;
+      const showRow = (row: MissionV2SessionMetadata) =>
+        setMissionsMenuData((current) =>
+          withMissionV2Listed(current, requestId, row)
+        );
+      showRow({ ...mission, archivedAt: new Date() });
+      await runMissionArchiveStateChange(mission.sessionId, async () => {
+        const row = currentMissionRow(mission);
+        const { sessionId, machineId } = row;
+        try {
+          if (machineId && !(await connectMissionMachine(machineId))) {
+            showRow(row);
+            return;
+          }
+          await archiveDroid(
+            { sessionId, machineId: machineId ?? LOCAL_MACHINE_ID },
+            { running: row.orchestratorWorking, showSession: openDroid }
+          );
+        } catch (error) {
+          logException(error, 'Failed to archive Mission V2 session');
+          showRow(row);
+          addEmphemeralSystemMessage(
+            getI18n().t('commands:slashMessages.errorArchivingSession'),
+            { messageType: MessageType.Text }
+          );
+        }
+      });
+    },
+    [
+      addEmphemeralSystemMessage,
+      connectMissionMachine,
+      currentMissionRow,
+      missionsMenuData,
+      openDroid,
+      runMissionArchiveStateChange,
+    ]
+  );
 
   /**
    * Opens a Missions 2.0 session picked in the picker `pickerId` names.
@@ -7087,14 +7655,27 @@ function AppContent({
         pickerId,
         picked
       );
-      if (placing && picked.machineId) {
-        setMissionV2Opening({
-          sessionId: picked.sessionId,
-          machineId: picked.machineId,
-        });
+      if (placing) {
+        if (picked.machineId) {
+          setMissionV2Opening({
+            sessionId: picked.sessionId,
+            machineId: picked.machineId,
+          });
+        }
         mission = await placing;
         if (!isNewestPick()) return;
       }
+      // The daemon refuses to load an archived lead, so opening one restores
+      // it first, as /sessions does. Placing it first is what names the daemon
+      // to restore it through.
+      if (
+        mission.archivedAt &&
+        !(await handleMissionV2Restore(mission, isNewestPick))
+      ) {
+        closePickerIfNewest();
+        return;
+      }
+      if (!isNewestPick()) return;
       const { machineId } = mission;
       if (!machineId && isMissionResumeInProgress) {
         setMissionV2Opening(undefined);
@@ -7105,8 +7686,11 @@ function AppContent({
         await openRemoteMission(mission.sessionId, machineId, {
           onSettled: (opened) => {
             // A pick stopped once it was already taking the screen still
-            // opens; no later pick is left to close the picker then.
+            // opens; no later pick is left to close the picker then. Only
+            // then does it land, so a newer pick still connecting keeps the
+            // picker and its Esc.
             if (opened && !droidScreenSwitches.isNewestPickPending()) {
+              landInWorkstreamControl(mission.sessionId);
               setMissionV2Opening(undefined);
               closeMissionsPicker(pickerId);
             } else {
@@ -7123,12 +7707,13 @@ function AppContent({
         const didResume = await droidScreenSwitches.switchTo({
           sessionId: mission.sessionId,
           getCurrentSessionId: () => getSessionService().getCurrentSessionId(),
-          show: async (sessionId, beforeShow) => {
+          show: async (sessionId, beforeShow, onShow) => {
             if (!(await beforeShow())) return false;
             let resumed: boolean;
             try {
-              resumed = await resumeSession({
+              resumed = await hydrateSession({
                 sessionId,
+                onShow,
                 skipDaemonEnsure: true,
                 scheduledTaskLeaveActionKey: 'mission-v2-resume',
                 scheduledTaskLeaveRepeatInstruction:
@@ -7162,14 +7747,19 @@ function AppContent({
           restoreDraft: () => {},
           onFailed: failToOpen,
         });
-        if (didResume) closePickerIfNewest();
+        if (didResume) {
+          closePickerIfNewest();
+          // A newer pick still connecting keeps the picker and its Esc.
+          if (isNewestPick()) landInWorkstreamControl(mission.sessionId);
+        }
       } finally {
         setIsMissionResumeInProgress(false);
       }
     },
     [
       isMissionResumeInProgress,
-      resumeSession,
+      landInWorkstreamControl,
+      hydrateSession,
       addEmphemeralSystemMessage,
       closeMissionsPicker,
       droidScreenSwitches,
@@ -7193,6 +7783,7 @@ function AppContent({
       // not the settings of the session on screen.
       return handleCreateSessionWithDaemon({
         missionV2: true,
+        startCause: { source: 'startup' },
         title,
         ...(cwd ? { cwd } : {}),
         scheduledTaskLeaveWarning: {
@@ -7216,12 +7807,13 @@ function AppContent({
       // Propagate the resolved settings (including tags) explicitly to the
       // daemon so it knows this is an orchestrator session and injects the
       // mission system prompt.
-      await updateSettings({
+      const applied = await updateSettings({
         interactionMode: DroidInteractionMode.Mission,
         modelId: result.modelId,
         reasoningEffort: result.reasoningEffort,
         tags: result.tags,
       });
+      if (!applied) return;
 
       addEmphemeralSystemMessage(
         result.wasNew
@@ -7299,10 +7891,11 @@ function AppContent({
       sessionService.setInteractionMode(DroidInteractionMode.Auto);
       setMissionsMenuData(null);
 
-      await updateSettings({
+      const applied = await updateSettings({
         interactionMode: DroidInteractionMode.Auto,
         tags: sessionService.getCurrentSessionTags() ?? [],
       });
+      if (!applied) return;
 
       addEmphemeralSystemMessage(
         getI18n().t('commands:slashMessages.exitedMission'),
@@ -7402,42 +7995,6 @@ function AppContent({
     [addEmphemeralSystemMessage, connectMissionMachine, missionsMenuData]
   );
 
-  /**
-   * Archives a mission's lead as /archive does; its agents are left as they
-   * are. The row leaves the list at once and comes back if archiving fails.
-   */
-  const handleMissionV2Archive = useCallback(
-    async (mission: MissionV2SessionMetadata) => {
-      const { sessionId, machineId } = mission;
-      const requestId = missionsMenuData?.requestId;
-      const setListed = (listed: boolean) =>
-        setMissionsMenuData((current) =>
-          withMissionV2Listed(current, requestId, mission, listed)
-        );
-      setListed(false);
-      try {
-        if (machineId && !(await connectMissionMachine(machineId))) {
-          setListed(true);
-          return;
-        }
-        await archiveDroid(
-          { sessionId, machineId: machineId ?? LOCAL_MACHINE_ID },
-          { running: mission.orchestratorWorking }
-        );
-      } catch (error) {
-        logException(error, 'Failed to archive Mission V2 session');
-        setListed(true);
-        addEmphemeralSystemMessage(
-          getI18n().t('commands:slashMessages.errorArchivingSession'),
-          {
-            messageType: MessageType.Text,
-          }
-        );
-      }
-    },
-    [addEmphemeralSystemMessage, connectMissionMachine, missionsMenuData]
-  );
-
   const handleBashSubmit = useCallback(
     async (command: string) => {
       try {
@@ -7511,12 +8068,13 @@ function AppContent({
     specModeModel,
     specReasoningEffort,
     updateSettings,
+    sessionFusion,
+    leaveFusion,
   ]);
 
   // Get available models for cycling
   const availableModels = useAvailableModels();
   const modelFavoritesKey = getSettingsService().getModelFavorites().join('\0');
-  const remoteSessionModels = useSessionAvailableModels(remoteSessionId);
   const modelCycleCandidates = useMemo(
     () =>
       getSettingsService().getModelCycleCandidates(
@@ -7542,17 +8100,8 @@ function AppContent({
     // Missions 2.0 pins autonomy at the org maximum; like the mode toggle,
     // the shortcut is inert rather than a way to opt out.
     if (isMissionV2) return;
-    const adapter = getTuiDaemonAdapter();
-    const ssm = adapter.getSessionStateManager();
-    const sessionStore = effectiveSessionId
-      ? ssm.getSessionManager(effectiveSessionId)?.getStore()
-      : null;
     const currentAutonomyLevel =
-      pendingAutonomyLevelRef.current ??
-      latestAutonomyLevelRef.current ??
-      sessionStore?.getAutonomyLevel() ??
-      ssm.getDefaultSettingsStore().getAutonomyLevel() ??
-      autonomyLevel;
+      pendingAutonomyLevelRef.current ?? autonomyLevel;
     if (currentAutonomyLevel === null) {
       return;
     }
@@ -7562,9 +8111,16 @@ function AppContent({
       maxLevel
     );
     pendingAutonomyLevelRef.current = nextLevel;
-    latestAutonomyLevelRef.current = nextLevel;
-    void updateSettings({ autonomyLevel: nextLevel });
-  }, [updateSettings, autonomyLevel, effectiveSessionId, isMissionV2]);
+    void (async () => {
+      if (await updateSettings({ autonomyLevel: nextLevel })) return;
+      // A refused step never reaches the store, so the rendered level never
+      // catches up to clear it, and the next press would step from a level
+      // that was never applied.
+      if (pendingAutonomyLevelRef.current === nextLevel) {
+        pendingAutonomyLevelRef.current = null;
+      }
+    })();
+  }, [updateSettings, autonomyLevel, isMissionV2]);
 
   // Refs for values used inside handleSubmit that should not cause it to
   // be recreated (isCancelling changes frequently, the others are stable
@@ -7582,7 +8138,12 @@ function AppContent({
     async (
       text: string,
       images?: ImageAttachment[],
-      options?: ChatSubmitOptions
+      options?: ChatSubmitOptions,
+      /**
+       * The submission became a prompt: sent to the session, or held in a
+       * queue on this client until it can be sent
+       */
+      onPromptTaken?: () => void
     ) => {
       const trimmedText = text.trim();
       if (
@@ -7598,13 +8159,14 @@ function AppContent({
       // Exit transcript history on submit so the newly sent message and
       // any incoming response render in the live chat view.
       exitTranscriptHistoryToLiveChat();
+      fullscreenChatRef.current?.followNewest();
 
       if (allModelsBlocked) {
         addEmphemeralSystemMessage(getI18n().t(allModelsBlockedMessageKey), {
           messageType: MessageType.SystemNotification,
           visibility: MessageVisibility.UserOnly,
         });
-        return;
+        return false;
       }
 
       const isSlashCommand = isSlashCommandInput(trimmedText);
@@ -7635,24 +8197,6 @@ function AppContent({
       const blocksRunningSessionQueue =
         isSlashCommand && !isDeferredSlashPrompt;
 
-      // Continuing an archived session restores it: the archive label marks
-      // finished work, and a new prompt contradicts it. Slash commands are not
-      // a continuation (/archive itself, /sessions, ... must not restore).
-      if (!isSlashCommand && isCurrentSessionArchived) {
-        setIsCurrentSessionArchived(false);
-        const archivedSessionId = getSessionService().getCurrentSessionId();
-        if (archivedSessionId) {
-          void getTuiDaemonAdapter()
-            .unarchiveSession(archivedSessionId)
-            .catch((error) => {
-              logWarn(
-                '[App] Failed to auto-restore archived session on submit',
-                { cause: error }
-              );
-            });
-        }
-      }
-
       const submittedText = trimmedText;
       const restoredQueuedHeadText = restoredQueuedHeadTextRef.current;
       const isRestoredQueuedHeadSubmission =
@@ -7669,11 +8213,45 @@ function AppContent({
         escInterruptRequestedRef.current = false;
       }
 
-      if (isCompactProcessing) {
-        if (!blocksRunningSessionQueue) {
+      const decideDispatch = (
+        isCompacting = getDroidWorkingState() ===
+          DroidWorkingState.CompactingConversation
+      ) =>
+        decideSlashBusyDispatch({
+          command: matchedSlashCommand,
+          hasArgs: slashCommandHasArgs,
+          isAgentRunning: agentRunning || isCompacting,
+          isCompacting,
+        });
+      const reportAlreadyCompressing = () =>
+        addEmphemeralSystemMessage(
+          getI18n().t('common:compaction.alreadyRunning'),
+          USER_NOTICE
+        );
+
+      // This client's own compression may not have reached the working state yet.
+      if (manualCompactionQueueSessionIdRef.current !== null) {
+        if (
+          !blocksRunningSessionQueue ||
+          matchedSlashCommand?.name === SlashCommandName.Btw ||
+          matchedSlashCommand?.name === SlashCommandName.Side
+        ) {
           queueManualCompactionMessage(submittedText, images, options?.files);
+          if (!blocksRunningSessionQueue) onPromptTaken?.();
+          return;
         }
-        return;
+        if (decideDispatch(true) === SlashBusyDispatch.AlreadyCompressing) {
+          reportAlreadyCompressing();
+          return;
+        }
+        addEmphemeralSystemMessage(
+          getI18n().t('commands:slashMessages.compact.commandUnavailable'),
+          {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+          }
+        );
+        return false;
       }
 
       const submittedQueuePlacement = resolveQueuePlacement(
@@ -7691,6 +8269,7 @@ function AppContent({
         })
       ) {
         queueLocalPausedMessage(submittedText, images, options?.files);
+        onPromptTaken?.();
         return;
       }
 
@@ -7721,6 +8300,7 @@ function AppContent({
       if (shouldDeferUntilInterruptSettles) {
         escInterruptRequestedRef.current = false;
         queueLocalDeferredMessage(submittedText, images, options?.files);
+        onPromptTaken?.();
         return;
       }
 
@@ -7740,11 +8320,7 @@ function AppContent({
       // silent drop. Idle submissions and steer-or-queue commands never reach
       // here (blocksRunningSessionQueue is false for steer-or-queue).
       if (agentRunning && blocksRunningSessionQueue) {
-        const dispatch = decideSlashBusyDispatch({
-          command: matchedSlashCommand,
-          hasArgs: slashCommandHasArgs,
-          isAgentRunning: agentRunning,
-        });
+        const dispatch = decideDispatch();
         switch (dispatch) {
           case SlashBusyDispatch.RunNow:
           case SlashBusyDispatch.Interrupt:
@@ -7778,9 +8354,23 @@ function AppContent({
               restoreText: setChatInputValue,
               restoreAttachments: setChatDraftAttachments,
             });
-            confirmInterrupt.request(perform, { prompt, onDecline });
+            confirmInterrupt.request(perform, {
+              prompt,
+              onDecline,
+              // Another client may have started a compression while the
+              // dialog was open; stopping now would cancel it.
+              canInterrupt: () => {
+                const stillAllowed =
+                  decideDispatch() !== SlashBusyDispatch.AlreadyCompressing;
+                if (!stillAllowed) reportAlreadyCompressing();
+                return stillAllowed;
+              },
+            });
             return;
           }
+          case SlashBusyDispatch.AlreadyCompressing:
+            reportAlreadyCompressing();
+            return;
           case SlashBusyDispatch.RejectBusy:
             // Idle-only mutators submitted mid-run surface an explicit receipt
             // and never mutate the live run; they are neither queued nor
@@ -7811,7 +8401,9 @@ function AppContent({
       // A rejection already told the user why (RejectedWithNotice), so this
       // only unwinds the auto-drain arming instead of adding a second,
       // less specific error on top of it.
-      const outcome = await processAndRun(submittedText, images, options);
+      const outcome = await processAndRun(submittedText, images, options, {
+        onPromptTaken,
+      });
       if (shouldArmAutoDrain) {
         localPausedAutoDrainArmedRef.current =
           outcome === MessageSubmissionOutcome.Accepted;
@@ -7820,6 +8412,7 @@ function AppContent({
     [
       processAndRun,
       isAgentRunning,
+      getDroidWorkingState,
       allModelsBlocked,
       allModelsBlockedMessageKey,
       addEmphemeralSystemMessage,
@@ -7829,8 +8422,6 @@ function AppContent({
       queueLocalDeferredMessage,
       queueLocalPausedMessage,
       hasLocalPausedAfterEscQueuedMessages,
-      isCompactProcessing,
-      isCurrentSessionArchived,
       queueManualCompactionMessage,
       exitTranscriptHistoryToLiveChat,
       confirmInterrupt,
@@ -7838,6 +8429,210 @@ function AppContent({
     ]
   );
 
+  /**
+   * The main composer's submit. Once the session has taken a prompt, the
+   * draft parked last comes back; a command that sends no prompt leaves it
+   * parked.
+   */
+  const handleComposerSubmit = useCallback(
+    (text: string, images?: ImageAttachment[], options?: ChatSubmitOptions) =>
+      handleSubmit(text, images, options, promptStash.startSend()),
+    [handleSubmit, promptStash]
+  );
+
+  /**
+   * Runs a slash command a full-screen view hands to the conversation, after
+   * `closeView` closes it.
+   */
+  const runCommandInConversation = async (
+    text: string,
+    images: ImageAttachment[] | undefined,
+    options: ChatSubmitOptions | undefined,
+    closeView?: () => void
+  ): Promise<void> => {
+    // The command runs in the conversation, which no pick may switch away
+    // from afterwards.
+    await droidScreenSwitches.abandonPicks();
+    await runWithChatDraftSetAside({
+      getCurrentSessionId: () => getSessionService().getCurrentSessionId(),
+      conversationDrafts: droidsViewRef.current.conversationDrafts.current,
+      run: async () => {
+        closeView?.();
+        await handleSubmit(text, images, options);
+      },
+    });
+  };
+
+  /**
+   * A slash command Workstream Control's composer leaves to the conversation:
+   * it runs there once Workstream Control has closed.
+   */
+  const runWorkstreamControlCommand = (
+    text: string,
+    images?: ImageAttachment[],
+    options?: ChatSubmitOptions
+  ): Promise<boolean> => {
+    // The composer that could take the draft back is gone by then.
+    const { draft: _draft, ...submitOptions } = options ?? {};
+    // Settles once the command has run, since the composer deletes the
+    // images it attached when its submit settles.
+    return new Promise((resolve) => {
+      const run = () => {
+        runCommandInConversation(text, images, submitOptions).then(
+          () => resolve(true),
+          (error: unknown) => {
+            logException(
+              error,
+              '[WorkstreamControl] Command handed to the chat failed'
+            );
+            resolve(false);
+          }
+        );
+      };
+      // Closed while the command list loaded, nothing would call back.
+      if (showMissionControlRef.current) closeMissionControl(run);
+      else run();
+    });
+  };
+
+  /** The side chat about a tab's session: null for the main chat's own. */
+  const getWorkstreamSideChat = (sessionId: string): BtwManager | null =>
+    sessionId === effectiveSessionId ? null : getBtwManager(sessionId);
+
+  /**
+   * Runs a command acting on a session, typed in a Workstream Control tab's
+   * composer, against that tab's session: the chat's command context, with
+   * its notices, settings, prompts and confirmations aimed at the tab.
+   */
+  const runWorkstreamSessionCommand = async (
+    text: string,
+    target: WorkstreamCommandTarget
+  ): Promise<boolean> => {
+    const trimmedText = text.trim();
+    const commandText = trimmedText.slice(1);
+    const { session, remote, notice } = target;
+    const { sessionId } = session;
+    const adapter = getTuiDaemonAdapter();
+    const run = async (busyInterruptConfirmed?: boolean): Promise<boolean> => {
+      const result = await commandRegistry.execute(commandText, {
+        ...buildCommandContext({ busyInterruptConfirmed }),
+        session,
+        addEphemeralSystemMessage: notice,
+        receipt: notice,
+        // The composer checked for drafts before the command looked the
+        // session up; one typed meanwhile would close with Workstream Control.
+        resumeSession: (picked) => {
+          if (target.hasUnsentDraft()) {
+            notice(
+              getI18n().t('common:workstreamControl.leaveDropsDrafts', {
+                command: trimmedText.split(/\s+/)[0],
+              })
+            );
+            return;
+          }
+          selectSessionRef.current(picked);
+        },
+        remoteDroid: getCommandRemoteDroid(
+          remote && {
+            sessionId,
+            machineId: remote.machineId,
+            machine: remote.machine,
+            computerName: remote.computerName,
+            templateName: remote.templateName,
+            cwd: remote.cwd,
+          },
+          refreshRemoteSkills
+        ),
+        showRemoteSettings: (settingsTarget) =>
+          setRemoteSettingsTarget({
+            ...settingsTarget,
+            connect: remote?.connect,
+          }),
+        currentModelId:
+          getCommandSessionStore({ session })?.getModelId() ?? undefined,
+        updateSettings: async (settings) => {
+          try {
+            await adapter.updateSessionSettings({ sessionId, ...settings });
+            return true;
+          } catch (error) {
+            // A daemon rejection says why, such as the organization's policy.
+            const reason =
+              error instanceof JsonRpcRequestError
+                ? error.error.message.trim()
+                : '';
+            notice(reason || getI18n().t('common:missionSettings.saveFailed'));
+            return false;
+          }
+        },
+        showReviewFlow: () => {
+          void reviewManager.open((_openingLine, fullMessage) => {
+            void target.submit(fullMessage);
+          }, target.review);
+        },
+        showArchiveConfirmation: target.archive,
+        showCompactConfirmation: getLeadCompactConfirmation(
+          target,
+          (instructions) =>
+            paneController.openPane({
+              kind: PaneKind.Compress,
+              payload: {
+                instructions,
+                mode: 'compress',
+                currentSessionId: sessionId,
+              } satisfies CompressPanePayload,
+            })
+        ),
+        showMcpManager: () => paneController.openPane({ kind: PaneKind.Mcp }),
+        // The loop manager lists the main chat's session's loops.
+        showLoopModal: () =>
+          notice(
+            getI18n().t('common:workstreamControl.loopManagerUnavailable')
+          ),
+        openQueuedAskUser: target.answer,
+        // The tab may show a session this client never loaded, so the
+        // selector opens once its history is read.
+        showCopySelector: async () =>
+          handleOpenCopySelectorRef.current({
+            sessionId,
+            notice,
+            history: await loadConversationHistoryForCopy(sessionId),
+          }),
+        showCreateSkillFlow: (description) => {
+          createSkillTargetRef.current = { sessionId, remote: Boolean(remote) };
+          paneController.openPane({
+            kind: PaneKind.CreateSkill,
+            payload: { draft: description } satisfies CreateSkillPanePayload,
+          });
+        },
+        openSideChat: () => {
+          setWorkstreamBtw(getWorkstreamSideChat(sessionId));
+          paneController.openPane({ kind: PaneKind.Btw });
+        },
+        submitBtwQuestion: (question) => {
+          (getWorkstreamSideChat(sessionId) ?? btwManagerRef.current)?.submit(
+            question
+          );
+        },
+        submitBugReport: (userComment, tuiLogs) =>
+          adapter.submitBugReport(sessionId, userComment, tuiLogs),
+        forkSession: async () =>
+          (await adapter.forkSession(sessionId)).newSessionId,
+      });
+      if (!result.handled) {
+        return await target.submit(escapeUserMessageSystemTags(trimmedText));
+      }
+      if (typeof result.insertText === 'string') {
+        target.setInput(result.insertText);
+        return true;
+      }
+      if (result.messageText) return await target.submit(result.messageText);
+      if (result.shouldRunAgent) {
+        return await target.submit(escapeUserMessageSystemTags(trimmedText));
+      }
+      return true;
+    };
+    return await runLeadSessionCommand(text, target, confirmInterrupt, run);
+  };
   /**
    * Runs a slash command typed in the Droids view composer. Panes and notices
    * show in the view, settings commands change the next droid, prompt
@@ -7854,28 +8649,12 @@ function AppContent({
     const name = extractSlashCommandName(trimmedText) ?? '';
 
     if (DROIDS_VIEW_CHAT_COMMANDS.includes(name)) {
-      // The command runs in the conversation, which no pick may switch
-      // away from afterwards.
-      await droidScreenSwitches.abandonPicks();
-      const previousSessionId = getSessionService().getCurrentSessionId();
-      const chatDraft = chatDraftRef.current;
-      const chatCursor = chatCursorPositionRef.current;
-      const chatAttachments = chatDraftAttachmentsRef.current;
-      // The conversation's draft belongs to that conversation, so it leaves
-      // the composer before the command runs; text typed while the command is
-      // in flight belongs to whatever conversation is on screen afterwards.
-      setChatInputValue('');
-      handleCloseDroidsView();
-      await handleSubmit(trimmedText, images, options);
-      if (getSessionService().getCurrentSessionId() === previousSessionId) {
-        if (chatDraft) setChatInputValue(chatDraft);
-      } else if (previousSessionId && chatDraft) {
-        view.conversationDrafts.current.set(previousSessionId, {
-          text: chatDraft,
-          cursor: chatCursor,
-          attachments: chatAttachments,
-        });
-      }
+      await runCommandInConversation(
+        trimmedText,
+        images,
+        options,
+        handleCloseDroidsView
+      );
       return true;
     }
 
@@ -7925,18 +8704,18 @@ function AppContent({
       ...(name === 'settings' && { remoteDroid: undefined }),
       addEphemeralSystemMessage: showNotice,
       receipt: showNotice,
-      // Repaints redraw the conversation, which is not on screen.
-      clearTerminal: undefined,
-      forceUIRefresh: undefined,
       currentModelId: view.context
         ? getNewDroidModel(view.context).model || undefined
         : undefined,
-      updateSettings: async (settings) =>
+      // The composer's settings are local, so nothing can refuse them.
+      updateSettings: async (settings) => {
         view.updateContext(
           view.context
             ? toNewDroidModelSettings(view.context, settings)
             : settings
-        ),
+        );
+        return true;
+      },
       showReviewFlow: () => {
         void reviewManager.open((_openingLine, fullMessage) => {
           void droidsViewRef.current.submit(fullMessage);
@@ -8000,27 +8779,10 @@ function AppContent({
       // command's dispatch resolved. Only reachable from the /model pane, so an
       // idle inline picker / spec switch never contaminates it (VAL-CROSS-011).
       const sessionService = getSessionService();
-      // Use async switchModel from SessionController
-      // This handles compaction automatically when switching providers
-      const result = await switchModelWithNotice(model, effort);
-
-      if (!result.success) {
-        logWarn('[App] Model switch failed', {
-          cause: result.error || 'Unknown error',
-        });
-        addEmphemeralSystemMessage(
-          getI18n().t('common:appMessages.modelSwitchFailed'),
-          {
-            messageType: MessageType.SystemNotification,
-            visibility: MessageVisibility.UserOnly,
-          }
-        );
-        return;
-      }
-
-      // Propagate the model switch to the daemon, awaited so it is durable
-      // before the /model pane closes.
-      await updateSettings({ modelId: model, reasoningEffort: effort });
+      // Compacts when switching providers, and is awaited through the
+      // daemon's answer so the switch is durable before the /model pane
+      // closes.
+      if (!(await switchModelWithNotice(model, effort))) return;
 
       // In orchestrator sessions, warn when switching away from GPT-5.2 + High
       if (
@@ -8031,7 +8793,10 @@ function AppContent({
         const effectiveEffort =
           effort ?? getTuiModelConfig(model).defaultReasoningEffort;
         const isRecommendedConfig =
-          MISSION_ORCHESTRATOR_RECOMMENDED_MODELS.includes(model) &&
+          isMissionOrchestratorRecommendedModel(
+            model,
+            getSettingsService().getCustomModels()
+          ) &&
           MISSION_ORCHESTRATOR_MIN_REASONING_EFFORTS.includes(effectiveEffort);
 
         if (!isRecommendedConfig) {
@@ -8042,27 +8807,46 @@ function AppContent({
         }
       }
     },
-    [switchModelWithNotice, addEmphemeralSystemMessage, updateSettings]
+    [switchModelWithNotice, addEmphemeralSystemMessage]
   );
 
-  const finalizeSpecModeModelSwitch = useCallback(
-    async (model: string, effort?: ReasoningEffort) => {
-      const result = await switchSpecModeModelWithNotice(model, effort);
-
-      if (!result.success) {
-        logWarn('[App] Spec mode model switch failed (finalize)', {
-          cause: result.error || 'Unknown error',
-        });
-        return;
-      }
-
-      void updateSettings({
-        specModeModelId: model,
-        specModeReasoningEffort: effort,
-        ...(interactionMode !== null && { interactionMode }),
+  const applyFusion = useCallback(
+    async (
+      reasoningEffort: ReasoningEffort = FUSION_PRESET.lead.reasoningEffort
+    ) => {
+      const { outcome, cause } = await enterFusion({
+        applyLocally: () => applyFusionSelection(reasoningEffort),
+        // The preset lead goes along so a session created from the pending
+        // settings starts on it rather than on a default model the daemon
+        // would reject for Fusion.
+        confirmWithDaemon: () =>
+          updateSettings({
+            fusion: true,
+            modelId: FUSION_PRESET.lead.modelId,
+            reasoningEffort,
+          }),
+        leaveLocally: leaveFusion,
       });
+      if (outcome !== FusionEntryOutcome.Entered) {
+        logWarn('[App] Fusion selection failed', {
+          outcome,
+          cause: cause ?? 'Unknown error',
+        });
+      }
+      addEmphemeralSystemMessage(
+        getI18n().t(FUSION_ENTRY_MESSAGE_KEYS[outcome]),
+        {
+          messageType: MessageType.SystemNotification,
+          visibility: MessageVisibility.UserOnly,
+        }
+      );
     },
-    [interactionMode, switchSpecModeModelWithNotice, updateSettings]
+    [
+      applyFusionSelection,
+      leaveFusion,
+      addEmphemeralSystemMessage,
+      updateSettings,
+    ]
   );
 
   // ── ModelSelector pane wiring ─────────────────────────────────────────────
@@ -8099,6 +8883,45 @@ function AppContent({
     [finalizeModelSwitch, updateMissionSessionSettings]
   );
 
+  // The default settings store holds no Fusion state, so saving a main
+  // default re-renders to read it again.
+  const [, setDefaultFusionRevision] = useState(0);
+  const defaultFusion = getSettingsService().getDefaultFusion();
+
+  const setFusionDefault = useCallback(
+    async (
+      reasoningEffort: ReasoningEffort = FUSION_PRESET.lead.reasoningEffort
+    ) => {
+      try {
+        await getTuiDaemonAdapter().updateDefaultSettings({
+          fusion: true,
+          reasoningEffort,
+        });
+        addEmphemeralSystemMessage(
+          getI18n().t('common:appMessages.defaultModelSet', {
+            model: getFusionDisplayName(),
+            effort: getReasoningEffortDisplayName(reasoningEffort),
+          }),
+          {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+          }
+        );
+      } catch (error) {
+        logWarn('[App] Failed to set Fusion as the default', { cause: error });
+        addEmphemeralSystemMessage(
+          getI18n().t('common:appMessages.defaultModelFailed'),
+          {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+          }
+        );
+      }
+      setDefaultFusionRevision((revision) => revision + 1);
+    },
+    [addEmphemeralSystemMessage]
+  );
+
   const setMainDefaultModel = useCallback(
     async (modelId: string, reasoningEffort?: ReasoningEffort) => {
       const effort = reasoningEffort ?? getModelDefaultReasoningEffort(modelId);
@@ -8129,6 +8952,7 @@ function AppContent({
           }
         );
       }
+      setDefaultFusionRevision((revision) => revision + 1);
     },
     [addEmphemeralSystemMessage]
   );
@@ -8222,6 +9046,7 @@ function AppContent({
       isMissionMode: isLegacyMissionMode,
       defaultModel,
       defaultSpecModeModel,
+      defaultFusion,
       missionInitialTab: missionModelTabRef.current,
       missionWorkerModel,
       missionWorkerReasoningEffort,
@@ -8232,15 +9057,21 @@ function AppContent({
         workerModel: missionDefaults.workerModel,
         validationWorkerModel: missionDefaults.validationWorkerModel,
       },
-      sessionModels: remoteSessionModels,
+      modelSource: sessionModelSource,
       applyMainModel: finalizeModelSwitch,
-      applySpecModel: finalizeSpecModeModelSwitch,
+      applySpecModel: async (model, effort) => {
+        await switchSpecModeModelWithNotice(model, effort);
+      },
       applyMissionModel,
       setMainDefault: setMainDefaultModel,
       setSpecDefault: setSpecDefaultModel,
+      setFusionDefault,
       setMissionDefault: setMissionDefaultModel,
       clearSpecModel: clearSpecModelSelection,
       openSpecModeConfig: openSpecModeConfigFromModelPane,
+      sessionFusion,
+      hasLiveDaemonSession,
+      applyFusion,
     }),
     [
       mainModel,
@@ -8256,34 +9087,26 @@ function AppContent({
       missionValidatorModel,
       missionValidatorReasoningEffort,
       missionDefaults,
-      remoteSessionModels,
+      sessionModelSource,
       finalizeModelSwitch,
-      finalizeSpecModeModelSwitch,
+      switchSpecModeModelWithNotice,
       applyMissionModel,
       setMainDefaultModel,
       setSpecDefaultModel,
+      setFusionDefault,
+      defaultFusion,
       setMissionDefaultModel,
       clearSpecModelSelection,
       openSpecModeConfigFromModelPane,
+      sessionFusion,
+      hasLiveDaemonSession,
+      applyFusion,
     ]
   );
 
   const handleCompactCancel = useCallback(() => {
     resetCompressionState();
   }, [resetCompressionState]);
-
-  const handleCompactAbort = useCallback(() => {
-    try {
-      compactionAbortRef.current?.abort();
-    } catch (error) {
-      setIsCompactProcessing(false);
-      resetCompressionState();
-      logWarn('[App] Failed to abort compaction from confirmation', {
-        cause: error,
-      });
-      clearManualCompactionProcessingState();
-    }
-  }, [resetCompressionState, clearManualCompactionProcessingState]);
 
   const handleCompactConfirm = useCallback(
     async (
@@ -8336,11 +9159,8 @@ function AppContent({
 
         if (isHandoff) {
           if (adapter.getRemoteDroidMachineId(currentSessionId)) {
-            // The summary session lives on the droid's machine. Static only
-            // appends, so the previous conversation stays printed without a
-            // replay.
+            // The summary session lives on the droid's machine.
             await showDroidSession(compactionResult.newSessionId);
-            redrawSession();
           } else {
             await resumeSession({
               sessionId: compactionResult.newSessionId,
@@ -8359,53 +9179,50 @@ function AppContent({
           compactionQueued =
             takeManualCompactionQueuedMessages(currentSessionId);
         }
-        addEmphemeralSystemMessage(
-          isHandoff
-            ? getI18n().t('common:appMessages.loadedSummary', {
-                sessionId: currentSessionId,
-              })
-            : instructions
-              ? getI18n().t('common:compaction.completedWithInstructions', {
-                  instructions,
-                })
-              : getI18n().t('common:compaction.completed'),
-          {
+        // An in-place compaction shows as the line its persisted notice draws,
+        // so only the instructions it followed need a row of their own.
+        const completionMessage = isHandoff
+          ? getI18n().t('common:appMessages.loadedSummary', {
+              sessionId: currentSessionId,
+            })
+          : instructions
+            ? `${getI18n().t('common:compaction.instructions')} ${instructions}`
+            : undefined;
+        if (completionMessage) {
+          addEmphemeralSystemMessage(completionMessage, {
             messageType: MessageType.SystemNotification,
             visibility: MessageVisibility.UserOnly,
-          }
-        );
-
-        await drainManualCompactionQueuedMessages(
-          compactionQueued,
-          currentSessionId
-        );
+          });
+        }
       } catch (error) {
-        if (!isAbortError(error)) {
+        const failure = classifyRequestFailure(error);
+        // Only a failure this client alone saw is its to report.
+        if (failure.kind === RequestFailureKind.Failed) {
           logException(error, 'Error running /compact flow');
-          const detail = error instanceof Error ? error.message : String(error);
-          addEmphemeralSystemMessage(
-            getI18n().t('errors:agent.compactFailed', { detail }),
-            {
-              messageType: MessageType.SystemNotification,
-              visibility: MessageVisibility.UserOnly,
-            }
-          );
+        }
+        const notice = compactionFailureNotice(failure);
+        if (notice) {
+          addEmphemeralSystemMessage(notice, {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+          });
         }
         resetCompressionState();
         if (currentSessionId) {
-          // Replay the snapshot plus anything still queued if we failed before the
-          // snapshot ran (the second take no-ops once the snapshot already drained).
-          await drainManualCompactionQueuedMessages(
-            [
-              ...compactionQueued,
-              ...takeManualCompactionQueuedMessages(currentSessionId),
-            ],
-            currentSessionId
-          );
+          compactionQueued = [
+            ...compactionQueued,
+            ...takeManualCompactionQueuedMessages(currentSessionId),
+          ];
         }
       } finally {
+        // Close admission before replay can await: later submissions must not
+        // enter the manual-compaction queue after its snapshot has been taken.
         clearManualCompactionProcessingState();
       }
+      await drainManualCompactionQueuedMessages(
+        compactionQueued,
+        currentSessionId ?? undefined
+      );
     },
     [
       setChatInputValue,
@@ -8417,7 +9234,6 @@ function AppContent({
       resumeSession,
       initializeDaemonSession,
       showDroidSession,
-      redrawSession,
       takeManualCompactionQueuedMessages,
       drainManualCompactionQueuedMessages,
       clearManualCompactionProcessingState,
@@ -8438,16 +9254,9 @@ function AppContent({
         return;
       }
     }
-    // Await org-managed settings reload so policies are applied before
-    // creating the replacement session.
-    await getSettingsService().reloadOrgSettings();
-    const newSessionId = await createSessionViaController();
-    if (!(await initializeDaemonSession(newSessionId))) {
-      throw new MetaError(getI18n().t('errors:sessionInitAfterLoginFailed'), {
-        sessionId: newSessionId,
-      });
-    }
-    redrawSession();
+    await startSessionAfterAuthChange(
+      getI18n().t('errors:sessionInitAfterLoginFailed')
+    );
     addEmphemeralSystemMessage(getI18n().t('common:appMessages.authSuccess'), {
       messageType: MessageType.Text,
     });
@@ -8457,13 +9266,7 @@ function AppContent({
         messageType: MessageType.SystemNotification,
       });
     }
-  }, [
-    addEmphemeralSystemMessage,
-    createSessionViaController,
-    initializeDaemonSession,
-    onLoggedOut,
-    redrawSession,
-  ]);
+  }, [addEmphemeralSystemMessage, onLoggedOut, startSessionAfterAuthChange]);
 
   const handleIdeExtensionComplete = useCallback(
     ({ installed, connected }: { installed: boolean; connected: boolean }) => {
@@ -8562,6 +9365,8 @@ function AppContent({
     void handleTokenLimitChoice(TokenLimitAction.Cancel);
   }, [handleTokenLimitChoice]);
 
+  // A ref, not state: a label edit in /tree must not re-render the app.
+  const sessionTreeLabelsRef = useRef<ReadonlyMap<string, string>>(new Map());
   const pickerPanesWiring = useMemo<PickerPanesWiring>(
     () => ({
       redraw: redrawSession,
@@ -8589,6 +9394,16 @@ function AppContent({
         );
         redrawSession();
       },
+      onTuiDisplaySelect: (display) => {
+        if (!tuiDisplayControl) return;
+        applyTuiDisplay(display, tuiDisplayControl, (message, noticeKey) =>
+          addEmphemeralSystemMessage(message, {
+            messageType: MessageType.SystemNotification,
+            visibility: MessageVisibility.UserOnly,
+            noticeKey,
+          })
+        );
+      },
       onCopySelect: (selection) => {
         void handleCopySelectorSelect(selection);
       },
@@ -8598,12 +9413,15 @@ function AppContent({
       onSessionTreeSelect: (selection) => {
         void handleSessionTreeSelect(selection);
       },
+      getSessionTreeLabels: () => sessionTreeLabelsRef.current,
+      onSessionTreeLabelsChange: (labels) => {
+        sessionTreeLabelsRef.current = labels;
+      },
       onLoginSuccess: handleLoginSuccess,
       isAgentRunning,
       onInterruptRun: () => stopAgentWithTimeout(2000),
       onCompactConfirm: handleCompactConfirm,
       onCompactCancel: handleCompactCancel,
-      onCompactAbort: handleCompactAbort,
       onArchiveConfirm: handleArchiveConfirm,
       onArchiveCancel: handleArchiveCancel,
       onDroidsExitConfirm: handleDroidsExitConfirm,
@@ -8617,10 +9435,15 @@ function AppContent({
       onIdeInstanceComplete: handleIdeInstanceComplete,
       onIdeInstanceConnecting: handleIdeInstanceConnecting,
       onIdeInstanceDisconnect: handleIdeInstanceDisconnect,
+      folderTrustPath: cwdTrustPromptPath,
+      folderTrustState: cwdTrustPromptState,
+      onFolderTrustStateChange: setCwdTrustPromptState,
+      onFolderTrustSettle: settleFolderTrust,
     }),
     [
       redrawSession,
       addEmphemeralSystemMessage,
+      tuiDisplayControl,
       handleCopySelectorSelect,
       handleRewindSelect,
       handleSessionTreeSelect,
@@ -8629,7 +9452,6 @@ function AppContent({
       stopAgentWithTimeout,
       handleCompactConfirm,
       handleCompactCancel,
-      handleCompactAbort,
       handleArchiveConfirm,
       handleArchiveCancel,
       handleDroidsExitConfirm,
@@ -8643,33 +9465,38 @@ function AppContent({
       handleIdeInstanceComplete,
       handleIdeInstanceConnecting,
       handleIdeInstanceDisconnect,
+      cwdTrustPromptPath,
+      cwdTrustPromptState,
+      setCwdTrustPromptState,
+      settleFolderTrust,
     ]
   );
 
   const btwPaneWiring = useMemo<BtwPaneWiring>(
-    () => ({
-      entries: btwEntries,
-      onSubmitQuestion: handleSubmitBtwQuestion,
-      onRemoveEntry: (id) => btwManager?.removeEntry(id),
-      onDismiss: handleDismissBtwScrollView,
-    }),
-    [
-      btwEntries,
-      handleSubmitBtwQuestion,
-      btwManager,
-      handleDismissBtwScrollView,
-    ]
+    () => ({ manager: sideChatManager, onClear: handleClearSideChat }),
+    [sideChatManager, handleClearSideChat]
   );
 
-  // A session or mission chosen from a picker opened in the Droids view opens
-  // in the conversation, so the view closes first, as leaveDroidsView does.
-  const leavingDroidsView = useCallback(
+  // A session or mission chosen from a picker opened in the Droids view or
+  // Workstream Control opens in the conversation, so that screen closes
+  // first, as leaveDroidsView does.
+  const leavingForConversation = useCallback(
     <Args extends unknown[]>(action: (...args: Args) => unknown) =>
       async (...args: Args): Promise<void> => {
         if (showDroidsView) await leaveDroidsView();
+        if (showWorkstreamControl) {
+          await new Promise<void>((resolve) => {
+            closeWorkstreamControl(resolve);
+          });
+        }
         await action(...args);
       },
-    [showDroidsView, leaveDroidsView]
+    [
+      showDroidsView,
+      leaveDroidsView,
+      showWorkstreamControl,
+      closeWorkstreamControl,
+    ]
   );
 
   // Opens a session chosen in the picker or named by `/sessions <id>`.
@@ -8682,6 +9509,46 @@ function AppContent({
       const inDroidsView =
         showDroidsView && session.decompSessionType === undefined;
       if (inDroidsView) setSessionSelectorData(null);
+      if (session.elsewhere) {
+        const droid = toRemoteDroid(
+          session.elsewhere.row,
+          session.elsewhere.machineId
+        );
+        if (inDroidsView) {
+          void droidsView.openDroid(droid, openDroid);
+          return;
+        }
+        // A pick in the open picker keeps it open, saying why, until the
+        // session is on screen; closing that open of the picker calls the
+        // pick off. Asking to interrupt a run closes it first. Leaving loops
+        // behind asks first, as resuming a session here does.
+        requestLeaveSession(
+          leavingForConversation(async () => {
+            if (
+              !confirmScheduledTaskLeave({
+                ...SESSION_SWITCH_LEAVE_WARNING,
+                targetSessionId: droid.sessionId,
+              })
+            ) {
+              return;
+            }
+            const pickerOpen = sessionPickerOpenRef.current;
+            const opened = await droidsView.openDroid(droid, openDroid, {
+              say: pickerOpen
+                ? (line) => {
+                    if (!pickerOpen.aborted) setSessionPickLine(line);
+                  }
+                : sayToUser,
+              stillWanted: pickerOpen ? () => !pickerOpen.aborted : undefined,
+            });
+            if (opened) {
+              setSessionSelectorData(null);
+              landInWorkstreamControl(droid.sessionId);
+            }
+          })
+        );
+        return;
+      }
       void (async () => {
         // The daemon refuses to load an archived session, so opening one
         // restores it first, as sending a message to it would. The interrupt
@@ -8709,7 +9576,11 @@ function AppContent({
           return;
         }
         requestLeaveSession(
-          leavingDroidsView(() => handleSessionSelect(session.id))
+          leavingForConversation(async () => {
+            if (await handleSessionSelect(session.id)) {
+              landInWorkstreamControl(session.id);
+            }
+          })
         );
       })();
     },
@@ -8718,9 +9589,12 @@ function AppContent({
       droidsView,
       openDroid,
       requestLeaveSession,
-      leavingDroidsView,
+      leavingForConversation,
+      landInWorkstreamControl,
       handleSessionSelect,
       addEmphemeralSystemMessage,
+      confirmScheduledTaskLeave,
+      sayToUser,
     ]
   );
   selectSessionRef.current = selectSession;
@@ -8825,7 +9699,7 @@ function AppContent({
             onProgress(getI18n().t('common:newMission.progressOpening'));
             // The lead runs already, so failing to open it must not send New
             // Mission back to a step that would start another.
-            await leavingDroidsView(() =>
+            await leavingForConversation(() =>
               openMissionLeadSession(sessionId)
             )().catch(reportMissionOpenFailure);
           };
@@ -8848,7 +9722,7 @@ function AppContent({
         // clears the menu; declining or a scheduled-task warning reopens New
         // Mission as it was, and a failed start reopens it with the reason.
         requestLeaveSession(
-          leavingDroidsView(() =>
+          leavingForConversation(() =>
             handleNewMissionV2(title, cwd).then(
               (sessionId) => {
                 if (sessionId === null) reopen();
@@ -8878,13 +9752,13 @@ function AppContent({
       // The lead already runs on its machine, so declining the switch keeps
       // it running and says where to find it rather than reopening the form.
       requestLeaveSession(
-        leavingDroidsView(() => openMissionLeadSession(sessionId)),
+        leavingForConversation(() => openMissionLeadSession(sessionId)),
         { onDecline: startedElsewhere }
       );
     },
     [
       requestLeaveSession,
-      leavingDroidsView,
+      leavingForConversation,
       handleNewMissionV2,
       requestFolderTrust,
       droidsView.connectMachine,
@@ -8898,16 +9772,25 @@ function AppContent({
   // data mutates while a pane is open (list reloads, settings-file reloads, MCP
   // auth prompts) so the current lists/objects + hook controllers travel here;
   // the host mirrors open/close via the effect-syncs below.
+  const selectorSessions = useMemo(
+    () =>
+      mergeSelectorSessions(
+        sessionSelectorData ?? [],
+        typeof sessionsElsewhere === 'string' ? [] : sessionsElsewhere
+      ),
+    [sessionSelectorData, sessionsElsewhere]
+  );
   const managerPanesWiring = useMemo<ManagerPanesWiring>(
     () => ({
-      sessions: sessionSelectorData ?? [],
+      sessions: selectorSessions,
+      sessionsSearchingElsewhere: sessionsElsewhere === 'loading',
       currentSessionId:
         activeSessionId ||
         getSessionService().getCurrentSessionId() ||
         undefined,
       onSessionSelect: (sessionId) =>
         selectSession(
-          sessionSelectorData?.find(({ id }) => id === sessionId) ?? {
+          selectorSessions.find(({ id }) => id === sessionId) ?? {
             id: sessionId,
           }
         ),
@@ -8929,9 +9812,13 @@ function AppContent({
       onSessionRowCountChange: setSessionRowCount,
       // Recomputed with the list, and every listing has settled whether the
       // index opened before it sets the list.
-      sessionNotice: isSessionIndexDiskFull()
-        ? getI18n().t('commands:slashMessages.errorLoadingSessionsDiskFull')
-        : undefined,
+      sessionNotice:
+        sessionPickLine ??
+        (isSessionIndexDiskFull()
+          ? getI18n().t('commands:slashMessages.errorLoadingSessionsDiskFull')
+          : sessionsElsewhere === 'unavailable'
+            ? getI18n().t('common:sessions.elsewhereUnavailable')
+            : undefined),
       missions: missionsMenuData?.missions ?? [],
       missionsV2: missionsMenuData?.missionsV2 ?? [],
       missionsV2Availability:
@@ -8940,14 +9827,16 @@ function AppContent({
       currentMissionId: missionsMenuData?.currentMissionId ?? null,
       currentMissionV2Id: missionsMenuData?.currentMissionV2Id ?? null,
       ...buildMissionPaneCallbacks(confirmInterrupt, {
-        handleMissionSelect: leavingDroidsView(handleMissionSelect),
-        handleNewMission: leavingDroidsView(handleNewMission),
-        handleExitMission: leavingDroidsView(handleExitMission),
+        handleMissionSelect: leavingForConversation(handleMissionSelect),
+        handleNewMission: leavingForConversation(handleNewMission),
+        handleExitMission: leavingForConversation(handleExitMission),
       }),
       onMissionV2Select: (mission) => {
         const pickerId = missionsMenuData?.requestId;
         requestLeaveSession(
-          leavingDroidsView(() => handleMissionV2Select(mission, pickerId))
+          leavingForConversation(async () => {
+            await handleMissionV2Select(mission, pickerId);
+          })
         );
       },
       missionV2Opening,
@@ -8968,13 +9857,14 @@ function AppContent({
       onMissionRename: handleMissionRename,
       onMissionV2Rename: handleMissionV2Rename,
       onMissionV2Archive: handleMissionV2Archive,
+      onMissionV2Restore: handleMissionV2Restore,
       missionsRenaming: missionsMenuData?.renaming === true,
       onMissionRenamingChange: (renaming) =>
         setMissionsMenuData((current) =>
           current ? { ...current, renaming } : current
         ),
-      missionsPickedVersion,
-      onMissionsVersionPicked: setMissionsPickedVersion,
+      missionsPickedTab,
+      onMissionsTabPicked: setMissionsPickedTab,
       ...(missionsMenuData?.remote
         ? buildRemoteMissionPaneCallbacks(
             missionsMenuData.remote,
@@ -8991,8 +9881,31 @@ function AppContent({
         setSettingsSelectorData(getSettingsService().getSettings());
       },
       settingsEditorStatus,
-      onSettingsTranscriptRenderChanged: redrawSession,
+      onSettingsThemeChanged: redrawSession,
       onActiveOrganizationChanged: refreshManagedSettingsAfterOrgChange,
+      // Mission Control holds the screen, so the display can't switch there.
+      tuiDisplay:
+        tuiDisplayControl && !showMissionControl
+          ? {
+              current: tuiDisplayControl.current,
+              set: (display, source) => {
+                // Switching displays remounts the pane; reopen it on this row.
+                setSettingsInitialRow({
+                  tab: SettingsTab.Preferences,
+                  id: SettingsRowId.TuiDisplay,
+                });
+                const result = tuiDisplayControl.set(display, source);
+                if (result === TuiDisplaySwitch.NoMouse) {
+                  addEmphemeralSystemMessage(getTuiDisplayNoMouseNotice(), {
+                    messageType: MessageType.SystemNotification,
+                    visibility: MessageVisibility.UserOnly,
+                    noticeKey: TuiDisplayNotice.NoMouse,
+                  });
+                }
+                return result;
+              },
+            }
+          : undefined,
       onEditSettingsFile: handleEditSettingsFile,
       onSettingsClose: () => {
         resetSettingsPane();
@@ -9021,11 +9934,13 @@ function AppContent({
         : undefined,
     }),
     [
-      sessionSelectorData,
+      selectorSessions,
+      sessionsElsewhere,
+      sessionPickLine,
       activeSessionId,
       selectSession,
-      missionsPickedVersion,
-      leavingDroidsView,
+      missionsPickedTab,
+      leavingForConversation,
       confirmInterrupt,
       requestLeaveSession,
       handleSessionArchive,
@@ -9049,12 +9964,15 @@ function AppContent({
       handleMissionRename,
       handleMissionV2Rename,
       handleMissionV2Archive,
+      handleMissionV2Restore,
       handleRemoteMissionOpen,
       settingsSelectorData,
       remoteSettingsTarget,
       settingsInitialRow,
       settingsEditorStatus,
       refreshManagedSettingsAfterOrgChange,
+      tuiDisplayControl,
+      showMissionControl,
       handleEditSettingsFile,
       settingsRowCount,
       mcpAuthPending,
@@ -9079,17 +9997,24 @@ function AppContent({
     paneController.closePane();
   }, [paneController]);
 
-  const handleCreateSkillStart = useCallback(
-    async (description: string) => {
-      Metrics.addToCounter(Metric.SKILL_CREATE_COMMAND_CONFIRMED_COUNT, 1);
+  const startSkillCreation = useCallback(
+    async (
+      description: string,
+      workstreamTarget: { sessionId: string; remote: boolean } | null
+    ) => {
       try {
         let created: { skillCreatorMessage: SkillCreatorMessageComponents };
-        if (remoteSessionId) {
+        const remoteSourceId = workstreamTarget
+          ? workstreamTarget.remote
+            ? workstreamTarget.sessionId
+            : undefined
+          : remoteSessionId;
+        if (remoteSourceId) {
           // A droid on another machine keeps running there after the user
           // leaves it, scheduled tasks included.
           created = await createRemoteSkillSession({
             description,
-            sessionId: remoteSessionId,
+            sessionId: remoteSourceId,
             openSession: async (sessionId) => {
               await showDroidSession(sessionId);
             },
@@ -9105,7 +10030,10 @@ function AppContent({
             return;
           }
 
-          const local = await createSkillSession({ description });
+          const local = await createSkillSession({
+            description,
+            sessionId: workstreamTarget?.sessionId,
+          });
 
           // Load the new session via SessionController (updates activeSessionId)
           await loadSessionViaController({ sessionId: local.newSessionId });
@@ -9117,7 +10045,6 @@ function AppContent({
         paneController.closePane();
 
         setTimeout(() => {
-          redrawSession();
           addEmphemeralSystemMessage(skillCreatorMessage.openingLine, {
             messageType: MessageType.SystemNotification,
             visibility: MessageVisibility.UserOnly,
@@ -9147,10 +10074,27 @@ function AppContent({
       loadSessionViaController,
       loadSession,
       paneController,
-      redrawSession,
       addEmphemeralSystemMessage,
       runAgent,
     ]
+  );
+
+  const handleCreateSkillStart = useCallback(
+    async (description: string) => {
+      Metrics.addToCounter(Metric.SKILL_CREATE_COMMAND_CONFIRMED_COUNT, 1);
+      const workstreamTarget = createSkillTargetRef.current;
+      createSkillTargetRef.current = null;
+      // The skill creator runs in the main chat, so Workstream Control,
+      // where /create-skill was typed, closes first.
+      if (workstreamTarget && showWorkstreamControl) {
+        closeWorkstreamControl(() => {
+          void startSkillCreation(description, workstreamTarget);
+        });
+        return;
+      }
+      await startSkillCreation(description, workstreamTarget);
+    },
+    [showWorkstreamControl, closeWorkstreamControl, startSkillCreation]
   );
 
   // From the Droids view the skill creator starts as a new droid instead of
@@ -9206,7 +10150,9 @@ function AppContent({
         });
       },
       onCreateSkillCancel: handleCreateSkillCancel,
-      scheduledTasks,
+      // No chat is on screen in the Droids view, where /loop does not open:
+      // Automations lists only the machine's jobs, the chat keeps its timers.
+      scheduledTasks: showDroidsView ? [] : scheduledTasks,
       cronHistory,
       loopSessionId,
       // A remote droid's loops run in its folder on its machine, never in one
@@ -9267,6 +10213,11 @@ function AppContent({
     ]
   );
 
+  const clearSessionSelector = useCallback(() => {
+    setSessionSelectorData(null);
+    setSessionListMode('browse');
+  }, []);
+
   // Reverse-sync: when a command pane mirrored from hook-owned/command-set state
   // leaves the slot (PaneHost Esc / surface-opening chord close, controller
   // replacement, or reserved preemption), clear the backing state that opened
@@ -9289,16 +10240,14 @@ function AppContent({
           break;
         case PaneKind.Compress:
           // Closing because processing started (confirm -> in-flight) is not a
-          // dismissal: keep the compaction state so the "Compressing history..."
+          // dismissal: keep the compaction state so the "Compacting conversation…"
           // status keeps rendering. Only a real idle dismissal resets it.
           if (!isCompactProcessingRef.current) {
             resetCompressionState();
           }
           break;
         case PaneKind.Sessions:
-          setSessionSelectorData(null);
-          setSessionListMode('browse');
-          redrawSession();
+          clearSessionSelector();
           break;
         case PaneKind.Missions:
           setMissionsMenuData(null);
@@ -9349,7 +10298,7 @@ function AppContent({
     [
       reviewManager,
       resetCompressionState,
-      redrawSession,
+      clearSessionSelector,
       droidsMenu,
       skillsMenu,
       pluginMenu,
@@ -9366,36 +10315,45 @@ function AppContent({
   // reserved surface needs the input slot while a command pane is open, evict
   // the command pane with a receipt and do NOT restore it (manual reopen only).
   // Reserved surfaces render via the fallback ternary (tool approval, AskUser,
-  // file-restore, mission-onboarding, folder-trust) or their own panes
-  // (token-limit -> Limits, IDE prompt -> Ide) once the slot is free, so this
+  // file-restore, mission-onboarding) or their own panes (token-limit ->
+  // Limits, IDE prompt -> Ide, folder-trust) once the slot is free, so this
   // only evicts an open command pane that would otherwise hide them. Eviction
   // reuses `closePane(Preempted) -> onPaneClose -> handlePaneClose`, which
   // clears the command pane's backing state (the m1 reverse-sync); the reserved
   // surfaces keep their own resolvers. A typed input draft is untouched here, so
-  // it survives in `chatDraftRef` and is restored when the reserved surface
+  // it survives in the composer store and is restored when the reserved surface
   // resolves and `ChatInput` remounts. Placed before the command-pane mirror
   // effects so a token-limit/IDE condition evicts a foreign pane before its own
   // pane opens.
   // A prompt parked behind the Droids view waits there, so it must not evict
-  // the panes the view opens.
+  // the panes the view opens. Workstream Control answers the session's prompt
+  // in place, so a pane it opens while one waits stays.
   const reservedSurfaceState = useMemo<ReservedSurfaceState>(
     () => ({
-      toolApproval: Boolean(pendingConfirmation) && !showDroidsView,
-      askUser: Boolean(pendingAskUser) && !showDroidsView,
+      toolApproval:
+        Boolean(pendingConfirmation) &&
+        !showDroidsView &&
+        !workstreamControlShown,
+      askUser:
+        Boolean(pendingAskUser || isQueuedAskUserActive) &&
+        !showDroidsView &&
+        !workstreamControlShown,
       tokenLimit: Boolean(tokenLimitChoice),
       idePrompt: ideExtensionPromptState.show || ideInstanceSelectorState.show,
-      folderTrust: Boolean(cwdTrustPrompt),
+      folderTrust: cwdTrustPromptPath !== null,
       fileRestore: Boolean(fileRestoreData),
       missionOnboarding: showMissionOnboarding || missionGateEvaluating,
     }),
     [
       pendingConfirmation,
       pendingAskUser,
+      isQueuedAskUserActive,
       showDroidsView,
+      workstreamControlShown,
       tokenLimitChoice,
       ideExtensionPromptState.show,
       ideInstanceSelectorState.show,
-      cwdTrustPrompt,
+      cwdTrustPromptPath,
       fileRestoreData,
       showMissionOnboarding,
       missionGateEvaluating,
@@ -9432,6 +10390,7 @@ function AppContent({
         mode: compressionMode,
         currentSessionId: activeSessionId || undefined,
       }) satisfies CompressPanePayload,
+    onRefused: handlePaneClose,
     deps: [
       showCompactConfirm,
       isCompactProcessing,
@@ -9461,6 +10420,7 @@ function AppContent({
         canManageOverage: tokenLimitChoice?.canManageOverage,
         isCurrentModelCore: tokenLimitChoice?.isCurrentModelCore,
       }) satisfies LimitsPanePayload,
+    onRefused: handlePaneClose,
     deps: [tokenLimitChoice],
   });
 
@@ -9484,12 +10444,25 @@ function AppContent({
             initialConnectedInstance:
               ideInstanceSelectorState.initialConnectedInstance,
           } satisfies IdePanePayload),
+    onRefused: handlePaneClose,
     deps: [
       ideExtensionPromptState.show,
       ideExtensionPromptState.isUpdate,
       ideInstanceSelectorState.show,
       ideInstanceSelectorState.initialConnectedInstance,
     ],
+  });
+
+  // A pane that takes the slot from the folder trust pane leaves the folder
+  // waiting, and the trust pane takes the slot back once it frees.
+  usePaneStateMirror({
+    paneControllerRef,
+    kind: PaneKind.FolderTrust,
+    isOpen:
+      cwdTrustPromptPath !== null &&
+      (paneController.activePane === null ||
+        paneController.activePane.kind === PaneKind.FolderTrust),
+    deps: [cwdTrustPromptPath, paneController.activePane?.kind],
   });
 
   // Mirror the tall manager surfaces onto their bottom panes (§4 Manager
@@ -9501,6 +10474,8 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Sessions,
     isOpen: Boolean(sessionSelectorData),
+    // A refused list was never drawn, so it leaves nothing to redraw.
+    onRefused: clearSessionSelector,
     deps: [sessionSelectorData],
   });
 
@@ -9508,6 +10483,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Missions,
     isOpen: Boolean(missionsMenuData),
+    onRefused: handlePaneClose,
     deps: [missionsMenuData],
   });
 
@@ -9515,6 +10491,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Settings,
     isOpen: Boolean(settingsSelectorData || remoteSettingsTarget),
+    onRefused: handlePaneClose,
     deps: [settingsSelectorData, remoteSettingsTarget],
   });
 
@@ -9522,6 +10499,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Mcp,
     isOpen: showMcpManager,
+    onRefused: handlePaneClose,
     deps: [showMcpManager],
   });
 
@@ -9529,6 +10507,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Droids,
     isOpen: droidsMenu.show,
+    onRefused: handlePaneClose,
     deps: [droidsMenu.show],
   });
 
@@ -9536,6 +10515,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Skills,
     isOpen: skillsMenu.show,
+    onRefused: handlePaneClose,
     deps: [skillsMenu.show],
   });
 
@@ -9543,6 +10523,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Plugins,
     isOpen: pluginMenu.show,
+    onRefused: handlePaneClose,
     deps: [pluginMenu.show],
   });
 
@@ -9550,6 +10531,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Hooks,
     isOpen: hooksManager.show,
+    onRefused: handlePaneClose,
     deps: [hooksManager.show],
   });
 
@@ -9565,6 +10547,7 @@ function AppContent({
     paneControllerRef,
     kind: PaneKind.Review,
     isOpen: reviewManager.show,
+    onRefused: handlePaneClose,
     deps: [reviewManager.show],
   });
 
@@ -9592,27 +10575,17 @@ function AppContent({
       if (isSpecMode && specModeModel !== undefined) {
         const currentSpecModel = specModeModel;
         if (modelId === currentSpecModel) return;
-        const defaultEffort = getTuiModelConfig(modelId).defaultReasoningEffort;
-        const result = await switchSpecModeModelWithNotice(
+        await switchSpecModeModelWithNotice(
           modelId,
-          defaultEffort
+          getTuiModelConfig(modelId).defaultReasoningEffort
         );
-        if (!result.success) return;
-        void updateSettings({
-          specModeModelId: modelId,
-          specModeReasoningEffort: defaultEffort,
-          ...(interactionMode !== null && { interactionMode }),
-        });
       } else {
         const currentModel = mainModel;
         if (modelId === currentModel) return;
-        const defaultEffort = getTuiModelConfig(modelId).defaultReasoningEffort;
-        const result = await switchModelWithNotice(modelId, defaultEffort);
-        if (!result.success) return;
-        void updateSettings({
+        await switchModelWithNotice(
           modelId,
-          reasoningEffort: defaultEffort,
-        });
+          getTuiModelConfig(modelId).defaultReasoningEffort
+        );
       }
     },
     [
@@ -9621,7 +10594,6 @@ function AppContent({
       specModeModel,
       switchModelWithNotice,
       switchSpecModeModelWithNotice,
-      updateSettings,
     ]
   );
 
@@ -9655,12 +10627,18 @@ function AppContent({
     let explicitFormattedReasoning = '';
     let formattedReasoning = '';
     if (supportedEfforts.length > 0) {
-      const reasoningEffort =
+      const savedReasoningEffort =
         routedModelId !== null
           ? routedReasoningEffort
           : isSpecMode && hasExplicitSpecModel
             ? specReasoningEffort
             : mainReasoningEffort;
+      // The footer names the level a turn runs, which a rule can step down.
+      const reasoningEffort = getSessionTurnReasoningEffort(
+        routedModelId ?? modelId,
+        savedReasoningEffort,
+        sessionModelSource
+      );
 
       const isSupported =
         reasoningEffort !== null && supportedEfforts.includes(reasoningEffort);
@@ -9684,12 +10662,26 @@ function AppContent({
     // Check if we should show the spec mode hint
     const showSpecHint = isSpecMode && !hasExplicitSpecModel;
 
+    // Fusion is dormant in Spec mode, where the spec model applies.
+    if (sessionFusion === true && !isSpecMode) {
+      const fusionText = getFusionDisplayName();
+      return {
+        modelText:
+          fusionText + (formattedReasoning ? ` ${formattedReasoning}` : ''),
+        explicitModelText:
+          fusionText +
+          (explicitFormattedReasoning ? ` ${explicitFormattedReasoning}` : ''),
+        showSpecHint,
+      };
+    }
+
     return {
       modelText,
       explicitModelText,
       showSpecHint,
     };
   }, [
+    sessionFusion,
     interactionMode,
     autonomyLevel,
     mainModel,
@@ -9698,6 +10690,8 @@ function AppContent({
     specReasoningEffort,
     routedModel,
     routedReasoningEffort,
+    modelPolicy,
+    sessionModelSource,
   ]);
 
   const missionModelLabelInfo =
@@ -9746,7 +10740,11 @@ function AppContent({
     isRewindProcessing,
     isCancelling,
     isStartingNewSession,
-    sessionStatus,
+    // A manual compaction waits on connection and session load before the
+    // daemon reports Compressing; show progress from confirmation.
+    sessionStatus: isCompactProcessing
+      ? AgentStatusState.Compressing
+      : sessionStatus,
     isPendingSpecEditConfirmation,
     isInvokingTools,
     plannedActionCount,
@@ -9778,13 +10776,14 @@ function AppContent({
       })()
     : [textSegment(modelLabelInfo.modelText, { color: COLORS.text.primary })];
 
-  const statusBannerHint = getStatusBannerHint({
+  const statusBannerPhase = {
     isRewindProcessing,
     isInterruptPending:
       escInterruptRequestedRef.current &&
       sessionStatus !== AgentStatusState.Idle,
     isStartingNewSession,
-  });
+  };
+  const statusBannerHint = getStatusBannerHint(statusBannerPhase);
   const managedChatWarningDescription =
     getSettingsService().getChatWarningDescription();
   const sanitizedOrganizationChatWarningDescription =
@@ -9803,7 +10802,7 @@ function AppContent({
       }
 
       const disabledSegment = textSegment(
-        getI18n().t('common:statusBar.autoCompressionOff'),
+        getI18n().t('common:statusBar.autoCompactionOff'),
         {
           color: AUTONOMY_INDICATOR_COLOR,
         }
@@ -9819,14 +10818,8 @@ function AppContent({
         disabledSegment,
       ];
     };
-    const splitAutonomyHint = (key: string) => {
-      const [label, description] = getI18n()
-        .t(key)
-        .split(/\s[·-]\s/, 2);
-      return { label, description };
-    };
     const autonomySegments = (key: string): TerminalSegment[] => {
-      const { label, description } = splitAutonomyHint(key);
+      const { label, description } = splitAutonomyLabel(getI18n().t(key));
       const labelSegment = textSegment(label, {
         color: AUTONOMY_INDICATOR_COLOR,
       });
@@ -9849,7 +10842,7 @@ function AppContent({
         ? [textSegment(' ')]
         : withAutoCompactionOffHint([]);
     }
-    if (bashMode.isActive) {
+    if (isBashMode) {
       return withAutoCompactionOffHint([
         textSegment(
           bashMode.isExecuting
@@ -9891,13 +10884,55 @@ function AppContent({
     ]);
   })();
 
+  // Over a full-screen surface, a pane that can be a modal draws over the
+  // whole screen, which keeps its layout beneath; any other pane takes the
+  // input slot. The Droids view and Mission Control draw their panes inside;
+  // Workstream Control shows on Mission Control's screen.
+  const modalPane =
+    paneController.activePane &&
+    PANE_REGISTRY[paneController.activePane.kind].modal &&
+    !showDroidsView &&
+    (workstreamControlShown || (isFullscreen && !showMissionControl))
+      ? paneController.activePane
+      : null;
+  const slotPane = modalPane ? null : paneController.activePane;
   const withProgramStatus = (screen: ReactNode): ReactNode => (
     <>
       <ProgramStatusReporter
         key={effectiveSessionId}
         sessionId={effectiveSessionId}
+        workstream={
+          missionRosterModel?.identity?.kind ===
+          MissionV2SessionKind.Orchestrator
+            ? getWorkstreamRunState(missionRosterModel, {
+                prioritizeWorkerAttention: true,
+              })
+            : undefined
+        }
       />
-      {screen}
+      <TranscriptShellSearchDialectContext.Provider value={shellSearchDialect}>
+        {screen}
+      </TranscriptShellSearchDialectContext.Provider>
+      {modalPane && (
+        <PaneProviders
+          customModelsWiring={customModelsWiring}
+          modelSelectorWiring={modelSelectorWiring}
+          pickerPanesWiring={pickerPanesWiring}
+          btwPaneWiring={btwPaneWiring}
+          managerPanesWiring={managerPanesWiring}
+          flowPanesWiring={flowPanesWiring}
+          confirmInterruptWiring={confirmInterruptWiring}
+        >
+          <PaneHost
+            activePane={modalPane}
+            onClosePane={paneController.closePane}
+            fallback={null}
+            terminalRows={terminalHeight}
+            width={terminalWidth}
+            modal
+          />
+        </PaneProviders>
+      )}
     </>
   );
 
@@ -9907,13 +10942,8 @@ function AppContent({
     return withProgramStatus(null);
   }
 
-  const messagePane = (
-    // Never key this Box (or any ancestor of MessageList) by view state such
-    // as plan windowing: a key flip remounts MessageList, which rebuilds the
-    // transcript commit ledger as 'initial' (no epoch-reset notification, no
-    // terminal clear) and Ink's <Static> replays the entire committed
-    // transcript below the live screen (CLI-1708).
-    <Box flexDirection="column" width="100%">
+  const conversationBanners = (
+    <>
       {daemonStartupFailed && isConversationEmpty && (
         <Box width={inputBoxWidth} justifyContent="center" marginBottom={1}>
           <Banner
@@ -9944,68 +10974,97 @@ function AppContent({
           />
         </Box>
       )}
+    </>
+  );
+
+  const transcriptHistoryPanel = transcriptHistory ? (
+    <TranscriptHistoryPanel
+      historyWindow={transcriptHistory.window}
+      contentWidth={contentWidth}
+      maxRows={transcriptHistoryMaxRows}
+      error={transcriptHistory.error}
+      showThinking={getSettingsService().getShowThinkingInMainView()}
+      repaintKey={staticKey}
+      onPageHeight={recordTranscriptHistoryPageHeight}
+      remoteImageScope={remoteImageScope}
+    />
+  ) : null;
+
+  const messagePane = (
+    // Never key this Box (or any ancestor of MessageList) by view state such
+    // as plan windowing: a key flip remounts MessageList, which rebuilds the
+    // transcript commit ledger as 'initial' (no epoch-reset notification, no
+    // terminal clear) and Ink's <Static> replays the entire committed
+    // transcript below the live screen (CLI-1708).
+    <Box flexDirection="column" width="100%">
+      {conversationBanners}
       <Box width={contentBoxWidth} flexDirection="column">
         {showDetailedTranscript ? (
           <StaticDetailedTranscriptPanel
-            messages={detailedTranscriptMessages}
+            messages={detailedTranscript.messages}
             contentWidth={contentWidth}
             isConversationEmpty={isConversationEmpty}
             staticKey={transcriptStaticKey}
-          />
-        ) : transcriptHistory ? (
-          <TranscriptHistoryPanel
-            historyWindow={transcriptHistory.window}
-            contentWidth={contentWidth}
-            maxRows={transcriptHistoryMaxRows}
-            error={transcriptHistory.error}
+            remoteImageScope={detailedTranscript.imageScope}
+            level={detailedTranscript.level}
+            windowHeader={detailedTranscript.windowHeader}
             showThinking={getSettingsService().getShowThinkingInMainView()}
-            onPageHeight={recordTranscriptHistoryPageHeight}
+            askedQuestion={detailedTranscript.askedQuestion}
           />
         ) : (
-          <ProfiledRegion id="MessageList">
-            <MessageList
-              groupedMessages={mainChatMessages}
-              contentWidth={contentWidth}
-              headerWidth={inputBoxWidth}
-              staticKey={staticKey}
-              isConversationEmpty={isConversationEmpty}
-              incrementalRenderingEnabled={incrementalRenderingEnabled}
-              showThinking={getSettingsService().getShowThinkingInMainView()}
-              permissionToolIds={permissionExecuteToolIds}
-              staticToolIds={permissionStaticToolIds}
-              pendingPermissionToolIds={pendingPermissionToolIds}
-              toolInputOverridesById={permissionToolInputOverridesById}
-              liveTailMaxRows={
-                paneController.activePane
-                  ? STREAMING_TAIL_RESERVE_ROWS
-                  : streamingLiveTailMaxRows
-              }
-              // An epoch reset (retracted segment or order violation) re-emits
-              // the committed ledger; the full replacement replays it so the
-              // terminal holds exactly one ordered copy of the transcript.
-              onStaticEpochReset={redrawSession}
-              activeMachineId={remoteDroid?.machineId}
-              activeMachineName={remoteDroid?.machine}
-            />
-          </ProfiledRegion>
+          (transcriptHistoryPanel ?? (
+            <ProfiledRegion id="MessageList">
+              <MessageList
+                groupedMessages={mainChatMessages}
+                contentWidth={contentWidth}
+                headerWidth={inputBoxWidth}
+                staticKey={staticKey}
+                sessionId={effectiveSessionId ?? undefined}
+                isConversationEmpty={isConversationEmpty}
+                incrementalRenderingEnabled={incrementalRenderingEnabled}
+                showThinking={getSettingsService().getShowThinkingInMainView()}
+                permissionToolIds={permissionExecuteToolIds}
+                staticToolIds={permissionStaticToolIds}
+                pendingPermissionToolIds={pendingPermissionToolIds}
+                toolInputOverridesById={permissionToolInputOverridesById}
+                liveTailMaxRows={
+                  paneController.activePane
+                    ? STREAMING_TAIL_RESERVE_ROWS
+                    : streamingLiveTailMaxRows
+                }
+                // An epoch reset (retracted segment or order violation) re-emits
+                // the committed ledger; the full replacement replays it so the
+                // terminal holds exactly one ordered copy of the transcript.
+                onStaticEpochReset={replaySession}
+                onCommit={onMainScreenCommit}
+                activeMachineId={remoteDroid?.machineId}
+                activeMachineName={remoteDroid?.machine}
+                remoteImageScope={remoteImageScope}
+                isAgentActive={isAgentActive}
+                isSessionPromptActive={isSessionPromptActive}
+              />
+            </ProfiledRegion>
+          ))
         )}
       </Box>
     </Box>
   );
 
-  // The running-turn status/spinner row. It renders inside the input-area
-  // fallback (below), and is also handed to PaneHost as `reservedChrome` so it
-  // stays visible ABOVE an open pane mid-stream instead of being replaced by it
-  // (RENDER-008, DISPATCH-008). Null when idle so an idle pane gains no row.
+  const statusSpinner = statusBanner ? (
+    <Text color={COLORS.primary}>
+      <Spinner
+        preset={statusBanner.preset}
+        intervalMs={statusBanner.intervalMs}
+      />
+    </Text>
+  ) : null;
+  const statusLineWidth = Math.max(1, contentBoxWidth - 2);
+
+  // The running-turn status/spinner row of the input-area fallback (below).
   const agentStatusBannerContent = statusBanner ? (
     <Box marginTop={1} marginBottom={1} paddingLeft={1} width={contentBoxWidth}>
       <Text>
-        <Text color={COLORS.primary}>
-          <Spinner
-            preset={statusBanner.preset}
-            intervalMs={statusBanner.intervalMs}
-          />
-        </Text>
+        {statusSpinner}
         {renderTerminalLine(
           [
             textSegment(statusBanner.text, {
@@ -10013,31 +11072,131 @@ function AppContent({
             }),
             textSegment(` ${statusBannerHint}`, {
               color: COLORS.text.muted,
-              dim: true,
             }),
           ],
-          Math.max(1, contentBoxWidth - 2)
+          statusLineWidth
         )}
       </Text>
     </Box>
   ) : null;
 
+  // The same status while a pane holds the input slot: one row directly above
+  // the pane instead of being replaced by it (RENDER-008, DISPATCH-008). Esc
+  // closes the pane before it can stop the run, so the row does not offer it.
+  // PaneHost charges the pane's height budget for the row only when it exists.
+  const paneStatusSegments = paneStatusLine({
+    status: statusBanner?.text,
+    hint: getStatusBannerHint({ ...statusBannerPhase, isEscClaimed: true }),
+    queuedCount: pendingQueuedMessages.length,
+    width: statusLineWidth,
+  });
+  const paneStatusRow = paneStatusSegments ? (
+    <Box paddingLeft={1} width={contentBoxWidth}>
+      <Text>
+        {statusSpinner}
+        {renderTerminalLine(paneStatusSegments, statusLineWidth)}
+      </Text>
+    </Box>
+  ) : null;
+
+  // The main chat's queued AskUser form, which Workstream Control's card
+  // also draws for the session on screen.
+  const renderQueuedAskUserForm = (
+    prompt: QueuedAskUserPrompt,
+    {
+      width,
+      isFocused = true,
+      reservedRows,
+      onReadInFull,
+    }: {
+      width: number;
+      isFocused?: boolean;
+      reservedRows?: number;
+      onReadInFull?: () => void;
+    }
+  ) => (
+    <QueuedAskUserForm
+      prompt={prompt}
+      place={promptPlace}
+      requests={queuedAskUser.requests}
+      formState={queuedAskUser.formState}
+      round={queuedAskUser.round}
+      rounds={queuedAskUser.pendingSetCount}
+      onFormStateChange={queuedAskUser.updateFormState}
+      onComplete={queuedAskUser.completeSet}
+      onNavigatePastEdge={queuedAskUser.showAdjacentSet}
+      onClose={queuedAskUser.close}
+      onDismiss={queuedAskUser.dismiss}
+      width={width}
+      reservedRows={reservedRows}
+      typingGuard={askUserTypingGuard}
+      isFocused={isFocused}
+      onReadInFull={onReadInFull}
+    />
+  );
+  const queuedAskUserPrompt = queuedAskUser.current;
+  const workstreamOnScreenPrompts: WorkstreamOnScreenPrompts = {
+    queuedAskUser:
+      isQueuedAskUserActive && queuedAskUserPrompt
+        ? {
+            set: queuedAskUserPrompt,
+            state: queuedAskUser.formState,
+            render: (props) =>
+              renderQueuedAskUserForm(queuedAskUserPrompt, props),
+            requests: queuedAskUser.requests,
+          }
+        : undefined,
+    openQueuedAskUser: queuedAskUser.open,
+    askUserFormStateFor: queuedAskUser.formStateFor,
+    updateAskUserFormStateFor: queuedAskUser.updateFormStateFor,
+    defaultAutonomyLevel: defaultAutonomyLevel ?? undefined,
+  };
+  // Until its roster loads, a confirmation waiting keeps its place.
+  const workstreamControlDrawn =
+    workstreamControlShown &&
+    (Boolean(missionRoster.model) || !pendingConfirmation);
+  // Workstream Control draws an open pane in its orchestrator's pane, in
+  // place of the status row and composer, rather than giving it the screen.
+  const workstreamControlHostsPane =
+    workstreamControlShown && Boolean(missionRoster.model);
+  const workstreamControlPane =
+    workstreamControlHostsPane && slotPane
+      ? (paneWidth: number, paneRows: number) => (
+          <PaneHost
+            activePane={slotPane}
+            onClosePane={paneController.closePane}
+            fallback={null}
+            terminalRows={paneRows}
+            width={paneWidth}
+          />
+        )
+      : undefined;
+  // The margins, then the status row, give way before the one row of the
+  // non-blocking (async) AskUser form's "Too short" notice.
+  const queuedAskUserSpareRows =
+    (isFullscreen ? getFullscreenPinnedRows(terminalHeight) : terminalHeight) -
+    askUserPromptHintRows -
+    1;
+  const queuedAskUserMargin = queuedAskUserSpareRows >= 3 ? 1 : 0;
+  const queuedAskUserStatusRows = queuedAskUserSpareRows >= 1 ? 1 : 0;
   const inputAreaFallback = showDetailedTranscript ? (
     <Box width={contentBoxWidth} flexDirection="column" paddingY={1}>
-      {pendingAskUser && 'questions' in pendingAskUser && (
-        <Box marginBottom={1}>
-          <AskUserReadOnlyPreview
-            questions={pendingAskUser.questions}
-            state={askUserFormState}
-            width={contentBoxWidth}
-          />
+      {detailedTranscript.level ? (
+        getTranscriptViewFooterLines(
+          detailedTranscript.level,
+          contentBoxWidth
+        ).map((line) => (
+          <Box key={line} justifyContent="center">
+            <Text color={COLORS.text.muted}>{line}</Text>
+          </Box>
+        ))
+      ) : (
+        <Box justifyContent="center">
+          <Text color={COLORS.text.muted}>
+            {getI18n().t('common:hints.pressCtrlOOrEscToReturn')}
+          </Text>
         </Box>
       )}
-      <Box justifyContent="center">
-        <Text color={COLORS.text.muted}>
-          {getI18n().t('common:hints.pressCtrlOOrEscToReturn')}
-        </Text>
-      </Box>
     </Box>
   ) : missionGateEvaluating ? (
     <Box width={terminalWidth} paddingLeft={1}>
@@ -10100,10 +11259,34 @@ function AppContent({
         }}
       />
     </Box>
-  ) : showBgProcessManager ? (
-    <Box width={terminalWidth} key="bg-process-manager">
-      <BgProcessManager onClose={() => setShowBgProcessManager(false)} />
-    </Box>
+  ) : workstreamControlDrawn ? (
+    missionRoster.model ? (
+      <WorkstreamControlOverlay
+        ref={workstreamControlRef}
+        roster={{ ...missionRoster, model: missionRoster.model }}
+        width={terminalWidth}
+        onChatCommand={runWorkstreamControlCommand}
+        onOpenDroidsView={
+          droidsViewEnabled
+            ? handleOpenDroidsViewFromWorkstreamControl
+            : undefined
+        }
+        onOpenHelp={openWorkstreamControlHelp}
+        covered={modalPane !== null}
+        exitArmed={ctrlCPressed}
+        pane={workstreamControlPane}
+        onPreemptPane={preemptWorkstreamPane}
+        onSessionCommand={runWorkstreamSessionCommand}
+        onScreenPrompts={workstreamOnScreenPrompts}
+        routeHandBack={routeHandBack}
+        keepHandedBackDraft={(store) => {
+          keepHandedBackDraft(store, {
+            conversationDrafts: droidsView.conversationDrafts.current,
+            shownSessionId: getSessionService().getCurrentSessionId(),
+          });
+        }}
+      />
+    ) : null
   ) : showMissionControl && !pendingConfirmation ? (
     <MissionControlOverlay
       ref={missionControlRef}
@@ -10132,20 +11315,9 @@ function AppContent({
           });
         }}
         onSpecModelSet={async (model, effort) => {
-          const [result] = await Promise.all([
-            switchSpecModeModel(model, effort),
-            updateSettings({
-              specModeModelId: model,
-              specModeReasoningEffort: effort,
-            }),
-          ]);
-          if (!result.success) {
-            logWarn('[App] Spec mode model switch failed (config)', {
-              cause: result.error || 'Unknown error',
-            });
-            return;
+          if (await switchSpecModeModelWithNotice(model, effort)) {
+            redrawSession();
           }
-          redrawSession();
         }}
         onSpecModelCleared={async () => {
           await updateSettings({
@@ -10191,6 +11363,7 @@ function AppContent({
           (f) => ({ ...f, capturedAt: 0 })
         )}
         evictedFiles={fileRestoreData.snapshotInfo.evictedFiles}
+        cwd={fileRestoreData.cwd}
         createdFiles={fileRestoreData.snapshotInfo.createdFiles.map((f) => ({
           ...f,
           createdAt: 0,
@@ -10215,53 +11388,84 @@ function AppContent({
       <BatchToolConfirmationMessage
         key={pendingApprovalDetailsKey ?? undefined}
         confirmationDetails={pendingConfirmation}
+        place={promptPlace}
+        request={pendingConfirmationRequestId}
+        draft={pendingConfirmationDraft}
         ctrlCPressed={ctrlCPressed}
         isFocused
         width={terminalWidth}
         ideClient={ideClient}
-        onSpecNewSessionHandoff={handleSpecNewSessionHandoff}
+        onSpecNewSessionHandoff={
+          isMissionV2 ? undefined : handleSpecNewSessionHandoff
+        }
         onReasoningCycle={handleReasoningCycle}
         defaultAutonomyLevel={defaultAutonomyLevel ?? undefined}
         pendingPermissionCount={pendingPermissionCount}
         pendingPermissionTotal={pendingPermissionTotal}
       />
-      {droidsViewPromptHint}
+      {promptHint && <Box marginLeft={APPROVAL_TEXT_INDENT}>{promptHint}</Box>}
     </Box>
   ) : pendingAskUser && 'picker' in pendingAskUser ? (
-    <Box marginLeft={ASK_USER_INDENT} flexDirection="column">
-      {optionsPickerForm && (
-        <OptionsPicker
-          request={pendingAskUser.picker}
-          onComplete={(result) => {
-            resolvePickerSelection(pendingAskUser.toolCallId, result);
-          }}
-          onCancel={() => {
-            rejectAskUserAnswers(pendingAskUser.toolCallId);
-          }}
-          width={Math.max(1, terminalWidth - ASK_USER_INDENT)}
-          state={optionsPickerForm.state}
-          onStateChange={optionsPickerForm.onStateChange}
-        />
+    <PendingUserInputPrompt
+      prompt={pendingAskUser}
+      place={promptPlace}
+      width={terminalWidth}
+      // A pane drawn over the whole screen has the keys.
+      isFocused={!modalPane}
+      typingGuard={askUserTypingGuard}
+      pickerForm={optionsPickerForm}
+      askUserState={queuedAskUser.formStateFor(pendingAskUser.toolCallId)}
+      onAskUserStateChange={(state) => {
+        queuedAskUser.updateFormStateFor(pendingAskUser.toolCallId, state);
+      }}
+      hint={promptHint}
+    />
+  ) : isQueuedAskUserActive && queuedAskUser.current ? (
+    <Box flexDirection="column" width="100%">
+      <Box
+        marginTop={queuedAskUserMargin}
+        marginLeft={PENDING_USER_INPUT_INDENT}
+        flexDirection="column"
+      >
+        {renderQueuedAskUserForm(queuedAskUser.current, {
+          width: Math.max(1, terminalWidth - PENDING_USER_INPUT_INDENT),
+          isFocused: !modalPane,
+          // The top margin above, and the status row and its margin below.
+          reservedRows:
+            2 * queuedAskUserMargin +
+            queuedAskUserStatusRows +
+            askUserPromptHintRows,
+          onReadInFull: readAskedQuestionInFull,
+        })}
+        {promptHint}
+      </Box>
+      {/* Below the form, so the form stays put as Droid starts and stops
+          working. The pane status row leaves out the Esc hint because Esc
+          closes the form. Its row stays while the turn is idle: an inline
+          renderer cannot redraw the rows a shrinking frame leaves behind. */}
+      {queuedAskUserStatusRows > 0 && (
+        <Box marginTop={queuedAskUserMargin} height={1}>
+          {paneStatusRow}
+        </Box>
       )}
-      {droidsViewPromptHint}
     </Box>
   ) : pendingAskUser ? (
-    <Box marginLeft={ASK_USER_INDENT} flexDirection="column">
-      <AskUserConfirmation
-        questions={pendingAskUser.questions}
-        onComplete={(answers) => {
-          resolveAskUserAnswers(pendingAskUser.toolCallId, answers);
-        }}
-        onCancel={() => {
-          rejectAskUserAnswers(pendingAskUser.toolCallId);
-        }}
-        isFocused
-        width={Math.max(1, terminalWidth - ASK_USER_INDENT)}
-        state={askUserFormState}
-        onStateChange={setAskUserFormState}
-      />
-      {droidsViewPromptHint}
-    </Box>
+    <PendingUserInputPrompt
+      prompt={pendingAskUser}
+      place={promptPlace}
+      width={terminalWidth}
+      pickerForm={optionsPickerForm}
+      askUserState={queuedAskUser.formStateFor(pendingAskUser.toolCallId)}
+      onAskUserStateChange={(state) => {
+        queuedAskUser.updateFormStateFor(pendingAskUser.toolCallId, state);
+      }}
+      isFocused={!modalPane}
+      typingGuard={askUserTypingGuard}
+      // The live "Ask User" call row above the form and the margin above it.
+      reservedRows={2 + askUserPromptHintRows}
+      onReadInFull={readAskedQuestionInFull}
+      hint={promptHint}
+    />
   ) : (
     <Box flexDirection="column" width="100%">
       <Box flexDirection="column">
@@ -10276,17 +11480,12 @@ function AppContent({
             />
           )}
 
-        {showCompactConfirm && isCompactProcessing && (
-          <Box width={contentBoxWidth} marginTop={1}>
-            <CompactionConfirmation
-              currentSessionId={activeSessionId || undefined}
-              isProcessing
-              instructions={compressionInstructions}
-              mode={compressionMode}
-              variant="status"
-              width={Math.min(contentBoxWidth, 78)}
-            />
-          </Box>
+        {isCompactProcessing && (
+          <CompactionConfirmation
+            instructions={compressionInstructions}
+            variant="status"
+            width={Math.min(contentBoxWidth, 78)}
+          />
         )}
 
         {/* Pending queued user messages from SSM */}
@@ -10303,14 +11502,13 @@ function AppContent({
         {showMissionIntro && (
           <MissionIntro
             title={missionIntroTitle}
-            machines={missionV2Machines}
-            defaultMachineLabel={missionV2DefaultMachineLabel}
+            leadTags={effectiveSessionTags ?? undefined}
           />
         )}
 
-        {/* Agent Status Indicator — pinned above chat input (also mirrored above
-            an open pane via PaneHost `reservedChrome`). The spacer keeps the row
-            reserved when idle so the input does not jump when the spinner starts. */}
+        {/* Agent Status Indicator — pinned above chat input. The spacer keeps the
+            row reserved when idle so the input does not jump when the spinner
+            starts. */}
         {agentStatusBannerContent ?? <Box marginTop={1} />}
 
         {/* Header row above input: autonomy indicator (left) + model name (right) */}
@@ -10359,6 +11557,20 @@ function AppContent({
             </Text>
           </Box>
         )}
+        {!allModelsBlocked &&
+          isConversationEmpty &&
+          shouldShowNoPlanNotice({
+            hasActiveSubscription,
+            remoteSessionModels,
+            hasLocalCustomModel: () =>
+              getSettingsService().hasAllowedCustomModel(),
+          }) && (
+            <Box marginLeft={1} marginBottom={0}>
+              <Text color={COLORS.warning}>
+                {getI18n().t('common:appMessages.noPlanNotice')}
+              </Text>
+            </Box>
+          )}
 
         <ProfilerOverlay />
         <MigrationStatusRow
@@ -10368,47 +11580,31 @@ function AppContent({
 
         <ProfiledRegion id="ChatInput">
           <ChatInput
-            onEmptyLeft={
-              composerNavigationHandlers[composerNavigation.emptyLeft]
-            }
-            // Stays undefined when nothing can open: the input expands
-            // collapsed pastes before calling it.
-            onDroidsViewShortcut={
-              composerNavigationHandlers[composerNavigation.droidsViewShortcut]
-            }
+            navigation={getChatInputNavigation(
+              composerNavigation,
+              composerNavigationHandlers,
+              openShortcutsPane
+            )}
             currentModel={mainModel ?? ''}
-            onSubmit={handleSubmit}
+            onSubmit={handleComposerSubmit}
             restoreDraftOnRejectedSubmit
             onRewindShortcut={handleOpenRewindMenu}
-            initialValue={chatDraftRef.current}
-            initialCursorPosition={chatCursorPositionRef.current}
+            composerStore={composerPort.store}
+            promptStash={composerPort.stash ?? undefined}
+            onDraftEdited={dismissUpdateNoticeAfterDraftEdit}
             // Present only until App records this mount's consumption, so a
-            // later composer remount restores `chatDraftRef` without
+            // later composer remount restores the stored draft without
             // reopening a menu the user already dismissed.
             suggestInitialValueOnMount={Boolean(initialDraft)}
             initialRandomPlaceholder={initialPlaceholder}
-            draftAttachments={chatDraftAttachments}
-            setDraftAttachments={setChatDraftAttachments}
-            draftPastedBlocksRef={chatDraftPastedBlocksRef}
-            onInputChange={(value) => {
-              if (value !== chatDraftRef.current) {
-                dismissUpdateNoticeAfterDraftEdit();
-              }
-              setChatInputValue(value, { updateInput: false });
-            }}
-            onCursorPositionChange={(position) => {
-              chatCursorPositionRef.current = position;
-            }}
             width={inputBoxWidth}
             terminalHeight={terminalHeight}
             isFocused={isChatInputFocused}
-            onOpenHelp={openShortcutsPane}
-            isBashMode={bashMode.isActive}
             isFirstMessage={sessionMessages.length === 0}
             isBashExecuting={bashMode.isExecuting}
             isSessionRunning={
               sessionStatus !== AgentStatusState.Idle &&
-              !bashMode.isActive &&
+              !isBashMode &&
               !bashMode.isExecuting &&
               !isCancelling
             }
@@ -10423,9 +11619,7 @@ function AppContent({
               remoteDroid ? showRemoteBashNotice : toggleBashMode
             }
             hiddenCommands={
-              remoteDroid
-                ? getRemoteDroidHiddenCommands(remoteDroid.machineKind)
-                : undefined
+              remoteDroid ? REMOTE_DROID_HIDDEN_COMMANDS : undefined
             }
             workingDirectory={remoteDroid?.cwd}
             searchFiles={searchRemoteFiles}
@@ -10450,6 +11644,7 @@ function AppContent({
               );
             }}
             interactionMode={interactionMode ?? undefined}
+            hasPendingQueuedQuestions={queuedAskUser.pendingSetCount > 0}
             isMissionActive={isMissionActive}
             isMissionV2={isMissionV2}
             missionV2Kind={missionV2Kind}
@@ -10478,7 +11673,7 @@ function AppContent({
         />
       )}
       <BackgroundTasksPanel
-        getToolExecutions={getDaemonToolExecutions}
+        getCalls={getBackgroundTaskCalls}
         isFocused={composerFocus === ComposerFocusTarget.BackgroundTasks}
         onFocusReturn={(reason) => {
           // ↑ goes back to the roster pane it came down from.
@@ -10519,9 +11714,12 @@ function AppContent({
           chatDraftEmpty={chatDraftEmpty}
           timerState={timerStateRef}
           statusState={sessionStatus}
+          btwTag={btwTag}
           sessionId={activeSessionId}
           lastTokenUsage={sessionTokenUsage}
+          contextUsageRatio={sessionContextUsageRatio}
           scheduledTasks={scheduledTasks}
+          pendingSetCount={queuedAskUser.pendingSetCount}
           pullRequest={
             // A remote session keeps its pull request or branch at any width;
             // the footer drops hints and cuts the location to make room.
@@ -10544,12 +11742,14 @@ function AppContent({
           sandboxEnabled={sandboxEnabled}
           mcpVisible={mcpVisible}
           mcpStatus={mcpStatus}
+          mcpSummary={mcpSummary}
           ideState={ideState}
           getSelectedLineCount={getSelectedLineCount}
           hasSelection={hasSelection}
           isSessionArchived={isCurrentSessionArchived}
           remoteDroidLocation={remoteDroidLocation}
           updateNoticeDisplay={updateNoticeDisplay}
+          draftNotice={draftNotice}
           droidsHint={getDroidsFooterHint({
             droidsViewEnabled,
             missionHoldsScreen,
@@ -10557,64 +11757,23 @@ function AppContent({
             attentionCount: droidsNeedingAttention,
             unseenCount: unseenDroidCount,
           })}
+          notice={fullscreenNotice}
         />
       )}
       {/* Status line - separate row below footer, hidden when command menu is open */}
-      {!commandMenuVisible && showStatusLine && (
+      {!commandMenuVisible && (
         <StatusLine
           sessionId={activeSessionId}
           modelId={mainModel ?? ''}
-          reasoningEffort={mainReasoningEffort ?? ''}
+          reasoningEffort={mainRunningReasoningEffort ?? ''}
           width={contentBoxWidth}
           lastTokenUsage={sessionTokenUsage}
+          contextUsageRatio={sessionContextUsageRatio}
           prState={prState}
+          remote={statusLineRemote}
         />
       )}
     </Box>
-  );
-
-  // Queued rows count toward the pane's height-budget reserve so a pane opened
-  // with a populated queue stays within the terminal height. The block is
-  // mirrored above the pane with both steering and queued groups capped ("+N
-  // more"), and the reserve subtracts the same rows so the pane shrinks to fit.
-  const steeringQueuedMessages = pendingQueuedMessages.filter(
-    (queuedMessage) =>
-      getQueuedUserMessageDisplayGroup(queuedMessage.kind) !==
-      QueuedUserMessageDisplayGroup.Queued
-  );
-  const endOfLoopQueuedMessages = pendingQueuedMessages.filter(
-    (queuedMessage) =>
-      getQueuedUserMessageDisplayGroup(queuedMessage.kind) ===
-      QueuedUserMessageDisplayGroup.Queued
-  );
-  const steeringCount = steeringQueuedMessages.length;
-  const queuedCount = endOfLoopQueuedMessages.length;
-  const queuedMessagesReservedRows = computeQueuedMessagesReservedRows({
-    steeringCount,
-    queuedCount,
-  });
-  const paneReservedRows =
-    PANE_HOST_DEFAULT_RESERVED_ROWS + queuedMessagesReservedRows;
-  const paneReservedChrome = (
-    <>
-      {agentStatusBannerContent}
-      {pendingQueuedMessages.length > 0 ? (
-        // Clip the mirror to its reserved height so a wrapped preview can never
-        // exceed the reserved rows and push the pane past the terminal. A no-op in
-        // the common single-line case.
-        <Box
-          flexDirection="column"
-          height={queuedMessagesReservedRows}
-          overflow="hidden"
-        >
-          <PendingMessagesList
-            items={pendingQueuedMessages}
-            width={Math.floor(terminalWidth * 0.9)}
-            maxVisibleItems={QUEUED_MESSAGES_RESERVE_CAP}
-          />
-        </Box>
-      ) : null}
-    </>
   );
 
   // PaneHost is the single render site in the input-area slot. It wraps the
@@ -10632,11 +11791,10 @@ function AppContent({
       confirmInterruptWiring={confirmInterruptWiring}
     >
       <PaneHost
-        activePane={paneController.activePane}
+        activePane={workstreamControlHostsPane ? null : slotPane}
         onClosePane={paneController.closePane}
         fallback={inputAreaFallback}
-        reservedChrome={paneReservedChrome}
-        reservedRows={paneReservedRows}
+        statusRow={paneStatusRow}
         terminalRows={terminalHeight}
         width={terminalWidth}
         isAgentRunning={sessionStatus !== AgentStatusState.Idle}
@@ -10644,32 +11802,13 @@ function AppContent({
     </PaneProviders>
   );
 
-  // Mid-session folder trust prompt (CLI-897): /cwd into an untrusted folder
-  // must be confirmed before the chdir + daemon child respawn load the
-  // target folder's project hooks/MCP servers. Takes precedence so no other
-  // overlay or input can run while the decision is pending.
-  if (cwdTrustPrompt) {
-    return withProgramStatus(
-      <FolderTrustPrompt
-        width={terminalWidth}
-        folderPath={getFolderTrustService().getTrustRootForPath(
-          cwdTrustPrompt.targetPath
-        )}
-        trustTargetPath={cwdTrustPrompt.targetPath}
-        declineBehavior="cancel"
-        onTrust={() => settleCwdTrustPrompt(true)}
-        onCancel={() => settleCwdTrustPrompt(false)}
-      />
-    );
-  }
-
   if (showMissionControl) {
     return withProgramStatus(<MissionControlScreen content={inputArea} />);
   }
 
   // A pane opened over a full screen, such as the exit confirm, has no input
   // slot to take there, so the screen renders it itself.
-  const fullScreenPane = paneController.activePane ? (
+  const fullScreenPane = slotPane ? (
     <PaneProviders
       customModelsWiring={customModelsWiring}
       modelSelectorWiring={modelSelectorWiring}
@@ -10680,7 +11819,7 @@ function AppContent({
       confirmInterruptWiring={confirmInterruptWiring}
     >
       <PaneHost
-        activePane={paneController.activePane}
+        activePane={slotPane}
         onClosePane={paneController.closePane}
         fallback={null}
         terminalRows={terminalHeight}
@@ -10698,6 +11837,7 @@ function AppContent({
         modelIds={modelCycleCandidates.modelIds}
         exitArmed={ctrlCPressed}
         onOpenDroid={openDroid}
+        onAnswerDroid={openDroidToAnswer}
         onBack={() => {
           void leaveDroidsView();
         }}
@@ -10708,6 +11848,56 @@ function AppContent({
         requestFolderTrust={requestFolderTrust}
         onCommand={runDroidsViewCommand}
         pane={fullScreenPane}
+      />
+    );
+  }
+
+  // The fullscreen display has no terminal history to print a details
+  // screen into, so each scrolls in place on the alternate screen.
+  const fullscreenDetails = (
+    content: ReactNode,
+    footer: ReactNode,
+    key?: string
+  ) =>
+    withProgramStatus(
+      <FullscreenDetailScreen
+        key={key}
+        width={terminalWidth}
+        height={terminalHeight}
+        footer={footer}
+        setNotice={setFullscreenNotice}
+      >
+        {content}
+      </FullscreenDetailScreen>
+    );
+
+  if (showApprovalDetails && approvalDetailsConfirmation && isFullscreen) {
+    return fullscreenDetails(
+      <ApprovalDetailsView
+        confirmationDetails={approvalDetailsConfirmation}
+        width={contentBoxWidth}
+      />,
+      <FullscreenDetailHint
+        width={contentBoxWidth}
+        text={
+          fullscreenNotice?.text ??
+          getI18n().t('common:approvalDetails.returnHint')
+        }
+        tone={fullscreenNotice?.tone ?? FooterNoticeTone.Muted}
+      />,
+      pendingApprovalDetailsKey ?? undefined
+    );
+  }
+
+  if (showRenderablePlanDetails && isFullscreen) {
+    return fullscreenDetails(
+      <PlanDetailsView todos={sessionTodos} width={contentBoxWidth} />,
+      <FullscreenDetailHint
+        width={contentBoxWidth}
+        text={
+          fullscreenNotice?.text ?? getI18n().t('common:planDetails.returnHint')
+        }
+        tone={fullscreenNotice?.tone ?? FooterNoticeTone.Muted}
       />
     );
   }
@@ -10733,18 +11923,88 @@ function AppContent({
     );
   }
 
+  if (
+    showDetailedTranscript &&
+    isFullscreen &&
+    detailedTranscript.askedQuestion
+  ) {
+    return fullscreenDetails(
+      <AskedQuestionReader
+        question={detailedTranscript.askedQuestion}
+        remoteImageScope={detailedTranscript.imageScope}
+        contentWidth={contentWidth}
+      />,
+      <FullscreenDetailHint
+        width={contentBoxWidth}
+        text={
+          fullscreenNotice?.text ??
+          getI18n().t('common:hints.pressCtrlOOrEscToReturn')
+        }
+        tone={fullscreenNotice?.tone ?? FooterNoticeTone.Muted}
+      />
+    );
+  }
+
   if (showDetailedTranscript) {
     return withProgramStatus(
       <TranscriptScreen transcript={messagePane} footer={inputArea} />
     );
   }
 
-  if (pendingMissionControlExit) {
-    // Transient Mission Control exit frame: render only the input area while
-    // the controller leaves the alternate screen; the chat commit that
-    // follows remounts the message pane and repaints the transcript.
+  if (
+    pendingMissionControlExit ||
+    pendingFullscreenExit ||
+    pendingLaunchEntry
+  ) {
+    // Transient frame: render only the input area while the controller
+    // leaves the alternate screen or Mission Control, or before a fullscreen
+    // launch enters; the chat commit that follows mounts the message pane.
     return withProgramStatus(
       <ChatScreen messages={null} inputArea={inputArea} />
+    );
+  }
+
+  if (isFullscreen) {
+    return withProgramStatus(
+      <FullscreenChat
+        ref={fullscreenChatRef}
+        items={fullscreenChatItems}
+        width={terminalWidth}
+        height={terminalHeight}
+        waitingToolIds={waitingToolIds}
+        repaintKey={staticKey}
+        awaitingApproval={pendingConfirmation !== null}
+        turnActive={isAgentActive}
+        promptTakesCtrlO={
+          pendingConfirmation !== null &&
+          hasExpandableDiff(pendingConfirmation.tools)
+        }
+        ctrlHomeEndTaken={() =>
+          isChatInputFocused && composerStore.getState().active.text !== ''
+        }
+        takesKeys={paneController.activePane === null}
+        pinned={
+          <Box flexDirection="column" width="100%">
+            {conversationBanners}
+            {inputArea}
+          </Box>
+        }
+        pinnedRef={chatInputAreaRef}
+        setNotice={setFullscreenNotice}
+        pullRequestUrl={prState.prUrl}
+        history={
+          transcriptHistoryPanel
+            ? {
+                panel: transcriptHistoryPanel,
+                page: (direction) => pageTranscriptHistory(direction),
+              }
+            : undefined
+        }
+        onTranscriptRows={setFullscreenTranscriptRows}
+        sessionId={activeSessionId ?? undefined}
+        keptViewRef={fullscreenKeptViewRef}
+        mission={fullscreenToolsMission}
+      />
     );
   }
 
@@ -10764,6 +12024,10 @@ interface AppProps {
   originalCwd?: string;
   daemonStartupFailed?: boolean;
   incrementalRenderingEnabled?: boolean;
+  /** Already resolved against the fullscreen gate. */
+  initialTuiDisplay?: TuiDisplay;
+  /** See AppContentProps. */
+  fullscreenFallback?: TuiDisplayFallback;
   initialFolderTrustRequired?: boolean;
   showSessionPickerOnStartup?: boolean;
 }
@@ -10775,9 +12039,12 @@ export function App({
   originalCwd,
   daemonStartupFailed,
   incrementalRenderingEnabled = false,
+  initialTuiDisplay = TuiDisplay.Scrollback,
+  fullscreenFallback,
   initialFolderTrustRequired,
   showSessionPickerOnStartup,
 }: AppProps) {
+  const [tuiDisplay, setTuiDisplay] = useState(initialTuiDisplay);
   const handoffStore =
     startup.kind === 'early-shell' ? startup.handoff : undefined;
   const readHandoff = useCallback(
@@ -10795,6 +12062,23 @@ export function App({
   );
   const [claimedHandoff, setClaimedHandoff] =
     useState<Readonly<EarlyInputHandoff>>();
+  const appFrameVisible =
+    startup.kind === 'early-shell' ? startup.appFrameVisible : undefined;
+  // Only a fullscreen launch waits for the app's first frame before it
+  // enters the alternate screen.
+  const [ownsTerminal, setOwnsTerminal] = useState(
+    !appFrameVisible || initialTuiDisplay !== TuiDisplay.Fullscreen
+  );
+  useEffect(() => {
+    if (!appFrameVisible || ownsTerminal) return;
+    let cancelled = false;
+    void appFrameVisible.then(() => {
+      if (!cancelled) setOwnsTerminal(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [appFrameVisible, ownsTerminal]);
   const startupHandoff = claimedHandoff ?? liveHandoff;
   const { width: terminalWidth } = useTerminalDimensions();
   const { exit: appExit } = useApp();
@@ -10809,7 +12093,7 @@ export function App({
       invalidateOutput,
     });
   }, [stdout, invalidateOutput, writeToStdout]);
-  const [authStatus, refreshStatus, authErrorMessage] = useAuthentication();
+  const [auth, refreshStatus] = useAuthentication();
   const { status: vsCodeExtensionStatus, setStatus: setVSCodeExtensionStatus } =
     useVSCodeExtension();
   const [showVSCodePrompt, setShowVSCodePrompt] = useState(false);
@@ -10820,6 +12104,9 @@ export function App({
       !(
         initialFolderTrustRequired ?? getFolderTrustService().needsTrustPrompt()
       )
+  );
+  const [startupTrustPromptState, setStartupTrustPromptState] = useState(
+    FolderTrustPromptState.TrustSelected
   );
   const hasPrecreatedSessionRef = useRef(false);
   // Incremented to force re-render when the pre-created session is ready,
@@ -10861,13 +12148,17 @@ export function App({
         // stdin listener still attached and its provisional palette applied.
         detachEarlyInputShellForProcessHandoff();
         getThemeEngine().restoreTheme();
-        await restoreShellTerminalState({ setRawMode, stdout });
+        await restoreShellTerminalState({
+          setRawMode,
+          stdout,
+          exitAlternateScreen: isAlternateScreenActive(),
+        });
         appExit();
 
         // The replacement process rebuilds session state. Reap only local
         // child resources that must not outlive this parked parent.
         void Promise.all([
-          processTracker.killAllProcesses().catch(() => {}),
+          processTracker.killForExit().catch(() => {}),
           getTerminalService()
             .releaseAll()
             .catch(() => {}),
@@ -10890,7 +12181,7 @@ export function App({
 
   useEffect(() => {
     if (
-      authStatus !== AuthStatus.Authenticated ||
+      auth.status !== AuthStatus.Authenticated ||
       // Defer session pre-creation (and its SessionStart hooks) until the
       // folder trust prompt has been resolved...
       !folderTrustResolved ||
@@ -10942,7 +12233,10 @@ export function App({
         const ssm = adapter.getSessionStateManager();
         if (!ssm.getSessionManager(sessionId)) {
           ssm.markSessionLoading(sessionId, 'local');
-          ssm.initializeSession(sessionId, []);
+          ssm.initializeSession(
+            sessionId,
+            sessionService.getCreateModelFallbackNotices()
+          );
         }
 
         // Force re-render so effectiveSessionId picks up this session.
@@ -10953,7 +12247,7 @@ export function App({
       .catch((error) =>
         logException(error, '[App] Failed to pre-create session')
       );
-  }, [authStatus, folderTrustResolved, startupSessionPending]);
+  }, [auth.status, folderTrustResolved, startupSessionPending]);
 
   // In-flight probes are decisions, not surfaces: while auth or the VS Code
   // extension check resolves, the shell keeps stdin (typing keeps echoing in
@@ -10961,14 +12255,14 @@ export function App({
   // happy path. Claiming here would detach the live composer's listener and
   // fold the staged Enter for launches that resolve straight into ChatInput.
   const preChatSurfaceUndecided =
-    authStatus === AuthStatus.Checking ||
-    (authStatus === AuthStatus.Authenticated &&
+    auth.status === AuthStatus.Checking ||
+    (auth.status === AuthStatus.Authenticated &&
       folderTrustResolved &&
       !showVSCodePrompt &&
       vsCodeExtensionStatus === VSCodeExtensionStatus.CHECKING);
   const preChatSurfaceShowing =
     !preChatSurfaceUndecided &&
-    (authStatus !== AuthStatus.Authenticated ||
+    (auth.status !== AuthStatus.Authenticated ||
       !folderTrustResolved ||
       vsCodeExtensionStatus === VSCodeExtensionStatus.SHOULD_PROMPT ||
       showVSCodePrompt);
@@ -11038,7 +12332,7 @@ export function App({
   }, [appOwnsRawInput]);
 
   // While checking stored credentials / env vars, show startup progress.
-  if (authStatus === AuthStatus.Checking) {
+  if (auth.status === AuthStatus.Checking) {
     return (
       <Text color={COLORS.text.muted}>
         {getI18n().t('common:login.checking')}
@@ -11075,40 +12369,45 @@ export function App({
     await refreshStatus();
   };
 
-  const handleLoggedOut = async () => {
-    // Unmount AppContent after logout so its closed daemon session refs and
-    // transcript subscriptions cannot be reused by the next account.
-    clearInkTerminal();
-    await refreshStatus();
-  };
+  const handleLoggedOut = () =>
+    // Still signed in, by an API key or in airgap mode, AppContent stays
+    // mounted and replaces the session the logout closed. Otherwise it
+    // unmounts, so its closed daemon session refs and transcript
+    // subscriptions cannot be reused by the next account. The fullscreen
+    // chat it unmounts leaves the alternate screen here, ahead of the render
+    // that replaces it, which also keeps its chat from printing at an exit
+    // from the login screen.
+    refreshStatus((status) => {
+      if (status !== AuthStatus.Authenticated) {
+        process.stdout.write(takeAlternateScreenExit());
+        clearInkTerminal();
+      }
+    });
 
-  // CLI-135: an invalid Factory API key is terminal, not a login/deployment menu.
-  if (authStatus === AuthStatus.InvalidApiKey) {
-    return (
-      <InvalidApiKeyExit message={authErrorMessage ?? invalidApiKeyMessage()} />
-    );
+  // CLI-135: a FACTORY_API_KEY that did not verify is terminal, not a
+  // login/deployment menu.
+  if (auth.status === AuthStatus.ApiKeyUnverified) {
+    return <UnverifiedApiKeyExit message={auth.message} />;
   }
 
   // If the user needs to authenticate, render AuthenticationCheck UI
-  if (authStatus === AuthStatus.NeedsAuth) {
+  if (auth.status === AuthStatus.NeedsAuth) {
     return (
-      <AuthenticationCheck
-        width={width}
-        message={authErrorMessage}
-        onAuthenticated={onFinishAuthStep}
-      />
+      <AuthenticationCheck width={width} onAuthenticated={onFinishAuthStep} />
     );
   }
 
   // If the user doesn't have an org, redirect them to web onboarding
-  if (authStatus === AuthStatus.AuthenticatedWithoutOrg) {
+  if (auth.status === AuthStatus.AuthenticatedWithoutOrg) {
     return (
       <OrganizationOnboardingRedirect
         width={width}
         onCheckComplete={
           getRuntimeAuthConfig().deployment?.kind === 'customer-prem'
             ? onFinishAuthStep
-            : refreshStatus
+            : async () => {
+                await refreshStatus();
+              }
         }
       />
     );
@@ -11117,23 +12416,28 @@ export function App({
   // Folder trust prompt (CLI-897): must resolve before session pre-creation,
   // the droid child spawn, and statusLine execution (all gated behind
   // AppContent or the pre-create effect above). Declining exits the process.
-  if (authStatus === AuthStatus.Authenticated && !folderTrustResolved) {
+  if (auth.status === AuthStatus.Authenticated && !folderTrustResolved) {
     return (
-      <FolderTrustPrompt
-        width={width}
-        folderPath={getFolderTrustService().getTrustRoot()}
-        // No clear here: the prompt is a live Ink frame, and the chat's
-        // first Static commit erases exactly that frame before writing the
-        // header where it stood. A viewport-sized clear would also erase
-        // shell rows above the prompt that this process never wrote.
-        onTrust={() => setFolderTrustResolved(true)}
-      />
+      <Box flexDirection="column" width={width}>
+        <Header width={width} />
+        <FolderTrustPrompt
+          width={width}
+          folderPath={getFolderTrustService().getTrustRoot()}
+          // No clear here: the prompt is a live Ink frame, and the chat's
+          // first Static commit erases exactly that frame before writing the
+          // header where it stood. A viewport-sized clear would also erase
+          // shell rows above the prompt that this process never wrote.
+          onTrust={() => setFolderTrustResolved(true)}
+          state={startupTrustPromptState}
+          onStateChange={setStartupTrustPromptState}
+        />
+      </Box>
     );
   }
 
   // After authentication, check if we should show VSCode extension prompt
   if (
-    authStatus === AuthStatus.Authenticated &&
+    auth.status === AuthStatus.Authenticated &&
     vsCodeExtensionStatus === VSCodeExtensionStatus.CHECKING
   ) {
     return (
@@ -11144,7 +12448,7 @@ export function App({
   }
 
   if (
-    authStatus === AuthStatus.Authenticated &&
+    auth.status === AuthStatus.Authenticated &&
     vsCodeExtensionStatus === VSCodeExtensionStatus.SHOULD_PROMPT &&
     !showVSCodePrompt
   ) {
@@ -11199,6 +12503,10 @@ export function App({
       originalCwd={originalCwd}
       daemonStartupFailed={daemonStartupFailed}
       incrementalRenderingEnabled={incrementalRenderingEnabled}
+      initialTuiDisplay={tuiDisplay}
+      onTuiDisplayChange={setTuiDisplay}
+      fullscreenFallback={fullscreenFallback}
+      ownsTerminal={ownsTerminal}
       showSessionPickerOnStartup={startupInput?.showSessionPicker}
       onStartupSessionResolved={handleStartupSessionResolved}
       onStartupInputConsumed={handleStartupInputConsumed}
@@ -11214,25 +12522,31 @@ export function displayResumeCommandIfNeeded(): void {
     const sessionId = sessionService.getCurrentSessionId();
     const adapter = getTuiDaemonAdapter();
 
-    // A session on another machine has no local transcript. `droid --resume`
-    // finds it through the Droids view or, with the view off, only as a
-    // Missions 2.0 session.
-    if (
-      sessionId &&
-      (adapter.isRemoteSession(sessionId)
-        ? isDroidsViewEnabled() || adapter.isMissionParticipant(sessionId)
-        : sessionService.sessionHasMessages(sessionId))
-    ) {
-      // Use process.stderr.write to ensure immediate output before exit
-      // stderr is unbuffered and will display immediately
-      process.stderr.write(
-        getI18n().t('common:process.resumeSession', { sessionId })
-      );
-    }
+    // A session on another machine has no transcript here; `droid --resume`
+    // finds it from its backend record.
+    const canResume =
+      !!sessionId &&
+      (adapter.isRemoteSession(sessionId) ||
+        sessionService.sessionHasMessages(sessionId));
+    const resumeLine = canResume
+      ? getI18n().t('common:process.resumeSession', { sessionId })
+      : '';
     const droidsNotice = formatDroidsExitNotice(
       getRememberedDroidsExitImpact()
     );
-    if (droidsNotice) process.stderr.write(`${droidsNotice}\n`);
+    const notice = resumeLine + (droidsNotice ? `${droidsNotice}\n` : '');
+    // Printed on the main screen only, so it shares the notice's stream.
+    const transcript = process.stderr.isTTY
+      ? takeFullscreenExitTranscript(process.stderr.columns || 80)
+      : '';
+    if (transcript || notice) {
+      // stderr is unbuffered, so this shows before the exit. Written on a
+      // full-screen surface's alternate screen, leaving it later would wipe
+      // it. Redirected, the exit stays with the terminal restore on stdout.
+      const leaveScreen = takeAlternateScreenExitToStderr();
+      process.stderr.write(leaveScreen + transcript + notice);
+      writeMainKeyboardChange();
+    }
   } catch (error) {
     logWarn('[App] Failed to restore terminal state before exit', {
       errorName: error instanceof Error ? error.name : typeof error,

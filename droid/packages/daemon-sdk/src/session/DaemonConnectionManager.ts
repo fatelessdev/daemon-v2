@@ -4,29 +4,41 @@ import {
   LOCAL_MACHINE_ID,
   MachineType,
 } from '@factory/droid-sdk-core/protocol/daemon';
-import { JsonRpcErrorCode } from '@factory/droid-sdk-core/protocol/shared';
 
-import { recordComputerConnectSli } from '../computer-connect-sli';
+import { ComputerConnectIntentTracker } from '../computer-connect-intent';
+import {
+  getComputerSpanIdentity,
+  recordComputerConnectSli,
+} from '../computer-connect-sli';
 import {
   createWebSocketDaemonClientFromConfig,
   getDaemonClientSurface,
 } from '../createWebSocketDaemonClient';
+import { logInfo, logWarn, OtelTracing } from '../deps';
 import {
-  logInfo,
-  logWarn,
-  MetaError,
-  OtelTracing,
   SpanAttribute,
   SpanName,
-} from '../deps';
-import { ComputerConnectStartType } from '../enums';
-import { createConnectionFailure } from './connection-failure';
+  ComputerConnectAttemptTrigger,
+  ComputerConnectStartType,
+} from '../enums';
 import {
+  ConnectAttemptSupersededError,
+  MetaError,
+  OperationCanceledError,
+} from '../errors';
+import { SecureChannelRetryTracker } from '../secure-session/failure-policy';
+import {
+  createConnectionFailure,
+  isConnectionLossError,
+} from './connection-failure';
+import {
+  DEFAULT_LIVENESS_PROBE_TIMEOUT_MS,
   MACHINE_TYPE_CONFIG,
   DEFAULT_CONNECTION_CONFIG,
   PASSIVE_CATALOG_DISCOVERY_MAX_POLL_ATTEMPTS,
   PASSIVE_CATALOG_DISCOVERY_STOP_ON_RETRYABLE_ERRORS,
 } from './constants';
+import { ControllerEventAggregator } from './ControllerEventAggregator';
 import { DaemonSessionController } from './DaemonSessionController';
 import {
   ConnectionFailureReason,
@@ -35,29 +47,33 @@ import {
   DroidEvent,
 } from './enums';
 import { ConnectionFailureError, MachineNotFoundError } from './errors';
+import { probeDaemonClientConnection } from './liveness-probe';
 import { serverIdentityPinsEqual } from './trusted-identity';
-import {
-  JsonRpcRequestError as DaemonClientJsonRpcRequestError,
-  OperationCanceledError,
-  RequestTimeoutError,
-} from '../errors';
 
-import type { ClientUiSurface } from '../deps';
+import type { ClientUiSurface } from '../telemetry-values';
+import type { PlaintextTransportReason } from '../transports/types';
+import type {
+  ComputerConnectDialOutcome,
+  ComputerConnectIntentDial,
+  ComputerConnectIntentDialHandle,
+  ComputerConnectSliRunContext,
+  IDaemonClient,
+} from '../types';
 import type { MultiSessionStateManager } from './state/MultiSessionStateManager';
 import type {
   DroidComputerConnectionOptions,
   ConnectionAttemptProgress,
+  ConnectionIdentity,
   ConnectionStatus,
   DaemonConnectionManagerOptions,
   EnsureConnectionOptions,
   FactoryDaemonConfig,
+  LivenessProbeState,
   MachineInfo,
   OptimisticSessionData,
+  SharedSessionGrantMintOptions,
   TrustedComputerIdentity,
 } from './types';
-import type { ComputerConnectSliRunContext, IDaemonClient } from '../types';
-
-const CONNECTION_PROBE_TIMEOUT_MS = 5_000;
 
 type ComputerConnectionConfiguration = Pick<
   DroidComputerConnectionOptions,
@@ -65,18 +81,9 @@ type ComputerConnectionConfiguration = Pick<
 > & {
   /** Identity the controller's transport currently trusts, updated on rotation. */
   trustedIdentity: TrustedComputerIdentity | null;
+  /** Latest plaintext selection reason for unpinned controllers. */
+  plaintextTransportReason?: PlaintextTransportReason;
 };
-
-/**
- * Who a Computer connection authenticates as besides the user's own token: a
- * service account through an act-as grant, or one shared session through a
- * member grant. A controller's grant minter is fixed at creation, so a change
- * in either recreates the controller.
- */
-interface ConnectionIdentity {
-  actAsServiceAccountId: string | undefined;
-  sharedSessionId: string | undefined;
-}
 
 function connectionIdentitiesMatch(
   current: Partial<ConnectionIdentity> | undefined,
@@ -91,7 +98,7 @@ function connectionIdentitiesMatch(
 interface MachineConnectionRegistration extends ConnectionIdentity {
   daemonClient: IDaemonClient;
   computerConfiguration?: ComputerConnectionConfiguration;
-  usesLegacyConnectionProbe?: boolean;
+  livenessProbeState: LivenessProbeState;
 }
 
 function computerConnectionConfigurationsMatch(
@@ -125,6 +132,12 @@ interface SetupGeneration {
   setup: AbortController;
   wait: AbortController;
   callbackKeys: Set<string>;
+  intentDial?: ComputerConnectIntentDialHandle;
+  callerSettlesIntent?: boolean;
+  passiveCorrelation?: Pick<
+    ComputerConnectDialOutcome,
+    'startType' | 'traceContext'
+  >;
 }
 
 interface MachineSetups {
@@ -159,6 +172,7 @@ function classifyPollExhaustedFailure(
     retryable: true,
     cause: failure?.originalError,
     message,
+    inferred: true,
   });
 }
 
@@ -175,6 +189,12 @@ function classifyPollExhaustedFailure(
  */
 export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManagerEvents> {
   private connections: Map<string, DaemonSessionController> = new Map();
+
+  /**
+   * Each removed machine's last report, so a restriction its daemon reported
+   * stays known until the machine connects and reports again.
+   */
+  private lastMachineInfo = new Map<string, MachineInfo>();
 
   private connectionRegistrations = new Map<
     string,
@@ -200,6 +220,14 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
   /** One owner for the current setup and any superseded generations still draining. */
   private readonly setups = new Map<string, MachineSetups>();
 
+  /** Single owner of user-visible computer connect intents across direct and runtime callers. */
+  private readonly connectIntents = new ComputerConnectIntentTracker({
+    getSurface: () => this.getComputerConnectSurface(),
+  });
+
+  /** Machines whose retryable intent lifecycle is held open by a runtime attachment. */
+  private readonly runtimeManagedIntentMachines = new Set<string>();
+
   /**
    * How long a Computer connection is kept warm after its last holder releases
    * it, before the idle reaper destroys it. Absorbs quick leave-and-return
@@ -223,6 +251,14 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
    * machine is removed/destroyed) before the grace period elapses.
    */
   private idleReapTimers: Map<string, ReturnType<typeof setTimeout>> =
+    new Map();
+
+  /**
+   * Per-machine secure-channel retry/violation trackers so the 5-minute
+   * peer/record violation window and local-failure backoff survive controller
+   * replacement for the same machine.
+   */
+  private readonly secureRetryTrackers: Map<string, SecureChannelRetryTracker> =
     new Map();
 
   /**
@@ -272,6 +308,10 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
 
   private readonly clientType: DaemonConnectionManagerOptions['clientType'];
 
+  private readonly getRequestAttribution: DaemonConnectionManagerOptions['getRequestAttribution'];
+
+  private readonly admitRequest: DaemonConnectionManagerOptions['admitRequest'];
+
   /**
    * Resolves the WebSocket URL for Local/Ephemeral machines when
    * `connectMachine` has to register the machine itself (Computer URLs are
@@ -294,6 +334,8 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
 
   private readonly supportsTerminalRestoreOnLoad: DaemonConnectionManagerOptions['supportsTerminalRestoreOnLoad'];
 
+  private readonly clientCapabilities: DaemonConnectionManagerOptions['clientCapabilities'];
+
   private readonly getMessageSendDisabledReason: DaemonConnectionManagerOptions['getMessageSendDisabledReason'];
 
   constructor(
@@ -309,12 +351,15 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
     this.actAsGrantMinter = options.actAsGrantMinter;
     this.sharedSessionGrantMinter = options.sharedSessionGrantMinter;
     this.clientType = options.clientType;
+    this.getRequestAttribution = options.getRequestAttribution;
+    this.admitRequest = options.admitRequest;
     this.resolveMachineUrl = options.resolveMachineUrl;
     this.isReconnectDelegated = options.isReconnectDelegated;
     this.getMissionStore = options.getMissionStore;
     this.getMissionStoreIfKnown = options.getMissionStoreIfKnown;
     this.defaultMessageLimit = options.defaultMessageLimit;
     this.supportsTerminalRestoreOnLoad = options.supportsTerminalRestoreOnLoad;
+    this.clientCapabilities = options.clientCapabilities;
     this.getMessageSendDisabledReason = options.getMessageSendDisabledReason;
     this.createDaemonClient = options.createDaemonClient;
   }
@@ -391,7 +436,9 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
           ensureRunning: () => Promise<{ wasRestarted: boolean }>;
           actAsServiceAccountId?: string;
           sharedSessionId?: string;
+          computerId?: string;
           trustedIdentity: TrustedComputerIdentity | null;
+          plaintextTransportReason?: PlaintextTransportReason;
         }
       | {
           machineType: MachineType.Local | MachineType.Ephemeral;
@@ -401,6 +448,40 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       throw new MetaError('Cannot add machine after manager was destroyed', {
         machineId,
       });
+    }
+    // Only Computer connections can target a service-account-owned daemon or
+    // carry a member grant. A member grant never combines with act-as: the
+    // daemon refuses both, and an act-as identity already reaches every
+    // session the account owns.
+    const { actAsServiceAccountId, sharedSessionId } =
+      this.resolveConnectionIdentity(
+        machineParams.machineType === MachineType.Computer
+          ? {
+              actAsServiceAccountId: machineParams.actAsServiceAccountId,
+              sharedSessionId: machineParams.sharedSessionId,
+            }
+          : {}
+      );
+    // A member connection's secure channel binds to its Computer, so a key
+    // that does not name that Computer fails the handshake opaquely.
+    if (
+      machineParams.machineType === MachineType.Computer &&
+      sharedSessionId &&
+      (!machineParams.computerId ||
+        machineId !==
+          DaemonConnectionManager.getSharedSessionMachineId(
+            machineParams.computerId,
+            sharedSessionId
+          ))
+    ) {
+      throw new MetaError(
+        'Shared-session connection is not keyed by its Computer and session',
+        {
+          machineId,
+          computerId: machineParams.computerId,
+          sessionId: sharedSessionId,
+        }
+      );
     }
 
     const { machineType } = machineParams;
@@ -427,7 +508,11 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       machineId,
       url,
       clientType: this.clientType,
-      maxReconnectAttempts: DEFAULT_CONNECTION_CONFIG.maxReconnectAttempts,
+      getRequestAttribution: this.getRequestAttribution,
+      admitRequest: this.admitRequest,
+      maxReconnectAttempts:
+        MACHINE_TYPE_CONFIG[machineType].maxReconnectAttempts ??
+        DEFAULT_CONNECTION_CONFIG.maxReconnectAttempts,
       reconnectInterval: DEFAULT_CONNECTION_CONFIG.reconnectInitialDelayMs,
       maxReconnectDelay: DEFAULT_CONNECTION_CONFIG.reconnectMaxDelayMs,
       reconnectBackoffFactor: DEFAULT_CONNECTION_CONFIG.reconnectBackoffFactor,
@@ -458,32 +543,26 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       ...(this.supportsTerminalRestoreOnLoad !== undefined
         ? { supportsTerminalRestoreOnLoad: this.supportsTerminalRestoreOnLoad }
         : {}),
+      ...(this.clientCapabilities !== undefined
+        ? { clientCapabilities: this.clientCapabilities }
+        : {}),
       onAuthenticationError: this.onAuthenticationError,
     };
 
-    // Only Computer connections can target a service-account-owned daemon. When
-    // the caller named the owning service account, mint a fresh act-as grant on
-    // every (re)connect via the injected minter.
-    const actAsServiceAccountId =
-      machineParams.machineType === MachineType.Computer
-        ? machineParams.actAsServiceAccountId
-        : undefined;
+    // When the caller named the owning service account, mint a fresh act-as
+    // grant on every (re)connect via the injected minter.
     const minter = this.actAsGrantMinter;
     const getActAsGrant =
       actAsServiceAccountId && minter
         ? () => minter(actAsServiceAccountId)
         : undefined;
-    // A member grant never combines with act-as: the daemon refuses both, and
-    // an act-as identity already reaches every session the account owns.
-    const sharedSessionId =
-      machineParams.machineType === MachineType.Computer &&
-      !actAsServiceAccountId
-        ? machineParams.sharedSessionId
-        : undefined;
     const sharedSessionMinter = this.sharedSessionGrantMinter;
     const getSharedSessionGrant =
       sharedSessionId && sharedSessionMinter
-        ? () => sharedSessionMinter(sharedSessionId)
+        ? (options?: SharedSessionGrantMintOptions) =>
+            options
+              ? sharedSessionMinter(sharedSessionId, options)
+              : sharedSessionMinter(sharedSessionId)
         : undefined;
 
     const computerConfiguration: ComputerConnectionConfiguration | undefined =
@@ -493,6 +572,13 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
             isManaged: machineParams.isManaged,
             providerType: machineParams.providerType,
             trustedIdentity: machineParams.trustedIdentity,
+            ...(machineParams.trustedIdentity === null &&
+            machineParams.plaintextTransportReason !== undefined
+              ? {
+                  plaintextTransportReason:
+                    machineParams.plaintextTransportReason,
+                }
+              : {}),
           }
         : undefined;
     const config: FactoryDaemonConfig =
@@ -503,19 +589,27 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
             isManaged: machineParams.isManaged,
             ensureRunning: machineParams.ensureRunning,
             providerType: machineParams.providerType,
+            // Key by machineId (not computerId) so primary connections and
+            // shared-session member connections keep isolated violation windows
+            // and connectedAt intervals while still surviving controller
+            // replacement for the same machineId.
+            secureRetryTracker: this.getOrCreateSecureRetryTracker(machineId),
             trustedIdentity: this.trackIdentityRotation(
               machineParams.trustedIdentity,
               computerConfiguration
             ),
-            ...(getActAsGrant ? { getActAsGrant } : {}),
-            // A member connection may not call terminal.list, so restoring
-            // terminals on load would fail the whole load.
-            ...(getSharedSessionGrant
+            ...(machineParams.plaintextTransportReason
               ? {
-                  sharedSessionId,
-                  getSharedSessionGrant,
-                  supportsTerminalRestoreOnLoad: false,
+                  plaintextTransportReason:
+                    machineParams.plaintextTransportReason,
                 }
+              : {}),
+            ...(machineParams.computerId
+              ? { computerId: machineParams.computerId }
+              : {}),
+            ...(getActAsGrant ? { getActAsGrant } : {}),
+            ...(getSharedSessionGrant
+              ? { sharedSessionId, getSharedSessionGrant }
               : {}),
           }
         : machineParams.machineType === MachineType.Local
@@ -534,6 +628,27 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       sessionStateManager: this.sessionStateManager,
       config,
       daemonClient,
+      // A reader starts from the pin the main transport trusts now, which a
+      // rotation may have replaced since this controller was created, and
+      // reports no adoption: the registration follows the main transport.
+      // Give each ephemeral reader its own tracker (secureRetryTracker:
+      // undefined) so reader disconnects/failures never clear connectedAt or
+      // spend the main controller's violation budget.
+      createReadClient: () =>
+        this.createClientForConfig(
+          config.machineType === MachineType.Computer && computerConfiguration
+            ? {
+                ...config,
+                secureRetryTracker: undefined,
+                trustedIdentity: computerConfiguration.trustedIdentity && {
+                  pin: computerConfiguration.trustedIdentity.pin,
+                  refresh: computerConfiguration.trustedIdentity.refresh,
+                },
+                plaintextTransportReason:
+                  computerConfiguration.plaintextTransportReason,
+              }
+            : config
+        ),
     });
 
     // Add to connections map
@@ -541,12 +656,13 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
     const registration: MachineConnectionRegistration = {
       daemonClient,
       actAsServiceAccountId,
-      sharedSessionId: getSharedSessionGrant ? sharedSessionId : undefined,
+      sharedSessionId,
+      livenessProbeState: { usesLegacyConnectionProbe: false },
       ...(computerConfiguration ? { computerConfiguration } : {}),
     };
     this.connectionRegistrations.set(machineId, registration);
     client.on(ConnectionEvent.Connected, () => {
-      registration.usesLegacyConnectionProbe = false;
+      registration.livenessProbeState.usesLegacyConnectionProbe = false;
     });
     client.on(ConnectionEvent.Disconnected, () => {
       this.markSessionsNotLoadedForMachine(machineId);
@@ -580,6 +696,17 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
     };
   }
 
+  private getOrCreateSecureRetryTracker(
+    machineId: string
+  ): SecureChannelRetryTracker {
+    let tracker = this.secureRetryTrackers.get(machineId);
+    if (!tracker) {
+      tracker = new SecureChannelRetryTracker();
+      this.secureRetryTrackers.set(machineId, tracker);
+    }
+    return tracker;
+  }
+
   /**
    * Resolve the DaemonClient for a controller, using the host-injected
    * transport when available and the default WebSocket transport otherwise.
@@ -607,70 +734,57 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
     if (!registration) {
       throw new MachineNotFoundError('Machine not found.', { machineId });
     }
-    const { daemonClient } = registration;
-    const framesBeforeProbe = daemonClient.getInboundFrameCount?.();
-    try {
-      await this.probeConnection(machineId, registration);
-    } catch (error) {
-      if (
-        error instanceof RequestTimeoutError &&
-        daemonClient.getInboundFrameCount?.() !== framesBeforeProbe
-      ) {
-        return;
-      }
-      throw error;
-    }
+    await probeDaemonClientConnection({
+      daemonClient: registration.daemonClient,
+      machineId,
+      sharedSessionId: registration.sharedSessionId,
+      state: registration.livenessProbeState,
+      timeoutMs: DEFAULT_LIVENESS_PROBE_TIMEOUT_MS,
+      fallbackOnMethodNotFound: true,
+    });
   }
 
-  private async probeConnection(
+  /**
+   * Probe the selected machine and drop its controller when the link is dead.
+   *
+   * Only evidence of connection loss ({@link isConnectionLossError}) drops the
+   * link. A daemon that answers at all, with an error or with a result the
+   * client rejects, is reachable and stays: redialing cannot change what the
+   * daemon says. The drop happens only while the probed controller is still
+   * the registered one. An aborted `signal` rejects with its reason once the
+   * probe settles and before anything is removed, so a caller that lost its
+   * turn cannot drop a controller other holders use.
+   *
+   * @returns true when the probed link is gone (dropped here, replaced during
+   * the probe, or never registered), so the caller must redial or adopt the
+   * replacement; false when the probed controller is alive and still
+   * registered.
+   */
+  async dropIfUnresponsive(
     machineId: string,
-    registration: MachineConnectionRegistration
-  ): Promise<void> {
-    // A member connection may not call the relay or catalog probes below, so
-    // it reads one message of its own session instead. The daemon serves that
-    // read from disk; skipping the pre-request session load keeps an unloaded
-    // session from holding the probe behind a much longer load timeout.
-    if (registration.sharedSessionId) {
-      await registration.daemonClient.getSessionMessages(
-        { sessionId: registration.sharedSessionId, limit: 1 },
-        { timeout: CONNECTION_PROBE_TIMEOUT_MS, skipBeforeRequest: true }
-      );
-      return;
+    { signal }: { signal?: AbortSignal } = {}
+  ): Promise<boolean> {
+    if (!this.hasMachine(machineId)) return true;
+    const probed = this.getDaemonConnection(machineId);
+    const [probe] = await Promise.allSettled([
+      this.verifyConnection(machineId),
+    ]);
+    signal?.throwIfAborted();
+    if (
+      !this.hasMachine(machineId) ||
+      this.getDaemonConnection(machineId) !== probed
+    ) {
+      return true;
     }
-
-    if (!registration.usesLegacyConnectionProbe) {
-      try {
-        await registration.daemonClient.getRelayStatus({
-          timeout: CONNECTION_PROBE_TIMEOUT_MS,
-        });
-        return;
-      } catch (error) {
-        if (
-          error instanceof DaemonClientJsonRpcRequestError &&
-          error.isRelayCapabilityUnavailable
-        ) {
-          return;
-        }
-        if (
-          !(
-            error instanceof DaemonClientJsonRpcRequestError &&
-            error.error.code === JsonRpcErrorCode.METHOD_NOT_FOUND
-          )
-        ) {
-          throw error;
-        }
-        logWarn(
-          '[Daemon] Daemon relay status unavailable; using legacy connection probe',
-          { machineId }
-        );
-        registration.usesLegacyConnectionProbe = true;
-      }
+    if (probe.status === 'fulfilled' || !isConnectionLossError(probe.reason)) {
+      return false;
     }
-
-    await registration.daemonClient.listOpenedSessions(
-      {},
-      { timeout: CONNECTION_PROBE_TIMEOUT_MS }
-    );
+    logWarn('[Daemon] Connection probe lost the link; dropping it', {
+      machineId,
+      cause: probe.reason,
+    });
+    this.removeMachine(machineId);
+    return true;
   }
 
   /**
@@ -751,14 +865,19 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
    */
   async runSetup(
     machineId: string,
-    setupFn: (signal: AbortSignal) => Promise<DaemonSessionController>,
+    setupFn: (
+      signal: AbortSignal,
+      generation: SetupGeneration
+    ) => Promise<DaemonSessionController>,
     onComplete?: (
       result: { client: DaemonSessionController } | { error: Error }
     ) => Promise<void>,
     callbackKey?: string,
     forceFresh?: boolean,
-    reuseConnectedAfterAbort = true
+    reuseConnectedAfterAbort?: boolean,
+    onJoin?: (pending: SetupGeneration) => void
   ): Promise<DaemonSessionController> {
+    const shouldReuseConnectedAfterAbort = reuseConnectedAfterAbort ?? true;
     const pending = this.setups.get(machineId)?.current;
 
     // forceFresh: cancel the in-flight setup so the user-initiated caller can
@@ -769,7 +888,7 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       logInfo('[Daemon] Aborting pending setup for a force-fresh connection', {
         machineId,
       });
-      pending.setup.abort();
+      pending.setup.abort(new ConnectAttemptSupersededError());
       try {
         const drained = await pending.promise;
         if (pending.wait.signal.aborted) {
@@ -785,7 +904,7 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
         const currentlyRegistered = this.connections.get(machineId);
         const stillRegistered = currentlyRegistered === drained;
         if (
-          reuseConnectedAfterAbort &&
+          shouldReuseConnectedAfterAbort &&
           drained.isFullyConnected() &&
           stillRegistered
         ) {
@@ -875,6 +994,7 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       logInfo('[Daemon] Setup already in progress, waiting', {
         machineId,
       });
+      onJoin?.(pending);
 
       try {
         const client = await pending.promise;
@@ -974,7 +1094,7 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
         }
         const client = await this.awaitSetupUntilCallerCanceled(
           machineId,
-          setupFn(generation.setup.signal),
+          setupFn(generation.setup.signal, generation),
           generation.wait.signal
         );
         if (generation.wait.signal.aborted) {
@@ -1058,36 +1178,132 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
   private traceComputerConnect(
     machineId: string,
     options: DroidComputerConnectionOptions,
+    signal: AbortSignal,
     run: (
       context: ComputerConnectSliRunContext
-    ) => Promise<DaemonSessionController>
+    ) => Promise<DaemonSessionController>,
+    connectIntent?: ComputerConnectIntentDial,
+    generation?: SetupGeneration
   ): Promise<DaemonSessionController> {
     return OtelTracing.trace(
       SpanName.COMPUTER_CONNECT,
-      (span, traceContext) =>
-        recordComputerConnectSli(
+      async (span, traceContext) => {
+        if (options.passiveCatalogDiscovery && generation) {
+          generation.passiveCorrelation = { traceContext };
+        }
+        const effectiveIntent = connectIntent ?? options.connectIntent;
+        const client = await recordComputerConnectSli(
           {
             surface: this.getComputerConnectSurface(),
             provider: options.providerType,
-            attemptTrigger: options.connectAttemptTrigger,
+            computerId: options.computerId ?? machineId,
+            // Passive discovery never wakes the Computer, so its offline
+            // outcomes are expected whichever surface asked for it.
+            attemptTrigger: options.passiveCatalogDiscovery
+              ? ComputerConnectAttemptTrigger.CatalogDiscovery
+              : options.connectAttemptTrigger,
             traceContext,
             span,
+            signal,
+            ...(effectiveIntent && {
+              connectIntent: effectiveIntent,
+            }),
           },
-          run,
+          (context) => {
+            if (!options.passiveCatalogDiscovery || !generation) {
+              return run(context);
+            }
+            const trackedContext: ComputerConnectSliRunContext = {
+              ...context,
+              setStartType: (startType) => {
+                if (generation.passiveCorrelation) {
+                  generation.passiveCorrelation = {
+                    ...generation.passiveCorrelation,
+                    startType,
+                  };
+                }
+                context.setStartType(startType);
+              },
+            };
+            return run(trackedContext);
+          },
           (connectedClient) => connectedClient.isFullyConnected()
-        ),
+        );
+        if (
+          options.passiveCatalogDiscovery &&
+          generation?.passiveCorrelation &&
+          client.isFullyConnected()
+        ) {
+          this.connectIntents.updateOpenIntent(
+            machineId,
+            generation.passiveCorrelation
+          );
+        }
+        return client;
+      },
       {
         attributes: {
           [SpanAttribute.FACTORY_MACHINE_TYPE]: MachineType.Computer,
-          [SpanAttribute.FACTORY_MACHINE_PROVIDER]: options.providerType,
-          [SpanAttribute.FACTORY_COMPUTER_ID]: machineId,
+          ...getComputerSpanIdentity({
+            computerId: options.computerId ?? machineId,
+            provider: options.providerType,
+          }),
         },
       }
     );
   }
 
-  private getComputerConnectSurface(): ClientUiSurface {
+  getComputerConnectSurface(): ClientUiSurface {
     return getDaemonClientSurface(this.clientType);
+  }
+
+  /** Shared tracker for user-visible computer connect intents on this manager. */
+  getConnectIntentTracker(): ComputerConnectIntentTracker {
+    return this.connectIntents;
+  }
+
+  /**
+   * Marks whether a higher-level runtime (e.g. `ConnectionRuntime`) holds an
+   * attachment on `machineId` and manages retryable intent lifetime.
+   */
+  setRuntimeManagedIntent(machineId: string, managed: boolean): void {
+    if (managed) {
+      this.runtimeManagedIntentMachines.add(machineId);
+    } else {
+      this.runtimeManagedIntentMachines.delete(machineId);
+    }
+  }
+
+  /**
+   * Trace/start-type correlation for an active passive reconnect on `machineId`,
+   * so closing an already-open intent on `Ready` correlates to the passive dial
+   * that succeeded rather than an earlier failed active dial.
+   */
+  getActivePassiveCorrelation(
+    machineId: string
+  ):
+    | Pick<ComputerConnectDialOutcome, 'startType' | 'traceContext'>
+    | undefined {
+    return this.setups.get(machineId)?.current?.passiveCorrelation;
+  }
+
+  private beginConnectIntentDial(
+    machineId: string,
+    options: DroidComputerConnectionOptions
+  ): ComputerConnectIntentDialHandle | undefined {
+    try {
+      return this.connectIntents.beginDial(machineId, {
+        computerId: options.computerId ?? machineId,
+        provider: options.providerType,
+        attemptTrigger: options.connectAttemptTrigger,
+      });
+    } catch (error) {
+      logWarn('[Daemon] Failed to open computer connect intent', {
+        machineId,
+        cause: error,
+      });
+      return undefined;
+    }
   }
 
   /**
@@ -1195,11 +1411,20 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       !isComputerConfigurationReplacement
     ) {
       existingClient.updateComputerEnsureRunning(options.ensureRunning);
+      existingClient.updateComputerPlaintextTransportReason?.(
+        options.plaintextTransportReason
+      );
+      const existingConfig =
+        this.connectionRegistrations.get(machineId)?.computerConfiguration;
+      if (existingConfig && existingConfig.trustedIdentity === null) {
+        existingConfig.plaintextTransportReason =
+          options.plaintextTransportReason;
+      }
     }
 
     const setup = this.runSetup(
       machineId,
-      async (signal) => {
+      async (signal, generation) => {
         // A machine's act-as identity is baked into its controller's grant
         // minter at creation. If a reused machineId is asked to connect with a
         // different act-as target (including switching act-as on/off), tear down
@@ -1239,12 +1464,21 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
                   isManaged: options.isManaged,
                   providerType: options.providerType,
                   trustedIdentity,
+                  ...(options.plaintextTransportReason
+                    ? {
+                        plaintextTransportReason:
+                          options.plaintextTransportReason,
+                      }
+                    : {}),
                   ensureRunning: options.ensureRunning,
                   ...(options.actAsServiceAccountId
                     ? { actAsServiceAccountId: options.actAsServiceAccountId }
                     : {}),
                   ...(desiredIdentity.sharedSessionId
                     ? { sharedSessionId: desiredIdentity.sharedSessionId }
+                    : {}),
+                  ...(options.computerId
+                    ? { computerId: options.computerId }
                     : {}),
                 }
               : { machineType: options.type };
@@ -1256,16 +1490,47 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
         // If already connected, return immediately
         if (daemonConnection.isFullyConnected()) {
           if (options.type === MachineType.Computer) {
-            return await this.traceComputerConnect(
+            const dial =
+              !options.passiveCatalogDiscovery &&
+              this.connectIntents.hasOpenIntent(machineId)
+                ? this.beginConnectIntentDial(machineId, options)
+                : undefined;
+            if (dial) {
+              generation.intentDial = dial;
+              if (options.onConnectIntentDial) {
+                generation.callerSettlesIntent = true;
+                options.onConnectIntentDial(dial);
+              }
+            }
+            const client = await this.traceComputerConnect(
               machineId,
               options,
+              signal,
               async (context) => {
                 // The computer was already running before this episode, so
                 // classify it warm without re-running `ensureRunning`.
                 context.setStartType(ComputerConnectStartType.Warm);
                 return daemonConnection;
-              }
+              },
+              dial,
+              generation
             );
+            if (dial && !generation.callerSettlesIntent) {
+              if (signal.reason instanceof ConnectAttemptSupersededError) {
+                dial.settle({ kind: 'superseded' });
+              } else {
+                dial.settle(
+                  client.isFullyConnected()
+                    ? { kind: 'ready' }
+                    : {
+                        kind: 'failed',
+                        blocked:
+                          !this.runtimeManagedIntentMachines.has(machineId),
+                      }
+                );
+              }
+            }
+            return client;
           }
           return daemonConnection;
         }
@@ -1284,32 +1549,81 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
         }
 
         if (options.type === MachineType.Computer) {
-          return await this.traceComputerConnect(
-            machineId,
-            options,
-            async (context) =>
-              await daemonConnection.withConnectAttemptContext(
-                context,
-                async () =>
-                  await this.connectWithPolling(machineId, daemonConnection, {
-                    machineType: options.type,
-                    maxPollAttempts: options.passiveCatalogDiscovery
-                      ? PASSIVE_CATALOG_DISCOVERY_MAX_POLL_ATTEMPTS
-                      : MACHINE_TYPE_CONFIG[options.type].maxPollAttempts,
-                    ...(options.passiveCatalogDiscovery
-                      ? {
-                          stopOnRetryableErrors:
-                            PASSIVE_CATALOG_DISCOVERY_STOP_ON_RETRYABLE_ERRORS,
-                        }
-                      : {}),
-                    onBeforeConnect:
-                      options.lifecycleCallbacks?.onBeforeConnect,
-                    onConnectionAttempt:
-                      options.lifecycleCallbacks?.onConnectionAttempt,
-                    signal,
-                  })
-              )
-          );
+          // Reset the machine's secure failure tracker only when an explicit
+          // retry is actually about to dial (after identity/config checks and
+          // after any warm-reuse early return), never on routine warm reuse.
+          if (options.resetSecureFailureState) {
+            this.secureRetryTrackers.get(machineId)?.resetForExplicitRetry();
+          }
+          const dial = !options.passiveCatalogDiscovery
+            ? this.beginConnectIntentDial(machineId, options)
+            : undefined;
+          if (dial) {
+            generation.intentDial = dial;
+            if (options.onConnectIntentDial) {
+              generation.callerSettlesIntent = true;
+              options.onConnectIntentDial(dial);
+            }
+          }
+          try {
+            const client = await this.traceComputerConnect(
+              machineId,
+              options,
+              signal,
+              async (context) =>
+                await daemonConnection.withConnectAttemptContext(
+                  context,
+                  async () =>
+                    await this.connectWithPolling(machineId, daemonConnection, {
+                      machineType: options.type,
+                      maxPollAttempts: options.passiveCatalogDiscovery
+                        ? PASSIVE_CATALOG_DISCOVERY_MAX_POLL_ATTEMPTS
+                        : MACHINE_TYPE_CONFIG[options.type].maxPollAttempts,
+                      ...(options.passiveCatalogDiscovery
+                        ? {
+                            stopOnRetryableErrors:
+                              PASSIVE_CATALOG_DISCOVERY_STOP_ON_RETRYABLE_ERRORS,
+                          }
+                        : {}),
+                      onBeforeConnect:
+                        options.lifecycleCallbacks?.onBeforeConnect,
+                      onConnectionAttempt:
+                        options.lifecycleCallbacks?.onConnectionAttempt,
+                      signal,
+                    })
+                ),
+              dial,
+              generation
+            );
+            if (dial && !generation.callerSettlesIntent) {
+              if (signal.reason instanceof ConnectAttemptSupersededError) {
+                dial.settle({ kind: 'superseded' });
+              } else {
+                dial.settle(
+                  client.isFullyConnected()
+                    ? { kind: 'ready' }
+                    : {
+                        kind: 'failed',
+                        blocked:
+                          !this.runtimeManagedIntentMachines.has(machineId),
+                      }
+                );
+              }
+            }
+            return client;
+          } catch (error) {
+            if (dial && !generation.callerSettlesIntent) {
+              if (signal.reason instanceof ConnectAttemptSupersededError) {
+                dial.settle({ kind: 'superseded' });
+              } else {
+                dial.settle({
+                  kind: 'failed',
+                  blocked: !this.runtimeManagedIntentMachines.has(machineId),
+                });
+              }
+            }
+            throw error;
+          }
         }
 
         // Ephemeral (workspace): Poll for connection, restart sandbox if needed
@@ -1362,7 +1676,14 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       options.forceFresh ||
         isIdentityReplacement ||
         isComputerConfigurationReplacement,
-      !isIdentityReplacement && !isComputerConfigurationReplacement
+      !isIdentityReplacement && !isComputerConfigurationReplacement,
+      (joined) => {
+        if (options.type !== MachineType.Computer) return;
+        if (options.onConnectIntentDial && joined.intentDial) {
+          joined.callerSettlesIntent = true;
+          options.onConnectIntentDial(joined.intentDial);
+        }
+      }
     );
 
     const client = options.callerSignal
@@ -1599,6 +1920,12 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
    * target change, computer switching) while its daemon still holds the
    * sessions. Session state is instead cleared per-session on close
    * ({@link MultiSessionStateManager.removeSession}).
+   *
+   * Holder ref counts survive removal for the same reason: holders are scoped
+   * to their own lifetimes, not to one controller, and each still owes its
+   * {@link releaseConnection}. Dropping the count here would let a newer
+   * holder's release arm the idle reaper against a replacement controller
+   * that earlier holders still use.
    */
   removeMachine(machineId: string): boolean {
     if (machineId === LOCAL_MACHINE_ID) {
@@ -1608,6 +1935,8 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
 
     const client = this.connections.get(machineId);
     if (client) {
+      const machineInfo = client.getMachineInfo();
+      if (machineInfo) this.lastMachineInfo.set(machineId, machineInfo);
       // Destroying the controller severs every open session bound to it. Roll
       // those sessions back to NotLoaded first so the reconnect/remount path
       // drives a fresh loadSession instead of trusting a stale Loaded state and
@@ -1619,7 +1948,6 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       // Clean up per-machine state
       this.connectionRegistrations.delete(machineId);
       this.pendingRestarts.delete(machineId);
-      this.connectionRefCounts.delete(machineId);
       this.cancelIdleReap(machineId);
 
       // Emitted after the controller is destroyed and deregistered so
@@ -1687,8 +2015,12 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       this.emit(DroidEvent.MachineRemoved, machineId);
     }
     this.setups.clear();
+    this.connectIntents.destroy();
+    this.runtimeManagedIntentMachines.clear();
     this.pendingRestarts.clear();
     this.connectionRegistrations.clear();
+    this.lastMachineInfo.clear();
+    this.secureRetryTrackers.clear();
 
     this.removeAllListeners();
 
@@ -1761,45 +2093,23 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
   subscribeToSessionTagSnapshotUpdates = (
     onStoreChange: () => void
   ): (() => void) => {
-    const clientUnsubscribers = new Map<string, () => void>();
-
-    const subscribeToClient = (
-      machineId: string,
-      client: DaemonSessionController
-    ): void => {
-      if (clientUnsubscribers.has(machineId)) {
-        return;
-      }
-
-      client.on(DroidEvent.SessionSettingsUpdated, onStoreChange);
-      client.on(DroidEvent.SessionTitleUpdated, onStoreChange);
-      client.on(DroidEvent.SessionLoaded, onStoreChange);
-      clientUnsubscribers.set(machineId, () => {
-        client.off(DroidEvent.SessionSettingsUpdated, onStoreChange);
-        client.off(DroidEvent.SessionTitleUpdated, onStoreChange);
-        client.off(DroidEvent.SessionLoaded, onStoreChange);
-      });
-    };
-
-    for (const [machineId, client] of this.connections.entries()) {
-      subscribeToClient(machineId, client);
+    const events = [
+      DroidEvent.SessionSettingsUpdated,
+      DroidEvent.SessionTitleUpdated,
+      DroidEvent.SessionLoaded,
+    ] as const;
+    const aggregator = new ControllerEventAggregator();
+    for (const event of events) {
+      aggregator.on(event, onStoreChange);
     }
-
-    const handleMachineAdded = (
-      machineId: string,
-      client: DaemonSessionController
-    ) => {
-      subscribeToClient(machineId, client);
-      onStoreChange();
-    };
-    this.on(DroidEvent.MachineAdded, handleMachineAdded);
-
+    const detach = aggregator.attachManager(this, events);
+    this.on(DroidEvent.MachineAdded, onStoreChange);
+    this.on(DroidEvent.MachineRemoved, onStoreChange);
     return () => {
-      this.off(DroidEvent.MachineAdded, handleMachineAdded);
-      for (const unsubscribe of clientUnsubscribers.values()) {
-        unsubscribe();
-      }
-      clientUnsubscribers.clear();
+      this.off(DroidEvent.MachineAdded, onStoreChange);
+      this.off(DroidEvent.MachineRemoved, onStoreChange);
+      detach();
+      aggregator.removeAllListeners();
     };
   };
 
@@ -1843,6 +2153,60 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
         registration,
         this.resolveConnectionIdentity(identity)
       )
+    );
+  }
+
+  /**
+   * Machine id for a member's connection to one shared session on a Computer.
+   * A member grant reaches only its own session, so each shared session gets
+   * its own controller rather than replacing another session's controller on
+   * the same Computer. Connect under this id with the Computer as
+   * `computerId`. Neither id may contain `/`, which separates them.
+   */
+  static getSharedSessionMachineId(
+    computerId: string,
+    sessionId: string
+  ): string {
+    return `${computerId}/${sessionId}`;
+  }
+
+  /**
+   * The Computer a Computer connection's machine id reaches: the id itself,
+   * or the Computer of a member connection keyed by
+   * {@link getSharedSessionMachineId}. Computer-wide state such as recovery
+   * is kept under this id.
+   */
+  static getMachineComputerId(machineId: string): string {
+    return (
+      DaemonConnectionManager.parseSharedSessionMachineId(machineId)
+        ?.computerId ?? machineId
+    );
+  }
+
+  /**
+   * The Computer and session a member connection id built by
+   * {@link getSharedSessionMachineId} names, or undefined for any other
+   * machine id. This reads the id alone: unlike the instance
+   * {@link getSharedSessionId}, it does not say a connection is registered
+   * or granted.
+   */
+  static parseSharedSessionMachineId(
+    machineId: string
+  ): { computerId: string; sessionId: string } | undefined {
+    const separator = machineId.indexOf('/');
+    return separator === -1
+      ? undefined
+      : {
+          computerId: machineId.slice(0, separator),
+          sessionId: machineId.slice(separator + 1),
+        };
+  }
+
+  /** Whether the machine id keys a member connection. */
+  static isSharedSessionMachineId(machineId: string): boolean {
+    return (
+      DaemonConnectionManager.parseSharedSessionMachineId(machineId) !==
+      undefined
     );
   }
 
@@ -1899,6 +2263,18 @@ export class DaemonConnectionManager extends EventEmitter<DaemonConnectionManage
       return null;
     }
     return client.getMachineInfo();
+  }
+
+  /**
+   * The machine's live report, or the last one it sent before its connection
+   * was removed. Null for a machine that has never reported.
+   */
+  getLastKnownMachineInfo(machineId: string): MachineInfo | null {
+    return (
+      this.getMachineInfo(machineId) ??
+      this.lastMachineInfo.get(machineId) ??
+      null
+    );
   }
 
   getConnectionStatus(machineId: string): ConnectionStatus {

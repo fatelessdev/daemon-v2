@@ -206,8 +206,7 @@ export class WorktreeBranchTracker {
     const heads = await Promise.all(
       uniquePaths.map(async (checkoutPath) => {
         const head = await readCheckoutHead(checkoutPath);
-        if (head.branchKnown)
-          this.record({ checkoutPath, branch: head.branch });
+        this.recordHead(checkoutPath, head);
         return [checkoutPath, head] as const;
       })
     );
@@ -226,16 +225,16 @@ export class WorktreeBranchTracker {
     if (!tracked) {
       return;
     }
-    const head = await readCheckoutHead(tracked.checkoutPath);
-    if (head.branchKnown)
-      this.record({ checkoutPath: tracked.checkoutPath, branch: head.branch });
+    this.recordHead(
+      tracked.checkoutPath,
+      await readCheckoutHead(tracked.checkoutPath)
+    );
   }
 
   /** A watched checkout's `HEAD` changed; read it the way the sidebar does. */
   private async refreshObserved(checkoutPath: string): Promise<void> {
     if (!this.checkouts.has(normalizeWorktreePath(checkoutPath))) return;
-    const head = await readCheckoutHead(checkoutPath);
-    if (head.branchKnown) this.record({ checkoutPath, branch: head.branch });
+    this.recordHead(checkoutPath, await readCheckoutHead(checkoutPath));
   }
 
   /**
@@ -286,12 +285,25 @@ export class WorktreeBranchTracker {
       : undefined;
   }
 
+  /** A `HEAD` read; one that could not tell the branch changes nothing. */
+  private recordHead(checkoutPath: string, head: CheckoutHead): void {
+    if (!head.branchKnown) return;
+    this.record({
+      checkoutPath,
+      branch: head.branch,
+      detachedSha: head.detachedSha,
+    });
+  }
+
   private record({
     branch,
+    detachedSha,
     checkoutPath,
     reportWhenUnseen = false,
   }: {
     branch: string | undefined;
+    /** Absent from reads that do not report it, which keep the last one. */
+    detachedSha?: string;
     checkoutPath: string;
     reportWhenUnseen?: boolean;
   }): void {
@@ -300,8 +312,19 @@ export class WorktreeBranchTracker {
     // Kept with the case first seen, not the comparison key: clients match the
     // path this reports against the checkout paths in their session metadata.
     const reportedPath = tracked?.checkoutPath ?? checkoutPath;
-    this.checkouts.set(key, { checkoutPath: reportedPath, branch });
-    const changed = tracked ? tracked.branch !== branch : reportWhenUnseen;
+    const sha = branch ? undefined : (detachedSha ?? tracked?.detachedSha);
+    this.checkouts.set(key, {
+      checkoutPath: reportedPath,
+      branch,
+      ...(sha ? { detachedSha: sha } : {}),
+    });
+    // Learning the commit of a checkout already known to be detached is silent
+    // too: no client was told an earlier one, and the read that learned it
+    // carries it.
+    const changed = tracked
+      ? tracked.branch !== branch ||
+        (tracked.detachedSha !== undefined && tracked.detachedSha !== sha)
+      : reportWhenUnseen;
     if (!changed) {
       return;
     }

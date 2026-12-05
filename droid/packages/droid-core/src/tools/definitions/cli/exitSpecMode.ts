@@ -33,7 +33,7 @@ export const exitSpecModeTool = createTool({
 
 Do not call it for pure research or investigation tasks, or while you are still gathering context; only when you are proposing implementation steps. If relevant, include minimal key code snippets in the plan where they clarify the approach.
 
-If requirements are ambiguous or several approaches are equally strong (or the user asked for options), do not put unresolved Option A/Option B sections in the plan. First lay out the alternatives as normal assistant text, then call AskUser with a short questionnaire so the user picks one, and pass only the chosen approach to ExitSpecMode.`,
+If requirements are ambiguous or several approaches are equally strong (or the user asked for options), do not put unresolved Option A/Option B sections in the plan. First lay out the alternatives as normal assistant text, then ask with AskUser so the user picks one, and pass only the chosen approach to ExitSpecMode.`,
   executionLocation: ToolExecutionLocation.Client,
   inputSchema: exitSpecModeSchema,
   outputSchemas: {

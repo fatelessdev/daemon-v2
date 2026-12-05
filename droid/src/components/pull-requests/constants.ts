@@ -9,6 +9,9 @@ export const PULL_REQUEST_LIST_MAX_OWNER_WIDTH = 20;
 /** The repository column truncates past this. */
 export const PULL_REQUEST_LIST_MAX_REPOSITORY_WIDTH = 20;
 
+/** Cells of a pull request's checks bar. */
+export const PULL_REQUEST_CHECKS_BAR_WIDTH = 8;
+
 /** Between columns. */
 export const PULL_REQUEST_LIST_COLUMN_GAP = '  ';
 

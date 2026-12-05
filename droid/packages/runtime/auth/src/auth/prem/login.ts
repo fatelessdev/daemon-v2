@@ -6,6 +6,7 @@ import {
   ResponseError409Conflict,
 } from '@factory/logging/errors';
 
+import { parseJsonResponse } from '../common/parse-response';
 import {
   authRequest,
   exchangePremIdentityToken,
@@ -20,7 +21,6 @@ import {
   PremDeviceResponseSchema,
   PremDeviceTokenResponseSchema,
 } from './schemas';
-import { parseJsonResponse } from '../common/parse-response';
 
 import type { PremCredentialStore } from './storage';
 import type {

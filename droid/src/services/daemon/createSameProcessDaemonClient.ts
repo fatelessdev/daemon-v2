@@ -3,8 +3,8 @@ import {
   createDroidCapability,
   createManagementCapability,
   createSettingsCapability,
-  createSoftwareFactoryCapability,
   DaemonIpcConnectionServer,
+  getSessionHostLockDir,
   initializeApiClient,
   SameProcessTransport,
 } from '@factory/daemon-core/same-process';
@@ -23,6 +23,7 @@ import {
 } from '@factory/environment';
 import { logWarn } from '@factory/logging';
 import { AuthenticationError } from '@factory/logging/errors';
+import { ClientUiSurface } from '@factory/logging/tracing';
 import {
   getFreshCredentialSnapshot,
   TokenSourceType,
@@ -31,8 +32,11 @@ import {
 
 import packageJson from '../../../package.json';
 import { BackendClient } from '@/api/BackendClient';
+import { getClientRequestAttribution } from '@/api/config';
+import { authFailureMessage } from '@/commands/authHelpers';
 import {
   areSettingsWritesProhibited,
+  getDaemonMachineType,
   getEnv,
   getRuntimeAuthConfig,
 } from '@/environment';
@@ -43,30 +47,34 @@ import {
   runOutsideAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { prepareWholeProcessDescendantLaunch } from '@/sandbox/wholeProcessDescendantLaunch';
-import { discoverConfigInstructions } from '@/services/config-sync/ConfigItemService';
+import {
+  createConfigPullStartup,
+  discoverConfigInstructions,
+} from '@/services/config-sync/ConfigItemService';
 import { getDaemonAgentHostFactory } from '@/services/daemon/daemonAgentExecutionConfig';
 import type {
   CreateSameProcessDaemonClientOptions,
   SameProcessDaemonClientHandle,
   SameProcessDaemonConnection,
 } from '@/services/daemon/types';
+import { classifyCliClientSurface } from '@/telemetry/system/cliClientSurface';
 
 import type { DaemonUser } from '@factory/daemon-core/same-process';
 import type { JsonRpcMessage } from '@factory/droid-sdk-core/protocol/shared';
 
+const LOGIN_REQUIRED =
+  'Authentication failed. Please log in using /login or set a valid FACTORY_API_KEY environment variable.';
+
 function assertValidInheritedUser(user: DaemonUser): void {
   if (!user || !user.userId || !user.orgId) {
-    throw new AuthenticationError(
-      'Authentication failed. Please log in using /login or set a valid FACTORY_API_KEY environment variable.',
-      {
-        code: JsonRpcErrorCode.AUTHENTICATION_ERROR,
-        reason: 'missing_authed_user_or_org',
-        value: {
-          hasUserId: !!user?.userId,
-          hasOrgId: !!user?.orgId,
-        },
-      }
-    );
+    throw new AuthenticationError(LOGIN_REQUIRED, {
+      code: JsonRpcErrorCode.AUTHENTICATION_ERROR,
+      reason: 'missing_authed_user_or_org',
+      value: {
+        hasUserId: !!user?.userId,
+        hasOrgId: !!user?.orgId,
+      },
+    });
   }
 }
 
@@ -83,7 +91,9 @@ async function resolveInheritedDaemonUser(
   const orgId = snapshot?.activeOrganizationId ?? user?.orgId;
   if (!snapshot || !user?.userId || !orgId) {
     throw new AuthenticationError(
-      'Authentication failed. Please log in using /login or set a valid FACTORY_API_KEY environment variable.',
+      snapshot?.user === null
+        ? authFailureMessage(snapshot.reason, LOGIN_REQUIRED)
+        : LOGIN_REQUIRED,
       {
         code: JsonRpcErrorCode.AUTHENTICATION_ERROR,
         reason: 'missing_authed_user_or_org',
@@ -124,6 +134,8 @@ export async function buildSameProcessDaemonConnection(
   );
 
   let ipcServer: DaemonIpcConnectionServer | null = null;
+  let stopped = false;
+  const startConfigPull = createConfigPullStartup(() => !stopped);
   const { core, connectionHandler } = await createDaemonRequestCore({
     machineId: LOCAL_MACHINE_ID,
     machineType: MachineType.Local,
@@ -134,6 +146,10 @@ export async function buildSameProcessDaemonConnection(
     runtimeAuthConfig,
     apiClient,
     homeDir: env.extras.homeDir,
+    sessionHostLockDir:
+      getDaemonMachineType(env.extras) === MachineType.Computer
+        ? getSessionHostLockDir(env.extras.homeDir)
+        : undefined,
     shell: env.extras.shell,
     sessionTimeoutMsOverride: resolveEnvAsPositiveInt({
       name: EnvironmentVariable.OVERRIDE_DROID_SESSION_TIMEOUT_MS,
@@ -152,10 +168,14 @@ export async function buildSameProcessDaemonConnection(
         agentHostFactory: await getDaemonAgentHostFactory(),
       }),
       createSettingsCapability({
+        startConfigPull,
         discoverConfigInstructions,
         areSettingsWritesProhibited,
+        testCustomModel: async (request) =>
+          (await import('@/services/daemon/customModelTest')).testCustomModel(
+            request
+          ),
       }),
-      createSoftwareFactoryCapability(),
       createManagementCapability(),
     ],
     debug: false,
@@ -172,13 +192,15 @@ export async function buildSameProcessDaemonConnection(
     }
     ipcServer = null;
   };
-  const shutdownCore = (phase: 'rollback' | 'shutdown'): Promise<void> =>
-    core.shutdown().catch((error) => {
+  const shutdownCore = (phase: 'rollback' | 'shutdown'): Promise<void> => {
+    stopped = true;
+    return core.shutdown().catch((error) => {
       logWarn('[Daemon] Same-process daemon core shutdown threw', {
         state: phase,
         cause: error,
       });
     });
+  };
 
   try {
     ipcServer = new DaemonIpcConnectionServer({
@@ -205,6 +227,19 @@ export async function buildSameProcessDaemonConnection(
       return shutdownPromise;
     },
   };
+}
+
+/**
+ * The connection options of the TUI's own same-process daemon client. The
+ * connection authenticates as it opens and ignores the controller's later
+ * authenticate, so the TUI surface has to be named here; without it the
+ * daemon reads a load with no origin hint as coming from no client. Worker,
+ * `droid exec` and ACP processes reuse the same adapter and stay unnamed.
+ */
+export function getTuiSameProcessConnectionOptions(): CreateSameProcessDaemonClientOptions['connection'] {
+  return classifyCliClientSurface() === ClientUiSurface.CliTui
+    ? { tracingMetadata: { app: ClientUiSurface.CliTui } }
+    : undefined;
 }
 
 export function createSameProcessDaemonClient(
@@ -250,6 +285,8 @@ export function createSameProcessDaemonClient(
     machineType: MachineType.Local,
     requestTimeout: opts.requestTimeout,
     transport,
+    getRequestAttribution: getClientRequestAttribution,
+    admitRequest: opts.admitRequest,
   });
 
   return {

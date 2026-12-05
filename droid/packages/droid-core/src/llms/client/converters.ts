@@ -7,6 +7,7 @@ import {
   ChatCompletionReasoningField,
   ModelProvider,
   OpenAIPhase,
+  type ReasoningEffort,
 } from '@factory/droid-sdk-core/protocol/llm';
 import {
   Base64PDFSource,
@@ -17,6 +18,8 @@ import {
   FactoryDroidMessageWithCaching,
   ImageBlock,
   MessageContentBlockType,
+  MessageRole,
+  MessageVisibility,
   TextBlock,
   type ThinkingBlock,
   type ToolResultBlock,
@@ -31,22 +34,18 @@ import { isRecord } from '@factory/utils/json';
 import {
   findClosestModelId,
   getModel,
+  resolveByokModelProfile,
+  resolveCustomModelCapabilityId,
   resolveModelCapabilities,
   supportsResponsesCustomTools,
 } from '@factory/utils/llm';
-import { toolResultText } from '@factory/utils/messages';
+import { mapToOpenAIEffort } from '@factory/utils/llm/providers/reasoning';
+import { isHiddenSystemMessage, toolResultText } from '@factory/utils/messages';
+import {
+  HARNESS_AUTHORED_REMINDER_MESSAGE_ID_PREFIX,
+  SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
+} from '@factory/utils/session';
 
-import {
-  ANTHROPIC_TOOL_NAME_MAX_LENGTH,
-  DEFERRED_TOOL_PLACEHOLDER_NAME,
-  PROVIDER_SAFE_TOOL_NAME_MAX_LENGTH,
-} from './constants';
-import { ProviderRoute } from './enums';
-import { getOpenAIReasoningReplayItem } from './openai-reasoning';
-import {
-  createCallIdTranslator,
-  sanitizeToolNameForProvider,
-} from './tool-call-ids';
 import {
   parseToolSearchLoadedToolNames,
   readCliTool,
@@ -70,14 +69,27 @@ import {
   sanitizeJsonSchemaForLLM,
   toStrictJsonSchemaForLLM,
 } from '../provider/sanitize-json-schema';
+import {
+  ANTHROPIC_TOOL_NAME_MAX_LENGTH,
+  DEFERRED_TOOL_PLACEHOLDER_NAME,
+  PROVIDER_SAFE_TOOL_NAME_MAX_LENGTH,
+} from './constants';
+import { ProviderRoute } from './enums';
+import {
+  getOpenAIReasoningReplayItem,
+  replayableReasoningDetails,
+} from './openai-reasoning';
+import { toOpenAICallId, sanitizeToolNameForProvider } from './tool-call-ids';
 
+import type { RequestDiagnostics } from '../../streaming/metrics/types';
 import type {
   ChatCompletionConvertOptions,
   ExtendedChatCompletionAssistantMessage,
   ExtendedChatCompletionToolMessage,
+  ThinkingNormalizationContext,
 } from './types';
-import type { RequestDiagnostics } from '../../streaming/metrics/types';
 import type { Tool as ConverseTool } from '@aws-sdk/client-bedrock-runtime';
+import type { CustomModel } from '@factory/common/settings';
 import type { ChatCompletionRequestConfig } from '@factory/utils/llm';
 import type { Content, FunctionDeclaration, Part } from '@google/genai';
 import type { DocumentType } from '@smithy/types';
@@ -112,9 +124,30 @@ export function prepareChatCompletionsMessages({
   const typedReplay =
     apiProvider === ApiProvider.MISTRAL &&
     requestConfig?.reasoningReplayFormat === 'mistral-content-parts';
-  if (!typedReplay) return messages;
-  return messages.map((message) => {
-    if (!isExtendedChatCompletionAssistantMessage(message)) return message;
+  const systemFirst = requestConfig?.systemMessageOnlyAtBeginning;
+  if (!typedReplay && !systemFirst) return messages;
+  return messages.map((message, index) => {
+    // Keep reminders chronological without changing the cached system prefix.
+    if (systemFirst && index > 0 && message.role === 'system') {
+      const content =
+        typeof message.content === 'string'
+          ? message.content
+          : message.content.map((part) => part.text).join('\n');
+      const trimmedContent = content.trim();
+      const alreadyFramed =
+        trimmedContent.startsWith('<system-reminder>') &&
+        trimmedContent.endsWith('</system-reminder>');
+      return {
+        ...message,
+        role: 'user' as const,
+        content: alreadyFramed
+          ? content
+          : `<system-reminder>\n${content}\n</system-reminder>`,
+      };
+    }
+    if (!typedReplay || !isExtendedChatCompletionAssistantMessage(message)) {
+      return message;
+    }
     const {
       reasoning,
       reasoning_content: reasoningContent,
@@ -149,6 +182,115 @@ interface OpenAIResponsesConversionOptions {
     deferredToolsByName: ReadonlyMap<string, OpenAI.Responses.FunctionTool>;
     loadedToolNames: readonly string[];
   };
+  /**
+   * In-band effort changes keyed by source message index, emitted as
+   * `configuration_update` items before that message's items.
+   */
+  effortChanges?: ReadonlyMap<number, ReasoningEffort>;
+  /**
+   * Send the reminder rows the harness wrote in full (see
+   * {@link harnessAuthoredReminderTexts}) as developer messages.
+   */
+  developerRoleSystemReminders?: boolean;
+}
+
+/**
+ * The texts of a history row that is a reminder whose every byte the harness
+ * wrote, which a provider with a developer or mid-conversation system role
+ * may receive in that role, or undefined for any other row. Producers opt in by filing such rows under
+ * {@link HARNESS_AUTHORED_REMINDER_MESSAGE_ID_PREFIX}, which client ingress
+ * refuses. Other rows under the reminder prefix can relay text the harness
+ * did not write, such as an IDE selection or hook output, and a row's
+ * LLM-only visibility or the `<system-reminder>` tags in its text can come
+ * from a client, a pasted document or an integration, so none of those
+ * promotes a row. Rows holding anything but text keep the user role, which
+ * is the only role that carries media.
+ */
+function harnessAuthoredReminderTexts(
+  message: Pick<FactoryDroidMessage, 'id' | 'role' | 'visibility' | 'content'>
+): string[] | undefined {
+  if (
+    message.role !== MessageRole.User ||
+    message.visibility !== MessageVisibility.LLMOnly ||
+    typeof message.id !== 'string' ||
+    !message.id.startsWith(HARNESS_AUTHORED_REMINDER_MESSAGE_ID_PREFIX)
+  ) {
+    return undefined;
+  }
+  // Older transcripts can hold a bare string instead of blocks.
+  const stored: unknown = message.content;
+  if (typeof stored === 'string') {
+    return stored.length > 0 ? [stored] : undefined;
+  }
+  if (!Array.isArray(stored) || message.content.length === 0) return undefined;
+  const texts: string[] = [];
+  for (const block of message.content) {
+    if (block.type !== MessageContentBlockType.Text) return undefined;
+    texts.push(block.text);
+  }
+  return texts;
+}
+
+/**
+ * Whether a reminder may go out behind `message` on a Claude route: another
+ * reminder row, which the reminder does not refer to. Any other row, such as
+ * a prompt, holds the reminders before it in place.
+ */
+function claudeReminderMayFollow(
+  message: Pick<FactoryDroidMessage, 'id' | 'role' | 'visibility'>
+): boolean {
+  return (
+    message.role === MessageRole.User &&
+    message.visibility === MessageVisibility.LLMOnly &&
+    typeof message.id === 'string' &&
+    message.id.startsWith(SYSTEM_REMINDER_MESSAGE_ID_PREFIX)
+  );
+}
+
+/**
+ * Indexes of the rows in `messages` that a Claude route sending
+ * mid-conversation system messages sends in the `system` role. Claude
+ * accepts a system message only between a user turn and the next assistant
+ * turn, so such a row goes out behind the rows after it in its run. A
+ * harness-authored reminder row (see {@link harnessAuthoredReminderTexts})
+ * qualifies only when nothing but other reminders follow it in its run:
+ * behind a prompt it would read as being about that prompt, as an interrupt
+ * notice would, so it keeps its place in the user role. In a run
+ * holding nothing else, the first row stays the user turn the rest follow.
+ * Each run is decided from its own rows alone.
+ */
+export function claudeSystemReminderIndexes(
+  messages: readonly Pick<
+    FactoryDroidMessage,
+    'id' | 'role' | 'visibility' | 'content'
+  >[]
+): Set<number> {
+  const indexes = new Set<number>();
+  let runLength = 0;
+  // The run's harness-authored rows that only other reminders follow so far.
+  let movable: number[] = [];
+  const closeRun = () => {
+    const userTurnNeeded = movable.length === runLength;
+    for (const [position, index] of movable.entries()) {
+      if (!(userTurnNeeded && position === 0)) indexes.add(index);
+    }
+    runLength = 0;
+    movable = [];
+  };
+  for (const [index, message] of messages.entries()) {
+    if (message.role === MessageRole.Assistant) {
+      closeRun();
+      continue;
+    }
+    runLength += 1;
+    if (harnessAuthoredReminderTexts(message) !== undefined) {
+      movable.push(index);
+    } else if (!claudeReminderMayFollow(message)) {
+      movable = [];
+    }
+  }
+  closeRun();
+  return indexes;
 }
 
 function isScriptToolName(name: string): boolean {
@@ -486,21 +628,28 @@ export function applyEagerInputStreaming(
  * Converts Anthropic tools to OpenAI Chat Completions format
  */
 export function convertAnthropicToOpenAIChatTools(
-  anthropicTools: Anthropic.Tool[]
+  anthropicTools: Anthropic.Tool[],
+  requestConfig?: ChatCompletionRequestConfig
 ): OpenAI.Chat.ChatCompletionTool[] {
-  return anthropicTools.map((tool) => ({
-    type: 'function' as const,
-    function: {
-      name: sanitizeToolNameForProvider(
-        tool.name,
-        PROVIDER_SAFE_TOOL_NAME_MAX_LENGTH
-      ),
-      description: tool.description || '',
-      parameters: sanitizeJsonSchemaForLLM(tool.input_schema) as
-        | Record<string, unknown>
-        | undefined,
-    },
-  }));
+  const restricted = requestConfig?.restrictedToolSchemas;
+  return anthropicTools.map((tool) => {
+    const parameters = sanitizeJsonSchemaForLLM(tool.input_schema, {
+      restricted,
+    }) as Record<string, unknown> | undefined;
+    return {
+      type: 'function' as const,
+      function: {
+        name: sanitizeToolNameForProvider(
+          tool.name,
+          PROVIDER_SAFE_TOOL_NAME_MAX_LENGTH
+        ),
+        description: tool.description || '',
+        // Stripping a root `$ref` can leave no `type`; function
+        // parameters must stay an object schema.
+        parameters: restricted ? { type: 'object', ...parameters } : parameters,
+      },
+    };
+  });
 }
 
 /**
@@ -704,11 +853,6 @@ export async function convertDroidToOpenAIMessages(
   // Track Read tool calls to provide file path context for images
   const readToolFilePaths = new Map<string, string>();
 
-  // Translate non-OpenAI tool call IDs (e.g. Anthropic's "toolu_01..." format) to
-  // OpenAI-compatible "call_..." IDs.  When replaying Claude sessions with OpenAI
-  // models, mismatched IDs cause the model to fall back to text-based tool calling
-  // with garbled tokenizer noise instead of structured function_call output items.
-  const toOpenAICallId = createCallIdTranslator();
   const callIdToToolName = new Map<string, string>();
   const transcriptToolEvidence = options.clientToolSearch
     ? collectDeferredToolTranscriptEvidence(messages)
@@ -732,7 +876,15 @@ export async function convertDroidToOpenAIMessages(
       ]
     : [];
 
-  for (const message of messages) {
+  for (const [index, message] of messages.entries()) {
+    const effortChange = options.effortChanges?.get(index);
+    if (effortChange) {
+      result.push({
+        type: 'configuration_update',
+        reasoning: { effort: mapToOpenAIEffort(effortChange) },
+      });
+    }
+
     // Every reasoning item of a response is stored as a thinking block at its
     // output position and replayed there (see the assistant branch below).
     // The single top-level legacy item only covers sessions written before
@@ -776,6 +928,20 @@ export async function convertDroidToOpenAIMessages(
     // (assistant branch below) to keep their order.
     if (legacyReasoningItem && !lastReplayedReasoningBlock) {
       result.push(legacyReasoningItem);
+    }
+
+    const developerReminderTexts = options.developerRoleSystemReminders
+      ? harnessAuthoredReminderTexts(message)
+      : undefined;
+    if (developerReminderTexts) {
+      result.push({
+        role: 'developer',
+        content: developerReminderTexts.map((text) => ({
+          type: 'input_text' as const,
+          text,
+        })),
+      });
+      continue;
     }
 
     // Handle string content early to keep block types clean
@@ -1165,14 +1331,19 @@ export async function convertDroidToOpenAIMessages(
  *
  * Resolution order:
  *  1. Custom model with `enableThinking` → true (user explicitly opted in).
- *  2. Registry model with `chatCompletionAcceptsReasoning` → use that value.
- *  3. Default → false (strip reasoning to be safe).
+ *  2. The resolved request config's `acceptsReasoning`, which carries a BYOK
+ *     profile for a deployment the registry cannot name.
+ *  3. Registry model with `chatCompletionAcceptsReasoning` → use that value.
+ *  4. Default → false (strip reasoning to be safe).
  */
 function modelAcceptsReasoningFields(
   modelId: string | undefined,
   options: ChatCompletionConvertOptions | undefined
 ): boolean {
   if (options?.enableThinking) return true;
+  // A BYOK profile's request config (e.g. Qwen3, DeepSeek) turns replay on.
+  const configured = options?.requestConfig?.acceptsReasoning;
+  if (configured !== undefined) return configured;
 
   if (modelId) {
     const resolved = findClosestModelId(modelId);
@@ -1192,19 +1363,47 @@ function modelAcceptsReasoningFields(
 }
 
 /**
+ * Whether the destination replays Chat Completions reasoning fields, decided
+ * as the send path converts: the mapped built-in for a custom model, its BYOK
+ * profile, and `enableThinking`.
+ */
+export function resolveReasoningReplayContext(
+  model: string,
+  customModel: CustomModel | null
+): Pick<ThinkingNormalizationContext, 'acceptsChatCompletionsReasoning'> {
+  return {
+    acceptsChatCompletionsReasoning: modelAcceptsReasoningFields(
+      (customModel && resolveCustomModelCapabilityId(customModel)) ??
+        customModel?.model ??
+        model,
+      {
+        requestConfig: customModel
+          ? resolveByokModelProfile(customModel.model, customModel.baseModelId)
+              ?.chatCompletionRequest
+          : undefined,
+        enableThinking: customModel?.enableThinking,
+      }
+    ),
+  };
+}
+
+/**
  * Resolve the wire-format field name to use for replayed reasoning on
  * assistant messages. Some models (e.g. Kimi on vLLM/SGLang/Fireworks) accept
  * only `reasoning_content` and HTTP 400 on `reasoning`, even though a stored
  * message captured from a different provider may have used `reasoning`.
  *
- * Reads the target model's preferred field name from the registry's
- * `chatCompletionRequest.reasoningFieldName`, falling back to the stored
- * field when no preference is known (preserves prior behavior).
+ * Reads the target's preferred field name from the resolved request config,
+ * then the registry's `chatCompletionRequest.reasoningFieldName`, falling
+ * back to the stored field when no preference is known.
  */
 function resolveReasoningFieldName(
   modelId: string | undefined,
-  storedField: ChatCompletionReasoningField
+  storedField: ChatCompletionReasoningField,
+  requestConfig: ChatCompletionRequestConfig | undefined
 ): ChatCompletionReasoningField {
+  if (requestConfig?.reasoningFieldName)
+    return requestConfig.reasoningFieldName;
   if (!modelId) return storedField;
   const resolved = findClosestModelId(modelId);
   if (!resolved) return storedField;
@@ -1228,7 +1427,12 @@ function resolveReasoningFieldName(
  * reasoning is empty or missing (empty thinking, non-thinking turn,
  * compaction-synthesised turn, aborted stream) so the per-turn contract holds.
  */
-function modelRequiresReasoningOnReplay(modelId: string | undefined): boolean {
+function modelRequiresReasoningOnReplay(
+  modelId: string | undefined,
+  requestConfig: ChatCompletionRequestConfig | undefined
+): boolean {
+  const configured = requestConfig?.reasoningRequiredOnReplay;
+  if (configured !== undefined) return configured;
   if (!modelId) return false;
   const resolved = findClosestModelId(modelId);
   if (!resolved) return false;
@@ -1360,6 +1564,35 @@ function sanitizeOrphanedToolCalls(
 }
 
 /**
+ * Replayed `reasoning_details` per request, in serialized characters; one
+ * stream's admitted details fit. Older carriers past it are omitted whole,
+ * since a truncated encrypted entry cannot replay.
+ */
+const MAX_REPLAYED_REASONING_DETAILS_CHARS = 1_500_000;
+
+/**
+ * Keeps `reasoning_details` on the newest assistant messages within the cap.
+ * Runs after orphan cleanup, so a removed turn takes none of it.
+ */
+function capReplayedReasoningDetails(
+  messages: OpenAI.Chat.ChatCompletionMessageParam[]
+): void {
+  let chars = 0;
+  for (const message of messages.toReversed()) {
+    if (
+      !isExtendedChatCompletionAssistantMessage(message) ||
+      !message.reasoning_details
+    ) {
+      continue;
+    }
+    chars += JSON.stringify(message.reasoning_details).length;
+    if (chars > MAX_REPLAYED_REASONING_DETAILS_CHARS) {
+      delete message.reasoning_details;
+    }
+  }
+}
+
+/**
  * Convert messages from other models to OpenAI Chat Completions format
  */
 export function convertDroidToOpenAiChatMessages(
@@ -1369,14 +1602,22 @@ export function convertDroidToOpenAiChatMessages(
   options: ChatCompletionConvertOptions = {}
 ): OpenAI.Chat.ChatCompletionMessageParam[] {
   const result: OpenAI.Chat.ChatCompletionMessageParam[] = [];
+  // Strict chat templates reject a later system message and Anthropic's
+  // compatibility endpoint hoists it, so on the generic route hidden history
+  // System rows (background Task and Script results) go out as User rows in
+  // their place, as on the native Anthropic route and as a reloaded session
+  // reads them back. Models that take a system message only at the beginning
+  // keep these rows for prepareChatCompletionsMessages to frame once the
+  // system prompt is placed.
+  const hiddenSystemAsUser =
+    modelProvider === ModelProvider.GENERIC_CHAT_COMPLETION_API &&
+    options.requestConfig?.systemMessageOnlyAtBeginning !== true;
   const { supportsImages, supportsPDFs } =
     options.capabilities ?? resolveModelCapabilities({ modelId });
   const includeReasoning = modelAcceptsReasoningFields(modelId, options);
   const requiresReasoningOnReplay =
-    includeReasoning && modelRequiresReasoningOnReplay(modelId);
-
-  // Translate non-OpenAI tool call IDs for cross-provider replay compatibility
-  const toOpenAICallId = createCallIdTranslator();
+    includeReasoning &&
+    modelRequiresReasoningOnReplay(modelId, options.requestConfig);
 
   const includeToolMessageName = modelIncludesToolMessageName(modelId);
   const toolNamesByToolUseId = includeToolMessageName
@@ -1384,11 +1625,15 @@ export function convertDroidToOpenAiChatMessages(
     : undefined;
 
   for (const message of messages) {
+    const role =
+      hiddenSystemAsUser && isHiddenSystemMessage(message)
+        ? MessageRole.User
+        : message.role;
     // Handle string content early to keep block types clean
     if (typeof message.content === 'string') {
-      if (message.role === 'user') {
+      if (role === 'user') {
         result.push({ role: 'user', content: message.content });
-      } else if (message.role === 'assistant') {
+      } else if (role === 'assistant') {
         result.push({
           role: 'assistant',
           content: message.content,
@@ -1400,7 +1645,7 @@ export function convertDroidToOpenAiChatMessages(
 
     const content: ContentBlock[] = message.content;
 
-    if (message.role === 'user' || message.role === 'tool') {
+    if (role === 'user' || role === 'tool') {
       // Process user message content blocks
       // IMPORTANT: Tool results must be added BEFORE user messages for OpenAI API
       const chatContent: Array<
@@ -1569,7 +1814,7 @@ export function convertDroidToOpenAiChatMessages(
               : chatContent,
         });
       }
-    } else if (message.role === 'assistant') {
+    } else if (role === 'assistant') {
       // Process assistant message content blocks
       let textContent = '';
       const toolCalls: OpenAI.Chat.ChatCompletionMessageToolCall[] = [];
@@ -1639,20 +1884,31 @@ export function convertDroidToOpenAiChatMessages(
         };
       }
 
+      const reasoningDetails = options.requestConfig?.replaysReasoningDetails
+        ? replayableReasoningDetails(content)
+        : [];
+
       // Include Chat Completions reasoning only when the target model
       // explicitly accepts it.  Stripping by default prevents HTTP 400
       // from providers like Fireworks that reject unknown fields (FAC-16931).
       // Normalize the field name to the target's wire format so cross-provider
       // histories (e.g. `reasoning` captured from OpenAI, replayed to Kimi)
       // don't 400 on field-name mismatch.
-      if (
+      if (reasoningDetails.length > 0) {
+        // Beside reasoning_content even when the turn saved none or another
+        // field.
+        assistantMessage.reasoning_details = reasoningDetails;
+        assistantMessage.reasoning_content =
+          message.chatCompletionReasoningContent ?? '';
+      } else if (
         includeReasoning &&
         message.chatCompletionReasoningContent &&
         message.chatCompletionReasoningField
       ) {
         const fieldName = resolveReasoningFieldName(
           modelId,
-          message.chatCompletionReasoningField
+          message.chatCompletionReasoningField,
+          options.requestConfig
         );
         assistantMessage[fieldName] = message.chatCompletionReasoningContent;
       } else if (requiresReasoningOnReplay && toolCalls.length > 0) {
@@ -1663,7 +1919,8 @@ export function convertDroidToOpenAiChatMessages(
         const fieldName = resolveReasoningFieldName(
           modelId,
           message.chatCompletionReasoningField ??
-            ChatCompletionReasoningField.ReasoningContent
+            ChatCompletionReasoningField.ReasoningContent,
+          options.requestConfig
         );
         assistantMessage[fieldName] =
           message.chatCompletionReasoningContent || ' ';
@@ -1672,26 +1929,85 @@ export function convertDroidToOpenAiChatMessages(
       result.push(
         assistantMessage as OpenAI.Chat.ChatCompletionAssistantMessageParam
       );
-    } else if (message.role === 'system') {
-      // Handle system messages (though they're typically part of the system prompt)
-      const systemContent =
-        typeof message.content === 'string'
-          ? message.content
-          : message.content
-              .filter((c): c is TextBlock => c.type === 'text')
-              .map((c) => c.text)
-              .join('\n');
-
+    } else if (role === 'system') {
+      // History System rows not lowered above: model-visible notices, hidden
+      // rows off the generic route, and rows prepareChatCompletionsMessages
+      // frames for models that take a system message only at the beginning.
       result.push({
         role: 'system',
-        content: systemContent,
+        content: content
+          .filter((c): c is TextBlock => c.type === 'text')
+          .map((c) => c.text)
+          .join('\n'),
       });
     }
   }
 
   sanitizeOrphanedToolCalls(result);
+  if (options.requestConfig?.replaysReasoningDetails) {
+    capReplayedReasoningDetails(result);
+  }
 
-  return result;
+  if (options.requestConfig?.toolReplayFormat === 'text') {
+    for (const [index, message] of result.entries()) {
+      if (message.role === 'assistant' && message.tool_calls?.length) {
+        message.content = [
+          typeof message.content === 'string' ? message.content : '',
+          ...message.tool_calls.map((call) =>
+            call.type === 'function'
+              ? `Tool call ${call.id}: ${call.function.name}(${call.function.arguments})`
+              : `Tool call ${call.id}: ${JSON.stringify(call)}`
+          ),
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+        delete message.tool_calls;
+      } else if (message.role === 'tool') {
+        const content =
+          typeof message.content === 'string'
+            ? message.content
+            : message.content.map((part) => part.text).join('\n');
+        result[index] = {
+          role: 'user',
+          content: `Tool result ${message.tool_call_id}:\n${content}`,
+        };
+      }
+    }
+  }
+
+  if (options.requestConfig?.consecutiveUserTurns !== 'merge') return result;
+
+  // Cleanup can create new adjacency; include tool-result media and reminders.
+  const merged: OpenAI.Chat.ChatCompletionMessageParam[] = [];
+  for (const message of result) {
+    const previous = merged.at(-1);
+    if (message.role === 'user' && previous?.role === 'user') {
+      if (
+        typeof previous.content === 'string' &&
+        typeof message.content === 'string'
+      ) {
+        previous.content += `\n\n${message.content}`;
+      } else {
+        if (typeof previous.content === 'string') {
+          previous.content = [{ type: 'text', text: previous.content }];
+        }
+        const last = previous.content.at(-1);
+        if (typeof message.content === 'string') {
+          if (last?.type === 'text') last.text += `\n\n${message.content}`;
+          else previous.content.push({ type: 'text', text: message.content });
+        } else {
+          for (const [index, part] of message.content.entries()) {
+            if (index === 0 && last?.type === 'text' && part.type === 'text')
+              last.text += `\n\n${part.text}`;
+            else previous.content.push(part);
+          }
+        }
+      }
+    } else {
+      merged.push(message);
+    }
+  }
+  return merged;
 }
 
 // =============================================================================

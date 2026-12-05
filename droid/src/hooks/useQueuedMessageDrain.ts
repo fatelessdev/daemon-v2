@@ -11,18 +11,19 @@ import {
 import {
   QueuedUserMessageKind,
   type MultiSessionStateManager,
+  type QueuedUserMessageState,
 } from '@factory/daemon-sdk';
 import { QueuePlacement } from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn } from '@factory/logging';
 
 import { AgentStatusState, MessageSubmissionOutcome } from '@/hooks/enums';
-import type { HistoryMessage, QueuedUserMessage } from '@/hooks/types';
-import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import type {
-  ChatDraftAttachments,
-  ChatSubmitOptions,
-  ImageAttachment,
-} from '@/types/types';
+  ComposerStore,
+  HistoryMessage,
+  QueuedUserMessage,
+} from '@/hooks/types';
+import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
+import type { ChatSubmitOptions, ImageAttachment } from '@/types/types';
 import { hasChatDraftAttachments } from '@/utils/chatDraftAttachments';
 import {
   shouldAutoDrainLocalPausedMessage,
@@ -33,12 +34,37 @@ import {
   isQueuedPromptContentEmpty,
 } from '@/utils/queuedPromptContent';
 
+import type { SessionStateManager } from '@factory/daemon-sdk/session';
+
 const LOCAL_DEFERRED_QUEUE_DRAIN_DELAY_MS = 100;
+
+/**
+ * Park a failed deferred prompt, and the deferred prompts behind it, as paused
+ * entries so the user decides when to resend them. The drain effect re-runs on
+ * most renders, so a rejected prompt (a remote machine that is offline) would
+ * otherwise post the same notice again and again, and a cancelled send would
+ * come back on its own.
+ */
+function pauseLocalDeferredMessages(
+  manager: SessionStateManager,
+  failedHead: QueuedUserMessageState
+): void {
+  const deferred = manager
+    .getQueuedMessages()
+    .filter(
+      (message) => message.kind === QueuedUserMessageKind.LocalDeferredAfterEsc
+    );
+  manager.restoreQueuedMessagesToFront(
+    [failedHead, ...deferred].map((message) => ({
+      ...message,
+      kind: QueuedUserMessageKind.LocalPausedAfterEsc,
+    }))
+  );
+}
 
 interface UseQueuedMessageDrainParams {
   sessionMessageCountRef: MutableRefObject<number>;
-  chatDraftRef: MutableRefObject<string>;
-  chatDraftAttachmentsRef: MutableRefObject<ChatDraftAttachments>;
+  composerStore: ComposerStore;
   getOrCreateSessionQueueManager: (
     sessionId: string
   ) => ReturnType<MultiSessionStateManager['getSessionManager']>;
@@ -58,8 +84,7 @@ interface UseQueuedMessageDrainParams {
 
 export function useQueuedMessageDrain({
   sessionMessageCountRef,
-  chatDraftRef,
-  chatDraftAttachmentsRef,
+  composerStore,
   getOrCreateSessionQueueManager,
   processAndRun,
   setQueuedReviewActive,
@@ -222,10 +247,15 @@ export function useQueuedMessageDrain({
   // land in the daemon queue and be wiped by the in-flight discard, or (b)
   // race the stopAgentWithTimeout(1000) guard in handleSubmit if interrupt
   // takes longer than a second. So handleSubmit parks it in SSM under
-  // kind: LocalDeferredAfterEsc, and this effect restores the FIFO head into
   // kind: LocalDeferredAfterEsc, and this effect submits the FIFO head once
-  // sessionStatus transitions to Idle AND the daemon interrupt
+  // sessionStatus transitions to Idle AND the daemon interrupt has settled
+  // (!isCancelling). A failed send parks the deferred prompts as paused
+  // instead (pauseLocalDeferredMessages).
   useEffect(() => {
+    const hasChatDraft = () => {
+      const { text, attachments } = composerStore.getState().active;
+      return text.trim().length > 0 || hasChatDraftAttachments(attachments);
+    };
     if (
       shouldAutoDrainLocalPausedMessage({
         isAutoDrainArmed: localPausedAutoDrainArmedRef.current,
@@ -233,9 +263,7 @@ export function useQueuedMessageDrain({
         isCancelling,
         hasLocalDeferredMessages: hasLocalDeferredQueuedMessages,
         hasLocalPausedMessages: hasLocalPausedAfterEscQueuedMessages,
-        hasDraftText:
-          chatDraftRef.current.trim().length > 0 ||
-          hasChatDraftAttachments(chatDraftAttachmentsRef.current),
+        hasDraftText: hasChatDraft(),
         isQueuedReviewActive: queuedReviewActive,
         isDrainInFlight: localPausedAutoDrainInFlightRef.current,
         isAwaitingQueuedTurn: localPausedAutoDrainAwaitingTurnRef.current,
@@ -253,8 +281,7 @@ export function useQueuedMessageDrain({
       isCancelling ||
       !effectiveSessionId ||
       !hasLocalDeferredQueuedMessages ||
-      chatDraftRef.current.trim().length > 0 ||
-      hasChatDraftAttachments(chatDraftAttachmentsRef.current) ||
+      hasChatDraft() ||
       isDrainingLocalDeferredQueueRef.current
     ) {
       return;
@@ -286,14 +313,18 @@ export function useQueuedMessageDrain({
       })
         .then((outcome) => {
           if (outcome !== MessageSubmissionOutcome.Accepted) {
-            mgr.restoreQueuedMessageToFront(queuedMessage);
+            // Disarm before parking: parking notifies queue subscribers, and
+            // an armed paused drain would resend the prompt just parked.
+            localPausedAutoDrainArmedRef.current = false;
+            pauseLocalDeferredMessages(mgr, queuedMessage);
           }
         })
         .catch((error) => {
           logWarn('[App] Failed to drain local deferred queued message', {
             cause: error,
           });
-          mgr.restoreQueuedMessageToFront(queuedMessage);
+          localPausedAutoDrainArmedRef.current = false;
+          pauseLocalDeferredMessages(mgr, queuedMessage);
         })
         .finally(() => {
           isDrainingLocalDeferredQueueRef.current = false;

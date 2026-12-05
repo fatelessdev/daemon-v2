@@ -25,3 +25,23 @@ export enum RiskLevel {
   MEDIUM = 'medium',
   HIGH = 'high',
 }
+
+/** What a shared copy's history holds, named in its marker's id. */
+export enum SharedCopyMarkerKind {
+  /** The source session's whole transcript. */
+  History = 'history',
+  /** A summary of the source session's earlier work, instead of its transcript. */
+  Summary = 'summary',
+}
+
+/** What happened to a queued AskUser set once it stopped waiting. */
+export enum QueuedAskUserResolution {
+  Answered = 'answered',
+  Dismissed = 'dismissed',
+  /**
+   * The agent asked the same questions again, explained differently, and
+   * the newer call replaced the set. Only a receipt says so; the model
+   * learns it from the newer call's result.
+   */
+  Superseded = 'superseded',
+}

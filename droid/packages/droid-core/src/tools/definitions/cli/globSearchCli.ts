@@ -5,9 +5,9 @@ import {
   TOOL_LLM_ID_GLOB,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import { globSearchResultSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { globSearchResultSchema } from './schema';
 
 export const globSearchCliToolSchema = z.object({
   patterns: z

@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 
 import { BuiltInThemeName } from '@factory/common/theme/enums';
 
+import { COLORS } from '@/components/chat/themedColors';
 import { MenuContainer } from '@/components/common/MenuContainer';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { getSettingsService } from '@/services/SettingsService';
@@ -132,7 +133,7 @@ export function ThemeSelector({
                   >
                     {t('common:settings.themeAutoLabel')}
                   </Text>
-                  <Text dimColor>
+                  <Text color={COLORS.text.muted}>
                     {' '}
                     {t('common:settings.themeAutoHint', {
                       resolved: item.resolvedName,
@@ -159,7 +160,7 @@ export function ThemeSelector({
                   ? t('common:settings.on')
                   : t('common:settings.off')}
               </Text>
-              <Text dimColor>
+              <Text color={COLORS.text.muted}>
                 {' '}
                 {t('common:settings.overrideTerminalColorsHint')}
               </Text>
@@ -184,7 +185,7 @@ export function ThemeSelector({
                 >
                   {item.name}
                 </Text>
-                <Text dimColor>
+                <Text color={COLORS.text.muted}>
                   {' '}
                   {item.appearance}
                   {item.isUserTheme ? ' · custom' : ''}

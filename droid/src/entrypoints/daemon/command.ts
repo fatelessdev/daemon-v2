@@ -1,5 +1,4 @@
-import { Command, InvalidArgumentError, Option } from 'commander';
-import { z } from 'zod';
+import { Command, Option } from 'commander';
 
 import { StartupPhase } from '@factory/logging/tracing/startup';
 
@@ -12,9 +11,16 @@ import {
   DAEMON_LISTEN_MODE_VALUES,
 } from '@/entrypoints/daemon/constants';
 import { DaemonListenMode } from '@/entrypoints/daemon/enums';
+import type { DaemonOptions } from '@/entrypoints/daemon/types';
 import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
 import { withBootstrapTimeout } from '@/utils/bootstrapTimeout';
-import { markLaunchPath, readTrimmedHomePath } from '@/utils/commanderParsers';
+import {
+  inheritedSettingsPath,
+  makeSettingsOption,
+  markLaunchPath,
+  parsePositiveInt,
+  parseProtocolVersion,
+} from '@/utils/commanderParsers';
 import { runBlockingStartupPhase } from '@/utils/startupTrace';
 
 export function makeCommand(): Command {
@@ -47,6 +53,17 @@ export function makeCommand(): Command {
       new Option('--enable-child-ipc').hideHelp()
     )
     .addOption(
+      // Desktop passes this to the daemons it starts between a person's quit
+      // and the next daemon that reports ready. It is not a person's to pass.
+      new Option('--after-quit').hideHelp()
+    )
+    .addOption(
+      // The starter's oldest usable protocol; an option, so nothing inherits it.
+      new Option('--minimum-protocol <version>')
+        .argParser(parseProtocolVersion)
+        .hideHelp()
+    )
+    .addOption(
       new Option(
         '--droid-path <path>',
         'Path to droid executable for spawning sessions'
@@ -64,6 +81,12 @@ export function makeCommand(): Command {
       )
     )
     .addOption(
+      new Option(
+        '--max-sessions <n>',
+        'Most live sessions this daemon hosts (positive integer). Replaces the organization ceiling; the maxDaemonSessions user setting can lower it'
+      ).argParser(parsePositiveInt)
+    )
+    .addOption(
       new Option('--remote-control', 'Enable Remote Control').implies({
         remoteAccess: true,
       })
@@ -73,34 +96,28 @@ export function makeCommand(): Command {
       // silent so supervisor restarts do not repeat a warning.
       new Option('--remote-access', 'Alias for --remote-control').default(false)
     )
-    .addOption(
-      new Option(
-        '--software-factory-workstream <id>',
-        'Restrict the Software Factory worker pool to one owned workstream UUID'
-      ).argParser((value: string) => {
-        const result = z.string().uuid().safeParse(value);
-        if (!result.success) {
-          throw new InvalidArgumentError('Expected a workstream UUID');
-        }
-        return result.data.toLowerCase();
-      })
-    )
-    .addOption(
-      markLaunchPath(
-        new Option(
-          '--settings <path>',
-          'Path to runtime settings file merged for this process only'
-        ),
-        readTrimmedHomePath
-      )
-    )
-    .action(async (options, command: Command) => {
-      // Forward root --settings if not specified on daemon directly
-      if (!options.settings) {
-        const rootSettings = command.parent?.opts()?.settings;
-        if (rootSettings) options.settings = rootSettings;
+    .addOption(makeSettingsOption())
+    .hook('preAction', (command) => {
+      // A start that may refuse to serve is ended by its starter's IPC
+      // channel alone, so it takes no other transport or parent monitor.
+      const { minimumProtocol, listen, livenessFd, parentPid } =
+        command.opts<DaemonOptions>();
+      if (
+        minimumProtocol !== undefined &&
+        (listen !== DaemonListenMode.Ipc ||
+          livenessFd !== undefined ||
+          parentPid !== undefined)
+      ) {
+        command.error(
+          "error: option '--minimum-protocol <version>' requires '--listen ipc' and cannot be used with option '--liveness-fd <fd>' or option '--parent-pid <pid>'",
+          { exitCode: 1 }
+        );
       }
-      if (typeof options.settings === 'string' && options.settings.trim()) {
+    })
+    .action(async (options, command: Command) => {
+      // The root --settings applies when daemon was given none.
+      options.settings = inheritedSettingsPath(command);
+      if (options.settings !== undefined) {
         getOwnedProcessHost().setEnv(
           'FACTORY_RUNTIME_SETTINGS_PATH',
           options.settings

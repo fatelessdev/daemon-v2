@@ -12,12 +12,16 @@ import {
   ReasoningEffort,
 } from '@factory/droid-sdk-core/protocol/llm';
 
-import { mapToOpenAIEffort } from './reasoning';
-import { resolveConfirmedCustomModelCapabilityId } from '../model-matching';
+import {
+  findClosestModelId,
+  resolveConfirmedCustomModelCapabilityId,
+  resolveCustomModelCapabilityId,
+} from '../model-matching';
 import {
   findClosestModelIdFromRegistry,
   getModelRegistryEntry,
 } from '../model-registry-accessor';
+import { mapToOpenAIEffort } from './reasoning';
 
 import type {
   ApiRequestFn,
@@ -42,18 +46,6 @@ import type { CustomModel } from '@factory/common/settings';
 //   - BYOK path → `getOpenAIPlatformHeadersForCustomModel(customModel)`
 
 /**
- * Whether a BYOK/custom model id resolves to an OpenAI-provider model in our
- * model registry. Used to decide whether to attach the OpenAI-Platform header
- * for BYOK requests (we only want it set when the traffic is actually going
- * to OpenAI).
- */
-function isOpenAIRegistryModel(modelId: string): boolean {
-  const closestId = findClosestModelIdFromRegistry(modelId);
-  if (!closestId) return false;
-  return getModelRegistryEntry(closestId)?.provider === ModelProvider.OPENAI;
-}
-
-/**
  * Return the `OpenAI-Platform` header (or an empty object) for a BYOK custom
  * model. Included when the custom model's id matches an OpenAI-provider model
  * in the registry (e.g. a user bringing their own OpenAI key for gpt-5).
@@ -65,7 +57,9 @@ export function getOpenAIPlatformHeadersForCustomModel(
   customModel: Pick<CustomModel, 'model' | 'baseModelId'> | null | undefined
 ): Record<string, string> {
   if (!customModel) return {};
-  return isOpenAIRegistryModel(customModel.baseModelId ?? customModel.model)
+  const capabilityId = resolveCustomModelCapabilityId(customModel);
+  return capabilityId !== undefined &&
+    getModelRegistryEntry(capabilityId)?.provider === ModelProvider.OPENAI
     ? { [OPENAI_PLATFORM_HEADER]: FACTORY_OPENAI_ORG_ID }
     : {};
 }
@@ -170,12 +164,24 @@ export function configureOpenAIRequest(
     isCustomModel,
   } = params;
 
-  // Use pre-resolved effectiveModelId if provided, otherwise do fuzzy lookup
-  const registryModelId =
-    effectiveModelId ??
-    findClosestModelIdFromRegistry(modelId) ??
-    (modelId as ModelID);
-  const model = getModelRegistryEntry(registryModelId);
+  // Capability opt-outs still apply to effort/limits inference. Responses
+  // historically used these profiles for wire defaults only; preserve that
+  // fallback without considering private execution definitions.
+  const registryModelId = isCustomModel
+    ? (resolveCustomModelCapabilityId({
+        model: modelId,
+        baseModelId: baseModelId ?? effectiveModelId,
+      }) ??
+      (baseModelId === undefined && effectiveModelId === undefined
+        ? findClosestModelId(modelId, { includeCapabilityOptOuts: true })
+        : undefined))
+    : (effectiveModelId ??
+      findClosestModelIdFromRegistry(modelId) ??
+      (modelId as ModelID));
+  const model =
+    registryModelId === undefined
+      ? undefined
+      : getModelRegistryEntry(registryModelId);
   const apiParams = model?.apiRequest?.({
     effort: reasoningEffort,
     sessionId,

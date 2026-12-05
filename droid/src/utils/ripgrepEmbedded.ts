@@ -25,8 +25,9 @@ import { getFactoryHome } from '@factory/runtime/cli';
 import { getFactoryDirName } from '@factory/utils/environment';
 
 import embeddedRgPath from '@/generated/bin/rg' with { type: 'file' };
-import { NpmDepKind } from '@/utils/enums';
-import { resolveNpmDep } from '@/utils/npmDepResolver';
+import { BundledBinaryState, NpmDepKind } from '@/utils/enums';
+import { inspectNpmDep, resolveNpmDep } from '@/utils/npmDepResolver';
+import type { BundledBinaryInspection } from '@/utils/types';
 
 // Static import from generated location - always exists after install/build
 
@@ -42,6 +43,22 @@ const VERSION_FILE_NAME = '.rg-version';
  */
 function getCliVersionStamp(): string {
   return process.env.CLI_VERSION || 'unknown';
+}
+
+function extractedRipgrepPaths() {
+  const binDir = path.join(getFactoryHome(), getFactoryDirName(), 'bin');
+  const rgName = process.platform === 'win32' ? 'rg.exe' : 'rg';
+  return {
+    binDir,
+    targetPath: path.join(binDir, rgName),
+    versionPath: path.join(binDir, VERSION_FILE_NAME),
+  };
+}
+
+function readVersionStamp(versionPath: string): string | undefined {
+  return fs.existsSync(versionPath)
+    ? fs.readFileSync(versionPath, 'utf8').trim()
+    : undefined;
 }
 
 function tryCreateDevSymlink(binDir: string, targetPath: string): boolean {
@@ -73,6 +90,42 @@ function tryCreateDevSymlink(binDir: string, targetPath: string): boolean {
   return false;
 }
 
+/** Whether the extracted copy can be used as it is, and if not, why. */
+function extractedRipgrepState({
+  targetPath,
+  versionPath,
+}: ReturnType<typeof extractedRipgrepPaths>) {
+  if (!fs.existsSync(targetPath)) {
+    return fs.existsSync(versionPath)
+      ? BundledBinaryState.Removed
+      : BundledBinaryState.Missing;
+  }
+  // Dev mode links the system ripgrep and never stamps it.
+  if (process.env.FACTORY_ENV !== 'production') {
+    return BundledBinaryState.Current;
+  }
+  return readVersionStamp(versionPath) === getCliVersionStamp()
+    ? BundledBinaryState.Current
+    : BundledBinaryState.Stale;
+}
+
+/**
+ * The ripgrep {@link ensureRipgrepBinary} would run, and whether it would
+ * extract a copy first. Never extracts, links, or writes anything.
+ */
+export function inspectRipgrepBinary(): BundledBinaryInspection {
+  const override = inspectNpmDep(NpmDepKind.Ripgrep);
+  if (override && 'path' in override) {
+    return { state: BundledBinaryState.Override, path: override.path };
+  }
+  if (override) {
+    return { state: BundledBinaryState.OverrideIgnored, ...override.ignored };
+  }
+
+  const paths = extractedRipgrepPaths();
+  return { state: extractedRipgrepState(paths), path: paths.targetPath };
+}
+
 /**
  * Ensures the ripgrep binary is available at ~/.factory/bin/ and returns its path.
  *
@@ -92,9 +145,8 @@ export function ensureRipgrepBinary(): string {
     return overridePath;
   }
 
-  const binDir = path.join(getFactoryHome(), getFactoryDirName(), 'bin');
-  const rgName = process.platform === 'win32' ? 'rg.exe' : 'rg';
-  const targetPath = path.join(binDir, rgName);
+  const paths = extractedRipgrepPaths();
+  const { binDir, targetPath, versionPath } = paths;
 
   // In dev mode, use symlink to system rg if target doesn't exist
   if (process.env.FACTORY_ENV !== 'production') {
@@ -109,28 +161,22 @@ export function ensureRipgrepBinary(): string {
   // Production: extract embedded binary, gated on a CLI_VERSION stamp so we
   // only re-extract after a droid upgrade. This avoids hashing the multi-MB
   // embedded blob on every CLI startup.
-  const versionPath = path.join(binDir, VERSION_FILE_NAME);
   const cliVersion = getCliVersionStamp();
 
-  let needsExtraction = !fs.existsSync(targetPath);
-
-  if (!needsExtraction) {
-    if (fs.existsSync(versionPath)) {
-      const existingVersion = fs.readFileSync(versionPath, 'utf8').trim();
-      needsExtraction = existingVersion !== cliVersion;
-      if (needsExtraction) {
-        logInfo('Ripgrep binary version stamp mismatch, updating', {
-          currentVersion: existingVersion,
-          version: cliVersion,
-        });
-      }
-    } else {
-      // Stamp file doesn't exist (older install or manual deletion); rewrite.
-      needsExtraction = true;
-    }
+  // A missing stamp (older install or manual deletion) also rewrites.
+  const state = extractedRipgrepState(paths);
+  const existingVersion =
+    state === BundledBinaryState.Stale
+      ? readVersionStamp(versionPath)
+      : undefined;
+  if (existingVersion !== undefined) {
+    logInfo('Ripgrep binary version stamp mismatch, updating', {
+      currentVersion: existingVersion,
+      version: cliVersion,
+    });
   }
 
-  if (needsExtraction) {
+  if (state !== BundledBinaryState.Current) {
     // Write to a temp file in the same directory, then atomically rename into
     // place. This avoids ETXTBSY on Linux when a sibling CLI process is still
     // executing the on-disk binary (`writeFileSync` into a busy executable

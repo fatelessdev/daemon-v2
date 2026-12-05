@@ -48,7 +48,7 @@ export function buildIncidentResponseHandoffPrompt(
   const lines = [
     'Set up an incident response Slack automation for me.',
     '',
-    `Use CreateAutomation with trigger "slack" and templateId "${AutomationTemplateId.IncidentResponse}". The template presets the name, the prompt, messageSource "bots", and sessionPrivacy "team"; do not write a prompt of your own unless I ask for changes. ListAutomationTemplates shows the preset if you need it.`,
+    `Use CreateAutomation with trigger "slack" and templateId "${AutomationTemplateId.IncidentResponse}". The template presets the name, the prompt, triggerOn ["bot_messages"], and sessionPrivacy "team"; do not write a prompt of your own unless I ask for changes. ListAutomationTemplates shows the preset if you need it.`,
     '',
     'Steps:',
     '1. Have me choose the channel(s) to watch: call CreateAutomation with only trigger "slack", executionLocation "remote", and chooseSlackChannels: true. It opens a channel picker in my terminal, or returns the channel list for you to confirm my choice in text before continuing. Never guess a channel. If the channel I want is not listed, tell me to run /invite for the Factory Slack app in that channel, then choose again.',

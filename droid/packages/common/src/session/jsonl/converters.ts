@@ -3,12 +3,17 @@ import {
   type DocumentBlock,
   DocumentSourceType,
   type FactoryDroidMessage,
+  FactoryDroidMessageSchema,
   type MessageAuthor,
   MessageContentBlockType,
   MessageRole,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 
-import { LocallyPersistedRespondedBySchema } from './schemas';
+import {
+  LocallyPersistedRespondedBySchema,
+  ModelOnlyToolResultsSchema,
+  ScriptCallsSchema,
+} from './schemas';
 
 import type {
   DroidMessageEvent,
@@ -16,6 +21,7 @@ import type {
   LocallyPersistedDroidMessage,
   LocallyPersistedImageBlock,
   LocallyPersistedRedactedThinkingBlock,
+  LocallyPersistedScriptCall,
   LocallyPersistedTextBlock,
   LocallyPersistedThinkingBlock,
   LocallyPersistedToolResultBlock,
@@ -73,6 +79,7 @@ const convertLocallyPersistedThinkingBlock = (
     ...(block.durationMs !== undefined && {
       durationMs: block.durationMs,
     }),
+    ...(block.progressUpdate && { progressUpdate: true }),
   };
 
   if (block.id !== undefined) {
@@ -119,7 +126,8 @@ const convertLocallyPersistedToolResultContentBlock = (
 };
 
 const convertLocallyPersistedToolUseBlock = (
-  block: LocallyPersistedToolUseBlock
+  block: LocallyPersistedToolUseBlock,
+  scriptCall: LocallyPersistedScriptCall | undefined
 ): Extract<ContentBlock, { type: 'tool_use' }> => ({
   type: MessageContentBlockType.ToolUse,
   id: block.id,
@@ -134,6 +142,10 @@ const convertLocallyPersistedToolUseBlock = (
         scriptExecution: {
           runId: block.script_execution.run_id,
           outerToolUseId: block.script_execution.outer_tool_use_id,
+          ...scriptCall,
+          ...(block.script_execution.seen === undefined
+            ? {}
+            : { seen: block.script_execution.seen }),
         },
       }
     : {}),
@@ -141,7 +153,8 @@ const convertLocallyPersistedToolUseBlock = (
 
 const convertLocallyPersistedToolResultBlock = (
   block: LocallyPersistedToolResultBlock,
-  respondedBy: MessageAuthor | undefined
+  respondedBy: MessageAuthor | undefined,
+  modelOnly: boolean
 ): Extract<ContentBlock, { type: 'tool_result' }> => {
   const result: Extract<ContentBlock, { type: 'tool_result' }> = {
     type: MessageContentBlockType.ToolResult,
@@ -173,6 +186,10 @@ const convertLocallyPersistedToolResultBlock = (
     result.respondedBy = respondedBy;
   }
 
+  if (modelOnly) {
+    result.modelOnly = true;
+  }
+
   return result;
 };
 
@@ -186,11 +203,20 @@ const convertLocallyPersistedToolResultBlock = (
  *
  * Handles all block types: text, image, thinking, redacted_thinking, tool_use,
  * tool_result, and document.  Also renames the legacy "MultiEdit" tool to "Edit".
+ * Each nested call's site and step, persisted on its message,
+ * rejoin its tool_use block.
  */
 // eslint-disable-next-line no-restricted-syntax -- co-located with the JSONL types it converts
 export function convertLocallyPersistedMessageContentToDroidMessageContent(
   content: LocallyPersistedDroidMessage['content'],
-  respondedBy?: LocallyPersistedDroidMessage['responded_by']
+  {
+    scriptCalls,
+    responded_by: respondedBy,
+    modelOnlyToolResults,
+  }: Pick<
+    LocallyPersistedDroidMessage,
+    'scriptCalls' | 'responded_by' | 'modelOnlyToolResults'
+  > = {}
 ): ContentBlock[] {
   if (typeof content === 'string') {
     return [
@@ -201,11 +227,12 @@ export function convertLocallyPersistedMessageContentToDroidMessageContent(
     ];
   }
 
-  // Transcript lines are cast rather than validated, so the map may be malformed.
+  // Transcript lines are cast rather than validated, so this metadata may be
+  // malformed.
   const respondedByToolUseId =
-    respondedBy === undefined
-      ? undefined
-      : LocallyPersistedRespondedBySchema.parse(respondedBy);
+    LocallyPersistedRespondedBySchema.parse(respondedBy);
+  const modelOnly = ModelOnlyToolResultsSchema.parse(modelOnlyToolResults);
+  const scriptCallByToolUseId = ScriptCallsSchema.parse(scriptCalls);
   return content.map((block) => {
     switch (block.type) {
       case 'text':
@@ -216,12 +243,19 @@ export function convertLocallyPersistedMessageContentToDroidMessageContent(
         return convertLocallyPersistedThinkingBlock(block);
       case 'redacted_thinking':
         return convertLocallyPersistedRedactedThinkingBlock(block);
-      case 'tool_use':
-        return convertLocallyPersistedToolUseBlock(block);
+      case 'tool_use': {
+        // An entry is the first tool use's with its id; a later one with that
+        // id reads as no site. So the blocks gain no more than the map held,
+        // however many of them repeat an id.
+        const scriptCall = scriptCallByToolUseId.get(block.id);
+        scriptCallByToolUseId.delete(block.id);
+        return convertLocallyPersistedToolUseBlock(block, scriptCall);
+      }
       case 'tool_result':
         return convertLocallyPersistedToolResultBlock(
           block,
-          respondedByToolUseId?.get(block.tool_use_id)
+          respondedByToolUseId.get(block.tool_use_id),
+          modelOnly.has(block.tool_use_id)
         );
       case 'document': {
         // Convert locally persisted document block back to DocumentBlock
@@ -294,7 +328,16 @@ export function convertMessageEventToFactoryDroidMessage(
 ): FactoryDroidMessage {
   const timestamp = new Date(event.timestamp).getTime();
 
-  const { responded_by: respondedBy, ...message } = event.message;
+  // A site's, a step's, a responder's and a model-only mark's only
+  // in-memory home is the block; none rides the message.
+  const {
+    scriptCalls,
+    responded_by: respondedBy,
+    modelOnlyToolResults,
+    sender: rawSender,
+    ...message
+  } = event.message;
+  const sender = FactoryDroidMessageSchema.shape.sender.parse(rawSender);
   const isToolMessage =
     message.role === MessageRole.User &&
     hasToolResultsInLocallyPersistedContent(message.content);
@@ -306,10 +349,11 @@ export function convertMessageEventToFactoryDroidMessage(
     createdAt: timestamp,
     updatedAt: timestamp,
     ...message,
+    ...(sender && { sender }),
     ...(isToolMessage ? { role: MessageRole.Tool } : {}),
     content: convertLocallyPersistedMessageContentToDroidMessageContent(
       message.content,
-      respondedBy
+      { scriptCalls, responded_by: respondedBy, modelOnlyToolResults }
     ),
   };
 }

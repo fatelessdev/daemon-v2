@@ -2,11 +2,16 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { BackendRoute } from '@factory/common/api/backend';
 import { MissionV2SessionKind } from '@factory/common/session';
+import { ActivitySource } from '@factory/daemon-sdk/activity';
 import {
   LOCAL_MACHINE_ID,
   SessionLoadState,
 } from '@factory/droid-sdk-core/protocol/daemon';
-import { DroidWorkingState } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  DroidWorkingState,
+  toTurnState,
+  type DroidDisplayState,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn } from '@factory/logging';
 import { promisePool } from '@factory/utils/promise';
 import {
@@ -36,7 +41,6 @@ import type {
   DroidPreview,
   LiveRemoteSession,
   LiveRemoteSessionWatch,
-  LiveRemoteWorkingStateChange,
   SessionPreviewReader,
   SessionRun,
 } from '@/services/droids-view/types';
@@ -52,6 +56,7 @@ import {
   getMissionLeadMachineId,
   getMissionMachineId,
   isListedMissionAgentActive,
+  isListedMissionAgentInTurn,
   pickMissionSessionTitle,
   remotePrompt,
 } from '@/services/mission-v2/roster';
@@ -68,9 +73,7 @@ import type {
 import { createChangeSignal } from '@/utils/changeSignal';
 
 import type { MissionV2SessionTagMetadata } from '@factory/common/session';
-
-/** How long a primed mission waits for the hold its open takes. */
-const MISSION_ROSTER_PRIME_MS = 15_000;
+import type { ActivitySnapshot } from '@factory/daemon-sdk/activity';
 
 /** How long after a preview read the mission's previews are stored. */
 const PREVIEW_SAVE_DELAY_MS = 1_000;
@@ -95,8 +98,8 @@ const storable = (
 };
 
 /** A session runs a turn and waits on nothing. */
-const isWorkingState = (state: DroidWorkingState): boolean =>
-  state !== DroidWorkingState.Idle &&
+const isWorkingState = (state: DroidDisplayState): boolean =>
+  toTurnState(state) !== DroidWorkingState.Idle &&
   state !== DroidWorkingState.WaitingForToolConfirmation;
 
 /**
@@ -112,6 +115,8 @@ const UNLISTED: Omit<MissionRosterSnapshot, 'missionId'> = {
   leadMachineId: LOCAL_MACHINE_ID,
   leadCwd: null,
   leadPullRequestArtifacts: [],
+  leadFactoryCredits: undefined,
+  leadCreatedAt: undefined,
   agents: [],
   agentMachineIds: new Map(),
   localComputerId: undefined,
@@ -179,9 +184,6 @@ export class MissionRosterStore {
   /** When the scheduled relist runs; epoch milliseconds. */
   private pollDueAt = Number.POSITIVE_INFINITY;
 
-  /** A hold keeps relisting; a primed listing doesn't. */
-  private polling = false;
-
   /** Why the relist queued behind the listing in flight runs, if one is. */
   private queuedReason: MissionRosterCallReason | undefined;
 
@@ -230,8 +232,6 @@ export class MissionRosterStore {
   /** Open roster panels, which show the agents' previews. */
   private panelHolds = 0;
 
-  private primeTimer: ReturnType<typeof setTimeout> | null = null;
-
   /** Reads the previews of agents this TUI hasn't loaded, as they change. */
   private readonly previewReads = new PreviewReadPacer((sessionId, reason) =>
     this.readPreview(sessionId, reason)
@@ -248,7 +248,7 @@ export class MissionRosterStore {
 
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
 
-  /** Each hold and primed open, so the last release lets go. */
+  /** Each hold, so the last release lets go. */
   private readonly holds = new Set<object>();
 
   /**
@@ -332,7 +332,7 @@ export class MissionRosterStore {
       : this.withLeadMachine(leadMachineId);
   }
 
-  /** Whether anything lists the mission: a hold, or a primed open. */
+  /** Whether anything holds the mission's listing. */
   isHeld(): boolean {
     return this.holds.size > 0;
   }
@@ -357,29 +357,9 @@ export class MissionRosterStore {
       void this.refresh(MissionRosterCallReason.Open);
     }
     this.holds.add(hold);
-    this.polling = true;
     this.schedulePoll();
     this.notifyHolds();
     return () => this.release(hold);
-  }
-
-  /**
-   * Lists the mission of a session about to open, such as one a launch
-   * resumes, while its session loads. A hold the opened session takes
-   * within a poll interval keeps that listing; otherwise the store lets go.
-   */
-  prime(identity: MissionV2SessionTagMetadata, sessionMachineId: string): void {
-    if (this.identity) return;
-    const hold = {};
-    this.holds.add(hold);
-    this.take(identity, sessionMachineId);
-    void this.refresh(MissionRosterCallReason.Open);
-    this.primeTimer = setTimeout(() => {
-      this.primeTimer = null;
-      this.release(hold);
-    }, MISSION_ROSTER_PRIME_MS);
-    this.primeTimer.unref?.();
-    this.notifyHolds();
   }
 
   private release(hold: object): void {
@@ -446,15 +426,12 @@ export class MissionRosterStore {
   }
 
   private letGo(): void {
-    if (this.primeTimer) clearTimeout(this.primeTimer);
-    this.primeTimer = null;
     this.flushSave();
     this.forgetAgents();
     this.identity = null;
     this.placements += 1;
     this.leadReadInFlight = null;
     this.leadRereadQueued = false;
-    this.polling = false;
     this.clearPoll();
     this.clearWakes();
     this.stopLive();
@@ -540,17 +517,19 @@ export class MissionRosterStore {
   /**
    * A call reached the agent, which wakes its computer if it paused: dials
    * the computer, and lists it once it connects. For a started agent no
-   * listing has placed yet, a few relists follow soon, at growing gaps,
-   * until one does; as a new agent, it ran since the listing before, which
-   * wakes its computer.
+   * listing has placed with its title yet, a few relists follow soon, at
+   * growing gaps, until one does; as a new agent, it ran since the listing
+   * before, which wakes its computer. A listing that answers between the
+   * agent's start and the lead's result, as when the roster pane opens, can
+   * place the agent untitled first.
    */
   private wakeAgent(sessionId: string, started: boolean): void {
     const machineId = this.snapshot.agentMachineIds.get(sessionId);
-    if (machineId !== undefined) {
-      this.wakeMachines([machineId]);
-      return;
-    }
-    if (!started) return;
+    if (machineId !== undefined) this.wakeMachines([machineId]);
+    const listed = this.snapshot.agents.find(
+      (agent) => agent.sessionId === sessionId
+    );
+    if (!started || listed?.title) return;
     this.unplacedStarts.add(sessionId);
     this.clearWakeRelists();
     for (const delay of WAKE_RELIST_DELAYS_MS) {
@@ -574,6 +553,14 @@ export class MissionRosterStore {
       this.leadTitles.get(sessionId)
     );
     if (remembered) this.leadTitles.set(sessionId, remembered);
+  }
+
+  /** The lead's session id, then each listed agent's. */
+  getParticipantSessionIds(): string[] {
+    return [
+      this.missionId,
+      ...this.snapshot.agents.map((agent) => agent.sessionId),
+    ];
   }
 
   /** A participant's title for transcript rows, or null when unknown. */
@@ -635,10 +622,10 @@ export class MissionRosterStore {
 
   /**
    * Reads the lead where the listing doesn't report it, without holding the
-   * listing back: the backend's read returns every message, so a long lead's
-   * can take far longer. Merges what it finds as it answers, and a failed
-   * read changes nothing. One read at a time; a relist the user asks for
-   * during one reads again once it answers.
+   * listing back: it is a request of its own, which can answer after the
+   * listing. Merges what it finds as it answers, and a failed read changes
+   * nothing. One read at a time; a relist the user asks for during one reads
+   * again once it answers.
    */
   private readLeadApart(
     identity: MissionV2SessionTagMetadata,
@@ -679,6 +666,9 @@ export class MissionRosterStore {
                 lead.pullRequestArtifacts.length > 0
                   ? lead.pullRequestArtifacts
                   : this.snapshot.leadPullRequestArtifacts,
+              leadFactoryCredits:
+                lead.factoryCredits ?? this.snapshot.leadFactoryCredits,
+              leadCreatedAt: lead.createdAt ?? this.snapshot.leadCreatedAt,
             },
             { force: titled }
           );
@@ -817,6 +807,9 @@ export class MissionRosterStore {
       leadPullRequestArtifacts: lead
         ? lead.pullRequestArtifacts
         : this.snapshot.leadPullRequestArtifacts,
+      leadFactoryCredits:
+        lead?.factoryCredits ?? this.snapshot.leadFactoryCredits,
+      leadCreatedAt: lead?.createdAt ?? this.snapshot.leadCreatedAt,
       agents,
       agentMachineIds,
       localComputerId,
@@ -829,7 +822,7 @@ export class MissionRosterStore {
     this.dropPreviewsToReadOnConnect();
     this.publish(listed);
     this.watchParticipants();
-    this.placeStarts(agentMachineIds);
+    this.placeStarts(agents, agentMachineIds);
     if (compare) {
       this.ranMachines = new Set(
         [...ran].flatMap((sessionId) => agentMachineIds.get(sessionId) ?? [])
@@ -877,10 +870,24 @@ export class MissionRosterStore {
     );
   }
 
-  /** Started agents a listing placed need no more relists. */
-  private placeStarts(agentMachineIds: ReadonlyMap<string, string>): void {
+  /**
+   * Started agents a listing placed with their title need no more relists.
+   * A daemon lists an agent without its title until its first message is
+   * saved, which can land after every turn change the start causes; an agent
+   * that then waits on background work starts no turn of its own to relist
+   * it, so one placed untitled keeps its relists.
+   */
+  private placeStarts(
+    agents: readonly MissionAgentRosterEntry[],
+    agentMachineIds: ReadonlyMap<string, string>
+  ): void {
+    const titled = new Set(
+      agents.flatMap(({ sessionId, title }) => (title ? [sessionId] : []))
+    );
     for (const sessionId of this.unplacedStarts) {
-      if (agentMachineIds.has(sessionId)) this.unplacedStarts.delete(sessionId);
+      if (agentMachineIds.has(sessionId) && titled.has(sessionId)) {
+        this.unplacedStarts.delete(sessionId);
+      }
     }
     if (this.unplacedStarts.size === 0) this.clearWakeRelists();
   }
@@ -948,8 +955,10 @@ export class MissionRosterStore {
     let adopted = false;
     const canReadBackend = this.deps.canReadBackend();
     const stale = agents.flatMap((agent) => {
+      // An archived agent's row names why it was archived, not its reply.
       if (
-        isListedMissionAgentActive(agent) ||
+        agent.archived ||
+        isListedMissionAgentInTurn(agent) ||
         this.previewReads.isPending(agent.sessionId) ||
         this.idleReads.has(agent.sessionId)
       ) {
@@ -1111,7 +1120,9 @@ export class MissionRosterStore {
     if (cached && isEmptyPreview(read.preview)) return;
     const workingState =
       this.live?.sessions.getSession(sessionId)?.workingState;
-    const idle = workingState === DroidWorkingState.Idle;
+    const idle =
+      workingState !== undefined &&
+      toTurnState(workingState) === DroidWorkingState.Idle;
     this.previews.set(sessionId, {
       updatedAt: cached?.updatedAt ?? null,
       machineId,
@@ -1148,7 +1159,7 @@ export class MissionRosterStore {
       const known = this.reportedSession(sessionId)?.workingState;
       const working =
         known === undefined
-          ? isListedMissionAgentActive(agent) && agent.waitingOn === null
+          ? isListedMissionAgentInTurn(agent) && agent.waitingOn === null
           : isWorkingState(known);
       const follow =
         this.panelHolds > 0 &&
@@ -1169,20 +1180,35 @@ export class MissionRosterStore {
   }
 
   /**
+   * Hears each working state a participant's daemon notifies, repeats
+   * included: every step a session saves notifies its state again.
+   */
+  private handleActivity(
+    machineId: string,
+    changed: ReadonlyMap<string, ActivitySnapshot | undefined>
+  ): void {
+    for (const sessionId of changed.keys()) {
+      if (this.participantMachines.get(sessionId) !== machineId) continue;
+      const reported = this.deps.activity.get(sessionId, machineId);
+      if (
+        reported?.current &&
+        reported.source === ActivitySource.Notification
+      ) {
+        this.handleWorkingState(sessionId, reported.state);
+      }
+    }
+  }
+
+  /**
    * An agent's daemon reported a step saved: reads it while a panel shows a
    * working agent, and always once the agent goes idle or waits on the user,
    * so a panel opened later shows the reply without a call.
    */
-  private handleWorkingState({
-    sessionId,
-    machineId,
-    workingState,
-  }: LiveRemoteWorkingStateChange): void {
-    if (
-      sessionId === this.missionId ||
-      this.participantMachines.get(sessionId) !== machineId ||
-      this.isSessionLoaded(sessionId)
-    ) {
+  private handleWorkingState(
+    sessionId: string,
+    workingState: DroidDisplayState
+  ): void {
+    if (sessionId === this.missionId || this.isSessionLoaded(sessionId)) {
       return;
     }
     if (isWorkingState(workingState)) {
@@ -1198,10 +1224,11 @@ export class MissionRosterStore {
       }
       return;
     }
-    // The same idle or waiting state again, as a reconnect may report it,
-    // saved nothing new.
-    if (this.quietReads.get(sessionId) === workingState) return;
-    this.quietReads.set(sessionId, workingState);
+    // The same idle or waiting state again, as a reconnect may report it or
+    // owed work clearing re-tells an Idle, saved nothing new.
+    const quietState = toTurnState(workingState);
+    if (this.quietReads.get(sessionId) === quietState) return;
+    this.quietReads.set(sessionId, quietState);
     this.previewReads.request(sessionId, MissionRosterCallReason.IdlePreview);
   }
 
@@ -1254,8 +1281,8 @@ export class MissionRosterStore {
     const sessions = this.deps.getLiveSessions();
     const unsubscribers = [
       sessions.subscribe(() => this.handleLiveChange()),
-      sessions.subscribeWorkingStates((change) =>
-        this.handleWorkingState(change)
+      this.deps.activity.subscribe((machineId, changed) =>
+        this.handleActivity(machineId, changed)
       ),
     ];
     this.live = {
@@ -1286,6 +1313,10 @@ export class MissionRosterStore {
     const { leadMachineId, agents, agentMachineIds } = this.snapshot;
     if (!this.live) return;
     const participantMachines = new Map([[missionId, leadMachineId]]);
+    // An archived agent's daemon refuses it, and one whose computer was
+    // deleted has none: watching either would poll for a change that cannot
+    // come, at the rate of a machine this TUI never discovered.
+    const watched = agents.filter((agent) => agent.archived === undefined);
     const sessions = [
       {
         sessionId: missionId,
@@ -1293,7 +1324,7 @@ export class MissionRosterStore {
         active: false,
         lastActivityAt: 0,
       },
-      ...agents.map((agent) => {
+      ...watched.map((agent) => {
         const machineId = agentMachineIds.get(agent.sessionId) ?? leadMachineId;
         participantMachines.set(agent.sessionId, machineId);
         return {
@@ -1411,7 +1442,8 @@ export class MissionRosterStore {
       .filter((sessionId) => {
         const workingState = live.sessions.getSession(sessionId)?.workingState;
         return (
-          workingState !== undefined && workingState !== DroidWorkingState.Idle
+          workingState !== undefined &&
+          toTurnState(workingState) !== DroidWorkingState.Idle
         );
       })
       .join(',');
@@ -1436,7 +1468,7 @@ export class MissionRosterStore {
    */
   private schedulePoll({ sooner = false }: { sooner?: boolean } = {}): void {
     const identity = this.identity;
-    if (!this.polling || !identity) return;
+    if (!this.isHeld() || !identity) return;
     const ms = this.getPollMs(identity);
     const dueAt = ms === null ? Number.POSITIVE_INFINITY : Date.now() + ms;
     if (sooner && dueAt >= this.pollDueAt) return;
@@ -1473,6 +1505,8 @@ export class MissionRosterStore {
     const { agents, leadMachineId, localComputerId } = this.snapshot;
     const activeByMachine = new Map([[leadMachineId, false]]);
     for (const agent of agents) {
+      // Archived agents aren't watched, so their machines have nothing to poll.
+      if (agent.archived !== undefined) continue;
       const machineId = this.participantMachines.get(agent.sessionId);
       if (machineId === undefined) continue;
       activeByMachine.set(

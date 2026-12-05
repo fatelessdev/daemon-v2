@@ -17,8 +17,8 @@ import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
+import { ensureDirectoryExists } from '../../../../file-lock/src/fs';
 import { ENCRYPTION_KEY_LENGTH } from '../common/constants';
-import { ensureDirectoryExists } from '../common/fs';
 
 import type { KeyFileStorageAdapter } from '../common/types';
 

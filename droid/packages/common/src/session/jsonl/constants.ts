@@ -7,12 +7,22 @@ import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessi
  * adding a key here extends both, so a new field cannot be silently dropped
  * by a hand-maintained allowlist. `id`/`createdAt`/`parentId` live on the
  * event envelope, and `role`/`content` are transformed rather than copied.
+ * The notice marker is written separately before `content` so the index's scan sees it.
  */
 export const LOCALLY_PERSISTED_MESSAGE_FIELDS = [
   'userMessageSource',
+  'literalText',
   'sender',
   'author',
+  'mentions',
+  'docCommentThread',
+  'replyTo',
+  'sessionRename',
   'visibility',
+  'hookRowId',
+  'noticeKind',
+  'reasoningEffortStepDown',
+  'endedEarly',
   'interactionMode',
   'hookEventName',
   'hookMatcher',

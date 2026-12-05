@@ -6,6 +6,8 @@ import {
   TOOL_LLM_ID_EXECUTE,
 } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 import { EXECUTE_CLI_TOOL_ID } from './constants';
 import {
   executeCommandRiskSubject,
@@ -16,8 +18,6 @@ import {
   executeCliWithBackgroundLlmSchema,
   executeCliWithBackgroundSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 
 const BASH_DESCRIPTION = getExecuteCliDescription({
   includeCoAuthoredByDroid: false,

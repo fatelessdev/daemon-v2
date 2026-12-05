@@ -13,7 +13,6 @@ import {
   getBugReportRelatedSessions,
 } from '@/commands/bug';
 import type { SubmitBugReportResult } from '@/commands/bug/types';
-import type { BugReportFile } from '@/commands/types';
 import { getRuntimeAuthConfig } from '@/environment';
 import { isMissionOrchestratorSession } from '@/services/mission/sessionTags';
 import { getSessionService } from '@/services/SessionService';
@@ -58,13 +57,11 @@ export async function submitBugReport(
   {
     clientLogs,
     source,
-    attachments,
     tuiLogs,
   }: {
     /** Web/desktop console logs, written as browser-console.log. */
     clientLogs?: string;
     source?: BugReportSource;
-    attachments?: BugReportFile[];
     /** Logs from a TUI on another machine, written as tui-client.log. */
     tuiLogs?: string;
   } = {}
@@ -86,7 +83,8 @@ export async function submitBugReport(
   const { missionId, relatedSessions } = await getBugReportRelatedSessions(
     currentSessionId,
     sessionFilePath,
-    sessionSettingsPath
+    sessionSettingsPath,
+    sessionService.getDecompMissionId()
   );
 
   const {
@@ -122,7 +120,6 @@ export async function submitBugReport(
     clientLogs,
     relatedSessions,
     missionId,
-    attachments,
     tuiLogs
   );
 

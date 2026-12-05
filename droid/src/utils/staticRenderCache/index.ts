@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import { MAX_STATIC_RENDER_ENTRY_CHARACTERS } from '@/utils/staticRenderCache/constants';
 import type {
   CacheEntry,
   StaticRenderCacheOptions,
@@ -10,7 +11,6 @@ import type {
 
 const DEFAULT_MAX_ENTRIES = 1_000;
 const DEFAULT_MAX_RETAINED_CHARACTERS = 5 * 1024 * 1024;
-const DEFAULT_MAX_ENTRY_CHARACTERS = 512 * 1024;
 
 class StaticRenderCache {
   private entries = new Map<string, CacheEntry<unknown>>();
@@ -38,12 +38,12 @@ class StaticRenderCache {
     this.maxRetainedCharacters =
       options.maxRetainedCharacters ?? DEFAULT_MAX_RETAINED_CHARACTERS;
     this.maxEntryCharacters =
-      options.maxEntryCharacters ?? DEFAULT_MAX_ENTRY_CHARACTERS;
+      options.maxEntryCharacters ?? MAX_STATIC_RENDER_ENTRY_CHARACTERS;
   }
 
   getOrCompute<T>(
     key: string,
-    retainedCharacters: number,
+    retainedCharacters: number | ((value: T) => number),
     compute: () => T
   ): T {
     const cached = this.entries.get(key);
@@ -58,7 +58,11 @@ class StaticRenderCache {
     const value = compute();
     const boundedRetainedCharacters = Math.max(
       0,
-      Math.ceil(retainedCharacters)
+      Math.ceil(
+        typeof retainedCharacters === 'number'
+          ? retainedCharacters
+          : retainedCharacters(value)
+      )
     );
 
     if (boundedRetainedCharacters > this.maxEntryCharacters) {
@@ -117,7 +121,7 @@ class StaticRenderCache {
     this.retainedCharacters = 0;
     this.maxEntries = DEFAULT_MAX_ENTRIES;
     this.maxRetainedCharacters = DEFAULT_MAX_RETAINED_CHARACTERS;
-    this.maxEntryCharacters = DEFAULT_MAX_ENTRY_CHARACTERS;
+    this.maxEntryCharacters = MAX_STATIC_RENDER_ENTRY_CHARACTERS;
     this.resetStats();
   }
 
@@ -149,9 +153,14 @@ export function createStaticRenderFingerprint(value: unknown): string {
     .slice(0, 24)}`;
 }
 
+/**
+ * The value cached under `key`, computing it on a miss. `retainedCharacters`
+ * is the size it holds, or how to read that size off a value whose size only
+ * the computation knows.
+ */
 export function getOrComputeStaticRenderCache<T>(
   key: string,
-  retainedCharacters: number,
+  retainedCharacters: number | ((value: T) => number),
   compute: () => T
 ): T {
   return staticRenderCache.getOrCompute(key, retainedCharacters, compute);

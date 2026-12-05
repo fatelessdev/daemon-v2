@@ -30,3 +30,34 @@ export function getSentryAdapter(): SentryAdapter | undefined {
   }
   return sentryAdapter;
 }
+
+/**
+ * Wraps a Sentry SDK transport factory so an envelope is sent only while
+ * `isAllowed()` holds; others are dropped with an empty (accepted) response,
+ * so the SDK neither retries nor queues them. Pass the SDK's own factory,
+ * such as `makeFetchTransport` or `makeElectronTransport`. Typed
+ * structurally so this package needs no Sentry dependency.
+ */
+export function withConsentGatedSentryTransport<
+  Options,
+  Envelope,
+  Response extends object,
+>(
+  makeTransport: (options: Options) => {
+    send(envelope: Envelope): PromiseLike<Response>;
+    flush(timeout?: number): PromiseLike<boolean>;
+  },
+  isAllowed: () => boolean
+): (options: Options) => {
+  send(envelope: Envelope): PromiseLike<Partial<Response>>;
+  flush(timeout?: number): PromiseLike<boolean>;
+} {
+  return (options) => {
+    const transport = makeTransport(options);
+    return {
+      send: async (envelope) =>
+        isAllowed() ? await transport.send(envelope) : {},
+      flush: async (timeout) => await transport.flush(timeout),
+    };
+  };
+}

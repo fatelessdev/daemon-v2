@@ -1,7 +1,10 @@
 import { useEffect } from 'react';
 
 import { PaneCloseReason } from '@/panes/enums';
-import { resolvePanePreemption } from '@/panes/preemption';
+import {
+  recordsEvictionReceipt,
+  resolvePanePreemption,
+} from '@/panes/preemption';
 import { PANE_REGISTRY } from '@/panes/registry';
 import type {
   PaneController,
@@ -14,8 +17,9 @@ import type { MutableRefObject } from 'react';
 /**
  * System-initiated preemption of command panes (architecture §4, invariant
  * reserved > command). When a reserved surface needs the input slot while a
- * command pane is open, the command pane is evicted with a receipt and NOT
- * restored (manual reopen only). The reserved surfaces render via the app
+ * command pane is open, the command pane is evicted and NOT restored (manual
+ * reopen only), with a receipt unless its state outlives it (see
+ * `recordsEvictionReceipt`). The reserved surfaces render via the app
  * fallback ternary or their own panes once the slot is free; this only evicts a
  * command pane that would otherwise hide them.
  *
@@ -51,7 +55,9 @@ export function usePanePreemption({
     if (!preemption) {
       return;
     }
-    emitReceipt(preemption.receipt);
+    if (recordsEvictionReceipt(preemption.closedKind)) {
+      emitReceipt(preemption.receipt);
+    }
     paneControllerRef.current.closePane(PaneCloseReason.Preempted);
   }, [paneControllerRef, activePane, reserved, emitReceipt]);
 }

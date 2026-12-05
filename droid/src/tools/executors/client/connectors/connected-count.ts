@@ -4,6 +4,7 @@
  * first paint, so the count shown at startup is the one persisted by the
  * previous launch's background refresh (stale-while-revalidate).
  */
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -105,7 +106,9 @@ export function persistConnectedConnectorsCount(
     connectorScope,
     count,
   });
-  const tempPath = `${cachePath}.${process.pid}.${Date.now()}.tmp`;
+  // Unique per write: worker threads share the pid and can write in the
+  // same millisecond.
+  const tempPath = `${cachePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
   try {
     fs.mkdirSync(path.dirname(cachePath), { recursive: true, mode: 0o700 });
     fs.writeFileSync(tempPath, payload, { mode: 0o600 });

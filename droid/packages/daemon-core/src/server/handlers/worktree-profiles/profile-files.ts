@@ -9,8 +9,10 @@ import {
   type WorktreeSetupProfileSource,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import { logWarn } from '@factory/logging';
+import { getErrorCode } from '@factory/utils/errors/errorCode';
 import { parseWorktreeSetupProfile } from '@factory/utils/worktreeProfiles';
 
+import { isPathOutsideCwd } from '../canonical-path-safety';
 import {
   MAX_PROFILE_FILE_BYTES,
   PROFILE_FILE_EXTENSION,
@@ -38,23 +40,9 @@ const FALLBACK_PROFILE_SLUG = 'setup';
 /** Maximum length of the slug derived from a profile name. */
 const MAX_PROFILE_SLUG_LENGTH = 60;
 
-function getErrorCode(error: unknown): string | undefined {
-  return typeof error === 'object' && error !== null && 'code' in error
-    ? String(error.code)
-    : undefined;
-}
-
-function getErrorName(error: unknown): string {
+/** Human-readable name for an unknown thrown value, for log metadata. */
+export function getErrorName(error: unknown): string {
   return error instanceof Error ? error.name : typeof error;
-}
-
-function isContainedPath(candidate: string, parent: string): boolean {
-  const relative = path.relative(parent, candidate);
-  return (
-    relative !== '..' &&
-    !relative.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relative)
-  );
 }
 
 /**
@@ -235,7 +223,7 @@ export function readProfileFile({
     }
     if (
       allowedRoot &&
-      !isContainedPath(fs.realpathSync(filePath), path.resolve(allowedRoot))
+      isPathOutsideCwd(path.resolve(allowedRoot), fs.realpathSync(filePath))
     ) {
       logWarn('[Daemon] Rejected worktree setup profile outside repository', {
         reason: 'profile_path_outside_repository',

@@ -13,6 +13,7 @@ export const DROID_GROUP_ORDER: readonly DroidGroup[] = [
   DroidGroup.Working,
   DroidGroup.Ready,
   DroidGroup.Unavailable,
+  DroidGroup.Archived,
 ];
 
 /** Ready droids kept listed (and their sessions kept open), newest first. */

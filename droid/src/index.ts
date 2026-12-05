@@ -20,22 +20,33 @@ import {
   getStartupTraceRecorder,
 } from '@factory/logging/tracing/startup';
 import {
+  FACTORYD_CGROUP_LIMITS_ARGUMENT,
   FACTORYD_CGROUP_PROBE_ARGUMENT,
   FACTORYD_CGROUP_SUPPORT_TOKEN,
 } from '@factory/runtime/shell/constants';
 
 import { DROID_WHOLE_PROCESS_NET_PROBE_ENV } from '@/sandbox/constants';
 import { AWS_CREDENTIAL_HELPER_ENV } from '@/services/awsCredentials/constants';
+import { takeProgramResumeToken } from '@/utils/programResumeToken';
 
-// Private supervisor handshake must precede command parsing: older binaries
-// reject the unknown option, so a newer unit can safely exec them unsplit.
-if (
-  process.argv.length === 4 &&
-  process.argv[2] === 'daemon' &&
-  process.argv[3] === FACTORYD_CGROUP_PROBE_ARGUMENT
-) {
+// First, so that no child this process starts inherits the terminal's token.
+takeProgramResumeToken();
+
+// Private supervisor handshakes must precede command parsing: older binaries
+// reject the unknown options, so a newer unit can safely exec them unsplit.
+const factorydHandshake =
+  process.argv.length === 4 && process.argv[2] === 'daemon'
+    ? process.argv[3]
+    : undefined;
+if (factorydHandshake === FACTORYD_CGROUP_PROBE_ARGUMENT) {
   let sandboxPolicyVeto: boolean;
   try {
+    // The managed unit compares this probe's whole stdout to the token, and
+    // the settings scan below can log: the default sink prints on stdout.
+    const { setLogToConsole } = await import('@factory/logging');
+    setLogToConsole((level, msg) => {
+      process.stderr.write(`${JSON.stringify({ level, msg })}\n`);
+    });
     const { getEnv } = await import('@/environment');
     getEnv();
     const {
@@ -43,9 +54,7 @@ if (
       loadWholeProcessSandboxBootstrapSettings,
     } = await import('@/sandbox/wholeProcessSandboxSettings');
     sandboxPolicyVeto = isWholeProcessSandboxRequested(
-      await loadWholeProcessSandboxBootstrapSettings({
-        argv: process.argv.slice(2),
-      })
+      await loadWholeProcessSandboxBootstrapSettings()
     );
   } catch {
     sandboxPolicyVeto = true;
@@ -56,6 +65,17 @@ if (
     process.exit(1);
   }
   process.stdout.write(`${FACTORYD_CGROUP_SUPPORT_TOKEN}\n`);
+  process.exit(0);
+}
+if (factorydHandshake === FACTORYD_CGROUP_LIMITS_ARGUMENT) {
+  const [{ getDaemonCgroupReserveOverride }, { formatFactorydCgroupLimits }] =
+    await Promise.all([
+      import('@/environment'),
+      import('@factory/runtime/shell'),
+    ]);
+  process.stdout.write(
+    `${formatFactorydCgroupLimits(getDaemonCgroupReserveOverride())}\n`
+  );
   process.exit(0);
 }
 
@@ -155,37 +175,61 @@ const { initializeCliOtelContextManager } =
 initializeCliOtelContextManager();
 // All native processes resolve the saved deployment once, before services load.
 // Changing deployments requires restarting the applications and their daemons.
-if (
-  !(
-    process.argv.length === 3 &&
-    ['--help', '-h', '--version', '-v'].includes(process.argv[2] ?? '')
-  )
-) {
-  const { loadCliDotenv } = await import('@/utils/cliDotenv');
-  loadCliDotenv();
-  const { anchorLaunchRelativeEnvPaths, getRuntimeAuthConfig } =
-    await import('@/environment');
-  // The parse below caches the home directory for the process, and a
-  // `--cwd` run leaves the launch directory at dispatch, so the paths a
-  // parent typed against it are made absolute while the process is still
-  // there.
-  anchorLaunchRelativeEnvPaths();
-  const { AuthDeploymentSelectionError } =
-    await import('@factory/runtime/auth');
-  try {
-    getRuntimeAuthConfig();
-  } catch (error) {
-    if (!(error instanceof AuthDeploymentSelectionError)) throw error;
-    recorder.endOperation(entrypointImportId, {
-      outcome: StartupOperationOutcome.Error,
-    });
-    process.stderr.write(`${error.message}\n`);
-    process.exit(1);
+try {
+  if (
+    !(
+      process.argv.length === 3 &&
+      ['--help', '-h', '--version', '-v'].includes(process.argv[2] ?? '')
+    )
+  ) {
+    const { loadCliDotenv } = await import('@/utils/cliDotenv');
+    loadCliDotenv();
+    const { anchorLaunchRelativeEnvPaths, getRuntimeAuthConfig } =
+      await import('@/environment');
+    // The parse below caches the home directory for the process, and a
+    // `--cwd` run leaves the launch directory at dispatch, so the paths a
+    // parent typed against it are made absolute while the process is still
+    // there.
+    anchorLaunchRelativeEnvPaths();
+    const { AuthDeploymentSelectionError, ExpectedPremDeploymentError } =
+      await import('@factory/runtime/auth');
+    try {
+      getRuntimeAuthConfig();
+    } catch (error) {
+      recorder.endOperation(entrypointImportId, {
+        outcome: StartupOperationOutcome.Error,
+      });
+      if (
+        !(error instanceof AuthDeploymentSelectionError) &&
+        !(error instanceof ExpectedPremDeploymentError)
+      )
+        throw error;
+      process.stderr.write(`${error.message}\n`);
+      process.exit(1);
+    }
   }
-}
-const { runCli } = await import('@/cli');
-recorder.endOperation(entrypointImportId, {
-  outcome: StartupOperationOutcome.Success,
-});
+  const { runCli } = await import('@/cli');
+  recorder.endOperation(entrypointImportId, {
+    outcome: StartupOperationOutcome.Success,
+  });
 
-await runCli();
+  await runCli();
+} catch (error) {
+  // A configuration validator's message is the whole diagnosis, so the start
+  // it failed ends on that line and status 1, where the runtime would dump
+  // the rejection. As with the dump, the process is left to end by itself:
+  // whatever imported this module, such as the profiler, still finishes.
+  const { EnvironmentError } = await import('@factory/environment');
+  const { isFactoryApiUrlError } = await import('@factory/utils/api/config');
+  if (!(error instanceof EnvironmentError) && !isFactoryApiUrlError(error))
+    throw error;
+  const { writeFatalError } = await import('@/utils/format');
+  writeFatalError(`Startup failed: ${error.message}`, error);
+  // The dispatch closes the startup root for a failure that unwinds through
+  // it. One refused before the dispatch ran has no other owner.
+  if (!recorder.isRootClosed()) {
+    const { markStartupFailed } = await import('@/utils/startupLatency');
+    markStartupFailed(error);
+  }
+  process.exitCode = 1;
+}

@@ -19,7 +19,7 @@ export function buildServerActions(
   let actionNum = 1;
 
   const isOrgServer = server.source === SettingsLevel.Org;
-  const canToggleServer = !isOrgServer && !server.blockedByPolicy;
+  const canToggleServer = server.memberCanToggle && !server.blockedByPolicy;
   const canRemoveServer =
     !isOrgServer && !server.isManaged && server.source === SettingsLevel.User;
   const uiState = getMcpServerUiState(server, { isConnecting });

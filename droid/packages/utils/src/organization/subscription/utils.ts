@@ -144,6 +144,12 @@ export function getSubscriptionPlanConfig(
   return SUBSCRIPTION_PLAN_CONFIG[tier as PaidPlanTier] ?? null;
 }
 
+export function isPaidPlanTier(
+  tier: FactoryTier | null | undefined
+): tier is PaidPlanTier {
+  return !!(tier && SUBSCRIPTION_PLAN_CONFIG[tier as PaidPlanTier]);
+}
+
 export function getMaxStandardOverageForTier(
   tier: FactoryTier | null | undefined
 ): number {
@@ -202,9 +208,7 @@ export function canChooseTeamsPlanChangeTiming(
 ): boolean {
   return (
     targetTier === FactoryTier.TEAMS &&
-    (currentTier === FactoryTier.PRO_PLUS ||
-      currentTier === FactoryTier.MAX ||
-      currentTier === FactoryTier.ULTRA)
+    (currentTier === FactoryTier.PRO_PLUS || currentTier === FactoryTier.MAX)
   );
 }
 
@@ -321,24 +325,25 @@ export function resolveServiceAccountAccessScope(
     : undefined;
 }
 
-/** The remote delegation scope matches the reserved account name exactly. */
+/** Remote delegation scope includes the default and server-owned profile identities. */
 export function isServiceAccountInAccessScope(
   scope: ServiceAccountAccessScope,
-  serviceAccount: { name: string }
+  serviceAccount: { name: string; agentProfileId?: string }
 ): boolean {
   return (
     scope === ServiceAccountAccessScope.All ||
-    serviceAccount.name === AGENT_PROFILE_DEFAULT_SERVICE_ACCOUNT_NAME
+    serviceAccount.name === AGENT_PROFILE_DEFAULT_SERVICE_ACCOUNT_NAME ||
+    !!serviceAccount.agentProfileId
   );
 }
 
 /**
- * Non-enterprise paid orgs get only the remote delegations identity, matched
- * by its reserved name. Enterprise and free orgs do not have this restriction.
+ * Non-enterprise paid orgs get only delegation identities. Enterprise and
+ * free orgs do not have this restriction.
  */
 export function isScopedRemoteDelegationServiceAccount(
   organization: Parameters<typeof isEnterpriseOrg>[0],
-  serviceAccount: { name: string }
+  serviceAccount: { name: string; agentProfileId?: string }
 ): boolean {
   const scope = resolveServiceAccountAccessScope(organization);
   return (
@@ -672,8 +677,8 @@ export function getOrganizationOverdueStatus(
     organization.subscription;
   if (!overdueAt) return notOverdue;
 
-  // Non-enterprise tiers have no grace period: block immediately on overdue.
-  if (!isEnterpriseTier(factoryTier)) {
+  // Sub-orgs have enterprise entitlements even before an Orb tier is synced.
+  if (!isEnterpriseOrg(organization)) {
     return {
       isOverdue: true,
       overdueAt,
@@ -688,7 +693,7 @@ export function getOrganizationOverdueStatus(
   const overdueMillis =
     typeof overdueAt === 'number' ? overdueAt : overdueAt.toMillis();
   const gracePeriodEnd = dayjs(overdueMillis).add(
-    getOverdueGracePeriodDays(factoryTier),
+    getOverdueGracePeriodDays(factoryTier ?? FactoryTier.ENTERPRISE),
     'day'
   );
   const isInGracePeriod = dayjs(nowMs).isBefore(gracePeriodEnd);
@@ -767,6 +772,24 @@ export function getFactoryTierLabel(
   if (status === ExhaustiveSubscriptionStatus.ENDED) return 'free';
   if (status === ExhaustiveSubscriptionStatus.TRIAL) return 'trial';
   return organization.subscription?.factoryTier ?? undefined;
+}
+
+/**
+ * The Factory tier reported to clients in managed settings. Clients read a
+ * missing tier as "no Factory model entitlement" and route model aliases to
+ * the user's own provider connections instead. Firestore keeps the last paid
+ * tier after a self-serve subscription ends, while chat admission rejects
+ * that org, so an ended subscription reports no tier. The 'free' label of
+ * `getFactoryTierLabel` owns that classification, including its exemption
+ * for enterprise-featured orgs, which are invoiced out-of-band.
+ */
+export function getEntitledFactoryTier(
+  organization: OrganizationWithSubscription,
+  recordedTier: FactoryTier | undefined
+): FactoryTier | undefined {
+  return getFactoryTierLabel(organization) === 'free'
+    ? undefined
+    : recordedTier;
 }
 
 function getLatestUsagePeriodForEnterprise(
@@ -912,6 +935,19 @@ export function canViewTokenUsage(
   organization: OrganizationWithSubscription | null
 ) {
   return isEnterpriseOrg(organization);
+}
+
+/**
+ * Returns true if the organization may see raw token counts for
+ * Factory-managed inference. Enterprise orgs (per `isEnterpriseOrg`,
+ * including sub-orgs) see token counts only for calls made with their own
+ * provider keys (BYOK); credits stay visible. Pair with
+ * `toViewerTokenUsage` in `@factory/utils/session` to project usage.
+ */
+export function canViewManagedTokenCounts(
+  organization: Parameters<typeof isEnterpriseOrg>[0]
+): boolean {
+  return !isEnterpriseOrg(organization);
 }
 
 /**
@@ -1068,7 +1104,7 @@ export function createDefaultSubscriptionForNewOrg(
 }
 
 /**
- * Check if the subscription is a privileged plan (TEAM/Pro, MAX, or ULTRA) and not on free trial.
+ * Check if the subscription is a privileged plan (TEAM/Pro, PRO_PLUS, MAX, or TEAMS) and not on free trial.
  * Excludes enterprise tiers and free trials. Useful for feature gating for self-serve paid customers.
  */
 function isPrivilegedPlanTier(
@@ -1113,4 +1149,8 @@ export function getBillingEnvironment(
     default:
       assertNever(deploymentEnv);
   }
+}
+
+export function isOrganizationFlagged(org: FirestoreOrganization): boolean {
+  return Boolean(org.flaggedAt);
 }

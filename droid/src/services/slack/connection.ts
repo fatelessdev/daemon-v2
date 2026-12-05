@@ -1,8 +1,10 @@
 import { IntegrationType } from '@factory/common/integrations';
 import { fetch } from '@factory/droid-core/api/fetch';
 import { logException } from '@factory/logging';
+import { CredentialAvailability } from '@factory/utils/api';
 import { sleep } from '@factory/utils/time';
 
+import { getFactoryApiConfig } from '@/api/config';
 import { ConnectionStatus } from '@/commands/enums';
 import { getEnv } from '@/environment';
 import { SlackConnectionMessageKey } from '@/services/slack/enums';
@@ -27,8 +29,15 @@ export function getSlackOAuthStartUrl(): string {
  * Treats 401/403/404 as "not connected" (the integration check endpoint
  * returns 404 when no integration exists). Any other error is surfaced as
  * `Error` so callers can decide whether to retry vs. surface to the user.
+ * With no Factory credential the answer is the 401's, without the request.
  */
 export async function checkSlackConnection(): Promise<SlackCheckResult> {
+  if (
+    (await getFactoryApiConfig().getCredentialAvailability?.()) ===
+    CredentialAvailability.Absent
+  ) {
+    return { status: ConnectionStatus.NotConnected };
+  }
   try {
     const response = await fetch('/api/integrations/org/check', {
       method: 'POST',

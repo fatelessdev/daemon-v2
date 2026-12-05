@@ -11,22 +11,20 @@ import {
 import {
   HOOK_HEADER_NAME,
   HOOK_LEFT_MARGIN,
+  HOOK_LIST_MARGIN_LEFT,
 } from '@/components/hooks/constants';
 import { ToolHeader } from '@/components/tools/ToolHeader';
 import { HookEventName, HookExecutionStatus } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
+
+import type { PersistedHookResult } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 interface HookExecutionInfo {
   id: string;
   command: string;
   timeout?: number;
   status: HookExecutionStatus;
-  result?: {
-    exitCode: number;
-    stdout: string;
-    stderr: string;
-    suppressOutput?: boolean;
-  };
+  result?: PersistedHookResult;
   startTime?: number;
   endTime?: number;
 }
@@ -35,7 +33,7 @@ interface ParallelHooksDisplayProps {
   hookEventName: HookEventName;
   hookMatcher?: string;
   hooks: HookExecutionInfo[];
-  contentWidth?: number;
+  contentWidth: number;
 }
 
 function getOverallStatus(hooks: HookExecutionInfo[]): HookExecutionStatus {
@@ -118,6 +116,7 @@ export function ParallelHooksDisplay({
   ]);
 
   const headerWidth = getHookHeaderWidth(contentWidth);
+  const listWidth = Math.max(0, headerWidth - HOOK_LIST_MARGIN_LEFT);
 
   return (
     <Box flexDirection="row" marginLeft={HOOK_LEFT_MARGIN}>
@@ -143,7 +142,11 @@ export function ParallelHooksDisplay({
         />
 
         {/* Hooks List */}
-        <Box flexDirection="column" marginLeft={1} marginTop={0}>
+        <Box
+          flexDirection="column"
+          marginLeft={HOOK_LIST_MARGIN_LEFT}
+          marginTop={0}
+        >
           {hooks.map((hook, index) => {
             const isLast = index === hooks.length - 1;
             const prefix = isLast ? '└─' : '├─';
@@ -154,8 +157,8 @@ export function ParallelHooksDisplay({
                   command={hook.command}
                   prefix={prefix}
                   timeout={hook.timeout}
-                  contentWidth={contentWidth}
-                  exitCode={hook.result?.exitCode}
+                  contentWidth={listWidth}
+                  result={hook.result}
                 />
 
                 {hook.result && (

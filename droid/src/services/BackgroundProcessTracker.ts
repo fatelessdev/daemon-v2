@@ -10,10 +10,11 @@ import {
   mutateJsonFileAtomicSync,
 } from '@factory/runtime/json-store';
 
-import { getEnv } from '@/environment';
 import type { OpenFileStamp } from '@/perf-engine/types';
 import {
+  type AgentRuntimeScope,
   bindAgentRuntimeScope,
+  getAgentRuntimeScope,
   runOutsideAgentRuntimeScope,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
@@ -28,6 +29,7 @@ import {
 } from '@/services/constants';
 import { cancelSessionTurnDelivery } from '@/services/daemon/sessionTurnDelivery';
 import {
+  type OwedCompletionReminderCause,
   OwedCompletionWakeState,
   OwnedFamilyReapOutcome,
   ProcessExitReason,
@@ -36,6 +38,7 @@ import {
 import { ExitEnvelopeKind } from '@/services/exitCourier/enums';
 import { ExitSpool } from '@/services/exitCourier/ExitSpool';
 import {
+  preservedAsBackground,
   processTracker,
   readFamilyFilesOpenForWriting,
   recordProcessWideOwnership,
@@ -44,8 +47,11 @@ import type {
   OwedCompletionWake,
   TrackedProcessRegistration,
 } from '@/services/types';
+import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
+import { WindowsFamilySweepOutcome } from '@/utils/enums';
+import { classifySignalSendFailure } from '@/utils/process-utils';
 import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
-import { forceKillWindowsProcessFamily } from '@/utils/windowsShell';
+import { sweepWindowsProcessFamily } from '@/utils/windowsShell';
 
 import type { SessionBackgroundProcessesSnapshot } from '@factory/droid-sdk-core/protocol/droid';
 
@@ -111,11 +117,15 @@ interface BackgroundProcessRegistration {
   outputFile?: string;
   toolUseId?: string;
   startedAtMs?: number;
+  /** The start token of `pid`, read when it was spawned. */
+  startToken: string | undefined;
+  /** Runs once the process is no longer tracked; see `SandboxLaunch.release`. */
+  release?: () => void;
 }
 
 type OwedCompletionWakeRegistration = Omit<
   OwedCompletionWake,
-  'pid' | 'state' | 'reminded' | 'lastActivityAtMs'
+  'pid' | 'state' | 'remindedFor' | 'lastActivityAtMs'
 >;
 
 /** The command an owed wake is for. A PID is only its process handle. */
@@ -176,6 +186,8 @@ class BackgroundProcessTracker {
     {
       timer: ReturnType<typeof setInterval>;
       onExit: (reason: ProcessExitReason) => void | Promise<void>;
+      /** The in-process agent that started the watch, whose services onExit uses. */
+      scope?: AgentRuntimeScope;
       owedWake?: OwedCompletionWake;
       /** The owed wake's log size and mtime at the last poll. */
       outputStamp?: string;
@@ -191,8 +203,12 @@ class BackgroundProcessTracker {
   /**
    * Owed wakes whose process exited but whose exit callback has not settled,
    * by command: a later command may reuse the PID before this one settles.
+   * Each keeps the in-process agent its watcher had.
    */
-  private readonly exitedOwedWakes = new Map<string, OwedCompletionWake>();
+  private readonly exitedOwedWakes = new Map<
+    string,
+    { wake: OwedCompletionWake; scope?: AgentRuntimeScope }
+  >();
 
   /**
    * Per session, which owed wakes its ended turn is held open waiting on;
@@ -222,6 +238,16 @@ class BackgroundProcessTracker {
    */
   private readonly ownershipReleases = new Map<number, () => void>();
 
+  // The start token read when each background root was spawned, for the
+  // courier that ends it after this process: without one it signals nothing.
+  private readonly startTokens = new Map<number, string>();
+
+  /** Windows only: each recorded family's launch release. */
+  private readonly launchReleases = new WeakMap<
+    TrackedProcessRegistration,
+    () => void
+  >();
+
   // Records whose root exit was reported while a kill held them detached. The
   // report fires once, so a failed kill must release rather than re-attach.
   private readonly rootGoneWhileDetached =
@@ -234,8 +260,9 @@ class BackgroundProcessTracker {
    * death and fires the watcher — often before killProcess's SIGTERM grace
    * period elapses — so this is how that poller learns to report 'killed'
    * instead of 'exited'. Only set when a watcher exists, removed again if a
-   * signal send fails, and otherwise always consumed (deleted) by
-   * notifyProcessExit, so it never outlives the pid it names.
+   * signal send fails or the watcher is cancelled, and otherwise always
+   * consumed (deleted) by notifyProcessExit, so it never outlives the pid it
+   * names.
    */
   private readonly pendingKillReasons = new Set<number>();
 
@@ -271,12 +298,13 @@ class BackgroundProcessTracker {
     // everything; the courier kills what is still running once this
     // process is gone, as the hook would have: with no grace.
     ExitSpool.addSource((spool) => {
-      if (getEnv().extras.preserveBackgroundProcesses) return;
+      if (preservedAsBackground()) return;
       for (const { pid, startTime } of this.getProcesses()) {
         spool.append({
           kind: ExitEnvelopeKind.Reap,
           pid,
           processGroup: false,
+          startToken: this.startTokens.get(pid),
           graceMs: 0,
           startedAtMs: startTime,
         });
@@ -336,6 +364,8 @@ class BackgroundProcessTracker {
     outputFile,
     toolUseId,
     startedAtMs = Date.now(),
+    startToken,
+    release,
   }: BackgroundProcessRegistration): void {
     this.mutateStore((store) => {
       // Remove if PID already exists (shouldn't happen for active processes)
@@ -353,8 +383,10 @@ class BackgroundProcessTracker {
       return true;
     });
     this.notifyChanged();
+    this.ensureLivenessPoll();
     this.releaseRecordedFamily(pid);
-    this.recordFamily(pid, command, cwd, startedAtMs);
+    if (startToken !== undefined) this.startTokens.set(pid, startToken);
+    this.recordFamily(pid, command, cwd, startedAtMs, startToken, release);
     // The command stays in the local store but must not reach telemetry: it
     // is the tool's own input.
     logInfo('[Agent] Registered background process', { pid });
@@ -371,29 +403,47 @@ class BackgroundProcessTracker {
     pid: number,
     command: string,
     cwd: string,
-    startedAtMs: number
+    startedAtMs: number,
+    startToken: string | undefined,
+    release: (() => void) | undefined
   ): void {
     if (process.platform !== 'win32') {
-      this.ownershipReleases.set(
+      const releaseOwnership = recordProcessWideOwnership(
+        ProcessSource.BackgroundExecute,
         pid,
-        recordProcessWideOwnership(ProcessSource.BackgroundExecute, pid, {
-          processGroup: true,
-          retainWhileGroupAlive: true,
-        })
+        { startToken, processGroup: true, retainWhileGroupAlive: true }
       );
+      this.ownershipReleases.set(pid, () => {
+        releaseOwnership();
+        release?.();
+      });
       return;
     }
+    // As for the record above: without a start token no table row is ever
+    // matched to the root, so there is no family to record for it, and its
+    // launch is released with the root's record.
+    if (startToken === undefined) {
+      if (release) this.ownershipReleases.set(pid, release);
+      return;
+    }
+    // The root is the inner `Start-Process` process, no child of this one,
+    // so its exit is shown only by the sample that finds it gone.
+    let rootGone = false;
     const registration: TrackedProcessRegistration =
       processTracker.registerProcess(`background:${pid}`, pid, {
         command,
         cwd,
         startTime: startedAtMs,
+        startToken,
+        exitShown: () => rootGone,
         source: ProcessSource.BackgroundExecute,
         releasedByOwner: true,
         sampleFamilyPromptly: true,
+        keepsIntervalSample: true,
         // A kill in progress has detached its handle, so this only releases a
         // root that exited on its own.
         onRootGone: () => {
+          rootGone = true;
           if (this.recordedFamilies.get(pid) === registration) {
             this.releaseRecordedFamily(pid);
           } else {
@@ -401,14 +451,23 @@ class BackgroundProcessTracker {
           }
         },
       });
+    if (release) this.launchReleases.set(registration, release);
     this.recordedFamilies.set(pid, registration);
   }
 
+  private unregisterFamily(registration: TrackedProcessRegistration): void {
+    registration.unregister();
+    this.launchReleases.get(registration)?.();
+    this.launchReleases.delete(registration);
+  }
+
   private releaseRecordedFamily(pid: number): void {
-    this.recordedFamilies.get(pid)?.unregister();
+    const registration = this.recordedFamilies.get(pid);
+    if (registration) this.unregisterFamily(registration);
     this.recordedFamilies.delete(pid);
     this.ownershipReleases.get(pid)?.();
     this.ownershipReleases.delete(pid);
+    this.startTokens.delete(pid);
   }
 
   /**
@@ -441,7 +500,7 @@ class BackgroundProcessTracker {
       this.rootGoneWhileDetached.has(registration) ||
       this.recordedFamilies.has(pid)
     ) {
-      registration.unregister();
+      this.unregisterFamily(registration);
       return;
     }
     this.recordedFamilies.set(pid, registration);
@@ -465,7 +524,7 @@ class BackgroundProcessTracker {
       });
       return;
     } finally {
-      registration.unregister();
+      this.unregisterFamily(registration);
     }
     if (
       outcome === OwnedFamilyReapOutcome.Survivors ||
@@ -496,6 +555,10 @@ class BackgroundProcessTracker {
     owedWake?: OwedCompletionWakeRegistration
   ): void {
     this.stopWatchingProcess(pid);
+    const scope = getAgentRuntimeScope();
+    // An agent that is ending takes no completion: its shutdown hooks may
+    // already have run, so nothing would revoke one. The command still runs.
+    if (scope?.isActive === false) return;
     const timer = setInterval(() => {
       if (this.isProcessRunning(pid)) {
         try {
@@ -514,9 +577,19 @@ class BackgroundProcessTracker {
       this.notifyProcessExit(pid);
     }, BACKGROUND_EXIT_POLL_INTERVAL_MS);
     timer.unref?.();
+    if (scope && owedWake) {
+      // Re-registering replaces the hook, so each agent has one. It runs
+      // after owed-work settlement, which still counts these completions.
+      scope.processHost.registerShutdownHook(
+        'background-execute-completions',
+        () => this.abandonOwedWakes((owner) => owner === scope),
+        { priority: SHUTDOWN_HOOK_PRIORITY.ToolProcesses }
+      );
+    }
     this.exitWatchers.set(pid, {
       timer,
       onExit,
+      ...(scope ? { scope } : {}),
       ...(owedWake
         ? {
             owedWake: {
@@ -524,7 +597,6 @@ class BackgroundProcessTracker {
               pid,
               lastActivityAtMs: owedWake.startedAtMs,
               state: OwedCompletionWakeState.Running,
-              reminded: false,
             },
           }
         : {}),
@@ -620,29 +692,10 @@ class BackgroundProcessTracker {
         owed.push({ ...watcher.owedWake });
       }
     }
-    for (const wake of this.exitedOwedWakes.values()) {
+    for (const { wake } of this.exitedOwedWakes.values()) {
       if (wake.sessionId === sessionId) owed.push({ ...wake });
     }
     return owed;
-  }
-
-  /**
-   * Detect, with a fresh probe, the exit of a session's reminded owed
-   * commands now instead of at their next poll (which on Windows may read a
-   * liveness result up to 10s old), so a command the model just killed is
-   * not judged as still running.
-   */
-  detectRemindedOwedWakeExits(sessionId: string): void {
-    for (const [pid, watcher] of this.exitWatchers) {
-      if (
-        watcher.owedWake?.sessionId !== sessionId ||
-        !watcher.owedWake.reminded
-      ) {
-        continue;
-      }
-      this.windowsLivenessCache.delete(pid);
-      if (!this.isProcessRunning(pid)) this.notifyProcessExit(pid);
-    }
   }
 
   /** The running owed wakes of a session's commands, with their PIDs. */
@@ -664,13 +717,27 @@ class BackgroundProcessTracker {
     return running;
   }
 
-  /** Record that the still-running reminder named these owed commands. */
+  /**
+   * Detect, with a fresh probe, the exit of these owed commands now instead
+   * of at their next poll (which on Windows may read a liveness result up to
+   * 10s old), so a command the model just killed, or one that exited as its
+   * reminder came due, is not judged as still running.
+   */
+  detectOwedWakeExits(sessionId: string, toolUseIds: readonly string[]): void {
+    for (const [pid] of this.runningOwedWakes(sessionId, toolUseIds)) {
+      this.windowsLivenessCache.delete(pid);
+      if (!this.isProcessRunning(pid)) this.notifyProcessExit(pid);
+    }
+  }
+
+  /** Record that a still-running reminder named these owed commands. */
   markOwedCompletionWakesReminded(
     sessionId: string,
-    toolUseIds: readonly string[]
+    toolUseIds: readonly string[],
+    cause: OwedCompletionReminderCause
   ): void {
     for (const [, wake] of this.runningOwedWakes(sessionId, toolUseIds)) {
-      wake.reminded = true;
+      wake.remindedFor = cause;
     }
   }
 
@@ -680,7 +747,7 @@ class BackgroundProcessTracker {
    * callback settles, which happens once that turn's outcome is durable.
    */
   markOwedCompletionQueued(command: OwedCommand): void {
-    const wake = this.exitedOwedWakes.get(owedCommandKey(command));
+    const wake = this.exitedOwedWakes.get(owedCommandKey(command))?.wake;
     if (wake) wake.state = OwedCompletionWakeState.Queued;
   }
 
@@ -689,7 +756,9 @@ class BackgroundProcessTracker {
     const [running] = this.runningOwedWakes(command.sessionId, [
       command.toolUseId,
     ]);
-    return running?.[1] ?? this.exitedOwedWakes.get(owedCommandKey(command));
+    return (
+      running?.[1] ?? this.exitedOwedWakes.get(owedCommandKey(command))?.wake
+    );
   }
 
   /**
@@ -741,18 +810,34 @@ class BackgroundProcessTracker {
    * turn's outcome as it would have been, and nothing here waits on it.
    */
   abandonOwedCompletionWakes(sessionId: string): void {
+    this.abandonOwedWakes((_, wake) => wake.sessionId === sessionId);
+  }
+
+  /**
+   * Abandon the owed wakes `isAbandoned` selects, by the in-process agent
+   * that started each (if any) and the wake; see abandonOwedCompletionWakes.
+   * An ending agent's hook selects its own, never a newer host's commands on
+   * the same session.
+   */
+  private abandonOwedWakes(
+    isAbandoned: (
+      owner: AgentRuntimeScope | undefined,
+      wake: OwedCompletionWake
+    ) => boolean
+  ): void {
     for (const [pid, watcher] of this.exitWatchers) {
       if (
-        watcher.owedWake?.sessionId === sessionId &&
-        watcher.owedWake.state === OwedCompletionWakeState.Running
+        watcher.owedWake?.state === OwedCompletionWakeState.Running &&
+        isAbandoned(watcher.scope, watcher.owedWake)
       ) {
         this.stopWatchingProcess(pid);
       }
     }
-    for (const [key, wake] of this.exitedOwedWakes) {
-      if (wake.sessionId !== sessionId) continue;
+    for (const [key, { wake, scope }] of this.exitedOwedWakes) {
+      if (!isAbandoned(scope, wake)) continue;
       this.exitedOwedWakes.delete(key);
       if (wake.state !== OwedCompletionWakeState.Queued) continue;
+      const { sessionId } = wake;
       cancelSessionTurnDelivery({
         sessionId,
         messageId: buildBackgroundExecuteCompletionTurnId(wake.toolUseId),
@@ -765,7 +850,11 @@ class BackgroundProcessTracker {
     }
   }
 
-  /** Cancel a watcher without firing its callback, e.g. to replace it. */
+  /**
+   * Cancel a watcher without firing its callback, e.g. to replace it. Its
+   * pending kill reason goes with it: only the watcher consumes that, and a
+   * later command may reuse the PID.
+   */
   private stopWatchingProcess(pid: number): void {
     const watcher = this.exitWatchers.get(pid);
     if (!watcher) {
@@ -773,6 +862,7 @@ class BackgroundProcessTracker {
     }
     clearInterval(watcher.timer);
     this.exitWatchers.delete(pid);
+    this.pendingKillReasons.delete(pid);
   }
 
   /**
@@ -792,8 +882,12 @@ class BackgroundProcessTracker {
     const owedWake = watcher.owedWake;
     if (owedWake) {
       this.exitedOwedWakes.set(owedCommandKey(owedWake), {
-        ...owedWake,
-        state: OwedCompletionWakeState.Exited,
+        wake: {
+          ...owedWake,
+          state: OwedCompletionWakeState.Exited,
+          exitedAtMs: Date.now(),
+        },
+        ...(watcher.scope ? { scope: watcher.scope } : {}),
       });
     }
     this.stopWatchingProcess(pid);
@@ -808,7 +902,12 @@ class BackgroundProcessTracker {
       });
     }
     void Promise.resolve()
-      .then(() => watcher.onExit(reason))
+      .then(() => {
+        // Its agent may have begun ending since the exit was detected. Do not
+        // dispatch a new callback; its shutdown hook revokes the owed wake.
+        if (watcher.scope?.isActive === false) return;
+        return watcher.onExit(reason);
+      })
       .catch((error) => {
         logWarn('[Agent] Background process exit callback failed', {
           pid,
@@ -995,7 +1094,11 @@ class BackgroundProcessTracker {
     };
   }
 
-  private notifyChanged(): void {
+  /**
+   * Runs the listeners and nothing else. Also called by ScriptRuns, whose
+   * background runs clients list with these processes.
+   */
+  notifyChanged(): void {
     for (const listener of this.changeListeners) {
       try {
         listener();
@@ -1005,7 +1108,6 @@ class BackgroundProcessTracker {
         });
       }
     }
-    this.ensureLivenessPoll();
   }
 
   private ownProcesses(): BackgroundProcessInfo[] {
@@ -1120,7 +1222,8 @@ class BackgroundProcessTracker {
           this.pendingKillReasons.delete(pid);
           logWarn('[Agent] Failed to send SIGTERM to background process', {
             pid,
-            error: err.message,
+            signal: 'SIGTERM',
+            ...classifySignalSendFailure(err),
           });
           this.reattachRecordedFamily(pid, registration);
           resolve(false);
@@ -1150,7 +1253,8 @@ class BackgroundProcessTracker {
                   '[Agent] Failed to send SIGKILL to background process after SIGTERM timeout',
                   {
                     pid,
-                    error: killErr.message,
+                    signal: 'SIGKILL',
+                    ...classifySignalSendFailure(killErr),
                   }
                 );
                 this.reattachRecordedFamily(pid, registration);
@@ -1198,26 +1302,35 @@ class BackgroundProcessTracker {
 
     return new Promise((resolve) => {
       treeKill(pid, 'SIGKILL', async (err) => {
-        if (err) {
-          const fallbackSucceeded = await forceKillWindowsProcessFamily(pid, {
+        if (err || process.platform === 'win32') {
+          // Taken after the kill, failed or not: a root missing from the table
+          // ended before it, or exited on its own later and its later children
+          // are spared. It is no observed exit, so a row still at the PID is
+          // swept as the root itself.
+          const outcome = await sweepWindowsProcessFamily(pid, {
             startedAtMs: processInfo?.startTime,
+            rootExitedAtMs: Date.now(),
           });
-          if (!fallbackSucceeded) {
+          if (outcome !== WindowsFamilySweepOutcome.Verified) {
+            if (err) {
+              logWarn(
+                '[Agent] Failed to send SIGKILL to background process on force kill',
+                {
+                  pid,
+                  signal: 'SIGKILL',
+                  ...classifySignalSendFailure(err),
+                  outcome,
+                }
+              );
+              this.reattachRecordedFamily(pid, registration);
+              resolve(false);
+              return;
+            }
             logWarn(
-              '[Agent] Failed to send SIGKILL to background process on force kill',
-              {
-                pid,
-                error: err.message,
-              }
+              '[Agent] Could not verify background process family cleanup on force kill',
+              { pid, outcome }
             );
-            this.reattachRecordedFamily(pid, registration);
-            resolve(false);
-            return;
           }
-        } else {
-          await forceKillWindowsProcessFamily(pid, {
-            startedAtMs: processInfo?.startTime,
-          });
         }
 
         void this.reapAndRelease(pid, registration).then(() => {
@@ -1235,7 +1348,7 @@ class BackgroundProcessTracker {
    * Kill all tracked processes owned by this CLI instance
    */
   async killAllProcesses(): Promise<number> {
-    if (getEnv().extras.preserveBackgroundProcesses) {
+    if (preservedAsBackground()) {
       logInfo('[Agent] Preserving background processes on shutdown', {
         reason: 'FACTORY_PRESERVE_BACKGROUND_PROCESSES',
       });
@@ -1256,23 +1369,6 @@ class BackgroundProcessTracker {
     await Promise.all(
       processes.map(async (p) => {
         const success = await this.forceKillProcess(p.pid);
-        if (success) killedCount++;
-      })
-    );
-
-    return killedCount;
-  }
-
-  /**
-   * Kill all processes for a specific session
-   */
-  async killSessionProcesses(sessionId: string): Promise<number> {
-    const processes = this.getProcesses(sessionId);
-    let killedCount = 0;
-
-    await Promise.all(
-      processes.map(async (p) => {
-        const success = await this.killProcess(p.pid);
         if (success) killedCount++;
       })
     );

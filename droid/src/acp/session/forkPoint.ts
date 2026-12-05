@@ -1,6 +1,6 @@
 import { createHash } from 'crypto';
 
-import { RequestError } from '@agentclientprotocol/sdk';
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
 
 import {
   MessageContentBlockType,
@@ -10,7 +10,8 @@ import {
 import { isRecord } from '@factory/utils/json';
 
 import type { AirForkPoint } from '@/acp/session/types';
-import type { ForkCopyBoundary } from '@/services/types';
+
+import type { ForkCopyBoundary } from '@factory/runtime/session-paths/fork';
 
 const FINGERPRINT_PATTERN = /^sha256:[0-9a-f]{64}$/;
 

@@ -33,12 +33,3 @@ export enum ToolCallConfirmationStatus {
   Confirmed = 'confirmed',
   Rejected = 'rejected',
 }
-
-export enum ToolExecutionStatus {
-  Pending = 'pending',
-  Rejected = 'rejected',
-  Loading = 'loading',
-  Success = 'success',
-  Error = 'error',
-  Canceled = 'canceled',
-}

@@ -4,6 +4,8 @@ export enum DroidGroup {
   Ready = 'ready',
   /** Didn't start, or its machine can't be reached. */
   Unavailable = 'unavailable',
+  /** An archived mission agent: done, and kept only to be read. */
+  Archived = 'archived',
 }
 
 export enum DroidEligibility {
@@ -83,6 +85,13 @@ export enum DroidPromptKind {
   AskUser = 'ask-user',
   /** Waiting on the user; a daemon that predates prompt counts doesn't say for what. */
   Waiting = 'waiting',
+}
+
+/** What a prompt the daemon holds for a session asks the user for. */
+export enum PendingDroidPromptKind {
+  Permission = 'permission',
+  AskUser = 'ask-user',
+  Picker = 'picker',
 }
 
 /**

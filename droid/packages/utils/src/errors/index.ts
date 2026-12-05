@@ -2,8 +2,10 @@ import { toError as toErrorImpl } from '@factory/daemon-sdk';
 import { MetaError } from '@factory/logging/errors';
 
 export {
+  findErrorCause,
   getErrorCode,
   getErrorKind,
+  isDiskFullErrno,
   isErrnoException,
   isHostResourceErrno,
   isMissingPathError,

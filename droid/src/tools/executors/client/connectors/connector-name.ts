@@ -1,5 +1,7 @@
 import { createHash } from 'node:crypto';
 
+import { MCP_TOOL_NAME_SEPARATOR } from '@factory/droid-sdk-core/protocol/tools';
+
 const UNGROUPED_CONNECTOR = 'other';
 
 /**
@@ -44,7 +46,7 @@ export function connectorOf(
 export function parseConnectorToolName(
   toolName: string
 ): { app: string; capability: string } | null {
-  if (toolName.includes('___')) {
+  if (toolName.includes(MCP_TOOL_NAME_SEPARATOR)) {
     return null;
   }
   const separatorIndex = toolName.indexOf('__');

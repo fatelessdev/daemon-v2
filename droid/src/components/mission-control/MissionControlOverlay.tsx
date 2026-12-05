@@ -15,7 +15,6 @@ import path from 'node:path';
 
 import { Box, Text } from 'ink';
 import {
-  Children,
   type ReactNode,
   forwardRef,
   useCallback,
@@ -44,6 +43,7 @@ import {
   MissionModelTarget,
 } from '@/components/mission-control/enums';
 import { FrameContentRow } from '@/components/mission-control/FrameContentRow';
+import { FramedState } from '@/components/mission-control/FramedState';
 import { HLine } from '@/components/mission-control/HLine';
 import { MissionControlFooterHints } from '@/components/mission-control/MissionControlFooterHints';
 import { MissionControlHeader } from '@/components/mission-control/MissionControlHeader';
@@ -114,48 +114,6 @@ function getFeatureIdFromContext(context: unknown): string | undefined {
   }
 
   return typeof context.id === 'string' ? context.id : undefined;
-}
-
-/**
- * Renders a framed error/loading state with the MC frame structure.
- * Used for loading, error, not-found, and invalid states.
- */
-function FramedState({
-  frameWidth,
-  frameHeight,
-  title,
-  children,
-}: {
-  frameWidth: number;
-  frameHeight: number;
-  title?: string;
-  children: ReactNode;
-}) {
-  const contentWidth = frameWidth - 2;
-  const renderedChildCount = Children.toArray(children).filter(
-    (child) =>
-      child !== null && child !== undefined && typeof child !== 'boolean'
-  ).length;
-  const fillerRows = Math.max(0, frameHeight - (4 + renderedChildCount));
-
-  return (
-    <Box width={frameWidth} height={frameHeight} flexDirection="column">
-      <HLine width={frameWidth} left="┌" right="┐" />
-      <Box height={1}>
-        <Text color={MC_COLORS.border}>│</Text>
-        <Box width={contentWidth} height={1} overflow="hidden">
-          <Text color={MC_COLORS.active}> ⛬ {title ?? 'Mission Control'}</Text>
-        </Box>
-        <Text color={MC_COLORS.border}>│</Text>
-      </Box>
-      <HLine width={frameWidth} />
-      {children}
-      {Array.from({ length: fillerRows }, (_value, index) => (
-        <FrameContentRow key={`frame-filler-${index}`} width={contentWidth} />
-      ))}
-      <HLine width={frameWidth} left="└" right="┘" />
-    </Box>
-  );
 }
 
 /**

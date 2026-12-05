@@ -19,6 +19,7 @@ import {
   registerEarlyInputOwner,
   stripTerminalResponses,
 } from '@/utils/earlyInput';
+import { exitByUser } from '@/utils/exitWithCode';
 import {
   registerTerminalProcessHandoffPreparer,
   restoreShellTerminalState,
@@ -73,6 +74,10 @@ export async function startEarlyInputShell(options?: {
   let inputIdleTimer: ReturnType<typeof setTimeout> | undefined;
   let inputIdleDeadline: number | undefined;
   let inputIdleResolved = false;
+  let resolveAppFrameVisible!: () => void;
+  const appFrameVisible = new Promise<void>((resolve) => {
+    resolveAppFrameVisible = resolve;
+  });
   let shellDetach: (() => void) | null = null;
   let earlyInputOwnerUnregister: (() => void) | null = null;
   let shellHandoffUnregister: (() => void) | null = null;
@@ -209,6 +214,7 @@ export async function startEarlyInputShell(options?: {
     rawFrameOwned = false;
     frameRows = 0;
     appRenderVisible = true;
+    resolveAppFrameVisible();
     if (pendingAppRenderCommitted) {
       pendingAppRenderCommitted = false;
       pendingAppRenderHandoff = undefined;
@@ -313,8 +319,9 @@ export async function startEarlyInputShell(options?: {
   };
   const onData = (chunk: Buffer) => {
     if (chunk.includes(CTRL_C)) {
-      // eslint-disable-next-line no-restricted-properties -- Ctrl+C before the app mounts; no agent or shutdown coordinator exists yet.
-      void dispose().finally(() => process.exit(130));
+      // A break-glass recovery install can run before the app mounts, and the
+      // exit drain must still hold the process through its binary swap.
+      void dispose().finally(() => exitByUser(130));
       return;
     }
     if (!bootInputCommitted) rollbackChunks.push(Buffer.from(chunk));
@@ -390,6 +397,7 @@ export async function startEarlyInputShell(options?: {
   return {
     ready: Promise.resolve(),
     inputIdle,
+    appFrameVisible,
     handoff: {
       getSnapshot: () => startup.handoff,
       subscribe: (listener) => {

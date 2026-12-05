@@ -8,6 +8,7 @@ import { ConfigRevisionSchema } from '@factory/common/api/config-sync';
 import { DaemonConfigSyncFailureReason as ConfigSyncFailureReason } from '@factory/droid-sdk-core/protocol/daemon';
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 import {
   CONFIG_SYNC_BASE_SCHEMA_VERSION,
   CONFIG_SYNC_MAX_BASE_BYTES,
@@ -16,7 +17,7 @@ import { ConfigSyncError } from './errors';
 import {
   assertConfigDirectory,
   parseConfigDocument,
-  readConfigFile,
+  readConfigFileSync,
   withConfigFileLock,
   writeConfigFile,
 } from './files';
@@ -28,7 +29,6 @@ import {
   ConfigRuntimeMetadataSchema,
 } from './schemas';
 import { equalConfigStates, parseConfigSnapshot } from './utils';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 
 import type {
   ConfigBaseRecord,
@@ -84,10 +84,10 @@ export class ConfigSyncState {
     this.directory = directory;
   }
 
-  private async readRecord(
+  private readRecord(
     installation: ConfigInstallation
-  ): Promise<ConfigBaseRecord | undefined> {
-    const file = await readConfigFile({
+  ): ConfigBaseRecord | undefined {
+    const file = readConfigFileSync({
       rootPath: this.directory,
       relativePath: stateFile(installation),
       maxBytes: CONFIG_SYNC_MAX_BASE_BYTES,
@@ -130,10 +130,7 @@ export class ConfigSyncState {
   ): Promise<ConfigBaseRecord | undefined> {
     const installation = normalizeInstallation(input);
     await this.ensureDirectory(guard);
-    const pending = this.readRecord(installation);
-    return await (guard
-      ? waitForCloudOperation(pending, guard.signal)
-      : pending);
+    return this.readRecord(installation);
   }
 
   private async ensureDirectory(guard?: ConfigCommitGuard): Promise<void> {
@@ -260,10 +257,7 @@ export class ConfigSyncState {
     await withConfigFileLock(
       target,
       async () => {
-        const existing = await waitForCloudOperation(
-          this.readRecord(record.installation),
-          guard.signal
-        );
+        const existing = this.readRecord(record.installation);
         if (
           existing?.revision !== expectedRevision ||
           (expectedRevision !== undefined &&
@@ -302,12 +296,8 @@ export class ConfigSyncState {
         );
         await waitForCloudOperation(guard.beforeCommit(), guard.signal);
         if (
-          canonicalJsonStringify(
-            await waitForCloudOperation(
-              this.readRecord(record.installation),
-              guard.signal
-            )
-          ) !== canonicalJsonStringify(existing)
+          canonicalJsonStringify(this.readRecord(record.installation)) !==
+          canonicalJsonStringify(existing)
         ) {
           throw new ConfigSyncError(
             'Configuration installation base changed before commit',

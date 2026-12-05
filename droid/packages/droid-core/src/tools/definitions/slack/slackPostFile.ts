@@ -1,5 +1,8 @@
 import { ToolExecutionLocation } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { isSlackBotToolAvailable } from '../../utils/get-toolkit-status';
 import {
   SLACK_POST_FILE_LLM_TOOL_ID,
   SLACK_POST_FILE_TOOL_ID,
@@ -7,13 +10,11 @@ import {
   slackPostFileSchema,
   slackPostFileUpdateSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
-import { isSlackBotToolAvailable } from '../../utils/get-toolkit-status';
 
 export const slackPostFileTool = createTool({
   id: SLACK_POST_FILE_TOOL_ID,
   llmId: SLACK_POST_FILE_LLM_TOOL_ID,
+  backendOnly: true,
   uiGroupId: ToolUIGroupId.SlackPostFile,
   displayName: 'Post File',
   description:

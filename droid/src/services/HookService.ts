@@ -1,8 +1,14 @@
 import { spawn } from 'child_process';
 import path from 'path';
 
-import { SessionNotificationType } from '@factory/droid-sdk-core/protocol/droid';
-import { SandboxMode } from '@factory/droid-sdk-core/protocol/settings';
+import {
+  ENV_VAR_REFERENCE_REGEX_SOURCE,
+  HOOK_DEFAULT_TIMEOUT_SECONDS,
+} from '@factory/common/settings';
+import {
+  SandboxMode,
+  SettingsLevel,
+} from '@factory/droid-sdk-core/protocol/settings';
 import {
   logException,
   logInfo,
@@ -11,53 +17,85 @@ import {
   Metrics,
 } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { withWorkloadCgroup } from '@factory/runtime/shell';
+import { ensurePluginDataDir } from '@factory/runtime/plugins/PluginRegistry';
+import { resolveExecutable, wrapWorkloadCommand } from '@factory/runtime/shell';
+import { assertNever, getErrorCode } from '@factory/utils/errors';
+import { formatShellCommand } from '@factory/utils/git';
+import { pluginEnvVars, toClassifiedError } from '@factory/utils/settings';
 
-import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import { isInSideChat } from '@/agent/turnContext';
 import { HookEventName } from '@/hooks/enums';
-import { HookExecutionResult, HookInput } from '@/hooks/types';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { HookExecutionResult, HookInput, HookMatchInput } from '@/hooks/types';
+import {
+  getAgentWorkingDirectory,
+  withEnvironmentVariables,
+} from '@/runtime/agent/AgentRuntimeScope';
 import { DROID_SANDBOXED_ENV } from '@/sandbox/constants';
-import { prepareToolChildProcessEnv } from '@/sandbox/env';
+import {
+  prepareShellChildProcessEnv,
+  prepareToolChildProcessEnv,
+} from '@/sandbox/env';
 import { getHackbotSessionHooks } from '@/sandbox/hackbotAirgap';
 import {
   stripInheritedProxyEnv,
   withLowercaseProxyMirror,
 } from '@/sandbox/proxyEnv';
-import { ProcessSource } from '@/services/enums';
+import type { SandboxLaunch, SandboxLaunchRequest } from '@/sandbox/types';
+import { HookSide, ProcessSource } from '@/services/enums';
 import { getFolderTrustService } from '@/services/FolderTrustService';
-import { matchHookCommands } from '@/services/hook-matching';
+import {
+  getHookMatchTarget,
+  handlerKey,
+  matchHookCommands,
+} from '@/services/hook-matching';
 import { processTracker } from '@/services/ProcessTracker';
 import { getSandboxService } from '@/services/SandboxService';
+import {
+  getSessionEnvPartNames,
+  readSessionEnvExports,
+} from '@/services/sessionEnv';
 import { getSettingsService } from '@/services/SettingsService';
+import { LocalTerminalService } from '@/services/TerminalService/LocalTerminalService';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
 import { WINDOWS_PYTHON_UTF8_ENV } from '@/utils/constants';
+import { isExitShown, readChildStartToken } from '@/utils/processTable';
 import { generateUUID } from '@/utils/uuid';
 
-import type { HookCommand, HooksSettings } from '@factory/common/cli';
+import type { HookConfig, HooksSettings } from '@factory/common/cli';
+import type { HookCommand } from '@factory/common/settings';
+import type { FactoryTool } from '@factory/droid-core/tools/types';
 
-interface PreparedHookCommand {
-  command: string;
+/** A shell script, or (exec form) an executable spawned with its argv. */
+type HookInvocation =
+  | { script: string }
+  | { file: string; args: readonly string[] };
+
+type PreparedHookCommand = HookInvocation & {
   env: NodeJS.ProcessEnv;
-}
+};
 
 // A hook child's 'close' event never fires while any descendant process keeps
 // the inherited stdio pipes open, so settlement must not depend on it: after
 // 'exit', give the streams a short flush grace and then settle regardless.
 const HOOK_EXIT_STDIO_FLUSH_GRACE_MS = 1_000;
+// Event payloads (prompt, tool_input, task_result, ...) travel only on stdin:
+// as env strings, user content past 128 KiB fails the spawn (E2BIG) on Linux.
+const HOOK_INPUT_ENV_FIELDS = [
+  'session_id',
+  'transcript_path',
+  'cwd',
+  'permission_mode',
+  'hook_event_name',
+  'message_id',
+  'CLAUDE_ENV_FILE',
+] as const;
 const DEFAULT_WINDOWS_SYSTEM_ROOT = String.raw`C:\Windows`;
 
-type HookShellInvocation =
-  | {
-      command: string;
-      args: string[];
-      windowsVerbatimArguments: true;
-    }
-  | {
-      command: string;
-      shell: 'sh';
-    };
+type HookShellInvocation = Pick<
+  SandboxLaunchRequest,
+  'file' | 'args' | 'windowsVerbatimArguments' | 'isShellScript'
+>;
 
 function getHookShellInvocation(command: string): HookShellInvocation {
   if (process.platform === 'win32') {
@@ -78,7 +116,7 @@ function getHookShellInvocation(command: string): HookShellInvocation {
     // Protect a quoted executable with an outer pair; preserve the raw remainder
     // for unquoted executables whose arguments may already contain quotes.
     return {
-      command: commandProcessor,
+      file: commandProcessor,
       args: [
         '/d',
         '/s',
@@ -89,10 +127,7 @@ function getHookShellInvocation(command: string): HookShellInvocation {
     };
   }
 
-  return {
-    command,
-    shell: 'sh',
-  };
+  return { file: '/bin/sh', args: ['-c', command], isShellScript: true };
 }
 
 const RETIRED_CHECKPOINT_HOOK_MARKER = 'DROID_GIT_AI_CHECKPOINT_HOOK=1';
@@ -153,7 +188,7 @@ const RETIRED_CHECKPOINT_HOOK_QUOTINGS: ReadonlyArray<{
   },
 ];
 
-function isRetiredCheckpointHookCommand(command: string): boolean {
+export function isRetiredCheckpointHookCommand(command: string): boolean {
   return RETIRED_CHECKPOINT_HOOK_QUOTINGS.some(({ prefix, quote, unquote }) => {
     if (!command.startsWith(prefix)) {
       return false;
@@ -178,91 +213,125 @@ function isRetiredCheckpointHookCommand(command: string): boolean {
 }
 
 export class HookService {
-  hasMatchingHooks(params: {
-    eventName: HookEventName;
-    matcher?: string;
-    command?: string;
-  }): boolean {
-    return this.getMatchingHookCommands(params).length > 0;
+  /** The session of each batch whose commands have not all settled, by hook id. */
+  private readonly executingBatches = new Map<string, string>();
+
+  /**
+   * Whether a hook batch is executing for the session. Nothing reports a
+   * batch that outlives the call that started it, such as a SessionStart
+   * hook past its startup wait, so a caller about to end the session's
+   * process asks here.
+   */
+  isExecutingFor(sessionId: string): boolean {
+    return [...this.executingBatches.values()].includes(sessionId);
   }
 
-  getMatchingHookCommands(params: {
-    eventName: HookEventName;
-    matcher?: string;
-    command?: string;
-  }): HookCommand[] {
-    const { eventName, matcher, command } = params;
-    const settingsService = getSettingsService();
-    // Daemon (Hackbot v7): a session's own hooks run even with hooks off.
-    const sessionHooks = getHackbotSessionHooks(eventName);
-    if (settingsService.getHooksDisabled()) {
-      return sessionHooks;
+  hasMatchingHooks(input: HookMatchInput): boolean {
+    return this.getMatchingHookCommands(input).length > 0;
+  }
+
+  /**
+   * What the session's parts export, for droid's own environment, read in
+   * the shell droid gives a command, with the variables Execute gives it
+   * (`commandEnv`; {@link readSessionEnvExports}). The parts are a hook's
+   * shell code, which droid runs itself only where a hook runs unconfined:
+   * with no sandbox, in a folder the user trusts. Anywhere else they export
+   * nothing to droid.
+   */
+  readSessionExports(
+    sessionId: string,
+    commandEnv: ReadonlyArray<{ name: string; value: string }>,
+    signal: AbortSignal
+  ): Promise<Map<string, string> | undefined> {
+    if (
+      getSandboxService().isEnabled() ||
+      getFolderTrustService().isTrustGateActive()
+    ) {
+      return Promise.resolve(new Map());
+    }
+    return readSessionEnvExports(
+      sessionId,
+      commandEnv.map(({ name }) => name),
+      {
+        file: LocalTerminalService.resolveUnixBashShell(),
+        env: prepareShellChildProcessEnv(
+          { ...process.env },
+          sessionId,
+          commandEnv
+        ),
+        cwd: getAgentWorkingDirectory(),
+      },
+      signal
+    );
+  }
+
+  getMatchingHookCommands(
+    input: HookMatchInput,
+    mcpIdentity?: FactoryTool['mcpIdentity']
+  ): HookCommand[] {
+    // A side chat must leave the workspace alone, so only the hooks that can
+    // block one of its tool calls run.
+    if (input.hook_event_name !== HookEventName.PreToolUse && isInSideChat()) {
+      return [];
     }
 
-    const hookConfigs = settingsService.getHooksForType(
-      eventName as keyof HooksSettings
+    const hookConfigs = getSettingsService().getHooksForType(
+      input.hook_event_name as keyof HooksSettings
     );
     return [
-      ...matchHookCommands(hookConfigs, matcher, command).filter(
+      ...matchHookCommands(hookConfigs, input, mcpIdentity).filter(
         (hookCommand) => !isRetiredCheckpointHookCommand(hookCommand.command)
       ),
-      ...sessionHooks,
+      // Daemon (Hackbot v7): a session's own hooks, run on the host.
+      ...getHackbotSessionHooks(input.hook_event_name),
     ];
   }
 
   async executeHooks(params: {
     eventName: HookEventName;
     input: HookInput;
-    matcher?: string;
-    command?: string; // The actual command being executed (for Execute tool)
     abortSignal?: AbortSignal;
     toolCallId?: string;
-    emitNotifications?: boolean;
     matchedCommands?: HookCommand[];
+    /** Gives each command its own CLAUDE_ENV_FILE in its side's directory. */
+    sessionEnvStages?: Record<HookSide, string>;
   }): Promise<HookExecutionResult[]> {
     const {
       eventName,
       input,
-      matcher,
-      command,
       abortSignal,
       toolCallId,
-      emitNotifications = true,
       matchedCommands: precomputedMatchedCommands,
+      sessionEnvStages,
     } = params;
     try {
-      const settingsService = getSettingsService();
-
-      // Daemon (Hackbot v7): the session's own hooks come from the run that
-      // created it, not from the folder, so neither gate below holds them.
-      let gated = false;
-
-      // Check if hooks are globally disabled
-      if (settingsService.getHooksDisabled()) {
-        gated = true;
-      }
-
       // Folder trust gate (CLI-897): resume/fork flows load sessions (and
       // would fire SessionStart hooks) before the interactive trust prompt
       // can render, so hook execution is suppressed at this choke point
       // until the folder is trusted.
-      else if (getFolderTrustService().isTrustGateActive()) {
+      // Daemon (Hackbot v7): the session's own hooks come from the run that
+      // created it, not from the folder, so the gate does not hold them.
+      const gated = getFolderTrustService().isTrustGateActive();
+      if (gated) {
         logInfo('[Agent] Skipping hooks: folder not trusted yet', {
           name: eventName,
         });
-        gated = true;
       }
 
       const matchedCommands = gated
         ? getHackbotSessionHooks(eventName)
-        : (precomputedMatchedCommands ??
-          this.getMatchingHookCommands({ eventName, matcher, command }));
-      if (gated && matchedCommands.length === 0) {
-        return [];
-      }
+        : (precomputedMatchedCommands ?? this.getMatchingHookCommands(input));
+      const matcher = getHookMatchTarget(input);
+      const envFiles =
+        sessionEnvStages &&
+        HookService.getSessionEnvFiles(
+          matchedCommands,
+          input,
+          sessionEnvStages
+        );
 
-      // The tool's own input (`command`) is user-generated content and must
-      // not reach telemetry.
+      // The tool's own input is user-generated content and must not reach
+      // telemetry.
       logInfo('[Agent] Matched hook commands', {
         name: eventName,
         matcher,
@@ -281,96 +350,56 @@ export class HookService {
         count: matchedCommands.length,
       });
 
-      if (emitNotifications) {
-        agentEventBus.emit(AgentEvent.ProjectNotification, {
-          notification: {
-            type: SessionNotificationType.HOOK_EXECUTION_STARTED,
-            hookId,
-            hookEventName: eventName,
-            hookMatcher: matcher,
-            hookCommands: matchedCommands,
-          },
-        });
-      }
-
-      // Once STARTED is emitted, COMPLETED must always follow: consumers
-      // track hook liveness from this pair, and an orphaned STARTED leaves a
-      // permanently-executing hook row in every connected client (CLI-1124).
-      let results: HookExecutionResult[] | undefined;
-      try {
-        // The map body must stay resolve-only (executeCommand never rejects),
-        // so the batch cannot settle before every command has: telemetry and
-        // any other side effects live after the await, off the critical path.
-        results = await Promise.all(
-          matchedCommands.map(async (cmd) => {
-            const result = await HookService.executeCommand(
-              cmd.command,
-              input,
-              cmd.timeout || 60,
-              {
-                abortSignal,
-                processOwnerId: toolCallId ?? hookId,
-              }
-            );
-            return cmd.preserveRiskLevel
-              ? { ...result, preserveRiskLevel: true }
-              : result;
-          })
-        );
-
-        try {
-          // Counter attributes are batch-level, so one increment by the
-          // command count is equivalent to one call per command.
-          CustomerMetrics.addToCounter(
-            MetricName.HOOK_INVOCATIONS,
-            matchedCommands.length,
+      this.executingBatches.set(hookId, input.session_id);
+      // The map body must stay resolve-only, so the batch cannot settle
+      // before every command has and one failure cannot drop the others'
+      // results: telemetry and any other side effects live after the await,
+      // off the critical path.
+      const results = await Promise.all(
+        matchedCommands.map(async (cmd, index) => {
+          const envFile = envFiles?.[index];
+          const result = await HookService.executeCommand(
+            cmd,
+            envFile ? { ...input, CLAUDE_ENV_FILE: envFile } : input,
             {
-              [AttributeName.HOOK_EVENT_NAME]: eventName,
-              [AttributeName.HOOK_MATCHER]: matcher ?? '*',
+              abortSignal,
+              processOwnerId: toolCallId ?? hookId,
+              sessionEnvStage: envFile && path.dirname(envFile),
             }
-          );
-          // Factory-telemetry counterpart: CustomerMetrics only exports to the
-          // customer's own OTLP collector, never to our pipeline. The matcher
-          // is user-configured, so only the bounded event name rides along.
-          Metrics.addToCounter(
-            Metric.HOOK_EXECUTION_COUNT,
-            matchedCommands.length,
-            { type: eventName }
-          );
-        } catch (telemetryError) {
-          logInfo('[Agent] Failed to record hook invocation telemetry', {
-            name: eventName,
-            cause: telemetryError,
-          });
-        }
-      } finally {
-        if (emitNotifications) {
-          const hookResults = (results ?? []).map((result, index) => ({
-            command: matchedCommands[index]?.command,
-            timeout: matchedCommands[index]?.timeout,
-            exitCode: result.exitCode,
-            stdout: result.stdout,
-            stderr: result.stderr,
-            ...(result.suppressOutput !== undefined && {
-              suppressOutput: result.suppressOutput,
-            }),
-          }));
+          ).catch(HookService.getFailedResult);
+          return {
+            ...result,
+            ...(cmd.preserveRiskLevel && { preserveRiskLevel: true }),
+            ...(cmd.onFailure === 'block' && { onFailure: cmd.onFailure }),
+            ...(envFile && { envFile }),
+          };
+        })
+      ).finally(() => this.executingBatches.delete(hookId));
 
-          agentEventBus.emit(AgentEvent.ProjectNotification, {
-            notification: {
-              type: SessionNotificationType.HOOK_EXECUTION_COMPLETED,
-              hookId,
-              hookEventName: eventName,
-              hookMatcher: matcher,
-              hookStatus:
-                results === undefined ||
-                hookResults.some((r) => r.exitCode !== 0)
-                  ? 'error'
-                  : 'completed',
-              hookResults,
-            },
-          });
-        }
+      try {
+        // Counter attributes are batch-level, so one increment by the
+        // command count is equivalent to one call per command.
+        CustomerMetrics.addToCounter(
+          MetricName.HOOK_INVOCATIONS,
+          matchedCommands.length,
+          {
+            [AttributeName.HOOK_EVENT_NAME]: eventName,
+            [AttributeName.HOOK_MATCHER]: matcher ?? '*',
+          }
+        );
+        // Factory-telemetry counterpart: CustomerMetrics only exports to the
+        // customer's own OTLP collector, never to our pipeline. The matcher
+        // is user-configured, so only the bounded event name rides along.
+        Metrics.addToCounter(
+          Metric.HOOK_EXECUTION_COUNT,
+          matchedCommands.length,
+          { type: eventName }
+        );
+      } catch (telemetryError) {
+        logInfo('[Agent] Failed to record hook invocation telemetry', {
+          name: eventName,
+          cause: telemetryError,
+        });
       }
 
       logInfo('[Agent] Hook execution completed', {
@@ -390,150 +419,198 @@ export class HookService {
   }
 
   /**
-   * Derive the final hook command and environment, applying sandbox proxy env
-   * and per-command wrapping when enabled.
+   * Derive the final hook invocation and environment, applying sandbox proxy
+   * env when enabled. Exec form has no shell to
+   * expand `${VAR}` path references, so every one `pathVars` names, project
+   * and plugin paths alike, is substituted here in a single pass, so an
+   * inserted path is never rescanned. Shell-form text runs as the plugin
+   * loader bound it: the shell reads any path variable left in it from `env`.
    */
   private static async prepareHookCommand(
-    command: string,
-    env: NodeJS.ProcessEnv
+    hook: Readonly<HookCommand>,
+    env: NodeJS.ProcessEnv,
+    pathVars: Readonly<Record<string, string>>
   ): Promise<PreparedHookCommand> {
-    let commandForShell = command;
-    let commandEnv = env;
+    const substitute = (text: string) =>
+      text.replace(
+        new RegExp(ENV_VAR_REFERENCE_REGEX_SOURCE, 'g'),
+        (reference, name: string) =>
+          Object.hasOwn(pathVars, name) ? pathVars[name] : reference
+      );
+    const invocation: HookInvocation = hook.args
+      ? { file: substitute(hook.command), args: hook.args.map(substitute) }
+      : { script: hook.command };
 
     const sandboxService = getSandboxService();
-    if (sandboxService.isEnabled()) {
-      const sandboxSettings = sandboxService.getSandboxSettingsSnapshot();
-      if (!sandboxSettings?.enabled) {
-        throw new MetaError(
-          'Sandbox propagation unavailable: active parent sandbox settings could not be established'
-        );
-      }
+    const preparedEnv = sandboxService.isEnabled()
+      ? HookService.getSandboxEnv(sandboxService, env)
+      : env;
+    return { ...invocation, env: preparedEnv };
+  }
 
-      commandEnv = {
-        ...stripInheritedProxyEnv(env),
-        ...withLowercaseProxyMirror(sandboxService.getProxyEnv()),
-        [DROID_SANDBOXED_ENV]: '1',
-      };
-
-      if (sandboxService.getMode() === SandboxMode.PerCommand) {
-        commandForShell = await sandboxService.wrapCommand(command);
-      }
+  private static getSandboxEnv(
+    sandboxService: ReturnType<typeof getSandboxService>,
+    env: NodeJS.ProcessEnv
+  ): NodeJS.ProcessEnv {
+    if (!sandboxService.getSandboxSettingsSnapshot()?.enabled) {
+      throw new MetaError(
+        'Sandbox propagation unavailable: active parent sandbox settings could not be established'
+      );
     }
-
     return {
-      command: commandForShell,
-      env: commandEnv,
+      ...stripInheritedProxyEnv(env),
+      ...withLowercaseProxyMirror(sandboxService.getProxyEnv()),
+      [DROID_SANDBOXED_ENV]: '1',
     };
   }
 
-  private static async executeCommand(
-    command: string,
+  /**
+   * Each matched command's CLAUDE_ENV_FILE, in the stage of the side that
+   * launches it: the organization's when an org level's groups hold the
+   * handler for this input, whichever other levels hold it too, since
+   * identical handlers run once.
+   */
+  private static getSessionEnvFiles(
+    matched: readonly HookCommand[],
     input: HookInput,
-    timeout: number,
+    stages: Record<HookSide, string>
+  ): string[] {
+    const orgConfigs = getSettingsService()
+      .getHookLevels()
+      .filter(({ level }) => level === SettingsLevel.Org)
+      .flatMap(
+        ({ settings }) =>
+          (settings.hooks?.[input.hook_event_name as keyof HooksSettings] as
+            | HookConfig[]
+            | undefined) ?? []
+      );
+    const orgHandlers = new Set(
+      matchHookCommands(orgConfigs, input).map(handlerKey)
+    );
+    return getSessionEnvPartNames(matched).map((name, index) =>
+      path.join(
+        stages[
+          orgHandlers.has(handlerKey(matched[index]))
+            ? HookSide.Org
+            : HookSide.Member
+        ],
+        name
+      )
+    );
+  }
+
+  private static async executeCommand(
+    hook: Readonly<HookCommand>,
+    input: HookInput,
     options: {
       abortSignal?: AbortSignal;
       processOwnerId: string;
+      sessionEnvStage?: string;
     }
   ): Promise<HookExecutionResult> {
     if (options.abortSignal?.aborted) {
       return HookService.getCancelledResult();
     }
-
-    // Build environment variables from string, boolean, and number input fields
-    // Only use keys that are valid environment variable names (alphanumeric + underscore)
-    const inputEnvVars: NodeJS.ProcessEnv = {};
-    const validEnvVarPattern = /^[a-zA-Z_][a-zA-Z0-9_]*$/;
-
-    for (const [key, value] of Object.entries(input)) {
-      if (validEnvVarPattern.test(key)) {
-        if (typeof value === 'string') {
-          // NUL cannot be represented in env; spawn would reject it and echo
-          // the raw value into its error. JSON stdin still carries it intact.
-          // Explicitly unset it so an inherited value cannot shadow stdin.
-          inputEnvVars[key] = value.includes('\0') ? undefined : value;
-        } else if (typeof value === 'boolean' || typeof value === 'number') {
-          inputEnvVars[key] = String(value);
-        }
-      }
-    }
+    const timeout = hook.timeout ?? HOOK_DEFAULT_TIMEOUT_SECONDS;
 
     const cwd = getAgentWorkingDirectory();
-    const env = prepareToolChildProcessEnv({
-      ...process.env,
-      // Project directory env vars (Claude Code compatibility)
+    // Path variables a hook may reference, exported under the names Claude
+    // Code uses; plugin hooks also get their plugin's root and data paths.
+    const pathVars = {
       FACTORY_PROJECT_DIR: cwd,
       DROID_PROJECT_DIR: cwd,
       CLAUDE_PROJECT_DIR: cwd,
-      // Plugin root env vars - set to sentinel that produces clear error if unexpanded
-      // (plugins should expand these at load time via PluginLoader)
-      DROID_PLUGIN_ROOT: '/PLUGIN_ROOT_NOT_EXPANDED_ERROR',
-      CLAUDE_PLUGIN_ROOT: '/PLUGIN_ROOT_NOT_EXPANDED_ERROR',
+      ...(hook.plugin && pluginEnvVars(hook.plugin)),
+    };
+    const baseEnv = prepareToolChildProcessEnv({
+      ...process.env,
+      ...pathVars,
       // Force UTF-8 mode for Python hook scripts on Windows so user-defined
       // hooks don't crash with UnicodeEncodeError under cp1252/GBK consoles.
       ...(process.platform === 'win32' ? WINDOWS_PYTHON_UTF8_ENV : {}),
-      ...inputEnvVars, // Include input environment variables
     });
+    // Each common field is this hook's input value or absent, never a value
+    // inherited from a parent droid or set by an agent/org env override. spawn
+    // rejects a NUL in env and echoes the raw value into its error.
+    const env = withEnvironmentVariables(
+      baseEnv,
+      HOOK_INPUT_ENV_FIELDS.map((key) => {
+        const value = input[key];
+        const ok = typeof value === 'string' && !value.includes('\0');
+        return [key, ok ? value : undefined] as const;
+      })
+    );
 
-    let preparedCommand: PreparedHookCommand;
+    const preparedCommand = await HookService.prepareHookCommand(
+      hook,
+      env,
+      pathVars
+    );
+
+    let launch: SandboxLaunch;
     try {
-      preparedCommand = await HookService.prepareHookCommand(command, env);
+      // Returns the invocation unchanged unless this process runs the
+      // per-command sandbox.
+      launch = await getSandboxService().prepareLaunch({
+        ...HookService.getHookLaunchInvocation(preparedCommand),
+        cwd,
+        env: preparedCommand.env,
+        // A SessionStart command's env output already runs in its session's
+        // later commands, so its launch may write its side's stage root;
+        // saved parts and the other side's stage root stay denied to every
+        // command sandboxed one by one.
+        sessionEnvStage: options.sessionEnvStage,
+      });
     } catch (error) {
-      const errorMessage =
-        error instanceof Error ? error.message : String(error);
-      logException(error, '[Agent] Failed to prepare sandboxed hook command');
+      if (options.abortSignal?.aborted) {
+        return HookService.getCancelledResult();
+      }
+      logException(error, '[Agent] Failed to wrap sandboxed hook launch');
       return {
         exitCode: 1,
         stdout: '',
-        stderr: errorMessage,
+        stderr: error instanceof Error ? error.message : String(error),
       };
     }
 
-    // Scoped session env and sandbox preparation must not revive a value that
-    // cannot be represented in env. The full input remains on JSON stdin.
-    for (const [key, value] of Object.entries(inputEnvVars)) {
-      if (value !== undefined) continue;
-      if (process.platform !== 'win32') {
-        delete preparedCommand.env[key];
-        continue;
-      }
-      const lowercaseKey = key.toLowerCase();
-      for (const envKey of Object.keys(preparedCommand.env)) {
-        if (envKey.toLowerCase() === lowercaseKey) {
-          delete preparedCommand.env[envKey];
-        }
-      }
-    }
-
-    // Re-check: a cancel can land during the prepareHookCommand await.
+    // Re-check: a cancel can land during the awaits above. Checked before
+    // creating plugin state too, so a cancelled hook leaves none behind.
     if (options.abortSignal?.aborted) {
+      launch.release?.();
       return HookService.getCancelledResult();
+    }
+    if (hook.plugin) {
+      await ensurePluginDataDir(hook.plugin.data);
+      if (options.abortSignal?.aborted) {
+        launch.release?.();
+        return HookService.getCancelledResult();
+      }
     }
 
     return new Promise((resolve) => {
-      const shellInvocation = getHookShellInvocation(preparedCommand.command);
-      const child =
-        'args' in shellInvocation
-          ? spawn(shellInvocation.command, shellInvocation.args, {
-              env: preparedCommand.env,
-              cwd,
-              detached: process.platform !== 'win32',
-              windowsVerbatimArguments:
-                shellInvocation.windowsVerbatimArguments,
-            })
-          : spawn(withWorkloadCgroup(shellInvocation.command), {
-              env: preparedCommand.env,
-              cwd,
-              detached: process.platform !== 'win32',
-              shell: shellInvocation.shell,
-            });
+      const child = HookService.spawnHook(launch, {
+        cwd: launch.cwd,
+        detached: process.platform !== 'win32',
+      });
+      if (launch.release) {
+        child.once('exit', launch.release);
+        child.once('error', launch.release);
+      }
 
       let stdout = '';
       let stderr = '';
       let settled = false;
-      let aborted = false;
-      let timedOut = false;
+      // Whichever of the hook's exit, its timeout and the run's abort comes
+      // first names the result; a later one never changes it.
+      type HookEnd =
+        | { by: 'exit'; code: number | null; signal: NodeJS.Signals | null }
+        | { by: 'timeout' | 'abort' };
+      let ended: HookEnd | undefined;
+      // A started kill owns settlement until the entire registered tree
+      // joins. The shell can close while a descendant is still awaiting
+      // escalation, and settling then would retire the tracking it reads.
+      let killing = false;
       let timeoutTimer: NodeJS.Timeout | undefined;
-      let terminationPromise: Promise<void> | undefined;
       let exitFlushTimer: NodeJS.Timeout | undefined;
       const childPid = child.pid;
 
@@ -542,6 +619,9 @@ export class HookService {
             command: '[hook command]',
             cwd: getAgentWorkingDirectory(),
             startTime: Date.now(),
+            startToken: readChildStartToken(child),
+            exitShown: () => isExitShown(child),
+            keepsIntervalSample: true,
             source: ProcessSource.Hook,
             detachedProcessGroup: process.platform !== 'win32',
           })
@@ -579,80 +659,37 @@ export class HookService {
         code: number | null,
         signal: NodeJS.Signals | null
       ): HookExecutionResult => {
-        // If terminated by signal (timeout, SIGTERM, etc), treat as failure
-        const mappedExitCode = typeof code === 'number' ? code : signal ? 1 : 0;
-        // A timed-out hook died because we killed it; whether the shell then
-        // reports a signal (code=null) or exits 143 (128+SIGTERM) is a
-        // platform/shell timing quirk with no signal value. Normalize to 1 so
-        // timeout results are deterministic.
-        const exitCode = timedOut ? 1 : mappedExitCode;
-        const result: HookExecutionResult = {
-          exitCode,
-          stdout,
-          stderr,
-        };
-
-        if (stdout.trim().startsWith('{')) {
-          try {
-            const jsonOutput = JSON.parse(stdout);
-
-            // Common JSON fields (Claude Code spec)
-            result.continue = jsonOutput.continue;
-            result.stopReason = jsonOutput.stopReason;
-            // suppressOutput is forwarded onto the wire via a `z.boolean()`
-            // protocol schema and is consumed by the TUI hide check, where a
-            // truthy non-boolean (e.g. the string "false") would both bypass
-            // the check and break daemon-side schema parsing. Only honor it
-            // when the hook returned an actual boolean.
-            if (typeof jsonOutput.suppressOutput === 'boolean') {
-              result.suppressOutput = jsonOutput.suppressOutput;
-            }
-            result.systemMessage = jsonOutput.systemMessage;
-
-            // Decision Control (Claude Code spec)
-            result.decision = jsonOutput.decision;
-            result.reason = jsonOutput.reason;
-
-            // Claude Code standard: Hook-specific output under hookSpecificOutput
-            if (jsonOutput.hookSpecificOutput) {
-              result.hookSpecificOutput = {
-                permissionDecision:
-                  jsonOutput.hookSpecificOutput.permissionDecision,
-                permissionDecisionReason:
-                  jsonOutput.hookSpecificOutput.permissionDecisionReason,
-                additionalContext:
-                  jsonOutput.hookSpecificOutput.additionalContext,
-                updatedInput: jsonOutput.hookSpecificOutput.updatedInput,
-              };
-            }
-          } catch (error) {
-            // Truncated/non-JSON hook stdout is an expected, recoverable
-            // user-side condition (partial chunk, process killed mid-write).
-            // Log-and-continue at warn level instead of error+Sentry.
-            logWarn('[Agent] Failed to parse JSON output from hook', {
-              cause: error,
-              length: stdout.length,
-            });
-          }
-        }
-
+        // A hook killed by a signal failed.
+        const exitCode = typeof code === 'number' ? code : signal ? 1 : 0;
         logInfo('[Agent] Hook command completed', {
           exitCode,
-          ...(timedOut && { timeout }),
-          stderr: stderr.substring(0, 500),
+          length: stderr.length,
         });
 
-        return result;
+        return { exitCode, stdout, stderr };
       };
 
-      const terminate = () => {
-        if (terminationPromise) return;
-        clearTimeout(timeoutTimer);
-        // Timeout and abort share the durable registration's tree kill/join.
-        // Shell exit must not retire tracking or cancel descendant escalation.
-        terminationPromise = Promise.resolve(
-          processRegistration?.kill('SIGTERM')
-        )
+      const resultOf = (end: HookEnd): HookExecutionResult => {
+        switch (end.by) {
+          case 'exit':
+            return buildResult(end.code, end.signal);
+          case 'timeout':
+            return HookService.getTimedOutResult(timeout);
+          case 'abort':
+            return HookService.getCancelledResult();
+          default:
+            return assertNever(end);
+        }
+      };
+
+      // A timeout or abort after the shell exited still kills the tree:
+      // descendants that outlived the shell are the hook's.
+      const terminate = (cause: 'timeout' | 'abort') => {
+        if (killing) return;
+        killing = true;
+        ended ??= { by: cause };
+        const end = ended;
+        void Promise.resolve(processRegistration?.kill('SIGTERM'))
           .catch((error) => {
             logWarn('[Agent] Failed to join hook process tree', {
               cause: error,
@@ -661,66 +698,45 @@ export class HookService {
           .then(() => {
             child.stdout.destroy();
             child.stderr.destroy();
-            finish(
-              aborted ? HookService.getCancelledResult() : buildResult(1, null)
-            );
+            finish(resultOf(end));
           });
       };
 
-      timeoutTimer = setTimeout(() => {
-        timedOut = true;
-        terminate();
-      }, timeout * 1000);
+      timeoutTimer = setTimeout(() => terminate('timeout'), timeout * 1000);
 
-      abortHandler = () => {
-        if (settled) return;
-        aborted = true;
-        terminate();
-      };
+      abortHandler = () => terminate('abort');
       options.abortSignal?.addEventListener('abort', abortHandler, {
         once: true,
       });
 
-      const finishFromProcessEnd = (
-        code: number | null,
-        signal: NodeJS.Signals | null
-      ) => {
-        // Termination owns settlement until the entire registered tree joins.
-        // The shell can close while a descendant is still awaiting escalation.
-        if (settled || aborted || timedOut) {
-          return;
+      const finishFromExit = () => {
+        if (ended?.by === 'exit' && !killing) {
+          finish(buildResult(ended.code, ended.signal));
         }
-        finish(buildResult(code, signal));
       };
 
-      child.on('close', (code, signal) => {
-        finishFromProcessEnd(code, signal);
-      });
+      child.on('close', finishFromExit);
 
       child.on('exit', (code, signal) => {
-        if (settled) {
+        if (settled || ended) {
           return;
         }
+        ended = { by: 'exit', code, signal };
         // 'close' only fires once every stdio pipe ends, and descendants that
         // inherited the pipes can hold them open indefinitely (e.g. a hook
-        // that backgrounds a daemon, or a timed-out shell whose grandchildren
-        // survived the kill). Settle from the exit status after a short flush
-        // grace instead of waiting on 'close' forever.
+        // that backgrounds a daemon). Settle from the exit status after a
+        // short flush grace instead of waiting on 'close' forever.
         exitFlushTimer = setTimeout(() => {
           child.stdout.destroy();
           child.stderr.destroy();
-          finishFromProcessEnd(code, signal);
+          finishFromExit();
         }, HOOK_EXIT_STDIO_FLUSH_GRACE_MS);
       });
 
       child.on('error', (error) => {
-        logException(error, '[Agent] Failed to execute hook command');
-        if (aborted || timedOut) return;
-        finish({
-          exitCode: 1,
-          stdout: '',
-          stderr: error.message,
-        });
+        const result = HookService.getFailedResult(error);
+        if (ended) return;
+        finish(result);
       });
 
       // Handle stdin errors for commands that don't read stdin
@@ -747,11 +763,97 @@ export class HookService {
     });
   }
 
+  /**
+   * The launch for a prepared hook. SRT runs a command line in its own shell,
+   * so under the per-command sandbox on POSIX exec form becomes an `exec` of
+   * the file, which keeps its executable lookup: a shell would run a builtin
+   * or function of the same name instead.
+   */
+  private static getHookLaunchInvocation(
+    prepared: Readonly<PreparedHookCommand>
+  ): HookShellInvocation {
+    if ('script' in prepared) return getHookShellInvocation(prepared.script);
+    const sandboxService = getSandboxService();
+    if (
+      process.platform !== 'win32' &&
+      sandboxService.isEnabled() &&
+      sandboxService.getMode() === SandboxMode.PerCommand
+    ) {
+      return {
+        file: '/bin/sh',
+        args: [
+          '-c',
+          `exec ${formatShellCommand([prepared.file, ...prepared.args])}`,
+        ],
+        isShellScript: true,
+      };
+    }
+    return { file: prepared.file, args: [...prepared.args] };
+  }
+
+  private static spawnHook(
+    launch: Readonly<SandboxLaunch>,
+    options: { cwd: string; detached: boolean }
+  ) {
+    const spawnOptions = { ...options, env: launch.env };
+    // Linux Factoryd places workloads in the tools cgroup through this wrapper.
+    const { command, args } = wrapWorkloadCommand(
+      launch.file,
+      launch.args,
+      spawnOptions
+    );
+    // Bun's own PATH search skips the empty entries execvp reads as the
+    // working directory, so POSIX spawns the file the shared preflight
+    // finds, still named as the hook gave it.
+    const file =
+      process.platform === 'win32'
+        ? undefined
+        : resolveExecutable(command, spawnOptions);
+    return spawn(file ?? command, args, {
+      ...spawnOptions,
+      argv0: command,
+      windowsVerbatimArguments: launch.windowsVerbatimArguments,
+    });
+  }
+
+  /**
+   * A timed-out hook fails, and whatever it printed before the kill is
+   * discarded: a decision it printed and then outlived must not count.
+   */
+  private static getTimedOutResult(timeout: number): HookExecutionResult {
+    logInfo('[Agent] Hook command timed out', { timeout });
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: `Hook timed out after ${timeout}s`,
+      timedOutAfterSeconds: timeout,
+    };
+  }
+
+  /**
+   * A hook that could not run fails with the error's message, which can name
+   * the configured executable (spawn's does); telemetry gets only the error
+   * class and code.
+   */
+  private static getFailedResult(error: unknown): HookExecutionResult {
+    logException(
+      toClassifiedError(error, 'Hook command failed'),
+      '[Agent] Failed to execute hook command',
+      { code: getErrorCode(error) }
+    );
+    return {
+      exitCode: 1,
+      stdout: '',
+      stderr: error instanceof Error ? error.message : String(error),
+    };
+  }
+
   private static getCancelledResult(): HookExecutionResult {
     return {
       exitCode: 1,
       stdout: '',
-      stderr: 'Hook execution cancelled by user',
+      stderr: 'Hook execution cancelled',
+      cancelled: true,
     };
   }
 }

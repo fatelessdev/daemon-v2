@@ -1,20 +1,12 @@
 /**
- * Shared helpers for building the ACP model list used by both
- * session lifecycle responses (`models` field) and the
+ * The ACP projection of the session's model catalog, used by both session
+ * lifecycle responses (`models` field) and the
  * `configOptions[id === "model"]` advertisement.
  */
 import { logWarn } from '@factory/logging';
-import {
-  getModelConfig,
-  getTokenMultiplier,
-  isAvailableInCLI,
-} from '@factory/utils/llm';
+import { clampReasoningEffortForConfig } from '@factory/utils/models/policy';
 
-import type {
-  AcpSessionModelState,
-  ConfigOptionsModelEntry,
-} from '@/acp/session/types';
-import { getDefaultModelId } from '@/models/availability';
+import type { ConfigOptionsModelEntry } from '@/acp/session/types';
 
 import type { ModelInfo } from '@factory/droid-sdk-core/protocol/models';
 
@@ -35,20 +27,33 @@ export async function buildModelState(
     return available
       .filter((model) => !model.disabled)
       .map((model) => {
-        const tuiConfig =
-          !model.isCustom && isAvailableInCLI(model.id)
-            ? getModelConfig(model.id)
-            : null;
-        const multiplier = tuiConfig?.modelId
-          ? getTokenMultiplier(tuiConfig.modelId)
-          : undefined;
-        const description =
-          multiplier !== undefined ? `${multiplier}x Factory token rate` : null;
-
+        // ACP has no way to show a level as unavailable, so a level the
+        // organization disabled is left out.
+        const supportedReasoningEfforts =
+          model.supportedReasoningEfforts.filter(
+            (effort) => !model.disabledReasoningEfforts?.includes(effort)
+          );
         return {
           modelId: model.id,
           name: model.displayName,
-          description,
+          description:
+            model.tokenMultiplier === undefined
+              ? null
+              : `${model.tokenMultiplier}x Factory token rate`,
+          ...(model.isCustom && { supportedReasoningEfforts }),
+          _meta: {
+            factory: {
+              supportedReasoningEfforts,
+              // Rows keep the model's own default, which a rule can disable.
+              defaultReasoningEffort: clampReasoningEffortForConfig(
+                model,
+                undefined
+              ),
+              ...(model.disabledReasoningEfforts?.length && {
+                disabledReasoningEfforts: model.disabledReasoningEfforts,
+              }),
+            },
+          },
         };
       });
   } catch (error) {
@@ -57,22 +62,4 @@ export async function buildModelState(
     });
     return [];
   }
-}
-
-/**
- * Combine pre-fetched available models with the session's current model ID,
- * falling back to the first available model if the current one is not in the
- * list.
- */
-export function applyCurrentModel(
-  availableModels: ConfigOptionsModelEntry[],
-  currentModelId: string
-): AcpSessionModelState {
-  const fallbackModel =
-    currentModelId && availableModels.some((m) => m.modelId === currentModelId)
-      ? currentModelId
-      : (availableModels[0]?.modelId ??
-        (currentModelId || getDefaultModelId()));
-
-  return { availableModels, currentModelId: fallbackModel };
 }

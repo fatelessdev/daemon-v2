@@ -8,19 +8,23 @@ import { COLORS } from '@/components/chat/themedColors';
 import { getWindowedListSlice } from '@/components/common/getWindowedListSlice';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { plainChar } from '@/keyboard/keyEventMatcher';
-import { getAllowedModelIds } from '@/models/availability';
+import { getRunnableModelIds } from '@/models/availability';
 import { getTuiModelConfig } from '@/models/config';
 import { useAllModelIds } from '@/models/modelRegistry';
 //
+import { useMeasuredPaneContent } from '@/panes/PaneContentReportContext';
 import { getDroidLoaderSingleton } from '@/services/droids/CustomDroidRegistry';
 import { DroidStorageService } from '@/services/droids/DroidStorageService';
-import { DroidValidator } from '@/services/droids/DroidValidator';
+import {
+  DroidValidator,
+  droidToolName,
+} from '@/services/droids/DroidValidator';
 import { DroidConfig } from '@/services/droids/types';
 import { McpServiceEventType } from '@/services/mcp/enums';
 import { getMcpService } from '@/services/mcp/McpService';
 import { getTUIToolRegistry } from '@/tools/registry';
 
-import type { DroidModel } from '@factory/common/settings';
+import type { DroidModel, DroidToolConfig } from '@factory/common/settings';
 import type { TFunction } from 'i18next';
 
 const USER_VISIBLE_TOOL_IDS = new Set(
@@ -146,7 +150,7 @@ export function EditDroidFlow({
 
     // Add built-in tools
     for (const tool of allTools) {
-      const id = tool.llmId || tool.id;
+      const id = droidToolName(tool);
       if (USER_VISIBLE_TOOL_IDS.has(id) && !tool.isMcpTool) {
         result.push({
           id,
@@ -157,10 +161,10 @@ export function EditDroidFlow({
       }
     }
 
-    // Add MCP tools
+    // Add MCP server tools
     for (const tool of allTools) {
-      if (tool.isMcpTool) {
-        const id = tool.llmId || tool.id;
+      if (tool.mcpIdentity) {
+        const id = droidToolName(tool);
         const displayName = tool.displayName || id;
         // Truncate long descriptions to avoid UI issues
         const maxDescLength = 50;
@@ -203,9 +207,10 @@ export function EditDroidFlow({
 
     // Validate metadata as well to surface invalid model errors prominently.
     // Use the org-policy-aware model list so blocked models are flagged.
-    const metaValidation = DroidValidator.validateMetadata(d.metadata, [
-      ...getAllowedModelIds(),
-    ]);
+    const metaValidation = DroidValidator.validateMetadata(
+      d.metadata,
+      getRunnableModelIds()
+    );
 
     const combinedErrors = [...metaValidation.errors, ...result.errors];
     setError(combinedErrors.length > 0 ? combinedErrors.join(', ') : null);
@@ -260,7 +265,7 @@ export function EditDroidFlow({
     if (!selectedDroid) return;
     try {
       const model = selectedDroid.metadata.model ?? 'inherit';
-      let toolsToPersist: string[] | undefined;
+      let toolsToPersist: DroidToolConfig | undefined;
 
       if (useAllTools) {
         toolsToPersist = undefined;
@@ -280,7 +285,7 @@ export function EditDroidFlow({
           return;
         }
 
-        toolsToPersist = normalization.resolved;
+        toolsToPersist = normalization.persisted;
       }
 
       const storage = new DroidStorageService();
@@ -426,9 +431,13 @@ export function EditDroidFlow({
     },
   });
 
+  const contentRef = useMeasuredPaneContent();
+
   if (loading) {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -442,6 +451,8 @@ export function EditDroidFlow({
   if (!selectedDroid && droids.length === 0) {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -461,6 +472,8 @@ export function EditDroidFlow({
     // Show droid selector
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -502,6 +515,8 @@ export function EditDroidFlow({
   if (mode === 'opening') {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -523,6 +538,8 @@ export function EditDroidFlow({
   if (mode === 'menu') {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -581,6 +598,8 @@ export function EditDroidFlow({
 
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -664,6 +683,14 @@ export function EditDroidFlow({
             </>
           )}
 
+          {error && (
+            <Box marginTop={1}>
+              <Text color={COLORS.error}>
+                {t('editDroid.errorPrefix', { error })}
+              </Text>
+            </Box>
+          )}
+
           <Box marginTop={1}>
             <Text color={COLORS.text.muted}>
               {!useAllTools
@@ -679,6 +706,8 @@ export function EditDroidFlow({
   if (mode === 'editModel') {
     return (
       <Box
+        ref={contentRef}
+        flexShrink={0}
         borderStyle="round"
         borderColor={COLORS.border}
         paddingX={2}
@@ -728,12 +757,11 @@ export function EditDroidFlow({
                     </Box>
                   ))}
                 </Box>
-                {selectedDescription ? (
-                  <Text color={COLORS.text.muted}>
-                    {'    '}
-                    {selectedDescription}
-                  </Text>
-                ) : null}
+                {/* Always one row, so moving onto or off a described model
+                    keeps the pane height steady. */}
+                <Text color={COLORS.text.muted}>
+                  {selectedDescription ? `    ${selectedDescription}` : ' '}
+                </Text>
               </>
             );
           })()}

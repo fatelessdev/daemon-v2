@@ -3,7 +3,12 @@ import path from 'node:path';
 import { z } from 'zod';
 
 import { ComputerScmCredentialMode } from '@factory/common/api/v0/computers';
-import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  canMachineScheduleCrons,
+  MachineType,
+  parseMachineType,
+  resolveMachineType,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   EnvironmentVariable,
   createEnvLoader,
@@ -16,6 +21,7 @@ import {
   resolveShell,
 } from '@factory/environment';
 import {
+  setCmekResolver,
   setEnterpriseResolver,
   setLoggerConfig,
   setRegionResolver,
@@ -24,10 +30,13 @@ import { MetaError } from '@factory/logging/errors';
 import {
   AuthDeploymentSelectionStore,
   buildWorkosConfig,
+  canonicalizePremOrigin,
+  ExpectedPremDeploymentError,
   getCachedIsEnterprise,
   getCachedRegion,
   setWorkosConfig,
 } from '@factory/runtime/auth';
+import { parseExtraCaCertsValue } from '@factory/runtime/cli';
 import {
   setFeatureFlagConfig,
   buildFeatureFlagConfig,
@@ -44,22 +53,13 @@ import {
 import { MCP_BLOCKING_LOAD_TIMEOUT_MS } from '@/mcp/constants';
 import {
   getAgentEnvironmentVariable,
-  setAgentEnvironmentVariable,
+  setAgentEnvironmentVariables,
 } from '@/runtime/agent/AgentRuntimeScope';
+import { peekAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
-import { parseExtraCaCertsValue } from '@/utils/certificates/parseCertificates';
 import { readLiteralPath, readTrimmedHomePath } from '@/utils/commanderParsers';
 
-import type { RuntimeAuthConfig } from '@factory/runtime/auth';
-
-const VALID_MACHINE_TYPES = new Set<string>(Object.values(MachineType));
-
-function parseMachineType(value: string | undefined): MachineType | undefined {
-  if (value && VALID_MACHINE_TYPES.has(value)) {
-    return value as MachineType;
-  }
-  return undefined;
-}
+import type { AuthDeployment, RuntimeAuthConfig } from '@factory/runtime/auth';
 
 const VALID_SCM_CREDENTIAL_MODES = new Set<string>(
   Object.values(ComputerScmCredentialMode)
@@ -99,14 +99,16 @@ const cliSourceSchema = z
     remoteMachineId: z.string().optional(),
     disableDynamicConfig: z.boolean(),
     disableIncrementalRendering: z.boolean(),
+    disableInlineImages: z.boolean(),
+    disableMouse: z.boolean(),
     tuiDebug: z.boolean(),
     e2eMockLlm: z.boolean(),
-    e2ePromptCachePromotionDelayMs: z.number().int().positive().optional(),
-    enableReadinessReport: z.boolean(),
+    e2ePromptCacheRefreshDelayMs: z.number().int().positive().optional(),
     preserveBackgroundProcesses: z.boolean(),
     machineType: z.nativeEnum(MachineType).optional(),
     scmCredentialMode: z.nativeEnum(ComputerScmCredentialMode).optional(),
     scmCredentialPremOrigin: z.string().optional(),
+    expectedPremOrigin: z.string().optional(),
     runtimeAuth: z.object({
       workosBaseUrl: z.string().optional(),
       apiKey: z.string().optional(),
@@ -114,6 +116,7 @@ const cliSourceSchema = z
       disableKeyring: z.boolean(),
       airgapEnabled: z.boolean(),
       attentionPublishingDisabled: z.boolean(),
+      attentionTestHarness: z.boolean(),
     }),
     logRotationMaxBytesPerFragment: z.number().int().nonnegative().optional(),
     logRotationMaxDays: z.number().int().nonnegative().optional(),
@@ -142,14 +145,16 @@ const cliSourceSchema = z
       remoteMachineId: source.remoteMachineId,
       disableDynamicConfig: source.disableDynamicConfig,
       disableIncrementalRendering: source.disableIncrementalRendering,
+      disableInlineImages: source.disableInlineImages,
+      disableMouse: source.disableMouse,
       tuiDebug: source.tuiDebug,
       e2eMockLlm: source.e2eMockLlm,
-      e2ePromptCachePromotionDelayMs: source.e2ePromptCachePromotionDelayMs,
-      enableReadinessReport: source.enableReadinessReport,
+      e2ePromptCacheRefreshDelayMs: source.e2ePromptCacheRefreshDelayMs,
       preserveBackgroundProcesses: source.preserveBackgroundProcesses,
       machineType: source.machineType,
       scmCredentialMode: source.scmCredentialMode,
       scmCredentialPremOrigin: source.scmCredentialPremOrigin,
+      expectedPremOrigin: source.expectedPremOrigin,
       runtimeAuthConfig: createRuntimeAuthConfig({
         apiBaseUrl: source.apiBaseUrl,
         apiBaseUrlEu: source.apiBaseUrlEu,
@@ -180,17 +185,18 @@ function preprocessCliSource(source: NodeJS.ProcessEnv) {
       resolveEnv({
         name: EnvironmentVariable.FACTORY_DISABLE_INCREMENTAL_RENDERING,
       }) === 'true',
-    e2eMockLlm: source.E2E_MOCK_LLM === 'true',
-    e2ePromptCachePromotionDelayMs:
-      source.E2E_MOCK_LLM === 'true'
-        ? parsePositiveIntEnv(
-            source.FACTORY_E2E_PROMPT_CACHE_PROMOTION_DELAY_MS
-          )
-        : undefined,
-    enableReadinessReport:
+    disableInlineImages:
       resolveEnv({
-        name: EnvironmentVariable.ENABLE_READINESS_REPORT,
+        name: EnvironmentVariable.FACTORY_DISABLE_INLINE_IMAGES,
       }) === 'true',
+    disableMouse: isEnvFlagEnabled(
+      resolveEnv({ name: EnvironmentVariable.FACTORY_DISABLE_MOUSE })
+    ),
+    e2eMockLlm: source.E2E_MOCK_LLM === 'true',
+    e2ePromptCacheRefreshDelayMs:
+      source.E2E_MOCK_LLM === 'true'
+        ? parsePositiveIntEnv(source.FACTORY_E2E_PROMPT_CACHE_REFRESH_DELAY_MS)
+        : undefined,
     preserveBackgroundProcesses:
       resolveEnv({
         name: EnvironmentVariable.FACTORY_PRESERVE_BACKGROUND_PROCESSES,
@@ -204,6 +210,10 @@ function preprocessCliSource(source: NodeJS.ProcessEnv) {
     scmCredentialPremOrigin:
       resolveEnv({
         name: EnvironmentVariable.FACTORY_SCM_CREDENTIAL_PREM_ORIGIN,
+      }) || undefined,
+    expectedPremOrigin:
+      resolveEnv({
+        name: EnvironmentVariable.FACTORY_EXPECTED_PREM_ORIGIN,
       }) || undefined,
     logRotationMaxBytesPerFragment: parsePositiveIntEnv(
       source[EnvironmentVariable.FACTORY_LOG_MAX_BYTES]
@@ -237,18 +247,64 @@ export function getDaemonMachineType(
     'machineType' | 'remoteMachineId'
   > = getEnv().extras
 ): MachineType {
-  const { machineType, remoteMachineId } = extras;
+  return resolveMachineType(extras);
+}
+
+/**
+ * Whether this daemon installs its own Git credentials once it is running,
+ * instead of receiving them from the backend before it starts.
+ */
+export function daemonInstallsScmCredentials(
+  extras: Pick<
+    CliEnvironment['extras'],
+    'machineType' | 'remoteMachineId' | 'scmCredentialMode'
+  > = getEnv().extras
+): boolean {
   return (
-    machineType ?? (remoteMachineId ? MachineType.Ephemeral : MachineType.Local)
+    getDaemonMachineType(extras) === MachineType.Computer &&
+    extras.scmCredentialMode === ComputerScmCredentialMode.DaemonManaged
   );
+}
+
+/**
+ * Whether sessions here may schedule loops (`/loop` and the loop commands).
+ * Loop crons fire from this machine's daemon; a Computer's wake alarm resumes
+ * it for each run, but a workspace sandbox (`MachineType.Ephemeral`) has no
+ * Computer record, so nothing wakes it once it pauses.
+ */
+export function canScheduleLoops(
+  extras: Parameters<typeof getDaemonMachineType>[0] = getEnv().extras
+): boolean {
+  return canMachineScheduleCrons(getDaemonMachineType(extras));
+}
+
+/**
+ * A missing selection reads as Factory, so a computer provisioned for a
+ * customer Prem would otherwise send its API key to Factory if the file is
+ * lost or replaced.
+ */
+function assertExpectedPremDeployment(
+  deployment: AuthDeployment,
+  expectedPremOrigin: string | undefined
+): void {
+  if (expectedPremOrigin === undefined) return;
+  if (
+    deployment.kind === 'customer-prem' &&
+    deployment.origin === canonicalizePremOrigin(expectedPremOrigin)
+  ) {
+    return;
+  }
+  throw new ExpectedPremDeploymentError(expectedPremOrigin, deployment);
 }
 
 /** Resolve deployment once per process; preference changes take effect after restart. */
 export function getRuntimeAuthConfig(): Readonly<RuntimeAuthConfig> {
   if (runtimeAuthConfig) return runtimeAuthConfig;
 
-  const defaults = getEnv().extras.runtimeAuthConfig;
+  const { extras } = getEnv();
+  const defaults = extras.runtimeAuthConfig;
   const { deployment } = new AuthDeploymentSelectionStore().load();
+  assertExpectedPremDeployment(deployment, extras.expectedPremOrigin);
   runtimeAuthConfig = Object.freeze(
     deployment.kind === 'customer-prem'
       ? {
@@ -258,6 +314,7 @@ export function getRuntimeAuthConfig(): Readonly<RuntimeAuthConfig> {
           disableKeyring: defaults.disableKeyring,
           airgapEnabled: defaults.airgapEnabled,
           attentionPublishingDisabled: defaults.attentionPublishingDisabled,
+          attentionTestHarness: defaults.attentionTestHarness,
         }
       : defaults
   );
@@ -307,6 +364,10 @@ export function getDaemonCgroupIsolationOverride(): string | undefined {
   return process.env.FACTORY_DAEMON_CGROUP_ISOLATION;
 }
 
+export function getDaemonCgroupReserveOverride(): string | undefined {
+  return process.env.FACTORY_DAEMON_CGROUP_RESERVE_BYTES;
+}
+
 /**
  * Whether fatal-error paths should print stack traces (DEBUG=1). Consumed by
  * entrypoint catch blocks that must still work when the environment parse
@@ -318,8 +379,9 @@ export function isDebugStackOutputEnabled(): boolean {
 
 /**
  * Deployment override pinning the auto-update blocking decision: `true`
- * forces a blocking update+restart, `false` skips the boot-path check,
- * `undefined` leaves the decision to the update classifier.
+ * forces a blocking install (whether the process then restarts is the
+ * entrypoint's call), `false` skips the boot-path check, `undefined` leaves
+ * the decision to the update classifier.
  */
 export function resolveForcedBlockingUpdateOverride(): boolean | undefined {
   const value = process.env[EnvironmentVariable.DROID_FORCE_BLOCKING_UPDATE];
@@ -348,7 +410,7 @@ export function getLogFileOverride(): string | undefined {
 }
 
 /**
- * How long a blockOnMcpLoad session may hold a turn, or exec startup, for the
+ * How long a blockOnStartupLoad session may hold a turn, or exec startup, for the
  * tool catalog (FACTORY_MCP_BLOCKING_LOAD_TIMEOUT_MS, else the default bound).
  */
 export function getMcpBlockingLoadTimeoutMs(): number {
@@ -428,7 +490,8 @@ function readLaunchPaths(name: string, value: string): string[] {
  * Path-valued contract variables a parent types against the directory it
  * launches this process from: the Factory home, the runtime settings
  * overlay, the telemetry log file, the profiler output directory, the
- * feature-flags snapshot, and the extra CA certificate files.
+ * feature-flags snapshot, the local org policy file, and the extra CA
+ * certificate files.
  */
 const LAUNCH_RELATIVE_PATH_VARIABLES = [
   EnvironmentVariable.FACTORY_HOME_OVERRIDE,
@@ -436,9 +499,29 @@ const LAUNCH_RELATIVE_PATH_VARIABLES = [
   EnvironmentVariable.FACTORY_LOG_FILE,
   EnvironmentVariable.FACTORY_PROFILE_DIR,
   EnvironmentVariable.FACTORY_FEATURE_FLAGS_SNAPSHOT_PATH,
+  EnvironmentVariable.FACTORY_ORG_MANAGED_SETTINGS_LOCAL_PATH,
   EnvironmentVariable.FACTORY_EXTRA_CA_CERTS,
   EnvironmentVariable.NODE_EXTRA_CA_CERTS,
 ] as const;
+
+/**
+ * `entry` of the contract variable `name`, as the launch directory reads
+ * it. The settings load opens the local org policy file by its path as
+ * typed, so a path with no root gets the directory in front and nothing
+ * else changes: a `..` after a symlink still leaves the directory the link
+ * points into. A path whose parsed root is not empty stays as typed, which
+ * on Windows leaves `C:policy.json` relative to that drive's current
+ * directory and `\policy.json` relative to the current drive. Every other
+ * variable's path is resolved, which also normalizes it.
+ */
+function anchorLaunchPath(name: string, entry: string): string {
+  if (name !== EnvironmentVariable.FACTORY_ORG_MANAGED_SETTINGS_LOCAL_PATH) {
+    return path.resolve(entry);
+  }
+  if (path.parse(entry).root !== '') return entry;
+  const launchDir = getOwnedProcessHost().cwd();
+  return `${launchDir}${launchDir.endsWith(path.sep) ? '' : path.sep}${entry}`;
+}
 
 /**
  * Makes every launch-relative path variable absolute at the launch
@@ -457,7 +540,7 @@ export function anchorLaunchRelativeEnvPaths(): void {
     // separator would read back as two files, so such an entry stays as
     // typed.
     const anchored = paths.map((entry) => {
-      const resolved = path.resolve(entry);
+      const resolved = anchorLaunchPath(name, entry);
       return readLaunchPaths(name, resolved).length === 1 ? resolved : entry;
     });
     getOwnedProcessHost().setEnv(name, anchored.join(path.delimiter));
@@ -507,10 +590,15 @@ export function getInheritedAppendSystemPrompt(): string | undefined {
  * workers) inherit the same appended prompt.
  */
 export function setAppendSystemPromptForChildren(text: string): void {
-  setAgentEnvironmentVariable(
-    EnvironmentVariable.FACTORY_APPEND_SYSTEM_PROMPT,
-    text
-  );
+  const reason = setAgentEnvironmentVariables(
+    new Map([[EnvironmentVariable.FACTORY_APPEND_SYSTEM_PROMPT, text]])
+  ).get(EnvironmentVariable.FACTORY_APPEND_SYSTEM_PROMPT);
+  if (reason) {
+    throw new MetaError(
+      'Cannot pass the appended system prompt to child processes',
+      { reason, length: text.length }
+    );
+  }
 }
 
 /**
@@ -640,6 +728,10 @@ export function initializeEnvironment(): void {
   if (!isTestRuntime(process.env) && initialized) {
     return;
   }
+  // A pinned computer stops here, before any request or credential read.
+  if (getEnv().extras.expectedPremOrigin !== undefined) {
+    getRuntimeAuthConfig();
+  }
 
   initialized = true;
   setFactorydCgroupRuntimeConfig({
@@ -663,10 +755,12 @@ export function initializeEnvironment(): void {
     githubSha: process.env.GITHUB_SHA,
   });
   // CLI/daemon serves one org for its lifetime, so pin once instead of
-  // wrapping every async boundary; gates EU-only and enterprise-only content
-  // redaction.
+  // wrapping every async boundary; gates EU-only, enterprise-only, and
+  // CMEK-only content redaction. CMEK stays unknown (no redaction) until a
+  // settings manager has loaded it; the resolver peeks, running inside logs.
   setRegionResolver(() => getCachedRegion());
   setEnterpriseResolver(() => getCachedIsEnterprise());
+  setCmekResolver(() => peekAgentSettingsManager()?.isOrgCmekEnabled());
   setWorkosConfig(buildWorkosConfig({ factoryEnv: env.env }));
   setAwsConfig(
     buildAwsConfig({

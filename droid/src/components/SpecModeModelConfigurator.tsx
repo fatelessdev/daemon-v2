@@ -271,6 +271,9 @@ export const SpecModeModelConfigurator = forwardRef<
       <ReasoningEffortSelector
         currentEffort={currentSpecReasoningEffort}
         supportedEfforts={specEfforts(pendingModel)}
+        disabledEfforts={
+          getTuiModelConfig(pendingModel).disabledReasoningEfforts
+        }
         onSelect={handleReasoningSelect}
         onCancel={() => setState(SpecModeConfiguratorState.SelectingModel)}
       />
@@ -288,7 +291,9 @@ export const SpecModeModelConfigurator = forwardRef<
           <Text>{t('common:specModelConfigurator.clearConfirm')}</Text>
         </Box>
         <Box paddingX={1}>
-          <Text dimColor>{t('common:specModelConfigurator.clearHint')}</Text>
+          <Text color={COLORS.text.muted}>
+            {t('common:specModelConfigurator.clearHint')}
+          </Text>
         </Box>
       </Box>
     );
@@ -315,7 +320,7 @@ export const SpecModeModelConfigurator = forwardRef<
           <Text wrap="wrap">{errorMessage}</Text>
         </Box>
         <Box paddingTop={1}>
-          <Text dimColor>
+          <Text color={COLORS.text.muted}>
             {t('common:specModelConfigurator.errorDismissHint')}
           </Text>
         </Box>
@@ -331,12 +336,14 @@ export const SpecModeModelConfigurator = forwardRef<
       </Box>
 
       <Box paddingX={1} paddingTop={1}>
-        <Text dimColor>{t('common:specModelConfigurator.description')}</Text>
+        <Text color={COLORS.text.muted}>
+          {t('common:specModelConfigurator.description')}
+        </Text>
       </Box>
 
       {currentSpecModel && (
         <Box paddingX={1} paddingTop={1}>
-          <Text dimColor>
+          <Text color={COLORS.text.muted}>
             {t('common:specModelConfigurator.currentModel')}{' '}
             <Text color={COLORS.primary}>{specModelConfig?.displayName}</Text>
           </Text>
@@ -387,7 +394,9 @@ export const SpecModeModelConfigurator = forwardRef<
       </Box>
 
       <Box paddingX={1}>
-        <Text dimColor>{t('common:specModelConfigurator.navigationHint')}</Text>
+        <Text color={COLORS.text.muted}>
+          {t('common:specModelConfigurator.navigationHint')}
+        </Text>
       </Box>
     </Box>
   );

@@ -3,6 +3,7 @@ import {
   FACTORY_ROUTER_CANDIDATE_MODEL_IDS,
   getBaseVariant,
   getFactoryRouterCandidateSlot,
+  getFactoryModelCard,
   getFactoryRouterCandidateSlotHead,
   getFastVariant,
   parseBuiltInModelID,
@@ -12,8 +13,9 @@ import {
 import { sanitizeOrganizationText } from './classifiers/prompt';
 import {
   defineCandidate,
-  getFactoryModelCard,
+  describeCandidate,
   tryDefineCandidate,
+  withOrganizationContext,
 } from './defineCandidate';
 
 import type { BuiltInCandidateModel, CandidateModel } from './types';
@@ -58,15 +60,6 @@ export function resolveRouterCandidates(
   return candidates.length > 0 ? candidates : DEFAULT_CANDIDATES;
 }
 
-function withOrganizationContext<T extends CandidateModel>(
-  candidate: T,
-  organizationContext: string | undefined
-): T {
-  return organizationContext
-    ? { ...candidate, organizationContext }
-    : candidate;
-}
-
 /**
  * Apply the organization's Auto Model candidate overrides (see
  * `resolveAutoModelCandidates`) to a resolved pool. Models turned off drop
@@ -100,15 +93,18 @@ export function applyRouterCandidateOverrides(
       (getFactoryModelCard(modelId) !== undefined
         ? tryDefineCandidate(modelId)
         : undefined);
-    if (candidate) {
-      candidates.push(withOrganizationContext(candidate, card));
-      continue;
-    }
-    if (card === undefined) continue;
-    const authored = tryDefineCandidate(modelId, {
-      shortDescription: sanitizeOrganizationText(card),
+    if (!candidate && card === undefined) continue;
+    const description = describeCandidate({
+      factoryCard: candidate?.shortDescription,
+      organizationText: card,
+      fallbackDescription: () => sanitizeOrganizationText(card ?? ''),
     });
-    if (authored) candidates.push(authored);
+    const next = candidate
+      ? { ...candidate, ...description }
+      : tryDefineCandidate(modelId, {
+          shortDescription: description.shortDescription,
+        });
+    if (next) candidates.push(next);
   }
   return candidates;
 }

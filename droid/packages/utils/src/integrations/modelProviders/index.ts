@@ -19,6 +19,24 @@ export function isModelProviderIntegrationType(
   );
 }
 
+/** The loopback path a provider's sign-in returns to, for loopback-only providers. */
+export function getModelProviderLoopbackCallbackPath(
+  integration: unknown
+): ModelProviderConnection['loopbackCallbackPath'] {
+  if (!isModelProviderIntegrationType(integration)) return undefined;
+  const connection: ModelProviderConnection =
+    MODEL_PROVIDER_CONNECTIONS[integration];
+  return connection.loopbackCallbackPath;
+}
+
+/** True when the provider's requests must name the team they bill to. */
+export function isTeamScopedModelProvider(integration: unknown): boolean {
+  if (!isModelProviderIntegrationType(integration)) return false;
+  const connection: ModelProviderConnection =
+    MODEL_PROVIDER_CONNECTIONS[integration];
+  return connection.teamScoped === true;
+}
+
 /** The connected account a custom model's `credentialSource` leases from. */
 export function getModelProviderConnectionForCredentialSource(
   credentialSource: CustomModelCredentialSource

@@ -68,8 +68,8 @@ export class ResponseError extends Error {
 }
 
 export class ResponseError400BadRequest extends ResponseError {
-  constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.BadRequest, metadata);
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.BadRequest, metadata, publicCode);
     this.name = 'ResponseError400BadRequest';
     Object.setPrototypeOf(this, ResponseError400BadRequest.prototype);
   }
@@ -83,8 +83,8 @@ export class ResponseError401Unauthorized extends ResponseError {
 }
 
 export class ResponseError402PaymentRequired extends ResponseError {
-  constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.PaymentRequired, metadata);
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.PaymentRequired, metadata, publicCode);
     this.name = 'ResponseError402PaymentRequired';
     Object.setPrototypeOf(this, ResponseError402PaymentRequired.prototype);
   }
@@ -115,16 +115,16 @@ export class ResponseError409RetryConflict extends ResponseError {
 }
 
 export class ResponseError409Conflict extends ResponseError {
-  constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.Conflict, metadata);
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.Conflict, metadata, publicCode);
     this.name = 'ResponseError409Conflict';
     Object.setPrototypeOf(this, ResponseError409Conflict.prototype);
   }
 }
 
 export class ResponseError410Gone extends ResponseError {
-  constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.Gone, metadata);
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.Gone, metadata, publicCode);
     this.name = 'ResponseError410Gone';
     Object.setPrototypeOf(this, ResponseError410Gone.prototype);
   }
@@ -138,9 +138,17 @@ export class ResponseError413ContentTooLarge extends ResponseError {
   }
 }
 
-export class ResponseError422InvalidData extends ResponseError {
+export class ResponseError415UnsupportedMediaType extends ResponseError {
   constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.InvalidData, metadata);
+    super(message, HttpStatusCode.UnsupportedMediaType, metadata);
+    this.name = 'ResponseError415UnsupportedMediaType';
+    Object.setPrototypeOf(this, ResponseError415UnsupportedMediaType.prototype);
+  }
+}
+
+export class ResponseError422InvalidData extends ResponseError {
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.InvalidData, metadata, publicCode);
     this.name = 'ResponseError422InvalidData';
     Object.setPrototypeOf(this, ResponseError422InvalidData.prototype);
   }
@@ -155,8 +163,8 @@ export class ResponseError424FailedDependency extends ResponseError {
 }
 
 export class ResponseError429RateLimitExceeded extends ResponseError {
-  constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.RateLimitExceeded, metadata);
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.RateLimitExceeded, metadata, publicCode);
     this.name = 'ResponseError429RateLimitExceeded';
     Object.setPrototypeOf(this, ResponseError429RateLimitExceeded.prototype);
   }
@@ -184,16 +192,16 @@ export class ResponseError501NotImplemented extends ResponseError {
 }
 
 export class ResponseError502BadGateway extends ResponseError {
-  constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.BadGateway, metadata);
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.BadGateway, metadata, publicCode);
     this.name = 'ResponseError502BadGateway';
     Object.setPrototypeOf(this, ResponseError502BadGateway.prototype);
   }
 }
 
 export class ResponseError503ServiceUnavailable extends ResponseError {
-  constructor(message: string, metadata?: LogMetadata) {
-    super(message, HttpStatusCode.ServiceUnavailable, metadata);
+  constructor(message: string, metadata?: LogMetadata, publicCode?: string) {
+    super(message, HttpStatusCode.ServiceUnavailable, metadata, publicCode);
     this.name = 'ResponseError503ServiceUnavailable';
     Object.setPrototypeOf(this, ResponseError503ServiceUnavailable.prototype);
   }

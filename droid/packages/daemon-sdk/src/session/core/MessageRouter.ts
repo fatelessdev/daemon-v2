@@ -8,6 +8,8 @@ import {
   DaemonRelayEvent,
   DaemonSessionEvent,
   DaemonSessionNotificationSchema,
+  DaemonSessionTransferEvent,
+  DaemonSessionTransferProgressNotificationSchema,
   DaemonRequestPermissionSchema,
   DaemonAskUserSchema,
   DaemonPickOptionsSchema,
@@ -19,6 +21,8 @@ import {
   DaemonWorktreeBranchChangedNotificationSchema,
   DaemonWorktreeRemovedNotificationSchema,
   DaemonWorktreeEvent,
+  DaemonSessionPresenceEvent,
+  DaemonSessionPresenceNotificationSchema,
   RelayAuthResponseType,
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
@@ -28,11 +32,15 @@ import {
   JsonRpcMessageType,
   type JsonRpcProtocolVersionMismatchErrorData,
 } from '@factory/droid-sdk-core/protocol/shared';
-import { logInfo, logWarn } from '../../deps';
-import { MetaError } from '../../deps';
-import { OtelTracing, SpanName, SpanAttribute } from '../../deps';
-import { inspectJsonRpcEnvelope } from '../../deps';
 
+import {
+  logInfo,
+  logWarn,
+  OtelTracing,
+  inspectJsonRpcEnvelope,
+} from '../../deps';
+import { SpanName, SpanAttribute } from '../../enums';
+import { MetaError } from '../../errors';
 import { JsonRpcRequestError } from '../errors';
 
 import type { MessageRouterEvents } from './types';
@@ -226,6 +234,10 @@ export class MessageRouter extends EventEmitter<MessageRouterEvents> {
       } else if (baseMsg.method === DaemonCronEvent.STATE_CHANGED) {
         const msg = DaemonCronStateChangedNotificationSchema.parse(message);
         this.emit('cronStateChanged', msg.params);
+      } else if (baseMsg.method === DaemonSessionTransferEvent.PROGRESS) {
+        const msg =
+          DaemonSessionTransferProgressNotificationSchema.parse(message);
+        this.emit('sessionTransferProgress', msg.params);
       } else if (baseMsg.method === DaemonSessionEvent.ARCHIVE_STATE_CHANGED) {
         const msg =
           DaemonSessionArchiveStateChangedNotificationSchema.parse(message);
@@ -240,6 +252,19 @@ export class MessageRouter extends EventEmitter<MessageRouterEvents> {
       } else if (baseMsg.method === DaemonWorktreeEvent.REMOVED) {
         const msg = DaemonWorktreeRemovedNotificationSchema.parse(message);
         this.emit('worktreeRemoved', msg.params);
+      } else if (baseMsg.method === DaemonSessionPresenceEvent.PRESENCE) {
+        // Presence is advisory and refreshed every few seconds, so one this
+        // client cannot read (an activity a newer daemon added) is skipped
+        // rather than reported as a routing error.
+        const parsed =
+          DaemonSessionPresenceNotificationSchema.safeParse(message);
+        const params = parsed.success ? parsed.data.params : undefined;
+        if (params?.activity !== undefined) {
+          this.emit('sessionPresence', {
+            ...params,
+            activity: params.activity,
+          });
+        }
       } else if (baseMsg.method === DaemonDroidEvent.SESSION_NOTIFICATION) {
         try {
           const msg = DaemonSessionNotificationSchema.parse(message);

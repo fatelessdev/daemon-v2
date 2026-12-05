@@ -6,32 +6,43 @@ import {
   CLI_MODELS,
   getLLMConfig,
   getModelConfig,
+  isAvailableInCLI,
   isCustomModelID,
   isModelAvailableInRegion,
+  resolveCustomModelBuiltInId,
 } from '../llm';
 import {
-  buildCustomModelId,
-  findCustomModel,
-  getStableCustomModelEntries,
-  getCustomModelReasoningMetadata,
-} from './customModels';
-import {
+  getLatestModelAliasCandidates,
   isLatestModelAlias,
   MODEL_REGISTRY,
   resolveLatestModelAlias,
   resolveModelId,
 } from '../llm/model-registry';
+import {
+  buildCustomModelId,
+  findCustomModel,
+  findLatestModelAliasCustomModel,
+  getCustomModelCatalogId,
+  getCustomModelRequestId,
+  getStableCustomModelEntries,
+  getCustomModelReasoningMetadata,
+} from './customModels';
 
-import type {
-  FeatureFlagFetcher,
-  ModelAvailabilityDecision,
-  ResolvedAvailableModels,
-} from './types';
 import type {
   HardDeprecatedModelFallbackResolution,
   IsFeatureFlagEnabled,
   LLMModelConfig,
 } from '../llm/types';
+import type {
+  FeatureFlagFetcher,
+  LatestModelAliasCustomModel,
+  LatestModelAliasOptions,
+  LatestModelAliasReadOptions,
+  ManagedCustomModelRow,
+  ModelAvailabilityDecision,
+  ResolvedAvailableModels,
+} from './types';
+import type { FactoryFeatureFlag } from '@factory/common/feature-flags';
 import type { CustomModel, ManagedCustomModel } from '@factory/common/settings';
 import type { InferenceRegion } from '@factory/common/shared';
 import type { AvailableModelConfig } from '@factory/droid-sdk-core/protocol/droid';
@@ -44,6 +55,75 @@ type HardDeprecationFlag = NonNullable<HardDeprecationConfig['featureFlag']>;
 function resolveRegistryModelId(modelId: string): ModelID | undefined {
   if (modelId in MODEL_REGISTRY) return modelId as ModelID;
   return resolveModelId(modelId);
+}
+
+/**
+ * Canonicalize supported saved IDs before selecting a fallback. Latest aliases
+ * stay unpinned, and hidden built-in aliases retain the CLI's unknown-id path.
+ * A custom row reads as its {@link getCustomModelRequestId}, so a legacy row
+ * keeps an id later lookups still resolve.
+ */
+export function resolveCanonicalModelIdForRead(
+  modelId: string,
+  customModels: CustomModel[]
+): string {
+  if (isCustomModelID(modelId)) {
+    const customModel = findCustomModel(modelId, customModels);
+    return customModel ? getCustomModelRequestId(customModel) : modelId;
+  }
+  if (isLatestModelAlias(modelId)) return modelId;
+  const canonical = resolveModelId(modelId);
+  return canonical && isAvailableInCLI(canonical) ? canonical : modelId;
+}
+
+/**
+ * Pin a latest alias against a host's current catalog, policy, and custom
+ * rows. Each candidate runs on its Factory model when the host can, else on a
+ * custom row confirmed to run it, before the next candidate is tried. A custom
+ * pick is named by its {@link getCustomModelRequestId}.
+ */
+export function resolveAvailableLatestModelAlias<
+  T extends LatestModelAliasCustomModel,
+>(
+  modelId: string,
+  {
+    customModels,
+    factoryModelsSelectable,
+    isCandidateAvailable,
+    isCandidateAllowed,
+    isCustomModelAllowed = () => true,
+  }: LatestModelAliasOptions<T>
+): string | undefined {
+  for (const candidate of getLatestModelAliasCandidates(modelId) ?? []) {
+    if (
+      factoryModelsSelectable &&
+      isCandidateAvailable(candidate) &&
+      isCandidateAllowed(candidate)
+    ) {
+      return candidate;
+    }
+    const custom = findLatestModelAliasCustomModel(
+      candidate,
+      customModels,
+      (model) =>
+        isCandidateAllowed(getCustomModelRequestId(model)) &&
+        isCustomModelAllowed(model)
+    );
+    if (custom) return getCustomModelRequestId(custom);
+  }
+  return undefined;
+}
+
+/**
+ * Read an alias using the Factory default when none of its candidates can run.
+ * Policy fallback is a later decision; never persist this read-time substitution.
+ */
+export function resolveLatestModelAliasForRead(
+  modelId: string,
+  { pinLatestModelAlias, getDefaultModelId }: LatestModelAliasReadOptions
+): string {
+  if (!isLatestModelAlias(modelId)) return modelId;
+  return pinLatestModelAlias(modelId) ?? getDefaultModelId();
 }
 
 /**
@@ -86,6 +166,10 @@ function buildCustomAvailableModel({
   id: string;
   displayName: string;
 }): AvailableModelConfig {
+  const behavesLikeModelId = resolveCustomModelBuiltInId({
+    model,
+    baseModelId,
+  });
   return {
     id,
     displayName,
@@ -95,10 +179,13 @@ function buildCustomAvailableModel({
       reasoningEffort,
       model,
       baseModelId,
+      provider,
     }),
     isCustom: true,
     credentialSource,
+    upstreamModelId: model.trim(),
     noImageSupport,
+    ...(behavesLikeModelId && { behavesLikeModelId }),
   };
 }
 
@@ -108,6 +195,19 @@ export function getHardDeprecatedModelFlag(
   const resolvedModelId = resolveRegistryModelId(modelId);
   if (!resolvedModelId) return undefined;
   return MODEL_REGISTRY[resolvedModelId]?.deprecation?.hard?.featureFlag;
+}
+
+export function isModelHardDeprecated(
+  modelId: string,
+  getFlag: (flag: HardDeprecationFlag) => boolean
+): boolean {
+  const resolvedModelId = resolveRegistryModelId(modelId);
+  if (!resolvedModelId) return false;
+  const hardDeprecation = MODEL_REGISTRY[resolvedModelId]?.deprecation?.hard;
+  return Boolean(
+    hardDeprecation &&
+    (!hardDeprecation.featureFlag || getFlag(hardDeprecation.featureFlag))
+  );
 }
 
 function getHardDeprecationFallbackModelId(
@@ -127,13 +227,9 @@ export function resolveHardDeprecatedModelFallbackCore(
   }
 ): HardDeprecatedModelFallbackResolution | null {
   const deprecatedModelId = resolveRegistryModelId(modelId);
-  if (!deprecatedModelId) return null;
-
-  const hardDeprecation = MODEL_REGISTRY[deprecatedModelId]?.deprecation?.hard;
   if (
-    !hardDeprecation ||
-    (hardDeprecation.featureFlag &&
-      !options.getFlag(hardDeprecation.featureFlag))
+    !deprecatedModelId ||
+    !isModelHardDeprecated(deprecatedModelId, options.getFlag)
   ) {
     return null;
   }
@@ -152,12 +248,7 @@ export function resolveHardDeprecatedModelFallbackCore(
     }
 
     const nextSeenModelIds = new Set(seenModelIds).add(candidateModelId);
-    const candidateHardDeprecation = candidateConfig.deprecation?.hard;
-    if (
-      candidateHardDeprecation &&
-      (!candidateHardDeprecation.featureFlag ||
-        options.getFlag(candidateHardDeprecation.featureFlag))
-    ) {
+    if (isModelHardDeprecated(candidateModelId, options.getFlag)) {
       const nextFallbackModelId =
         getHardDeprecationFallbackModelId(candidateModelId);
       return nextFallbackModelId
@@ -192,16 +283,23 @@ export function resolveHardDeprecatedModelFallbackCore(
   };
 }
 
+function readModelFlag(
+  flags: Record<string, boolean>,
+  flag: FactoryFeatureFlag
+): boolean {
+  const value = Object.hasOwn(flags, flag.statsigName)
+    ? flags[flag.statsigName]
+    : undefined;
+  return typeof value === 'boolean' ? value : flag.defaultValue;
+}
+
 function resolveFlagAvailability(
   modelId: ModelID,
   flags: Record<string, boolean>
 ): ModelAvailabilityDecision {
   const config = getLLMConfig({ modelId });
   const modelFeatureFlag = config.featureFlag;
-  if (
-    modelFeatureFlag &&
-    !(flags[modelFeatureFlag.statsigName] ?? modelFeatureFlag.defaultValue)
-  ) {
+  if (modelFeatureFlag && !readModelFlag(flags, modelFeatureFlag)) {
     return {
       modelId,
       available: false,
@@ -215,8 +313,7 @@ function resolveFlagAvailability(
   if (
     hardDeprecation &&
     (!hardDeprecationFeatureFlag ||
-      (flags[hardDeprecationFeatureFlag.statsigName] ??
-        hardDeprecationFeatureFlag.defaultValue))
+      readModelFlag(flags, hardDeprecationFeatureFlag))
   ) {
     return {
       modelId,
@@ -292,7 +389,7 @@ function resolveBuiltInAvailability(
   inferenceRegion: InferenceRegion
 ): ModelAvailabilityDecision[] {
   const isFeatureFlagEnabled: IsFeatureFlagEnabled | undefined = flags
-    ? (flag) => flags[flag.statsigName] ?? flag.defaultValue
+    ? (flag) => readModelFlag(flags, flag)
     : undefined;
 
   return CLI_MODELS.map((modelId) => {
@@ -335,7 +432,10 @@ export async function resolveAvailableModelsForResponse(
   });
 
   const customModelConfigs = customModels.map((model) =>
-    buildCustomAvailableModel(model)
+    buildCustomAvailableModel({
+      ...model,
+      id: getCustomModelCatalogId(model, customModels),
+    })
   );
 
   return {
@@ -345,58 +445,90 @@ export async function resolveAvailableModelsForResponse(
 }
 
 /**
+ * Org-managed custom models as a runner parses them: rows with a placeholder
+ * key dropped, each under its stored id or the one parsing derives with the
+ * same stable algorithm, at its position. `entry` is the public model
+ * metadata a catalog lists the row by, under its
+ * {@link getCustomModelCatalogId} as the runtime catalog lists it.
+ */
+export function getManagedCustomModelRows(
+  customModels: readonly ManagedCustomModel[]
+): ManagedCustomModelRow[] {
+  const configuredModels = customModels.filter(
+    (model) => !isPlaceholderCustomModelApiKey(model.apiKey)
+  );
+  const rows = getStableCustomModelEntries(
+    configuredModels,
+    (model) => model.displayName ?? model.model
+  ).map(({ model, displayName, index, stableIndex }) => ({
+    id: model.id ?? buildCustomModelId(displayName, stableIndex),
+    index,
+    displayName,
+    model: model.model,
+    config: model,
+  }));
+  return rows.map((row) => ({
+    ...row,
+    entry: buildCustomAvailableModel({
+      id: getCustomModelCatalogId(row, rows),
+      displayName: row.displayName,
+      model: row.config.model,
+      provider: row.config.provider,
+      reasoningEffort: row.config.reasoningEffort,
+      noImageSupport: row.config.noImageSupport,
+      baseModelId: row.config.baseModelId,
+      credentialSource: row.config.credentialSource,
+    }),
+  }));
+}
+
+/**
  * Convert org-managed custom model definitions into the same public model
- * metadata shape returned by a daemon. Managed settings may omit generated
- * IDs, so derive them with the same stable algorithm used by settings parsing.
+ * metadata shape returned by a daemon, listed by the same ids (see
+ * {@link getManagedCustomModelRows}).
  */
 export function getAvailableManagedCustomModels(
   customModels: readonly ManagedCustomModel[]
 ): AvailableModelConfig[] {
-  const configuredModels = customModels.filter(
-    (model) => !isPlaceholderCustomModelApiKey(model.apiKey)
-  );
-  const entries = getStableCustomModelEntries(
-    configuredModels,
-    (model) => model.displayName ?? model.model
-  );
-  return entries.map(({ model, displayName, stableIndex }) =>
-    buildCustomAvailableModel({
-      id: model.id ?? buildCustomModelId(displayName, stableIndex),
-      displayName,
-      model: model.model,
-      provider: model.provider,
-      reasoningEffort: model.reasoningEffort,
-      noImageSupport: model.noImageSupport,
-      baseModelId: model.baseModelId,
-      credentialSource: model.credentialSource,
-    })
+  return getManagedCustomModelRows(customModels).map(({ entry }) => entry);
+}
+
+function findManagedCustomModelRow(
+  modelId: string,
+  customModels: readonly ManagedCustomModel[]
+): ManagedCustomModelRow | undefined {
+  const rows = getManagedCustomModelRows(customModels);
+  return (
+    rows.find((row) => row.id === modelId) ??
+    rows.find((row) => row.entry.id === modelId)
   );
 }
 
 /**
- * Resolve a pinned `custom:*` ID back to the org-managed row it names, using
- * the same placeholder filtering and stable-index ID derivation as
- * {@link getAvailableManagedCustomModels} so the two stay inverse operations.
- * Returns null when the ID belongs to no org-managed model (e.g. it is
- * defined only in one machine's local settings).
+ * Resolve a pinned `custom:*` ID back to the org-managed row it names: the
+ * row stored or derived under that id, else the row
+ * {@link getAvailableManagedCustomModels} lists by it. Returns null when the
+ * ID belongs to no org-managed model (e.g. it is defined only in one
+ * machine's local settings).
  */
 export function findManagedCustomModel(
   modelId: string,
   customModels: readonly ManagedCustomModel[]
 ): ManagedCustomModel | null {
-  const configuredModels = customModels.filter(
-    (model) => !isPlaceholderCustomModelApiKey(model.apiKey)
-  );
-  const entries = getStableCustomModelEntries(
-    configuredModels,
-    (model) => model.displayName ?? model.model
-  );
-  return (
-    entries.find(
-      ({ model, displayName, stableIndex }) =>
-        (model.id ?? buildCustomModelId(displayName, stableIndex)) === modelId
-    )?.model ?? null
-  );
+  return findManagedCustomModelRow(modelId, customModels)?.config ?? null;
+}
+
+/**
+ * The id {@link getAvailableManagedCustomModels} lists the org-managed row
+ * `modelId` names by, as {@link findManagedCustomModel} resolves it. A pick
+ * saved from an older catalog, which listed a legacy row by its stored id,
+ * maps to the id that runs that row now.
+ */
+export function getManagedCustomModelCatalogId(
+  modelId: string,
+  customModels: readonly ManagedCustomModel[]
+): string | undefined {
+  return findManagedCustomModelRow(modelId, customModels)?.entry.id;
 }
 
 /**

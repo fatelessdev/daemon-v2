@@ -15,6 +15,7 @@ import {
 } from '@factory/droid-core/tools/types';
 import { ToolAbortError } from '@factory/logging/errors';
 import { hasConfiguredTokenSourceSync } from '@factory/runtime/auth';
+import { CredentialAvailability } from '@factory/utils/api';
 
 import { getFactoryApiConfig } from '@/api/config';
 import { getRuntimeAuthConfig } from '@/environment';
@@ -312,6 +313,22 @@ export class WebSearchExecutor implements ClientToolExecutor<
       return;
     }
 
+    const apiConfig = getFactoryApiConfig();
+    if (
+      (await apiConfig.getCredentialAvailability?.()) ===
+      CredentialAvailability.Absent
+    ) {
+      yield {
+        type: DraftToolFeedbackType.Result,
+        isError: true,
+        errorType: ToolExecutionErrorType.EnvironmentStateError,
+        llmError:
+          'WebSearch searches through the Factory API, which needs a Factory login or FACTORY_API_KEY, and this session has neither.',
+        userError: 'Web search needs a Factory login',
+      };
+      return;
+    }
+
     try {
       const response = await fetch(
         '/api/tools/web-search',
@@ -328,7 +345,7 @@ export class WebSearchExecutor implements ClientToolExecutor<
           body: JSON.stringify(parameters),
           signal: dependencies.abortSignal,
         },
-        getFactoryApiConfig()
+        apiConfig
       );
       const result = WebSearchToolResultSchema.parse(await response.json());
       yield {

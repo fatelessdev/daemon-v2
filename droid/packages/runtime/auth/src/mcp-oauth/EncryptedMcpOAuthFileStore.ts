@@ -1,3 +1,4 @@
+import { readFileSync } from 'fs';
 import * as fs from 'fs/promises';
 import * as path from 'path';
 
@@ -6,12 +7,12 @@ import { writeFile as writeFileAtomic } from 'atomically';
 import { logWarn } from '@factory/logging';
 import { getErrorCode } from '@factory/utils/errors';
 
+import { ensureDirectoryExists } from '../../../file-lock/src/fs';
 import {
   decrypt,
   encrypt,
   generateEncryptionKey,
 } from '../storage/common/encryption';
-import { ensureDirectoryExists } from '../storage/common/fs';
 import { EncryptionKeyFile } from '../storage/file/EncryptionKeyFile';
 
 export class EncryptedMcpOAuthFileStore {
@@ -42,16 +43,20 @@ export class EncryptedMcpOAuthFileStore {
   }
 
   /**
-   * Load the decrypted payload, or null when no readable payload exists.
+   * Load the decrypted payload, or null when no readable payload exists. Reads
+   * through `fd` when the caller already holds the data file open.
    *
    * Unreadable ciphertext (missing key or failed decryption) is reported as
    * missing rather than thrown: it is never quarantined or deleted, and the
    * next successful save replaces it.
    */
-  async load(): Promise<string | null> {
+  async load(fd?: number): Promise<string | null> {
     let encrypted: string;
     try {
-      encrypted = await fs.readFile(this.dataPath, 'utf8');
+      encrypted =
+        fd === undefined
+          ? await fs.readFile(this.dataPath, 'utf8')
+          : readFileSync(fd, 'utf8');
     } catch (error) {
       if (getErrorCode(error) === 'ENOENT') {
         return null;

@@ -34,7 +34,8 @@ export function markErrorReported<T>(error: T): T {
   return error;
 }
 
-function isErrorReported(error: unknown): boolean {
+/** Whether the command already showed `error` to the user. */
+export function isErrorReported(error: unknown): boolean {
   return typeof error === 'object' && error !== null
     ? reportedErrors.has(error)
     : false;

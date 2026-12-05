@@ -8,9 +8,13 @@ import {
 } from '@/services/AskUserAnswerStore';
 
 function toPrompt(first: PendingUserInputRequest): PendingUserInputPrompt {
+  const asked = {
+    toolCallId: first.toolCallId,
+    ...(first.requestId !== undefined && { requestId: first.requestId }),
+  };
   return first.kind === 'picker'
-    ? { toolCallId: first.toolCallId, picker: first.picker }
-    : { toolCallId: first.toolCallId, questions: first.questions };
+    ? { ...asked, picker: first.picker }
+    : { ...asked, questions: first.questions };
 }
 
 /**

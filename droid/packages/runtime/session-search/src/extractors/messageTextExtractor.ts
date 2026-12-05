@@ -1,9 +1,21 @@
 import { SessionSearchDocKind } from '@factory/droid-sdk-core/protocol/daemon';
+import { isSystemNotice } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import { normalizeForIndex, stripSystemReminders } from '../normalization';
 import { makeDocId } from './shared';
 
 import type { BlockExtractor, SessionSearchDoc } from '../types';
+import type { LocallyPersistedDroidMessage } from '@factory/common/session';
+
+export function getSearchMessageRole(
+  message: LocallyPersistedDroidMessage
+): SessionSearchDoc['messageRole'] {
+  return isSystemNotice(message)
+    ? undefined
+    : message.role === 'user'
+      ? 'user'
+      : 'assistant';
+}
 
 // Extracts user/assistant message text blocks.
 // - `text` is normalized for indexing.
@@ -30,7 +42,6 @@ export function createMessageTextExtractor(): BlockExtractor {
 
       const snippet = isAssistant ? b.text : stripSystemReminders(b.text);
       const blockKey = String(b.id ?? ctx.blockIndex);
-      const messageRole = ctx.message.role === 'user' ? 'user' : 'assistant';
       const doc: SessionSearchDoc = {
         id: makeDocId({
           sessionId: ctx.sessionId,
@@ -40,7 +51,7 @@ export function createMessageTextExtractor(): BlockExtractor {
         }),
         text: normalized,
         snippets: [snippet],
-        messageRole,
+        messageRole: getSearchMessageRole(ctx.message),
       };
       return [doc];
     },
@@ -51,7 +62,8 @@ export function extractMessageTextFromStringContent(ctx: {
   sessionId: string;
   eventId: string;
   content: string;
-  messageRole: 'user' | 'assistant';
+  /** Absent for a harness notice. */
+  messageRole: 'user' | 'assistant' | undefined;
 }): SessionSearchDoc[] {
   const isAssistant = ctx.messageRole === 'assistant';
   const normalized = isAssistant

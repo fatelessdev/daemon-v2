@@ -13,6 +13,8 @@ import type {
   InstallationProbeService,
   CustomModelProbeService,
   UpdatePolicyProbeService,
+  BundledBinaryProbeService,
+  GitProbeService,
 } from '@/entrypoints/doctor/types';
 
 export const InstallationProbe = Context.Service<
@@ -28,6 +30,15 @@ export const UpdatePolicyProbe = Context.Service<
   'Doctor/UpdatePolicyProbe',
   UpdatePolicyProbeService
 >('Doctor/UpdatePolicyProbe');
+
+export const BundledBinaryProbe = Context.Service<
+  'Doctor/BundledBinaryProbe',
+  BundledBinaryProbeService
+>('Doctor/BundledBinaryProbe');
+
+export const GitProbe = Context.Service<'Doctor/GitProbe', GitProbeService>(
+  'Doctor/GitProbe'
+);
 
 export const DoctorChecks = Context.Service<
   'Doctor/Checks',

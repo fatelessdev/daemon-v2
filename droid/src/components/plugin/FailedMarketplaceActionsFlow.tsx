@@ -1,4 +1,3 @@
-import { Box, Text } from 'ink';
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
@@ -9,7 +8,6 @@ import {
   SettingsManager,
 } from '@factory/runtime/settings';
 
-import { COLORS } from '@/components/chat/themedColors';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import {
   sanitizedMarketplaceSource,
@@ -17,16 +15,21 @@ import {
   scopeShortLabel,
 } from '@/components/plugin/pluginDisplay';
 import {
-  PluginActionMenuPage,
+  MarketplaceMenuStepPage,
   PluginProgressPage,
   PluginResultPage,
   useDismissKeys,
 } from '@/components/plugin/PluginListRow';
+import { useEscapeHandler } from '@/hooks/useEscapeHandler';
 
 interface FailedMarketplaceActionsFlowProps {
   failed: FailedMarketplaceInstall;
   onComplete: () => void;
   onCancel: () => void;
+  /** Reports the busy step, during which nothing here handles Esc. */
+  onBusyChange?: (busy: boolean) => void;
+  /** Rows the enclosing pane leaves; undefined outside one. */
+  bodyRows?: number;
 }
 
 type Step = 'menu' | 'retrying' | 'result';
@@ -47,6 +50,8 @@ export function FailedMarketplaceActionsFlow({
   failed,
   onComplete,
   onCancel,
+  onBusyChange,
+  bodyRows,
 }: FailedMarketplaceActionsFlowProps) {
   const { t } = useTranslation();
   const displayName = sanitizePluginText(failed.name);
@@ -63,6 +68,7 @@ export function FailedMarketplaceActionsFlow({
 
   const handleRetry = async () => {
     setStep('retrying');
+    onBusyChange?.(true);
     setError(null);
 
     const manager = PluginMarketplaceManager.getInstance();
@@ -98,6 +104,7 @@ export function FailedMarketplaceActionsFlow({
       }
     }
     setStep('result');
+    onBusyChange?.(false);
   };
 
   const handleDismiss = () => {
@@ -128,38 +135,26 @@ export function FailedMarketplaceActionsFlow({
     isActive: step === 'menu',
   });
 
+  // Overlay, not Navigation: the app's Esc handler, which closes /plugins,
+  // is subscribed ahead of any view opened after the pane.
+  useEscapeHandler(step === 'result' ? onComplete : onCancel, {
+    isActive: step === 'menu' || step === 'result',
+  });
   useDismissKeys(onComplete, step === 'result');
 
   if (step === 'menu') {
     return (
-      <PluginActionMenuPage
+      <MarketplaceMenuStepPage
         title={t('common:plugins.failedMarketplaceTitle', {
           name: displayName,
         })}
+        source={sanitizedMarketplaceSource(failed.source)}
+        scope={scopeShortLabel(failed.scope, t)}
+        errorText={sanitizePluginText(failed.error)}
         labels={ACTION_OPTIONS.map(({ action }) => actionLabelMap[action])}
         selectedIndex={selectedIndex}
-      >
-        <Box marginBottom={1} flexDirection="column">
-          <Text>
-            <Text color={COLORS.text.muted}>
-              {t('common:plugins.marketplaceSourceLabel')}
-            </Text>
-            {sanitizedMarketplaceSource(failed.source)}
-          </Text>
-          <Text>
-            <Text color={COLORS.text.muted}>
-              {t('common:plugins.marketplaceScopeLabel')}
-            </Text>
-            {scopeShortLabel(failed.scope, t)}
-          </Text>
-          <Text>
-            <Text color={COLORS.text.muted}>
-              {t('common:plugins.marketplaceErrorLabel')}
-            </Text>
-            <Text color={COLORS.error}>{sanitizePluginText(failed.error)}</Text>
-          </Text>
-        </Box>
-      </PluginActionMenuPage>
+        bodyRows={bodyRows}
+      />
     );
   }
 
@@ -168,6 +163,7 @@ export function FailedMarketplaceActionsFlow({
       <PluginProgressPage
         title={displayName}
         text={t('common:marketplace.addingName', { name: displayName })}
+        bodyRows={bodyRows}
       />
     );
   }
@@ -178,6 +174,7 @@ export function FailedMarketplaceActionsFlow({
       success={success}
       successText={t('common:marketplace.successAdd', { name: displayName })}
       errorText={t('common:plugins.failedAction', { error })}
+      bodyRows={bodyRows}
     />
   );
 }

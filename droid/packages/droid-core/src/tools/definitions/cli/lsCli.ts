@@ -3,9 +3,9 @@ import {
   TOOL_LLM_ID_LS,
 } from '@factory/droid-sdk-core/protocol/tools';
 
-import { lsCliSchema, lsResultSchema } from './schema';
 import { createTool } from '../../create-tool';
 import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
+import { lsCliSchema, lsResultSchema } from './schema';
 
 const LS_CLI_DESCRIPTION = `List the contents of a directory with optional pattern-based filtering.
 Prefer usage of 'Grep' and 'Glob' tools, for more targeted searches.

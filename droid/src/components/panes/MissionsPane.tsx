@@ -2,7 +2,11 @@ import { Box } from 'ink';
 import { useContext, useState } from 'react';
 
 import { getMissionDefaultsAccess } from '@/api/missionDefaults';
-import { MissionsListStartRow, MissionsPaneView } from '@/components/enums';
+import {
+  MissionsListStartRow,
+  MissionsListTab,
+  MissionsPaneView,
+} from '@/components/enums';
 import { MissionDefaultsEditor } from '@/components/mission-defaults/MissionDefaultsEditor';
 import { getMissionDefaultsSummary } from '@/components/mission-defaults/utils';
 import { NewMissionV2Form } from '@/components/mission-roster/NewMissionV2Form';
@@ -11,7 +15,6 @@ import { ManagerPanesContext } from '@/components/panes/ManagerPanesContext';
 import { useMissionDefaults } from '@/hooks/useMissionDefaults';
 import { PaneKind } from '@/panes/enums';
 import type { PaneComponentProps } from '@/panes/types';
-import { MissionVersion } from '@/services/mission/enums';
 
 import type { ReactElement } from 'react';
 
@@ -121,14 +124,15 @@ export function MissionsPane({
           onRenameV2={wiring.onMissionV2Rename}
           onRenamingChange={wiring.onMissionRenamingChange}
           onArchiveV2={wiring.onMissionV2Archive}
+          onRestoreV2={wiring.onMissionV2Restore}
           onCancel={wiring.onMissionCancel}
           paneHeight={height}
-          initialVersion={returnRow ? MissionVersion.V2 : undefined}
+          initialTab={returnRow ? MissionsListTab.Active : undefined}
           initialSearchQuery={searchQuery}
           onSearchQueryChange={setSearchQuery}
           startOn={returnRow}
-          pickedVersion={wiring.missionsPickedVersion}
-          onVersionPicked={wiring.onMissionsVersionPicked}
+          pickedTab={wiring.missionsPickedTab}
+          onTabPicked={wiring.onMissionsTabPicked}
         />
       );
     default: {

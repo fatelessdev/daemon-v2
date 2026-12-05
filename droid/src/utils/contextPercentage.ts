@@ -1,9 +1,12 @@
+import { ContextCategoryColorKey } from '@factory/droid-sdk-core/protocol/droid';
+import { logException } from '@factory/logging';
 import { approxTokensFromChars } from '@factory/utils/llm';
 
+import { loadLastSummaryMetas } from '@/hooks/compaction/summaryMeta';
+import { categoriesFromMap, measureConversation } from '@/services/contextMap';
+import { getConversationStateManager } from '@/services/ConversationStateManager';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
-import { measureMessagesChars } from '@/utils/contextMeasurement';
-import type { RawMessage } from '@/utils/types';
 
 const MIN_CONTEXT_SAVINGS_PERCENT = 1;
 
@@ -37,11 +40,6 @@ export async function getContextSavingsPercentage(
   try {
     const sessionService = getSessionService();
     const modelId = sessionService.getModel();
-
-    if (modelId.startsWith('custom:')) {
-      return MIN_CONTEXT_SAVINGS_PERCENT;
-    }
-
     const compactionLimit =
       getSettingsService().getCompactionTokenLimitForModel(modelId);
 
@@ -49,21 +47,14 @@ export async function getContextSavingsPercentage(
       return MIN_CONTEXT_SAVINGS_PERCENT;
     }
 
-    const messageEvents = await sessionService.getAllMessageEvents();
-    const rawMessages: RawMessage[] = messageEvents
-      .filter((e) => e.message)
-      .map((e) => {
-        const msg = e.message;
-        const content =
-          typeof msg.content === 'string'
-            ? [{ type: 'text', text: msg.content }]
-            : (msg.content as unknown[]);
-        return { role: msg.role, content };
-      });
-
-    const messagesTokens = approxTokensFromChars(
-      measureMessagesChars(rawMessages)
+    const { history, summary } = getConversationStateManager().requestSource(
+      (await loadLastSummaryMetas(sessionService)).latest
     );
+    const { blocks } = measureConversation({ history, latest: summary });
+    const messagesTokens =
+      categoriesFromMap(blocks).find(
+        (category) => category.colorKey === ContextCategoryColorKey.Messages
+      )?.tokens ?? 0;
     const specPlanTokens = approxTokensFromChars(specPlanText.length);
     const realSavings = messagesTokens - specPlanTokens;
 
@@ -76,7 +67,11 @@ export async function getContextSavingsPercentage(
     );
 
     return percent;
-  } catch {
+  } catch (error) {
+    logException(
+      error,
+      '[contextPercentage] Failed to measure spec handoff savings'
+    );
     return MIN_CONTEXT_SAVINGS_PERCENT;
   }
 }

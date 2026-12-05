@@ -8,24 +8,28 @@ import {
   waitForScriptCliSchema,
 } from '@factory/droid-core/tools/definitions/cli/script';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
-import { ToolConfirmationOutcome } from '@factory/droid-sdk-core/protocol/droid';
-import { logWarn } from '@factory/logging';
+import {
+  InterruptReason,
+  ToolConfirmationOutcome,
+  ToolConfirmationType,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { MetaError } from '@factory/logging/errors';
 import { assertNever } from '@factory/utils/errors';
 
-import {
-  getReplBindingSnapshot,
-  getScriptPermissionBindings,
-} from '@/repl/bindings';
+import { isFusionActive } from '@/models/fusion';
+import { isFusionHelperContext } from '@/models/fusionSidekick';
 import { dispatchReplTool } from '@/repl/bridge';
-import { findScriptToolCalls } from '@/repl/scriptPermissions';
+import type { ForegroundStopCause } from '@/repl/lifecycle/types';
+import { scriptMcpApprovalSnapshots } from '@/repl/scriptPermissions';
+import { refuseScriptBeforePrompt } from '@/repl/scriptPreflight';
 import { observationResult } from '@/repl/ScriptRunPolicy';
 import { getScriptRuns } from '@/repl/ScriptRuns';
 import type {
   ObservationWindow,
+  ScriptBinding,
   ScriptRunApproval,
-  ScriptToolCallSite,
 } from '@/repl/types';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { getSessionService } from '@/services/SessionService';
 import type {
   CliClientSpecificToolDependencies,
@@ -63,68 +67,62 @@ function captureSessionExecutionContext(
   return {
     ...dependencies,
     sessionExecutionContext: {
+      sessionGeneration: dependencies.sessionExecutionContext
+        ? dependencies.sessionExecutionContext.sessionGeneration
+        : sessionService.getCurrentSessionGeneration(),
       transcriptPath: sessionService.getSessionTranscriptPath() ?? '',
-      autonomyMode: sessionService.getCurrentAutonomyMode(),
-      autonomyLevel: sessionService.getAutonomyLevel(),
+      autonomyMode: sessionService.getSessionAutonomyMode(),
+      autonomyLevel: sessionService.getSessionAutonomyLevel(),
+      requestedAutonomyLevel: sessionService.getRequestedAutonomyLevel(),
       isMissionMode: sessionService.isLegacyMissionMode(),
       isSpecMode: sessionService.isSpecMode(),
       autoApproveFileEdits: sessionService.shouldAutoApproveFileEdits(),
       restrictToolIds: sessionService.getRestrictToolIds(),
       disabledToolIds: sessionService.getDisabledToolIds(),
+      enabledToolIds: sessionService.getEnabledToolIds(),
       sessionSource: sessionService.getSessionSource(),
       sessionLocation: sessionService.getSessionLocation(),
       autoRejectPermissionRequests:
         sessionService.autoRejectPermissionRequests(),
       disableBuiltinSkills: sessionService.areBuiltinSkillsDisabled(),
       sessionTags: sessionService.getCurrentSessionTags(),
+      isSideChat: isSideChatSession(),
       toolExecutionModeOverride: sessionService.getToolExecutionModeOverride(),
+      systemPrompt: sessionService.getSystemPrompt(),
+      fusionActive: isFusionActive(sessionService),
+      fusionHelper: isFusionHelperContext(sessionService),
     },
   };
 }
 
 /**
- * Build the approval from the confirmation the user actually saw: only the
- * call sites it listed are covered.
+ * Build the approval from the confirmation the user actually saw: exactly
+ * the calls it listed, with the exact inputs it showed, are covered.
  */
-async function getScriptRunApproval(
-  dependencies: CliClientToolDependencies,
-  script: string,
-  inputs: Readonly<Record<string, string>> | undefined
-): Promise<ScriptRunApproval | undefined> {
-  const { confirmationOutcome: outcome, scriptConfirmation: details } =
-    dependencies;
+function getScriptRunApproval(
+  dependencies: CliClientToolDependencies
+): ScriptRunApproval | undefined {
+  const { confirmationOutcome: outcome, approvedConfirmation } = dependencies;
+  const details =
+    approvedConfirmation?.type === ToolConfirmationType.Script
+      ? approvedConfirmation
+      : undefined;
   if (
     outcome === undefined ||
     outcome === ToolConfirmationOutcome.Cancel ||
-    !details
+    !details ||
+    details.calls.length === 0
   ) {
     return undefined;
   }
-  let sites: ScriptToolCallSite[] | undefined;
-  try {
-    sites = findScriptToolCalls(
-      script,
-      await getScriptPermissionBindings(getParentSessionId(dependencies)),
-      inputs
-    );
-  } catch (error) {
-    // Without an approval every nested call keeps its per-call prompt.
-    logWarn('[Tool] Failed to derive Script upfront approval', {
-      cause: error,
-    });
-    return undefined;
-  }
-  const callSites: ScriptToolCallSite[] = [];
-  for (const call of details.calls) {
-    const site = sites?.find(
-      (candidate) =>
-        candidate.toolName === call.toolName &&
-        candidate.line === call.line &&
-        candidate.column === call.column
-    );
-    if (site) callSites.push(site);
-  }
-  return callSites.length > 0 ? { callSites } : undefined;
+  return {
+    callSites: details.calls.map((call) => ({
+      toolName: call.toolName,
+      input: call.toolInput,
+      confirmation: call.confirmation,
+      ...scriptMcpApprovalSnapshots.get(call.confirmation),
+    })),
+  };
 }
 
 type ScriptManager = ReturnType<typeof getScriptRuns>;
@@ -132,10 +130,10 @@ type ScriptSnapshot = Awaited<ReturnType<ScriptManager['interrupt']>>;
 
 /**
  * Interrupt the run and settle the observed operation with the claimed
- * cancellation snapshot when the user stops the turn or rejects a nested
+ * cancellation snapshot when the turn stops or the user declines a nested
  * prompt.
  */
-function observeUserCancellation(
+function observeCancellation(
   manager: ScriptManager,
   dependencies: CliClientToolDependencies,
   params: { runId: string; parentSessionId: string }
@@ -151,7 +149,10 @@ function observeUserCancellation(
   const interrupt = () => {
     if (!active || disposed || cancellation) return;
     dependencies.onCancellationResultClaimed?.();
-    cancellation = manager.interrupt(params);
+    cancellation = manager.interrupt(
+      params,
+      dependencies.interruptReason?.() ?? InterruptReason.User
+    );
     void cancellation.then(resolveCancellation, rejectCancellation);
   };
   dependencies.abortSignal.addEventListener('abort', interrupt, { once: true });
@@ -180,14 +181,50 @@ function observeUserCancellation(
       }
       return snapshot;
     },
-    endTurnOnPermissionRejection(): void {
-      interrupt();
+    onForegroundStop(cause: ForegroundStopCause): void {
+      switch (cause.kind) {
+        case 'hook-stop':
+          dependencies.endTurnOnHookStop?.(cause.error);
+          break;
+        case 'user-declined':
+          interrupt();
+          break;
+        default:
+          assertNever(cause);
+      }
     },
     dispose(): void {
       disposed = true;
       dependencies.abortSignal.removeEventListener('abort', interrupt);
     },
   };
+}
+
+/**
+ * The refusal this Script call gets before its approval prompt, from the
+ * bindings it was admitted with; see {@link refuseScriptBeforePrompt}. A
+ * refusal for a call of one deferred tool can load that tool for the next
+ * Script. Undefined when the program would run or the check cannot be made.
+ */
+export async function refuseScriptCallBeforePrompt(
+  dependencies: CliClientToolDependencies,
+  parameters: Record<string, unknown>,
+  bindings: readonly ScriptBinding[]
+): Promise<string | undefined> {
+  const input = scriptCliSchema.safeParse(parameters);
+  if (!input.success || typeof parameters.script !== 'string') return;
+  try {
+    const captured = captureSessionExecutionContext(dependencies);
+    return await refuseScriptBeforePrompt({
+      text: parameters.script,
+      sessionId: getParentSessionId(captured),
+      bindings,
+      dependencies: captured,
+    });
+  } catch {
+    // The run reports these itself when it starts.
+    return undefined;
+  }
 }
 
 /** Start one durable script run. */
@@ -199,30 +236,33 @@ export function createScriptCliExecutor(): ScriptExecutor<
       // Dispatch validates without transforming, so decode the call text
       // into the canonical object here.
       const input = scriptCliSchema.parse(parameters);
+      const { scriptBindings: bindings } = dependencies;
+      if (!bindings) {
+        throw new MetaError(
+          'A Script call runs with the bindings it was admitted with'
+        );
+      }
       const manager = getScriptRuns();
       const parentSessionId = getParentSessionId(dependencies);
       const { startInBackground, ...runInput } = input;
       const runId = dependencies.toolCallId;
       const capturedDependencies = captureSessionExecutionContext(dependencies);
-      const scriptApproval = await getScriptRunApproval(
-        capturedDependencies,
-        runInput.script,
-        runInput.inputs
-      );
-      const toolDependencies = scriptApproval
-        ? { ...capturedDependencies, scriptApproval }
-        : capturedDependencies;
-      const cancellation = observeUserCancellation(manager, dependencies, {
+      const scriptApproval = getScriptRunApproval(capturedDependencies);
+      const toolDependencies = {
+        ...capturedDependencies,
+        scriptWrites: new Map<string, Promise<void>>(),
+        ...(scriptApproval && { scriptApproval }),
+      };
+      const cancellation = observeCancellation(manager, dependencies, {
         runId,
         parentSessionId,
       });
-      const onPermissionRejected = () =>
-        manager.endForegroundTurnOnPermissionRejection({
-          runId,
-          parentSessionId,
-        });
+      const onUserDeclined = () =>
+        manager.endForegroundTurn(
+          { runId, parentSessionId },
+          { kind: 'user-declined' }
+        );
       const bridge = {
-        getBindingSnapshot: getReplBindingSnapshot,
         dispatchTool: (
           ...[dispatchDependencies, call, options]: Parameters<
             typeof dispatchReplTool
@@ -230,7 +270,7 @@ export function createScriptCliExecutor(): ScriptExecutor<
         ) =>
           dispatchReplTool(dispatchDependencies, call, {
             ...options,
-            onPermissionRejected,
+            onUserDeclined,
           }),
       };
       // Reopened once the run has started, so launch time never reads as an
@@ -243,8 +283,7 @@ export function createScriptCliExecutor(): ScriptExecutor<
           identity: { runId, parentSessionId },
           outerToolUseId: dependencies.toolCallId,
           publicationAborted: dependencies.toolResultPublicationAborted,
-          onPermissionRejected: () =>
-            cancellation.endTurnOnPermissionRejection(),
+          onForegroundStop: cancellation.onForegroundStop,
           ...(window && { window }),
           operation: async () => {
             const startup = await cancellation.finish(
@@ -252,6 +291,7 @@ export function createScriptCliExecutor(): ScriptExecutor<
                 {
                   runId,
                   ...runInput,
+                  bindings,
                   bridge,
                   toolDependencies,
                 },
@@ -333,7 +373,7 @@ export function createWaitForScriptCliExecutor(): ScriptExecutor<
             return assertNever(action);
         }
       };
-      const cancellation = observeUserCancellation(manager, dependencies, {
+      const cancellation = observeCancellation(manager, dependencies, {
         ...identity,
       });
       cancellation.activate();
@@ -345,8 +385,7 @@ export function createWaitForScriptCliExecutor(): ScriptExecutor<
           identity,
           outerToolUseId: dependencies.toolCallId,
           publicationAborted: dependencies.toolResultPublicationAborted,
-          onPermissionRejected: () =>
-            cancellation.endTurnOnPermissionRejection(),
+          onForegroundStop: cancellation.onForegroundStop,
           ...(window && { window }),
           operation: async () => await cancellation.finish(perform()),
         });

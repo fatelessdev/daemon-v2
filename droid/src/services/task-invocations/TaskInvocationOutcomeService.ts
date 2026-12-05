@@ -3,22 +3,11 @@ import {
   type AgentTurnOutcomeEvent,
 } from '@factory/common/session';
 import {
-  DaemonMethodUnsupportedError,
-  OperationCanceledError,
-  RequestTimeoutError,
-} from '@factory/daemon-sdk';
-import {
-  SessionNotFoundError,
-  type DaemonSessionController,
-} from '@factory/daemon-sdk/session';
-import { DaemonGetSessionTurnOutcomeUnavailableReason } from '@factory/droid-sdk-core/protocol/daemon';
-import {
   AgentTurnCompletionReason,
-  DroidWorkingState,
   TaskInvocationStatus,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { logInfo, logWarn } from '@factory/logging';
-import { isProcessAlive } from '@factory/runtime/auth';
+import { isProcessAlive } from '@factory/runtime/file-lock';
 import {
   SessionPathReadError,
   SessionTranscriptDeadlineError,
@@ -27,36 +16,32 @@ import {
 import { readSessionTurnFromTail } from '@factory/runtime/session-paths/turn';
 import { assertNever } from '@factory/utils/errors';
 
-import { getRemoteComputerDaemonService } from '@/services/daemon/RemoteComputerDaemonService';
 import {
   getTuiDaemonAdapter,
   toHostVisiblePid,
 } from '@/services/daemon/TuiDaemonAdapter';
 import { DelegationCore } from '@/services/delegation/DelegationCore';
 import { getSessionService } from '@/services/SessionService';
-import { TASK_INVOCATION_PROCESS_LEASE_MS } from '@/services/task-invocations/constants';
 import {
   TaskHostMembership,
   TaskInvocationRecoveryApplication,
-  TaskOutcomeRecoveryPolicy,
   TaskOutcomeRecoveryUnavailableReason,
 } from '@/services/task-invocations/enums';
 import {
   applyRecoveredTaskInvocationOutcome,
+  endTaskInvocation,
   getTaskInvocationByChildSessionId,
   getTaskInvocationById,
   getUnfinishedTaskInvocationsForParent,
+  holdsTaskInvocationProcessLease,
   isResumableTaskInvocationStatus,
   markTaskInvocationProcessObserved,
   projectTaskInvocationCompletionReason,
-  reconcileTaskInvocationOutcome,
-  updateTaskInvocationResultById,
 } from '@/services/task-invocations/taskInvocationStore';
 import type {
   DurableTurnEvidence,
   DurableTurnRecoveryRequest,
   DurableTurnRecoveryResult,
-  RecoveredDurableTurnOutcome,
   RecoveredTaskInvocationOutcome,
   TaskInvocationRecoveryApplicationResult,
   TaskInvocationState,
@@ -64,20 +49,8 @@ import type {
 } from '@/services/task-invocations/types';
 import {
   readSessionFinalTextFromTranscript,
-  readSessionTurnFinalTextFromMessages,
   readSessionTurnFinalTextFromTranscript,
 } from '@/utils/sessionStateProgress';
-
-/**
- * The only remote capability durable recovery is allowed to use. Narrowing
- * the controller here is the type-level half of the no-lifecycle rule: this
- * service structurally cannot load, resume, prompt, interrupt, or close a
- * child through it.
- */
-type RemoteTurnOutcomeReader = Pick<
-  DaemonSessionController,
-  'getSessionTurnOutcome'
->;
 
 /** Node's maximum `setTimeout` delay; anything larger is coerced to 1ms. */
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
@@ -97,11 +70,9 @@ interface RecoveryLifetime {
 }
 
 interface TaskInvocationOutcomeServiceDeps {
-  getDelegation: (
-    machineId?: string
-  ) => Pick<
+  getDelegation: () => Pick<
     DelegationCore,
-    'closeSession' | 'interruptSession' | 'listOpenedSessionIds' | 'loadSession'
+    'closeSession' | 'interruptSession'
   >;
   readLocalOutcome: (
     sessionId: string,
@@ -112,23 +83,16 @@ interface TaskInvocationOutcomeServiceDeps {
     sessionId: string,
     turnId: string
   ) => Promise<string>;
-  reconcileOutcome: typeof reconcileTaskInvocationOutcome;
-  persistResult: typeof updateTaskInvocationResultById;
+  end: typeof endTaskInvocation;
   getUnfinishedInvocations: typeof getUnfinishedTaskInvocationsForParent;
   markProcessObserved: typeof markTaskInvocationProcessObserved;
   getInvocationById: typeof getTaskInvocationById;
   getLatestInvocationForChild: typeof getTaskInvocationByChildSessionId;
   applyRecoveredOutcome: typeof applyRecoveredTaskInvocationOutcome;
   resolveTranscriptPath: (sessionId: string) => string | null;
-  /** Strictly passive: returns null rather than connecting or waking. */
-  getConnectedRemoteReader: (
-    machineId: string
-  ) => RemoteTurnOutcomeReader | null;
-  connectRemoteReader: (
-    machineId: string,
-    options: { signal?: AbortSignal }
-  ) => Promise<RemoteTurnOutcomeReader>;
-  /** Pid of the local daemon whose membership `getDelegation()` reports. */
+  /** Active process membership of the local daemon. */
+  listLocalOpenedSessionIds: () => Promise<string[]>;
+  /** Pid of the local daemon whose membership `listLocalOpenedSessionIds` reports. */
   getReachedDaemonPid: () => number | undefined;
   /** Pid of this process when it is the daemon supplying local membership. */
   getOwnDaemonPid: () => number | undefined;
@@ -137,13 +101,12 @@ interface TaskInvocationOutcomeServiceDeps {
 
 function buildDefaultDeps(): TaskInvocationOutcomeServiceDeps {
   return {
-    getDelegation: (machineId) => new DelegationCore(machineId),
+    getDelegation: () => new DelegationCore(),
     readLocalOutcome: (sessionId, turnId) =>
       getSessionService().readAgentTurnOutcome({ sessionId, turnId }),
     readFinalTextFromTranscript: readSessionFinalTextFromTranscript,
     readTurnFinalTextFromTranscript: readSessionTurnFinalTextFromTranscript,
-    reconcileOutcome: reconcileTaskInvocationOutcome,
-    persistResult: updateTaskInvocationResultById,
+    end: endTaskInvocation,
     getUnfinishedInvocations: getUnfinishedTaskInvocationsForParent,
     markProcessObserved: markTaskInvocationProcessObserved,
     getInvocationById: getTaskInvocationById,
@@ -151,66 +114,19 @@ function buildDefaultDeps(): TaskInvocationOutcomeServiceDeps {
     applyRecoveredOutcome: applyRecoveredTaskInvocationOutcome,
     resolveTranscriptPath: (sessionId) =>
       getSessionService().getSessionTranscriptPath(sessionId),
-    getConnectedRemoteReader: (machineId) =>
-      getRemoteComputerDaemonService().getConnectedControllerForMachineId(
-        machineId
-      ),
-    connectRemoteReader: (machineId, options) =>
-      getRemoteComputerDaemonService().getControllerForMachineId(
-        machineId,
-        options
-      ),
+    listLocalOpenedSessionIds: () =>
+      getTuiDaemonAdapter().listOpenedSessionIds(),
     getReachedDaemonPid: () => getTuiDaemonAdapter().getHostingDaemonPid(),
     getOwnDaemonPid: () => toHostVisiblePid(process.pid),
     isProcessAlive,
   };
 }
 
-type DaemonAgentTurnOutcome = NonNullable<
-  Awaited<ReturnType<DelegationCore['loadSession']>>['agentTurnOutcome']
->;
-
-/** Normalize the daemon's validated wire shape to the shared JSONL type. */
-function normalizeAgentTurnOutcome(
-  outcome: DaemonAgentTurnOutcome | null | undefined
-): AgentTurnOutcomeEvent | null {
-  if (!outcome) {
-    return null;
-  }
-  switch (outcome.resultKind) {
-    case 'structured':
-      return {
-        type: 'agent_turn_outcome',
-        turnId: outcome.turnId,
-        reason: outcome.reason,
-        resultKind: AgentTurnResultKind.Structured,
-        result: outcome.result,
-        schemaFingerprint: outcome.schemaFingerprint,
-      };
-    case 'text':
-      return {
-        type: 'agent_turn_outcome',
-        turnId: outcome.turnId,
-        reason: outcome.reason,
-        resultKind: AgentTurnResultKind.Text,
-      };
-    case 'null':
-      return {
-        type: 'agent_turn_outcome',
-        turnId: outcome.turnId,
-        reason: outcome.reason,
-        resultKind: AgentTurnResultKind.Null,
-      };
-    default:
-      return assertNever(outcome);
-  }
-}
-
 /**
- * Owns durable Task turn recovery across local and remote child sessions.
+ * Owns durable Task turn recovery for child sessions on this machine.
  * Callers decide how to present or deliver the recovered result; this service
  * centralizes exact-outcome lookup, ledger reconciliation, output extraction,
- * and machine-aware lifecycle cleanup.
+ * and lifecycle cleanup.
  */
 export class TaskInvocationOutcomeService {
   private readonly deps: TaskInvocationOutcomeServiceDeps;
@@ -219,44 +135,29 @@ export class TaskInvocationOutcomeService {
     this.deps = { ...buildDefaultDeps(), ...deps };
   }
 
-  private async getActiveSessionIds(
-    machineId: string | undefined
-  ): Promise<ReadonlySet<string> | undefined> {
+  private async getActiveSessionIds(): Promise<
+    ReadonlySet<string> | undefined
+  > {
     try {
-      return new Set(
-        await this.deps.getDelegation(machineId).listOpenedSessionIds()
-      );
+      return new Set(await this.deps.listLocalOpenedSessionIds());
     } catch (error) {
       logWarn('[Agent] Task process membership lookup failed', {
-        machineId,
         cause: error,
       });
       return undefined;
     }
   }
 
-  private isProcessLeaseExpired(
-    invocation: TaskInvocationState,
-    now: number
-  ): boolean {
-    const leaseStartedAt = invocation.processObservedAt ?? invocation.updatedAt;
-    return now - leaseStartedAt >= TASK_INVOCATION_PROCESS_LEASE_MS;
-  }
-
   /**
-   * Classify the membership a child is missing from. A remote child's
-   * membership always comes from its own machine. Every local host shares the
-   * ledger but runs its own daemon, so only the daemon that hosted the child,
-   * or that daemon's death, speaks for a local child.
+   * Classify the membership a child is missing from. Every local host shares
+   * the ledger but runs its own daemon, so only the daemon that hosted the
+   * child, or that daemon's death, speaks for it.
    */
   private classifyHostMembership(
     invocation: TaskInvocationState,
     membershipDaemonPid: number | undefined
   ): TaskHostMembership {
-    const { machineId, hostPid } = invocation;
-    if (machineId !== undefined) {
-      return TaskHostMembership.Authoritative;
-    }
+    const { hostPid } = invocation;
     if (hostPid === undefined || membershipDaemonPid === undefined) {
       return TaskHostMembership.Unknown;
     }
@@ -274,8 +175,7 @@ export class TaskInvocationOutcomeService {
    *
    * `localActiveSessionIds` lets a caller running inside the local daemon
    * supply that daemon's own membership directly, since it cannot reach
-   * itself through the client adapter. It only ever answers for rows without
-   * a `machineId`; remote rows are still resolved against their own machine.
+   * itself through the client adapter.
    */
   async reconcileStaleInvocations(
     parentSessionId: string,
@@ -283,133 +183,86 @@ export class TaskInvocationOutcomeService {
     options?: { localActiveSessionIds?: ReadonlySet<string> }
   ): Promise<void> {
     const invocations = this.deps.getUnfinishedInvocations(parentSessionId);
-    const byMachine = new Map<string | undefined, TaskInvocationState[]>();
-    for (const invocation of invocations) {
-      const group = byMachine.get(invocation.machineId) ?? [];
-      group.push(invocation);
-      byMachine.set(invocation.machineId, group);
+    if (invocations.length === 0) {
+      return;
     }
+    const localActiveSessionIds = options?.localActiveSessionIds;
+    const activeSessionIds =
+      localActiveSessionIds ?? (await this.getActiveSessionIds());
+    if (!activeSessionIds) {
+      return;
+    }
+    const membershipDaemonPid = localActiveSessionIds
+      ? this.deps.getOwnDaemonPid()
+      : this.deps.getReachedDaemonPid();
+    const observedAt = now ?? Date.now();
 
-    for (const [machineId, machineInvocations] of byMachine) {
-      const localActiveSessionIds =
-        machineId === undefined ? options?.localActiveSessionIds : undefined;
-      const activeSessionIds =
-        localActiveSessionIds ?? (await this.getActiveSessionIds(machineId));
-      const membershipDaemonPid =
-        machineId !== undefined
-          ? undefined
-          : localActiveSessionIds
-            ? this.deps.getOwnDaemonPid()
-            : this.deps.getReachedDaemonPid();
-      const observedAt = now ?? Date.now();
-
-      for (const invocation of machineInvocations) {
-        if (activeSessionIds?.has(invocation.childSessionId)) {
-          await this.deps.markProcessObserved(
-            invocation.taskInvocationId,
-            observedAt
-          );
-          continue;
-        }
-        if (!activeSessionIds) {
-          continue;
-        }
-        const hostMembership = this.classifyHostMembership(
-          invocation,
-          membershipDaemonPid
+    for (const invocation of invocations) {
+      if (activeSessionIds.has(invocation.childSessionId)) {
+        await this.deps.markProcessObserved(
+          invocation.taskInvocationId,
+          observedAt
         );
-        if (hostMembership === TaskHostMembership.ForeignHostAlive) {
-          continue;
-        }
-        const leaseExpired = this.isProcessLeaseExpired(invocation, observedAt);
-        const authoritativeAbsence =
-          invocation.status === TaskInvocationStatus.Running &&
-          hostMembership === TaskHostMembership.Authoritative;
-        if (!authoritativeAbsence && !leaseExpired) {
-          continue;
-        }
-        const reconciled = await this.deps.reconcileOutcome({
-          taskInvocationId: invocation.taskInvocationId,
-          completionReason: AgentTurnCompletionReason.ProcessExit,
-          // Membership and the ledger snapshot can both age while awaiting
-          // the daemon or the store lock. A newer liveness write wins; prompt
-          // acceptance, the only writer of Running and hostPid, renews it too.
-          shouldReconcile: (current) =>
-            (current.processObservedAt ?? current.updatedAt) ===
-            (invocation.processObservedAt ?? invocation.updatedAt),
+        continue;
+      }
+      const hostMembership = this.classifyHostMembership(
+        invocation,
+        membershipDaemonPid
+      );
+      if (hostMembership === TaskHostMembership.ForeignHostAlive) {
+        continue;
+      }
+      const leaseExpired = !holdsTaskInvocationProcessLease(
+        invocation,
+        observedAt
+      );
+      const authoritativeAbsence =
+        invocation.status === TaskInvocationStatus.Running &&
+        hostMembership === TaskHostMembership.Authoritative;
+      if (!authoritativeAbsence && !leaseExpired) {
+        continue;
+      }
+      const reconciled = await this.deps.end({
+        taskInvocationId: invocation.taskInvocationId,
+        completion: { reason: AgentTurnCompletionReason.ProcessExit },
+        // Membership and the ledger snapshot can both age while awaiting
+        // the daemon or the store lock. A newer liveness write wins; prompt
+        // acceptance, the only writer of Running and hostPid, renews it too.
+        shouldEnd: (current) =>
+          (current.processObservedAt ?? current.updatedAt) ===
+          (invocation.processObservedAt ?? invocation.updatedAt),
+      });
+      if (reconciled?.reason === AgentTurnCompletionReason.ProcessExit) {
+        logInfo('[Agent] Settled stale task invocation', {
+          sessionId: parentSessionId,
+          taskId: invocation.taskInvocationId,
+          pid: invocation.hostPid,
+          reason: authoritativeAbsence ? 'absent_from_host' : 'lease_expired',
         });
-        if (
-          reconciled?.completionReason === AgentTurnCompletionReason.ProcessExit
-        ) {
-          logInfo('[Agent] Settled stale task invocation', {
-            sessionId: parentSessionId,
-            taskId: invocation.taskInvocationId,
-            machineId,
-            pid: invocation.hostPid,
-            reason: authoritativeAbsence ? 'absent_from_host' : 'lease_expired',
-          });
-        }
       }
     }
   }
 
   /**
-   * Settle a local or remote child turn when its completion notification never
-   * arrived. An exact durable outcome settles the turn, while explicit session
-   * absence becomes a process exit and unknown state remains recoverable.
+   * Settle a child turn when its completion notification never arrived. An
+   * exact durable outcome settles the turn; unknown state remains
+   * recoverable. Reports the ending the row stands on after the write, not
+   * the receipt.
    */
   async reconcileOwedTurn(
     invocation: TaskInvocationState
   ): Promise<AgentTurnCompletionReason | undefined> {
-    const { promptMessageId, taskInvocationId } = invocation;
-    if (!promptMessageId) {
+    if (!invocation.promptMessageId) {
       return undefined;
     }
-
-    let recovered: RecoveredTaskInvocationOutcome;
-    try {
-      recovered = await this.recover({
-        invocation,
-        readFinalOutput: false,
-      });
-    } catch (error) {
-      if (!(error instanceof SessionNotFoundError)) {
-        throw error;
-      }
-      await this.deps.reconcileOutcome({
-        taskInvocationId,
-        completionReason: AgentTurnCompletionReason.ProcessExit,
-      });
-      return AgentTurnCompletionReason.ProcessExit;
-    }
-    const completionReason =
-      recovered.outcome?.reason ??
-      (!isResumableTaskInvocationStatus(invocation.status)
-        ? recovered.completionReason
-        : undefined);
-    if (completionReason) {
-      // recover() reconciled the ledger status; the exact turn's output is
-      // only in the remote transcript, so copy it locally too or a later
-      // TaskOutput on this record reads nothing.
-      try {
-        const withOutput = await this.recover({
-          invocation,
-          reconcile: false,
-        });
-        if (withOutput.finalOutput.trim()) {
-          await this.deps.persistResult({
-            taskInvocationId,
-            completionReason,
-            finalOutput: withOutput.finalOutput,
-          });
-        }
-      } catch {
-        // The durable completion still settles the caller. A later probe can
-        // retry copying output after a transient transcript or write failure.
-      }
-      return completionReason;
-    }
-    return undefined;
+    const recovered = await this.recover({
+      invocation,
+      readFinalOutput: false,
+    });
+    return recovered.outcome ||
+      !isResumableTaskInvocationStatus(invocation.status)
+      ? recovered.completionReason
+      : undefined;
   }
 
   async recover({
@@ -417,120 +270,67 @@ export class TaskInvocationOutcomeService {
     requiresStructuredOutcome = false,
     readFinalOutput = true,
     reconcile = true,
+    reportTurn,
   }: {
     invocation: TaskInvocationState;
     requiresStructuredOutcome?: boolean;
     readFinalOutput?: boolean;
     reconcile?: boolean;
+    /** The turn whose report is read; outcome and reason stay the row's. */
+    reportTurn?: { childSessionId: string; promptMessageId: string };
   }): Promise<RecoveredTaskInvocationOutcome> {
     const { promptMessageId } = invocation;
     let outcome: AgentTurnOutcomeEvent | null = null;
-    let remoteSessionLoaded = false;
-    let remoteTurnInProgress: boolean | undefined;
-    let remoteWorkingState: DroidWorkingState | undefined;
-    let remoteMessages: Awaited<
-      ReturnType<DelegationCore['loadSession']>
-    >['session']['messages'] = [];
     const canUsePersistedOutcome =
       !requiresStructuredOutcome &&
       !isResumableTaskInvocationStatus(invocation.status) &&
       invocation.completionReason !== undefined &&
-      (!invocation.machineId ||
-        !readFinalOutput ||
-        invocation.finalOutput !== undefined) &&
       !(
         invocation.completionReason === AgentTurnCompletionReason.ProcessExit &&
         invocation.daemonReapedAt !== undefined
       );
 
     if (promptMessageId && !canUsePersistedOutcome) {
-      if (invocation.machineId) {
-        // A terminal textual remote result is deliberately copied into the
-        // local invocation ledger. Reuse it without waking its owning machine.
-        const canUsePersistedRemoteText =
-          !requiresStructuredOutcome &&
-          !isResumableTaskInvocationStatus(invocation.status) &&
-          Boolean(invocation.finalOutput?.trim());
-        if (!canUsePersistedRemoteText) {
-          const loaded = await this.deps
-            .getDelegation(invocation.machineId)
-            .loadSession({
-              sessionId: invocation.childSessionId,
-              agentTurnOutcomeTurnId: promptMessageId,
-              ...(readFinalOutput && { loadAllMessages: true }),
-              // This is internal recovery, not a user-initiated TUI resume.
-              sessionOriginHint: undefined,
-            });
-          remoteSessionLoaded = true;
-          remoteMessages = loaded.session.messages;
-          outcome = normalizeAgentTurnOutcome(loaded.agentTurnOutcome);
-          remoteWorkingState = loaded.workingState;
-          // Treat an unreported working state as "still running": a daemon
-          // that predates both load-time fields must not be read as evidence
-          // that a turn is dead.
-          remoteTurnInProgress =
-            loaded.workingState !== undefined
-              ? loaded.workingState !== DroidWorkingState.Idle
-              : loaded.isAgentLoopInProgress !== false;
-        }
-      } else {
-        outcome = await this.deps.readLocalOutcome(
-          invocation.childSessionId,
-          promptMessageId
-        );
-      }
+      outcome = await this.deps.readLocalOutcome(
+        invocation.childSessionId,
+        promptMessageId
+      );
     }
 
-    if (outcome && reconcile) {
-      await this.deps.reconcileOutcome({
-        taskInvocationId: invocation.taskInvocationId,
-        completionReason: outcome.reason,
-        exact: true,
-      });
-    }
+    // Report the ending the row stands on: an earlier, stronger ending can
+    // keep it over this receipt.
+    const settled =
+      outcome && reconcile
+        ? await this.deps.end({
+            taskInvocationId: invocation.taskInvocationId,
+            completion: { reason: outcome.reason },
+          })
+        : undefined;
 
-    let finalOutput = invocation.finalOutput ?? '';
+    let finalOutput = '';
     if (readFinalOutput) {
-      if (invocation.machineId && remoteSessionLoaded) {
-        const recoveredFinalOutput = promptMessageId
-          ? readSessionTurnFinalTextFromMessages(
-              remoteMessages,
-              promptMessageId
-            )
-          : '';
-        // A resumed remote child may still carry the previous turn's copied
-        // output while its ledger is Running. Once this exact turn was loaded,
-        // never let that stale text replace the current result. A terminal
-        // record may still use its durable copy if message hydration is empty.
-        if (
-          recoveredFinalOutput.trim() ||
-          invocation.finalOutput === undefined ||
-          isResumableTaskInvocationStatus(invocation.status)
-        ) {
-          finalOutput = recoveredFinalOutput;
-        }
-      } else if (
-        !invocation.machineId &&
-        invocation.finalOutput === undefined
-      ) {
-        finalOutput = promptMessageId
-          ? await this.deps.readTurnFinalTextFromTranscript(
-              invocation.childSessionId,
-              promptMessageId
-            )
-          : await this.deps.readFinalTextFromTranscript(
-              invocation.childSessionId
-            );
-      }
+      const report = reportTurn ?? invocation;
+      finalOutput = report.promptMessageId
+        ? await this.deps.readTurnFinalTextFromTranscript(
+            report.childSessionId,
+            report.promptMessageId
+          )
+        : await this.deps.readFinalTextFromTranscript(report.childSessionId);
     }
 
+    const completionReason =
+      settled?.reason ?? outcome?.reason ?? invocation.completionReason;
     return {
       outcome,
-      completionReason: outcome?.reason ?? invocation.completionReason,
+      completionReason,
+      // The ledger row is the stop reason's one durable home; it explains
+      // only the reason it was recorded with.
+      stopReason: settled
+        ? settled.stopReason
+        : invocation.completionReason === completionReason
+          ? invocation.stopReason
+          : undefined,
       finalOutput,
-      remoteSessionLoaded,
-      ...(remoteTurnInProgress !== undefined && { remoteTurnInProgress }),
-      ...(remoteWorkingState !== undefined && { remoteWorkingState }),
     };
   }
 
@@ -539,8 +339,7 @@ export class TaskInvocationOutcomeService {
    * selected Task generation, without ever running the child again.
    *
    * The operation is deliberately in two halves. Evidence acquisition reads
-   * only: a local transcript, or the owning daemon's disk-only outcome route
-   * under the caller's policy. Application then re-derives the generation and
+   * only the child's transcript. Application then re-derives the generation and
    * lifetime inside the store's serialized mutation owner, so evidence that
    * arrived after a resume or after the budget expired is discarded rather
    * than written.
@@ -602,13 +401,9 @@ export class TaskInvocationOutcomeService {
       return snapshot;
     }
 
-    const evidence = await this.collectDurableTurnEvidence(
-      request,
-      snapshot.invocation,
-      lifetime
-    );
+    const evidence = await this.readLocalTurnEvidence(request, lifetime);
     if (evidence.status === 'unavailable') {
-      return this.readCachedRemoteReport(request, lifetime) ?? evidence;
+      return evidence;
     }
 
     return await this.applyDurableTurnEvidence(request, evidence, lifetime);
@@ -620,12 +415,10 @@ export class TaskInvocationOutcomeService {
    *
    * The deadline is enforced here rather than delegated to the caller:
    * `request.signal` is optional, so a caller that supplies only an absolute
-   * deadline must still be released at it even while an auth, connect, wake,
-   * or read step is in flight. Linking the deadline into one derived signal,
-   * rather than only racing the work against it, is what keeps the
-   * guarantees below intact: the connection manager drops this waiter alone,
-   * a shared setup another consumer still needs is left running, and a wake
-   * the backend already accepted is left to finish.
+   * deadline must still be released at it even while a read or a lock wait
+   * is in flight. Linking the deadline into one derived signal, rather than
+   * only racing the work against it, also stops those steps instead of
+   * leaving them running behind a released caller.
    *
    * `released` settles as soon as that signal aborts, for either reason.
    */
@@ -723,8 +516,7 @@ export class TaskInvocationOutcomeService {
       !invocation ||
       invocation.parentSessionId !== request.parentSessionId ||
       invocation.childSessionId !== request.childSessionId ||
-      invocation.promptMessageId !== request.promptMessageId ||
-      invocation.machineId !== request.machineId
+      invocation.promptMessageId !== request.promptMessageId
     ) {
       return this.unavailable(
         TaskOutcomeRecoveryUnavailableReason.InvocationNotFound
@@ -736,55 +528,6 @@ export class TaskInvocationOutcomeService {
       );
     }
     return { invocation };
-  }
-
-  /**
-   * A remote child's terminal report already copied into the ledger, used
-   * only when the owning daemon could not answer. An exact receipt read from
-   * the daemon still wins when it is reachable, since it can correct an
-   * inferred exit; this fallback just keeps a dropped connection from hiding
-   * a report this client already holds. The generation is re-selected because
-   * a resume may have started while the remote read was in flight.
-   */
-  private readCachedRemoteReport(
-    request: DurableTurnRecoveryRequest,
-    lifetime: RecoveryLifetime
-  ): RecoveredDurableTurnOutcome | undefined {
-    if (!request.machineId) {
-      return undefined;
-    }
-    const current = this.selectEligibleGeneration(request, lifetime);
-    if (!('invocation' in current)) {
-      return undefined;
-    }
-    const { invocation } = current;
-    if (
-      isResumableTaskInvocationStatus(invocation.status) ||
-      !invocation.completionReason ||
-      !invocation.finalOutput?.trim()
-    ) {
-      return undefined;
-    }
-    return {
-      status: 'recovered',
-      completionReason: invocation.completionReason,
-      finalOutput: invocation.finalOutput,
-      invocation,
-    };
-  }
-
-  private async collectDurableTurnEvidence(
-    request: DurableTurnRecoveryRequest,
-    invocation: TaskInvocationState,
-    lifetime: RecoveryLifetime
-  ): Promise<DurableTurnEvidence> {
-    return invocation.machineId
-      ? await this.readRemoteTurnEvidence(
-          request,
-          invocation.machineId,
-          lifetime
-        )
-      : await this.readLocalTurnEvidence(request, lifetime);
   }
 
   /**
@@ -828,7 +571,6 @@ export class TaskInvocationOutcomeService {
         status: 'available',
         outcome,
         finalOutput,
-        source: 'local',
       };
     } catch (error) {
       return this.classifyOperationFailure(
@@ -841,126 +583,11 @@ export class TaskInvocationOutcomeService {
   }
 
   /**
-   * Read one exact turn's outcome from the owning daemon's disk.
-   *
-   * The remote budget is whatever is left of the operation's one deadline, so
-   * connecting or waking spends the same allowance as the read itself and no
-   * layer restarts it. A peer that lacks the route is unsupported, which is
-   * an absent answer; it never falls back to loading the child's session.
-   */
-  private async readRemoteTurnEvidence(
-    request: DurableTurnRecoveryRequest,
-    machineId: string,
-    lifetime: RecoveryLifetime
-  ): Promise<DurableTurnEvidence> {
-    const resolved = await this.resolveRemoteReader(
-      request,
-      machineId,
-      lifetime
-    );
-    if (!('reader' in resolved)) {
-      return resolved;
-    }
-    const { reader } = resolved;
-
-    const remainingMs = lifetime.deadlineAtMs - lifetime.now();
-    if (remainingMs <= 0) {
-      return this.unavailable(
-        TaskOutcomeRecoveryUnavailableReason.DeadlineExceeded
-      );
-    }
-
-    try {
-      const result = await reader.getSessionTurnOutcome(
-        {
-          sessionId: request.childSessionId,
-          turnId: request.promptMessageId,
-          timeoutMs: remainingMs,
-        },
-        { signal: lifetime.operationSignal }
-      );
-      if (
-        result.sessionId !== request.childSessionId ||
-        result.turnId !== request.promptMessageId
-      ) {
-        return this.unavailable(
-          TaskOutcomeRecoveryUnavailableReason.EvidenceMissing
-        );
-      }
-      if (result.status === 'unavailable') {
-        return this.unavailable(
-          result.reason ===
-            DaemonGetSessionTurnOutcomeUnavailableReason.DeadlineExceeded
-            ? TaskOutcomeRecoveryUnavailableReason.DeadlineExceeded
-            : TaskOutcomeRecoveryUnavailableReason.EvidenceMissing
-        );
-      }
-      const outcome = normalizeAgentTurnOutcome(result.outcome);
-      if (!outcome || outcome.turnId !== request.promptMessageId) {
-        return this.unavailable(
-          TaskOutcomeRecoveryUnavailableReason.EvidenceMissing
-        );
-      }
-      return {
-        status: 'available',
-        outcome,
-        finalOutput: result.finalOutput,
-        source: 'remote',
-      };
-    } catch (error) {
-      return this.classifyOperationFailure(
-        error,
-        request,
-        lifetime,
-        'remote read'
-      );
-    }
-  }
-
-  private async resolveRemoteReader(
-    request: DurableTurnRecoveryRequest,
-    machineId: string,
-    lifetime: RecoveryLifetime
-  ): Promise<
-    { reader: RemoteTurnOutcomeReader } | UnavailableDurableTurnOutcome
-  > {
-    const connected = this.deps.getConnectedRemoteReader(machineId);
-    if (connected) {
-      return { reader: connected };
-    }
-    if (request.policy === TaskOutcomeRecoveryPolicy.PassiveRemote) {
-      return this.unavailable(
-        TaskOutcomeRecoveryUnavailableReason.RemoteUnreachable
-      );
-    }
-    const expired = this.checkLifetime(lifetime);
-    if (expired) {
-      return expired;
-    }
-    try {
-      return {
-        reader: await this.deps.connectRemoteReader(machineId, {
-          signal: lifetime.operationSignal,
-        }),
-      };
-    } catch (error) {
-      return this.classifyOperationFailure(
-        error,
-        request,
-        lifetime,
-        'remote connect'
-      );
-    }
-  }
-
-  /**
    * Commit recovered evidence under the store's generation fence.
    *
-   * A local child's report is not copied into the ledger: its transcript
-   * already holds it, and duplicating it would create a second source of
-   * truth to keep in sync. A remote child's report has nowhere else to live
-   * once its machine is unreachable, which is the existing cached-output
-   * exception rather than a new one.
+   * The report is not copied into the ledger: the child's transcript already
+   * holds it, and duplicating it would create a second source of truth to
+   * keep in sync.
    */
   private async applyDurableTurnEvidence(
     request: DurableTurnRecoveryRequest,
@@ -973,10 +600,7 @@ export class TaskInvocationOutcomeService {
         taskInvocationId: request.taskInvocationId,
         childSessionId: request.childSessionId,
         promptMessageId: request.promptMessageId,
-        completionReason: evidence.outcome.reason,
-        ...(evidence.source === 'remote' && {
-          finalOutput: evidence.finalOutput,
-        }),
+        completion: { reason: evidence.outcome.reason },
         isOperationActive: () => this.checkLifetime(lifetime) === undefined,
         onCommit: () => {
           lifetime.commitStarted = true;
@@ -1001,25 +625,13 @@ export class TaskInvocationOutcomeService {
 
     switch (applied.application) {
       case TaskInvocationRecoveryApplication.Applied:
-        return applied.invocation
-          ? {
-              status: 'recovered',
-              completionReason:
-                applied.invocation.completionReason ?? evidence.outcome.reason,
-              outcome: evidence.outcome,
-              // The ledger is the authority once the write has run: when a
-              // cached remote report survived an empty recovered answer, the
-              // caller must be handed the report that survived, not the empty
-              // text that could not replace it.
-              finalOutput:
-                evidence.source === 'remote'
-                  ? (applied.invocation.finalOutput ?? evidence.finalOutput)
-                  : evidence.finalOutput,
-              invocation: applied.invocation,
-            }
-          : this.unavailable(
-              TaskOutcomeRecoveryUnavailableReason.InvocationNotFound
-            );
+        return {
+          status: 'recovered',
+          completionReason: applied.standing.ending.reason,
+          outcome: evidence.outcome,
+          finalOutput: evidence.finalOutput,
+          invocation: applied.standing.invocation,
+        };
       case TaskInvocationRecoveryApplication.GenerationChanged:
         return this.unavailable(
           TaskOutcomeRecoveryUnavailableReason.GenerationChanged
@@ -1036,7 +648,7 @@ export class TaskInvocationOutcomeService {
           TaskOutcomeRecoveryUnavailableReason.InvocationNotFound
         );
       default:
-        return assertNever(applied.application);
+        return assertNever(applied);
     }
   }
 
@@ -1108,11 +720,11 @@ export class TaskInvocationOutcomeService {
    *
    * Expiry and cancellation are checked first because a timed-out or aborted
    * step surfaces as whatever the layer that noticed throws. Everything after
-   * that keeps its own class: an unsupported peer, absent evidence, and an
-   * auth, I/O, or protocol failure are three different answers, and none of
-   * them means the task is unknown or the child is dead. This is the single
-   * exit for ledger, transcript, and transport failures alike, which is what
-   * lets the method promise that every failure mode answers unavailable.
+   * that keeps its own class: absent evidence and an I/O failure are
+   * different answers, and neither means the task is unknown or the child is
+   * dead. This is the single exit for ledger and transcript failures alike,
+   * which is what lets the method promise that every failure mode answers
+   * unavailable.
    */
   private classifyOperationFailure(
     error: unknown,
@@ -1124,31 +736,13 @@ export class TaskInvocationOutcomeService {
     if (expired) {
       return { ...expired, cause: error };
     }
-    if (
-      error instanceof RequestTimeoutError ||
-      error instanceof SessionTranscriptDeadlineError
-    ) {
+    if (error instanceof SessionTranscriptDeadlineError) {
       return this.unavailable(
         TaskOutcomeRecoveryUnavailableReason.DeadlineExceeded,
         error
       );
     }
-    if (error instanceof OperationCanceledError) {
-      return this.unavailable(
-        TaskOutcomeRecoveryUnavailableReason.Canceled,
-        error
-      );
-    }
-    if (error instanceof DaemonMethodUnsupportedError) {
-      return this.unavailable(
-        TaskOutcomeRecoveryUnavailableReason.Unsupported,
-        error
-      );
-    }
-    if (
-      error instanceof SessionPathReadError ||
-      error instanceof SessionNotFoundError
-    ) {
+    if (error instanceof SessionPathReadError) {
       return this.unavailable(
         TaskOutcomeRecoveryUnavailableReason.EvidenceMissing,
         error
@@ -1160,7 +754,6 @@ export class TaskInvocationOutcomeService {
       parentId: request.parentSessionId,
       sessionId: request.childSessionId,
       messageId: request.promptMessageId,
-      ...(request.machineId && { machineId: request.machineId }),
       cause: error,
     });
     return this.unavailable(
@@ -1180,11 +773,9 @@ export class TaskInvocationOutcomeService {
     };
   }
 
-  /** Close a Task child on its owning daemon. */
+  /** Close a Task child on its daemon. */
   async closeSession(invocation: TaskInvocationState): Promise<void> {
-    await this.deps
-      .getDelegation(invocation.machineId)
-      .closeSession(invocation.childSessionId);
+    await this.deps.getDelegation().closeSession(invocation.childSessionId);
   }
 
   /**
@@ -1212,26 +803,13 @@ export class TaskInvocationOutcomeService {
               taskInvocationId: invocation.taskInvocationId,
               childSessionId: invocation.childSessionId,
               promptMessageId: invocation.promptMessageId,
-              machineId: invocation.machineId,
-              policy: TaskOutcomeRecoveryPolicy.PassiveRemote,
               deadlineAtMs: Date.now() + 5_000,
             })
           : undefined;
-        if (
-          recovered?.status === 'recovered' &&
-          recovered.outcome &&
-          isStillLatest()
-        ) {
-          await this.deps.reconcileOutcome({
-            taskInvocationId: invocation.taskInvocationId,
-            completionReason: recovered.outcome.reason,
-            exact: true,
-          });
-        }
         return (
           isStillLatest() &&
           (recovered?.status === 'recovered'
-            ? (recovered.outcome?.reason ?? recovered.completionReason)
+            ? recovered.completionReason
             : invocation.completionReason) ===
             AgentTurnCompletionReason.Cancelled
         );
@@ -1246,7 +824,7 @@ export class TaskInvocationOutcomeService {
       invocation,
       readFinalOutput: false,
     });
-    const delegation = this.deps.getDelegation(invocation.machineId);
+    const delegation = this.deps.getDelegation();
     if (!recovered.outcome) {
       if (!isStillLatest()) {
         return false;
@@ -1266,11 +844,11 @@ export class TaskInvocationOutcomeService {
       if (!isStillLatest()) {
         return false;
       }
-      const settled = await this.deps.reconcileOutcome({
+      const settled = await this.deps.end({
         taskInvocationId: invocation.taskInvocationId,
-        completionReason: AgentTurnCompletionReason.Cancelled,
+        completion: { reason: AgentTurnCompletionReason.Cancelled },
       });
-      return settled?.completionReason === AgentTurnCompletionReason.Cancelled;
+      return settled?.reason === AgentTurnCompletionReason.Cancelled;
     }
 
     if (isStillLatest()) {

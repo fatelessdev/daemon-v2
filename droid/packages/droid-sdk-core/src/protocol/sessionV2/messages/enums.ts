@@ -4,6 +4,11 @@ export enum MessageVisibility {
   UserOnly = 'user_only',
 }
 
+/** What a system notice reports, for readers that present one kind differently. */
+export enum SystemNoticeKind {
+  ReasoningEffortDisabled = 'reasoning_effort_disabled',
+}
+
 export enum MessageRoleNoSystem {
   User = 'user',
   Assistant = 'assistant',
@@ -25,6 +30,11 @@ export enum MessageContentBlockType {
   ToolUse = 'tool_use',
   ToolResult = 'tool_result',
   Document = 'document',
+}
+
+export enum MessageReactionAction {
+  Add = 'add',
+  Remove = 'remove',
 }
 
 export enum DocumentSourceType {

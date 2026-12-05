@@ -2,22 +2,32 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import { SessionSummaryEventSchema } from '@factory/common/session/summary';
+
 import { SessionPathReadError } from './errors.ts';
+import {
+  openTranscriptForReadSync,
+  parseTranscriptRecord,
+} from './transcript.ts';
 
 import type { SessionSummaryEvent } from '@factory/common/session/summary';
 
 export {
+  AgentTurnOutcomeDisputedError,
   SessionPathReadError,
   SessionTranscriptDeadlineError,
 } from './errors.ts';
 export {
+  mayContainJsonString,
   mergeAgentTurnOutcomeRecord,
   openTranscriptForRead,
   parseAgentTurnOutcomeRecord,
   parseTranscriptMessageRecord,
   parseTranscriptMessageRecordBuffer,
+  parseTranscriptRecord,
   readTurnMessageRecordsFromTail,
   visitTranscriptRecordBuffers,
+  visitTranscriptRecordBuffersFromHandle,
   visitTranscriptRecordBuffersReverse,
   visitTranscriptRecordBuffersReverseFromHandle,
 } from './transcript.ts';
@@ -31,8 +41,13 @@ export type {
 
 const SESSION_SUMMARY_READ_CHUNK_SIZE = 4096;
 
-function validateSessionId(sessionId: string): boolean {
+/**
+ * Whether a session id can name a file or directory of its own without
+ * leaving its parent: `.` names the parent itself.
+ */
+export function validateSessionId(sessionId: string): boolean {
   if (
+    sessionId === '.' ||
     sessionId.includes('/') ||
     sessionId.includes('\\') ||
     sessionId.includes('..') ||
@@ -157,21 +172,16 @@ export function sessionFilePathsForProjectKey({
 }
 
 /**
- * {@link readFirstJsonlLine} over a file the caller already opened, so other
- * reads of the same file version can share the handle. The handle stays open.
+ * The bounded first-line rule both readers follow. It yields each read it
+ * needs and is sent back the bytes that read returned.
  */
-export async function readFirstJsonlLineFromHandle(
-  fileHandle: fs.promises.FileHandle,
-  {
-    chunkSize,
-    maxBytes,
-    onRead,
-  }: {
-    chunkSize: number;
-    maxBytes?: number;
-    onRead?: (bytesRead: number) => void;
-  }
-): Promise<string | null> {
+function* firstJsonlLineReads({
+  chunkSize,
+  maxBytes,
+}: {
+  chunkSize: number;
+  maxBytes?: number;
+}): Generator<{ chunk: Buffer; position: number }, string | null, number> {
   const chunks: Buffer[] = [];
   let position = 0;
   let isEmptyFile = true;
@@ -182,13 +192,7 @@ export async function readFirstJsonlLineFromHandle(
         ? chunkSize
         : Math.min(chunkSize, maxBytes - position + 1);
     const chunk = Buffer.alloc(readSize);
-    const { bytesRead } = await fileHandle.read(
-      chunk,
-      0,
-      chunk.length,
-      position
-    );
-    onRead?.(bytesRead);
+    const bytesRead = yield { chunk, position };
     if (bytesRead === 0) {
       break;
     }
@@ -218,6 +222,38 @@ export async function readFirstJsonlLineFromHandle(
 }
 
 /**
+ * {@link readFirstJsonlLine} over a file the caller already opened, so other
+ * reads of the same file version can share the handle. The handle stays open.
+ */
+export async function readFirstJsonlLineFromHandle(
+  fileHandle: fs.promises.FileHandle,
+  {
+    chunkSize,
+    maxBytes,
+    onRead,
+  }: {
+    chunkSize: number;
+    maxBytes?: number;
+    onRead?: (bytesRead: number) => void;
+  }
+): Promise<string | null> {
+  const reads = firstJsonlLineReads({ chunkSize, maxBytes });
+  let step = reads.next();
+  while (!step.done) {
+    const { chunk, position } = step.value;
+    const { bytesRead } = await fileHandle.read(
+      chunk,
+      0,
+      chunk.length,
+      position
+    );
+    onRead?.(bytesRead);
+    step = reads.next(bytesRead);
+  }
+  return step.value;
+}
+
+/**
  * Reads the first line of a JSONL file with chunked reads so large transcripts
  * are never loaded in full. When maxBytes is set, rejects a longer first line
  * before retaining more than that limit. Returns the trimmed first line, or
@@ -239,14 +275,15 @@ export async function readFirstJsonlLine(
   }
 }
 
-/** Reads validated session metadata without loading the transcript body. */
-export async function readValidatedSessionSummary(
-  sessionPath: string
-): Promise<SessionSummaryEvent> {
-  const firstLine = await readFirstJsonlLine(sessionPath, {
-    chunkSize: SESSION_SUMMARY_READ_CHUNK_SIZE,
-    maxBytes: SESSION_SUMMARY_READ_CHUNK_SIZE,
-  });
+/** How much of a transcript its summary line may take. */
+const SESSION_SUMMARY_LINE_READ = {
+  chunkSize: SESSION_SUMMARY_READ_CHUNK_SIZE,
+  maxBytes: SESSION_SUMMARY_READ_CHUNK_SIZE,
+};
+
+function parseValidatedSessionSummary(
+  firstLine: string | null
+): SessionSummaryEvent {
   if (!firstLine) {
     throw new SessionPathReadError('Session transcript is missing a summary');
   }
@@ -260,8 +297,6 @@ export async function readValidatedSessionSummary(
       { cause: error }
     );
   }
-  const { SessionSummaryEventSchema } =
-    await import('@factory/common/session/summary');
   const summary = SessionSummaryEventSchema.safeParse(value);
   if (!summary.success) {
     throw new SessionPathReadError('Session transcript has an invalid summary');
@@ -269,11 +304,75 @@ export async function readValidatedSessionSummary(
   return summary.data;
 }
 
+/** Reads validated session metadata without loading the transcript body. */
+export async function readValidatedSessionSummary(
+  sessionPath: string
+): Promise<SessionSummaryEvent> {
+  return parseValidatedSessionSummary(
+    await readFirstJsonlLine(sessionPath, SESSION_SUMMARY_LINE_READ)
+  );
+}
+
 /** Read organization ownership from a valid, bounded session summary. */
 export async function readValidatedSessionOrganizationId(
   sessionPath: string
 ): Promise<string | undefined> {
   return (await readValidatedSessionSummary(sessionPath)).organizationId;
+}
+
+/**
+ * The organization the transcript `handle` holds open is claimed for, read
+ * from its first line under the bound {@link readValidatedSessionOrganizationId}
+ * reads it with: a claim always writes its summary there. Undefined for an
+ * empty file, a first line that is another record, as in a transcript that
+ * lost its summary, or a summary that names none. A first line past the
+ * bound, one that does not parse, or a summary that is not valid throws.
+ * The throw for a line that does not parse carries no parser error, which
+ * would quote the line, and the line is the session's content.
+ */
+export async function readSessionOrganizationIdFromHandle(
+  handle: fs.promises.FileHandle
+): Promise<string | undefined> {
+  const firstLine = await readFirstJsonlLineFromHandle(
+    handle,
+    SESSION_SUMMARY_LINE_READ
+  );
+  if (!firstLine) return undefined;
+  const value = parseTranscriptRecord(Buffer.from(firstLine));
+  if (value === undefined) {
+    throw new SessionPathReadError(
+      'Session transcript has an invalid first record'
+    );
+  }
+  const isSummary =
+    typeof value === 'object' &&
+    value !== null &&
+    'type' in value &&
+    value.type === 'session_start';
+  return isSummary
+    ? parseValidatedSessionSummary(firstLine).organizationId
+    : undefined;
+}
+
+/**
+ * {@link readValidatedSessionOrganizationId} without yielding to the event
+ * loop, so the read cannot queue behind other file work.
+ */
+export function readValidatedSessionOrganizationIdSync(
+  sessionPath: string
+): string | undefined {
+  const fd = openTranscriptForReadSync(sessionPath);
+  try {
+    const reads = firstJsonlLineReads(SESSION_SUMMARY_LINE_READ);
+    let step = reads.next();
+    while (!step.done) {
+      const { chunk, position } = step.value;
+      step = reads.next(fs.readSync(fd, chunk, 0, chunk.length, position));
+    }
+    return parseValidatedSessionSummary(step.value).organizationId;
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 /**

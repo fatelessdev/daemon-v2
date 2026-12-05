@@ -1,11 +1,4 @@
-import {
-  closeSync,
-  constants as fsConstants,
-  fstatSync,
-  openSync,
-  readSync,
-  readlinkSync,
-} from 'node:fs';
+import { closeSync, readSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 
 import { BuiltInThemeName } from '@factory/common/theme/enums';
@@ -24,13 +17,24 @@ import type {
   TuiBootstrap,
   TuiOptions,
 } from '@/entrypoints/tui/types';
+import { SGR_RESET } from '@/utils/constants';
 import { stripTerminalResponses } from '@/utils/earlyInput';
+import { endProgramResume } from '@/utils/programResume';
 import { TerminalAppearance } from '@/utils/terminalAppearanceDetector/enums';
+import {
+  feedTerminalInput,
+  giveTerminalBack,
+  openStdinTtyNonBlocking,
+} from '@/utils/terminalGiveBack';
 
 import type { SettingsHierarchyLevel } from '@factory/runtime/settings';
 import type { Attributes } from '@opentelemetry/api';
 
 const CTRL_C = 0x03;
+// Undoes all that startup turns on while the tap can read a Ctrl+C:
+// the truecolor probe's sentinel background, the startup shell's hidden
+// cursor, the tap's bracketed paste.
+const STARTUP_TERMINAL_RESTORE = `${SGR_RESET}${ANSI.SHOW_CURSOR}${ANSI.DISABLE_BRACKETED_PASTE}`;
 // Fast terminals answer the appearance query well inside this; a slower one
 // yields the first frame to the standard path rather than paint a theme the
 // app would then flip.
@@ -124,23 +128,16 @@ interface BootInputTap {
  * canonical buffer, already echoed by the kernel. Leaving canonical mode
  * releases them to the next read; taking that read synchronously through a
  * private non-blocking descriptor keeps them apart from anything typed
- * afterwards, which raw mode no longer echoes. The descriptor is a reopen of
- * stdin's own tty by name (as libuv does) so its `O_NONBLOCK` cannot leak to
- * the shell sharing fd 0; `/dev/fd/N` would dup the shared description and
- * `/dev/tty` cannot be checked against stdin, so the name comes from procfs
- * and other platforms yield `undefined`: nothing can be told apart there.
+ * afterwards, which raw mode no longer echoes. Where the tty has no such
+ * descriptor the drain yields `undefined`: nothing can be told apart there.
  */
 function drainCanonicalTypedAhead(): Buffer | undefined {
-  let fd: number | undefined;
+  // Keep canonical echo erasure on the procfs path. Darwin's private
+  // descriptor is for cancellation replies, not for estimating echo rows.
+  if (process.platform === 'darwin') return undefined;
+  const fd = openStdinTtyNonBlocking();
+  if (fd === undefined) return undefined;
   try {
-    const stdinFd = process.stdin.fd;
-    fd = openSync(
-      readlinkSync(`/proc/self/fd/${stdinFd}`),
-      fsConstants.O_RDONLY + fsConstants.O_NONBLOCK + fsConstants.O_NOCTTY
-    );
-    if (fstatSync(fd).rdev !== fstatSync(stdinFd).rdev) {
-      return undefined;
-    }
     const parts: Buffer[] = [];
     const buffer = Buffer.alloc(4096);
     for (;;) {
@@ -158,7 +155,7 @@ function drainCanonicalTypedAhead(): Buffer | undefined {
   } catch {
     return undefined;
   } finally {
-    if (fd !== undefined) closeSync(fd);
+    closeSync(fd);
   }
 }
 
@@ -166,10 +163,10 @@ function drainCanonicalTypedAhead(): Buffer | undefined {
  * The sequence that erases what canonical mode echoed for `typedAhead`. Each
  * completed line (Enter arrives as LF after ICRNL) moved the echo down a row,
  * and lines wider than the terminal wrapped; the erase climbs back to the
- * first echoed row and clears from there down. Control bytes echo two cells
- * wide and wide glyphs are counted as one, so a miscount always leaves junk
- * rather than erase a row that was never ours. Without a drained buffer only
- * the launch line itself is known to be ours.
+ * first echoed row and clears from there down. Counting code points only
+ * approximates columns: wide glyphs can leave echo behind, and combining
+ * marks can erase rows above the echo. Without a drained buffer only the
+ * launch line itself is known to be ours.
  */
 function canonicalEchoErase(
   typedAhead: Buffer | undefined,
@@ -191,12 +188,11 @@ function canonicalEchoErase(
  * canonical echo (typed-ahead bytes were painting on the launch line as
  * line-discipline junk) and one `readable` drain keeps every keystroke
  * through the probe window. The terminal probes start only after this tier
- * has decided (`bootInputReady`), attach their own `data` listeners beside
- * this drain (every `read()` here emits `data` to them), and leave raw mode
- * alone because they did not set it. At shell mount the buffer replays
- * through the shell's parser, which swallows the probe replies interleaved
- * with the typing; on release the same classification strips them before
- * the keystrokes go back to stdin.
+ * has decided (`bootInputReady`), hear their replies from every chunk this
+ * drain reads, and leave raw mode alone because they did not set it. At
+ * shell mount the buffer replays through the shell's parser, which swallows
+ * the probe replies interleaved with the typing; on release the same
+ * classification strips them before the keystrokes go back to stdin.
  *
  * The tap reads instead of flowing so that the stream never needs `pause()`:
  * once the drain is gone the stream simply stops reading and holds what it
@@ -210,27 +206,42 @@ function startBootInputTap(probeWindowClosed: Promise<void>): BootInputTap {
   const chunks: Buffer[] = [];
   let state: 'capturing' | 'detached' | 'committed' | 'released' = 'capturing';
   let handedOff = false;
-  let handOff: () => void;
+  let replies: ReturnType<typeof feedTerminalInput>;
   const onReadable = (): void => {
     for (
       let chunk: Buffer | null = stdin.read();
       chunk !== null;
       chunk = stdin.read()
     ) {
-      if (chunk.includes(CTRL_C)) {
+      const ctrlC = chunk.indexOf(CTRL_C);
+      if (ctrlC !== -1) {
         // Raw mode disabled the kernel's SIGINT; give the terminal back first.
+        const recognizedAt = performance.now();
         state = 'released';
-        handOff();
-        stdin.setRawMode?.(false);
-        process.exit(130);
+        stdin.removeListener('readable', onReadable);
+        try {
+          // process.exit skips exitByUser, so the record ends here.
+          endProgramResume();
+          // The Ctrl+C is a key, never part of a reply in flight around it.
+          replies.hear(chunk.subarray(0, ctrlC));
+          giveTerminalBack(
+            STARTUP_TERMINAL_RESTORE,
+            recognizedAt,
+            chunk.subarray(ctrlC + 1)
+          );
+        } finally {
+          process.exit(130);
+        }
       }
+      replies.hear(chunk);
       chunks.push(chunk);
     }
   };
-  handOff = () => {
+  const handOff = (): void => {
     if (handedOff) return;
     handedOff = true;
     stdin.removeListener('readable', onReadable);
+    replies.stop();
     stdout.write(ANSI.DISABLE_BRACKETED_PASTE);
     if (chunks.length > 0) {
       const keystrokes = stripTerminalResponses(Buffer.concat(chunks));
@@ -242,6 +253,7 @@ function startBootInputTap(probeWindowClosed: Promise<void>): BootInputTap {
   const typedAhead = drainCanonicalTypedAhead();
   stdout.write(canonicalEchoErase(typedAhead, stdout.columns));
   stdout.write(ANSI.ENABLE_BRACKETED_PASTE);
+  replies = feedTerminalInput();
   stdin.on('readable', onReadable);
   // The drained bytes go back to the head of the stream so every listener
   // (this tap, anything already listening) sees the same bytes in the same
@@ -257,6 +269,7 @@ function startBootInputTap(probeWindowClosed: Promise<void>): BootInputTap {
       if (state !== 'capturing') return [];
       state = 'detached';
       stdin.removeListener('readable', onReadable);
+      replies.stop();
       return [...chunks];
     },
     commit: () => {
@@ -441,7 +454,7 @@ export function startTuiBootstrap({
 
     // Local-only: installs callbacks that resolve the identity lazily, so a
     // failed token read must not skip it.
-    registerOrgIdentityProviders();
+    registerOrgIdentityProviders(getRuntimeAuthConfig);
 
     const token = await withStartupLatency(
       Metric.CLI_STARTUP_AUTH_TOKEN_LATENCY,
@@ -505,7 +518,17 @@ export function startTuiBootstrap({
   let skipTerminalAppearance = false;
   const settingsReady = closeStartupOperationOnFailure(
     Promise.all([environmentReady, runtimeSettingsReady]).then(async () => {
-      const { settingsService } = await import('@/services/SettingsService');
+      const [
+        { settingsService },
+        { registerCustomerHostedDeploymentProvider },
+        { getRuntimeAuthConfig },
+      ] = await Promise.all([
+        import('@/services/SettingsService'),
+        import('@/entrypoints/bootstrap/auth'),
+        import('@/environment'),
+      ]);
+      // Settings resolve here before the auth chain registers its providers.
+      registerCustomerHostedDeploymentProvider(getRuntimeAuthConfig);
       await settingsService.initialize({
         remoteReady: authSettled,
         readinessGate: featureFlagsReady,
@@ -524,49 +547,17 @@ export function startTuiBootstrap({
   const settingsLocalReady = settingsLocal.promise;
 
   // Keeps connected account providers in user settings in step with their
-  // connections.
+  // connections, and rechecks them and their models while the TUI runs.
   void settingsReady
     .then(async () => {
-      const { syncConnectedModelProviders } =
-        await import('@factory/runtime/settings');
+      const {
+        startPeriodicConnectedModelProvidersRefresh,
+        syncConnectedModelProviders,
+      } = await import('@factory/runtime/settings');
+      startPeriodicConnectedModelProvidersRefresh();
       await syncConnectedModelProviders();
     })
     .catch(() => undefined);
-
-  // Start after authoritative settings/flags, without joining render or session
-  // creation. Session setup remains the fallback for other hosts and resumes.
-  void Promise.all([settingsReady, featureFlagsReady])
-    .then(async () => {
-      const [
-        { ToolExecutionMode },
-        { resolveToolExecutionMode },
-        { settingsService },
-      ] = await Promise.all([
-        import('@factory/droid-sdk-core/protocol/shared'),
-        import('@/repl/toolExecutionMode'),
-        import('@/services/SettingsService'),
-      ]);
-      if (
-        resolveToolExecutionMode({ modelId: settingsService.getModel() }) ===
-          ToolExecutionMode.DirectOnly ||
-        // Sandbox initialization starts later in run.ts. Let session setup
-        // warm these workers instead of launching before policy is active.
-        settingsService.getSettings().general?.sandbox?.enabled
-      )
-        return;
-      const [{ prewarmReplWorker }, { getAgentWorkingDirectory }] =
-        await Promise.all([
-          import('@/repl/worker/processClient'),
-          import('@/runtime/agent/AgentRuntimeScope'),
-        ]);
-      await prewarmReplWorker({ cwd: getAgentWorkingDirectory() });
-    })
-    .catch(async (error: unknown) => {
-      const { logWarn } = await import('@factory/logging');
-      logWarn('[tui-startup] Script warmup unavailable', {
-        reason: getErrorKind(error),
-      });
-    });
 
   // Once auth has settled, every remote load's chain is running and one
   // macrotask turn lets each reach its first I/O. The flags and settings
@@ -687,7 +678,11 @@ export function startTuiBootstrap({
           async () => {
             const [
               { hasPersistedCredentialsSync },
-              { isWorkspaceTrusted, mergeHierarchyWithSessionDefaults },
+              {
+                isAgentMachine,
+                isFolderTrustGranted,
+                mergeHierarchyWithSessionDefaults,
+              },
               { LogoAnimationMode },
               { getUserTrustedFoldersFromHierarchy, resolveLogoAnimation },
               { getFolderTrustService },
@@ -721,7 +716,8 @@ export function startTuiBootstrap({
               process.cwd()
             );
             if (
-              !isWorkspaceTrusted({
+              !isAgentMachine(process.env) &&
+              !isFolderTrustGranted({
                 trustRoot,
                 trustedFolders: getUserTrustedFoldersFromHierarchy(levels),
               })
@@ -897,8 +893,11 @@ export function startTuiBootstrap({
   const tracingReady = deferredModulesReady.then(() =>
     startup.runStartupPhase(startup.phases.TracingInit, async () => {
       await environmentReady;
-      const { initCliTracing, classifyCliClientSurface } =
-        await import('@/telemetry/system/initCliTracing');
+      const [{ initCliTracing }, { classifyCliClientSurface }] =
+        await Promise.all([
+          import('@/telemetry/system/initCliTracing'),
+          import('@/telemetry/system/cliClientSurface'),
+        ]);
       await initCliTracing({ clientSurface: classifyCliClientSurface() });
     })
   );

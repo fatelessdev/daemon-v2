@@ -1,12 +1,7 @@
 import { useState, useCallback } from 'react';
 
 import { IdeConnectionStatus } from '@/hooks/enums';
-import {
-  IdeContextState,
-  IdeFileInfo,
-  IdeSelection,
-  IdeDiagnostic,
-} from '@/hooks/types';
+import { IdeContextState, IdeFileInfo, IdeSelection } from '@/hooks/types';
 import { useMountEffect } from '@/hooks/useMountEffect';
 import { IdeContextManager } from '@/services/IdeContextManager';
 import { JetBrainsIdeClient } from '@/services/JetBrainsIdeClient';
@@ -35,23 +30,6 @@ function isSameSelection(
   );
 }
 
-function areSameDiagnostics(a: IdeDiagnostic[], b: IdeDiagnostic[]): boolean {
-  if (a.length !== b.length) return false;
-  return a.every((diagA, index) => {
-    const diagB = b[index];
-    return (
-      diagA.severity === diagB.severity &&
-      diagA.message === diagB.message &&
-      diagA.source === diagB.source &&
-      diagA.code === diagB.code &&
-      diagA.range?.start?.line === diagB.range?.start?.line &&
-      diagA.range?.start?.character === diagB.range?.start?.character &&
-      diagA.range?.end?.line === diagB.range?.end?.line &&
-      diagA.range?.end?.character === diagB.range?.end?.character
-    );
-  });
-}
-
 function areSameOpenFiles(a: IdeFileInfo[], b: IdeFileInfo[]): boolean {
   if (a.length !== b.length) return false;
   return a.every((fileA, index) => isSameIdeFile(fileA, b[index]));
@@ -62,7 +40,6 @@ export function useIdeContext() {
     activeFile: null,
     activeFileSelection: null,
     openFiles: [],
-    diagnostics: {},
     connectionStatus: IdeConnectionStatus.Disconnected,
   });
 
@@ -106,34 +83,6 @@ export function useIdeContext() {
       };
     });
   }, []);
-
-  const updateDiagnostics = useCallback(
-    (filePath: string, diagnostics: IdeDiagnostic[]) => {
-      setState((prev) => {
-        // Check if diagnostics actually changed
-        const existingDiagnostics = prev.diagnostics[filePath] || [];
-        if (areSameDiagnostics(existingDiagnostics, diagnostics)) {
-          // No change, return the same state object to prevent re-render
-          return prev;
-        }
-
-        return {
-          ...prev,
-          diagnostics: {
-            ...prev.diagnostics,
-            [filePath]: diagnostics,
-          },
-        };
-      });
-    },
-    []
-  );
-
-  const getActiveFileErrorCount = useCallback(() => {
-    if (!state.activeFile) return 0;
-    const diagnostics = state.diagnostics[state.activeFile.path] || [];
-    return diagnostics.filter((d) => d.severity === 0).length;
-  }, [state.activeFile, state.diagnostics]);
 
   const getSelectedLineCount = useCallback(() => {
     if (!state.activeFileSelection) return 0;
@@ -184,7 +133,6 @@ export function useIdeContext() {
       .initialize({
         onActiveFileChange: updateActiveFile,
         onOpenFilesChange: updateOpenFiles,
-        onDiagnosticsChange: updateDiagnostics,
         onDisconnect: () => {
           setState((prev) => ({
             ...prev,
@@ -220,8 +168,6 @@ export function useIdeContext() {
     state,
     updateActiveFile,
     updateOpenFiles,
-    updateDiagnostics,
-    getActiveFileErrorCount,
     getSelectedLineCount,
     hasSelection,
     ideClient,

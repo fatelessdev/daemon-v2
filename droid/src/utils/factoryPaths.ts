@@ -6,6 +6,7 @@ import {
   DESIGN_MD_FILE_NAMES,
 } from '@factory/droid-core/core/constants';
 import { logWarn } from '@factory/logging';
+import { getFactoryEvidenceDir } from '@factory/runtime/cli/home';
 import {
   findNearestProjectFactoryDir as sharedFindNearestProjectFactoryDir,
   findProjectFactoryWithinGit as sharedFindProjectFactoryWithinGit,
@@ -84,6 +85,14 @@ async function ensureNoCollision(filePath: string): Promise<string> {
 /** Returns the user-level ~/.factory directory path for a given home (defaults to getFactoryHome()). */
 export function getUserFactoryDir(homeDir?: string): string {
   return sharedGetUserFactoryDir(homeDir);
+}
+
+/**
+ * Where a workstream session saves its outcome evidence, named by session so
+ * embeds from different sessions never point at the same file.
+ */
+export function getSessionEvidenceDir(sessionId: string): string {
+  return path.join(getFactoryEvidenceDir(), sessionId);
 }
 
 export function findProjectFactoryWithinGit(startPath?: string): {

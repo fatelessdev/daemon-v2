@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
 import { SessionStateEvent } from '@factory/daemon-sdk/session';
+import { ToolExecutionLifecyclePhase } from '@factory/droid-sdk-core/protocol/droid';
 
-import { BackgroundTaskItemType, ToolCallStatus } from '@/hooks/enums';
+import { BackgroundTaskItemType } from '@/hooks/enums';
 import type {
+  BackgroundTaskCalls,
   BackgroundTaskItem,
   HistoryMessage,
   ToolExecution,
@@ -13,10 +15,13 @@ import type {
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { getSessionService } from '@/services/SessionService';
 import type { ToolExecution as UiToolExecution } from '@/types/types';
+import { getSanitizedExecuteCommand } from '@/utils/executeCommandDisplay';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
+import { isLiveToolExecutionForTranscript } from '@/utils/transcriptLiveness';
 
-function selectLiveToolExecutions(
+function selectBackgroundTaskCalls(
   uiMessages: ReadonlyArray<HistoryMessage | UiToolExecution>
-): Map<string, ToolExecution> {
+): BackgroundTaskCalls {
   // A repeated id keeps its first position and its last row.
   const lastRowById = new Map<string, UiToolExecution>();
   for (const item of uiMessages) {
@@ -25,11 +30,30 @@ function selectLiveToolExecutions(
     }
   }
   const live = new Map<string, ToolExecution>();
+  const commandByRun = new Map<string, string>();
+  const runsOnACommand = new Set<string>();
   for (const [id, te] of lastRowById) {
+    const isLive = isLiveToolExecutionForTranscript(te);
+    const run = te.scriptExecution?.outerToolUseId;
+    // A run is named by a command it is running, else by the last one it
+    // ran: a call that was refused, or one rebuilt from history, names
+    // none. A fire-and-forget command never names its run.
     if (
-      te.status !== ToolCallStatus.Executing &&
-      te.status !== ToolCallStatus.Pending
+      run !== undefined &&
+      te.toolName === 'Execute' &&
+      te.toolInput.fireAndForget !== true &&
+      (isLive ||
+        (te.executionPhase ===
+          ToolExecutionLifecyclePhase.SettledAfterExecution &&
+          !runsOnACommand.has(run)))
     ) {
+      const command = getSanitizedExecuteCommand(te.toolInput);
+      if (command !== null) {
+        commandByRun.set(run, command);
+        if (isLive) runsOnACommand.add(run);
+      }
+    }
+    if (!isLive) {
       continue;
     }
     live.set(id, {
@@ -44,28 +68,28 @@ function selectLiveToolExecutions(
       lastUpdateAt: te.lastUpdateAt,
     });
   }
-  return live;
+  return { live, commandByRun };
 }
 
 /**
- * The panel lists only pending and executing tool calls and polls every 2 s,
- * so project them once per transcript snapshot rather than once per poll.
+ * The panel polls every 2 s, so project the transcript once per snapshot
+ * rather than once per poll.
  */
-export function createLiveToolExecutionsGetter(
+export function createBackgroundTaskCallsGetter(
   uiMessages: ReadonlyArray<HistoryMessage | UiToolExecution>
-): () => Map<string, ToolExecution> {
-  let live: Map<string, ToolExecution> | undefined;
+): () => BackgroundTaskCalls {
+  let calls: BackgroundTaskCalls | undefined;
   return () => {
-    live ??= selectLiveToolExecutions(uiMessages);
-    return live;
+    calls ??= selectBackgroundTaskCalls(uiMessages);
+    return calls;
   };
 }
 
 function collectBackgroundTasks(
-  getToolExecutions: UseBackgroundTasksParams['getToolExecutions']
+  getCalls: UseBackgroundTasksParams['getCalls']
 ): { items: BackgroundTaskItem[]; snapshot: string } {
   const sessionId = getSessionService().getCurrentSessionId();
-  const toolExecutions = getToolExecutions();
+  const { live, commandByRun } = getCalls();
 
   const result: BackgroundTaskItem[] = [];
   const processToolIds = new Set<string>();
@@ -87,7 +111,9 @@ function collectBackgroundTasks(
       result.push({
         id: `proc-${proc.id}`,
         type: BackgroundTaskItemType.Process,
-        label: proc.command,
+        label:
+          (proc.toolUseId ? commandByRun.get(proc.toolUseId) : undefined) ??
+          sanitizeTerminalDisplayText(proc.command, { stripSgr: true }),
         pid: proc.pid,
         processId: proc.id,
         // On this machine's clock, whatever the session machine's clock says.
@@ -99,24 +125,16 @@ function collectBackgroundTasks(
 
   // Task subagents show in the session roster; tool executions here are
   // limited to fire-and-forget Execute tools.
-  for (const [toolId, execution] of toolExecutions) {
-    if (
-      execution.status !== ToolCallStatus.Executing &&
-      execution.status !== ToolCallStatus.Pending
-    ) {
-      continue;
-    }
-
+  for (const [toolId, execution] of live) {
     if (
       execution.name === 'Execute' &&
       execution.input?.fireAndForget === true &&
       !processToolIds.has(toolId)
     ) {
-      const command = (execution.input?.command as string) || '';
       result.push({
         id: `exec-${toolId}`,
         type: BackgroundTaskItemType.Execute,
-        label: command,
+        label: getSanitizedExecuteCommand(execution.input) ?? '',
         detail: 'fire-and-forget',
         toolId,
         startTime: execution.startTime,
@@ -140,22 +158,22 @@ function collectBackgroundTasks(
 }
 
 export function useBackgroundTasks({
-  getToolExecutions,
+  getCalls,
 }: UseBackgroundTasksParams): UseBackgroundTasksResult {
   // Collected on mount, not after the first refresh: a panel that mounts
   // focused hands focus back while it has no tasks.
-  const [initial] = useState(() => collectBackgroundTasks(getToolExecutions));
+  const [initial] = useState(() => collectBackgroundTasks(getCalls));
   const [items, setItems] = useState<BackgroundTaskItem[]>(initial.items);
   const prevSnapshotRef = useRef<string>(initial.snapshot);
 
   const refresh = useCallback(() => {
-    const { items: next, snapshot } = collectBackgroundTasks(getToolExecutions);
+    const { items: next, snapshot } = collectBackgroundTasks(getCalls);
     // Only update state if items changed to avoid unnecessary re-renders
     if (snapshot !== prevSnapshotRef.current) {
       prevSnapshotRef.current = snapshot;
       setItems(next);
     }
-  }, [getToolExecutions]);
+  }, [getCalls]);
 
   useEffect(() => {
     refresh();

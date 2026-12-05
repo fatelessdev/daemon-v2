@@ -2,10 +2,10 @@ import { SoftwareFactoryTriageInputReportSchema } from '@factory/common/api/soft
 
 import { getAuthHeaders } from '@/api/config';
 import { fetchBackend } from '@/api/fetchBackend';
+import { AUTOMATION_RUN_ENV_RUN_SESSION_ID } from '@/services/automations/constants';
 
 interface RecordTriageInputOptions {
   automationId: string;
-  runId: string;
   messagesConsumed: string;
   occurredAt?: string;
 }
@@ -17,6 +17,20 @@ function writeStderr(message: string): void {
 }
 
 export async function run(options: RecordTriageInputOptions): Promise<void> {
+  // The report is for the run this command runs in. Execute names that run
+  // in the run variable while it exports one (a run's subagents get the
+  // run's session there); without it the command's own session is the run.
+  const runId =
+    process.env[AUTOMATION_RUN_ENV_RUN_SESSION_ID] ||
+    process.env.FACTORY_SESSION_ID;
+  if (!runId) {
+    writeStderr(
+      'Error: not inside a session; a triage input report is for the run that sends it'
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   const occurredAt =
     options.occurredAt !== undefined
       ? Number.parseInt(options.occurredAt, 10)
@@ -24,7 +38,7 @@ export async function run(options: RecordTriageInputOptions): Promise<void> {
 
   const parsed = SoftwareFactoryTriageInputReportSchema.safeParse({
     automationId: options.automationId,
-    runId: options.runId,
+    runId,
     messagesConsumed: Number.parseInt(options.messagesConsumed, 10),
     occurredAt,
   });
@@ -34,9 +48,8 @@ export async function run(options: RecordTriageInputOptions): Promise<void> {
     return;
   }
 
-  // Built-in CLI auth. The backend restricts this route to service principals,
-  // so an interactive (human) session is rejected with a 403 — this command is
-  // only usable by the scheduled triage automation, not invokable by humans.
+  // Built-in CLI auth: the report goes out with the credential this droid is
+  // signed in with, which inside a run is the run's own.
   const headers = await getAuthHeaders();
   if (!headers.Authorization) {
     writeStderr('Error: not authenticated');

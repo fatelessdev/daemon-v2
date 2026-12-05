@@ -27,7 +27,7 @@ This skill **never** uploads, submits, files, posts, emails, or transmits any fi
 
 ## How this skill runs
 
-Deep-security-review runs as a **non-interactive mission** after the §1 consent gates. Once the initial AskUser completes and the user confirms "Yes, run the deep audit," the pipeline proceeds automatically through lieutenants → protected line-anchor floor → optional prior-art enrichments (Passes 2–3) → severity jury → escalation judges (Passes 4, 5, 8 on triggered findings per §5.7) → consolidation → PoC → evidence → disclosure drafts → handoff. NO interactive prompts mid-mission. Errors and blockers are logged to `<mission-dir>/run.md` and surface only at final handoff.
+Deep-security-review runs as a **non-interactive mission** after the §1 consent gates. Once all ten §1 answers have arrived and the user confirms "Yes, run the deep audit," the pipeline proceeds automatically through lieutenants → protected line-anchor floor → optional prior-art enrichments (Passes 2–3) → severity jury → escalation judges (Passes 4, 5, 8 on triggered findings per §5.7) → consolidation → PoC → evidence → disclosure drafts → handoff. NO interactive prompts mid-mission. Errors and blockers are logged to `<mission-dir>/run.md` and surface only at final handoff.
 
 The only additional AskUser calls that may appear are **error-only exception paths** (e.g., required tooling entirely missing, or §2 detects a request to perform a forbidden external-write action). These are strictly exception handlers and should never fire in a healthy run.
 
@@ -91,7 +91,7 @@ For everything else, see the **Output format** section in the Reference appendix
 
 ### §0.6 — Tooling detection (run this before §1)
 
-Before emitting the §1 AskUser, confirm two capabilities are present:
+Before asking the §1 questions, confirm two capabilities are present:
 
 1. **`Task` tool** — required for per-area Pass 0 lieutenant parallelism, the single prior-art worker, and §7 context recursion.
 2. **`droid exec` via the Execute (shell) tool (connected mode only)** — required for the heterogeneous severity-triage jury (§3) and connected-mode escalation-tier reviewers (Passes 4/5/8), which must be pinned to specific model families (a `Task` subagent cannot pin a model). Confirm a `droid` binary is on PATH and the session can shell out.
@@ -107,74 +107,37 @@ Before emitting the §1 AskUser, confirm two capabilities are present:
 
 ---
 
-## §1 — Consent gates (single AskUser at mission start)
+## §1 — Consent gates (AskUser at mission start)
 
-Before any work begins, you MUST emit exactly **ONE** AskUser call with all ten questions in one fenced block. This is the ONLY interactive consent surface in the entire mission. After the user answers, no further AskUser calls are made (except the exception-only error paths described in "How this skill runs"). Never prompt per-finding. Never prompt mid-mission.
+Before any work begins, ask the ten questions below in three AskUser calls, sent one after another: Q1–Q4, Q5–Q8, then Q9–Q10. AskUser takes at most four questions a call. Stop after the first only when it returned Q1 = "Cancel". Together with any re-ask for a value that was not typed (below), they are the ONLY interactive consent surface in the entire mission. Do not start §5 or any later work until all ten answers have arrived. After the answers arrive, no further AskUser calls are made (except the exception-only error paths described in "How this skill runs"). Never prompt per-finding. Never prompt mid-mission.
 
-**Flag pre-parse (run before rendering the AskUser block).** The invoking message may carry inline flags that pre-fill the scoping answers below. Parse them first, then render the AskUser block with the matching options pre-selected as the suggested default (the user can still override in the prompt):
+**Flag pre-parse (run before asking).** The invoking message may carry inline flags that pre-fill the scoping answers below. Parse them first, then name each value in its question's context as the suggested answer (the user can still override it):
 
-- `--source-graph=<path>` (alias `--graph=<path>`) → pre-select Q9 with the supplied path. Pair with `--graph-mode=filter` or `--graph-mode=seed` to choose Q9's hard-filter vs priority-seed semantics (default `seed` when only a path is given).
-- `--skip-step=<id>[,<id>...]` (repeatable) → pre-select Q10 and pre-fill the skip list. Valid IDs are defined in §5.11 (`deps`, `discovery`, `prior-art`, `escalation`, `poc`, `evidence`). Unknown IDs are logged to `run.md` and ignored.
+- `--source-graph=<path>` (alias `--graph=<path>`) → suggest the supplied path for Q9. Pair with `--graph-mode=filter` or `--graph-mode=seed` to choose Q9's hard-filter vs priority-seed semantics (default `seed` when only a path is given).
+- `--skip-step=<id>[,<id>...]` (repeatable) → suggest the skip list for Q10. Valid IDs are defined in §5.11 (`deps`, `discovery`, `prior-art`, `escalation`, `poc`, `evidence`). Unknown IDs are logged to `run.md` and ignored.
 
 If the message is fully non-interactive (CI / `droid exec`), do not prompt at all: resolve every answer from flags + defaults, record them in `run.md`, and proceed.
 
-Preamble to include when rendering this prompt to the user: _"Output will also be mirrored to `~/Downloads/security-audits/<slug>-<date>/` as a convenience copy."_
+Before the first call, tell the user in text what they are consenting to: the audit may take many hours to days of compute. It runs a protected line-anchor floor on every candidate, adds prior-art enrichment when network policy permits, then runs a severity jury that decides which findings are worth deeper analysis (heterogeneous in connected mode). Extra dataflow, exploit, and red-team reviews run only on escalated findings. All output is written locally (nothing is uploaded or submitted) and mirrored to `~/Downloads/security-audits/<slug>-<date>/` as a convenience copy.
 
-```text
-1. [question] You requested a thorough deep security audit. This may take many hours to days of compute. It runs a protected line-anchor floor on every candidate, adds prior-art enrichment when network policy permits, then runs a severity jury that decides which findings are worth deeper analysis (heterogeneous in connected mode; Extra dataflow / exploit / red-team reviews run only on escalated findings. ALL output is written locally — nothing is uploaded or submitted — and mirrored to ~/Downloads/security-audits/<slug>-<date>/ as a convenience copy. Proceed?
-[topic] Confirm thorough deep audit
-[option] Yes, run the deep audit
-[option] Cancel
-2. [question] What is the target? Pick a preset or provide your own repo URL / local path via "Own answer".
-[topic] Target
-[option] Current directory (pwd)
-[option] A local repo I'll specify via Own answer
-[option] A remote GitHub URL I'll specify via Own answer
-3. [question] Pin to a specific commit for reproducibility. Pick HEAD, or pick the Specific SHA/tag option and supply the value via "Own answer".
-[topic] Commit pin
-[option] HEAD of default branch
-[option] Specific SHA (provide via Own answer)
-[option] Specific tag (provide via Own answer)
-4. [question] Areas to audit. Auto-enumerate scans every detected area; Custom lets you restrict via Own answer (comma-separated).
-[topic] Audit areas
-[option] Auto-enumerate (recommended)
-[option] Custom list (provide comma-separated via Own answer)
-5. [question] Severity floor for the rendered report. Findings BELOW the floor still appear in the raw JSON and the "informational" section.
-[topic] Severity floor
-[option] Report all (recommended)
-[option] LOW and above
-[option] MEDIUM and above
-[option] HIGH and above
-6. [question] Documentation set: how much detail should be produced?
-[topic] Documentation depth
-[option] Full (FINDINGS + JUDGE + DASHBOARD + per-finding provenance JSONs + disclosure drafts)
-[option] Minimal (JUDGE + DASHBOARD only; intermediate JSON kept but not rendered)
-[option] Raw (FINDINGS + intermediate JSONs only; no synthesized markdown)
-7. [question] PoC generation: should the audit produce exploit scripts?
-[topic] PoC mode
-[option] Skip PoC generation entirely
-[option] Generate scripts only (no execution)
-[option] Generate + auto-run in sandbox (all PoCs run silently; skips and failures logged to findings/<id>/poc/execution.log; no further prompts)
-8. [question] Evidence capture: how should reproductions be recorded? (Applied uniformly to every finding — no per-finding prompts.)
-[topic] Evidence capture
-[option] None
-[option] asciinema only (terminal cast)
-[option] asciinema + ffmpeg (terminal + screen video)
-[option] asciinema + ffmpeg + headless browser (web-app PoCs)
-9. [question] Source graph (optional): supply a call/dependency/scope graph or a source→sink path list to focus the audit on the code paths you care about. Any format is accepted (JSON nodes/edges, SARIF, SCIP, or a markdown/text path list) — the orchestrator detects it. Pick None, or provide the file path via "Own answer".
-[topic] Source graph
-[option] None — auto-enumerate the whole repo (default)
-[option] Priority seed — focus on graph nodes/paths first, still sweep the rest (provide path via Own answer)
-[option] Hard filter — audit ONLY files/symbols/paths in the graph (provide path via Own answer)
-10. [question] Skip steps to save time and tokens (optional). See §5.11 for what each ID drops; lieutenant enumeration and the line-anchor floor are never skippable. Pick None, or list IDs via "Own answer".
-[topic] Skip steps
-[option] None — run the full pipeline (default)
-[option] Skip steps I'll list via Own answer (comma-separated: deps, discovery, prior-art, escalation, poc, evidence)
-```
+Each entry gives the header, the question, what its context must say, and the options as **label** (description); write a description for any option listed without one. A value the user supplies (a path, URL, SHA, tag, or list) is typed as their own answer; the option that asks for it says so in its description.
 
-If question 1 returns "Cancel" — STOP. Print "Deep audit cancelled by user." and exit.
+1. `Confirm`: "Run the thorough deep security audit?" Context: it may take hours to days of compute, and all output stays local. Options: **Yes, run the deep audit**; **Cancel**.
+2. `Target`: "What is the target?" Options: **Current directory (pwd)**; **Another repo** (type its local path or GitHub URL).
+3. `Commit pin`: "Which commit should the audit pin for reproducibility?" Options: **HEAD of default branch**; **A specific SHA or tag** (type it).
+4. `Audit areas`: "Which areas should the audit cover?" Options: **Auto-enumerate (recommended)** (every detected area); **Custom list** (type the areas, comma-separated).
+5. `Severity`: "What severity floor should the rendered report use?" Context: findings below the floor still appear in the raw JSON and the "informational" section. Options: **Report all (recommended)**; **LOW and above**; **MEDIUM and above**; **HIGH and above**.
+6. `Docs`: "How much documentation should the audit produce?" Options: **Full** (FINDINGS + JUDGE + DASHBOARD + per-finding provenance JSONs + disclosure drafts); **Minimal** (JUDGE + DASHBOARD only; intermediate JSON kept but not rendered); **Raw** (FINDINGS + intermediate JSONs only; no synthesized markdown).
+7. `PoC mode`: "Should the audit produce exploit scripts?" Context: this answer is the only consent for PoC generation and execution. Options: **Skip PoC generation entirely**; **Generate scripts only** (no execution); **Generate + auto-run in sandbox** (all PoCs run silently; skips and failures logged to `findings/<id>/poc/execution.log`; no further prompts).
+8. `Evidence`: "How should reproductions be recorded?" Context: the choice applies uniformly to every finding, with no per-finding prompts. Options: **None**; **asciinema only** (terminal cast); **asciinema + ffmpeg** (terminal + screen video); **asciinema + ffmpeg + headless browser** (web-app PoCs).
+9. `Source graph`: "Should a source graph focus the audit?" Context: a call/dependency/scope graph or a source→sink path list in any format (JSON nodes/edges, SARIF, SCIP, or a markdown/text path list) focuses the audit on chosen code paths. Options: **None** (auto-enumerate the whole repo); **Priority seed** (type the graph path; graph nodes/paths first, then the rest); **Hard filter** (type the graph path; audit ONLY what the graph names).
+10. `Skip steps`: "Should any steps be skipped to save time and tokens?" Context: lieutenant enumeration and the line-anchor floor are never skippable; §5.11 lists what each ID drops. Options: **None** (run the full pipeline); **Skip steps** (type IDs, comma-separated: `deps`, `discovery`, `prior-art`, `escalation`, `poc`, `evidence`).
 
-Record all ten answers in `run.md` under "Consent answers." No further AskUser calls are emitted for scoping, PoC consent, per-vendor bundling, or Downloads mirroring — those are all driven from the answers above.
+If Q1 returns "Cancel" — STOP. Print "Deep audit cancelled by user." and exit.
+
+If an option that asks for a typed value (**Another repo**, **A specific SHA or tag**, **Custom list**, **Priority seed**, **Hard filter**, **Skip steps**) arrives without one, ask that question again before any work starts, and say in the question that the value has to be typed. Ask until the value arrives or the user picks another option; never resolve the missing value to the default.
+
+Record the ten answers in `run.md` under "Consent answers." No further AskUser calls are emitted for scoping, PoC consent, per-vendor bundling, or Downloads mirroring — those are all driven from the answers above.
 
 ---
 
@@ -272,9 +235,9 @@ Scope is resolved entirely from the §1 answers and the §0.4 runtime mode. **No
 
 **Answer parsing guidance:**
 
-- For options labeled "provide via Own answer" in §1, the orchestrator interprets the user's freeform string verbatim — AskUser's Own-answer mechanism already captures it alongside the selected option, so no follow-up prompt is needed.
-- If the user picks a preset that doesn't require a value (e.g., "HEAD of default branch", "Auto-enumerate (recommended)", "Report all (recommended)", "Current directory (pwd)"), the preset label resolves to a fixed value with no follow-up.
-- The worker MUST parse whichever mechanism the answer came through (preset label OR Own-answer text) and record the final resolved value (e.g., resolved local path, resolved SHA, resolved area list) in `run.md`.
+- For Q2, Q3, Q4, Q9, and Q10, the orchestrator interprets the user's typed answer verbatim, so no follow-up prompt is needed. An answer that names the default (e.g., "pwd", "HEAD", "auto", "none") resolves to that default. An option that asks for a typed value never arrives here without one: §1 asks again until it does.
+- A picked option (e.g., "Report all (recommended)") resolves to a fixed value with no follow-up. The user can also type an answer instead of picking one; parse it the same way.
+- The worker MUST record the final resolved value (e.g., resolved local path, resolved SHA, resolved area list) in `run.md`.
 - If a freeform value is malformed or cannot be resolved (e.g., SHA that does not exist, local path that doesn't exist, repo URL that fails to clone), log the error to `<mission-dir>/run.md` and surface it in the final handoff — do NOT re-prompt. The orchestrator should make a reasonable best-effort fallback (e.g., HEAD when a SHA is unresolvable) and record the fallback in `run.md`.
 
 Then create the mission directory:
@@ -568,7 +531,7 @@ Procedure:
 
 **Skip-step / graph gating (apply before area detection):** if `discovery` is in the §5.11 skip set, do NOT run the `phase1/` recon scratch phase — go straight to area detection below. If `deps` is in the skip set, OMIT the `Supply chain` area from the list below and skip its lieutenant entirely. If a §5.6 source graph is in `filter` mode, restrict each area's scope to its `graph_nodes`/`graph_paths` and skip areas with no graph coverage; in `seed` mode, keep every area but front-load its `graph_nodes`.
 
-1. Detect areas. Default areas (auto-enumerated when scope question 3 = auto):
+1. Detect areas. Default areas (auto-enumerated when §1.Q4 is the default):
 
    - Authentication
    - Authorization (auth-z, RBAC/ABAC, multi-tenancy)

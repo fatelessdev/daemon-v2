@@ -2,17 +2,19 @@ import { SlashCommandName } from '@factory/common/slash-commands';
 
 import { getI18n } from '@/i18n';
 import { PaneKind, PanePriority } from '@/panes/enums';
+import { PANE_REGISTRY } from '@/panes/registry';
 import type { ReservedSurfaceState } from '@/panes/types';
 
 /**
  * System-initiated preemption of command panes (architecture §4, invariant
  * reserved > command). When a reserved surface needs the input slot while a
- * command pane is open, the command pane is closed with a one-line receipt and
- * is NOT restored after the reserved surface resolves (manual reopen only).
+ * command pane is open, the command pane is closed, with a one-line receipt
+ * unless its state outlives it, and is NOT restored after the reserved surface
+ * resolves (manual reopen only).
  *
  * The reserved surfaces still render through the app's fallback ternary (tool
- * approval, AskUser, file-restore, mission-onboarding, folder-trust) or their
- * own panes (token-limit -> Limits, IDE prompt -> Ide), so this module only
+ * approval, AskUser, file-restore, mission-onboarding) or their own panes
+ * (token-limit -> Limits, IDE prompt -> Ide, folder-trust), so this module only
  * decides whether an open command pane must yield the slot and what receipt to
  * record. The actual close reuses `usePaneController.closePane(Preempted)`,
  * which fires `onPaneClose(pane, Preempted)` so the app-level dispatcher clears
@@ -46,13 +48,14 @@ const PANE_COMMAND_LABELS: Record<PaneKind, string> = {
   [PaneKind.Themes]: SlashCommandName.Themes,
   [PaneKind.Copy]: SlashCommandName.Copy,
   [PaneKind.Language]: SlashCommandName.Language,
+  [PaneKind.TuiDisplay]: SlashCommandName.Tui,
   [PaneKind.Login]: SlashCommandName.Login,
   [PaneKind.Rewind]: SlashCommandName.RewindConversation,
   [PaneKind.Tree]: SlashCommandName.Tree,
   [PaneKind.Limits]: SlashCommandName.Limits,
   [PaneKind.Ide]: SlashCommandName.Ide,
   [PaneKind.Btw]: SlashCommandName.Btw,
-  [PaneKind.Compress]: SlashCommandName.Compress,
+  [PaneKind.Compress]: SlashCommandName.Compact,
   [PaneKind.ArchiveConfirm]: SlashCommandName.Archive,
   [PaneKind.ExitConfirm]: SlashCommandName.Quit,
   [PaneKind.ConfirmInterrupt]: 'confirm-interrupt',
@@ -67,7 +70,6 @@ const PANE_COMMAND_LABELS: Record<PaneKind, string> = {
   [PaneKind.Commands]: SlashCommandName.Commands,
   [PaneKind.Settings]: SlashCommandName.Settings,
   [PaneKind.CustomModels]: SlashCommandName.Settings,
-  [PaneKind.Experiments]: SlashCommandName.Experiments,
   [PaneKind.Review]: SlashCommandName.Review,
   [PaneKind.CreateSkill]: SlashCommandName.CreateSkill,
   [PaneKind.Loop]: SlashCommandName.Loop,
@@ -92,6 +94,15 @@ export function formatPanePreemptionReceipt(
     label: getPaneCommandLabel(closedKind),
     reason,
   });
+}
+
+/**
+ * Whether a command pane that loses the slot, to another pane or to a reserved
+ * surface, records a transcript receipt. A pane whose state outlives it
+ * reopens as it was left, so its eviction loses nothing to record.
+ */
+export function recordsEvictionReceipt(kind: PaneKind): boolean {
+  return PANE_REGISTRY[kind].stateOutlivesPane !== true;
 }
 
 interface ReservedPreemption {

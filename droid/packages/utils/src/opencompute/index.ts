@@ -21,6 +21,25 @@ import type { ComputeDeployment } from '@factory/common/api/organization/compute
 export { OpenComputePublicApi } from './enums';
 export type { OpenComputeProviderType } from './types';
 
+/** Matches OpenCompute's go-containerregistry repository spelling without resolving tags. */
+export function canonicalBuildBaseImage(reference: string): string {
+  const [name = '', digest] = reference.split('@');
+  const repository = digest ? name : name.slice(0, name.lastIndexOf(':'));
+  const separator = repository.indexOf('/');
+  const first = separator < 0 ? '' : repository.slice(0, separator);
+  const explicitRegistry =
+    first.includes('.') || first.includes(':') || first === 'localhost';
+  const registry = explicitRegistry ? first : 'index.docker.io';
+  const path = explicitRegistry ? repository.slice(separator + 1) : repository;
+  const canonicalRegistry =
+    registry === 'docker.io' ? 'index.docker.io' : registry;
+  const canonicalPath =
+    canonicalRegistry === 'index.docker.io' && !path.includes('/')
+      ? `library/${path}`
+      : path;
+  return `${canonicalRegistry}/${canonicalPath}${digest ? `@${digest}` : ''}`;
+}
+
 /** Shared policy family, not a contract-version selector. */
 export function isOpenComputeProviderType(
   value: unknown

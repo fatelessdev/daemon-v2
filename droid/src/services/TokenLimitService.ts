@@ -6,6 +6,7 @@ import {
 import { logModelTransition } from '@factory/droid-core/llms/client/factory-router-routing';
 import { logException, logWarn } from '@factory/logging';
 import { getCustomerPremOrigin } from '@factory/runtime/auth';
+import { CredentialAvailability } from '@factory/utils/api';
 import { computeIsStandardExhausted } from '@factory/utils/billing';
 import { isDroidCoreModel } from '@factory/utils/llm';
 import {
@@ -36,6 +37,8 @@ interface ApiBucketData {
   usedPercent: number;
   windowStart: string | null;
   windowEnd: string | null;
+  /** True when the plan has no cap for this window; absent from older servers. */
+  unlimited?: boolean;
 }
 
 interface ApiPoolData {
@@ -53,6 +56,8 @@ interface ApiLimitsResponse {
   overagePreference?: OveragePreferenceValue | null;
   extraUsageAllowed?: boolean;
   canManageOverage?: boolean;
+  /** Absent from older servers; treat that as unknown, not as "no plan". */
+  hasActiveSubscription?: boolean;
 }
 
 export type BillingLimitsFetchResult =
@@ -62,6 +67,49 @@ export type BillingLimitsFetchResult =
   | { type: 'network-error' };
 
 /* eslint-enable factory/types-file-organization */
+
+function getUsageSettingsUrl(): string {
+  return `${getEnv().appBaseUrl}/settings/usage`;
+}
+
+/**
+ * Whether the org has a plan that covers Factory-managed models, or
+ * `undefined` when that is unknown (fetch failed or skipped, older server).
+ */
+export function deriveHasActiveSubscription(
+  result: BillingLimitsFetchResult
+): boolean | undefined {
+  // The response body is cast, not parsed, so a malformed value is unknown.
+  const value: unknown =
+    result.type === 'ok' ? result.data.hasActiveSubscription : undefined;
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+/**
+ * The pre-send "no plan" notice is only for orgs the server confirms have no
+ * plan and whose session has no enabled custom model to fall back on. A
+ * session on another machine can use only the models that machine reports,
+ * so this machine's settings decide only for local sessions.
+ */
+export function shouldShowNoPlanNotice({
+  hasActiveSubscription,
+  remoteSessionModels,
+  hasLocalCustomModel,
+}: {
+  hasActiveSubscription: boolean | undefined;
+  /** The remote session's catalog; undefined for a local session. */
+  remoteSessionModels:
+    | ReadonlyArray<{ isCustom: boolean; disabled?: boolean }>
+    | undefined;
+  hasLocalCustomModel: () => boolean;
+}): boolean {
+  if (hasActiveSubscription !== false) return false;
+  return remoteSessionModels
+    ? !remoteSessionModels.some(
+        (model) => model.isCustom && model.disabled !== true
+      )
+    : !hasLocalCustomModel();
+}
 
 /** Whether a token-limit choice reports an exhausted standard billing pool. */
 export function areStandardLimitsExhausted(
@@ -90,6 +138,14 @@ export async function fetchBillingLimitsRaw(): Promise<BillingLimitsFetchResult>
   }
 
   const apiConfig = getFactoryApiConfig();
+  // With no Factory credential the request can only be refused, which
+  // callers already see as a failed fetch.
+  if (
+    (await apiConfig.getCredentialAvailability?.()) ===
+    CredentialAvailability.Absent
+  ) {
+    return { type: 'network-error' };
+  }
 
   try {
     const response = await fetch(
@@ -122,22 +178,28 @@ export async function fetchBillingLimitsRaw(): Promise<BillingLimitsFetchResult>
 export async function deriveTokenLimitChoice(
   result: BillingLimitsFetchResult
 ): Promise<TokenLimitResult> {
+  const unableToFetch: TokenLimitResult = {
+    type: 'message',
+    message: getI18n().t('common:appMessages.unableToFetchLimits', {
+      url: getUsageSettingsUrl(),
+    }),
+  };
   if (result.type !== 'ok') {
-    return {
-      type: 'message',
-      message: getI18n().t('common:appMessages.unableToFetchLimits'),
-    };
+    return unableToFetch;
   }
 
   const data = result.data;
 
   const standardLimits = data.limits?.standard;
   if (!standardLimits) {
+    if (data.hasActiveSubscription === false) {
+      return {
+        type: 'message',
+        message: getI18n().t('common:appMessages.limitsNoActiveSubscription'),
+      };
+    }
     logWarn('TokenLimitService: limits.standard missing from API response');
-    return {
-      type: 'message',
-      message: getI18n().t('common:appMessages.unableToFetchLimits'),
-    };
+    return unableToFetch;
   }
 
   const extraUsageBalanceCents = data.extraUsageBalanceCents ?? 0;
@@ -241,7 +303,7 @@ export async function handleTokenLimitAction(
     if (!isCliHostedActionAvailable(getRuntimeAuthConfig)) {
       return t('commands:slashMessages.unavailableForDeployment');
     }
-    const usageUrl = `${getEnv().appBaseUrl}/settings/usage`;
+    const usageUrl = getUsageSettingsUrl();
     void import('open')
       .then((open) => open.default(usageUrl))
       .catch(() => {

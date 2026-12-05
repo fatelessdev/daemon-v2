@@ -14,6 +14,11 @@ import {
 import type { FooterHintPart } from '@/components/mission-control/types';
 import { displayWidth } from '@/utils/displayWidth';
 
+/** The footer's text as it draws: a leading space, then each hint between separators. */
+export function getFooterHintsText(parts: readonly FooterHintPart[]): string {
+  return ` ${parts.map((p) => `${p.key} ${p.label}`).join(HINT_SEPARATOR)}`;
+}
+
 export function MissionControlFooterHints({
   parts,
   contentWidth,
@@ -21,7 +26,7 @@ export function MissionControlFooterHints({
   parts: readonly FooterHintPart[];
   contentWidth: number;
 }) {
-  const footerText = ` ${parts.map((p) => `${p.key} ${p.label}`).join(HINT_SEPARATOR)}`;
+  const footerText = getFooterHintsText(parts);
   // Explicit padding keeps the row full-width so in-place repaints overwrite
   // whatever was there before.
   const padding = ' '.repeat(

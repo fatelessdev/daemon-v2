@@ -47,25 +47,21 @@ export function makeCommand(): Command {
       await runRemove(opts);
     });
 
-  cmd
-    .command('list')
-    .description('List computers registered for Remote Control')
-    .action(async () => {
-      const { runList } = await import('./run.js');
-      await runList();
-    });
-
   // SSH subcommand — delegates to the existing full ssh command implementation
   cmd
     .command('ssh')
     .description('Open SSH connection to a Remote Control computer')
     .argument('<computer-name>', 'Computer name to connect to')
+    .argument(
+      '[command...]',
+      'Command to run instead of an interactive shell (put -- before it)'
+    )
     .option('--debug', 'Enable debug output')
     .option('--proxy', 'Run as stdio proxy (for ProxyCommand)')
     .option('--port <port>', 'Target port', '22')
-    .action(async (computerName, opts) => {
+    .action(async (computerName, command: string[], opts) => {
       const { runSsh } = await import('./run.js');
-      await runSsh(computerName, opts);
+      await runSsh(computerName, opts, command);
     });
 
   cmd

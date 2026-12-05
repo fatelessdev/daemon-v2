@@ -4,13 +4,14 @@ import { logWarn } from '@factory/logging';
 import { toolResultDisplayText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { renderToolPlainText } from '@/components/tools/implementations/DefaultTool';
 import {
   ToolComponent,
   ToolComponentProps,
 } from '@/components/tools/registry/types';
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
-// eslint-disable-next-line factory/constants-file-organization
+
 export const SkillTool: ToolComponent = {
   getHeaderLabel(input: Record<string, unknown>): string {
     const skillName = input.skill as string;
@@ -18,9 +19,25 @@ export const SkillTool: ToolComponent = {
     return skillName;
   },
 
-  renderResult({ input, result, isError }: ToolComponentProps) {
+  renderResult({
+    input,
+    result,
+    isError,
+    contentWidth,
+    neverRunReason,
+  }: ToolComponentProps) {
     const skillName = input.skill as string;
     const t = getI18n().t;
+
+    // A call rejected before it ran loaded nothing, so it did not fail to
+    // load: it gives the reason it was rejected, as every view does.
+    if (neverRunReason) {
+      return renderToolPlainText({
+        text: neverRunReason,
+        mode: 'preview',
+        contentWidth,
+      });
+    }
 
     if (isError) {
       return (

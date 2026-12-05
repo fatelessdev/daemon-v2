@@ -12,20 +12,40 @@ import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import { getMcpConfigPresenceSync } from '@/services/mcp/mcpConfigPresence';
 
+type McpStatusSummary = McpStatusChangedNotification['summary'];
+
 interface UseDaemonMcpResult {
   status: McpStatus;
+  /** The active session's last daemon summary; null until the daemon reports one. */
+  summary: McpStatusSummary | null;
   retry: () => Promise<void>;
 }
 
 function getInitialMcpStatus(): McpStatus {
   try {
     return getMcpConfigPresenceSync(findGitRoot(getAgentWorkingDirectory()))
-      .hasEnabled
+      .enabledCount > 0
       ? McpStatus.Initializing
       : McpStatus.NotInitialized;
   } catch {
     return McpStatus.NotInitialized;
   }
+}
+
+function isSameSummary(
+  previous: McpStatusSummary | undefined,
+  next: McpStatusSummary
+): boolean {
+  return (
+    previous !== undefined &&
+    previous.total === next.total &&
+    previous.connected === next.connected &&
+    previous.connecting === next.connecting &&
+    previous.failed === next.failed &&
+    previous.disabled === next.disabled &&
+    previous.configError?.path === next.configError?.path &&
+    previous.configError?.message === next.configError?.message
+  );
 }
 
 /**
@@ -37,19 +57,20 @@ function getInitialMcpStatus(): McpStatus {
  * the Task tool bulk-load their own MCP servers and stream MCP_STATUS_CHANGED
  * through the same controller, so applying them unfiltered would repaint the
  * footer with a child session's Connecting/Failed state (CLI-1239). Only the
- * active session's last-known status is surfaced.
+ * active session's last-known summary is surfaced.
  */
 export function useDaemonMcp(
   activeSessionId: string | null
 ): UseDaemonMcpResult {
   const [initialStatus] = useState<McpStatus>(getInitialMcpStatus);
-  const [statusBySession, setStatusBySession] = useState<
-    ReadonlyMap<string, McpStatus>
+  const [summaryBySession, setSummaryBySession] = useState<
+    ReadonlyMap<string, McpStatusSummary>
   >(() => new Map());
 
-  const status =
-    (activeSessionId ? statusBySession.get(activeSessionId) : undefined) ??
-    initialStatus;
+  const summary =
+    (activeSessionId ? summaryBySession.get(activeSessionId) : undefined) ??
+    null;
+  const status = summary ? deriveMcpStatusFromSummary(summary) : initialStatus;
 
   useMountEffect(() => {
     // Aggregated across daemons so a remote droid's status reaches the footer.
@@ -61,12 +82,11 @@ export function useDaemonMcp(
         'summary'
       >
     ) => {
-      const derived = deriveMcpStatusFromSummary(params.summary);
-      setStatusBySession((previous) => {
-        if (previous.get(params.sessionId) === derived) {
+      setSummaryBySession((previous) => {
+        if (isSameSummary(previous.get(params.sessionId), params.summary)) {
           return previous;
         }
-        return new Map(previous).set(params.sessionId, derived);
+        return new Map(previous).set(params.sessionId, params.summary);
       });
     };
     events.on(DroidEvent.McpStatusChanged, handleStatusChanged);
@@ -79,5 +99,5 @@ export function useDaemonMcp(
     // In daemon mode, retry is a no-op — the daemon manages MCP lifecycle
   };
 
-  return { status, retry };
+  return { status, summary, retry };
 }

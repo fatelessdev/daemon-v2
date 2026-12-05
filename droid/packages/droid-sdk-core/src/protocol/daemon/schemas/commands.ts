@@ -1,8 +1,8 @@
 import z from 'zod';
 
-import { DaemonDroidMethod } from './enums';
 import { CustomCommandInfoSchema } from '../../droid';
 import { JsonRpcBaseRequestSchema } from '../../shared';
+import { DaemonDroidMethod } from './enums';
 
 // LIST_COMMANDS - get all custom slash commands for a session
 const DaemonListCommandsRequestParamsSchema = z.object({

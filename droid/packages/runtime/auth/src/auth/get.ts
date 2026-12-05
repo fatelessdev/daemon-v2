@@ -6,11 +6,23 @@ import { ACTIVE_ORGANIZATION_HEADER } from '@factory/droid-sdk-core/protocol/dro
 import { logWarn } from '@factory/logging';
 import { AuthenticationError } from '@factory/logging/errors';
 import { CredentialAvailability } from '@factory/utils/api';
+import { assertNever } from '@factory/utils/errors';
 
+import { TokenSourceType } from '../storage/common/enums';
 import { getActiveOrganizationId } from './active-organization';
-import { getCachedUser, clearUserCache } from './common/cache';
+import {
+  clearUserCache,
+  decodeWorkOSUser,
+  getCachedUser,
+  validatedAuthedUser,
+} from './common/cache';
 import { AIRGAPPED_USER } from './common/constants';
-import { AuthFailureReason } from './common/enums';
+import {
+  AuthFailureReason,
+  AuthStatusState,
+  IdentityAvailability,
+} from './common/enums';
+import { credentialHeaders } from './common/whoami';
 import { getPremUser, getRuntimePremCredentials } from './prem/client';
 import { getCustomerPremOrigin } from './prem/config';
 import { resolveOrganization } from './resolve-org';
@@ -18,27 +30,80 @@ import {
   getFreshTokenWithSource,
   getFreshTokenWithSourceOrThrowTransient,
   getTokenWithSource,
+  peekCredential,
   presentOrThrowTransient,
   resolveCredential,
+  resolveUnrefreshedCredential,
 } from './source';
-import { TokenSourceType } from '../storage/common/enums';
 
 import type {
+  CredentialResolution,
+  TokenWithSource,
+} from '../storage/common/types';
+import type {
   AuthIdentity,
+  AuthStatus,
+  AuthStatusAccount,
   AuthedUser,
   CredentialSnapshot,
   CredentialSnapshotResolution,
+  IdentityFailure,
+  IdentityResolution,
   RuntimeAuthConfig,
 } from './common/types';
+import type { AuthCredential } from '@factory/common/api/shared';
 
-/** Read the selected key proof, or one locked Prem human credential record. */
-export async function getCustomerPremAuthHeaders(
+function userOf<User>(identity: IdentityResolution<User>): User | null {
+  return identity.availability === CredentialAvailability.Present
+    ? identity.user
+    : null;
+}
+
+/**
+ * Only a sendable key whose hosted identity check went unanswered gets an
+ * outage diagnosis.
+ * A customer deployment answers for its own keys and no failure reason names
+ * its outage, so its unanswered key reads as one it did not accept.
+ */
+function identityFailureReason(
+  identity: IdentityFailure,
+  token: TokenWithSource,
   config: RuntimeAuthConfig
-): Promise<Record<string, string>> {
+): AuthFailureReason {
+  if (token.type !== TokenSourceType.ApiKey) {
+    return AuthFailureReason.Unauthenticated;
+  }
+  if (
+    identity.availability !== CredentialAvailability.Unavailable ||
+    getCustomerPremOrigin(config)
+  ) {
+    return AuthFailureReason.InvalidApiKey;
+  }
+  if (identity.reason) return identity.reason;
+  try {
+    // The runtime refuses to build a header it will not send.
+    void new Headers(credentialHeaders({ credential: token.token }));
+    return AuthFailureReason.FactoryUnavailable;
+  } catch (error) {
+    if (error instanceof TypeError) return AuthFailureReason.InvalidApiKey;
+    throw error;
+  }
+}
+
+/** Resolve customer credentials and organization together; never use a hosted identity fallback. */
+export async function getCustomerPremAuthCredential(
+  config: RuntimeAuthConfig
+): Promise<AuthCredential & { activeOrganizationId: string }> {
   if (!config.airgapEnabled && config.apiKey?.trim()) {
     const source = await getTokenWithSource(config);
     const user = source
-      ? (await getCachedUser(source, config))?.authedUser
+      ? userOf(
+          await validatedAuthedUser(
+            await getCachedUser(source, config),
+            source.token,
+            config
+          )
+        )
       : null;
     if (!source || !user?.orgId) {
       throw new AuthenticationError(
@@ -46,8 +111,8 @@ export async function getCustomerPremAuthHeaders(
       );
     }
     return {
-      Authorization: `Bearer ${source.token}`,
-      [ACTIVE_ORGANIZATION_HEADER]: user.orgId,
+      apiKey: source.token,
+      activeOrganizationId: user.orgId,
     };
   }
   const credentials = await getRuntimePremCredentials(config);
@@ -59,8 +124,19 @@ export async function getCustomerPremAuthHeaders(
     );
   }
   return {
-    Authorization: `Bearer ${credentials.accessToken}`,
-    [ACTIVE_ORGANIZATION_HEADER]: credentials.activeOrganizationId,
+    token: credentials.accessToken,
+    activeOrganizationId: credentials.activeOrganizationId,
+  };
+}
+
+/** Read the selected key proof, or one locked Prem human credential record. */
+export async function getCustomerPremAuthHeaders(
+  config: RuntimeAuthConfig
+): Promise<Record<string, string>> {
+  const credential = await getCustomerPremAuthCredential(config);
+  return {
+    Authorization: `Bearer ${credential.apiKey ?? credential.token}`,
+    [ACTIVE_ORGANIZATION_HEADER]: credential.activeOrganizationId,
   };
 }
 
@@ -102,35 +178,76 @@ export async function getAuthTokenOrThrow(
 }
 
 /**
- * Get the current authenticated user (no token refresh).
+ * The identity answered for a credential read that gave no credential:
+ * absent when there is none, and unreadable, not unavailable, when the read
+ * failed, since unavailable in an identity is a backend that did not answer.
+ */
+export function identityWithoutCredential(
+  credential: Exclude<
+    CredentialResolution,
+    { availability: CredentialAvailability.Present }
+  >
+): IdentityResolution<never> {
+  switch (credential.availability) {
+    case CredentialAvailability.Absent:
+      return { availability: CredentialAvailability.Absent };
+    case CredentialAvailability.Unavailable:
+      return { availability: IdentityAvailability.Unreadable };
+    default:
+      return assertNever(credential.availability);
+  }
+}
+
+/**
+ * The current authenticated user (no token refresh), with why there is none.
  *
  * Reads stored credentials and decodes user info locally. Does not refresh
  * expired tokens - user info (userId, orgId, email) doesn't change on refresh.
  *
  * For WorkOS tokens: Decodes user info from stored JWT (works even if expired).
- * For API keys: Returns cached user if available, or fetches via /whoami.
+ * For API keys: the user this epoch's live /whoami confirmed. A persisted
+ * seed routes requests meanwhile (see the cache's routing reads) but is
+ * never returned here; a denied key is absent, and a /whoami the backend did
+ * not answer is unavailable. A credential that cannot be read is unreadable,
+ * since nothing was asked with it; only an empty store is absent.
  *
  * Results are cached for fast subsequent reads.
- *
- * Returns null if:
- * - No credentials stored
- * - JWT is malformed
- * - API call fails (for API key auth on first call)
  */
+export async function resolveAuthedUser(
+  config: RuntimeAuthConfig
+): Promise<IdentityResolution<AuthedUser>> {
+  if (config.airgapEnabled) {
+    return {
+      availability: CredentialAvailability.Present,
+      user: AIRGAPPED_USER,
+    };
+  }
+  if (getCustomerPremOrigin(config) && !config.apiKey?.trim()) {
+    const credentials = await getRuntimePremCredentials(config);
+    return credentials
+      ? {
+          availability: CredentialAvailability.Present,
+          user: getPremUser(credentials),
+        }
+      : { availability: CredentialAvailability.Absent };
+  }
+
+  const credential = await resolveUnrefreshedCredential(config);
+  if (credential.availability !== CredentialAvailability.Present) {
+    return identityWithoutCredential(credential);
+  }
+  return validatedAuthedUser(
+    await getCachedUser(credential.token, config),
+    credential.token.token,
+    config
+  );
+}
+
+/** {@link resolveAuthedUser}'s user, or null when there is none to vouch for. */
 export async function getAuthedUser(
   config: RuntimeAuthConfig
 ): Promise<AuthedUser | null> {
-  if (config.airgapEnabled) return AIRGAPPED_USER;
-  if (getCustomerPremOrigin(config) && !config.apiKey?.trim()) {
-    const credentials = await getRuntimePremCredentials(config);
-    return credentials ? getPremUser(credentials) : null;
-  }
-
-  const tokenWithSource = await getTokenWithSource(config);
-  if (!tokenWithSource) return null;
-
-  const cached = await getCachedUser(tokenWithSource, config);
-  return cached?.authedUser ?? null;
+  return userOf(await resolveAuthedUser(config));
 }
 
 /**
@@ -138,8 +255,9 @@ export async function getAuthedUser(
  *
  * Verifies the token is usable by attempting a fresh token fetch (which
  * auto-refreshes expired WorkOS tokens) and resolving user info from it. For
- * API keys this hits /whoami, so it is the single place that detects a
- * configured-but-rejected FACTORY_API_KEY.
+ * API keys this waits for the live /whoami answer (a persisted seed routes
+ * requests meanwhile but validates nothing), so it is the single place that
+ * detects a configured-but-rejected FACTORY_API_KEY.
  *
  * If the token is valid but missing an orgId, queries the backend to check if
  * the user has been assigned to an organization. If so, refreshes the token
@@ -180,10 +298,16 @@ export async function getAuthIdentity(
     return { authenticated: false, reason: AuthFailureReason.Unauthenticated };
   }
 
-  const cached = await getCachedUser(tokenWithSource, config);
-  let user = cached?.authedUser ?? null;
+  let identity = await validatedAuthedUser(
+    await getCachedUser(tokenWithSource, config),
+    tokenWithSource.token,
+    config
+  );
 
-  if (user && !user.orgId) {
+  if (
+    identity.availability === CredentialAvailability.Present &&
+    !identity.user.orgId
+  ) {
     // JWT has no org claim -- ask the backend if the user belongs to one.
     // If found, refreshWithOrganization saves new credentials with org context.
     const orgId = await resolveOrganization(tokenWithSource.token, config);
@@ -192,26 +316,21 @@ export async function getAuthIdentity(
       clearUserCache();
       const refreshed = await getFreshTokenWithSource(config);
       if (refreshed) {
-        const updated = await getCachedUser(refreshed, config);
-        user = updated?.authedUser ?? null;
+        identity = await validatedAuthedUser(
+          await getCachedUser(refreshed, config),
+          refreshed.token,
+          config
+        );
       }
     }
   }
 
-  if (!user) {
-    // The token resolved but no user came back. For an API key that means the
-    // backend rejected the key (or a transient /whoami failure we cannot
-    // distinguish); for a WorkOS token the session is no longer usable.
-    return {
-      authenticated: false,
-      reason:
-        tokenWithSource.type === TokenSourceType.ApiKey
-          ? AuthFailureReason.InvalidApiKey
-          : AuthFailureReason.Unauthenticated,
-    };
-  }
-
-  return { authenticated: true, user };
+  return identity.availability === CredentialAvailability.Present
+    ? { authenticated: true, user: identity.user }
+    : {
+        authenticated: false,
+        reason: identityFailureReason(identity, tokenWithSource, config),
+      };
 }
 
 /**
@@ -224,7 +343,7 @@ export async function getAuthIdentity(
  * - No credentials stored
  * - Token is expired and refresh fails
  * - JWT is malformed
- * - A configured API key is rejected
+ * - A configured API key is rejected, or the backend did not answer for it
  */
 export async function getValidAuthedUser(
   config: RuntimeAuthConfig
@@ -260,8 +379,9 @@ export async function getEgressOrganizationId(
  * {@link resolveCredential} with the user the credential names, for a
  * process that hands its identity to another one. A customer record carries
  * its own verified identity; a Factory credential is decoded, or verified,
- * for its user. Nothing is read beside the one record, so a sign-in landing
- * mid-read cannot pair one login's user with another's token.
+ * for its user, and an API key has no user until the live answer confirms
+ * one (its seed names none). Nothing is read beside the one record, so a
+ * sign-in landing mid-read cannot pair one login's user with another's token.
  */
 export async function resolveCredentialSnapshot(
   config: RuntimeAuthConfig
@@ -270,10 +390,21 @@ export async function resolveCredentialSnapshot(
   if (resolution.availability !== CredentialAvailability.Present) {
     return resolution;
   }
-  const user = resolution.prem
-    ? getPremUser(resolution.prem)
-    : ((await getCachedUser(resolution.token, config))?.authedUser ?? null);
-  return { ...resolution, user };
+  if (resolution.prem) {
+    return { ...resolution, user: getPremUser(resolution.prem) };
+  }
+  const identity = await validatedAuthedUser(
+    await getCachedUser(resolution.token, config),
+    resolution.token.token,
+    config
+  );
+  return identity.availability === CredentialAvailability.Present
+    ? { ...resolution, user: identity.user }
+    : {
+        ...resolution,
+        user: null,
+        reason: identityFailureReason(identity, resolution.token, config),
+      };
 }
 
 /**
@@ -285,4 +416,71 @@ export async function getFreshCredentialSnapshot(
   config: RuntimeAuthConfig
 ): Promise<CredentialSnapshot | null> {
   return presentOrThrowTransient(await resolveCredentialSnapshot(config));
+}
+
+function describeAccount({
+  token,
+  prem,
+  activeOrganizationId,
+}: Pick<
+  CredentialSnapshot,
+  'token' | 'prem' | 'activeOrganizationId'
+>): AuthStatusAccount | null {
+  if (prem) {
+    if (!prem.activeOrganizationId) return null;
+    const { identity } = prem;
+    // The selection lives in activeOrganizationId; the IdP's
+    // identity.activeOrganization is whatever it asserted at login and is not
+    // rewritten when the user switches, so reading it names the wrong tenant.
+    const grant = identity.organizationGrants.find(
+      (candidate) => candidate.organizationId === prem.activeOrganizationId
+    );
+    const organization = grant?.fullName ?? grant?.name;
+    return {
+      label: new URL(prem.origin).host,
+      active: true,
+      ...(identity.name ? { name: identity.name } : {}),
+      ...(identity.email ? { email: identity.email } : {}),
+      ...(organization ? { organization } : {}),
+    };
+  }
+  if (token.type === TokenSourceType.ApiKey) {
+    return { label: 'Factory API key', active: true };
+  }
+  const user = decodeWorkOSUser(token.token);
+  const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ');
+  return {
+    label: 'Factory',
+    active: true,
+    ...(name ? { name } : {}),
+    ...(user?.email ? { email: user.email } : {}),
+    // The token names no organization, so the selection is the only
+    // organization fact in this record; a switch changes the status.
+    ...(activeOrganizationId ? { organizationId: activeOrganizationId } : {}),
+  };
+}
+
+/**
+ * Whether this process holds credentials it would use, and whose, read
+ * through {@link peekCredential}: no refresh, lock, or network call. A
+ * customer login without a selected organization cannot authenticate a
+ * request, so it reports unauthenticated.
+ */
+export async function getAuthStatus(
+  config: RuntimeAuthConfig
+): Promise<AuthStatus> {
+  if (config.airgapEnabled) return { state: AuthStatusState.NotRequired };
+  const resolution = await peekCredential(config);
+  if (resolution.availability !== CredentialAvailability.Present) {
+    return {
+      state:
+        resolution.availability === CredentialAvailability.Absent
+          ? AuthStatusState.Unauthenticated
+          : AuthStatusState.Unknown,
+    };
+  }
+  const account = describeAccount(resolution);
+  return account
+    ? { state: AuthStatusState.Authenticated, accounts: [account] }
+    : { state: AuthStatusState.Unauthenticated };
 }

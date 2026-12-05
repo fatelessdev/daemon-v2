@@ -4,12 +4,12 @@
 
 import { isNonRetryableHttpStatus } from '@factory/utils/api';
 
+import { WORKOS_REFRESH_TIMEOUT_MS } from '../common/constants';
+import { parseJsonResponse } from '../common/parse-response';
 import { getWorkOSApiBaseUrl } from './base-url';
 import { getWorkOSClientId } from './constants';
 import { TokenRefreshError } from './errors';
 import { TokenResponseSchema } from './login/schemas';
-import { WORKOS_REFRESH_TIMEOUT_MS } from '../common/constants';
-import { parseJsonResponse } from '../common/parse-response';
 
 import type { StoredCredentials } from '../../storage/common/types';
 import type { RuntimeAuthConfig } from '../common/types';

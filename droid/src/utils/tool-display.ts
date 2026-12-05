@@ -1,18 +1,23 @@
+import { isDroidCommandTool } from '@factory/droid-core/tools/definitions/cli';
 import {
   TOOL_DISPLAY_NAMES,
   TOOL_LLM_ID_FETCH_URL,
   TOOL_LLM_ID_WEB_SEARCH,
 } from '@factory/droid-sdk-core/protocol/tools';
+import { parseMcpToolName } from '@factory/utils/toolCallGrouping';
 
 import type { FileChangeDisplayInput } from '@/components/tools/file-change/types';
 import { getFileChangeToolLabel } from '@/components/tools/file-change/utils';
 import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
 import { getTUIToolRegistry } from '@/tools/registry';
+import { TOOL_NAMESPACE_ARROW } from '@/utils/constants';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
+import type { ExternalToolName, NamespacedToolName } from '@/utils/types';
 
 import type {
   ApplyPatchFileConfirmation,
   ApplyPatchToolConfirmationDetails,
+  McpToolConfirmationDetails,
 } from '@factory/droid-sdk-core/protocol/droid';
 
 export function getBuiltInNetworkToolInputPreview(
@@ -65,16 +70,112 @@ export function getApplyPatchConfirmationFiles(
   ];
 }
 
+/** Joins the words of a droid command's capability ("service-accounts:list"). */
+const TOOL_NAME_SEGMENT_SEPARATOR = ':';
+
+/**
+ * The MCP server or connected app that serves a tool, and the tool's name
+ * there, read from the id's spelling: "app__capability" is a connector's id
+ * and "server___tool" an MCP server's, read at its first separator. The id is
+ * the provider-safe name the allocator gave the pair, so it reads back as the
+ * pair only while the server's name holds no separator and the tool's name is
+ * provider-safe (a tool named "list.files" is spelled "list_files"). An
+ * approval carries the pair itself; see {@link getMcpConfirmationDisplayName}.
+ */
+export function getExternalToolName(
+  toolLlmId: string
+): ExternalToolName | undefined {
+  const connectorName = parseConnectorToolName(toolLlmId);
+  if (connectorName) {
+    return {
+      source: 'connector',
+      server: connectorName.app,
+      tool: connectorName.capability,
+    };
+  }
+  // The connector parser takes every id that holds "__" and no "___", so the
+  // legacy "server__tool" spelling the MCP parser also reads never reaches it.
+  const mcpName = parseMcpToolName(toolLlmId);
+  return mcpName
+    ? { source: 'mcp', server: mcpName.serverName, tool: mcpName.toolName }
+    : undefined;
+}
+
+/**
+ * A provider's tool under the server or app that serves it. Whether that is
+ * an MCP server or a connected app is not shown. Either name can come from an
+ * external catalog or an id the model wrote, so none of its control sequences
+ * or styling reaches the terminal.
+ */
+function namespaceExternalToolName({
+  server,
+  tool,
+}: Pick<ExternalToolName, 'server' | 'tool'>): NamespacedToolName {
+  return {
+    namespace: sanitizeTerminalDisplayText(server, { stripSgr: true }),
+    capability: sanitizeTerminalDisplayText(tool, { stripSgr: true }),
+  };
+}
+
+function formatNamespacedToolName({
+  namespace,
+  capability,
+}: NamespacedToolName): string {
+  return `${namespace} ${TOOL_NAMESPACE_ARROW} ${capability}`;
+}
+
+/**
+ * A tool's name as either its namespaced parts or a plain display name. A
+ * droid command is named by its registered group and words, since Script
+ * binds it under its group ("tools.evals.runs_read") and its
+ * llmId flattens kebab-case words past splitting back. An MCP tool is named
+ * by its server and tool (see {@link getExternalToolName}). Any other tool's
+ * registry or protocol display name outranks the connector shape, so a
+ * built-in whose id happens to hold "__" keeps its name.
+ */
+function resolveToolName(toolLlmId: string): NamespacedToolName | string {
+  const tool = getTUIToolRegistry().getToolByLlmId(toolLlmId);
+  if (isDroidCommandTool(tool)) {
+    const [group, ...words] = tool.droidCommand.name.split(' ');
+    return {
+      namespace: group,
+      capability: words.join(TOOL_NAME_SEGMENT_SEPARATOR),
+    };
+  }
+  const externalName = getExternalToolName(toolLlmId);
+  if (externalName?.source === 'mcp') {
+    return namespaceExternalToolName(externalName);
+  }
+  if (tool?.displayName) {
+    return tool.displayName;
+  }
+  // Tool names come from the model, so names like "constructor" must not
+  // resolve to inherited object properties.
+  const builtInDisplayName = Object.hasOwn(TOOL_DISPLAY_NAMES, toolLlmId)
+    ? TOOL_DISPLAY_NAMES[toolLlmId]
+    : undefined;
+  if (builtInDisplayName) {
+    return builtInDisplayName;
+  }
+  return externalName ? namespaceExternalToolName(externalName) : toolLlmId;
+}
+
+/** The namespaced parts of a droid command, MCP, or connector tool's name. */
+export function getNamespacedToolName(
+  toolLlmId: string
+): NamespacedToolName | null {
+  const name = resolveToolName(toolLlmId);
+  return typeof name === 'string' ? null : name;
+}
+
 /**
  * Resolves the display name for a tool given its llmId.
- * File mutation tools use their operation-based TUI presentation. For other
- * tools the hydrated registry is authoritative so runtime registrations can override
- * protocol defaults. Before hydration, built-in names come from the protocol
- * catalog so startup rendering does not depend on executor-registry readiness.
- * For MCP tools (containing "___") and connector tools ("app__capability"),
- * formats as "SERVER: Tool name" / "APP: capability" — one shared shape so the
- * two sources render identically. Names derived from external catalogs are
- * sanitized to prevent terminal control sequence injection.
+ * File mutation tools use their operation-based TUI presentation. Namespaced
+ * tools (droid commands, MCP, connectors) share the "namespace -> capability"
+ * shape. For other tools the hydrated registry is authoritative so runtime
+ * registrations can override protocol defaults. Before hydration, built-in
+ * names come from the protocol catalog so startup rendering does not depend on
+ * executor-registry readiness.
  */
 export function getDisplayNameForTool(
   toolLlmId: string,
@@ -87,39 +188,31 @@ export function getDisplayNameForTool(
     isError: context?.isError,
   });
   if (fileChangeLabel) return fileChangeLabel;
-  if (toolLlmId.includes('___')) {
-    const [serverName, ...rest] = toolLlmId.split('___');
-    const actualToolName = rest.join('___');
-    if (serverName && actualToolName) {
-      const sanitizedServer = sanitizeTerminalDisplayText(serverName);
-      const sanitizedTool = sanitizeTerminalDisplayText(actualToolName);
-      return `${sanitizedServer.toUpperCase()}: ${sanitizedTool}`;
-    }
-  }
 
-  const registry = getTUIToolRegistry();
-  const tool = registry.getToolByLlmId(toolLlmId);
-  if (tool?.displayName) {
-    return tool.displayName;
-  }
+  const name = resolveToolName(toolLlmId);
+  return typeof name === 'string' ? name : formatNamespacedToolName(name);
+}
 
-  // Tool names come from the model, so names like "constructor" must not
-  // resolve to inherited object properties.
-  const builtInDisplayName = Object.hasOwn(TOOL_DISPLAY_NAMES, toolLlmId)
-    ? TOOL_DISPLAY_NAMES[toolLlmId]
-    : undefined;
-  if (builtInDisplayName) {
-    return builtInDisplayName;
-  }
-
-  const connectorName = parseConnectorToolName(toolLlmId);
-  if (connectorName) {
-    const sanitizedApp = sanitizeTerminalDisplayText(connectorName.app);
-    const sanitizedCapability = sanitizeTerminalDisplayText(
-      connectorName.capability
-    );
-    return `${sanitizedApp.toUpperCase()}: ${sanitizedCapability}`;
-  }
-
-  return toolLlmId;
+/**
+ * The name an approval shows for a call the agent files as an MCP tool's. An
+ * MCP server's call carries the server and tool it resolved to, the pair
+ * "Always allow" keys on, which its llmId need not spell. A connector's call,
+ * like any other filed this way, carries its llmId alone.
+ */
+export function getMcpConfirmationDisplayName({
+  toolName,
+  serverName,
+  actualToolName,
+}: Pick<
+  McpToolConfirmationDetails,
+  'toolName' | 'serverName' | 'actualToolName'
+>): string {
+  return serverName && actualToolName
+    ? formatNamespacedToolName(
+        namespaceExternalToolName({
+          server: serverName,
+          tool: actualToolName,
+        })
+      )
+    : getDisplayNameForTool(toolName);
 }

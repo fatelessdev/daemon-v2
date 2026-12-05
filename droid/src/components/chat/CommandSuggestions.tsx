@@ -76,12 +76,12 @@ function CommandSuggestionsPadding({
   return (
     <>
       {isLoading ? (
-        <Text dimColor wrap="truncate-end">
+        <Text color={COLORS.text.muted} wrap="truncate-end">
           {t('chatInput.loadingCommands')}
         </Text>
       ) : null}
       {notice !== undefined ? (
-        <Text dimColor wrap="truncate-end">
+        <Text color={COLORS.text.muted} wrap="truncate-end">
           {sanitizeTerminalDisplayText(notice, { stripSgr: true })}
         </Text>
       ) : null}

@@ -11,6 +11,7 @@ import {
   ADD_FILE_MARKER,
   DELETE_FILE_MARKER,
   MOVE_TO_MARKER,
+  TYPOGRAPHIC_EQUIVALENTS,
 } from './constants';
 import { FileOperation } from './enums';
 import { PatchApplicationError } from './errors';
@@ -574,30 +575,9 @@ class PatchTextParser {
    * Normalizes text for comparison by handling Unicode variants
    */
   private static normalizeTextForComparison(text: string): string {
-    return text.normalize('NFC').replace(/./gu, (char) => {
-      const unicodeEquivalents: Record<string, string> = {
-        '-': '-',
-        '\u2010': '-',
-        '\u2011': '-',
-        '\u2012': '-',
-        '\u2013': '-',
-        '\u2014': '-',
-        '\u2212': '-',
-        '\u0022': '"',
-        '\u201C': '"',
-        '\u201D': '"',
-        '\u201E': '"',
-        '\u00AB': '"',
-        '\u00BB': '"',
-        '\u0027': "'",
-        '\u2018': "'",
-        '\u2019': "'",
-        '\u201B': "'",
-        '\u00A0': ' ',
-        '\u202F': ' ',
-      };
-      return unicodeEquivalents[char] ?? char;
-    });
+    return text
+      .normalize('NFC')
+      .replace(/./gu, (char) => TYPOGRAPHIC_EQUIVALENTS[char] ?? char);
   }
 
   /**

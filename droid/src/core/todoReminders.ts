@@ -1,4 +1,5 @@
 import { SESSION_TAG_BTW_FORK } from '@factory/common/session';
+import { SYSTEM_REMINDER_START } from '@factory/droid-sdk-core/protocol/droid';
 import {
   ContentBlock,
   FactoryDroidMessage,
@@ -11,10 +12,19 @@ import {
 } from '@factory/utils/messages';
 import { hasSubagentSessionTag } from '@factory/utils/session';
 
+import {
+  TODO_COMPLETION_REMINDER,
+  TODO_COMPLETION_REMINDER_LEAD,
+  TODO_STALE_REMINDER_LEAD,
+  TODO_WRITE_NOT_CALLED_REMINDER,
+  TODO_WRITE_NOT_CALLED_REMINDER_LEAD,
+} from '@/hooks/constants';
+import { wrapInSystemReminder } from '@/utils/systemReminderUtils';
 import { parseTodosInput } from '@/utils/todo-utils';
 
 import type { TodoWriteToolParams } from '@factory/droid-core/tools/definitions/todo';
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
+import type { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 
 /**
  * Plan nudges belong to the session that owns the plan. Subagents hand their
@@ -187,5 +197,42 @@ export function shouldSendTodoCompletionReminder(
     !planFreshlyUpdated &&
     !!todoState &&
     hasPendingTodos(todoState.todos)
+  );
+}
+
+const TODO_WRITE_REMINDER_OPENINGS = [
+  TODO_WRITE_NOT_CALLED_REMINDER_LEAD,
+  TODO_STALE_REMINDER_LEAD,
+  TODO_COMPLETION_REMINDER_LEAD,
+  // Wordings older transcripts still carry.
+  'IMPORTANT: TodoWrite was not called yet.',
+  'This session has run several tool calls with no todo list.',
+  "IMPORTANT: Your todo list has pending items but hasn't been updated",
+  'IMPORTANT: It looks like you may have completed the user-facing turn, but the current TodoWrite plan still has pending or in-progress items.',
+].map((lead) => `${SYSTEM_REMINDER_START}${lead}`);
+
+export function buildTodoWriteSuggestion(mode: ToolExecutionMode): string {
+  return wrapInSystemReminder(TODO_WRITE_NOT_CALLED_REMINDER[mode]);
+}
+
+export function buildStaleTodoReminder(toolCallCount: number): string {
+  return wrapInSystemReminder(
+    `${TODO_STALE_REMINDER_LEAD} ${toolCallCount} tool calls. Update it to reflect current progress.`
+  );
+}
+
+export function buildTodoCompletionReminder(mode: ToolExecutionMode): string {
+  return wrapInSystemReminder(TODO_COMPLETION_REMINDER[mode]);
+}
+
+/**
+ * Whether a reminder block opens as a TodoWrite nudge (no plan yet, stale
+ * plan, open plan at the end of a turn) in a wording the CLI writes or once
+ * wrote. Each nudge is stated again from the live plan and never from an
+ * earlier copy, so a copy can be dropped wherever it no longer applies.
+ */
+export function isTodoWriteReminder(text: string): boolean {
+  return TODO_WRITE_REMINDER_OPENINGS.some((opening) =>
+    text.startsWith(opening)
   );
 }

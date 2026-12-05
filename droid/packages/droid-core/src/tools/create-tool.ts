@@ -3,7 +3,7 @@ import zodToJsonSchema from 'zod-to-json-schema';
 
 import { GenericToolExecutionOutputSchema } from '@factory/common/session';
 
-import { FactoryTool, InputJSONSchema } from './types';
+import { FactoryTool, InputJSONSchema, ScriptPath } from './types';
 
 type CreateToolParams<TInputSchema extends z.ZodTypeAny> = Omit<
   FactoryTool,
@@ -13,8 +13,11 @@ type CreateToolParams<TInputSchema extends z.ZodTypeAny> = Omit<
   | 'streamingSchemas'
   | 'isMcpTool'
   | 'source'
+  | 'scriptPath'
 > & {
   inputSchema: TInputSchema;
+  /** Defaults to `[llmId]`, a root binding such as `tools.Read`. */
+  scriptPath?: ScriptPath;
   // Optional schema to send to LLM (defaults to inputSchema if not provided)
   // Useful when you want to simplify what the LLM sees while keeping
   // executor flexibility to handle edge cases
@@ -42,6 +45,7 @@ export function createTool<TInputSchema extends z.ZodTypeAny>(
   let inputJsonSchema: InputJSONSchema | undefined;
   const newTool: FactoryTool<TInputSchema> = {
     ...tool,
+    scriptPath: tool.scriptPath ?? [tool.llmId],
     get inputSchema(): InputJSONSchema {
       inputJsonSchema ??= zodToJsonSchema(llmInputZodSchema) as InputJSONSchema;
       return inputJsonSchema;

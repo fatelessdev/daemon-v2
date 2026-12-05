@@ -35,6 +35,10 @@ const MAX_INVOCATIONS = 64;
 // collides with command text.
 const SUBSTITUTION_MARK = '\0';
 
+// Stands in for a substitution's output in runtime extraction: a word whose
+// spelling no rule proves, as the shell would expand it.
+const UNKNOWN_SUBSTITUTION_WORD = '$__unknown_substitution__';
+
 // Stands in for a removed heredoc redirect, so the command it belongs to
 // keeps its stdin source. NUL again keeps it apart from command text.
 const HEREDOC_STDIN_MARK = '\0<<';
@@ -58,10 +62,14 @@ interface SubstitutionExtraction {
   outer: string;
   /** Bodies of command and process substitutions */
   bodies: string[];
-  complete: boolean;
 }
 
-function findClosingParen(command: string, startIndex: number): number {
+export function findClosingBracket(
+  command: string,
+  startIndex: number,
+  open: '(' | '{'
+): number {
+  const close = open === '(' ? ')' : '}';
   let depth = 1;
   let inSingleQuotes = false;
   let inDoubleQuotes = false;
@@ -78,8 +86,8 @@ function findClosingParen(command: string, startIndex: number): number {
     } else if (char === '"' && !inSingleQuotes) {
       inDoubleQuotes = !inDoubleQuotes;
     } else if (!inSingleQuotes && !inDoubleQuotes) {
-      if (char === '(') depth++;
-      if (char === ')') {
+      if (char === open) depth++;
+      if (char === close) {
         depth--;
         if (depth === 0) return i;
       }
@@ -115,8 +123,11 @@ const GLUED_SUBSHELL_KEYWORD =
  * outside runtime mode, subshell bodies, then blank their spans in the
  * returned outer command.
  * In rules mode, heredoc data exposes only unquoted command substitutions.
+ * Runtime mode (`runtimeOnly`) is the runtime walk's: each substitution
+ * becomes one unknown word, subshell bodies stay for the walk to read, and
+ * comments, `${…}`, arithmetic and here-documents are not tracked.
  */
-function extractSubstitutionBodies(
+export function extractSubstitutionBodies(
   command: string,
   respectHeredocs: boolean,
   runtimeOnly: boolean
@@ -134,11 +145,10 @@ function extractSubstitutionBodies(
   let inDoubleQuotes = false;
   let inHeredoc = false;
   let i = 0;
-  let complete = true;
   // Keep an active expansion in the outer argv rather than inventing literals
   // by joining the words on either side of a removed substitution.
   const substitutionWord = runtimeOnly
-    ? '$__unknown_substitution__'
+    ? UNKNOWN_SUBSTITUTION_WORD
     : respectHeredocs
       ? ' '
       : SUBSTITUTION_MARK;
@@ -195,7 +205,7 @@ function extractSubstitutionBodies(
         command[i + 1] === '(' &&
         i > arithmeticEnd
       ) {
-        arithmeticEnd = findClosingParen(command, i + 1);
+        arithmeticEnd = findClosingBracket(command, i + 1, '(');
       }
       if (
         heredocOrderIsKnown &&
@@ -266,8 +276,7 @@ function extractSubstitutionBodies(
     }
 
     if (!inSingleQuotes && char === '$' && command[i + 1] === '(') {
-      const end = findClosingParen(command, i + 2);
-      if (end === command.length) complete = false;
+      const end = findClosingBracket(command, i + 2, '(');
       bodies.push(command.slice(i + 2, end));
       outer += substitutionText(heredoc, end);
       atWordStart = false;
@@ -282,8 +291,7 @@ function extractSubstitutionBodies(
       (char === '<' || char === '>') &&
       command[i + 1] === '('
     ) {
-      const end = findClosingParen(command, i + 2);
-      if (end === command.length) complete = false;
+      const end = findClosingBracket(command, i + 2, '(');
       bodies.push(command.slice(i + 2, end));
       outer += substitutionText(heredoc, end);
       atWordStart = false;
@@ -293,7 +301,6 @@ function extractSubstitutionBodies(
 
     if (!inSingleQuotes && char === '`') {
       const end = findClosingBacktick(command, i + 1);
-      if (end === command.length) complete = false;
       // Inside backticks the shell unescapes \` \$ \\ before re-parsing,
       // which is how backtick substitutions nest.
       bodies.push(command.slice(i + 1, end).replace(/\\([`$\\])/g, '$1'));
@@ -315,7 +322,8 @@ function extractSubstitutionBodies(
     }
 
     // A `(` in command position opens a subshell, whose body runs just like
-    // a substitution's. `((` is arithmetic and `()` defines a function.
+    // a substitution's. `((` is arithmetic and `()` defines a function. The
+    // runtime walk reads a subshell statement itself, so its body stays.
     if (
       !runtimeOnly &&
       !heredoc &&
@@ -326,10 +334,9 @@ function extractSubstitutionBodies(
       command[i + 1] !== '(' &&
       (legacyHeredocMask === undefined || legacyHeredocMask[i] === '(')
     ) {
-      const end = findClosingParen(command, i + 1);
+      const end = findClosingBracket(command, i + 1, '(');
       const body = command.slice(i + 1, end);
       if (body.trim()) {
-        if (end === command.length) complete = false;
         bodies.push(body);
         outer += ' ';
         i = end + 1;
@@ -347,93 +354,7 @@ function extractSubstitutionBodies(
     i++;
   }
 
-  return {
-    outer,
-    bodies,
-    complete: complete && !inSingleQuotes && !inDoubleQuotes,
-  };
-}
-
-const UNSUPPORTED_RUNTIME_COMMANDS = new Set([
-  'if',
-  'then',
-  'else',
-  'elif',
-  'fi',
-  'for',
-  'while',
-  'until',
-  'do',
-  'done',
-  'case',
-  'esac',
-  'function',
-  'select',
-  'in',
-  '!',
-  'eval',
-  'alias',
-  'unalias',
-  'source',
-  '.',
-  'export',
-  'unset',
-  'read',
-  'set',
-  'builtin',
-  'command',
-  'exec',
-  'trap',
-  'typeset',
-  'declare',
-  'local',
-  'enable',
-]);
-
-/** Reject syntax the best-effort splitter cannot establish as executable code. */
-function hasSimpleRuntimeContext(command: string): boolean {
-  let quote = '';
-  let hasWord = false;
-  let needsCommand = false;
-  for (let index = 0; index < command.length; index++) {
-    const char = command[index]!;
-    // Avoid tokenizer/shell disagreements, including escaped newlines.
-    if (char === '\\') return false;
-    if (quote) {
-      if (char === quote) quote = '';
-    } else if (char === "'" || char === '"') {
-      quote = char;
-      hasWord = true;
-    } else if (
-      /[(){}<>\r]/.test(char) ||
-      (char === '#' &&
-        (index === 0 || /[ \t\n;&|]/.test(command[index - 1]!))) ||
-      (/\s/.test(char) && ![' ', '\t', '\n'].includes(char))
-    ) {
-      return false;
-    } else if (/[;&|]/.test(char)) {
-      if (!hasWord) return false;
-      const doubled = command[index + 1] === char;
-      if (char === '&' && !doubled) return false;
-      if (char !== ';' && doubled) index++;
-      hasWord = false;
-      needsCommand = char !== ';';
-    } else if (char === '\n') {
-      if (hasWord) needsCommand = false;
-      hasWord = false;
-    } else if (char !== ' ' && char !== '\t') {
-      hasWord = true;
-    }
-  }
-  if (quote || (needsCommand && !hasWord)) return false;
-  return splitCommands(command, false).every((segment) => {
-    const first = tokenizeRespectingQuotes(segment)[0] ?? '';
-    return (
-      !wordHasUnprovenSpelling(first) &&
-      !UNSUPPORTED_RUNTIME_COMMANDS.has(dequoteShellWord(first)) &&
-      !/^[A-Za-z_][A-Za-z0-9_]*=/.test(first)
-    );
-  });
+  return { outer, bodies };
 }
 
 /**
@@ -591,8 +512,6 @@ interface ExtractInvocationsOptions {
    * which invocations had one as a whole word.
    */
   respectHeredocs?: boolean;
-  /** Runtime findings skip heredoc-marked inputs and wrapper/payload guesses. */
-  runtimeOnly?: boolean;
 }
 
 interface InvocationContext extends Required<ExtractInvocationsOptions> {
@@ -685,27 +604,20 @@ function collectInvocations(
   }
 
   if (typeof commandOrWords === 'string') {
-    const { outer, bodies, complete } = extractSubstitutionBodies(
+    const { outer, bodies } = extractSubstitutionBodies(
       commandOrWords,
-      context.respectHeredocs && !context.runtimeOnly,
-      context.runtimeOnly
+      context.respectHeredocs,
+      false
     );
-    if (context.runtimeOnly && (!complete || !hasSimpleRuntimeContext(outer)))
-      return;
-    if (!context.runtimeOnly) {
-      for (const body of bodies) {
-        collectInvocations(body, depth + 1, context, acc);
-      }
+    for (const body of bodies) {
+      collectInvocations(body, depth + 1, context, acc);
     }
     // Marked substitutions pin uncertainty to the segments that hold them.
-    const marksSubstitutions = !context.respectHeredocs && !context.runtimeOnly;
+    const marksSubstitutions = !context.respectHeredocs;
     const substitutedContext = { ...context, hasUnprovenArgs: true };
-    // Runtime mode skips heredoc inputs entirely. Explicit rules remove known
-    // heredocs above and leave uncertain ones visible to their existing matcher.
-    for (const segment of splitCommands(
-      outer,
-      !context.respectHeredocs && !context.runtimeOnly
-    )) {
+    // Explicit rules remove known heredocs above and leave uncertain ones
+    // visible to their existing matcher.
+    for (const segment of splitCommands(outer, !context.respectHeredocs)) {
       const trimmed = segment.trim();
       if (!trimmed) continue;
       const tokens = splitGluedCaseArmPatterns(
@@ -739,9 +651,7 @@ function collectInvocations(
     return;
   }
 
-  const expandedEnvWords = context.runtimeOnly
-    ? undefined
-    : expandEnvSplitStringWords(commandOrWords);
+  const expandedEnvWords = expandEnvSplitStringWords(commandOrWords);
   if (expandedEnvWords) {
     collectInvocations(expandedEnvWords.join(' '), depth + 1, context, acc);
     return;
@@ -752,11 +662,6 @@ function collectInvocations(
     true
   );
   if (cmdIndex === -1) return;
-  if (
-    context.runtimeOnly &&
-    (cmdIndex !== 0 || wordHasUnprovenSpelling(commandOrWords[0]!))
-  )
-    return;
 
   const commandWord = commandOrWords[cmdIndex];
   if (commandWord === undefined) return;
@@ -772,11 +677,10 @@ function collectInvocations(
   }
   const executableName = normalizeExecutableToken(commandWord);
   if (!executableName) return;
-  if (!context.runtimeOnly && wordHasUnprovenSpelling(commandWord)) {
+  if (wordHasUnprovenSpelling(commandWord)) {
     acc.incomplete = true;
   }
   recordInvocation(commandOrWords.slice(cmdIndex), context, acc);
-  if (context.runtimeOnly) return;
 
   const rawArgs = commandOrWords.slice(cmdIndex + 1);
   // Words around the outer command are not arguments of the commands it runs.
@@ -810,12 +714,7 @@ export function extractExecutableInvocationsWithContext(
   fullCommand: string,
   options?: ExtractInvocationsOptions
 ): InvocationExtraction {
-  if (
-    typeof fullCommand !== 'string' ||
-    !fullCommand.trim() ||
-    // No heredoc boundary recovery in runtime safety, even for quoted markers.
-    (options?.runtimeOnly && fullCommand.includes('<<'))
-  ) {
+  if (typeof fullCommand !== 'string' || !fullCommand.trim()) {
     return { invocations: [], incomplete: false };
   }
   const acc: InvocationAccumulator = {
@@ -823,20 +722,15 @@ export function extractExecutableInvocationsWithContext(
     incomplete: false,
     seen: new Map(),
   };
-  collectInvocations(
-    fullCommand,
-    0,
-    {
-      dequoteArguments: options?.dequoteArguments ?? true,
-      preserveExecutablePath: options?.preserveExecutablePath ?? false,
-      respectHeredocs: options?.respectHeredocs ?? false,
-      runtimeOnly: options?.runtimeOnly ?? false,
-      hasUnprovenArgs: false,
-      stdinIsHeredoc: false,
-      hasSubstitutionWord: false,
-    },
-    acc
-  );
+  const context: InvocationContext = {
+    dequoteArguments: options?.dequoteArguments ?? true,
+    preserveExecutablePath: options?.preserveExecutablePath ?? false,
+    respectHeredocs: options?.respectHeredocs ?? false,
+    hasUnprovenArgs: false,
+    stdinIsHeredoc: false,
+    hasSubstitutionWord: false,
+  };
+  collectInvocations(fullCommand, 0, context, acc);
   return { invocations: acc.invocations, incomplete: acc.incomplete };
 }
 

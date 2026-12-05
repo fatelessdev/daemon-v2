@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
 
 import { MetaError } from '@factory/logging/errors';
 
@@ -6,14 +7,18 @@ import {
   type AgentCrashSignal,
   AgentProcessHostKind,
 } from '@/runtime/agent/enums';
+import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
 import type {
   AgentMemoryUsage,
   AgentProcessHost,
   AgentShutdownHookOptions,
   AgentTerminalStream,
+  ExecLimits,
   InProcessAgentLifecycle,
   InProcessAgentState,
 } from '@/runtime/agent/types';
+
+import type { SessionCheckoutHold } from '@factory/runtime/git';
 
 interface AgentShutdownHookEntry {
   readonly hook: () => Promise<void> | void;
@@ -92,6 +97,10 @@ export class InProcessHost implements AgentProcessHost {
 
   private lifecycle: InProcessAgentLifecycle | undefined;
 
+  private workingDirectoryHold: SessionCheckoutHold | undefined;
+
+  private hostedSessionId: string | undefined;
+
   private readonly state: InProcessAgentState;
 
   constructor(state: InProcessAgentState) {
@@ -109,8 +118,42 @@ export class InProcessHost implements AgentProcessHost {
     return this.state.cwd;
   }
 
-  chdir(directory: string): Promise<void> {
-    return this.state.setWorkingDirectory(directory);
+  async chdir(directory: string, hold: SessionCheckoutHold): Promise<void> {
+    let cleanup: Promise<void>;
+    try {
+      if (!fs.statSync(directory).isDirectory()) {
+        throw new MetaError('Working directory is not a directory', {
+          path: directory,
+        });
+      }
+      cleanup = this.state.setWorkingDirectory(directory);
+    } catch (error) {
+      hold.release();
+      throw error;
+    }
+    if (this.hostedSessionId !== undefined) {
+      hold.hostSession(this.hostedSessionId);
+    }
+    const left = this.workingDirectoryHold;
+    this.workingDirectoryHold = hold;
+    // What the directory it left owned is still stopping there, so that
+    // directory stays held until it has, whether or not it stopped cleanly.
+    try {
+      await cleanup;
+    } finally {
+      left?.release();
+    }
+  }
+
+  hostSession(sessionId: string | undefined): void {
+    this.hostedSessionId = sessionId;
+    this.workingDirectoryHold?.hostSession(sessionId);
+  }
+
+  /** The process lives on after this agent, so its hold cannot wait for exit. */
+  releaseWorkingDirectory(): void {
+    this.workingDirectoryHold?.release();
+    this.workingDirectoryHold = undefined;
   }
 
   getEnv(name: string): string | undefined {
@@ -123,6 +166,21 @@ export class InProcessHost implements AgentProcessHost {
 
   env(): NodeJS.ProcessEnv {
     return this.state.applyEnvironmentOverrides(process.env);
+  }
+
+  setSessionExports(exports: ReadonlyMap<string, string>): void {
+    this.state.setSessionExports(exports);
+  }
+
+  withoutSessionExports(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    return this.state.applyEnvironmentOverrides(
+      getOwnedProcessHost().withoutSessionExports(env),
+      { sessionExports: false }
+    );
+  }
+
+  execLimits(): ExecLimits {
+    return getOwnedProcessHost().execLimits();
   }
 
   uptimeMs(): number {

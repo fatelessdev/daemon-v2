@@ -1,7 +1,11 @@
 import { Command, Option } from 'commander';
 
 import { addFlagGatedCommand } from '@/entrypoints/bootstrap/gatedCommand';
-import { markLaunchPath, parsePositiveInt } from '@/utils/commanderParsers';
+import {
+  markLaunchPath,
+  parsePositiveInt,
+  parseUuid,
+} from '@/utils/commanderParsers';
 
 /**
  * `droid space` exercises the Prem shared-context API (spaces, documents,
@@ -92,7 +96,7 @@ export function makeCommand(): Command {
   docCmd
     .command('get')
     .description(
-      'Read a document body and its version together by ID, or by --path; for an image or PDF, its metadata and, once this machine has synced the space (droid space sync), the path of its copy of the file'
+      'Read a document body and its version together by ID, or by --path; for an image, PDF or ZIP, its metadata and, once this machine has synced the space (droid space sync), the path of its copy of the file'
     )
     .argument('<spaceId>', 'Space ID')
     .argument('[documentId]', 'Document ID')
@@ -204,7 +208,7 @@ export function makeCommand(): Command {
       markLaunchPath(
         new Option(
           '--file <file>',
-          'Read the body, or a PNG, JPEG, GIF, WEBP or PDF file, from this file instead of stdin'
+          'Read the body, or a PNG, JPEG, GIF, WEBP, PDF or ZIP file, from this file instead of stdin'
         )
       )
     )
@@ -373,6 +377,177 @@ export function makeCommand(): Command {
         await runReadSession(spaceId, sessionId, command.optsWithGlobals());
       }
     );
+
+  // ── Comments ───────────────────────────────────────────────────────────
+
+  // A command made with `new Command` inherits nothing, so it copies the JSON
+  // parser-error output its siblings get from `.command()`.
+  const commentCmd = new Command('comment')
+    .description(
+      'Read, reply to, resolve, reopen, edit and delete comments on documents'
+    )
+    .copyInheritedSettings(spaceCmd);
+
+  commentCmd
+    .command('list')
+    .description(
+      'List open comment threads, Outdated ones marked; agents get XML blocks'
+    )
+    .argument('<spaceId>', 'Space ID')
+    .option('--path <path>', "Only this document's threads")
+    .option('--include-resolved', 'Also list resolved threads')
+    .option(
+      '--limit <n>',
+      'Threads per page (default 20, max 100)',
+      parsePositiveInt
+    )
+    .option('--cursor <cursor>', 'Cursor from a previous page')
+    .option('--all', 'Every thread, without paging')
+    .option('--json', 'Print JSON')
+    .action(async (spaceId: string, _options, command: Command) => {
+      const { runListComments } = await import('./comment-run.js');
+      await runListComments(spaceId, command.optsWithGlobals());
+    });
+
+  commentCmd
+    .command('get')
+    .description('Read one comment thread with every comment')
+    .argument('<spaceId>', 'Space ID')
+    .argument('<threadId>', 'Thread ID, as list prints it', parseUuid)
+    .option('--json', 'Print JSON')
+    .action(
+      async (spaceId: string, threadId: string, _options, command: Command) => {
+        const { runGetComment } = await import('./comment-run.js');
+        await runGetComment(spaceId, threadId, command.optsWithGlobals());
+      }
+    );
+
+  commentCmd
+    .command('reply')
+    .description(
+      'Reply to a comment thread from --text, --file or stdin; a reply to a resolved thread reopens it'
+    )
+    .argument('<spaceId>', 'Space ID')
+    .argument('<threadId>', 'Thread ID, as list prints it', parseUuid)
+    .addOption(new Option('--text <text>', 'Reply text').conflicts('file'))
+    .addOption(
+      markLaunchPath(
+        new Option(
+          '--file <file>',
+          'Read the reply from this file instead of stdin'
+        )
+      )
+    )
+    .option('--json', 'Print JSON')
+    .action(
+      async (spaceId: string, threadId: string, _options, command: Command) => {
+        const { runReplyComment } = await import('./comment-run.js');
+        await runReplyComment(spaceId, threadId, command.optsWithGlobals());
+      }
+    );
+
+  commentCmd
+    .command('edit')
+    .description(
+      'Replace the text of your own comment from --text, --file or stdin'
+    )
+    .argument('<spaceId>', 'Space ID')
+    .argument('<threadId>', 'Thread ID, as list prints it', parseUuid)
+    .argument('<commentId>', 'Comment ID, as list --json prints it', parseUuid)
+    .addOption(new Option('--text <text>', 'New text').conflicts('file'))
+    .addOption(
+      markLaunchPath(
+        new Option(
+          '--file <file>',
+          'Read the new text from this file instead of stdin'
+        )
+      )
+    )
+    .option('--json', 'Print JSON')
+    .action(
+      async (
+        spaceId: string,
+        threadId: string,
+        commentId: string,
+        _options,
+        command: Command
+      ) => {
+        const { runEditComment } = await import('./comment-run.js');
+        await runEditComment(
+          spaceId,
+          { threadId, commentId },
+          command.optsWithGlobals()
+        );
+      }
+    );
+
+  commentCmd
+    .command('delete')
+    .description(
+      'Delete your own comment; deleting one already deleted changes nothing'
+    )
+    .argument('<spaceId>', 'Space ID')
+    .argument('<threadId>', 'Thread ID, as list prints it', parseUuid)
+    .argument('<commentId>', 'Comment ID, as list --json prints it', parseUuid)
+    .option('--json', 'Print JSON')
+    .action(
+      async (
+        spaceId: string,
+        threadId: string,
+        commentId: string,
+        _options,
+        command: Command
+      ) => {
+        const { runDeleteComment } = await import('./comment-run.js');
+        await runDeleteComment(
+          spaceId,
+          { threadId, commentId },
+          command.optsWithGlobals()
+        );
+      }
+    );
+
+  commentCmd
+    .command('resolve')
+    .description(
+      'Resolve a comment thread; resolving one already resolved changes nothing'
+    )
+    .argument('<spaceId>', 'Space ID')
+    .argument('<threadId>', 'Thread ID, as list prints it', parseUuid)
+    .option('--json', 'Print JSON')
+    .action(
+      async (spaceId: string, threadId: string, _options, command: Command) => {
+        const { runSetThreadResolved } = await import('./comment-run.js');
+        await runSetThreadResolved(
+          spaceId,
+          threadId,
+          true,
+          command.optsWithGlobals()
+        );
+      }
+    );
+
+  commentCmd
+    .command('reopen')
+    .description(
+      'Reopen a resolved comment thread; reopening one already open changes nothing'
+    )
+    .argument('<spaceId>', 'Space ID')
+    .argument('<threadId>', 'Thread ID, as list prints it', parseUuid)
+    .option('--json', 'Print JSON')
+    .action(
+      async (spaceId: string, threadId: string, _options, command: Command) => {
+        const { runSetThreadResolved } = await import('./comment-run.js');
+        await runSetThreadResolved(
+          spaceId,
+          threadId,
+          false,
+          command.optsWithGlobals()
+        );
+      }
+    );
+
+  spaceCmd.addCommand(commentCmd, { hidden: true });
 
   // ── Local copy ─────────────────────────────────────────────────────────
 

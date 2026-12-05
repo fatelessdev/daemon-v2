@@ -1,5 +1,5 @@
-import { ChatGptPlanApiErrorCode } from './enums';
 import { findErrorCode } from '../../../errors';
+import { ChatGptPlanApiErrorCode } from './enums';
 
 const CHATGPT_PLAN_API_ERROR_CODES = Object.values(ChatGptPlanApiErrorCode);
 

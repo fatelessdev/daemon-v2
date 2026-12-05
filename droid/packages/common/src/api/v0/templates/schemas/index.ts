@@ -1,7 +1,11 @@
 // Legacy /templates wire contract. Do not rename its JSON keys or error text.
 import { z } from 'zod';
 
-import { SANDBOX_ENVIRONMENT_REPOSITORY_LIMIT } from '../../environments/constants';
+import {
+  SANDBOX_ENVIRONMENT_DIAGNOSTIC_EXCERPT_MAX_LENGTH,
+  SANDBOX_ENVIRONMENT_FAILURE_REASON_MAX_LENGTH,
+  SANDBOX_ENVIRONMENT_REPOSITORY_LIMIT,
+} from '../../environments/constants';
 import { SandboxEnvironmentSourceKind } from '../../environments/enums';
 import {
   SandboxEnvironmentBuildSummaryFieldsSchema,
@@ -11,7 +15,9 @@ import {
   SandboxEnvironmentSourceOptionFieldsSchema as SandboxEnvironmentSourceOptionSchema,
   SandboxEnvironmentSourceProviderSummaryFieldsSchema as SandboxEnvironmentSourceProviderSummarySchema,
   SandboxEnvironmentDefinitionSchema,
+  SandboxEnvironmentNameSchema,
   SandboxEnvironmentRepositorySchema,
+  SandboxEnvironmentSetupScriptSchema,
   SandboxEnvironmentUpdateFieldsSchema,
   SandboxEnvironmentRepositoryScriptsConstraintSchema,
   ListSandboxEnvironmentsQuerySchema,
@@ -44,8 +50,44 @@ export const ExecutionTemplateIdSchema = z
   .strict();
 
 export { SandboxEnvironmentRepositorySchema as ExecutionTemplateRepositorySchema } from '../../environments/schemas';
+
+// The shared response shapes carry no write limits; this contract still
+// enforces the ones it always did.
+const ExecutionTemplateFailureReasonSchema = z
+  .string()
+  .max(SANDBOX_ENVIRONMENT_FAILURE_REASON_MAX_LENGTH);
+
+const ExecutionTemplateBuildLimitsConstraintSchema = z.object({
+  repositories: z
+    .array(
+      z.object({
+        url: SandboxEnvironmentRepositorySchema.shape.url,
+        commitSha: z.string().regex(/^[0-9a-f]{40,64}$/),
+      })
+    )
+    .optional(),
+  failureReason: ExecutionTemplateFailureReasonSchema.optional(),
+  excerpt: z
+    .string()
+    .max(SANDBOX_ENVIRONMENT_DIAGNOSTIC_EXCERPT_MAX_LENGTH)
+    .optional(),
+});
+
+const ExecutionTemplateLimitsConstraintSchema = z.object({
+  name: SandboxEnvironmentNameSchema,
+  repositories: z.array(SandboxEnvironmentRepositorySchema),
+  activeRepositories: z.array(SandboxEnvironmentRepositorySchema).optional(),
+  setupScript: SandboxEnvironmentSetupScriptSchema.optional(),
+  failureReason: ExecutionTemplateFailureReasonSchema.optional(),
+});
+
 export const ExecutionTemplateBuildSummarySchema =
   SandboxEnvironmentBuildSummaryFieldsSchema.superRefine((build, context) => {
+    applySandboxEnvironmentConstraint({
+      constraint: ExecutionTemplateBuildLimitsConstraintSchema,
+      value: build,
+      context,
+    });
     applySandboxEnvironmentConstraint({
       constraint: SandboxEnvironmentBuildExcerptConstraintSchema,
       value: build,
@@ -56,8 +98,6 @@ export const ExecutionTemplateBuildSummarySchema =
 export const BaseTemplateSchema = SandboxEnvironmentSourceOptionSchema.extend({
   kind: z.nativeEnum(SandboxEnvironmentSourceKind),
 }).strict();
-
-export { SandboxEnvironmentSourceOptionFieldsSchema as TemplateEnvironmentOptionSchema } from '../../environments/schemas';
 
 export const TemplateProviderOptionSchema =
   SandboxEnvironmentSourceProviderSummarySchema.extend({
@@ -101,6 +141,8 @@ export const ExecutionTemplateSchema =
   SandboxEnvironmentResponseFieldsSchema.omit({
     source: true,
     activeSource: true,
+    activeRepositoryCheckouts: true,
+    defaultComputerResources: true,
   })
     .extend({
       environment: TemplateEnvironmentSelectionSchema,
@@ -113,6 +155,11 @@ export const ExecutionTemplateSchema =
     })
     .strict()
     .superRefine((template, context) => {
+      applySandboxEnvironmentConstraint({
+        constraint: ExecutionTemplateLimitsConstraintSchema,
+        value: template,
+        context,
+      });
       applySandboxEnvironmentConstraint({
         constraint: SandboxEnvironmentFailureReasonConstraintSchema,
         value: template,
@@ -236,6 +283,11 @@ export const ListExecutionTemplateBuildStatusesQuerySchema =
 export const ExecutionTemplateBuildDiagnosticsSchema =
   SandboxEnvironmentBuildDiagnosticsFieldsSchema.superRefine(
     (build, context) => {
+      applySandboxEnvironmentConstraint({
+        constraint: ExecutionTemplateBuildLimitsConstraintSchema,
+        value: build,
+        context,
+      });
       applySandboxEnvironmentConstraint({
         constraint: SandboxEnvironmentBuildExcerptConstraintSchema,
         value: build,

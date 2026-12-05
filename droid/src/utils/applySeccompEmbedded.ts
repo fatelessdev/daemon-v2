@@ -29,6 +29,8 @@ import { getFactoryDirName } from '@factory/utils/environment';
 
 import embeddedApplySeccompPath from '@/generated/bin/apply-seccomp' with { type: 'file' };
 import { SANDBOX_RUNTIME_FACTORY_DIR_NAME } from '@/sandbox/constants';
+import { BundledBinaryState } from '@/utils/enums';
+import type { BundledBinaryInspection } from '@/utils/types';
 
 /** Helper and its directory are owner-only: nothing else may read or swap it. */
 const HELPER_MODE = 0o700;
@@ -46,16 +48,22 @@ function ensureOwnerOnlyMode(path: string, mode: number): void {
   }
 }
 
-/** True when `target` is a regular file whose bytes hash to `digest`. */
-function isVerifiedHelper(target: string, digest: string): boolean {
+/**
+ * The mode of `target` when it is a regular file whose bytes hash to
+ * `digest`; `undefined` otherwise. Changes nothing.
+ */
+function verifiedHelperMode(
+  target: string,
+  digest: string
+): number | undefined {
   let existing;
   try {
     existing = lstatSync(target);
   } catch {
-    return false;
+    return undefined;
   }
   if (!existing.isFile()) {
-    return false;
+    return undefined;
   }
 
   let descriptor: number | undefined;
@@ -63,17 +71,85 @@ function isVerifiedHelper(target: string, digest: string): boolean {
     descriptor = openSync(target, constants.O_RDONLY + constants.O_NOFOLLOW);
     const stat = fstatSync(descriptor);
     if (!stat.isFile() || sha256(readFileSync(descriptor)) !== digest) {
-      return false;
+      return undefined;
     }
-    ensureOwnerOnlyMode(target, stat.mode);
-    return true;
+    return stat.mode;
   } catch {
-    return false;
+    return undefined;
   } finally {
     if (descriptor !== undefined) {
       closeSync(descriptor);
     }
   }
+}
+
+/** True when `target` is a verified helper, made owner-only if it was not. */
+function isVerifiedHelper(target: string, digest: string): boolean {
+  const mode = verifiedHelperMode(target, digest);
+  if (mode === undefined) {
+    return false;
+  }
+  try {
+    ensureOwnerOnlyMode(target, mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** The helper directory's stat; throws for one Droid refuses to use. */
+function helperDirectoryStat(directory: string) {
+  const stat = lstatSync(directory);
+  if (stat.isSymbolicLink()) {
+    throw new MetaError('Refusing symlinked seccomp helper directory', {
+      path: directory,
+    });
+  }
+  return stat;
+}
+
+function helperLocation(contents: Buffer) {
+  const digest = sha256(contents);
+  const directory = join(
+    getFactoryHome(),
+    getFactoryDirName(),
+    SANDBOX_RUNTIME_FACTORY_DIR_NAME,
+    'seccomp'
+  );
+  return {
+    digest,
+    directory,
+    target: join(directory, `apply-seccomp-${digest}`),
+  };
+}
+
+/**
+ * The helper {@link ensureApplySeccompBinary} would return, and whether it
+ * would write a fresh copy first. Throws where it would refuse the helper
+ * directory. Never writes, creates, or changes the mode of anything.
+ */
+export function inspectApplySeccompBinary(): BundledBinaryInspection {
+  if (process.platform !== 'linux') {
+    return { state: BundledBinaryState.NotBundled };
+  }
+  // Non-Linux builds embed an empty placeholder.
+  const contents = readFileSync(embeddedApplySeccompPath);
+  if (contents.length === 0) return { state: BundledBinaryState.NotBundled };
+
+  const { digest, directory, target } = helperLocation(contents);
+  if (!lstatSync(directory, { throwIfNoEntry: false })) {
+    return { state: BundledBinaryState.Missing, path: target };
+  }
+  helperDirectoryStat(directory);
+  if (verifiedHelperMode(target, digest) !== undefined) {
+    return { state: BundledBinaryState.Current, path: target };
+  }
+  return {
+    state: lstatSync(target, { throwIfNoEntry: false })
+      ? BundledBinaryState.Modified
+      : BundledBinaryState.Missing,
+    path: target,
+  };
 }
 
 /**
@@ -88,23 +164,10 @@ export function ensureApplySeccompBinary(): string {
       path: embeddedApplySeccompPath,
     });
   }
-  const digest = sha256(contents);
-  const directory = join(
-    getFactoryHome(),
-    getFactoryDirName(),
-    SANDBOX_RUNTIME_FACTORY_DIR_NAME,
-    'seccomp'
-  );
-  const target = join(directory, `apply-seccomp-${digest}`);
+  const { digest, directory, target } = helperLocation(contents);
 
   mkdirSync(directory, { recursive: true, mode: HELPER_MODE });
-  const directoryStat = lstatSync(directory);
-  if (directoryStat.isSymbolicLink()) {
-    throw new MetaError('Refusing symlinked seccomp helper directory', {
-      path: directory,
-    });
-  }
-  ensureOwnerOnlyMode(directory, directoryStat.mode);
+  ensureOwnerOnlyMode(directory, helperDirectoryStat(directory).mode);
 
   if (isVerifiedHelper(target, digest)) {
     return realpathSync(target);

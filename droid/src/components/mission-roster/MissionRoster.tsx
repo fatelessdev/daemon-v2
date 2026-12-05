@@ -1,11 +1,8 @@
 import { Box, Text } from 'ink';
 import { useMemo, useRef, useState } from 'react';
 
-import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
-
 import { COLORS } from '@/components/chat/themedColors';
 import { TextInput } from '@/components/common/TextInput';
-import { ConfirmInterruptView } from '@/components/ConfirmInterruptView';
 import { DROIDS_VIEW_AGE_TICK_MS } from '@/components/droids-view/constants';
 import { DroidsHeader } from '@/components/droids-view/DroidsHeader';
 import { DroidsList } from '@/components/droids-view/DroidsList';
@@ -19,12 +16,9 @@ import {
   applyDroidsListAction,
   buildDroidsListLines,
   filterDroidSections,
-  getDroidMachineName,
   getDroidsListLocation,
-  getDroidTitle,
   getListedDroids,
   insertDroidsHints,
-  isDroidRunning,
   resolveDroidsListKey,
   resolveDroidsListSelection,
   safeDroidText,
@@ -36,29 +30,29 @@ import {
 import {
   MISSION_ROSTER_AGENT_ROWS,
   MISSION_ROSTER_CHROME_ROWS,
-  MISSION_ROSTER_DIALOG_CHROME_COLUMNS,
   MISSION_ROSTER_FILTER_ROWS,
   MISSION_ROSTER_HEADER_ROWS,
   MISSION_ROSTER_PANE_BORDER_ROWS,
   MISSION_ROSTER_PANE_CHROME_COLUMNS,
 } from '@/components/mission-roster/constants';
-import {
-  MissionRosterDialogKind,
-  MissionRosterTab,
-} from '@/components/mission-roster/enums';
+import { MissionRosterTab } from '@/components/mission-roster/enums';
+import { MissionRosterDialogView } from '@/components/mission-roster/MissionRosterDialogView';
 import { MissionSettings } from '@/components/mission-roster/MissionSettings';
-import type {
-  MissionRosterDialog,
-  MissionRosterProps,
-} from '@/components/mission-roster/types';
+import type { MissionRosterProps } from '@/components/mission-roster/types';
 import {
   buildMissionRosterAgentItems,
   countMissionRosterDialogRows,
+  getMissionRosterDialogHint,
+  getMissionRosterDroids,
   getMissionRosterGroupLabel,
-  getMissionRosterLeadItem,
+  getMissionRosterLeadItems,
+  getMissionRosterRoots,
+  getMissionRosterSections,
   getRosterCopyGroup,
+  handleMissionRosterDialogKey,
   hasMissionRosterNotice,
   insertMissionRosterActionHints,
+  isRosterRoot,
   showsMissionRosterMachines,
 } from '@/components/mission-roster/utils';
 import { PullRequestList } from '@/components/pull-requests/PullRequestList';
@@ -85,17 +79,12 @@ const FILTER_INDENT = '  ';
 
 const MISSION_ROSTER_TABS = Object.values(MissionRosterTab);
 
-type ActionableItem = Extract<
-  DroidsListItem,
-  { kind: DroidsListItemKind.Droid }
->;
-
 /**
  * The participants of the roster on screen, a mission's or a session's Task
  * subagents', in a pane under the composer: the lead pinned on top, unless
  * it is a session already on screen, then a filter and the agents grouped by
- * what each needs from the user. Enter opens one; on a mission's roster,
- * Ctrl+K stops one and Ctrl+R renames it, or the mission from the lead's row.
+ * what each needs from the user. Enter opens one and Ctrl+K stops one; on a
+ * mission's roster, Ctrl+R renames one, or the mission from the lead's row.
  * A mission's roster also has PRs and Settings tabs, which Tab cycles
  * through and Ctrl+S jumps to the latter of; whichever tab shows, the pane
  * keeps its pull requests' status current.
@@ -114,6 +103,7 @@ export function MissionRoster({
   const now = useCountdownTick(DROIDS_VIEW_AGE_TICK_MS);
   const selectionFallbackRef = useRef(0);
   const scrollOffsetRef = useRef(0);
+  const leadScrollOffsetRef = useRef(0);
   const headingOrderRef = useRef<readonly string[]>([]);
   const [tab, setTab] = useState(MissionRosterTab.Agents);
   // A session's Task subagents open no pull requests of their own to list.
@@ -131,16 +121,30 @@ export function MissionRoster({
     pullRequestStatus,
     model.roster.pullRequestSessions
   );
-  useMissionRosterWarmup(model, list.selectedId);
+  const roots = useMemo(
+    () => getMissionRosterRoots({ roster: model.roster }),
+    [model.roster]
+  );
+  useMissionRosterWarmup(roots, model.machinesById, list.selectedId);
 
   const innerWidth = Math.max(0, width - MISSION_ROSTER_PANE_CHROME_COLUMNS);
   const showMachines = showsMissionRosterMachines(model);
   const byMachine =
     showMachines && list.grouping === DroidsListGrouping.Machine;
-  // Agents keep their rows within a group while they work, from the first
-  // listing on, and move only when they change groups.
-  const { sections: rosterSections, compare: compareDroids } =
-    useStableDroidRanks(model.roster.sections, model.loaded);
+  // Agents, and the lead's Task subagents as theirs, keep their rows within
+  // a group while they work, from the first listing on, and move only when
+  // they change groups.
+  const rootSections = useMemo(
+    () => getMissionRosterSections({ roster: model.roster }),
+    [model.roster]
+  );
+  const { sections: rankedSections, compare: compareDroids } =
+    useStableDroidRanks(rootSections, model.loaded);
+  const [leadSection, rosterSections] = useMemo(
+    () => [rankedSections[0], rankedSections.slice(1)] as const,
+    [rankedSections]
+  );
+  const lead = leadSection.nodes[0];
   const filterText = list.query.trim();
   const filtering = filterText !== '';
   const filtered = useMemo(
@@ -153,8 +157,15 @@ export function MissionRoster({
       ),
     [rosterSections, filterText, model.machinesById, roster.templateNames]
   );
-  const leadItem = getMissionRosterLeadItem(model, roster.currentSessionId);
-  const leadItems = leadItem ? [leadItem] : [];
+  // The lead stays pinned through a filter, which finds its Task subagents
+  // as it does the agents'.
+  const leadItems = getMissionRosterLeadItems(
+    model,
+    lead,
+    list,
+    roster.currentSessionId,
+    roster.templateNames
+  );
   const agentItems = useMemo(() => {
     // A filter shows every match, inside folded groups and machines too, so
     // the first match, not its heading, is what Enter opens.
@@ -176,16 +187,10 @@ export function MissionRoster({
   }, [model, filtered, list, filtering, compareDroids]);
   const { sections } = filtered;
   const items = [...leadItems, ...agentItems];
-  const showsLead = leadItem !== null;
+  const showsLead = leadItems.length > 0;
   const allSections = useMemo(
-    () =>
-      showsLead
-        ? [
-            { group: model.roster.lead.group, nodes: [model.roster.lead] },
-            ...sections,
-          ]
-        : sections,
-    [showsLead, model.roster.lead, sections]
+    () => (showsLead ? [leadSection, ...sections] : sections),
+    [showsLead, leadSection, sections]
   );
   const selectedIndex = resolveDroidsListSelection(
     items,
@@ -199,13 +204,31 @@ export function MissionRoster({
   const location = useMemo(
     () =>
       getDroidsListLocation(
-        [model.roster.lead.droid, ...getListedDroids(model.roster.sections)],
+        getMissionRosterDroids({ roster: model.roster }),
         model.machinesById,
         !byMachine,
         roster.templateNames
       ),
     [model.roster, model.machinesById, byMachine, roster.templateNames]
   );
+
+  /**
+   * The first row that matches, as the pane lists them: the lead's Task
+   * subagents, then the agents and theirs. The lead's own row is pinned, not
+   * matched.
+   */
+  const firstFilterMatch = (query: string): string | undefined => {
+    const { sections: kept, matched } = filterDroidSections(
+      rankedSections,
+      query,
+      model.machinesById,
+      roster.templateNames
+    );
+    return getListedDroids(kept).find(
+      ({ sessionId }) =>
+        sessionId !== lead.droid.sessionId && matched.has(sessionId)
+    )?.sessionId;
+  };
 
   const toggleGrouping = () => {
     updateList((previous) =>
@@ -226,80 +249,23 @@ export function MissionRoster({
 
   const copy = getRosterCopyGroup(model);
   const { dialog } = roster;
-  // A session's subagents are acted on from the Droids view.
-  const actionable =
-    model.identity !== null && selected?.kind === DroidsListItemKind.Droid
-      ? selected
-      : undefined;
+  const isMission = model.identity !== null;
   const isLeadItem = (item: DroidsListItem) =>
-    showsLead && item.id === model.roster.lead.droid.sessionId;
-
-  /** Ctrl+R: the mission's title from the lead's row, else the agent's. */
-  const openRename = (item: ActionableItem) => {
-    const { droid } = item.node;
-    const isLead = isLeadItem(item);
-    const initial = isLead ? model.missionTitle : droid.title;
-    roster.openDialog({
-      kind: MissionRosterDialogKind.Rename,
-      target: { sessionId: droid.sessionId, machineId: droid.machineId },
-      title: isLead ? model.missionTitle : getDroidTitle(droid),
-      initial,
-      value: initial,
-    });
-  };
-
-  /**
-   * Ctrl+K asks before stopping a participant, or says why it can't. Every
-   * participant reads as started elsewhere, so the Droids view's warning
-   * that the stop affects everyone would only add noise here.
-   */
-  const openStop = (item: ActionableItem) => {
-    const { droid } = item.node;
-    const title = getDroidTitle(droid);
-    const machine = getDroidMachineName(
-      droid.machineId,
-      model.machinesById.get(droid.machineId),
-      roster.templateNames
-    );
-    // Its machine has to connect first, which only Enter does.
-    if (item.node.group === DroidGroup.Unavailable) {
-      roster.setFeedback(
-        t('common:droidsView.stopUnreachable', { title, machine })
-      );
-      return;
-    }
-    if (!isDroidRunning(item.node)) {
-      roster.setFeedback(t('common:droidsView.notRunning', { title }));
-      return;
-    }
-    roster.openDialog({
-      kind: MissionRosterDialogKind.Stop,
-      target: { sessionId: droid.sessionId, machineId: droid.machineId },
-      title,
-      message: isLeadItem(item)
-        ? t('common:missionRoster.stopLeadConfirm')
-        : droid.machineId === LOCAL_MACHINE_ID
-          ? t('common:droidsView.stopConfirm', { title })
-          : t('common:droidsView.stopConfirmOn', { title, machine }),
-    });
-  };
-
-  const handleDialogKey = (
-    event: KeyPress,
-    open: MissionRosterDialog
-  ): boolean => {
-    if (roster.saving) return true;
-    if (matchKeyboardChord(event, 'escape')) {
-      roster.setDialog(undefined);
-      return true;
-    }
-    if (open.kind === MissionRosterDialogKind.Stop) {
-      if (isKey(event, NamedKey.Return)) void roster.stop(open);
-      return true;
-    }
-    // The rename editor on the Input layer takes the rest, Enter included.
-    return false;
-  };
+    showsLead && item.id === lead.droid.sessionId;
+  const selectedDroid =
+    selected?.kind === DroidsListItemKind.Droid ? selected : undefined;
+  const participant =
+    isMission && selectedDroid && isRosterRoot(selectedDroid.node)
+      ? selectedDroid
+      : undefined;
+  // A session's own row and renaming its subagents are left to the Droids
+  // view; its subagents are stopped here.
+  const stoppable = isMission
+    ? participant
+    : selectedDroid && !isLeadItem(selectedDroid)
+      ? selectedDroid
+      : undefined;
+  const renamable = participant;
 
   const close = () => {
     roster.cancel();
@@ -333,7 +299,7 @@ export function MissionRoster({
   const handleKey = (event: KeyPress): boolean => {
     if (matchKeyboardChord(event, 'ctrl-c')) return false;
     if (roster.feedback !== undefined) roster.setFeedback(undefined);
-    if (dialog) return handleDialogKey(event, dialog);
+    if (dialog) return handleMissionRosterDialogKey(event, dialog, roster);
     if (handlePaneKey(event)) return true;
     if (hasTabs && isKey(event, NamedKey.Tab)) {
       setTab(MissionRosterTab.PullRequests);
@@ -343,15 +309,15 @@ export function MissionRoster({
       toggleGrouping();
       return true;
     }
-    // Archiving lives in the Droids view, as do a session's subagents'
-    // actions; here those keys do nothing.
+    // Archiving lives in the Droids view and Workstream Control's Agents
+    // tab; here Ctrl+X does nothing.
     if (matchKeyboardChord(event, 'ctrl-x')) return true;
     if (matchKeyboardChord(event, 'ctrl-r')) {
-      if (actionable) openRename(actionable);
+      if (renamable) roster.openRename(renamable.node);
       return true;
     }
     if (matchKeyboardChord(event, 'ctrl-k')) {
-      if (actionable) openStop(actionable);
+      if (stoppable) roster.openStop(stoppable.node);
       return true;
     }
     const resolved = resolveDroidsListKey(
@@ -388,17 +354,33 @@ export function MissionRoster({
   const notice = roster.feedback ?? model.error ?? undefined;
   const leadFocusedIndex =
     selectedIndex < leadItems.length ? selectedIndex : -1;
-  const leadLines = buildDroidsListLines(leadItems, leadFocusedIndex);
-  // The lead and the gap under it.
-  const leadRows = showsLead ? leadLines.length + 1 : 0;
-  const agentFocusedIndex = Math.max(-1, selectedIndex - leadItems.length);
-  const agentLines = buildDroidsListLines(agentItems, agentFocusedIndex);
-  const loadingAgents = !model.loaded && model.error === null;
   const outerRows = height - MISSION_ROSTER_PANE_BORDER_ROWS;
   const noticeRows = hasMissionRosterNotice(roster) ? 1 : 0;
   const dialogRows = countMissionRosterDialogRows(dialog, innerWidth);
-  const roomWithLead =
-    outerRows - MISSION_ROSTER_CHROME_ROWS - leadRows - noticeRows - dialogRows;
+  const listsRoom =
+    outerRows - MISSION_ROSTER_CHROME_ROWS - noticeRows - dialogRows;
+  const agentFocusedIndex = Math.max(-1, selectedIndex - leadItems.length);
+  const agentLines = buildDroidsListLines(agentItems, agentFocusedIndex);
+  // Below the gap under the lead, the agents, or the line saying there are
+  // none, keep up to half the room. The lead's own row stays in the rest;
+  // its preview and an expanded lead's subagents scroll under it.
+  const agentsKeep = Math.min(
+    Math.max(1, agentLines.length),
+    Math.ceil((listsRoom - 1) / 2)
+  );
+  const leadItemLines = buildDroidsListLines(leadItems, leadFocusedIndex);
+  const leadWindow = windowDroidsListLines(
+    leadItemLines.slice(1),
+    leadFocusedIndex,
+    Math.max(MISSION_ROSTER_AGENT_ROWS, listsRoom - 1 - agentsKeep) - 1,
+    leadScrollOffsetRef.current
+  );
+  leadScrollOffsetRef.current = leadWindow.offset;
+  const leadLines = [...leadItemLines.slice(0, 1), ...leadWindow.lines];
+  // The lead and the gap under it.
+  const leadRows = showsLead ? leadLines.length + 1 : 0;
+  const loadingAgents = !model.loaded && model.error === null;
+  const roomWithLead = listsRoom - leadRows;
   // A dialog names what it acts on, so a pane too short for it drops the
   // pinned lead and the filter while it is open rather than clip it.
   const compact =
@@ -441,7 +423,7 @@ export function MissionRoster({
   const backToLead =
     showsLead &&
     selectedIndex === 0 &&
-    roster.currentSessionId !== model.roster.lead.droid.sessionId;
+    roster.currentSessionId !== lead.droid.sessionId;
   const listHints =
     selected?.kind === DroidsListItemKind.Heading ||
     selected?.kind === DroidsListItemKind.MachineHeading
@@ -474,23 +456,16 @@ export function MissionRoster({
     ...(hasTabs ? [t('common:missionRoster.hintTabPullRequests')] : []),
     ...droidsViewHints,
   ]);
-  const hints =
-    dialog?.kind === MissionRosterDialogKind.Stop
-      ? t('common:droidsView.stopHint')
-      : dialog?.kind === MissionRosterDialogKind.Rename
-        ? t('common:droidsView.renameHint')
-        : insertMissionRosterActionHints(
-            list.query === '' ? listedHints : withDroidsEscHint(listedHints),
-            [
-              ...(actionable
-                ? [
-                    t('common:missionRoster.hintStop'),
-                    t('common:missionRoster.hintRename'),
-                  ]
-                : []),
-            ],
-            innerWidth
-          );
+  const hints = dialog
+    ? getMissionRosterDialogHint(dialog)
+    : insertMissionRosterActionHints(
+        list.query === '' ? listedHints : withDroidsEscHint(listedHints),
+        [
+          ...(stoppable ? [t('common:missionRoster.hintStop')] : []),
+          ...(renamable ? [t('common:missionRoster.hintRename')] : []),
+        ],
+        innerWidth
+      );
   const frameProps = {
     flexDirection: 'column',
     width,
@@ -616,13 +591,7 @@ export function MissionRoster({
                 query,
                 // Typing looks for an agent, so Enter opens the first match.
                 selectedId: query.trim()
-                  ? (filterDroidSections(
-                      rosterSections,
-                      query,
-                      model.machinesById,
-                      roster.templateNames
-                    ).sections[0]?.nodes[0]?.droid.sessionId ??
-                    previous.selectedId)
+                  ? (firstFilterMatch(query) ?? previous.selectedId)
                   : previous.selectedId,
               }))
             }
@@ -652,43 +621,12 @@ export function MissionRoster({
         </Box>
       ) : null}
       {/* countMissionRosterDialogRows budgets the dialogs' rows. */}
-      {dialog?.kind === MissionRosterDialogKind.Stop ? (
-        <Box flexShrink={0} flexDirection="column">
-          <ConfirmInterruptView message={dialog.message} hint={null} />
-        </Box>
-      ) : null}
-      {dialog?.kind === MissionRosterDialogKind.Rename ? (
-        <Box
-          flexShrink={0}
-          flexDirection="column"
-          marginTop={1}
-          borderStyle="round"
-          borderColor={COLORS.border}
-          paddingX={1}
-        >
-          <Text wrap="truncate-end">
-            {t('common:droidsView.rename', { title: dialog.title })}
-          </Text>
-          <TextInput
-            width={Math.max(
-              1,
-              innerWidth - MISSION_ROSTER_DIALOG_CHROME_COLUMNS
-            )}
-            maxVisibleRows={1}
-            value={dialog.value}
-            onChange={(value) =>
-              roster.setDialog((previous) =>
-                previous?.kind === MissionRosterDialogKind.Rename
-                  ? { ...previous, value }
-                  : previous
-              )
-            }
-            onSubmit={(value) => {
-              void roster.rename({ ...dialog, value });
-            }}
-            focus={!roster.saving}
-          />
-        </Box>
+      {dialog ? (
+        <MissionRosterDialogView
+          roster={roster}
+          dialog={dialog}
+          width={innerWidth}
+        />
       ) : null}
       <Box flexShrink={0} marginTop={1}>
         <Text color={COLORS.text.muted} wrap="truncate-end">

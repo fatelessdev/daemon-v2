@@ -12,10 +12,22 @@ import {
   FACTORY_CLIENT_HEADER,
   FACTORY_CLIENT_VERSION,
   FACTORY_SDK_HEADER,
+  FACTORY_REQUEST_SURFACE_HEADER,
+  FACTORY_EXEC_OUTPUT_FORMAT_HEADER,
+  FACTORY_EXEC_INPUT_FORMAT_HEADER,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { formatSdkClientMetadata } from '@factory/droid-sdk-core/protocol/shared';
+import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
+import {
+  ClientRequestAttributionSchema,
+  formatSdkClientMetadata,
+  parseSdkClientMetadata,
+  type ClientRequestAttribution,
+  type ExecInputFormat,
+  type ExecOutputFormat,
+} from '@factory/droid-sdk-core/protocol/shared';
 import { EnvironmentVariable } from '@factory/environment';
 import { getRequestStore } from '@factory/logging';
+import { AuthenticationError } from '@factory/logging/errors';
 import {
   getActiveOrganizationId,
   getAuthToken,
@@ -24,6 +36,7 @@ import {
   getRegion,
   getCustomerPremOrigin,
   getCustomerPremAuthHeaders,
+  getCustomerPremAuthSnapshot,
   getCredentialAvailability,
   getFreshCredentialSnapshot,
   resolveCliApiBaseUrl,
@@ -31,21 +44,106 @@ import {
 } from '@factory/runtime/auth';
 import { getFlag } from '@factory/runtime/feature-flags';
 
+import type {
+  FactoryApiConfigWithHeaders,
+  FactoryApiDestination,
+} from '@/api/types';
 import { getEnv, getRuntimeAuthConfig } from '@/environment';
 import { getAgentEnvironmentVariable } from '@/runtime/agent/AgentRuntimeScope';
+import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 
-import type { RequestLocalContext } from '@factory/logging';
 import type { CredentialSnapshot } from '@factory/runtime/auth';
 
-// When the daemon spawns a worker process on behalf of a web-desktop or
-// web-app connection, it sets FACTORY_UPSTREAM_CLIENT_TYPE so the worker
-// sends the correct X-Factory-Client header to the backend.
-/** The client this process sends to the backend as `X-Factory-Client`. */
-export function getAttributedClientType(
-  requestStore: RequestLocalContext | undefined = getRequestStore()
-): string {
+interface ClientHeaderOptions {
+  /** Selected by the operation owner, never sent over the wire. */
+  headerPurpose?: 'operational' | 'usage';
+}
+
+/**
+ * The caller of the current unit of work. Inside a request scope the scope
+ * decides: an object is a known caller and `undefined` is unknown; nothing
+ * (launcher env, exec flags, connection) relabels it. Outside any scope the
+ * process itself is the caller when it is an origin (a native or SDK-owned
+ * exec, the TUI); a daemon-spawned worker has no origin.
+ */
+export function getClientRequestAttribution():
+  | ClientRequestAttribution
+  | undefined {
+  const store = getRequestStore();
+  return store === undefined
+    ? getExecRuntimeConfig().getOriginAttribution()
+    : store.requestAttribution;
+}
+
+/**
+ * What a frame arriving on this process's own stdio means for the unit of
+ * work it starts: the caller it names, else this process's origin. An SDK
+ * owner sends its identity before this exec's flags were known, so a
+ * formatless SDK tuple is completed from the origin's flags. A hosted worker
+ * has no origin, so omission there is unknown.
+ */
+export function resolveIngressAttribution(
+  frame: ClientRequestAttribution | undefined
+): ClientRequestAttribution | undefined {
+  const origin = getExecRuntimeConfig().getOriginAttribution();
+  if (frame === undefined) return origin;
+  if (
+    frame.client === ClientType.SDK &&
+    frame.execOutputFormat === undefined &&
+    frame.execInputFormat === undefined &&
+    origin?.execOutputFormat !== undefined
+  ) {
+    return {
+      ...frame,
+      execOutputFormat: origin.execOutputFormat,
+      ...(origin.execInputFormat !== undefined && {
+        execInputFormat: origin.execInputFormat,
+      }),
+    };
+  }
+  return frame;
+}
+
+/**
+ * The origin tuple of an original exec invocation: the SDK that owns this
+ * process when the launcher env says so, else the CLI itself, with the flags
+ * the invocation accepted.
+ */
+export function mintExecOriginAttribution(formats: {
+  execInputFormat: ExecInputFormat | undefined;
+  execOutputFormat: ExecOutputFormat;
+}): ClientRequestAttribution | undefined {
+  const sdkIdentity = getAgentEnvironmentVariable(
+    EnvironmentVariable.FACTORY_UPSTREAM_SDK
+  );
+  const parsed = ClientRequestAttributionSchema.safeParse(
+    getAgentEnvironmentVariable(
+      EnvironmentVariable.FACTORY_UPSTREAM_CLIENT_TYPE
+    ) === ClientType.SDK
+      ? {
+          client: ClientType.SDK,
+          sdk: sdkIdentity ? parseSdkClientMetadata(sdkIdentity) : undefined,
+          requestSurface: SessionOrigin.Sdk,
+          ...formats,
+        }
+      : {
+          client: ClientType.CLI,
+          requestSurface: SessionOrigin.CliExec,
+          ...formats,
+        }
+  );
+  return parsed.success ? parsed.data : undefined;
+}
+
+/**
+ * Operational client identity (capability gates, non-usage requests): the
+ * known caller's client, else the launcher that spawned this process (a
+ * daemon always names one for its workers), else this binary, the CLI.
+ * Never a usage signal: unknown work still has an operational identity.
+ */
+export function getAttributedClientType(): string {
   return (
-    requestStore?.clientType ??
+    getClientRequestAttribution()?.client ??
     getAgentEnvironmentVariable(
       EnvironmentVariable.FACTORY_UPSTREAM_CLIENT_TYPE
     ) ??
@@ -53,31 +151,64 @@ export function getAttributedClientType(
   );
 }
 
-export function getClientAttributionHeaders(
-  requestStore: RequestLocalContext | undefined = getRequestStore()
-): Record<string, string> {
-  const clientType = getAttributedClientType(requestStore);
-  const sdkIdentity =
-    requestStore?.sdkLanguage && requestStore.sdkVersion
-      ? formatSdkClientMetadata({
-          language: requestStore.sdkLanguage,
-          version: requestStore.sdkVersion,
-        })
-      : getAgentEnvironmentVariable(EnvironmentVariable.FACTORY_UPSTREAM_SDK);
+/** Usage projection of the current caller: nothing when it is unknown. */
+export function getClientAttributionHeaders(): Record<string, string> {
+  const attribution = getClientRequestAttribution();
+  if (!attribution) return {};
   const headers: Record<string, string> = {
-    [FACTORY_CLIENT_HEADER]: clientType,
+    [FACTORY_CLIENT_HEADER]: attribution.client,
   };
-  if (clientType === ClientType.SDK && sdkIdentity) {
-    headers[FACTORY_SDK_HEADER] = sdkIdentity;
+  if (attribution.client === ClientType.SDK) {
+    headers[FACTORY_SDK_HEADER] = formatSdkClientMetadata(attribution.sdk);
+  }
+  if (attribution.requestSurface) {
+    headers[FACTORY_REQUEST_SURFACE_HEADER] = attribution.requestSurface;
+  }
+  if (attribution.execOutputFormat) {
+    headers[FACTORY_EXEC_OUTPUT_FORMAT_HEADER] = attribution.execOutputFormat;
+  }
+  if (attribution.execInputFormat) {
+    headers[FACTORY_EXEC_INPUT_FORMAT_HEADER] = attribution.execInputFormat;
   }
   return headers;
 }
 
-// Send the installed CLI version so the backend can version-gate feature flags
-// via Statsig. Omitted when unset so we never send a non-semver value.
-const CLIENT_VERSION_HEADER: Record<string, string> = process.env.CLI_VERSION
-  ? { [FACTORY_CLIENT_VERSION]: process.env.CLI_VERSION }
-  : {};
+const CLIENT_ATTRIBUTION_HEADERS = new Set(
+  [
+    FACTORY_CLIENT_HEADER,
+    FACTORY_SDK_HEADER,
+    FACTORY_REQUEST_SURFACE_HEADER,
+    FACTORY_EXEC_OUTPUT_FORMAT_HEADER,
+    FACTORY_EXEC_INPUT_FORMAT_HEADER,
+  ].map((name) => name.toLowerCase())
+);
+
+const isClientAttributionHeader = (name: string) =>
+  CLIENT_ATTRIBUTION_HEADERS.has(name.toLowerCase());
+
+/**
+ * Caller headers for a final transport whose request config projects this
+ * request's attribution: whatever attribution the caller retained, including
+ * fields the current caller no longer sends, is dropped. Every other header
+ * keeps the caller's form and spelling, because hosted fetch merges caller
+ * headers into the config's as a plain record, where `authorization` beside
+ * `Authorization` would send both.
+ */
+export function omitClientAttributionHeaders(
+  headers: HeadersInit
+): HeadersInit {
+  if (headers instanceof Headers) {
+    return new Headers(
+      [...headers].filter(([name]) => !isClientAttributionHeader(name))
+    );
+  }
+  if (Array.isArray(headers)) {
+    return headers.filter(([name]) => !isClientAttributionHeader(name));
+  }
+  return Object.fromEntries(
+    Object.entries(headers).filter(([name]) => !isClientAttributionHeader(name))
+  );
+}
 
 /**
  * What every Factory API request says about this client, credential or not:
@@ -85,8 +216,18 @@ const CLIENT_VERSION_HEADER: Record<string, string> = process.env.CLI_VERSION
  * another owner builds (the startup bootstrap's identity request) add these
  * so the backend evaluates client- and version-targeted flags the same way.
  */
-export function getClientHeaders(): Record<string, string> {
-  return { ...getClientAttributionHeaders(), ...CLIENT_VERSION_HEADER };
+export function getClientHeaders({
+  headerPurpose = 'operational',
+}: ClientHeaderOptions = {}): Record<string, string> {
+  const headers = getClientAttributionHeaders();
+  if (headerPurpose === 'operational') {
+    headers[FACTORY_CLIENT_HEADER] ??= getAttributedClientType();
+  }
+  // Sends the installed CLI version so the backend can version-gate feature
+  // flags via Statsig. Omitted when unset so we never send a non-semver value.
+  const version = process.env.CLI_VERSION;
+  if (version) headers[FACTORY_CLIENT_VERSION] = version;
+  return headers;
 }
 
 /**
@@ -96,13 +237,14 @@ export function getClientHeaders(): Record<string, string> {
 export function formAuthHeaders({
   token,
   activeOrganizationId,
-}: {
+  headerPurpose,
+}: ClientHeaderOptions & {
   token: string | null;
   activeOrganizationId: string | null;
 }): Record<string, string> {
   return {
     ...(token && { Authorization: `Bearer ${token}` }),
-    ...getClientHeaders(),
+    ...getClientHeaders({ headerPurpose }),
     ...(activeOrganizationId && {
       [ACTIVE_ORGANIZATION_HEADER]: activeOrganizationId,
     }),
@@ -112,72 +254,132 @@ export function formAuthHeaders({
 /**
  * Client headers with Factory auth when available. Customer auth requires a
  * session and explicit organization, and fails closed instead of falling back.
- * Always includes the client-type header. Includes Authorization when logged in.
+ * Includes Authorization when logged in.
  *
- * `omitActiveOrganization` defaults to false. Pass true to drop the
- * X-Factory-Org-Id header so the backend resolves the request against the
- * user's first accessible org instead of a specific (possibly now-inaccessible)
- * one. Customer deployments never use this Factory-only fallback.
+ * `activeOrganizationId` is the organization the request names, by default
+ * the stored selection. Null names none, so the backend resolves the request
+ * against the user's first accessible org instead of a specific (possibly
+ * now-inaccessible) one; customer deployments never use this Factory-only
+ * fallback. An id names that one; a customer deployment refuses any id other
+ * than its credential's, because its token is issued for that organization.
  */
 export async function getAuthHeaders(
-  options: { omitActiveOrganization?: boolean } = {}
+  options: ClientHeaderOptions & { activeOrganizationId?: string | null } = {}
 ): Promise<Record<string, string>> {
   const runtimeAuthConfig = getRuntimeAuthConfig();
-  const { omitActiveOrganization = false } = options;
+  const { activeOrganizationId, headerPurpose } = options;
   if (
     !runtimeAuthConfig.airgapEnabled &&
     getCustomerPremOrigin(runtimeAuthConfig)
   ) {
-    return {
-      ...(await getCustomerPremAuthHeaders(runtimeAuthConfig)),
-      ...getClientHeaders(),
-    };
+    const headers = await getCustomerPremAuthHeaders(runtimeAuthConfig);
+    if (
+      activeOrganizationId &&
+      headers[ACTIVE_ORGANIZATION_HEADER] !== activeOrganizationId
+    ) {
+      throw new AuthenticationError(
+        'The customer deployment credential is for a different organization than this request names.'
+      );
+    }
+    return { ...headers, ...getClientHeaders({ headerPurpose }) };
   }
   const token = await getAuthToken(runtimeAuthConfig);
-  const activeOrganizationId = omitActiveOrganization
-    ? null
-    : ((await getActiveOrganizationId?.(runtimeAuthConfig)) ?? null);
-  return formAuthHeaders({ token, activeOrganizationId });
+  return formAuthHeaders({
+    token,
+    activeOrganizationId:
+      activeOrganizationId === undefined
+        ? ((await getActiveOrganizationId?.(runtimeAuthConfig)) ?? null)
+        : activeOrganizationId,
+    headerPurpose,
+  });
 }
 
 /**
  * Client headers with auth required, throws AuthenticationError if no token.
  * Use this when authentication is mandatory (LLM proxy, session API, bug reports).
  */
-export async function getAuthHeadersOrThrow(): Promise<Record<string, string>> {
+export async function getAuthHeadersOrThrow({
+  headerPurpose,
+}: ClientHeaderOptions = {}): Promise<Record<string, string>> {
   const runtimeAuthConfig = getRuntimeAuthConfig();
   if (
     !runtimeAuthConfig.airgapEnabled &&
     getCustomerPremOrigin(runtimeAuthConfig)
   ) {
-    return await getAuthHeaders();
+    return await getAuthHeaders({ headerPurpose });
   }
   const token = await getAuthTokenOrThrow(runtimeAuthConfig);
   const activeOrganizationId =
     (await getActiveOrganizationId?.(runtimeAuthConfig)) ?? null;
-  return formAuthHeaders({ token, activeOrganizationId });
+  return formAuthHeaders({ token, activeOrganizationId, headerPurpose });
 }
 
-/** Binds startup configuration; credentials and organization placement remain dynamic. */
-export function getFactoryApiConfig(
-  options: {
-    omitActiveOrganization?: boolean;
-    /** Set by an operation's existing route owner, never inferred from a caller URL. */
-    customerRequestPath?: string;
-  } = {}
-): FactoryApiConfig {
+async function resolveApiBaseUrl(
+  runtimeAuthConfig: ReturnType<typeof getRuntimeAuthConfig>
+): Promise<string> {
+  return resolveCliApiBaseUrl(
+    runtimeAuthConfig,
+    await getRegion(runtimeAuthConfig)
+  );
+}
+
+/**
+ * The destination requests go to now, so an approval can name it and the
+ * approved operation sends to exactly it through {@link getFactoryApiConfig}.
+ * Off a customer deployment, resolving the region can refresh an expired token
+ * and ask the API who the user is; a customer deployment's stored credentials
+ * are read without renewing them. A customer API key's organization is known
+ * only by asking the deployment, so none is named and the key's own applies.
+ */
+export async function getFactoryApiDestination(): Promise<FactoryApiDestination> {
   const runtimeAuthConfig = getRuntimeAuthConfig();
-  const { omitActiveOrganization } = options;
+  const baseUrl = await resolveApiBaseUrl(runtimeAuthConfig);
+  if (
+    runtimeAuthConfig.airgapEnabled ||
+    !getCustomerPremOrigin(runtimeAuthConfig)
+  ) {
+    return {
+      baseUrl,
+      activeOrganizationId:
+        (await getActiveOrganizationId(runtimeAuthConfig)) ?? null,
+    };
+  }
+  if (runtimeAuthConfig.apiKey?.trim()) {
+    return { baseUrl, activeOrganizationId: null };
+  }
+  const credentials = await getCustomerPremAuthSnapshot(runtimeAuthConfig, {
+    readOnly: true,
+  });
+  if (!credentials) {
+    throw new AuthenticationError('Sign in to this customer deployment.');
+  }
+  return {
+    baseUrl,
+    activeOrganizationId: credentials.activeOrganizationId ?? null,
+  };
+}
+
+/**
+ * Binds startup configuration; credentials and organization placement remain
+ * dynamic unless the options pin a destination.
+ */
+export function getFactoryApiConfig(
+  options: ClientHeaderOptions &
+    Partial<FactoryApiDestination> & {
+      /** Set by an operation's existing route owner, never inferred from a caller URL. */
+      customerRequestPath?: string;
+    } = {}
+): FactoryApiConfigWithHeaders {
+  const runtimeAuthConfig = getRuntimeAuthConfig();
+  const { baseUrl, activeOrganizationId, headerPurpose, customerRequestPath } =
+    options;
   const origin = getCustomerPremOrigin(runtimeAuthConfig);
-  const customerRequestPath = options.customerRequestPath;
-  const apiConfig: FactoryApiConfig = {
-    baseUrl: origin ?? runtimeAuthConfig.apiBaseUrl,
-    getBaseUrl: async () => {
-      const region = await getRegion(runtimeAuthConfig);
-      return resolveCliApiBaseUrl(runtimeAuthConfig, region);
-    },
+  const apiConfig: FactoryApiConfigWithHeaders = {
+    baseUrl: baseUrl ?? origin ?? runtimeAuthConfig.apiBaseUrl,
+    getBaseUrl: async () =>
+      baseUrl ?? (await resolveApiBaseUrl(runtimeAuthConfig)),
     getPremBaseUrl: () => getPremBaseHost(runtimeAuthConfig),
-    getHeaders: () => getAuthHeaders({ omitActiveOrganization }),
+    getHeaders: () => getAuthHeaders({ activeOrganizationId, headerPurpose }),
     getCredentialAvailability: () =>
       getCredentialAvailability(runtimeAuthConfig),
     airgapEnabled: () => runtimeAuthConfig.airgapEnabled === true,

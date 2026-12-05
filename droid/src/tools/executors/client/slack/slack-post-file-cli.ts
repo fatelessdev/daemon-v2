@@ -1,5 +1,4 @@
 import fs from 'fs/promises';
-import path from 'path';
 
 import { ToolExecutionErrorType } from '@factory/common/session';
 import { fetch } from '@factory/droid-core/api/fetch';
@@ -18,9 +17,10 @@ import {
   DraftToolFeedback,
 } from '@factory/droid-core/tools/types';
 import { ToolAbortError } from '@factory/logging/errors';
-import { expandTilde } from '@factory/runtime/shell';
+import { resolveUserPath } from '@factory/runtime/shell';
 
 import { getFactoryApiConfig } from '@/api/config';
+import { slackToolRefusal } from '@/tools/executors/client/slack/slack-create-or-update-code-channel-cli';
 import {
   CliClientSpecificToolDependencies,
   CliClientToolDependencies,
@@ -31,13 +31,6 @@ function formatSlackPostFileResult(result: SlackPostFileResult): string {
     ? `thread ${result.threadTs} in ${result.channel}`
     : result.channel;
   return `✓ Uploaded ${result.filename} to Slack ${location} (file: ${result.fileId})`;
-}
-
-function resolveUploadPath(workingDirectory: string, filePath: string): string {
-  const expandedPath = expandTilde(filePath);
-  return path.isAbsolute(expandedPath)
-    ? path.normalize(expandedPath)
-    : path.resolve(workingDirectory, expandedPath);
 }
 
 type SlackUploadStep = 'prepare' | 'upload' | 'complete';
@@ -82,9 +75,9 @@ export class SlackPostFileCliExecutor implements ClientToolExecutor<
       throw new ToolAbortError();
     }
 
-    const resolvedFilePath = resolveUploadPath(
-      dependencies.workingDirectoryFullPath,
-      input.filePath
+    const resolvedFilePath = resolveUserPath(
+      input.filePath,
+      dependencies.workingDirectoryFullPath
     );
 
     let fileBytes: Buffer;
@@ -238,6 +231,16 @@ export class SlackPostFileCliExecutor implements ClientToolExecutor<
         userValue: formatSlackPostFileResult(posted),
       };
     } catch (error) {
+      const refusal = slackToolRefusal(error);
+      if (refusal) {
+        yield step === 'complete'
+          ? {
+              ...refusal,
+              llmError: slackUploadStepFailure(step, refusal.llmError),
+            }
+          : refusal;
+        return;
+      }
       const errorMessage =
         error instanceof Error ? error.message : 'Unknown error';
 

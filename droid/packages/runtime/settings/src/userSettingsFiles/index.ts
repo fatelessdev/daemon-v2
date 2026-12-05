@@ -11,6 +11,7 @@
  * Both sandbox endpoints import this module through its own package export,
  * so it must stay a leaf: no hierarchy, resolver, or manager imports.
  */
+import * as fs from 'fs';
 import * as path from 'path';
 
 import { writeFileSync as writeFileAtomicSync } from 'atomically';
@@ -21,13 +22,18 @@ import {
   getFactoryHome,
   getFactoryHomeOperationalPath,
 } from '../../../cli/src/home';
+import { isRegularFileWithMode } from '../../../file-lock/src/fs';
+import { readRegularFileTextSyncIfExists } from '../../../json-store/src';
 import { USER_SETTINGS_FILE_NAMES } from '../constants';
+import { UserSettingsFileWriteOutcome } from '../enums';
 
 import type { UserSettingsFileWrite } from '../types';
 
 type UserSettingsFileName = UserSettingsFileWrite['file'];
 
-type UserSettingsFileWriter = (write: UserSettingsFileWrite) => Promise<void>;
+type UserSettingsFileWriter = (
+  write: UserSettingsFileWrite
+) => Promise<UserSettingsFileWriteOutcome>;
 
 /**
  * settings.json can hold BYOK API keys and mcp.json can hold server env
@@ -38,12 +44,42 @@ const USER_SETTINGS_FILE_MODE = 0o600;
 /**
  * Local commits are synchronous so a caller's last-moment guard (an
  * ownership or deadline `commitCheck`) and the rename happen with no event-
- * loop yield between them. Only a forwarded commit yields, and the supervisor
- * that receives it re-checks the content before committing on its own
- * filesystem.
+ * loop yield between them. A forwarded commit yields, so a write prepared
+ * from a snapshot carries it as `expected`, and whichever process finally
+ * commits compares it against the destination right before the rename. The
+ * outcome is a value, not an error, because it crosses the control channel
+ * back to the child, which keeps only an error's message.
  */
-function commitLocally(filePath: string, content: string): void {
+function commitLocally(
+  filePath: string,
+  content: string,
+  expected: string | null | undefined
+): UserSettingsFileWriteOutcome {
+  if (
+    expected !== undefined &&
+    readRegularFileTextSyncIfExists(filePath) !== expected
+  ) {
+    return UserSettingsFileWriteOutcome.Conflict;
+  }
   writeFileAtomicSync(filePath, content, { mode: USER_SETTINGS_FILE_MODE });
+  return UserSettingsFileWriteOutcome.Committed;
+}
+
+/**
+ * Whether committing `content` would leave `filePath` exactly as it is: a
+ * regular file that holds those bytes with the owner-only mode a commit
+ * sets. A permissive file still needs the commit to repair its mode. `stat`
+ * follows a symlink, as the reader and the atomic writer do.
+ */
+export function isSettingsFileCommitted(
+  filePath: string,
+  content: string
+): boolean {
+  const stats = fs.statSync(filePath, { throwIfNoEntry: false });
+  if (!stats || !isRegularFileWithMode(stats, USER_SETTINGS_FILE_MODE)) {
+    return false;
+  }
+  return readRegularFileTextSyncIfExists(filePath) === content;
 }
 
 function isUserSettingsFileName(name: string): name is UserSettingsFileName {
@@ -76,14 +112,6 @@ function toUserSettingsFileName(
   return file;
 }
 
-function toUserSettingsFileWrite(
-  filePath: string,
-  content: string
-): UserSettingsFileWrite | undefined {
-  const file = toUserSettingsFileName(filePath);
-  return file === undefined ? undefined : { file, content };
-}
-
 /**
  * Where a read-modify-write of a settings file takes its lock. A user-level
  * trusted file sits on the sandbox deny-write floor, so its lock cannot be a
@@ -101,8 +129,12 @@ export function resolveSettingsFileLockPath(filePath: string): string {
 
 async function applyUserSettingsFileWrite(
   write: UserSettingsFileWrite
-): Promise<void> {
-  commitLocally(resolveUserSettingsFilePath(write.file), write.content);
+): Promise<UserSettingsFileWriteOutcome> {
+  return commitLocally(
+    resolveUserSettingsFilePath(write.file),
+    write.content,
+    write.expected
+  );
 }
 
 let userSettingsFileWriter: UserSettingsFileWriter = applyUserSettingsFileWrite;
@@ -135,22 +167,23 @@ export function _resetUserSettingsFileWriterForTests(): void {
  */
 export function writeUserSettingsFile(
   write: UserSettingsFileWrite
-): Promise<void> {
+): Promise<UserSettingsFileWriteOutcome> {
   return userSettingsFileWriter(write);
 }
 
 /**
  * Atomically commits one settings file. User-level trusted files go through
- * the installed writer; everything else is written in place.
+ * the installed writer; everything else is written in place. A write prepared
+ * from a snapshot passes it as `expected` (null when the file was absent)
+ * and is declined if the destination no longer holds those bytes.
  */
 export async function writeSettingsFile(
   filePath: string,
-  content: string
-): Promise<void> {
-  const write = toUserSettingsFileWrite(filePath, content);
-  if (write) {
-    await writeUserSettingsFile(write);
-    return;
-  }
-  commitLocally(filePath, content);
+  content: string,
+  expected?: string | null
+): Promise<UserSettingsFileWriteOutcome> {
+  const file = toUserSettingsFileName(filePath);
+  return file === undefined
+    ? commitLocally(filePath, content, expected)
+    : await writeUserSettingsFile({ file, content, expected });
 }

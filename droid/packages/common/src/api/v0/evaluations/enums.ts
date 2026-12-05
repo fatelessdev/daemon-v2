@@ -1,11 +1,9 @@
-export enum PublicEvaluationDatasetSource {
-  HarborRegistry = 'harbor-registry',
-  HarborHub = 'harbor-hub',
-}
-
-export enum EvaluationDatasetScope {
-  Organization = 'organization',
-  Public = 'public',
+/** How a reported, and therefore finished, trial ended. */
+export enum EvaluationTrialOutcome {
+  Passed = 'passed',
+  Failed = 'failed',
+  Errored = 'errored',
+  Unscored = 'unscored',
 }
 
 export enum EvaluationSortDirection {
@@ -15,6 +13,7 @@ export enum EvaluationSortDirection {
 
 export enum EvaluationRunSortField {
   StartedAt = 'startedAt',
+  FinishedAt = 'finishedAt',
   Dataset = 'dataset',
   Model = 'model',
   Status = 'status',

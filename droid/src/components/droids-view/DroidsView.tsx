@@ -7,9 +7,9 @@ import {
   useSyncExternalStore,
 } from 'react';
 
-import { MissionV2SessionKind } from '@factory/common/session';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
 import { WorktreeLifecycle } from '@factory/droid-sdk-core/protocol/droid';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
 import {
   AutonomyLevel,
   DroidInteractionMode,
@@ -49,6 +49,7 @@ import {
   ArchiveComputerEffect,
   DroidsListGrouping,
   DroidsListItemKind,
+  DroidsListKeyActionKind,
   DroidsListLineKind,
   DroidsSearchStatus,
   DroidsTargetChip,
@@ -58,15 +59,18 @@ import {
   FolderPickerItemKind,
   FolderPickerStatus,
   MachineHeadingAction,
+  MachinePickerCreateKind,
+  MachinePickerRowKind,
 } from '@/components/droids-view/enums';
 import type {
-  ArchiveDialogComputer,
   DroidsListItem,
+  DroidsListItemOf,
   DroidsListPaging,
   DroidsViewDialog,
   FilteredDroidSections,
   FolderChoice,
   FolderPickerDialog,
+  MachinePickerEntry,
   TargetLineWorktree,
 } from '@/components/droids-view/types';
 import {
@@ -79,17 +83,23 @@ import {
   errorMessage,
   filterDroidSections,
   formatDroidNames,
+  getArchiveComputerEffect,
+  getArchivedFeedback,
   getDroidComputerName,
   getDroidHints,
   getDroidMachineName,
   getDroidsListLocation,
   getDroidTargetKey,
   getDroidTitle,
+  getFoldedGroup,
   getFolderPickerItems,
   getListedDroidNodes,
   getListedDroids,
   hasCrossMachineSubagent,
   getMachineHeadingAction,
+  getMachinePickerCreateUrl,
+  getMachinePickerEntries,
+  getMachinePickerEntryKey,
   getMachineStateLabel,
   getMachineTemplateId,
   getNewDroidHiddenCommands,
@@ -97,16 +107,17 @@ import {
   getNewDroidStatusLabels,
   isMachineStartable,
   getNewDroidWorktreeLabel,
+  getStopConfirmMessage,
   insertDroidsHints,
   isDroidRunning,
   isMachineOnHeading,
-  orderFavoriteTargets,
   resolveDroidsListKey,
   resolveDroidsListSelection,
   safeDroidText,
   showsDroidLatestMessage,
   toNewDroidModelSettings,
   windowDroidsListLines,
+  withArchiveComputerEffect,
   withDroidsEscHint,
   withFilterCleared,
   withoutFolding,
@@ -138,10 +149,10 @@ import {
   stopDroid,
 } from '@/services/droids-view/droidActions';
 import {
-  ArchivedComputerOutcome,
-  DroidGroup,
-  DroidSource,
-} from '@/services/droids-view/enums';
+  isActiveDroidGroup,
+  isDroidBusy,
+} from '@/services/droids-view/droidState';
+import { DroidGroup, DroidSource } from '@/services/droids-view/enums';
 import type {
   ArchivedComputer,
   DroidComparator,
@@ -150,16 +161,16 @@ import type {
 } from '@/services/droids-view/types';
 import { MachineState } from '@/services/machines/enums';
 import type { MachineEntry } from '@/services/machines/types';
+import { canForceReboot, isMachineFailed } from '@/services/machines/utils';
 import {
-  canForceReboot,
-  isMachineFailed,
-  isTaskTemplateMachine,
-} from '@/services/machines/utils';
-import { getSettingsService } from '@/services/SettingsService';
+  getSettingsService,
+  subscribeToEffectiveSettings,
+} from '@/services/SettingsService';
 import { getAutonomyIndicatorColor } from '@/utils/autonomyIndicatorColor';
 import { displayWidth } from '@/utils/displayWidth';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 import { calculateNextReasoningEffort } from '@/utils/modelUtils';
+import { openBrowser } from '@/utils/openBrowser';
 import {
   renderTwoSidedTerminalRow,
   textSegment,
@@ -181,9 +192,14 @@ interface DroidsViewProps {
    */
   onOpenDroid: (
     sessionId: string,
-    prepare: DroidSwitchPreparation,
-    onFailed: (error: unknown) => void
+    prepare?: DroidSwitchPreparation,
+    onFailed?: (error: unknown) => void
   ) => Promise<boolean>;
+  /**
+   * As `onOpenDroid`, for a droid opened to answer the question its row
+   * names, the AskUser call `toolCallId`.
+   */
+  onAnswerDroid: (toolCallId: string) => DroidsViewProps['onOpenDroid'];
   onBack: () => void;
   onQuit: () => Promise<void>;
   onOpenHelp: () => void;
@@ -194,7 +210,10 @@ interface DroidsViewProps {
   requestFolderTrust: (cwd: string) => Promise<boolean>;
   /** Runs a slash command the composer does not handle itself. */
   onCommand: DroidsViewController['submit'];
-  /** A pane opened from the view, such as help; it takes the composer's place. */
+  /**
+   * A pane opened from the view, such as help; it takes the place of the
+   * view's own controls.
+   */
   pane?: ReactNode;
 }
 
@@ -290,37 +309,27 @@ function getConfirmMessage(
   const { machineName, elsewhere } = dialog.placement;
   const on = { title, machine: machineName ?? '' };
   if (dialog.kind === DroidsViewDialogKind.Archive) {
-    const { computer } = dialog;
-    switch (computer.effect) {
-      case ArchiveComputerEffect.None:
-        return getArchiveConfirmMessage(dialog);
-      case ArchiveComputerEffect.ComputerDeleted:
-        return t('common:droidsView.archiveDeletedComputerConfirm', { title });
-      case ArchiveComputerEffect.DeletesComputer:
-        return t('common:droidsView.archiveDeletesComputer', {
-          confirm: getArchiveConfirmMessage(dialog),
-          computer: computer.name,
-        });
-      default:
-        return assertNever(computer);
-    }
+    return withArchiveComputerEffect(
+      getArchiveConfirmMessage(dialog),
+      title,
+      dialog.computer
+    );
   }
   if (elsewhere) return t('common:droidsView.stopElsewhereConfirm', on);
-  if (dialog.isSubagent) {
-    return machineName
-      ? t('common:droidsView.stopSubagentConfirmOn', on)
-      : t('common:droidsView.stopSubagentConfirm', { title });
-  }
-  return machineName
-    ? t('common:droidsView.stopConfirmOn', on)
-    : t('common:droidsView.stopConfirm', { title });
+  return getStopConfirmMessage(title, dialog.isSubagent, machineName);
 }
 
-/** The droids a force reboot stops: all counted, the working ones named. */
+/**
+ * The droids a force reboot stops: all counted, the working ones named. One
+ * that waits on background work is among them, as the reboot ends that work
+ * too.
+ */
 function getForceRebootDroidsText(nodes: readonly DroidNode[]): string {
   const t = getI18n().t;
   if (nodes.length === 0) return '';
-  const working = nodes.filter(isDroidRunning);
+  const working = nodes.filter(
+    ({ droid, group }) => isDroidBusy(droid) || isActiveDroidGroup(group)
+  );
   const names = formatDroidNames(
     working.map((node) => node.droid),
     { maxNames: DROIDS_VIEW_REBOOT_NAMED_DROIDS }
@@ -433,7 +442,8 @@ function withMarkAllReadHint(hints: string, unseen: number): string {
 /** The open dialog's keys, which take the footer row while it is open. */
 function getDialogHints(
   dialog: DroidsViewDialog | undefined,
-  machines: ReadonlyMap<string, MachineEntry>
+  machines: ReadonlyMap<string, MachineEntry>,
+  pickerEntry: MachinePickerEntry | undefined
 ): string | undefined {
   const t = getI18n().t;
   if (!dialog) return undefined;
@@ -453,7 +463,9 @@ function getDialogHints(
     case DroidsViewDialogKind.Rename:
       return t('common:droidsView.renameHint');
     case DroidsViewDialogKind.Machine:
-      return t('common:droidsView.machinePickerHint');
+      return pickerEntry?.kind === MachinePickerRowKind.Create
+        ? t('common:droidsView.machinePickerCreateHint')
+        : t('common:droidsView.machinePickerHint');
     case DroidsViewDialogKind.Folder:
       return dialog.typedPath
         ? t('common:droidsView.folderTypeHint')
@@ -467,63 +479,18 @@ function getDialogHints(
   }
 }
 
-/** What archiving a droid on `machine` does to that computer. */
-function getArchiveComputerEffect(
-  machine: MachineEntry | undefined
-): ArchiveDialogComputer {
-  if (machine?.state === MachineState.Deleted) {
-    return { effect: ArchiveComputerEffect.ComputerDeleted };
-  }
-  if (isTaskTemplateMachine(machine)) {
-    return {
-      effect: ArchiveComputerEffect.DeletesComputer,
-      name: safeDroidText(machine.name),
-    };
-  }
-  return { effect: ArchiveComputerEffect.None };
-}
-
-/** The feedback once a droid is archived, with what became of its computer. */
-function getArchivedFeedback(
-  title: string,
-  computer: ArchivedComputer
-): string {
-  const t = getI18n().t;
-  if (computer.outcome === ArchivedComputerOutcome.None) {
-    return t('common:droidsView.archived', { title });
-  }
-  const on = { title, computer: safeDroidText(computer.computerName) };
-  switch (computer.outcome) {
-    case ArchivedComputerOutcome.Deleted:
-      return t('common:droidsView.archivedComputerDeleted', on);
-    case ArchivedComputerOutcome.Kept:
-      return t('common:droidsView.archivedComputerKept', on);
-    case ArchivedComputerOutcome.Unsynced:
-      return t('common:droidsView.archivedComputerUnsynced', on);
-    case ArchivedComputerOutcome.Running:
-      return t('common:droidsView.archivedComputerRunning', on);
-    case ArchivedComputerOutcome.DeleteFailed:
-      return t('common:droidsView.archivedComputerDeleteFailed', {
-        ...on,
-        error: errorMessage(computer.error),
-      });
-    default:
-      return assertNever(computer);
-  }
-}
-
 /** Hints for a droid whose machine can't be reached, when it is known. */
 function getUnreachableDroidHints(machine: MachineEntry | undefined): string {
   const t = getI18n().t;
   if (machine?.state === MachineState.Deleted) {
-    return insertDroidsHints(t('common:droidsView.hintsUnreachable'), [
+    return insertDroidsHints(t('common:droidsView.hintsSelectBack'), [
       t('common:droidsView.hintArchive'),
     ]);
   }
   return machine &&
     (machine.state === MachineState.Offline || isMachineFailed(machine))
     ? t('common:droidsView.hintsUnreachableRetry')
-    : t('common:droidsView.hintsUnreachable');
+    : t('common:droidsView.hintsSelectBack');
 }
 
 /** The hints of a filter's search row. */
@@ -543,9 +510,6 @@ function getSearchOlderHints(
   }
 }
 
-const subscribeToSettings = (onStoreChange: () => void): (() => void) =>
-  getSettingsService().subscribeToEffectiveSettings(onStoreChange);
-
 const getMachineFavorites = (): readonly string[] =>
   getSettingsService().getMachineFavorites();
 
@@ -561,6 +525,7 @@ export function DroidsView({
   modelIds,
   exitArmed,
   onOpenDroid,
+  onAnswerDroid,
   onBack,
   onQuit,
   onOpenHelp,
@@ -596,7 +561,7 @@ export function DroidsView({
   const staleNow = view.offline ? staleNowRef.current : undefined;
   const [targetChip, setTargetChip] = useState(DroidsTargetChip.Machine);
   const machineFavoriteKeys = useSyncExternalStore(
-    subscribeToSettings,
+    subscribeToEffectiveSettings,
     getMachineFavorites
   );
   const machineFavorites = useMemo(
@@ -637,7 +602,7 @@ export function DroidsView({
   // stays expanded keeps its listing.
   const expandedLeads = view.droids.filter(
     (droid) =>
-      droid.mission?.kind === MissionV2SessionKind.Orchestrator &&
+      isMissionV2Lead(droid.mission) &&
       state.expandedDroids.has(droid.sessionId)
   );
   const expandedLeadsKey = expandedLeads
@@ -654,8 +619,8 @@ export function DroidsView({
   // Every listed lead's agents list from the mission's listing, so a folded
   // lead reads as working or waiting while they do. Following again as a
   // lead folds lists it at once, since its roster stopped listing it.
-  const listedLeads = view.droids.filter(
-    (droid) => droid.mission?.kind === MissionV2SessionKind.Orchestrator
+  const listedLeads = view.droids.filter((droid) =>
+    isMissionV2Lead(droid.mission)
   );
   const listedLeadsKey = [
     ...listedLeads.map(
@@ -883,6 +848,9 @@ export function DroidsView({
   // so Tab can switch to that grouping.
   const listFocusable = items.length > 0 || hasFilterInput || view.showMachines;
   const listFocused = state.focus === DroidsViewFocus.List && listFocusable;
+  // Machines alone make the list focusable, so Tab can group by them, but
+  // leave no row for Esc from the composer to move to.
+  const escapeFocusesList = items.length > 0 || hasFilterInput;
   const filterFocused = state.focus === DroidsViewFocus.Filter && filterShown;
   const selected = listFocused ? items[selectedIndex] : undefined;
   // An older session is a match by its search. A droid listed only for a
@@ -1002,6 +970,7 @@ export function DroidsView({
     view.loadTargetModelDefaults();
     view.syncPreInit();
     view.expandLateEntry();
+    view.revealIdle();
   });
   const { context } = view;
   const { worktreeSupport } = view;
@@ -1019,13 +988,18 @@ export function DroidsView({
     : DroidsTargetChip.Machine;
   // A catalog refresh can reorder or remove rows. A missing target stays
   // unselected until navigation, so Enter never confirms its replacement.
-  const pickerTargets = orderFavoriteTargets(view.targets, machineFavorites);
+  const pickerEntries = getMachinePickerEntries(
+    view.targets,
+    machineFavorites,
+    view.machinePickerCreates
+  );
   const targetPickerIndex =
     dialog?.kind === DroidsViewDialogKind.Machine
-      ? pickerTargets.findIndex(
-          (target) => getDroidTargetKey(target) === dialog.selectedTargetKey
+      ? pickerEntries.findIndex(
+          (entry) => getMachinePickerEntryKey(entry) === dialog.selectedEntryKey
         )
       : -1;
+  const pickerEntry = pickerEntries[targetPickerIndex];
 
   const select = (index: number) => {
     const item = items[index];
@@ -1037,14 +1011,24 @@ export function DroidsView({
     setState((previous) => ({ ...previous, focus: DroidsViewFocus.Composer }));
   };
 
-  const focusTarget = () => {
-    setTargetChip(DroidsTargetChip.Machine);
+  /** Keeps the selected chip. */
+  const refocusTarget = () => {
     setState((previous) => ({ ...previous, focus: DroidsViewFocus.Target }));
+  };
+
+  /**
+   * Every picker on the target line opens from here, and a visit counts as
+   * moving focus even when it comes back to where entering left it.
+   */
+  const focusTarget = () => {
+    view.releaseEntryFocus();
+    setTargetChip(DroidsTargetChip.Machine);
+    refocusTarget();
   };
 
   const focusWorktreeChip = () => {
     setTargetChip(DroidsTargetChip.Worktree);
-    setState((previous) => ({ ...previous, focus: DroidsViewFocus.Target }));
+    refocusTarget();
   };
 
   const focusList = () => {
@@ -1126,7 +1110,7 @@ export function DroidsView({
       // A paused droid is listed as running only through its subagents, and
       // stopping it interrupts it first.
       if (!(await view.connectDroidMachine(target.machineId))) return;
-      await stopDroid(target);
+      await stopDroid(target, { showSession: onOpenDroid });
       if (target.placement.elsewhere) view.refreshElsewhereDroids();
     } catch (error) {
       view.setFeedback(
@@ -1156,6 +1140,7 @@ export function DroidsView({
         const node = view.readDroidNode(target.sessionId);
         computer = await archiveDroid(target, {
           running: node !== undefined && isDroidRunning(node),
+          showSession: onOpenDroid,
         });
       }
       if (target.placement.elsewhere) view.refreshElsewhereDroids();
@@ -1205,6 +1190,19 @@ export function DroidsView({
     if (!view.cancelOpen()) onBack();
   };
 
+  /**
+   * Esc in the composer or on its target line moves to the list and keeps
+   * the draft; with nothing listed to move to, it leaves the view.
+   */
+  const leaveComposer = () => {
+    // Keys the list reads never reach the composer's input, so without this
+    // a quick Esc after coming back would count as a double Esc and clear
+    // the draft.
+    view.inputApiRef.current?.resetEscapeSequence();
+    if (escapeFocusesList) focusList();
+    else goBack();
+  };
+
   const openForceReboot = (machineId: string) =>
     setDialog({
       kind: DroidsViewDialogKind.ForceReboot,
@@ -1212,9 +1210,23 @@ export function DroidsView({
       preparing: false,
     });
 
+  /** Opens a listed droid, unless it is still starting. */
+  const openListedDroid = (
+    item: DroidsListItemOf<DroidsListItemKind.Droid>
+  ) => {
+    const { droid } = item.node;
+    if (droid.starting) return;
+    const asked = droid.prompt?.toolCallId;
+    void view.openDroid(
+      droid,
+      asked === undefined ? onOpenDroid : onAnswerDroid(asked)
+    );
+  };
+
   /**
    * Keys on the filter line; the rest edit the filter. ↓ moves into the
-   * list, at the first match while one shows, and Enter opens that match.
+   * list, at the first match while one shows, and Enter opens that match
+   * as it would from the list.
    */
   const handleFilterKey = (event: KeyEvent): boolean => {
     if (matchKeyboardChord(event, 'escape')) {
@@ -1242,14 +1254,16 @@ export function DroidsView({
       focus: DroidsViewFocus.List,
       selectedId: item.id,
     }));
-    if (
-      isKey(event, NamedKey.Return) &&
-      filtering &&
-      item.kind === DroidsListItemKind.Droid &&
-      !item.node.droid.starting &&
-      !item.node.droid.startFailure
-    ) {
-      void view.openDroid(item.node.droid, onOpenDroid);
+    if (isKey(event, NamedKey.Return) && filtering) {
+      const action = resolveDroidsListKey(
+        event,
+        items,
+        firstMatchIndex,
+        view.showMachines
+      );
+      if (action.kind === DroidsListKeyActionKind.Open) {
+        openListedDroid(action.item);
+      }
     }
     return true;
   };
@@ -1346,6 +1360,7 @@ export function DroidsView({
       view.showMachines
     );
     const action = filtering ? withoutFolding(resolved) : resolved;
+    if (getFoldedGroup(action) === DroidGroup.Ready) view.keepIdleFold();
     const handled = applyDroidsListAction(action, {
       update: setState,
       select,
@@ -1363,11 +1378,7 @@ export function DroidsView({
         void view.loadOlderDroids();
       },
       searchOlder: filter.more,
-      open: (droidItem) => {
-        if (!droidItem.node.droid.starting) {
-          void view.openDroid(droidItem.node.droid, onOpenDroid);
-        }
-      },
+      open: openListedDroid,
     });
     if (handled) return true;
     if (
@@ -1409,6 +1420,11 @@ export function DroidsView({
       const { sessionId, machineId } = droid;
       const title = getDroidTitle(droid);
       const machine = view.machinesById.get(machineId);
+      if (item.node.group === DroidGroup.Archived) {
+        if (stop)
+          view.setFeedback(t('common:droidsView.notRunning', { title }));
+        return true;
+      }
       // Its machine has to connect first, which only Enter does. A deleted
       // computer's droids can still be archived, through the backend.
       if (
@@ -1488,9 +1504,44 @@ export function DroidsView({
     return false;
   };
 
+  /** Choosing a model leaves focus in the composer, where it opened. */
+  const openModelPicker = () => {
+    view.releaseEntryFocus();
+    setDialog({ kind: DroidsViewDialogKind.Model });
+  };
+
+  /** Pickers open from the target line, so closing one returns there. */
   const closeTargetPicker = () => {
     setDialog(undefined);
-    focusComposer();
+    refocusTarget();
+  };
+
+  /** Relists machines and environments, dialing machines whose dial failed. */
+  const refreshPicker = () => {
+    void view
+      .refreshTargets(true)
+      .finally(() => view.discoverTargets({ retry: true }));
+  };
+
+  /**
+   * Opens the web app page that creates a Droid Computer or environment. The
+   * picker stays open so the new target can be picked once `r` relists it.
+   * The link is shown too: over SSH or without a desktop the browser may not
+   * open even when launching it seemed to work.
+   */
+  const openCreatePage = (create: MachinePickerCreateKind) => {
+    const url = getMachinePickerCreateUrl(create);
+    view.markTargetsStale();
+    void openBrowser(url).then((opened) =>
+      view.setFeedback(
+        [
+          opened
+            ? t('common:droidsView.createOpening')
+            : t('common:droidsView.createOpenManually'),
+          url,
+        ].join('\n')
+      )
+    );
   };
 
   const updateFolderPicker = (
@@ -1561,7 +1612,8 @@ export function DroidsView({
    * settles after the picker closed, another choice or target change, or
    * the view was entered again is dropped. A folder picked on the target
    * line moves on to its worktree chip, the next step of the target, unless
-   * the folder is known to be outside git; one named by `/cd` is announced.
+   * the folder is known to be outside git, where focus stays on the target
+   * line; one named by `/cd` is announced and leaves focus in the composer.
    */
   const chooseFolder = async (
     machineId: string,
@@ -1569,6 +1621,7 @@ export function DroidsView({
     { fromPicker }: { fromPicker: boolean }
   ): Promise<FolderChoice> => {
     if (!context) return { handled: false };
+    if (!fromPicker) view.releaseEntryFocus();
     const isCurrentChoice = view.trackFolderChoice();
     const folder = await view.resolveFolder(context, machineId, rawPath);
     if (!isCurrentChoice()) return { handled: false };
@@ -1577,7 +1630,7 @@ export function DroidsView({
       const trusted = await requestFolderTrust(folder.cwd);
       if (!isCurrentChoice()) return { handled: false };
       if (!trusted) {
-        closeTargetPicker();
+        if (fromPicker) closeTargetPicker();
         return { handled: false };
       }
     }
@@ -1597,11 +1650,9 @@ export function DroidsView({
     ];
     if (notes.length > 0) view.setFeedback(notes.join('\n'));
     setDialog(undefined);
-    if (fromPicker && support !== DroidsWorktreeSupport.NotGit) {
-      focusWorktreeChip();
-    } else {
-      focusComposer();
-    }
+    if (!fromPicker) focusComposer();
+    else if (support === DroidsWorktreeSupport.NotGit) refocusTarget();
+    else focusWorktreeChip();
     return { handled: true };
   };
 
@@ -1717,15 +1768,14 @@ export function DroidsView({
     }
     if (dialog?.kind === DroidsViewDialogKind.Machine) {
       if (plainChar(event) === 'r') {
-        void view
-          .refreshTargets(true)
-          .finally(() => view.discoverTargets({ retry: true }));
+        refreshPicker();
         return true;
       }
       if (plainChar(event) === 'f') {
-        const target = pickerTargets[targetPickerIndex];
-        if (target) {
-          getSettingsService().toggleMachineFavorite(getDroidTargetKey(target));
+        if (pickerEntry?.kind === MachinePickerRowKind.Target) {
+          getSettingsService().toggleMachineFavorite(
+            getDroidTargetKey(pickerEntry.target)
+          );
         }
         return true;
       }
@@ -1733,24 +1783,28 @@ export function DroidsView({
         const index =
           targetPickerIndex < 0
             ? isKey(event, NamedKey.UpArrow)
-              ? pickerTargets.length - 1
+              ? pickerEntries.length - 1
               : 0
             : Math.min(
-                pickerTargets.length - 1,
+                pickerEntries.length - 1,
                 Math.max(
                   0,
                   targetPickerIndex + (isKey(event, NamedKey.UpArrow) ? -1 : 1)
                 )
               );
-        const target = pickerTargets[index];
-        if (target) {
+        const entry = pickerEntries[index];
+        if (entry) {
           setDialog({
             ...dialog,
-            selectedTargetKey: getDroidTargetKey(target),
+            selectedEntryKey: getMachinePickerEntryKey(entry),
           });
         }
       } else if (isKey(event, NamedKey.Return)) {
-        const target = pickerTargets[targetPickerIndex];
+        if (pickerEntry?.kind === MachinePickerRowKind.Create) {
+          openCreatePage(pickerEntry.create);
+          return true;
+        }
+        const target = pickerEntry?.target;
         if (target?.kind === 'template') {
           if (isSandboxEnvironmentLaunchable(target.template)) {
             view.setTemplateTarget(target.template);
@@ -1811,7 +1865,7 @@ export function DroidsView({
   const handleTargetKey = (event: KeyEvent): boolean => {
     if (!context) return false;
     if (matchKeyboardChord(event, 'escape')) {
-      goBack();
+      leaveComposer();
       return true;
     }
     if (isKey(event, NamedKey.UpArrow)) {
@@ -1855,18 +1909,21 @@ export function DroidsView({
       return true;
     }
     if (isKey(event, NamedKey.Return)) {
-      const target =
-        view.targets.find((candidate) =>
-          context.template
-            ? candidate.kind === 'template' &&
-              candidate.template.id === context.template.id
-            : candidate.kind === 'machine' &&
-              candidate.machineId === context.machineId
-        ) ?? pickerTargets[0];
-      view.discoverTargets();
+      const target = view.targets.find((candidate) =>
+        context.template
+          ? candidate.kind === 'template' &&
+            candidate.template.id === context.template.id
+          : candidate.kind === 'machine' &&
+            candidate.machineId === context.machineId
+      );
+      if (view.areTargetsStale()) refreshPicker();
+      else view.discoverTargets();
+      const first = pickerEntries[0];
       setDialog({
         kind: DroidsViewDialogKind.Machine,
-        selectedTargetKey: target ? getDroidTargetKey(target) : undefined,
+        selectedEntryKey: target
+          ? getDroidTargetKey(target)
+          : first && getMachinePickerEntryKey(first),
       });
       return true;
     }
@@ -1882,13 +1939,13 @@ export function DroidsView({
   handlerRef.current = (event) => {
     if (matchKeyboardChord(event, 'ctrl-c')) return false;
     if (state.feedback && !exitArmed) view.setFeedback(undefined);
+    if (pane) return false;
     if (height < DROIDS_VIEW_MIN_HEIGHT) {
       if (matchKeyboardChord(event, 'escape')) {
         goBack();
       }
       return true;
     }
-    if (pane) return false;
     if (dialog) {
       if (busy) return true;
       if (dialog.kind === DroidsViewDialogKind.ForceReboot) {
@@ -1944,8 +2001,10 @@ export function DroidsView({
   if (!context) return null;
   if (height < DROIDS_VIEW_MIN_HEIGHT) {
     return (
-      <Box width={width}>
-        <Text wrap="truncate-end">{t('common:droidsView.resize')}</Text>
+      <Box flexDirection="column" width={width}>
+        {pane ?? (
+          <Text wrap="truncate-end">{t('common:droidsView.resize')}</Text>
+        )}
       </Box>
     );
   }
@@ -1961,10 +2020,7 @@ export function DroidsView({
   const targetMachineName = context.template
     ? safeDroidText(context.template.name)
     : getDroidMachineName(context.machineId, view.targetMachine);
-  const hiddenCommands = getNewDroidHiddenCommands(
-    context,
-    view.targetMachine?.kind
-  );
+  const hiddenCommands = getNewDroidHiddenCommands(context);
 
   const handleComposerSubmit = async (
     text: string,
@@ -1991,7 +2047,7 @@ export function DroidsView({
     }
     switch (name) {
       case 'model':
-        setDialog({ kind: DroidsViewDialogKind.Model });
+        openModelPicker();
         return true;
       case 'help':
         onOpenHelp();
@@ -2036,9 +2092,10 @@ export function DroidsView({
     selected?.kind === DroidsListItemKind.Droid
       ? selected.node.droid.startFailure
       : null;
-  const unreachable =
-    selected?.kind === DroidsListItemKind.Droid &&
-    selected.node.group === DroidGroup.Unavailable;
+  const selectedGroup =
+    selected?.kind === DroidsListItemKind.Droid
+      ? selected.node.group
+      : undefined;
   const selectedMachine =
     selected?.kind === DroidsListItemKind.Droid
       ? view.machinesById.get(selected.node.droid.machineId)
@@ -2079,18 +2136,20 @@ export function DroidsView({
                           : 'common:droidsView.hintsUnavailableNoRetry'
                       )
                     )
-                  : unreachable
-                    ? droidHints(getUnreachableDroidHints(selectedMachine))
-                    : selected?.kind === DroidsListItemKind.Droid
-                      ? droidHints(
-                          getDroidHints(
-                            selected.node,
-                            view.unseenIds.has(selected.node.droid.sessionId)
+                  : selectedGroup === DroidGroup.Archived
+                    ? t('common:droidsView.hintsSelectBack')
+                    : selectedGroup === DroidGroup.Unavailable
+                      ? droidHints(getUnreachableDroidHints(selectedMachine))
+                      : selected?.kind === DroidsListItemKind.Droid
+                        ? droidHints(
+                            getDroidHints(
+                              selected.node,
+                              view.unseenIds.has(selected.node.droid.sessionId)
+                            )
                           )
-                        )
-                      : listFocused && !hasFilterInput
-                        ? t('common:droidsView.hintBack')
-                        : '';
+                        : listFocused && !hasFilterInput
+                          ? t('common:droidsView.hintBack')
+                          : '';
   const groupingHints = view.showMachines
     ? [
         byMachine
@@ -2101,12 +2160,15 @@ export function DroidsView({
   const groupedListHints = listHints
     ? insertDroidsHints(listHints, groupingHints)
     : listHints;
+  const composerEscHint = escapeFocusesList
+    ? t('common:droidsView.hintEscDroids')
+    : t('common:droidsView.hintBack');
   const hints =
-    getDialogHints(dialog, view.machinesById) ??
+    getDialogHints(dialog, view.machinesById, pickerEntry) ??
     (targetFocused
       ? context.template
-        ? t('common:droidsView.hintsTargetTemplate')
-        : t('common:droidsView.hintsTarget')
+        ? t('common:droidsView.hintsTargetTemplate', { esc: composerEscHint })
+        : t('common:droidsView.hintsTarget', { esc: composerEscHint })
       : view.opening && (listFocused || filterFocused)
         ? t('common:droidsView.hintsOpening')
         : filterFocused
@@ -2130,8 +2192,8 @@ export function DroidsView({
   // the composer keeps only navigation.
   const footerNav = composerFocused
     ? worktreeChipShown
-      ? t('common:droidsView.footerNavTargetWorktree')
-      : t('common:droidsView.footerNavTarget')
+      ? t('common:droidsView.footerNavTargetWorktree', { esc: composerEscHint })
+      : t('common:droidsView.footerNavTarget', { esc: composerEscHint })
     : undefined;
   const worktreeChip: TargetLineWorktree | undefined = worktreeChipShown
     ? {
@@ -2159,9 +2221,12 @@ export function DroidsView({
   }
   return (
     // A fixed height lets the list yield to taller controls in the same frame;
-    // the measured `listRows` only decides which rows the list windows to.
+    // the measured `listRows` only decides which rows the list windows to. A
+    // pane taller than the rows the list yields pushes the view's first rows
+    // off screen, so the pane's last rows, which hold its keys, stay on it.
     <Box
       flexDirection="column"
+      justifyContent={pane ? 'flex-end' : 'flex-start'}
       width={width}
       height={height - 1}
       overflow="hidden"
@@ -2245,107 +2310,105 @@ export function DroidsView({
         flexShrink={0}
         marginTop={1}
       >
-        {dialog?.kind === DroidsViewDialogKind.Stop ||
-        dialog?.kind === DroidsViewDialogKind.Archive ? (
-          <ConfirmInterruptView
-            message={getConfirmMessage(dialog)}
-            hint={null}
-          />
-        ) : null}
-        {dialog?.kind === DroidsViewDialogKind.ForceReboot ? (
-          <ConfirmInterruptView
-            message={getForceRebootMessage(
-              getDroidComputerName(
-                dialog.machineId,
-                view.machinesById.get(dialog.machineId),
-                view.templateNames
-              ),
-              getListedDroidNodes(sections).filter(
-                (node) => node.droid.machineId === dialog.machineId
-              )
-            )}
-            hint={
-              dialog.preparing ? (
-                <Text color={COLORS.text.muted}>
-                  <Spinner /> {t('common:droidsView.rebootPreparing')}
-                </Text>
-              ) : null
-            }
-          />
-        ) : null}
-        {dialog?.kind === DroidsViewDialogKind.Rename ? (
-          <Box
-            borderStyle="round"
-            borderColor={COLORS.border}
-            paddingX={1}
-            flexDirection="column"
-          >
-            <Text>
-              {t('common:droidsView.rename', { title: dialog.title })}
-            </Text>
-            <TextInput
-              value={renameValue}
-              onChange={setRenameValue}
-              onSubmit={() => {
-                void submitRename(dialog);
-              }}
-              focus={!busy}
-            />
-          </Box>
-        ) : null}
-        <Box ref={pickerRef} flexDirection="column">
-          {dialog?.kind === DroidsViewDialogKind.Machine ? (
-            <MachinePicker
-              machines={view.machinesById}
-              targets={pickerTargets}
-              favoriteKeys={machineFavorites}
-              templateCatalog={view.templateCatalog}
-              templatesEnabled={view.templatesEnabled}
-              selectedIndex={targetPickerIndex}
-              width={width}
-              maxHeight={pickerMaxHeight}
-            />
-          ) : null}
-          {dialog?.kind === DroidsViewDialogKind.Worktree ? (
-            <WorktreePicker
-              machineName={targetMachineName}
-              folder={formatFolder(context.cwd)}
-              selectedIndex={dialog.selectedIndex}
-            />
-          ) : null}
-          {dialog?.kind === DroidsViewDialogKind.Folder ? (
-            <FolderPicker
-              key={dialog.machineId}
-              dialog={dialog}
-              machine={view.machinesById.get(dialog.machineId)}
-              maxHeight={pickerMaxHeight}
-              onTypedPathChange={(value) =>
-                setTypedPath(dialog.machineId, value)
-              }
-              onTypedPathSubmit={(value) => submitTypedPath(dialog, value)}
-            />
-          ) : null}
-        </Box>
-        {!pane ? (
-          <Box flexDirection="column" marginBottom={1}>
-            <TargetLine
-              machineName={targetMachineName}
-              template={context.template !== undefined}
-              folder={formatFolder(context.cwd)}
-              focused={targetFocused}
-              selectedChip={selectedChip}
-              worktree={worktreeChip}
-              changeHint={
-                composerFocused
-                  ? t('common:droidsView.targetChangeHint')
-                  : undefined
-              }
-              width={width}
-            />
-          </Box>
-        ) : null}
         {pane ?? (
           <>
+            {dialog?.kind === DroidsViewDialogKind.Stop ||
+            dialog?.kind === DroidsViewDialogKind.Archive ? (
+              <ConfirmInterruptView
+                message={getConfirmMessage(dialog)}
+                hint={null}
+              />
+            ) : null}
+            {dialog?.kind === DroidsViewDialogKind.ForceReboot ? (
+              <ConfirmInterruptView
+                message={getForceRebootMessage(
+                  getDroidComputerName(
+                    dialog.machineId,
+                    view.machinesById.get(dialog.machineId),
+                    view.templateNames
+                  ),
+                  getListedDroidNodes(sections).filter(
+                    (node) => node.droid.machineId === dialog.machineId
+                  )
+                )}
+                hint={
+                  dialog.preparing ? (
+                    <Text color={COLORS.text.muted}>
+                      <Spinner /> {t('common:droidsView.rebootPreparing')}
+                    </Text>
+                  ) : null
+                }
+              />
+            ) : null}
+            {dialog?.kind === DroidsViewDialogKind.Rename ? (
+              <Box
+                borderStyle="round"
+                borderColor={COLORS.border}
+                paddingX={1}
+                flexDirection="column"
+              >
+                <Text>
+                  {t('common:droidsView.rename', { title: dialog.title })}
+                </Text>
+                <TextInput
+                  value={renameValue}
+                  onChange={setRenameValue}
+                  onSubmit={() => {
+                    void submitRename(dialog);
+                  }}
+                  focus={!busy}
+                />
+              </Box>
+            ) : null}
+            <Box ref={pickerRef} flexDirection="column">
+              {dialog?.kind === DroidsViewDialogKind.Machine ? (
+                <MachinePicker
+                  machines={view.machinesById}
+                  entries={pickerEntries}
+                  favoriteKeys={machineFavorites}
+                  templateCatalog={view.templateCatalog}
+                  templatesEnabled={view.templatesEnabled}
+                  selectedIndex={targetPickerIndex}
+                  width={width}
+                  maxHeight={pickerMaxHeight}
+                />
+              ) : null}
+              {dialog?.kind === DroidsViewDialogKind.Worktree ? (
+                <WorktreePicker
+                  machineName={targetMachineName}
+                  folder={formatFolder(context.cwd)}
+                  selectedIndex={dialog.selectedIndex}
+                />
+              ) : null}
+              {dialog?.kind === DroidsViewDialogKind.Folder ? (
+                <FolderPicker
+                  key={dialog.machineId}
+                  dialog={dialog}
+                  machine={view.machinesById.get(dialog.machineId)}
+                  maxHeight={pickerMaxHeight}
+                  onTypedPathChange={(value) =>
+                    setTypedPath(dialog.machineId, value)
+                  }
+                  onTypedPathSubmit={(value) => submitTypedPath(dialog, value)}
+                />
+              ) : null}
+            </Box>
+            <Box flexDirection="column" marginBottom={1}>
+              <TargetLine
+                machineName={targetMachineName}
+                template={context.template !== undefined}
+                folder={formatFolder(context.cwd)}
+                focused={targetFocused}
+                selectedChip={selectedChip}
+                worktree={worktreeChip}
+                changeHint={
+                  composerFocused
+                    ? t('common:droidsView.targetChangeHint')
+                    : undefined
+                }
+                width={width}
+              />
+            </Box>
             {dialog?.kind === DroidsViewDialogKind.Model ? (
               <Box justifyContent="flex-end" width={width}>
                 <InlineModelCyclePicker
@@ -2400,15 +2463,16 @@ export function DroidsView({
               currentModel={model}
               workingDirectory={context.cwd}
               interactionMode={context.interactionMode}
-              initialValue={state.draft.text}
-              initialCursorPosition={view.draftCursorRef.current}
-              draftAttachments={state.draft.attachments}
-              setDraftAttachments={view.setDraftAttachments}
-              onInputChange={view.setDraftText}
-              onCursorPositionChange={view.setDraftCursor}
-              onEscape={goBack}
+              composerStore={view.composerStore}
+              onDraftEdited={view.onDraftEdited}
+              onEscape={leaveComposer}
               onUpArrowAtTop={focusTarget}
-              onOpenHelp={onOpenHelp}
+              // Alt/Option+S never leaves the Droids view.
+              navigation={{
+                openHelp: onOpenHelp,
+                emptyLeft: undefined,
+                droidsViewShortcut: undefined,
+              }}
               inputApiRef={view.inputApiRef}
               hiddenCommands={hiddenCommands}
               skills={view.targetSlashCommands?.skills}
@@ -2418,9 +2482,7 @@ export function DroidsView({
               restoreDraftOnRejectedSubmit
               isFocused={composerFocused}
               onWarning={view.setFeedback}
-              onModelCycle={() =>
-                setDialog({ kind: DroidsViewDialogKind.Model })
-              }
+              onModelCycle={openModelPicker}
               onReasoningCycle={() => {
                 if (!model || reasoning === undefined) return;
                 if (
@@ -2451,24 +2513,24 @@ export function DroidsView({
               }
               onSubmit={handleComposerSubmit}
             />
+            {footerNav ? (
+              <Text>
+                {renderTwoSidedTerminalRow({
+                  left: [],
+                  right: [
+                    textSegment(`${footerNav} `, { color: COLORS.text.muted }),
+                  ],
+                  width,
+                })}
+              </Text>
+            ) : null}
+            {hints ? (
+              <Box paddingLeft={1}>
+                <StyledHelpText text={hints} />
+              </Box>
+            ) : null}
           </>
         )}
-        {footerNav && !pane ? (
-          <Text>
-            {renderTwoSidedTerminalRow({
-              left: [],
-              right: [
-                textSegment(`${footerNav} `, { color: COLORS.text.muted }),
-              ],
-              width,
-            })}
-          </Text>
-        ) : null}
-        {hints && !pane ? (
-          <Box paddingLeft={1}>
-            <StyledHelpText text={hints} />
-          </Box>
-        ) : null}
         {shownNoticeLines.map((line, index) => (
           <Text key={index} color={COLORS.text.muted} wrap="truncate-end">
             {` ${line}`}

@@ -6,7 +6,38 @@ import { getErrorCode, isMissingPathError } from '@factory/utils/errors';
 
 import { checkFileExists } from './fileLoaders';
 
+import type { TreeCoverage } from './types';
+
 const SKILL_PROMPT_FILE = 'SKILL.md';
+const SKILLS_DIR_NAME = 'skills';
+
+/**
+ * Whether a watcher event, with a `/`-separated path relative to
+ * `folderPath`, can change the loaded skills: any event on a SKILL.md under
+ * skills/, or a rename there that added or removed an entry, a directory, or
+ * a link. A rename that left an ordinary file in place is an asset write,
+ * which macOS reports as a rename. Names compare case-insensitively because
+ * discovery accepts `skill.md` under `Skills/` on a case-insensitive volume.
+ */
+export function isSkillTreeChange(
+  eventType: fs.WatchEventType,
+  folderPath: string,
+  relativePath: string
+): boolean {
+  const parts = relativePath.toLowerCase().split('/');
+  if (parts[0] !== SKILLS_DIR_NAME) return false;
+  if (parts.at(-1) === SKILL_PROMPT_FILE.toLowerCase()) return true;
+  if (eventType !== 'rename') return false;
+  try {
+    const stats = fs.lstatSync(path.join(folderPath, relativePath), {
+      throwIfNoEntry: false,
+    });
+    return !stats || stats.isDirectory() || stats.isSymbolicLink();
+  } catch (error) {
+    logWarn('Treating an unreadable skills entry as changed', { cause: error });
+    return true;
+  }
+}
 
 /**
  * The visited set for a walk, seeded with the base directory's canonical
@@ -63,10 +94,80 @@ async function readDirEntries(dirPath: string): Promise<fs.Dirent[]> {
   }
 }
 
+const MAX_LINK_HOPS = 40; // Linux's ELOOP bound
+
+/**
+ * Follows `linkPath` component by component, the way the kernel resolves it:
+ * `..` applies to what the preceding components resolved to. Records every
+ * further link met and stops at the final target, or at the last hop of a
+ * chain longer than the kernel follows.
+ */
+async function followLinks(
+  linkPath: string
+): Promise<{ via: string[]; target: string }> {
+  const via: string[] = [];
+  let resolved = path.dirname(linkPath);
+  const pending = [path.basename(linkPath)];
+  for (let hops = 0; pending.length > 0;) {
+    const name = pending.shift() ?? '';
+    if (name === '..') resolved = path.dirname(resolved);
+    if (name === '' || name === '.' || name === '..') continue;
+    const candidate = path.join(resolved, name);
+    const link = await fs.promises.readlink(candidate).catch(() => null);
+    if (link === null) {
+      resolved = candidate;
+      continue;
+    }
+    if (hops++ > 0 && !via.includes(candidate)) via.push(candidate);
+    if (hops > MAX_LINK_HOPS) return { via, target: candidate };
+    const { root } = path.parse(link);
+    if (root) resolved = root;
+    pending.unshift(...link.slice(root.length).split(/[\\/]/));
+  }
+  return { via, target: resolved };
+}
+
+/**
+ * Records a symlink as followed, or as dangling when its target is missing
+ * or cannot be resolved. Returns whether `entryPath` is a symlink.
+ */
+async function recordLink(
+  coverage: TreeCoverage,
+  entryPath: string
+): Promise<boolean> {
+  const link = await fs.promises.lstat(entryPath).catch((err: unknown) => {
+    if (!isMissingPathError(err)) {
+      logWarn('Cannot inspect entry during coverage', { cause: err });
+    }
+    return null;
+  });
+  if (!link?.isSymbolicLink()) return false;
+  const { via, target } = await followLinks(entryPath);
+  try {
+    const [stats, realPath] = await Promise.all([
+      fs.promises.stat(entryPath),
+      fs.promises.realpath(entryPath),
+    ]);
+    coverage.links.push({
+      path: entryPath,
+      realPath,
+      isDirectory: stats.isDirectory(),
+      via,
+    });
+  } catch (err) {
+    if (!isMissingPathError(err)) {
+      logWarn('Cannot classify link during coverage', { cause: err });
+    }
+    coverage.dangling.push({ path: entryPath, target, via });
+  }
+  return true;
+}
 async function walkSkillDirectories(
   baseDir: string,
-  visited: Set<string>
+  visited: Set<string>,
+  coverage?: TreeCoverage
 ): Promise<string[]> {
+  coverage?.directories.push(baseDir);
   const entries = await readDirEntries(baseDir);
   const dirs = entries
     .filter((e) => e.isDirectory() || e.isSymbolicLink())
@@ -75,9 +176,17 @@ async function walkSkillDirectories(
   for (const dir of dirs) {
     const dirPath = path.join(baseDir, dir.name);
     const promptFile = path.join(dirPath, SKILL_PROMPT_FILE);
+    if (coverage && dir.isSymbolicLink()) await recordLink(coverage, dirPath);
     let checked = await checkFileExists(promptFile);
     if (checked === true) {
       nested.push([dirPath]);
+      if (coverage) {
+        coverage.files.push(promptFile);
+        // A linked prompt is replaced by rewriting the link in its directory.
+        if (await recordLink(coverage, promptFile)) {
+          coverage.directories.push(dirPath);
+        }
+      }
       continue;
     }
     if (checked === false && dir.isSymbolicLink()) {
@@ -89,7 +198,7 @@ async function walkSkillDirectories(
       (await canonicalPathIfUnvisited(dirPath, visited, reportedErrorCode)) !=
       null
     ) {
-      nested.push(await walkSkillDirectories(dirPath, visited));
+      nested.push(await walkSkillDirectories(dirPath, visited, coverage));
     }
   }
 
@@ -117,62 +226,40 @@ export async function findSkillDirectories(baseDir: string): Promise<string[]> {
   return visited == null ? [] : walkSkillDirectories(baseDir, visited);
 }
 
-/**
- * Synchronously collect SKILL.md file paths from a skills directory tree.
- * Used by file watchers to enumerate individual skill files for targeted
- * watching without opening FDs for non-settings files.
- * Limited to maxDepth 3 (skills/group/nested-skill/SKILL.md).
- */
-export function collectSkillFilesSync(
-  dir: string,
-  targets: string[],
-  depth = 0
-): void {
-  if (depth > 3) return;
-  try {
-    const entries = fs.readdirSync(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        collectSkillFilesSync(fullPath, targets, depth + 1);
-      } else if (entry.name === SKILL_PROMPT_FILE) {
-        targets.push(fullPath);
-      }
-    }
-  } catch (err) {
-    logWarn('Failed to read skill files directory', { cause: err });
-  }
-}
-
 async function walkCommandFiles(
   baseDir: string,
-  visited: Set<string>
+  visited: Set<string>,
+  coverage?: TreeCoverage
 ): Promise<string[]> {
-  const entries = await readDirEntries(baseDir);
-  const nested = await Promise.all(
-    entries.map(async (entry) => {
-      const fullPath = path.join(baseDir, entry.name);
-      if (entry.isSymbolicLink()) {
-        const target = await checkFileExists(fullPath);
-        if (target === true) return [fullPath];
-        const reportedErrorCode =
-          target === false ? undefined : target.errorCode;
-        return (await canonicalPathIfUnvisited(
-          fullPath,
-          visited,
-          reportedErrorCode
-        )) == null
-          ? []
-          : walkCommandFiles(fullPath, visited);
-      }
-      if (entry.isDirectory()) {
-        return (await canonicalPathIfUnvisited(fullPath, visited)) == null
-          ? []
-          : walkCommandFiles(fullPath, visited);
-      }
-      return [fullPath];
-    })
+  coverage?.directories.push(baseDir);
+  const entries = (await readDirEntries(baseDir)).sort((a, b) =>
+    a.name.localeCompare(b.name)
   );
+  const nested: string[][] = [];
+  for (const entry of entries) {
+    const fullPath = path.join(baseDir, entry.name);
+    let reportedErrorCode: string | undefined;
+    if (entry.isSymbolicLink()) {
+      if (coverage) await recordLink(coverage, fullPath);
+      const target = await checkFileExists(fullPath);
+      if (target === true) {
+        coverage?.files.push(fullPath);
+        nested.push([fullPath]);
+        continue;
+      }
+      reportedErrorCode = target === false ? undefined : target.errorCode;
+    } else if (!entry.isDirectory()) {
+      coverage?.files.push(fullPath);
+      nested.push([fullPath]);
+      continue;
+    }
+    if (
+      (await canonicalPathIfUnvisited(fullPath, visited, reportedErrorCode)) !=
+      null
+    ) {
+      nested.push(await walkCommandFiles(fullPath, visited, coverage));
+    }
+  }
 
   return nested.flat();
 }
@@ -181,6 +268,9 @@ async function walkCommandFiles(
  * Recursively find all command files under a base commands directory.
  * Descends into subdirectories to discover nested command files.
  * Tracks visited real paths to avoid infinite loops from symlink cycles.
+ * Entries are walked one at a time in name order, so a directory reachable
+ * through more than one path is always reported under the first of them,
+ * whatever order the filesystem calls finish in.
  *
  * Resolves to [] when `baseDir` is absent (ENOENT or ENOTDIR). Rejects with
  * any other `realpath` error, so callers treat a base that exists but cannot
@@ -194,4 +284,42 @@ async function walkCommandFiles(
 export async function findCommandFiles(baseDir: string): Promise<string[]> {
   const visited = await visitedFromBase(baseDir);
   return visited == null ? [] : walkCommandFiles(baseDir, visited);
+}
+
+/**
+ * What a watcher must cover to notice every change `findSkillDirectories` and
+ * `findCommandFiles` would see in the given trees. A tree that cannot be
+ * walked is logged and contributes nothing; the others keep their coverage,
+ * as owners load each tree on its own.
+ */
+export async function collectTreeCoverage(trees: {
+  skills?: string;
+  commands?: string;
+}): Promise<TreeCoverage> {
+  const coverage: TreeCoverage = {
+    files: [],
+    directories: [],
+    links: [],
+    dangling: [],
+  };
+  const walks = [
+    [trees.skills, walkSkillDirectories],
+    [trees.commands, walkCommandFiles],
+  ] as const;
+  for (const [baseDir, walk] of walks) {
+    if (!baseDir) continue;
+    try {
+      // Recorded first, so a link whose target cannot be canonicalized is
+      // still awaited.
+      await recordLink(coverage, baseDir);
+      const visited = await visitedFromBase(baseDir);
+      if (visited != null) await walk(baseDir, visited, coverage);
+    } catch (error) {
+      logWarn('Skipping unresolvable tree during coverage', {
+        path: baseDir,
+        cause: error,
+      });
+    }
+  }
+  return coverage;
 }

@@ -2,17 +2,21 @@ import { ConnectionFailureReason } from '@factory/daemon-sdk/session';
 
 /**
  * Retryable dial failures that say nothing about whether the computer is
- * paused: the relay's own, and a daemon that took the connection but didn't
- * finish authenticating it in time, which a paused computer never does.
+ * paused: the relay's own, secure-channel handshake/local failures, and a
+ * daemon that took the connection but didn't finish authenticating it in time,
+ * which a paused computer never does.
  */
 export const TRANSIENT_DIAL_FAILURE_REASONS: ReadonlySet<ConnectionFailureReason> =
   new Set([
     ConnectionFailureReason.RelayUnreachable,
+    ConnectionFailureReason.RelayCredentialUnavailable,
     ConnectionFailureReason.RelayTimeout,
     ConnectionFailureReason.RelayAuthRejected,
     ConnectionFailureReason.RelayGatewayError,
     ConnectionFailureReason.RelayRateLimited,
     ConnectionFailureReason.DaemonTimeout,
+    ConnectionFailureReason.SecureHandshakeFailed,
+    ConnectionFailureReason.SecureLocalFailure,
   ]);
 
 /**

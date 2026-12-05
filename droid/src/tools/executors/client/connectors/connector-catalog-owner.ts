@@ -3,15 +3,31 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 import { logWarn, Metric, Metrics } from '@factory/logging';
-import { isFetchErrorWithStatus } from '@factory/logging/errors';
+import { FetchError, isFetchErrorWithStatus } from '@factory/logging/errors';
+import {
+  CONNECTOR_RATE_LIMIT_MAX_SECONDS,
+  connectorRateLimitWaitSeconds,
+} from '@factory/utils/connectors';
 
 import {
+  CONNECTOR_CATALOG_REQUEST_HOLD_MAX_BYTES,
+  CONNECTOR_CATALOG_REQUEST_HOLD_VERSION,
   CONNECTOR_CATALOG_SNAPSHOT_MAX_BYTES,
   CONNECTOR_CATALOG_SNAPSHOT_VERSION,
 } from '@/tools/executors/client/connectors/constants';
-import { ConnectorCatalogCacheStatus } from '@/tools/executors/client/connectors/enums';
-import { ConnectorToolsResponseError } from '@/tools/executors/client/connectors/errors';
-import { ConnectorCatalogSnapshotSchema } from '@/tools/executors/client/connectors/schemas';
+import {
+  ConnectorCatalogCacheStatus,
+  ConnectorCatalogRequestSkipReason,
+} from '@/tools/executors/client/connectors/enums';
+import {
+  ConnectorCatalogRequestHeldError,
+  ConnectorToolsResponseError,
+} from '@/tools/executors/client/connectors/errors';
+import {
+  ConnectorCatalogRequestHoldSchema,
+  ConnectorCatalogSnapshotSchema,
+} from '@/tools/executors/client/connectors/schemas';
+import type { ConnectorCatalogResolution } from '@/tools/executors/client/connectors/types';
 import { readBoundedRegularFile } from '@/utils/boundedFileRead';
 
 import type {
@@ -29,6 +45,12 @@ const REVISION_TIMEOUT_MS = 2_000;
 const CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const CACHE_MAX_STALE_MS = 8 * 24 * 60 * 60 * 1000;
 const FETCH_FAILURE_COOLDOWN_MS = 60_000;
+/**
+ * How long an unstable listing (`cacheable: false`, e.g. while a connector
+ * authorization is pending) answers again before it is revalidated. Without
+ * it every catalog build lists the catalog again.
+ */
+const UNSTABLE_REVALIDATE_MS = 30_000;
 const TRANSIENT_CLIENT_FAILURE_STATUSES = new Set([408, 409, 425, 429]);
 const PERMANENT_CATALOG_FAILURE_STATUSES = Array.from(
   { length: 100 },
@@ -60,9 +82,12 @@ interface ConnectorCatalogOwnerOptions {
   };
 }
 
-interface ConnectorCatalogResolution {
-  cacheStatus: ConnectorCatalogCacheStatus;
-  tools: ConnectorTool[] | null;
+interface RequestHold {
+  recordedAt: number;
+  until: number;
+  reason:
+    | ConnectorCatalogRequestSkipReason.RateLimited
+    | ConnectorCatalogRequestSkipReason.Unavailable;
 }
 
 interface InternalCatalogResolution extends ConnectorCatalogResolution {
@@ -80,9 +105,28 @@ function isMissingFileError(error: unknown): boolean {
   );
 }
 
-function snapshotPath(cacheDirectory: string, scopeKey: string): string {
+function scopeFile(
+  cacheDirectory: string,
+  scopeKey: string,
+  extension: string
+): string {
   const digest = createHash('sha256').update(scopeKey).digest('hex');
-  return path.join(cacheDirectory, `${digest}.json`);
+  return path.join(cacheDirectory, `${digest}${extension}`);
+}
+
+function snapshotPath(cacheDirectory: string, scopeKey: string): string {
+  return scopeFile(cacheDirectory, scopeKey, '.json');
+}
+
+const REQUEST_HOLD_EXTENSION = '.hold.json';
+
+function requestHoldPath(cacheDirectory: string, scopeKey: string): string {
+  return scopeFile(cacheDirectory, scopeKey, REQUEST_HOLD_EXTENSION);
+}
+
+/** Hold-file mutations queue apart from snapshot ones for the same scope. */
+function requestHoldMutationKey(scopeKey: string): string {
+  return `${scopeKey}\u0000hold`;
 }
 
 function snapshotIsWithin(
@@ -114,6 +158,100 @@ function isPermanentCatalogFailure(error: unknown): boolean {
 }
 
 /**
+ * The hold a 429 or 503 asks for: its `Retry-After`, never less than the
+ * failure cooldown and never more than the shared connector rate-limit cap.
+ */
+function asksForRequestHold(error: unknown): error is FetchError {
+  return isFetchErrorWithStatus(error, [429, 503]);
+}
+
+function requestHoldFor(error: unknown): RequestHold | undefined {
+  if (!asksForRequestHold(error)) return undefined;
+  const { status } = error.response;
+  const seconds = Math.max(
+    FETCH_FAILURE_COOLDOWN_MS / 1000,
+    connectorRateLimitWaitSeconds(error.response.headers.get('retry-after'))
+  );
+  const recordedAt = Date.now();
+  return {
+    recordedAt,
+    until: recordedAt + seconds * 1000,
+    reason:
+      status === 429
+        ? ConnectorCatalogRequestSkipReason.RateLimited
+        : ConnectorCatalogRequestSkipReason.Unavailable,
+  };
+}
+
+async function readRequestHoldFile(file: string): Promise<RequestHold | null> {
+  try {
+    const { content } = await readBoundedRegularFile(
+      file,
+      CONNECTOR_CATALOG_REQUEST_HOLD_MAX_BYTES
+    );
+    if (content == null) return null;
+    const parsed = ConnectorCatalogRequestHoldSchema.safeParse(
+      JSON.parse(content)
+    );
+    if (!parsed.success) return null;
+    const { recordedAt, until, reason } = parsed.data;
+    const now = Date.now();
+    // A hold recorded in the future, or longer than any the backend may ask
+    // for, comes from a skewed clock or another writer; it holds nothing.
+    if (
+      recordedAt > now ||
+      until <= now ||
+      until - recordedAt > CONNECTOR_RATE_LIMIT_MAX_SECONDS * 1000
+    ) {
+      return null;
+    }
+    return { recordedAt, until, reason };
+  } catch (error) {
+    if (!isMissingFileError(error) && !(error instanceof SyntaxError)) {
+      logWarn('[Agent] Failed to read connector catalog request hold', {
+        cause: error,
+      });
+    }
+    return null;
+  }
+}
+
+/**
+ * The request hold a 429 or 503 recorded for `scopeKey`, by this process or
+ * another, while it still runs. A missing, malformed, future-dated, or
+ * over-long hold file holds nothing.
+ */
+export async function readConnectorCatalogRequestHold(
+  cacheDirectory: string,
+  scopeKey: string
+): Promise<RequestHold | null> {
+  return await readRequestHoldFile(requestHoldPath(cacheDirectory, scopeKey));
+}
+
+/** Whether any scope's recorded request hold still runs. */
+export async function hasRunningConnectorCatalogRequestHold(
+  cacheDirectory: string
+): Promise<boolean> {
+  let names: string[];
+  try {
+    names = await fs.readdir(cacheDirectory);
+  } catch (error) {
+    if (!isMissingFileError(error)) {
+      logWarn('[Agent] Failed to list connector catalog request holds', {
+        cause: error,
+      });
+    }
+    return false;
+  }
+  const holds = await Promise.all(
+    names
+      .filter((name) => name.endsWith(REQUEST_HOLD_EXTENSION))
+      .map((name) => readRequestHoldFile(path.join(cacheDirectory, name)))
+  );
+  return holds.some((hold) => hold !== null);
+}
+
+/**
  * Owns the persistent connector catalog lifecycle for one immutable
  * authenticated scope. Turn selection and feature gating remain with callers.
  */
@@ -123,6 +261,8 @@ export class ConnectorCatalogOwner {
   private readonly principal: InitialLoadPrincipal;
 
   private readonly cacheFile: string;
+
+  private readonly holdFile: string;
 
   private readonly fetchCatalog: ConnectorCatalogOwnerOptions['requests']['fetchCatalog'];
 
@@ -140,6 +280,22 @@ export class ConnectorCatalogOwner {
 
   private lastPermanentFailureAt: number | null = null;
 
+  /**
+   * Set by a 429 or 503 from either request, superseded or not. Until it
+   * passes, no probe or listing is sent; an invalidation or a moved revision
+   * does not lift it, only a later answer the backend gave does.
+   */
+  private requestHold: RequestHold | null = null;
+
+  /** Whether this owner wrote or read a hold file a success should remove. */
+  private holdFileKnown = false;
+
+  /** The persisted hold read hydration started, until it is adopted. */
+  private holdRead: Promise<void> | null = null;
+
+  /** When the last unstable listing was answered. */
+  private unstableListedAt: number | null = null;
+
   private lastObservedRevision: string | undefined;
 
   private lastObservedCacheable: boolean | undefined;
@@ -156,6 +312,7 @@ export class ConnectorCatalogOwner {
     this.scopeKey = options.scopeKey;
     this.principal = options.principal;
     this.cacheFile = snapshotPath(options.cacheDirectory, options.scopeKey);
+    this.holdFile = requestHoldPath(options.cacheDirectory, options.scopeKey);
     this.fetchCatalog = options.requests.fetchCatalog;
     this.fetchRevision = options.requests.fetchRevision;
     this.forceRefresh = options.forceRefresh ?? false;
@@ -186,12 +343,21 @@ export class ConnectorCatalogOwner {
     return this.disposed ? null : this.verifiedTools;
   }
 
-  invalidate(): void {
+  /**
+   * `answered` marks an invalidation that carries a catalog the backend just
+   * listed for this scope (a ConnectApp listing): the backend is answering
+   * again, so it also ends the request hold, here and on disk.
+   */
+  invalidate({ answered = false }: { answered?: boolean } = {}): void {
     if (this.disposed) {
       return;
     }
+    // The removal queues ahead of any hold write a later failure records, so
+    // it never deletes one; it logs its own failure.
+    if (answered) void this.releaseRequestHold(Date.now());
     this.forceRefresh = true;
     this.verifiedTools = null;
+    this.unstableListedAt = null;
     this.lastFailureAt = null;
     this.lastPermanentFailureAt = null;
     this.supersedeInFlightResolution();
@@ -241,7 +407,29 @@ export class ConnectorCatalogOwner {
       };
     }
     if (this.inFlightResolution) {
+      // Ahead of the live answer, the snapshot serves only where its fallback
+      // would: not past a revision observed since, nor once the catalog was
+      // reported uncacheable.
+      if (
+        !initial &&
+        !this.forceRefresh &&
+        this.cachedTools?.source === 'disk' &&
+        snapshotIsWithin(this.cachedTools, CACHE_TTL_MS) &&
+        this.lastObservedCacheable !== false &&
+        (this.lastObservedRevision === undefined ||
+          this.cachedTools.revision === this.lastObservedRevision)
+      ) {
+        return {
+          cacheStatus: ConnectorCatalogCacheStatus.DiskAhead,
+          tools: this.cachedTools.tools,
+          settles: this.inFlightResolution,
+        };
+      }
       return await this.inFlightResolution;
+    }
+    const withheld = this.withheldResolution();
+    if (withheld) {
+      return withheld;
     }
 
     this.verifiedTools = null;
@@ -263,6 +451,154 @@ export class ConnectorCatalogOwner {
     return await resolution;
   }
 
+  /**
+   * What a resolution answers without sending anything: inside a request
+   * hold, the fallback; within an unstable listing's revalidation interval,
+   * that listing. Each such answer counts the request it skipped.
+   */
+  private withheldResolution(): InternalCatalogResolution | undefined {
+    const held = this.heldResolution();
+    if (held) return held;
+    // An invalidation clears `unstableListedAt`, so the listing it forces is
+    // sent; the forced refresh itself stays pending for a stable catalog.
+    if (
+      this.verifiedTools !== null &&
+      this.unstableListedAt !== null &&
+      Date.now() - this.unstableListedAt < UNSTABLE_REVALIDATE_MS
+    ) {
+      Metrics.addToCounter(Metric.CONNECTOR_CATALOG_REQUEST_SKIPPED_COUNT, 1, {
+        operation: this.nextOperation(),
+        skipReason: ConnectorCatalogRequestSkipReason.Unstable,
+      });
+      return {
+        cacheStatus: ConnectorCatalogCacheStatus.Unstable,
+        tools: this.verifiedTools,
+      };
+    }
+    return undefined;
+  }
+
+  /** The request this owner would send first. */
+  private nextOperation(): 'revision' | 'list' {
+    return this.cachedTools !== null || this.lastObservedRevision !== undefined
+      ? 'revision'
+      : 'list';
+  }
+
+  /** Inside a request hold, the fallback, counting the request it skipped. */
+  private heldResolution(): InternalCatalogResolution | undefined {
+    const hold = this.requestHold;
+    if (hold === null || Date.now() >= hold.until) return undefined;
+    Metrics.addToCounter(Metric.CONNECTOR_CATALOG_REQUEST_SKIPPED_COUNT, 1, {
+      operation: this.nextOperation(),
+      skipReason: hold.reason,
+    });
+    return this.resolveFallback({
+      revision: this.lastObservedRevision,
+      allowed: this.lastObservedCacheable !== false,
+    });
+  }
+
+  /**
+   * Records the hold a failed request asks for, here and on disk for every
+   * process signed in to this scope; a longer one stands. Returns the write
+   * when there is one: a short-lived process may exit right after the
+   * resolution that recorded it, so it is awaited before answering.
+   */
+  private holdRequests(error: unknown): Promise<void> | undefined {
+    const hold = requestHoldFor(error);
+    if (
+      hold &&
+      (this.requestHold === null || hold.until > this.requestHold.until)
+    ) {
+      this.requestHold = hold;
+      // A retired owner's reply was fenced as another principal's.
+      if (this.disposed) return undefined;
+      this.holdFileKnown = true;
+      return this.persistRequestHold(hold);
+    }
+    return undefined;
+  }
+
+  /**
+   * A backend answer ends the hold, here and for every other process, except
+   * a hold recorded after the answered request was sent (`sentAt`; unknown
+   * for an offered answer): that one answers a later request. Returns the
+   * removal when there is one.
+   */
+  private releaseRequestHold(
+    sentAt: number | undefined
+  ): Promise<void> | undefined {
+    this.requestHold = null;
+    // A retired owner's reply was fenced as another principal's.
+    if (!this.holdFileKnown || this.disposed) return undefined;
+    this.holdFileKnown = false;
+    return enqueueSnapshotMutation(
+      requestHoldMutationKey(this.scopeKey),
+      async () => {
+        if (this.disposed) return;
+        try {
+          const recorded = await readRequestHoldFile(this.holdFile);
+          if (
+            recorded !== null &&
+            (sentAt === undefined || recorded.recordedAt > sentAt)
+          ) {
+            return;
+          }
+          await fs.rm(this.holdFile, { force: true });
+        } catch (error) {
+          logWarn('[Agent] Failed to remove connector catalog request hold', {
+            cause: error,
+          });
+        }
+      }
+    );
+  }
+
+  private async persistRequestHold(hold: RequestHold): Promise<void> {
+    const payload = JSON.stringify({
+      version: CONNECTOR_CATALOG_REQUEST_HOLD_VERSION,
+      ...hold,
+    });
+    const temporary = `${this.holdFile}.${process.pid}.${randomUUID()}.tmp`;
+    await enqueueSnapshotMutation(
+      requestHoldMutationKey(this.scopeKey),
+      async () => {
+        // A success that landed while this write waited released the hold.
+        if (this.requestHold !== hold) return;
+        try {
+          // Another process may have recorded a longer hold meanwhile; it
+          // stands, here too. Writers can still interleave between this read
+          // and the rename, but every hold they write is at least the
+          // failure cooldown.
+          const recorded = await readRequestHoldFile(this.holdFile);
+          if (recorded !== null && recorded.until >= hold.until) {
+            this.adoptRequestHold(recorded);
+            return;
+          }
+          await fs.mkdir(path.dirname(this.holdFile), { recursive: true });
+          await fs.writeFile(temporary, payload, {
+            encoding: 'utf8',
+            mode: 0o600,
+            flag: 'wx',
+          });
+          await fs.rename(temporary, this.holdFile);
+        } catch (error) {
+          try {
+            await fs.rm(temporary, { force: true });
+          } catch (cleanupError) {
+            logWarn('[Agent] Failed to remove connector hold temporary file', {
+              cause: cleanupError,
+            });
+          }
+          logWarn('[Agent] Failed to persist connector catalog request hold', {
+            cause: error,
+          });
+        }
+      }
+    );
+  }
+
   private isCurrent(generation: number): boolean {
     return !this.disposed && generation === this.generation;
   }
@@ -277,10 +613,12 @@ export class ConnectorCatalogOwner {
   private async hydrate(generation: number): Promise<void> {
     await enqueueSnapshotMutation(this.scopeKey, async () => {
       try {
-        const { content } = await readBoundedRegularFile(
+        const snapshotRead = readBoundedRegularFile(
           this.cacheFile,
           CONNECTOR_CATALOG_SNAPSHOT_MAX_BYTES
         );
+        this.startRequestHoldRead();
+        const { content } = await snapshotRead;
         if (content == null) {
           return;
         }
@@ -309,6 +647,35 @@ export class ConnectorCatalogOwner {
         });
       }
     });
+  }
+
+  /**
+   * Reads the hold another process may have recorded, beside the snapshot,
+   * so a process started inside it sends nothing until it ends. Not awaited
+   * by hydration, which then takes no longer than it did; a resolution joins
+   * it before any request.
+   */
+  private startRequestHoldRead(): void {
+    const holdRead = readRequestHoldFile(this.holdFile).then((hold) => {
+      this.adoptRequestHold(hold);
+      if (this.holdRead === holdRead) this.holdRead = null;
+    });
+    this.holdRead = holdRead;
+  }
+
+  /**
+   * A hold belongs to this owner's immutable scope, so an invalidation since
+   * it was read does not discard it.
+   */
+  private adoptRequestHold(hold: RequestHold | null): void {
+    if (
+      hold !== null &&
+      !this.disposed &&
+      (this.requestHold === null || hold.until > this.requestHold.until)
+    ) {
+      this.requestHold = hold;
+      this.holdFileKnown = true;
+    }
   }
 
   /**
@@ -431,6 +798,16 @@ export class ConnectorCatalogOwner {
       );
       outcome = answer === undefined ? 'withdrawn' : 'success';
       return answer;
+    } catch (error) {
+      // The root skipped its listing for a hold, which this owner may have
+      // read before it was recorded; no request stands behind the offer, and
+      // the hold is adopted before a replacement request is considered.
+      if (error instanceof ConnectorCatalogRequestHeldError) {
+        outcome = 'withdrawn';
+        this.adoptRequestHold(await readRequestHoldFile(this.holdFile));
+        return undefined;
+      }
+      throw error;
     } finally {
       if (outcome !== 'withdrawn') {
         Metrics.recordHistogram(
@@ -462,9 +839,12 @@ export class ConnectorCatalogOwner {
       // An offer withdrawn without a request behind it leaves this refresh
       // to list the catalog itself; a failed one fails it.
       const offered = claim ? await claim : undefined;
+      const sentAt = offered ? undefined : Date.now();
       const catalog =
         offered ??
         (await this.fetchCatalog({ timeoutMs: REQUEST_TIMEOUT_MS, signal }));
+      const releasing = this.releaseRequestHold(sentAt);
+      if (releasing) await releasing;
       if (!standing()) return superseded;
       // What the server answered is recorded now; the tools themselves are
       // exposed only when their snapshot is committed, so a reader never
@@ -472,9 +852,13 @@ export class ConnectorCatalogOwner {
       const tools = [...catalog.tools];
       this.lastFailureAt = null;
       this.lastPermanentFailureAt = null;
-      if (catalog.revision) {
-        this.lastObservedRevision = catalog.revision;
-        this.lastObservedCacheable = catalog.cacheable;
+      if (catalog.revision) this.lastObservedRevision = catalog.revision;
+      this.lastObservedCacheable = catalog.cacheable;
+      // A listing need not carry its revision; uncacheable, it disqualifies
+      // the snapshot it replaces either way.
+      if (catalog.cacheable === false) {
+        await this.discardSnapshot(standing);
+        if (!standing()) return superseded;
       }
       if (catalog.revision && catalog.cacheable === true) {
         const entry: ConnectorToolsCacheEntry = {
@@ -487,10 +871,12 @@ export class ConnectorCatalogOwner {
         if (!standing()) return superseded;
         this.cachedTools = entry;
         this.verifiedTools = tools;
+        this.unstableListedAt = null;
         this.forceRefresh = false;
         return { cacheStatus: ConnectorCatalogCacheStatus.Refreshed, tools };
       }
       this.verifiedTools = tools;
+      this.unstableListedAt = catalog.cacheable === false ? Date.now() : null;
       return {
         cacheStatus:
           catalog.cacheable === false
@@ -499,9 +885,14 @@ export class ConnectorCatalogOwner {
         tools,
       };
     } catch (error) {
+      const holding = this.holdRequests(error);
+      if (holding) await holding;
       if (!standing()) return superseded;
       const permanentFailure = isPermanentCatalogFailure(error);
-      this.lastFailureAt = permanentFailure ? null : Date.now();
+      // A 429 or 503 is answered by the request hold, which outlasts the
+      // cooldown; the cooldown answers every other transient failure.
+      this.lastFailureAt =
+        permanentFailure || asksForRequestHold(error) ? null : Date.now();
       if (permanentFailure) {
         this.lastPermanentFailureAt = Date.now();
         await this.discardSnapshot(standing);
@@ -532,6 +923,18 @@ export class ConnectorCatalogOwner {
     signal: AbortSignal,
     initial: InitialLoad<ListConnectorToolsResponse> | undefined
   ): Promise<InternalCatalogResolution> {
+    // Settled long before in practice; joined so no request precedes it.
+    if (this.holdRead) {
+      await this.holdRead;
+      if (!this.isCurrent(generation)) {
+        return {
+          cacheStatus: ConnectorCatalogCacheStatus.Unavailable,
+          tools: null,
+        };
+      }
+      const held = this.heldResolution();
+      if (held) return held;
+    }
     if (
       this.lastPermanentFailureAt !== null &&
       Date.now() - this.lastPermanentFailureAt < FETCH_FAILURE_COOLDOWN_MS
@@ -559,9 +962,13 @@ export class ConnectorCatalogOwner {
         tools: null,
       };
     }
+    if (claim !== undefined && !offered) {
+      const held = this.heldResolution();
+      if (held) return held;
+    }
 
     let revision;
-    let revisionEndpointUnsupported = false;
+    let probeOpenedHold = false;
     // An offered catalog is already in hand; probing the revision would add
     // a request ahead of an answer that supersedes it anyway.
     if (
@@ -571,10 +978,13 @@ export class ConnectorCatalogOwner {
       try {
         const previousRevision = this.lastObservedRevision;
         const previousCacheable = this.lastObservedCacheable;
+        const sentAt = Date.now();
         revision = await this.fetchRevision({
           timeoutMs: REVISION_TIMEOUT_MS,
           signal,
         });
+        const releasing = this.releaseRequestHold(sentAt);
+        if (releasing) await releasing;
         if (!this.isCurrent(generation)) {
           return {
             cacheStatus: ConnectorCatalogCacheStatus.Unavailable,
@@ -593,6 +1003,10 @@ export class ConnectorCatalogOwner {
         this.lastObservedRevision = revision.revision;
         this.lastObservedCacheable = revision.cacheable;
       } catch (error) {
+        const holdBefore = this.requestHold;
+        const holding = this.holdRequests(error);
+        probeOpenedHold = this.requestHold !== holdBefore;
+        if (holding) await holding;
         if (!this.isCurrent(generation)) {
           return {
             cacheStatus: ConnectorCatalogCacheStatus.Unavailable,
@@ -602,8 +1016,18 @@ export class ConnectorCatalogOwner {
         }
         // A lost probe is answered by the snapshot, the listing, or the
         // listing cooldown; only a permanent refusal warns, below.
-        revisionEndpointUnsupported = isFetchErrorWithStatus(error, [404]);
-        if (!revisionEndpointUnsupported && isPermanentCatalogFailure(error)) {
+        if (isFetchErrorWithStatus(error, [404])) {
+          // No revision can validate the snapshot, so nothing may answer
+          // from it, ahead of the listing or after it.
+          await this.discardSnapshot(() => this.isCurrent(generation));
+          if (!this.isCurrent(generation)) {
+            return {
+              cacheStatus: ConnectorCatalogCacheStatus.Unavailable,
+              tools: null,
+              superseded: true,
+            };
+          }
+        } else if (isPermanentCatalogFailure(error)) {
           logWarn(
             '[Agent] Connector tool catalog revision denied; discarding snapshot',
             {
@@ -621,8 +1045,7 @@ export class ConnectorCatalogOwner {
             cacheStatus: ConnectorCatalogCacheStatus.Unavailable,
             tools: null,
           };
-        }
-        if (!revisionEndpointUnsupported && !this.forceRefresh) {
+        } else if (!this.forceRefresh) {
           const fallback = this.resolveFallback({
             revision: this.lastObservedRevision,
             allowed: this.lastObservedCacheable !== false,
@@ -651,12 +1074,19 @@ export class ConnectorCatalogOwner {
     }
 
     const fallbackAllowed =
-      !revisionEndpointUnsupported &&
       (revision?.cacheable ?? this.lastObservedCacheable) !== false;
     const fallbackRevision = revision?.revision ?? this.lastObservedRevision;
+    // A forced refresh still lists once past the probe that opened the hold:
+    // the hold stops every later resolution, so each invalidation costs at
+    // most that one listing.
+    const held =
+      this.requestHold !== null &&
+      Date.now() < this.requestHold.until &&
+      !(this.forceRefresh && probeOpenedHold);
     if (
-      this.lastFailureAt !== null &&
-      Date.now() - this.lastFailureAt < FETCH_FAILURE_COOLDOWN_MS
+      held ||
+      (this.lastFailureAt !== null &&
+        Date.now() - this.lastFailureAt < FETCH_FAILURE_COOLDOWN_MS)
     ) {
       return this.resolveFallback({
         revision: fallbackRevision,

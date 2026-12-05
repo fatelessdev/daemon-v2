@@ -1,5 +1,6 @@
 import { useMemo, useRef, useSyncExternalStore } from 'react';
 
+import { SessionDisplayUpdateMode } from '../enums';
 import {
   MessageThreadUpdateGranularity,
   SessionStateEvent,
@@ -16,13 +17,14 @@ const EMPTY_MESSAGES: FactoryDroidMessage[] = [];
 function wakesOnStreamingDeltas(
   updateMode: SessionDisplayMessagesUpdateMode
 ): boolean {
-  return updateMode === 'streaming' || updateMode === 'store-streaming';
+  return updateMode === SessionDisplayUpdateMode.StoreStreaming;
 }
 
 /**
  * Whether a MessageThreadUpdated emission of the given granularity should
- * wake a subscriber in `updateMode`. Streaming modes render text chunks live;
- * message-content and store consumers only need coarse notifications.
+ * wake a subscriber in `updateMode`. Only Ink's transcript re-derives on text
+ * chunks; the web transcript and store consumers wake on coarse notifications,
+ * and a web row streams its own text (`StreamingMessageSourceContext`).
  */
 export function shouldWakeForMessageThreadUpdate(
   updateMode: SessionDisplayMessagesUpdateMode,
@@ -41,11 +43,11 @@ interface DisplayMessagesSnapshotKey {
 
 /**
  * Store versions that invalidate the cached snapshot for `updateMode`.
- * Message-content and streaming consumers key on message changes so unrelated
- * store mutations keep the snapshot identity stable. Store modes are used by
- * Ink, which merges hook executions, tool progress, and the progressive render
- * limit into its transcript snapshot, so they key on every mutation. Streaming
- * modes additionally key on the in-flight text version.
+ * `message-content` keys on the messages version, so unrelated store mutations
+ * keep the snapshot identity stable. `store` and `store-streaming` are Ink's
+ * modes: Ink merges hook executions, tool progress, and the progressive render
+ * limit into its transcript snapshot, so they key on the store version, which
+ * every mutation bumps. `store-streaming` also keys on the streaming version.
  */
 export function getDisplayMessagesSnapshotKey(
   store: Pick<
@@ -56,7 +58,8 @@ export function getDisplayMessagesSnapshotKey(
 ): DisplayMessagesSnapshotKey {
   return {
     snapshotVersion:
-      updateMode === 'store' || updateMode === 'store-streaming'
+      updateMode === SessionDisplayUpdateMode.Store ||
+      updateMode === SessionDisplayUpdateMode.StoreStreaming
         ? store.getVersion()
         : store.getMessagesVersion(),
     streamingVersion: wakesOnStreamingDeltas(updateMode)
@@ -209,8 +212,7 @@ function createGetSnapshot(
       return cache.messages;
     }
 
-    const next = ssm.getDisplayMessages(sessionId);
-    const messages = [...next];
+    const messages = ssm.getDisplayMessages(sessionId);
     cacheRef.current = {
       ssm,
       sessionId,
@@ -241,7 +243,7 @@ export function useSessionDisplayMessages({
   const cacheRef = useRef<DisplayMessagesCache>({
     ssm: null,
     sessionId: null,
-    updateMode: 'store',
+    updateMode: SessionDisplayUpdateMode.Store,
     snapshotVersion: -1,
     streamingVersion: -1,
     messages: EMPTY_MESSAGES,

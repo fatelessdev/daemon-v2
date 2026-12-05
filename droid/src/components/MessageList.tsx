@@ -1,13 +1,19 @@
-import { Box, Text } from 'ink';
+import { Box, Text, useIsScreenReaderEnabled } from 'ink';
 import React from 'react';
 
-import { ToolResultDisplay } from '@factory/common/cli';
+import { ToolOutputDisplay } from '@factory/common/cli';
 import { RelayCloseCode, WebSocketCloseCode } from '@factory/common/shared';
 import { ConnectionFailureError } from '@factory/daemon-sdk/session';
 import { logWarn } from '@factory/logging';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { getMachineDaemonVersionLabel } from '@/components/droids-view/utils';
 import { DynamicMessageList } from '@/components/DynamicMessageList';
+import {
+  ImageCellsProvider,
+  mentionedImageScope,
+  useImageScopeVersion,
+} from '@/components/InlineImages';
 import { StaticMessageList } from '@/components/StaticMessageList';
 import { getEnv } from '@/environment';
 import type { HistoryMessage } from '@/hooks/types';
@@ -20,9 +26,16 @@ import type {
   RemoteLinkHealth,
 } from '@/services/daemon/types';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  subscribeToSettingsAndFlags,
+} from '@/services/SettingsService';
 import type { ToolExecution } from '@/types/types';
 import { displayWidth, truncateEndByDisplayWidth } from '@/utils/displayWidth';
+import {
+  assignScriptLanes,
+  findSealedScriptTaskIds,
+} from '@/utils/scriptLanes';
 import { advanceStreamingCutMap } from '@/utils/streamingSegments';
 import {
   isExitSpecModeProposalTool,
@@ -31,8 +44,19 @@ import {
 import {
   buildTranscriptRenderUnits,
   deriveTranscriptCommitState,
+  getGrowingUnitId,
+  getLiveHintUnitId,
+  getUnitMentionClaims,
+  isGrowingGroupUnit,
+  requestMentionedImages,
 } from '@/utils/transcriptRenderPlan';
-import type { TranscriptCommitState } from '@/utils/types';
+import { useTranscriptShellSearchDialect } from '@/utils/transcriptView';
+import type {
+  RemoteImageScope,
+  TranscriptCommitState,
+  TranscriptRenderUnit,
+  TranscriptReplayReason,
+} from '@/utils/types';
 import { findLogicalBoundaryIndex } from '@/utils/uiProjection';
 
 const TUI_DEBUG_RENDER_WINDOW_MS = 1_000;
@@ -131,9 +155,9 @@ function describeRemotePhase(status: ComputerConnectionStatus): string {
 }
 
 /**
- * The remote debug line, longest first: the machine, its phase, and what the
- * link shows. Narrower candidates drop the machine first, so the phase stays
- * visible on any width.
+ * The remote debug line, longest first: the machine, its daemon version, its
+ * phase, and what the link shows. Narrower candidates drop the version, then
+ * the machine, so the phase stays visible on any width.
  */
 export function getRemoteDebugCandidates({
   machineId,
@@ -172,13 +196,10 @@ export function getRemoteDebugCandidates({
     );
   }
   const state = parts.join(' · ');
-  const machine = [
-    machineName ?? compactDebugId(machineId),
-    health?.version ? `v${health.version}` : undefined,
-  ]
-    .filter(Boolean)
-    .join(' ');
+  const machine = machineName ?? compactDebugId(machineId);
+  const version = getMachineDaemonVersionLabel(health?.version);
   return [
+    ...(version ? [`REMOTE ${machine} ${version} ${state}`] : []),
     `REMOTE ${machine} ${state}`,
     `REMOTE ${state}`,
     `REMOTE ${phase}`,
@@ -222,6 +243,13 @@ interface MessageListProps {
   contentWidth: number;
   headerWidth?: number;
   staticKey: number | string;
+  /**
+   * The session the messages belong to; none for a list outside a session.
+   * A host that changes it from one session to another under one `staticKey`
+   * must clear and replay: the list remounts Static with the new session's
+   * rows and does not call `onStaticEpochReset`.
+   */
+  sessionId?: string;
   isConversationEmpty: boolean;
   incrementalRenderingEnabled?: boolean;
   showThinking?: boolean;
@@ -243,14 +271,25 @@ interface MessageListProps {
    * static key (a retracted streaming segment). The `<Static>` remount
    * reprints the full committed ledger below whatever is already on screen,
    * so the owner must clear the previous transcript and replay (CLI-1457).
-   * Owner-initiated base-key changes are excluded: their callers already
-   * redraw.
+   * A base-key change does not call it: the owner redraws when it changes
+   * `staticKey`, and must when it changes `sessionId` under one.
    */
-  onStaticEpochReset?: () => void;
+  onStaticEpochReset?: (reason: TranscriptReplayReason) => void;
+  /** Called after each commit with the units printed to the terminal so far, and where the streaming rows among them were cut. */
+  onCommit?: (
+    committedUnits: readonly TranscriptRenderUnit[],
+    streamingCuts: ReadonlyMap<string, readonly number[]>
+  ) => void;
   /** The remote machine running the droid shown, which the remote debug line describes. */
   activeMachineId?: string;
   /** Its display name, already sanitized for the terminal. */
   activeMachineName?: string;
+  /** Where the images replies name are read, for a remote transcript. */
+  remoteImageScope?: RemoteImageScope;
+  /** The agent's turn is running, so the last tool group may still grow. */
+  isAgentActive?: boolean;
+  /** An approval or AskUser prompt holds the input area; the Ctrl+O hint yields to it. */
+  isSessionPromptActive?: boolean;
 }
 
 export function applyPendingPermissionToolInputs(
@@ -288,6 +327,7 @@ export const MessageList = React.memo(
     contentWidth,
     headerWidth,
     staticKey,
+    sessionId,
     isConversationEmpty: _isConversationEmpty,
     incrementalRenderingEnabled = false,
     showThinking = false,
@@ -297,8 +337,12 @@ export const MessageList = React.memo(
     toolInputOverridesById,
     liveTailMaxRows,
     onStaticEpochReset,
+    onCommit,
     activeMachineId,
     activeMachineName,
+    remoteImageScope,
+    isAgentActive = false,
+    isSessionPromptActive = false,
   }: MessageListProps) => {
     const renderedMessages = React.useMemo(
       () =>
@@ -350,12 +394,61 @@ export const MessageList = React.memo(
 
       return nextStaticToolIds.size > 0 ? nextStaticToolIds : undefined;
     }, [pendingPermissionToolIds, renderedMessages, staticToolIds]);
+    const toolOutputMode = React.useSyncExternalStore(
+      subscribeToSettingsAndFlags,
+      () => getSettingsService().getToolOutputDisplay()
+    );
+    const hookRowsShown = React.useSyncExternalStore(
+      subscribeToSettingsAndFlags,
+      () => getSettingsService().getShowHookOutput()
+    );
+    const compact = toolOutputMode !== ToolOutputDisplay.Expanded;
+    // What the last commit drew: the ledger, the streaming cuts its rows were
+    // planned with, and the session its `staticKey` was drawn for. Written
+    // at commit only: a render React throws away prints nothing.
+    const committedRef = React.useRef<
+      | {
+          state: TranscriptCommitState;
+          cuts: ReadonlyMap<string, readonly number[]>;
+          staticKey: number | string;
+          drawnSessionId: string | undefined;
+        }
+      | undefined
+    >(undefined);
+    // The commit ledger holds one session's rows. The owner changes
+    // `staticKey` when it replays for the session it shows; rows of another
+    // session under an unchanged `staticKey` get a key of their own, which
+    // replaces the ledger as a new `staticKey` does. A list drawn for no
+    // session takes the first to bind, so a fresh TUI does not print its
+    // header again.
+    const drawnSessionId =
+      committedRef.current?.staticKey === staticKey
+        ? (committedRef.current.drawnSessionId ?? sessionId)
+        : sessionId;
+    const baseStaticKey =
+      sessionId === undefined || sessionId === drawnSessionId
+        ? staticKey
+        : `${staticKey}@${sessionId}`;
+    // This session's ledger as of the last commit says which Tasks are
+    // sealed already.
+    const sealedToolIds = React.useMemo(
+      () =>
+        findSealedScriptTaskIds(
+          renderedMessages,
+          { view: { kind: 'chat', showThinking }, toolOutputMode },
+          committedRef.current?.state.baseStaticKey === baseStaticKey
+            ? committedRef.current.state.committedUnits
+            : undefined
+        ),
+      [baseStaticKey, renderedMessages, showThinking, toolOutputMode]
+    );
     const logicalBoundaryIndex = React.useMemo(
       () =>
         findLogicalBoundaryIndex(renderedMessages, {
           staticToolIds: effectiveStaticToolIds,
+          sealedToolIds,
         }),
-      [effectiveStaticToolIds, renderedMessages]
+      [effectiveStaticToolIds, renderedMessages, sealedToolIds]
     );
     const activeItems = React.useMemo(
       () => renderedMessages.slice(logicalBoundaryIndex),
@@ -365,87 +458,155 @@ export const MessageList = React.memo(
       () => activeItems.map((item) => item.id),
       [activeItems]
     );
-    const compact =
-      getSettingsService().getToolResultDisplay() === ToolResultDisplay.Compact;
     // Cut offsets for streaming rows, advanced once per derivation and kept
     // for the life of the row so segments already printed to Static keep
-    // their shape. Reset with the static key like the commit ledger.
-    const streamingCutsRef = React.useRef<{
-      staticKey: number | string;
-      cuts: ReadonlyMap<string, readonly number[]>;
-    }>({ staticKey, cuts: new Map() });
-    const streamingCuts = React.useMemo(() => {
-      const previous =
-        streamingCutsRef.current.staticKey === staticKey
-          ? streamingCutsRef.current.cuts
-          : new Map<string, readonly number[]>();
-      const next = advanceStreamingCutMap(
-        previous,
-        renderedMessages.filter(
-          (message): message is HistoryMessage =>
-            !('toolName' in message && 'status' in message)
-        )
-      );
-      streamingCutsRef.current = { staticKey, cuts: next };
-      return next;
-    }, [renderedMessages, staticKey]);
+    // their shape. They start over with the ledger, so a row is never cut
+    // where a row of another ledger was.
+    const streamingCuts = React.useMemo(
+      () =>
+        advanceStreamingCutMap(
+          committedRef.current?.state.baseStaticKey === baseStaticKey
+            ? committedRef.current.cuts
+            : new Map(),
+          renderedMessages.filter(
+            (message): message is HistoryMessage =>
+              !('toolName' in message && 'status' in message)
+          )
+        ),
+      [renderedMessages, baseStaticKey]
+    );
+    const images = mentionedImageScope(
+      useIsScreenReaderEnabled(),
+      remoteImageScope
+    );
+    const imagesVersion = useImageScopeVersion(images);
+    const shellSearchDialect = useTranscriptShellSearchDialect();
     const renderUnits = React.useMemo(
       () =>
-        buildTranscriptRenderUnits(renderedMessages, {
-          includeHeader: true,
-          reskin: true,
-          staticToolIds: effectiveStaticToolIds,
-          view: { kind: 'chat', showThinking },
-          streamingCuts,
-        }),
-      [effectiveStaticToolIds, renderedMessages, showThinking, streamingCuts]
+        buildTranscriptRenderUnits(
+          renderedMessages,
+          {
+            includeHeader: true,
+            reskin: true,
+            staticToolIds: effectiveStaticToolIds,
+            view: { kind: 'chat', showThinking },
+            images,
+            streamingCuts,
+            toolOutputMode,
+            hookRowsShown,
+            shellSearchDialect,
+          },
+          // A redraw under a new key prints every row again.
+          committedRef.current?.state.baseStaticKey === baseStaticKey
+            ? committedRef.current.state.committedUnits
+            : undefined
+        ),
+      [
+        baseStaticKey,
+        effectiveStaticToolIds,
+        hookRowsShown,
+        images,
+        imagesVersion,
+        renderedMessages,
+        shellSearchDialect,
+        showThinking,
+        streamingCuts,
+        toolOutputMode,
+      ]
     );
-    const transcriptCommitStateRef = React.useRef<
-      TranscriptCommitState | undefined
-    >(undefined);
+    // Reads start after commit so rendering stays pure; rows they hold
+    // already wait in Dynamic from the derivation that named them.
+    React.useEffect(() => {
+      requestMentionedImages(renderUnits.map(getUnitMentionClaims));
+    }, [renderUnits]);
     const warnedBoundaryItemIdRef = React.useRef<string | undefined>(undefined);
     const debugRenderTimestampsRef = React.useRef<number[]>([]);
-    const baseStaticKey = staticKey;
+    // Only a trailing growing row reads the turn state, so a turn starting or
+    // ending without one does not re-run the derivation.
+    const lastRenderUnit = renderUnits.at(-1);
+    const holdsGrowingRow =
+      isAgentActive &&
+      lastRenderUnit !== undefined &&
+      isGrowingGroupUnit(lastRenderUnit);
     const transcriptCommitState = React.useMemo(
       () =>
         deriveTranscriptCommitState({
-          previousState: transcriptCommitStateRef.current,
+          previousState: committedRef.current?.state,
           units: renderUnits,
           activeItemIds,
           baseStaticKey,
+          turnActive: holdsGrowingRow,
+          hookRowsShown,
+          sealedToolIds,
         }),
-      [activeItemIds, baseStaticKey, renderUnits]
+      [
+        activeItemIds,
+        baseStaticKey,
+        holdsGrowingRow,
+        hookRowsShown,
+        renderUnits,
+        sealedToolIds,
+      ]
     );
-    const notifiedEpochRef = React.useRef<{
-      baseStaticKey: number | string;
-      epoch: number;
-    }>({ baseStaticKey, epoch: 0 });
     React.useLayoutEffect(() => {
-      transcriptCommitStateRef.current = transcriptCommitState;
-      const notified = notifiedEpochRef.current;
-      const sameBaseKey =
-        notified.baseStaticKey === transcriptCommitState.baseStaticKey;
-      const epochAdvanced =
-        sameBaseKey && transcriptCommitState.epoch > notified.epoch;
-      notifiedEpochRef.current = {
-        baseStaticKey: transcriptCommitState.baseStaticKey,
-        epoch: transcriptCommitState.epoch,
+      const previous = committedRef.current?.state;
+      committedRef.current = {
+        state: transcriptCommitState,
+        cuts: streamingCuts,
+        staticKey,
+        drawnSessionId,
       };
       // Ink has already re-emitted the committed ledger below the previous
       // paint by the time this effect runs (Static flushes in
       // resetAfterCommit). Notify the owner so it clears and replays; a
-      // base-key change resets epoch to 0 and is excluded — its initiator
-      // already redrew (CLI-1457).
-      if (epochAdvanced) {
-        onStaticEpochReset?.();
+      // base-key change resets epoch to 0 and is excluded: the owner redrew
+      // for a new `staticKey`, and redraws for a session changed under one.
+      if (
+        previous?.baseStaticKey === transcriptCommitState.baseStaticKey &&
+        transcriptCommitState.epoch > previous.epoch
+      ) {
+        const { resetReason } = transcriptCommitState;
+        // An epoch only advances with a reason of its own; base-key stands in
+        // for one the ledger did not name.
+        onStaticEpochReset?.(
+          resetReason === undefined || resetReason === 'initial'
+            ? 'base-key'
+            : resetReason
+        );
       }
-    }, [transcriptCommitState, onStaticEpochReset]);
+      onCommit?.(transcriptCommitState.committedUnits, streamingCuts);
+    }, [
+      transcriptCommitState,
+      streamingCuts,
+      onStaticEpochReset,
+      onCommit,
+      staticKey,
+      drawnSessionId,
+    ]);
     const staticRenderKey = transcriptCommitState.staticRenderKey;
+    // A Script step's title and its bar are drawn on printed rows. The
+    // ledger only appends, so a printed unit's form is read from itself and
+    // the printed unit above it, and a unit still live draws as it does in
+    // no step.
+    const { committedUnits } = transcriptCommitState;
+    const printedUnits = React.useMemo(
+      () =>
+        assignScriptLanes(committedUnits, {
+          view: { kind: 'chat', showThinking },
+          toolOutputMode,
+          hookRowsShown,
+        }),
+      [committedUnits, hookRowsShown, showThinking, toolOutputMode]
+    );
 
-    // Historically this warn fired on every render while degraded (hundreds
-    // of lines per incident); one line per distinct boundary item carries the
-    // same signal and names the carrier that pinned the boundary.
-    const boundaryItem = activeItems.length > 50 ? activeItems[0] : undefined;
+    // Sized by the units Dynamic receives, not the logical range: the planner
+    // absorbs hook rows into their tool, collapses groupable batches and drops
+    // sources already committed to Static, so a pending first sibling or a
+    // late hook can hold 60 source items live while Dynamic draws one unit.
+    // One line per distinct boundary item (not per render) names the carrier
+    // that pinned the boundary.
+    const liveUnitCount = transcriptCommitState.liveUnits.length;
+    const boundaryItem = liveUnitCount > 50 ? activeItems[0] : undefined;
     if (boundaryItem && warnedBoundaryItemIdRef.current !== boundaryItem.id) {
       warnedBoundaryItemIdRef.current = boundaryItem.id;
       const boundaryIdentity =
@@ -468,7 +629,8 @@ export const MessageList = React.memo(
             };
       logWarn('High active message count - potential rendering degradation', {
         index: logicalBoundaryIndex,
-        count: activeItems.length,
+        count: liveUnitCount,
+        totalCount: activeItems.length,
         ...boundaryIdentity,
       });
     }
@@ -500,46 +662,57 @@ export const MessageList = React.memo(
     }
 
     return (
-      <Box flexDirection="column" width="100%">
-        <ProfiledRegion id="StaticMessageList">
-          <StaticMessageList
-            units={transcriptCommitState.committedUnits}
-            contentWidth={contentWidth}
-            headerWidth={headerWidth}
-            staticKey={staticRenderKey}
-            compact={compact}
-            showThinking={showThinking}
-            permissionToolIds={permissionToolIds}
-            pendingPermissionToolIds={pendingPermissionToolIds}
-          />
-        </ProfiledRegion>
-        {tuiDebugMarkerCandidates ? (
-          <>
-            <MessageListDebugLine
-              candidates={tuiDebugMarkerCandidates}
-              width={Math.max(1, headerWidth ?? contentWidth + 6)}
+      <ImageCellsProvider scope={images}>
+        <Box flexDirection="column" width="100%">
+          <ProfiledRegion id="StaticMessageList">
+            <StaticMessageList
+              units={printedUnits}
+              contentWidth={contentWidth}
+              headerWidth={headerWidth}
+              staticKey={staticRenderKey}
+              compact={compact}
+              showThinking={showThinking}
+              permissionToolIds={permissionToolIds}
+              pendingPermissionToolIds={pendingPermissionToolIds}
             />
-            {activeMachineId ? (
-              <RemoteDebugLine
-                machineId={activeMachineId}
-                machineName={activeMachineName}
+          </ProfiledRegion>
+          {tuiDebugMarkerCandidates ? (
+            <>
+              <MessageListDebugLine
+                candidates={tuiDebugMarkerCandidates}
                 width={Math.max(1, headerWidth ?? contentWidth + 6)}
               />
-            ) : null}
-          </>
-        ) : null}
-        <ProfiledRegion id="DynamicMessageList">
-          <DynamicMessageList
-            units={transcriptCommitState.liveUnits}
-            contentWidth={contentWidth}
-            compact={compact}
-            showThinking={showThinking}
-            permissionToolIds={permissionToolIds}
-            pendingPermissionToolIds={pendingPermissionToolIds}
-            maxRows={liveTailMaxRows}
-          />
-        </ProfiledRegion>
-      </Box>
+              {activeMachineId ? (
+                <RemoteDebugLine
+                  machineId={activeMachineId}
+                  machineName={activeMachineName}
+                  width={Math.max(1, headerWidth ?? contentWidth + 6)}
+                />
+              ) : null}
+            </>
+          ) : null}
+          <ProfiledRegion id="DynamicMessageList">
+            <DynamicMessageList
+              units={transcriptCommitState.liveUnits}
+              contentWidth={contentWidth}
+              compact={compact}
+              showThinking={showThinking}
+              permissionToolIds={permissionToolIds}
+              pendingPermissionToolIds={pendingPermissionToolIds}
+              growingUnitId={getGrowingUnitId(
+                transcriptCommitState.liveUnits,
+                isAgentActive
+              )}
+              liveHintUnitId={
+                isSessionPromptActive || pendingPermissionToolIds?.size
+                  ? undefined
+                  : getLiveHintUnitId(transcriptCommitState.liveUnits)
+              }
+              maxRows={liveTailMaxRows}
+            />
+          </ProfiledRegion>
+        </Box>
+      </ImageCellsProvider>
     );
   }
 );

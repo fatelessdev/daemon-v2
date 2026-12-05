@@ -1,4 +1,3 @@
-import { normalizeToLF } from '@factory/droid-core/tools/utils';
 import { splitPatchHunks } from '@factory/droid-core/tools/utils/apply-patch';
 import {
   ApplyPatchToolResultSchema,
@@ -6,8 +5,16 @@ import {
   TOOL_LLM_ID_CREATE,
   TOOL_LLM_ID_EDIT,
 } from '@factory/droid-sdk-core/protocol/tools';
-import { toolResultDisplayText, toolResultText } from '@factory/utils/messages';
-import { generateUnifiedDiff, getDiffLineStats } from '@factory/utils/text';
+import {
+  isFailedApplyPatchFile,
+  toolResultDisplayText,
+  toolResultText,
+} from '@factory/utils/messages';
+import {
+  fileLines,
+  generateUnifiedDiff,
+  getDiffLineStats,
+} from '@factory/utils/text';
 
 import {
   FailedFileChangeSchema,
@@ -19,14 +26,15 @@ import type {
 } from '@/components/tools/file-change/types';
 import { parseToolResultForDiff } from '@/utils/parse-diff-result';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
-import type { DiffLine } from '@/utils/types';
+import type { DiffLine, ParsedToolResult } from '@/utils/types';
 
 import type { PatchHunk } from '@factory/droid-core/tools/utils/types';
 import type { ApplyPatchFileChange } from '@factory/droid-sdk-core/protocol/tools';
+import type { DiffLineStats } from '@factory/utils/text';
 
 interface FileChangeSource extends FileChangePresentation {
   patchDiff?: string;
-  editResult?: string;
+  editDiff?: ParsedToolResult;
   hunk?: PatchHunk;
   approvalFile?: NonNullable<FileChangeDisplayInput['approvalFiles']>[number];
 }
@@ -92,7 +100,7 @@ function completedFile(file: ApplyPatchFileChange): FileChangeSource {
     moveTo: file.moved_to,
     content: file.content,
     patchDiff: file.diff,
-    outcome: file.error ? 'failed' : 'succeeded',
+    outcome: isFailedApplyPatchFile(file) ? 'failed' : 'succeeded',
     error: file.error,
   };
 }
@@ -109,9 +117,7 @@ export function getPatchHunks(
   input: FileChangeDisplayInput['input']
 ): PatchHunk[] {
   try {
-    return splitPatchHunks(normalizeToLF(getPatchText(input)), {
-      strict: true,
-    });
+    return splitPatchHunks(getPatchText(input), { strict: true });
   } catch {
     // Invalid structural lines make the entire patch unclassifiable.
     // The parser error includes file content, so do not log it.
@@ -150,13 +156,22 @@ function normalizeFileChanges({
       : 'succeeded';
 
   if (toolName !== TOOL_LLM_ID_APPLY_PATCH) {
+    const editDiff =
+      outcome === 'succeeded' ? parseToolResultForDiff(text) : undefined;
+    // An Edit always changes an existing file. A Create's result carries a
+    // diff only when it replaced one; until then it is a new file.
+    const isUpdate =
+      toolName === TOOL_LLM_ID_EDIT || editDiff?.diffStats !== undefined;
     return [
       {
-        operation: toolName === TOOL_LLM_ID_CREATE ? 'create' : 'update',
+        operation: isUpdate ? 'update' : 'create',
         filePath:
           typeof input.file_path === 'string' ? input.file_path : undefined,
-        content: typeof input.content === 'string' ? input.content : undefined,
-        editResult: toolName === TOOL_LLM_ID_EDIT && !failed ? text : undefined,
+        content:
+          !isUpdate && typeof input.content === 'string'
+            ? input.content
+            : undefined,
+        editDiff,
         replaceAll: input.change_all === true || input.replace_all === true,
         outcome,
         error,
@@ -171,13 +186,19 @@ function normalizeFileChanges({
     }
     const legacy = LegacyPatchResultSchema.safeParse(parsed);
     if (legacy.success) {
+      // Successful creates from some single-file versions omit `content`;
+      // when the patch has one hunk, it is the file this result describes.
+      const patchHunks = getPatchHunks(input);
       return [
-        completedFile({
-          ...legacy.data,
-          display_operation:
-            legacy.data.display_operation ??
-            (legacy.data.diff === undefined ? 'create' : 'update'),
-        }),
+        {
+          ...completedFile({
+            ...legacy.data,
+            display_operation:
+              legacy.data.display_operation ??
+              (legacy.data.diff === undefined ? 'create' : 'update'),
+          }),
+          hunk: patchHunks.length === 1 ? patchHunks[0] : undefined,
+        },
       ];
     }
   }
@@ -238,22 +259,9 @@ export function getFileChangePresentation(
 ): FileChangePresentation[] | undefined {
   const sanitize = (text: string | undefined) =>
     text === undefined ? undefined : sanitizeTerminalDisplayText(text);
-  let completedHunks: PatchHunk[] | undefined;
   return normalizeFileChanges(props)?.map(
-    ({ patchDiff, editResult, hunk, approvalFile, ...change }, index) => {
-      let content = change.content ?? getHunkContent(hunk);
-      if (
-        content === undefined &&
-        change.operation === 'create' &&
-        props.toolName === TOOL_LLM_ID_APPLY_PATCH
-      ) {
-        completedHunks ??= getPatchHunks(props.input);
-        content = getHunkContent(completedHunks[index]);
-      }
-      const editDiff =
-        editResult === undefined
-          ? undefined
-          : parseToolResultForDiff(editResult);
+    ({ patchDiff, editDiff, hunk, approvalFile, ...change }) => {
+      const content = change.content ?? getHunkContent(hunk);
       const diffLines =
         approvalFile &&
         typeof approvalFile.oldContent === 'string' &&
@@ -285,6 +293,18 @@ export function getFileChangePresentation(
       };
     }
   );
+}
+
+/**
+ * Lines one file change adds and removes: every line of a created file counts
+ * as added. Undefined when nothing names its counts.
+ */
+export function getFileChangeDiffStats(
+  change: Pick<FileChangePresentation, 'operation' | 'content' | 'diffStats'>
+): DiffLineStats | undefined {
+  return change.operation === 'create' && change.content
+    ? { additions: fileLines(change.content).length, deletions: 0 }
+    : change.diffStats;
 }
 
 /**
@@ -324,9 +344,6 @@ export function getFileChangeLabels(
 export function getFileChangeToolLabel(
   props: FileChangeDisplayInput
 ): string | undefined {
-  if (props.toolName === TOOL_LLM_ID_CREATE)
-    return getFileChangeLabel('create');
-  if (props.toolName === TOOL_LLM_ID_EDIT) return getFileChangeLabel('update');
   const entries = normalizeFileChanges(props);
   if (!entries) return undefined;
   const first = entries[0];

@@ -1,18 +1,24 @@
-import { stripAnsiEscapeSequences } from '@/utils/textEditing';
+import { stripEscapeSequences } from '@factory/utils/text';
 
 /**
- * Clean up pasted text by removing control characters and bracketed paste escape sequences.
- * When text is pasted in terminal applications, it often includes special escape sequences
- * like [200~ at the start. This function strips those out.
- *
- * @param text - The raw text from the input
- * @returns Cleaned text with control characters and escape sequences removed
+ * Cleans pasted text, the one owner for every paste path: escape sequences
+ * are removed whole (an unfinished one keeps the text after it, so a stray
+ * `ESC ]` cannot swallow the rest of a command), then the remaining C0
+ * controls and DEL. Search fields drop every line break; `keepLineBreaks`
+ * keeps tab, LF, and CR for multi-line inputs.
  */
-export function cleanPastedText(text: string): string {
-  return (
-    stripAnsiEscapeSequences(text)
-      // Remove all control characters (including ESC sequences)
-      // eslint-disable-next-line no-control-regex
-      .replace(/[\x00-\x1F\x7F]/g, '')
-  );
+export function cleanPastedText(
+  text: string,
+  { keepLineBreaks = false }: { keepLineBreaks?: boolean } = {}
+): string {
+  const withoutEscapes = stripEscapeSequences(text, { unterminated: 'keep' });
+  let cleaned = '';
+  for (const char of withoutEscapes) {
+    const code = char.charCodeAt(0);
+    const isLineBreak = code === 0x09 || code === 0x0a || code === 0x0d;
+    if ((code >= 0x20 && code !== 0x7f) || (keepLineBreaks && isLineBreak)) {
+      cleaned += char;
+    }
+  }
+  return cleaned;
 }

@@ -9,6 +9,10 @@ import {
   PROVIDER_CREDITS_EXHAUSTED_MESSAGE_SUFFIX,
   PROXY_CONTENT_POLICY_CODE,
   PROXY_FORBIDDEN_MESSAGE,
+  PROXY_INVALID_MODEL_CODE,
+  PROXY_NO_ACTIVE_SUBSCRIPTION_CODE,
+  PROXY_NO_ACTIVE_SUBSCRIPTION_FIRST_LINE,
+  ProxyReasoningEffortPolicyRejectionBodySchema,
 } from '@factory/common/api/llm-proxy';
 import { ApiProvider } from '@factory/droid-sdk-core/protocol/llm';
 import { logInfo } from '@factory/logging';
@@ -16,7 +20,18 @@ import { AuthenticationError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 import { isAbortError } from '@factory/utils/function';
 
-import { AWS_CREDENTIALS_PROVIDER_ERROR_NAME } from './constants';
+import {
+  ChatFailureReason,
+  LlmFailureDetail,
+  LlmFailureOrigin,
+  LlmFailureRoute,
+  NetworkFailureCause,
+} from '../../core/enums';
+import { classifyAnthropicError } from '../provider/anthropic/classifyAnthropicError';
+import {
+  AWS_CREDENTIALS_PROVIDER_ERROR_NAME,
+  RESPONSES_WS_REJECTION_HEADER,
+} from './constants';
 import {
   LLMEmptyResponseError,
   LLMError,
@@ -24,12 +39,13 @@ import {
   LLMRequestTooLargeError,
   LLMStreamIdleTimeoutError,
 } from './errors';
-import { ChatFailureReason, NetworkFailureCause } from '../../core/enums';
-import { classifyAnthropicError } from '../provider/anthropic/classifyAnthropicError';
 
 import type {
   EmptyResponseTelemetry,
   FactoryDisplayable402Body,
+  LlmFailureFacts,
+  LlmFailureFactsInput,
+  LlmHttpFailureFacts,
 } from './types';
 
 type UnknownRecord = Record<string, unknown>;
@@ -76,6 +92,19 @@ export function extractErrorName(error: unknown): string | undefined {
   if (error instanceof Error) return error.name;
   const obj = asRecord(error);
   return typeof obj?.name === 'string' ? obj.name : undefined;
+}
+
+/**
+ * Returns the provider's error type (e.g. Anthropic's `invalid_request_error`)
+ * from an SDK error or its body. A bounded classifier that is safe to log.
+ */
+export function extractProviderErrorType(error: unknown): string | undefined {
+  const obj = asRecord(error);
+  const body = asRecord(obj?.error);
+  const nested = asRecord(body?.error);
+  if (typeof nested?.type === 'string') return nested.type;
+  if (typeof body?.type === 'string' && body.type !== 'error') return body.type;
+  return undefined;
 }
 
 function extractErrorCause(error: unknown): unknown {
@@ -318,6 +347,10 @@ function isContextLimitMessage(message: string): boolean {
     /context\s+window\s+is\s+full/i.test(message) ||
     /prompt\s+too\s+long/i.test(message) ||
     /context\s*window\s*exceeded/i.test(message) ||
+    // vLLM: "This request is too long for the model: the prompt has at least
+    // N input tokens and asks for M output tokens, but the model's limit is
+    // T tokens in total"
+    /request is too long for the model/i.test(message) ||
     // Anthropic 429 rate_limit_error for a request above the standard window
     // on a credential without long-context entitlement (also seen wrapped in
     // the proxy's "All credentials ... are cooling down" message). The size
@@ -391,6 +424,46 @@ export function isContextLimitError(error: unknown): boolean {
   }
 
   return false;
+}
+
+// Bodies a gateway leaves after stripping the upstream error text, e.g.
+// LiteLLM in front of vLLM answering `{"error":"request failed"}`.
+const OPAQUE_BAD_REQUEST_TEXT =
+  /^(?:request failed|bad request|error|unknown error|status code \(no body\)|\{\}|null)?\.?$/i;
+// Codes that only restate the status; any other code names the cause.
+const OPAQUE_BAD_REQUEST_CODE =
+  /^(?:400|bad_request|invalid_request_error|error)$/i;
+
+/**
+ * Whether an error is an HTTP 400 that says nothing about its cause: an empty
+ * body, a bare status, or a generic phrase such as `400 "request failed"`.
+ * Any body naming a reason (a guardrail, an invalid model, a bad tool schema,
+ * a context overflow) is not opaque, so only an allowlist of empty phrases
+ * matches, and a structured code such as `invalid_api_key` or
+ * `model_not_found` names a reason even beside a generic message.
+ */
+export function isOpaqueBadRequestError(error: unknown): boolean {
+  if (extractHttpStatus(error) !== 400) return false;
+  let current = error;
+  const seen = new Set<unknown>();
+  while (current !== undefined && current !== null && !seen.has(current)) {
+    seen.add(current);
+    const code = extractErrorCode(current);
+    if (code !== undefined && !OPAQUE_BAD_REQUEST_CODE.test(code)) {
+      return false;
+    }
+    const message = extractErrorMessage(current);
+    if (message !== undefined) {
+      const text = message
+        .trim()
+        .replace(/^400\b\s*/, '')
+        .replace(/^"([\s\S]*)"$/, '$1')
+        .trim();
+      if (!OPAQUE_BAD_REQUEST_TEXT.test(text)) return false;
+    }
+    current = extractErrorCause(current);
+  }
+  return true;
 }
 
 function hasRequestTooLargeSignal(error: unknown): boolean {
@@ -782,6 +855,29 @@ function extractStructuredProviderErrorMessage(
   return cause ? extractStructuredProviderErrorMessage(cause) : undefined;
 }
 
+const GoogleRpcErrorSchema = z.object({ status: z.string() });
+
+/**
+ * Reads the `status` of a Google RPC error envelope (`{ error: { status } }`).
+ * Vertex sends the envelope inside a one-element array, which the Anthropic
+ * SDK keeps verbatim on `.error` and flattens into the message.
+ */
+function extractGoogleRpcErrorStatus(error: unknown): string | undefined {
+  const obj = asRecord(error);
+  for (const candidate of [
+    obj?.error,
+    asRecord(obj?.response)?.error,
+    tryParseJsonObject(extractErrorMessage(error)),
+  ]) {
+    const body: unknown = Array.isArray(candidate) ? candidate[0] : candidate;
+    const parsed = GoogleRpcErrorSchema.safeParse(asRecord(body)?.error);
+    if (parsed.success) return parsed.data.status;
+  }
+
+  const cause = extractErrorCause(error);
+  return cause ? extractGoogleRpcErrorStatus(cause) : undefined;
+}
+
 export function getFactoryDisplayable402Body(
   error: unknown
 ): FactoryDisplayable402Body | null {
@@ -791,6 +887,18 @@ export function getFactoryDisplayable402Body(
   if (body.displayToUser !== true) return null;
   if (typeof body.detail !== 'string' || body.detail.length === 0) return null;
   return body as FactoryDisplayable402Body;
+}
+
+/**
+ * Whether a displayable 402 denies the request because the organization has
+ * no active plan, as opposed to a usage limit it can wait out or raise.
+ */
+export function isNoActiveSubscription402Body(
+  body: FactoryDisplayable402Body
+): boolean {
+  if (body.code === PROXY_NO_ACTIVE_SUBSCRIPTION_CODE) return true;
+  const [firstLine] = body.detail.trimStart().split('\n', 1);
+  return firstLine?.trimEnd() === PROXY_NO_ACTIVE_SUBSCRIPTION_FIRST_LINE;
 }
 
 /**
@@ -836,6 +944,18 @@ export function isAuthenticationError(error: unknown): boolean {
   if (cause && isAuthenticationError(cause)) return true;
 
   return isHttpStatusError(error, 401);
+}
+
+/** A custom model credential whose `${VAR}` is unset, raised before any request. */
+export function isMissingCredentialsError(error: unknown): boolean {
+  if (
+    error instanceof AuthenticationError &&
+    error.metadata?.reason === 'unresolved_env_var_reference'
+  ) {
+    return true;
+  }
+  const cause = extractErrorCause(error);
+  return !!cause && isMissingCredentialsError(cause);
 }
 
 /**
@@ -898,7 +1018,7 @@ export function isTimeoutError(error: unknown): boolean {
 }
 
 const OPENAI_ENCRYPTED_CONTENT_ERROR_PATTERN =
-  /(?:encrypted[_ ]content.*(?:organization_id|could not be (?:verified|decrypted|parsed))|could not decrypt.*encrypted[_ ]content|encrypted[_ ]content`? was not issued to this caller)/i;
+  /(?:encrypted[_ ]content.*(?:organization_id|could not be (?:verified|decrypted|parsed))|could not decrypt.*encrypted[_ ]content|encrypted[_ ]content`? was not issued to this caller|\binvalid encrypted reasoning\b)/i;
 
 /**
  * Checks if an error is a reasoning-block signature validation failure
@@ -922,8 +1042,15 @@ const OPENAI_ENCRYPTED_CONTENT_ERROR_PATTERN =
  *   - "The encrypted content could not be decrypted or parsed"
  *   - "Could not decrypt the provided encrypted_content"
  *   - "reasoning `encrypted_content` was not issued to this caller"
+ *   - "invalid encrypted reasoning"
+ *
+ * Kimi patterns (Moonshot rejects a replayed `reasoning_details` entry):
+ *   - "the reasoning_details at position 2 entry 0 must not contain streaming index"
  */
 export function isThinkingSignatureError(error: unknown): boolean {
+  // Raised before any request, so no signature was sent; its diagnostic can
+  // name a user's variable that reads like a signature failure.
+  if (isMissingCredentialsError(error)) return false;
   // Recovery may inspect private diagnostics without exposing them to telemetry.
   const message =
     error instanceof Error
@@ -938,79 +1065,24 @@ export function isThinkingSignatureError(error: unknown): boolean {
     // Gemini: "missing a thought_signature", "Invalid value at ... thought_signature"
     /(?:invalid|missing).*thought[-_ ]?signature/i.test(message) ||
     // OpenAI: encrypted reasoning issuer/caller mismatch or verification failure
-    OPENAI_ENCRYPTED_CONTENT_ERROR_PATTERN.test(message)
+    OPENAI_ENCRYPTED_CONTENT_ERROR_PATTERN.test(message) ||
+    /reasoning_details at position \d+ entry \d+/i.test(message)
   );
 }
 
-interface SignatureErrorLocation {
-  messageIndex: number;
-  blockIndex: number;
-  provider: 'anthropic' | 'gemini' | 'openai';
-}
+const THINKING_DISPLAY_REJECTION_PATTERN =
+  /thinking\.(?:adaptive|enabled)\.display|thinking-display-updates/;
 
 /**
- * Parses the message/block indices from an API validation error.
- * The provider is determined structurally from the error format itself,
- * not from keyword matching.
- *
- * Anthropic format: "messages.3.content.1: Invalid `signature` in `thinking` block"
- * Gemini format:    "Invalid value at 'contents[3].parts[0].thought_signature' ..."
- *                   "function call `name` in the 4. content block"
- *
- * Returns the indices and provider if found, or undefined if unparseable.
+ * Whether a request sent with `thinking.display: "updates"` was refused
+ * because of it: an HTTP 400 naming the display field or its beta. The
+ * caller retries once without the display.
  */
-export function parseSignatureErrorLocation(
-  error: unknown
-): SignatureErrorLocation | undefined {
-  const message =
-    error instanceof Error
-      ? LLMError.getLocalDiagnosticMessage(error)
-      : extractErrorMessage(error);
-  if (!message) return undefined;
-
-  // Anthropic: messages.N.content.M
-  const anthropicMatch = message.match(/messages\.(\d+)\.content\.(\d+)/);
-  if (anthropicMatch?.[1] !== undefined && anthropicMatch[2] !== undefined) {
-    return {
-      messageIndex: parseInt(anthropicMatch[1], 10),
-      blockIndex: parseInt(anthropicMatch[2], 10),
-      provider: 'anthropic',
-    };
-  }
-
-  // Gemini: contents[N].parts[M].thought_signature
-  const geminiMatch = message.match(/contents\[(\d+)]\.parts\[(\d+)]/);
-  if (geminiMatch?.[1] !== undefined && geminiMatch[2] !== undefined) {
-    return {
-      messageIndex: parseInt(geminiMatch[1], 10),
-      blockIndex: parseInt(geminiMatch[2], 10),
-      provider: 'gemini',
-    };
-  }
-
-  // Gemini: "in the N. content block" (1-based ordinal)
-  const ordinalMatch = message.match(
-    /(?:in|at)\s+the\s+(\d+)\.\s*content\s+block/i
+export function isPossibleThinkingDisplayRejection(error: unknown): boolean {
+  if (extractHttpStatus(error) !== 400) return false;
+  return THINKING_DISPLAY_REJECTION_PATTERN.test(
+    extractErrorMessage(error) ?? ''
   );
-  if (ordinalMatch?.[1] !== undefined) {
-    return {
-      messageIndex: parseInt(ordinalMatch[1], 10) - 1,
-      blockIndex: -1, // unknown part index
-      provider: 'gemini',
-    };
-  }
-
-  // OpenAI: encrypted reasoning content errors don't include a parseable
-  // location -- the entire stale reasoning blob has to be wiped from history.
-  if (OPENAI_ENCRYPTED_CONTENT_ERROR_PATTERN.test(message)) {
-    return {
-      messageIndex: -1,
-      blockIndex: -1,
-      provider: 'openai',
-    };
-  }
-
-  return undefined;
 }
 
 /**
@@ -1067,6 +1139,9 @@ export function classifyLlmFailureReason(error: unknown): ChatFailureReason {
   // transient unknowns.
   if (isThinkingSignatureError(error) || isPdfPageLimitError(error)) {
     return ChatFailureReason.InvalidRequest;
+  }
+  if (isMissingCredentialsError(error)) {
+    return ChatFailureReason.MissingCredentials;
   }
   if (isAuthenticationError(error)) {
     // 401s are caller-class outcomes (expired/rotated/invalid credentials),
@@ -1189,6 +1264,17 @@ function isCorporateFirewallError(error: unknown): boolean {
 }
 
 /**
+ * A 403 the Factory proxy issued itself: a provider error the proxy forwarded
+ * carries the upstream-error header and is excluded.
+ */
+function isFactoryIssuedForbiddenError(error: unknown): boolean {
+  return (
+    isForbiddenError(error) &&
+    !extractErrorHeaders(error)?.has(LLM_PROXY_UPSTREAM_ERROR_HEADER)
+  );
+}
+
+/**
  * Checks for the Factory proxy's stable content-gate code on any route, or the
  * legacy bare `{"detail":"Forbidden"}` compatibility heuristic. The bare body
  * is ambiguous: older gates and current non-gate command-risk rejections can
@@ -1198,9 +1284,8 @@ function isCorporateFirewallError(error: unknown): boolean {
  */
 export function isProxyGateForbiddenError(error: unknown): boolean {
   if (
-    !isForbiddenError(error) ||
-    isCorporateFirewallError(error) ||
-    extractErrorHeaders(error)?.has(LLM_PROXY_UPSTREAM_ERROR_HEADER)
+    !isFactoryIssuedForbiddenError(error) ||
+    isCorporateFirewallError(error)
   ) {
     return false;
   }
@@ -1209,6 +1294,39 @@ export function isProxyGateForbiddenError(error: unknown): boolean {
     body?.code === PROXY_CONTENT_POLICY_CODE ||
     body?.detail === PROXY_FORBIDDEN_MESSAGE
   );
+}
+
+/**
+ * Checks for the Factory proxy's refusal to serve the requested model: its
+ * 400 with the stable code. Over HTTP the upstream-error header excludes a
+ * provider error the proxy forwarded. A Responses WebSocket frame carries no
+ * such mark, so there the status and code alone decide, as they do for the
+ * proxy's 401. Callers must exclude custom (BYOK) models.
+ */
+export function isProxyInvalidModelError(error: unknown): boolean {
+  return (
+    isHttpStatusError(error, 400) &&
+    !extractErrorHeaders(error)?.has(LLM_PROXY_UPSTREAM_ERROR_HEADER) &&
+    extractFactoryErrorBodyShape(error)?.code === PROXY_INVALID_MODEL_CODE
+  );
+}
+
+/**
+ * The sentence the Factory proxy sent when it rejected a reasoning level the
+ * organization disabled for the requested model, or undefined for any other
+ * error. The sentence is shown as sent: it already names the level and the
+ * model. Callers must exclude custom (BYOK) models.
+ */
+export function getReasoningEffortPolicyRejectionMessage(
+  error: unknown
+): string | undefined {
+  if (!isFactoryIssuedForbiddenError(error)) return undefined;
+  const parsed = ProxyReasoningEffortPolicyRejectionBodySchema.safeParse(
+    extractFactoryErrorBodyShape(error)
+  );
+  if (!parsed.success) return undefined;
+  const { detail } = parsed.data;
+  return detail.trim() !== '' ? detail : undefined;
 }
 
 const UPSTREAM_ERROR_CAUSE_PATTERN = /\blast upstream error:\s*([\s\S]*)$/i;
@@ -1327,6 +1445,13 @@ export function findErrorCode<T extends string>(
   return cause ? findErrorCode(cause, codes) : undefined;
 }
 
+const TRANSIENT_CONNECTION_CODES: readonly string[] = [
+  'ECONNABORTED',
+  'ECONNREFUSED',
+  'ECONNRESET',
+  'ETIMEDOUT',
+];
+
 /**
  * Checks for transient transport codes anywhere in an error's cause chain.
  * This predicate deliberately carries no retry policy: callers decide whether
@@ -1334,16 +1459,29 @@ export function findErrorCode<T extends string>(
  */
 export function hasTransientConnectionCode(error: unknown): boolean {
   const code = extractErrorCode(error);
-  if (
-    code !== undefined &&
-    ['ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'ETIMEDOUT'].includes(code)
-  ) {
+  if (code !== undefined && TRANSIENT_CONNECTION_CODES.includes(code)) {
     return true;
   }
 
   const cause = extractErrorCause(error);
   return cause ? hasTransientConnectionCode(cause) : false;
 }
+
+const TLS_CERTIFICATE_ERROR_CODES: readonly string[] = [
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  // Since 1.4.5, Bun rejects a chain whose trusted root breaks its own
+  // extensions: a v3 root with neither basicConstraints nor keyCertSign, an
+  // EKU without serverAuth, a pathlen violation, policyConstraints, or a
+  // critical extension it does not handle (e.g. CRL distribution points).
+  'INVALID_PURPOSE',
+  'PATH_LENGTH_EXCEEDED',
+  'NO_EXPLICIT_POLICY',
+  'UNHANDLED_CRITICAL_EXTENSION',
+];
 
 /**
  * Checks if an error indicates a TLS certificate verification failure.
@@ -1353,13 +1491,7 @@ export function hasTransientConnectionCode(error: unknown): boolean {
  */
 function isTlsCertificateError(error: unknown): boolean {
   const code = extractErrorCode(error);
-  if (
-    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
-    code === 'CERT_HAS_EXPIRED' ||
-    code === 'DEPTH_ZERO_SELF_SIGNED_CERT' ||
-    code === 'SELF_SIGNED_CERT_IN_CHAIN' ||
-    code === 'ERR_TLS_CERT_ALTNAME_INVALID'
-  ) {
+  if (code !== undefined && TLS_CERTIFICATE_ERROR_CODES.includes(code)) {
     return true;
   }
 
@@ -1481,6 +1613,15 @@ export function isRetryableOnAnotherProvider(
   ) {
     return true;
   }
+  // Vertex denies a model the Factory project is not enrolled for (for
+  // example, publisher data sharing disabled); other providers can serve it.
+  if (
+    apiProvider === ApiProvider.VERTEX_ANTHROPIC &&
+    extractHttpStatus(error) === 403 &&
+    extractGoogleRpcErrorStatus(error) === 'PERMISSION_DENIED'
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -1554,4 +1695,349 @@ export function getAutoModelFallbackReason(error: unknown): string | undefined {
 export function isFallbackCreditRejection(error: unknown): boolean {
   const message = extractErrorMessage(error);
   return message !== undefined && /fallback_credit_token/i.test(message);
+}
+
+/**
+ * The facts of a failed model request, read from the error once: the HTTP
+ * status, the network-path cause, and whether a managed error response carried
+ * {@link LLM_PROXY_UPSTREAM_ERROR_HEADER}, which the proxy sets on provider
+ * errors it forwards. The per-request client failure counter and the terminal
+ * turn record share these request facts. The turn record separately falls back
+ * to AWS `$metadata` for status, and keeps a firewall cause only for a 403 or
+ * an absent status.
+ *
+ * `upstreamErrorHeader` is `undefined` where it cannot be observed: BYOK
+ * endpoints never set it, mid-stream failures have no HTTP response, and a
+ * synthesized Responses WebSocket rejection is not a proxy response.
+ */
+export function classifyLlmRequestFailure(
+  error: unknown,
+  { isCustomModel }: { isCustomModel: boolean }
+): {
+  status: number | undefined;
+  networkCause: NetworkFailureCause | undefined;
+  upstreamErrorHeader: boolean | undefined;
+} {
+  const status = extractHttpStatus(error);
+  const headers = extractErrorHeaders(error);
+  const observable =
+    !isCustomModel &&
+    status !== undefined &&
+    !headers?.has(RESPONSES_WS_REJECTION_HEADER);
+  return {
+    status,
+    networkCause: classifyNetworkFailureCause(error),
+    upstreamErrorHeader: observable
+      ? headers?.has(LLM_PROXY_UPSTREAM_ERROR_HEADER)
+      : undefined,
+  };
+}
+
+/**
+ * HTTP facts a provider mapper kept on the error, or on a cause: an agent-loop
+ * recovery that gives up rethrows a new error wrapping the mapped one.
+ */
+function extractRetainedHttpFailureFacts(
+  error: unknown
+): LlmHttpFailureFacts | undefined {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current);
+    const facts = LLMError.getHttpFailureFacts(current);
+    if (facts) return facts;
+    current = extractErrorCause(current);
+  }
+  return undefined;
+}
+
+/**
+ * Raw AWS SDK status and exception name, for telemetry only. Kept out of
+ * {@link extractHttpStatus} because retries use it.
+ */
+function extractAwsServiceError(
+  error: unknown
+): { status: number; name: string | undefined } | undefined {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  while (
+    typeof current === 'object' &&
+    current !== null &&
+    !seen.has(current)
+  ) {
+    seen.add(current);
+    const metadata = asRecord(asRecord(current)?.$metadata);
+    if (typeof metadata?.httpStatusCode === 'number') {
+      return {
+        status: metadata.httpStatusCode,
+        name: extractErrorName(current),
+      };
+    }
+    current = extractErrorCause(current);
+  }
+  return undefined;
+}
+
+/**
+ * The HTTP status of a failed model request, for telemetry: the response's,
+ * else the AWS SDK's `$metadata` (raw send errors carry it only there), else
+ * the status a provider mapper kept when its mapped error carries none, as
+ * Google's throttling error does.
+ */
+export function extractFailureHttpStatus(error: unknown): number | undefined {
+  return (
+    extractHttpStatus(error) ??
+    extractAwsServiceError(error)?.status ??
+    extractRetainedHttpFailureFacts(error)?.failureStatus
+  );
+}
+
+/** Node, undici and Bun transport failure codes. */
+const TRANSPORT_FAILURE_ERROR_CODES: readonly string[] = [
+  ...TRANSIENT_CONNECTION_CODES,
+  'EHOSTUNREACH',
+  'EHOSTDOWN',
+  'ENETUNREACH',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'EPIPE',
+  // A TLS handshake that failed
+  'EPROTO',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'UND_ERR_SOCKET',
+];
+
+/** Bun's code when the configured proxy answers CONNECT with an error status. */
+const PROXY_TUNNEL_ERROR_CODE = 'ERR_PROXY_TUNNEL';
+
+/** Closed so provider- or user-controlled text never reaches telemetry. */
+const RECORDED_FAILURE_ERROR_CODES = [
+  ...TRANSPORT_FAILURE_ERROR_CODES,
+  PROXY_TUNNEL_ERROR_CODE,
+  ...TLS_CERTIFICATE_ERROR_CODES,
+  // Recorded only: the certificate check matches this failure by its message,
+  // so a provider body carrying the code cannot turn off retries.
+  'UNABLE_TO_GET_ISSUER_CERT_LOCALLY',
+  // Provider and gateway request codes
+  'auth_unavailable',
+  'invalid_api_key',
+  'model_not_found',
+  'context_length_exceeded',
+  ...QUOTA_EXHAUSTED_CODES,
+  'content_filter',
+  'cyber_policy',
+  'moderation_blocked',
+  // AWS exception names: those the Bedrock runtime client models, and two
+  // unmodeled ones for a rejected credential
+  'AccessDeniedException',
+  'ConflictException',
+  'InternalServerException',
+  'ModelErrorException',
+  'ModelNotReadyException',
+  'ModelStreamErrorException',
+  'ModelTimeoutException',
+  'ResourceNotFoundException',
+  'ServiceQuotaExceededException',
+  'ServiceUnavailableException',
+  'ThrottlingException',
+  'ValidationException',
+  'ExpiredTokenException',
+  'UnrecognizedClientException',
+];
+
+function classifyLlmFailureDetail(
+  error: unknown,
+  {
+    isCustomModel,
+    modelId,
+    leasedCredentialFailure,
+    apiKeyHelperTimeout,
+  }: LlmFailureFactsInput
+): LlmFailureDetail {
+  if (apiKeyHelperTimeout === true) return LlmFailureDetail.ApiKeyHelperTimeout;
+  if (leasedCredentialFailure === true)
+    return LlmFailureDetail.LeasedCredential;
+  if (isUpstreamAuthCredentialFailure(error)) {
+    return LlmFailureDetail.UpstreamCredentialFailure;
+  }
+  if (isUpstreamAuthUnavailableError(error)) {
+    return LlmFailureDetail.UpstreamCredentialsCoolingDown;
+  }
+  // The Bedrock resolver also gives this reason when a required credential
+  // source is missing: the credentials command, AWS_BEARER_TOKEN_BEDROCK, or a
+  // hosted resolver.
+  if (
+    extractErrorName(error) === AWS_CREDENTIALS_PROVIDER_ERROR_NAME ||
+    (error instanceof AuthenticationError &&
+      error.metadata?.reason === 'aws_credentials_unavailable')
+  ) {
+    return LlmFailureDetail.AwsCredentialChain;
+  }
+  // Only the gate's code: the legacy bare `Forbidden` body is also sent by
+  // non-gate rejections, and a BYOK endpoint never runs the gate.
+  if (
+    !isCustomModel &&
+    isProxyGateForbiddenError(error) &&
+    extractFactoryErrorBodyShape(error)?.code === PROXY_CONTENT_POLICY_CODE
+  ) {
+    return LlmFailureDetail.FactoryContentGate;
+  }
+  const displayable402 = getFactoryDisplayable402Body(error);
+  if (displayable402) {
+    return isNoActiveSubscription402Body(displayable402)
+      ? LlmFailureDetail.FactoryNoSubscription
+      : LlmFailureDetail.FactoryAllowance;
+  }
+  if (
+    modelId !== undefined &&
+    isProviderCreditsExhaustedError(error, modelId)
+  ) {
+    return LlmFailureDetail.ProviderCreditsExhausted;
+  }
+  if (isQuotaExhaustedError(error)) return LlmFailureDetail.ProviderBilling;
+  if (isProviderCapacityError(error)) return LlmFailureDetail.ProviderCapacity;
+  return LlmFailureDetail.Unknown;
+}
+
+/** Details only Factory's own responses carry, on either route. */
+function isFactoryResponseDetail(detail: LlmFailureDetail): boolean {
+  return (
+    detail === LlmFailureDetail.FactoryContentGate ||
+    detail === LlmFailureDetail.FactoryAllowance ||
+    detail === LlmFailureDetail.FactoryNoSubscription ||
+    detail === LlmFailureDetail.ProviderCreditsExhausted
+  );
+}
+
+/**
+ * Whether the client's own transport set one of `codes`: the `code` of an
+ * Error in the cause chain that holds no response body. An SDK error copies
+ * the provider's code from the body, and a mapped stream error keeps the
+ * received frame as its cause; neither says which connection failed.
+ */
+function hasClientTransportErrorCode(
+  error: unknown,
+  codes: readonly string[]
+): boolean {
+  let current: unknown = error;
+  const seen = new Set<unknown>();
+  while (current instanceof Error && !seen.has(current)) {
+    seen.add(current);
+    const code =
+      'error' in current || 'response' in current
+        ? undefined
+        : getErrorCode(current);
+    if (code !== undefined && codes.includes(code)) return true;
+    current = extractErrorCause(current);
+  }
+  return false;
+}
+
+/** A managed send wraps the first intermediary response it retries. */
+function hasNetworkIntermediaryError(error: unknown): boolean {
+  if (isNetworkIntermediaryError(error)) return true;
+  const cause = extractErrorCause(error);
+  return cause ? hasNetworkIntermediaryError(cause) : false;
+}
+
+function classifyLlmFailureOrigin(
+  error: unknown,
+  {
+    status,
+    networkCause,
+    detail,
+    isCustomModel,
+    upstreamErrorHeader,
+  }: {
+    status: number | undefined;
+    networkCause: NetworkFailureCause | undefined;
+    detail: LlmFailureDetail;
+    isCustomModel: boolean;
+    upstreamErrorHeader: boolean | undefined;
+  }
+): LlmFailureOrigin {
+  if (
+    networkCause === NetworkFailureCause.Firewall ||
+    hasClientTransportErrorCode(error, [PROXY_TUNNEL_ERROR_CODE]) ||
+    (!isCustomModel && hasNetworkIntermediaryError(error))
+  ) {
+    return LlmFailureOrigin.NetworkIntermediary;
+  }
+  if (isFactoryResponseDetail(detail)) return LlmFailureOrigin.Factory;
+  if (networkCause !== undefined) return LlmFailureOrigin.LocalTransport;
+  if (status === undefined) {
+    // No response arrived: the connection was refused, reset, unreachable,
+    // timed out, or failed its TLS handshake on the way to the endpoint.
+    return hasClientTransportErrorCode(error, TRANSPORT_FAILURE_ERROR_CODES)
+      ? LlmFailureOrigin.LocalTransport
+      : LlmFailureOrigin.Unknown;
+  }
+  // The lease is requested from Factory before any model request is sent.
+  if (detail === LlmFailureDetail.LeasedCredential) {
+    return LlmFailureOrigin.Factory;
+  }
+  if (isCustomModel) return LlmFailureOrigin.Provider;
+  // A missing header does not place the failure: a Factory error and an
+  // unmarked response from a hop in front of the proxy both lack it.
+  if (upstreamErrorHeader === true) return LlmFailureOrigin.Provider;
+  return LlmFailureOrigin.Unknown;
+}
+
+/**
+ * Bounded, content-free facts about the model request failure that ended a
+ * turn. Facts no existing predicate establishes are `'unknown'`.
+ */
+export function classifyLlmFailureFacts(
+  error: unknown,
+  input: LlmFailureFactsInput
+): LlmFailureFacts {
+  const { isCustomModel } = input;
+  const httpFacts = extractRetainedHttpFailureFacts(error);
+  const {
+    networkCause: requestNetworkCause,
+    upstreamErrorHeader: responseUpstreamErrorHeader,
+  } = classifyLlmRequestFailure(error, { isCustomModel });
+  const upstreamErrorHeader =
+    responseUpstreamErrorHeader ??
+    (isCustomModel ? undefined : httpFacts?.upstreamErrorHeader);
+  const aws = extractAwsServiceError(error);
+  const status = extractFailureHttpStatus(error);
+  // Provider errors can contain the same firewall wording, as Azure's
+  // invalid-key 401 does. Keep this hint only for 403 or an absent status, as
+  // completion classification does.
+  const observedNetworkCause = requestNetworkCause ?? httpFacts?.networkCause;
+  const networkCause =
+    observedNetworkCause === NetworkFailureCause.Firewall &&
+    status !== undefined &&
+    status !== 403
+      ? undefined
+      : observedNetworkCause;
+  const errorDetail = classifyLlmFailureDetail(error, input);
+  const detail =
+    errorDetail === LlmFailureDetail.Unknown
+      ? (httpFacts?.factory402Detail ?? errorDetail)
+      : errorDetail;
+  return {
+    failureReason: classifyLlmFailureReason(error),
+    failureStatus: status ?? 'unknown',
+    failureNetworkCause: networkCause ?? 'unknown',
+    failureErrorCode:
+      findErrorCode(error, RECORDED_FAILURE_ERROR_CODES) ??
+      RECORDED_FAILURE_ERROR_CODES.find((code) => code === aws?.name) ??
+      'unknown',
+    failureOrigin: classifyLlmFailureOrigin(error, {
+      status,
+      networkCause,
+      detail,
+      isCustomModel,
+      upstreamErrorHeader,
+    }),
+    failureRoute: isCustomModel
+      ? LlmFailureRoute.Byok
+      : LlmFailureRoute.Managed,
+    failureDetail: detail,
+    ...(upstreamErrorHeader !== undefined ? { upstreamErrorHeader } : {}),
+  };
 }

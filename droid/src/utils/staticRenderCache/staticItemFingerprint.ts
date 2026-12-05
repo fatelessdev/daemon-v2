@@ -1,6 +1,7 @@
 import type {
   CollapsedToolGroup,
   GroupedItem,
+  ImageAttachment,
   ToolExecution,
 } from '@/types/types';
 import { createStaticRenderFingerprint } from '@/utils/staticRenderCache';
@@ -28,12 +29,14 @@ function createToolPayload(item: ToolExecution): unknown {
     id: item.id,
     toolName: item.toolName,
     status: item.status,
+    phase: item.executionPhase,
     isError: item.isError,
     input: getValueFingerprint(item.toolInput),
     result: getValueFingerprint(item.result),
     detailed: getValueFingerprint(item.detailedContent),
     progressCount: item.progressUpdates?.length ?? 0,
     endTime: item.endTime,
+    script: item.scriptExecution,
   };
 }
 
@@ -78,6 +81,14 @@ export function getStaticRenderItemsFingerprint(items: GroupedItem[]): string {
   return items.map(getStaticRenderItemFingerprint).join(',');
 }
 
+/** Encoded characters, not `size`: the cached elements hold the base64. */
+function getImagesSize(images: ImageAttachment[] | undefined): number {
+  return (
+    images?.reduce((sum, image) => sum + getStringSize(image.base64Data), 0) ??
+    0
+  );
+}
+
 export function estimateStaticRenderItemsSize(items: GroupedItem[]): number {
   return items.reduce((total, item) => {
     if (isCollapsedToolGroup(item)) {
@@ -89,13 +100,16 @@ export function estimateStaticRenderItemsSize(items: GroupedItem[]): number {
         total +
         getStringSize(item.toolInput) +
         getStringSize(item.result) +
-        getStringSize(item.detailedContent)
+        getStringSize(item.detailedContent) +
+        getStringSize(item.scriptExecution?.step?.text) +
+        getImagesSize(item.images)
       );
     }
     return (
       total +
       getStringSize(item.content) +
-      getStringSize(item.thinkingBlock?.thinking)
+      getStringSize(item.thinkingBlock?.thinking) +
+      getImagesSize(item.images)
     );
   }, 0);
 }

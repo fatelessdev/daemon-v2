@@ -3,8 +3,22 @@
  */
 
 import { EnvironmentVariable } from '@factory/environment/constants';
+import {
+  SETTINGS_FILE_NAME,
+  SETTINGS_LOCAL_FILE_NAME,
+} from '@factory/runtime/settings/constants';
 
 export const DROID_SANDBOXED_ENV = EnvironmentVariable.DROID_SANDBOXED;
+
+/** The mediated network scope for reading session history through Factory. */
+export const SESSION_HISTORY_NETWORK_SCOPE_URL =
+  'factory-mediated-search://session-search';
+
+/** The files in each settings folder the seal reads sandbox policy from. */
+export const SANDBOX_POLICY_FILE_NAMES = [
+  SETTINGS_FILE_NAME,
+  SETTINGS_LOCAL_FILE_NAME,
+] as const;
 
 export const DROID_WHOLE_PROCESS_SANDBOX_GUARD_PATH_ENV =
   'DROID_WHOLE_PROCESS_SANDBOX_GUARD_PATH';
@@ -20,6 +34,15 @@ export const DROID_WHOLE_PROCESS_SANDBOX_CONTROL_FD_ENV =
 // Factory-home directory holding materialized sandbox helpers (the seccomp
 // filter installer). On the trusted-config deny-write floor with `bin`/`tools`.
 export const SANDBOX_RUNTIME_FACTORY_DIR_NAME = 'sandbox-runtime';
+
+/**
+ * Windows sandbox requests, under {@link SANDBOX_RUNTIME_FACTORY_DIR_NAME}.
+ * Each holds a launch's environment.
+ */
+export const MXC_REQUESTS_DIR_NAME = 'mxc-requests';
+
+/** MXC's executor, which runs each Windows sandboxed command. */
+export const WXC_EXEC_FILE_NAME = 'wxc-exec.exe';
 
 // Set on a droid process that was spawned solely to prove a denied network
 // target is unreachable from a descendant of the whole-process sandbox child.

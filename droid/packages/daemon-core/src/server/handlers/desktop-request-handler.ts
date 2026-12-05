@@ -15,9 +15,9 @@ import { assertNever } from '@factory/utils/errors';
 
 import { BaseRequestHandler } from './base-request-handler';
 
-import type { BaseResponse } from './types';
 import type { RemoteDesktopController } from '../../desktop/remote-desktop';
 import type { IAuthedDaemonConnection } from '../types';
+import type { BaseResponse } from './types';
 
 const DesktopMethodSchema = z.nativeEnum(DaemonDesktopMethod);
 

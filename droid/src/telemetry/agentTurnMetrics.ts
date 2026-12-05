@@ -1,5 +1,6 @@
 /**
- * Per-turn product metrics emitted alongside every AgentTurnCompleted event.
+ * Per-turn product metrics emitted alongside every AgentTurnCompleted event
+ * for a turn that started.
  *
  * A session accumulates tool-call counts and user-elicitation pauses as they
  * happen; `emitAgentTurnCompletedMetrics` snapshots and resets the
@@ -13,9 +14,10 @@
  *
  * Label discipline: the aggregated OTel stream keeps only the allowlisted
  * dimensions (`outcome`, `modelId`, `reasoningEffort`,
- * `toolCallCountBucket`); the join keys and exact measurements
- * (`sessionId`, `turnId`, counts, durations) ride the per-event leg only.
- * See `PRODUCT_METRIC_ALLOWED_ATTRIBUTES` in `@factory/logging`.
+ * `toolCallCountBucket`); the join keys, exact measurements
+ * (`sessionId`, `turnId`, counts, durations) and `originalOutcome` ride
+ * the per-event leg only. See `PRODUCT_METRIC_ALLOWED_ATTRIBUTES` in
+ * `@factory/logging`.
  */
 
 import { DroidRuntime } from '@factory/droid-core/core/enums';
@@ -27,21 +29,24 @@ import { Metrics } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import { loggableModelRef } from '@factory/utils/llm';
 
-import type { PreTurnStep } from '@/telemetry/agent/enums';
+import type { MissingApproverSource } from '@/exec/enums';
+import type { ProcessStop } from '@/exec/types';
+import { AgentTurnEnding, StopHookDecision } from '@/telemetry/agent/enums';
 import {
   clearCompletedAgentTurnLatency,
   getAgentTurnLatencySnapshot,
   resetAgentTurnLatencyForTesting,
 } from '@/telemetry/agent/turnLatency';
-import type { PreTurnStepLabels } from '@/telemetry/agent/types';
+import type { AgentTurnExit } from '@/telemetry/agent/types';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { getCustomerTelemetrySessionId } from '@/telemetry/customer/CustomerTelemetryContext';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
 import type { ConnectorCatalogCacheStatus } from '@/tools/executors/client/connectors/enums';
-import type { ToolExecutionSurface } from '@/utils/toolAvailability/enums';
+import { ToolExecutionSurface } from '@/utils/toolAvailability/enums';
 import { getToolCategory } from '@/utils/toolCatalog';
 
 import type { DroidMode } from '@factory/common/shared';
+import type { LlmFailureFacts } from '@factory/droid-core/llms/errors';
 import type { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
 import type { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import type { AutonomyMode } from '@factory/droid-sdk-core/protocol/shared';
@@ -117,7 +122,7 @@ function resolveSessionId(sessionId: string | undefined): string | undefined {
 interface ToolCallRecordParams {
   sessionId: string | undefined;
   toolName: string;
-  surface: 'direct' | 'script';
+  surface: ToolExecutionSurface;
 }
 
 function resolveCountableState(
@@ -128,7 +133,7 @@ function resolveCountableState(
     return undefined;
   }
   if (
-    params.surface === 'direct' &&
+    params.surface === ToolExecutionSurface.Direct &&
     SCRIPT_ORCHESTRATION_TOOL_NAMES.has(params.toolName)
   ) {
     return undefined;
@@ -151,7 +156,7 @@ export function recordAgentTurnToolCall(params: ToolCallRecordParams): void {
   if (!state) {
     return;
   }
-  if (params.surface === 'direct') {
+  if (params.surface === ToolExecutionSurface.Direct) {
     state.directToolCallCount += 1;
   } else {
     state.scriptToolCallCount += 1;
@@ -215,12 +220,28 @@ export function emitAgentTurnCompletedMetrics(params: {
   turnId: string;
   reason: AgentTurnCompletionReason;
   turnStartedAtMs: number | undefined;
+  /** How the agent loop ended the turn; absent where no loop recorded it. */
+  turnExit?: AgentTurnExit;
+  /** Facts of the failure the turn's reason was classified from, when it carries them. */
+  failureFacts?: LlmFailureFacts;
+  noApproverSource?: MissingApproverSource;
+  processStop?: ProcessStop;
   modelId?: string;
   reasoningEffort?: ReasoningEffort;
+  /** Distinct earlier outcomes of the turn that differ from `reason`, comma-separated in first-observed order. */
+  originalOutcome?: string;
 }): void {
+  // Turn metrics measure from the turn's start. Completions emitted without
+  // one close messages that were accepted but never started (queued when the
+  // worker shut down, vetoed by a prompt hook, refused before the loop).
+  // Counting them added 0 ms turns under the session's model, and resetting
+  // the accumulator would drop tool calls owed to the next turn.
+  if (params.turnStartedAtMs === undefined) {
+    return;
+  }
   const state = stateBySession.get(params.sessionId);
   const now = Date.now();
-  const windowStartMs = Math.min(params.turnStartedAtMs ?? now, now);
+  const windowStartMs = Math.min(params.turnStartedAtMs, now);
   const totalDurationMs = now - windowStartMs;
 
   const latency = getAgentTurnLatencySnapshot(
@@ -259,7 +280,29 @@ export function emitAgentTurnCompletedMetrics(params: {
   Metrics.recordHistogram(
     Metric.AGENT_TURN_LATENCY_MS,
     Math.round(activeDurationMs),
-    labels
+    {
+      ...labels,
+      ...(params.originalOutcome !== undefined && {
+        originalOutcome: params.originalOutcome,
+      }),
+      turnEnding: params.turnExit?.ending ?? AgentTurnEnding.Unknown,
+      stopHookDecision:
+        params.turnExit?.stopHookDecision ?? StopHookDecision.Unknown,
+      ...(params.turnExit?.errorType !== undefined && {
+        errorType: params.turnExit.errorType,
+      }),
+      ...params.failureFacts,
+      ...(params.noApproverSource !== undefined && {
+        noApproverSource: params.noApproverSource,
+      }),
+      ...(params.processStop?.cause !== undefined && {
+        stopCause: params.processStop.cause,
+      }),
+      ...(params.processStop?.timedOut && { timedOut: 'true' }),
+      ...(params.processStop?.waitKind !== undefined && {
+        kind: params.processStop.waitKind,
+      }),
+    }
   );
   Metrics.recordHistogram(
     Metric.AGENT_TURN_TOOL_CALL_COUNT,
@@ -276,34 +319,6 @@ export function emitAgentTurnCompletedMetrics(params: {
       }
     );
   }
-}
-
-/**
- * Run one pre-turn step and record its duration as one histogram sample:
- * the bounded step on `phase`, the join keys and outcome from `labelsOf` on
- * the per-event leg (the per-event metric record already carries them, so
- * no separate log line is written). The sample is emitted, and `labelsOf`
- * runs, when the step ends: the record's timestamp is the step's end, which
- * is how the perf harness reconstructs the step's window from the record
- * alone, and its keys name the session current at that moment. A step that
- * throws records nothing: the turn never starts, and the caller's error path
- * owns that signal.
- */
-export async function recordPreTurnStep<T>(
-  step: PreTurnStep,
-  run: () => Promise<T>,
-  labelsOf: (result: T) => PreTurnStepLabels
-): Promise<T> {
-  // Monotonic, as the startup trace measures: a wall-clock correction during
-  // the step must not produce a negative sample.
-  const startedAt = performance.now();
-  const result = await run();
-  const durationMs = Math.round(performance.now() - startedAt);
-  Metrics.recordHistogram(Metric.PRE_TURN_STEP_DURATION_MS, durationMs, {
-    phase: step,
-    ...labelsOf(result),
-  });
-  return result;
 }
 
 /** Test-only: drop all per-session accumulators. */

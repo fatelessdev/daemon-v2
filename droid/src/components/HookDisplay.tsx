@@ -1,6 +1,11 @@
 import { Box, Text } from 'ink';
 import { useTranslation } from 'react-i18next';
 
+import {
+  isFailedHookResult,
+  type PersistedHookResult,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
+
 import { COLORS } from '@/components/chat/themedColors';
 import {
   getHookContextLabel,
@@ -11,35 +16,32 @@ import {
 import {
   countHookResults,
   formatCompactHookOutputLine,
+  getHookResultOutput,
 } from '@/components/hookDisplayUtils';
 import {
   HOOK_HEADER_NAME,
   HOOK_LEFT_MARGIN,
+  HOOK_LIST_MARGIN_LEFT,
 } from '@/components/hooks/constants';
 import { ToolHeader } from '@/components/tools/ToolHeader';
 import { HookEventName, HookExecutionStatus } from '@/hooks/enums';
+import { displayWidth } from '@/utils/displayWidth';
 
 interface HookDisplayProps {
   hookEventName: HookEventName;
   hookMatcher?: string;
   hookCommands: Array<{ command: string; timeout?: number }>;
   hookStatus?: HookExecutionStatus;
-  hookResults?: Array<{
-    exitCode: number;
-    stdout: string;
-    stderr: string;
-    suppressOutput?: boolean;
-  }>;
-  contentWidth?: number;
+  hookResults?: PersistedHookResult[];
+  contentWidth: number;
   compactOutputOnly?: boolean;
 }
 
 type HookCommand = HookDisplayProps['hookCommands'][number];
-type HookResult = NonNullable<HookDisplayProps['hookResults']>[number];
 
 interface HookDisplayItem {
   command: HookCommand;
-  result?: HookResult;
+  result?: PersistedHookResult;
 }
 
 function countHookCommands({
@@ -60,16 +62,9 @@ function countHookCommands({
     hookStatus,
     hookResults: hookItems
       .map((item) => item.result)
-      .filter((result): result is HookResult => result !== undefined),
+      .filter((result): result is PersistedHookResult => result !== undefined),
   });
   return { ...counts, total };
-}
-
-function getCompactOutput(result: HookResult): string | undefined {
-  const preferred = result.exitCode === 0 ? result.stdout : result.stderr;
-  const fallback = result.exitCode === 0 ? result.stderr : result.stdout;
-  const text = preferred.trim() || fallback.trim();
-  return text.length > 0 ? text : undefined;
 }
 
 function DetailedHookDisplay({
@@ -85,9 +80,10 @@ function DetailedHookDisplay({
   const { t } = useTranslation();
   const isPending = hookStatus === HookExecutionStatus.Executing;
   const headerWidth = getHookHeaderWidth(contentWidth);
+  const listWidth = Math.max(0, headerWidth - HOOK_LIST_MARGIN_LEFT);
   const hookResults = hookItems
     .map((item) => item.result)
-    .filter((result): result is HookResult => result !== undefined);
+    .filter((result): result is PersistedHookResult => result !== undefined);
 
   if (compactOutputOnly) {
     const counts = countHookCommands({ hookItems, hookStatus });
@@ -108,13 +104,9 @@ function DetailedHookDisplay({
       );
     }
 
-    const outputWidth = contentWidth
-      ? Math.max(20, contentWidth - HOOK_LEFT_MARGIN - 4)
-      : 80;
+    const failedResults = hookResults.filter(isFailedHookResult);
     const compactResults =
-      hookResults.some((result) => result.exitCode !== 0) === true
-        ? hookResults.filter((result) => result.exitCode !== 0)
-        : hookResults;
+      failedResults.length > 0 ? failedResults : hookResults;
 
     return (
       <Box flexDirection="row" marginLeft={HOOK_LEFT_MARGIN}>
@@ -140,21 +132,24 @@ function DetailedHookDisplay({
             pendingBaseColor={COLORS.hookBadgeBg}
           />
           {compactResults.length > 0 ? (
-            <Box flexDirection="column" marginLeft={1}>
+            <Box flexDirection="column" marginLeft={HOOK_LIST_MARGIN_LEFT}>
               {compactResults.map((result, index) => {
-                const text = getCompactOutput(result);
-                if (!text) {
+                const output = getHookResultOutput(result);
+                if (!output) {
                   return null;
                 }
                 const isLast = index === compactResults.length - 1;
+                const branchPrefix = isLast ? '└─ ' : '├─ ';
+                const outputWidth = Math.max(
+                  0,
+                  listWidth - displayWidth(branchPrefix)
+                );
                 return (
                   <Box key={index} flexDirection="row">
-                    <Text dimColor>{isLast ? '└─' : '├─'} </Text>
+                    <Text color={COLORS.text.muted}>{branchPrefix}</Text>
                     <Box flexShrink={1}>
-                      <Text
-                        color={result.exitCode === 0 ? undefined : COLORS.error}
-                      >
-                        {formatCompactHookOutputLine(text, outputWidth)}
+                      <Text color={output.isError ? COLORS.error : undefined}>
+                        {formatCompactHookOutputLine(output.text, outputWidth)}
                       </Text>
                     </Box>
                   </Box>
@@ -182,7 +177,11 @@ function DetailedHookDisplay({
         />
 
         {/* Commands + associated results */}
-        <Box flexDirection="column" marginLeft={1} marginTop={0}>
+        <Box
+          flexDirection="column"
+          marginLeft={HOOK_LIST_MARGIN_LEFT}
+          marginTop={0}
+        >
           {hookItems.map((item, index) => {
             const isLast = index === hookItems.length - 1;
             return (
@@ -191,8 +190,8 @@ function DetailedHookDisplay({
                   command={item.command.command}
                   timeout={item.command.timeout}
                   prefix={isLast ? '└─' : '├─'}
-                  contentWidth={contentWidth}
-                  exitCode={item.result?.exitCode}
+                  contentWidth={listWidth}
+                  result={item.result}
                 />
                 {item.result ? (
                   <HookResultBlock result={item.result} isParentLast={isLast} />

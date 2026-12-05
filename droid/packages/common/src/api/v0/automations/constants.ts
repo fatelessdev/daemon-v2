@@ -7,11 +7,19 @@ import {
   ReviewGuidelinesCadence,
 } from './enums';
 
-import type { CIWorkflowMode } from './types';
-import type { AutomationChainSkippedReason } from '../../../automations/types';
+import type { AutomationOwnerFacingSkippedReason } from '../../../automations/types';
+import type { CIWorkflowMode, CronFieldBounds, CronParts } from './types';
 
 export const AUTOMATION_NAME_MAX_LENGTH = 128;
 export const AUTOMATION_DESCRIPTION_MAX_LENGTH = 1024;
+
+/**
+ * The most repositories one GitHub automation may list. Each adds an entry to
+ * the automation document and to its lookup index, so the cap keeps a full
+ * list, beside a prompt at `AUTOMATION_PROMPT_MAX_BYTES`, inside Firestore's
+ * 1 MiB document limit.
+ */
+export const GITHUB_TRIGGER_MAX_REPOS = 1000;
 
 /** Cron (UTC) of the review guidelines refresh job for each cadence. */
 export const REVIEW_GUIDELINES_CADENCE_CRON: Record<
@@ -21,6 +29,14 @@ export const REVIEW_GUIDELINES_CADENCE_CRON: Record<
   [ReviewGuidelinesCadence.Weekly]: '0 9 * * 1',
   [ReviewGuidelinesCadence.Monthly]: '0 9 1 * *',
 };
+
+/**
+ * Cron (UTC) the Security Audit CI workflow runs on when it is created or
+ * edited without one: weekly on Monday 06:00, matching the security-review
+ * docs' "Periodic scan in CI" example. The create form's schedule chip opens
+ * on it.
+ */
+export const SECURITY_AUDIT_DEFAULT_CRON = '0 6 * * 1';
 
 /**
  * Upper bound on an automation prompt (the HEARTBEAT.md body), in UTF-8
@@ -33,6 +49,14 @@ export const REVIEW_GUIDELINES_CADENCE_CRON: Record<
  * rejecting it is what stops that loop from taking the whole sync down.
  */
 export const AUTOMATION_PROMPT_MAX_BYTES = 256 * 1024;
+
+export const AUTOMATION_RUN_STATS_DEFAULT_WINDOW_DAYS = 7;
+export const AUTOMATION_RUN_STATS_MAX_WINDOW_DAYS = 90;
+
+// Safety bound on the read so a caller cannot amplify record reads by
+// requesting a wide window against a high-volume org. Generous enough that
+// aggregate counts are effectively complete for normal usage.
+export const AUTOMATION_RUN_STATS_MAX_RUNS = 5000;
 
 /**
  * Every reason code an automation event (AUT-1537) may carry, across all
@@ -47,14 +71,16 @@ export const AUTOMATION_EVENT_REASONS: readonly string[] = [
 ];
 
 /**
- * The `skipped` reasons written by the chain dispatcher (`nextAutomationIds`),
- * as opposed to the daemon's per-poll `dispatch_skipped`. Each is emitted at
- * most once per (source run, target), so they are safe to surface in Run
- * Alerts; see {@link AUTOMATION_RUN_ALERT_EVENT_TYPES}.
+ * The `skipped` reasons the owner sees in Run Alerts: every skipped reason
+ * except the daemon's per-poll `dispatch_skipped`. Each records one decision
+ * not to start a run: a chained start the chain dispatcher declined, written
+ * at most once per (source run, target), or a run of any trigger skipped
+ * because its self-hosted computer was offline. See
+ * {@link AUTOMATION_RUN_ALERT_EVENT_TYPES}.
  */
-export const AUTOMATION_CHAIN_SKIPPED_REASONS: readonly AutomationChainSkippedReason[] =
+export const AUTOMATION_OWNER_FACING_SKIPPED_REASONS: readonly AutomationOwnerFacingSkippedReason[] =
   Object.values(AutomationSkippedReason).filter(
-    (reason): reason is AutomationChainSkippedReason =>
+    (reason): reason is AutomationOwnerFacingSkippedReason =>
       reason !== AutomationSkippedReason.DispatchSkipped
   );
 
@@ -63,14 +89,15 @@ export const AUTOMATION_CHAIN_SKIPPED_REASONS: readonly AutomationChainSkippedRe
  * transitions the platform made on their behalf that produce no run record
  * and would otherwise be invisible in-app.
  *
- * `skipped` is surfaced only for the chain reasons in
- * {@link AUTOMATION_CHAIN_SKIPPED_REASONS}; the reader filters on reason. The
- * daemon's `dispatch_skipped` re-fires on every poll for as long as the
- * daemon lacks a connection, and the resulting gap in scheduled runs is
- * already reported once, as a single `missed_runs` outage, so listing those
- * skips would restate one incident thousands of times. A chain skip, by
- * contrast, is one decision per source run and is the only record the owner
- * gets of why the target did not start.
+ * `skipped` is surfaced only for the reasons in
+ * {@link AUTOMATION_OWNER_FACING_SKIPPED_REASONS}; the reader filters on
+ * reason. The daemon's `dispatch_skipped` re-fires on every poll for as long
+ * as the daemon lacks a connection, and the resulting gap in scheduled runs
+ * is already reported once, as a single `missed_runs` outage, so listing
+ * those skips would restate one incident thousands of times. An owner-facing
+ * skip, by contrast, is one decision about one run (a chained start, a
+ * webhook or Slack event, a manual run) and is the only record the owner gets
+ * of why that run did not start.
  */
 export const AUTOMATION_RUN_ALERT_EVENT_TYPES = [
   AutomationEventType.AutoPaused,
@@ -131,30 +158,38 @@ export const AUTOMATION_HEALTH_MAX_BATCH = 50;
  */
 export const AUTOMATION_HEALTH_WINDOWS = ['day', 'week', 'last10'] as const;
 
-export const CRON_DAY_OF_WEEK_ALIASES: Record<string, number> = {
-  SUN: 0,
-  MON: 1,
-  TUE: 2,
-  WED: 3,
-  THU: 4,
-  FRI: 5,
-  SAT: 6,
-};
-
-export const CRON_MONTH_ALIASES: Record<string, number> = {
-  JAN: 1,
-  FEB: 2,
-  MAR: 3,
-  APR: 4,
-  MAY: 5,
-  JUN: 6,
-  JUL: 7,
-  AUG: 8,
-  SEP: 9,
-  OCT: 10,
-  NOV: 11,
-  DEC: 12,
-};
+/**
+ * The five cron fields. Every reader of a cron expression (admission, both
+ * schedulers, the humanizer) expands its fields against these.
+ */
+export const CRON_FIELD_BOUNDS = {
+  minute: { min: 0, max: 59 },
+  hour: { min: 0, max: 23 },
+  dayOfMonth: { min: 1, max: 31 },
+  month: {
+    min: 1,
+    max: 12,
+    aliases: {
+      JAN: 1,
+      FEB: 2,
+      MAR: 3,
+      APR: 4,
+      MAY: 5,
+      JUN: 6,
+      JUL: 7,
+      AUG: 8,
+      SEP: 9,
+      OCT: 10,
+      NOV: 11,
+      DEC: 12,
+    },
+  },
+  dayOfWeek: {
+    min: 0,
+    max: 7,
+    aliases: { SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6 },
+  },
+} satisfies Record<keyof CronParts, CronFieldBounds>;
 
 /**
  * Lifecycle states of one persisted automation run record. Distinct from the
@@ -265,3 +300,40 @@ export const CI_WORKFLOW_MODES: ReadonlyArray<CIWorkflowMode> = [
 export const INCLUDE_WEBHOOK_TRIGGERS_QUERY = 'includeWebhookTriggers=true';
 const INCLUDE_AUTOMATION_TRIGGERS_QUERY = 'includeAutomationTriggers=true';
 export const INCLUDE_ALL_TRIGGER_TYPES_QUERY = `${INCLUDE_WEBHOOK_TRIGGERS_QUERY}&${INCLUDE_AUTOMATION_TRIGGERS_QUERY}`;
+
+/**
+ * `metadata.errorType` of the 404 the memory file route answers when the
+ * cloud copy has no file at the path. A client treats only this 404 as a
+ * missing file; a 404 without it (the memory routes are off for the
+ * organization, or the automation is not visible) is a refusal.
+ */
+export const AUTOMATION_MEMORY_FILE_NOT_FOUND_ERROR_TYPE =
+  'AUTOMATION_MEMORY_FILE_NOT_FOUND';
+
+/**
+ * `metadata.errorType` of the 404 the skill file route answers when the
+ * cloud copy has no such skill or file. As for memory, a client treats only
+ * this 404 as a missing file: an older backend without the route answers
+ * 404 too, and that must not read as a file to remove from a local copy.
+ */
+export const AUTOMATION_SKILL_FILE_NOT_FOUND_ERROR_TYPE =
+  'AUTOMATION_SKILL_FILE_NOT_FOUND';
+
+/**
+ * `metadata.errorType` of the 424 the memory edit and run outcome routes
+ * answer when a change landed in part: the hosting computer may have
+ * applied an edit, or changed its `runs.json`, before the connection to it
+ * dropped; its `runs.json` carries an outcome change the backend's record
+ * could not take; or the record took it and the mirrored copy an execution
+ * template's next run reads did not. Every other refusal of these routes is
+ * decided before anything is written, so a client reads this one as "check
+ * before retrying" rather than as nothing changed.
+ */
+export const AUTOMATION_PARTIAL_CHANGE_ERROR_TYPE = 'AUTOMATION_PARTIAL_CHANGE';
+
+/**
+ * Longest memory file path the memory routes take, in UTF-16 code units: a
+ * bound on the request before the path is classified, well over any path
+ * the per-segment byte limit admits.
+ */
+export const AUTOMATION_MEMORY_PATH_MAX_LENGTH = 1024;

@@ -3,12 +3,12 @@ import {
   TOOL_LLM_ID_DISMISS_HANDOFF_ITEMS,
 } from '@factory/droid-sdk-core/protocol/tools';
 
+import { createTool } from '../../create-tool';
+import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 import {
   dismissHandoffItemsSchema,
   dismissHandoffItemsResultSchema,
 } from './schema';
-import { createTool } from '../../create-tool';
-import { SandboxSideEffect, Toolkit, ToolUIGroupId } from '../../enums';
 
 export const dismissHandoffItemsTool = createTool({
   id: 'dismiss-handoff-items',

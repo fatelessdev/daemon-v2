@@ -1,6 +1,9 @@
-import { TOOL_RESULT_CANCELLED_PREFIX } from '@factory/common/sessionV2';
+import { HOOK_DEFAULT_TIMEOUT_SECONDS } from '@factory/common/settings';
+import { settleToolExecutionLifecyclePhase } from '@factory/droid-sdk-core/protocol/droid';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { TOOL_LLM_ID_TASK } from '@factory/droid-sdk-core/protocol/tools';
 
+import { UNANSWERED_TOOL_RESULT } from '@/constants/constants';
 import {
   AgentStatusState,
   HookExecutionStatus,
@@ -14,6 +17,7 @@ import {
   isHiddenScriptLifecycleWrapperItem,
   isLiveHistoryMessageForTranscript,
   isLiveToolExecutionForTranscript,
+  isToolExecution,
 } from '@/utils/transcriptLiveness';
 import type {
   HealedLiveItem,
@@ -23,21 +27,24 @@ import type {
 
 type ConversationUiItem = HistoryMessage | ToolExecution;
 
-const DEFAULT_HOOK_TIMEOUT_SECONDS = 60;
 const HOOK_LEASE_GRACE_MS = 30_000;
 
 interface LogicalBoundaryOptions {
   staticToolIds?: ReadonlySet<string>;
+  /**
+   * Script Tasks sealed at their calls: those the conversation has passed
+   * (see {@link findPassedScriptTaskIds}) and those whose launch row has
+   * printed. The boundary never opens at one; a running one still marks
+   * where the scan starts, so a hook executing behind the newest prompt is
+   * held.
+   */
+  sealedToolIds?: ReadonlySet<string>;
 }
 
 interface BoundaryEntry {
   turnId: string;
   anchorId: string;
   isLive: boolean;
-}
-
-function isToolExecution(item: ConversationUiItem): item is ToolExecution {
-  return 'toolName' in item && 'status' in item;
 }
 
 function itemHasLiveState(
@@ -153,6 +160,19 @@ function expandBoundaryToAnchorStart(
 }
 
 /**
+ * A message the user sent, which opens a turn: not a tool, an LLM-only notice
+ * or a hook row.
+ */
+export function isUserTurnStart(item: ConversationUiItem): boolean {
+  return (
+    !isToolExecution(item) &&
+    item.role === MessageRole.User &&
+    item.visibility !== MessageVisibility.LLMOnly &&
+    item.messageType !== MessageType.HookExecution
+  );
+}
+
+/**
  * Returns the index of the last committed real user message, or -1 if none.
  * Excludes tool executions, non-user roles, LLM-only notices, hook rows, and
  * user rows still linked to a live tool or executing hook. Anything at or
@@ -163,16 +183,7 @@ export function findLastUserMessageWatermark(
 ): number {
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index]!;
-    if (isToolExecution(item)) {
-      continue;
-    }
-    if (item.role !== MessageRole.User) {
-      continue;
-    }
-    if (item.visibility === MessageVisibility.LLMOnly) {
-      continue;
-    }
-    if (item.messageType === MessageType.HookExecution) {
+    if (isToolExecution(item) || !isUserTurnStart(item)) {
       continue;
     }
     if (
@@ -200,7 +211,11 @@ function findEarliestLiveScriptOwnedIndex(
 ): number {
   for (let index = 0; index < end; index++) {
     const item = items[index]!;
-    if (isToolExecution(item) && item.isScriptOwned && entries[index]!.isLive) {
+    if (
+      isToolExecution(item) &&
+      item.scriptExecution !== undefined &&
+      entries[index]!.isLive
+    ) {
       return index;
     }
   }
@@ -231,7 +246,10 @@ export function findLogicalBoundaryIndex(
 
   let boundaryIndex = -1;
   for (let index = searchStart; index < entries.length; index++) {
-    if (entries[index]!.isLive) {
+    if (
+      entries[index]!.isLive &&
+      !options?.sealedToolIds?.has(items[index]!.id)
+    ) {
       boundaryIndex = index;
       break;
     }
@@ -245,11 +263,48 @@ export function findLogicalBoundaryIndex(
   return Math.max(expanded, searchStart);
 }
 
+/**
+ * The Script-owned Tasks the conversation has passed: a row of the user's
+ * or of the model's own follows the Task. That row is a prompt or a Bash
+ * command, once the daemon echoes it, a reply, thinking, or a call that no
+ * Script owns. The model gets the turn back only when every call of its
+ * message has returned, so a row of its own after a Task means the Task's
+ * Script has returned. A Task that still runs then runs in the background:
+ * held live at its call, it would hold every row after it. Hook rows,
+ * notices and the calls a Script owns pass nothing, and neither does a
+ * prompt the daemon has not echoed. The list can drop the row that passed
+ * a Task, as it drops a withdrawn reply or an unfinished call, so this
+ * says which Tasks may be sealed: the launch row scrollback holds keeps
+ * the seal (see `findSealedScriptTaskIds`).
+ */
+export function findPassedScriptTaskIds(
+  items: readonly ConversationUiItem[]
+): ReadonlySet<string> {
+  const passed = new Set<string>();
+  let launched: string[] = [];
+  for (const item of items) {
+    if (isToolExecution(item) && item.scriptExecution !== undefined) {
+      if (item.toolName === TOOL_LLM_ID_TASK) {
+        launched.push(item.id);
+      }
+    } else if (
+      isToolExecution(item) ||
+      (isUserTurnStart(item)
+        ? !item.awaitsEarlierRows
+        : item.role === MessageRole.Assistant)
+    ) {
+      for (const id of launched) passed.add(id);
+      launched = [];
+    }
+  }
+  return passed;
+}
+
 function getHookLeaseMs(item: HistoryMessage): number {
   const timeoutSeconds = Math.max(
-    DEFAULT_HOOK_TIMEOUT_SECONDS,
+    HOOK_DEFAULT_TIMEOUT_SECONDS,
     ...(item.hookCommands ?? []).map(
-      (command) => command.timeout ?? DEFAULT_HOOK_TIMEOUT_SECONDS
+      (command) => command.timeout ?? HOOK_DEFAULT_TIMEOUT_SECONDS
     )
   );
   return timeoutSeconds * 1000 + HOOK_LEASE_GRACE_MS;
@@ -275,7 +330,8 @@ function healToolExecution(tool: ToolExecution): ToolExecution {
     ...tool,
     status: ToolCallStatus.Error,
     isError: true,
-    result: `${TOOL_RESULT_CANCELLED_PREFIX} no result was received for this tool call`,
+    executionPhase: settleToolExecutionLifecyclePhase(tool.executionPhase),
+    result: UNANSWERED_TOOL_RESULT,
   };
 }
 
@@ -311,7 +367,7 @@ export function reconcileTranscriptLiveness(
     const turnCorroborated = turnActive && index > settledBoundary;
     if (isToolExecution(item)) {
       if (
-        item.isScriptOwned ||
+        item.scriptExecution !== undefined ||
         turnCorroborated ||
         !isLiveToolExecutionForTranscript(item)
       ) {

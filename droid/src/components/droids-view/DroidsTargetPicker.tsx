@@ -15,6 +15,7 @@ import { TextInput } from '@/components/common/TextInput';
 import {
   DROIDS_LIST_POINTER,
   DROIDS_MACHINE_GLYPH_SLOT,
+  DROIDS_VIEW_CREATE_ROWS,
   DROIDS_VIEW_PICKER_COLUMN_MAX_WIDTH,
   DROIDS_VIEW_WORKTREE_OPTIONS,
 } from '@/components/droids-view/constants';
@@ -25,10 +26,10 @@ import {
   MachinePickerRowKind,
 } from '@/components/droids-view/enums';
 import type {
-  DroidTarget,
   DroidTemplateCatalog,
   FolderPickerDialog,
   FolderPickerItem,
+  MachinePickerEntry,
   MachinePickerRow,
   MachinePickerSection,
   PickerWindow,
@@ -39,8 +40,13 @@ import {
   getDroidMachineName,
   getDroidTargetKey,
   getFolderPickerItems,
+  getMachineDaemonVersionLabel,
+  getPickerVersionColumnWidth,
   getMachineFolderKindLabel,
   getMachineKindLabel,
+  getMachinePickerCreateHost,
+  getMachinePickerCreateLabel,
+  getMachinePickerEntryKey,
   getMachineStateLabel,
   getPickerVisibleRows,
   isMachineLive,
@@ -172,10 +178,13 @@ function PickerHiddenRows({
   );
 }
 
-/** The machine step: every machine with its state; some can't start droids. */
+/**
+ * The machine step: every machine with its state, some unable to start
+ * droids, and rows that open the web app to create more.
+ */
 export function MachinePicker({
   machines,
-  targets,
+  entries,
   favoriteKeys,
   templateCatalog,
   templatesEnabled,
@@ -184,8 +193,8 @@ export function MachinePicker({
   maxHeight,
 }: {
   machines: ReadonlyMap<string, MachineEntry>;
-  /** Favorites come first in `targets`. */
-  targets: readonly DroidTarget[];
+  /** From `getMachinePickerEntries`, favorites first. */
+  entries: readonly MachinePickerEntry[];
   favoriteKeys: ReadonlySet<string>;
   templateCatalog: DroidTemplateCatalog;
   templatesEnabled: boolean;
@@ -195,8 +204,14 @@ export function MachinePicker({
   maxHeight: number;
 }) {
   const t = getI18n().t;
-  const sectionOf = (target: DroidTarget): MachinePickerSection =>
-    favoriteKeys.has(getDroidTargetKey(target)) ? 'favorite' : target.kind;
+  const sectionOf = (entry: MachinePickerEntry): MachinePickerSection => {
+    if (entry.kind === MachinePickerRowKind.Create) {
+      return DROIDS_VIEW_CREATE_ROWS[entry.create].section;
+    }
+    return favoriteKeys.has(getDroidTargetKey(entry.target))
+      ? 'favorite'
+      : entry.target.kind;
+  };
   const sectionHeadings = {
     favorite: t('common:droidsView.favoritesHeading'),
     machine: t('common:droidsView.machinesHeading'),
@@ -204,8 +219,13 @@ export function MachinePicker({
   };
   const showHeadings =
     templatesEnabled ||
-    targets.some((target) => sectionOf(target) === 'favorite');
+    entries.some((entry) => sectionOf(entry) === 'favorite');
   const templates = templatesEnabled ? templateCatalog.templates : [];
+  const createLabels = entries.flatMap((entry) =>
+    entry.kind === MachinePickerRowKind.Create
+      ? [getMachinePickerCreateLabel(entry.create)]
+      : []
+  );
   const providerNames = new Set(templates.map(getTemplateProviderName));
   // Most organizations have one provider, so its name would repeat on every row.
   const showProviders = providerNames.size > 1;
@@ -216,7 +236,30 @@ export function MachinePicker({
       ...[...machines.values()].map((machine) =>
         displayWidth(safeDroidText(machine.name))
       ),
-      ...templates.map((template) => displayWidth(safeDroidText(template.name)))
+      ...templates.map((template) =>
+        displayWidth(safeDroidText(template.name))
+      ),
+      ...createLabels.map(displayWidth)
+    )
+  );
+  const versionLabels = new Map(
+    [...machines.values()].flatMap((machine) => {
+      const label = getMachineDaemonVersionLabel(machine.daemonVersion);
+      return label ? [[machine.id, label] as const] : [];
+    })
+  );
+  // "This machine" already says it runs this TUI, so it needs no state.
+  // Picking a paused machine wakes it to list its skills and commands.
+  const machineState = (machine: MachineEntry) =>
+    machine.kind === MachineKind.ThisMachine
+      ? undefined
+      : machine.state === MachineState.Paused
+        ? t('common:droidsView.machineStatePausedWakesOnPick')
+        : getMachineStateLabel(machine);
+  const stateWidth = Math.max(
+    0,
+    ...[...machines.values()].map((machine) =>
+      displayWidth(machineState(machine) ?? '')
     )
   );
   const kindWidth = Math.max(
@@ -230,34 +273,40 @@ export function MachinePicker({
         )
       : [])
   );
+  // A column of its own, so the kinds and providers still line up under
+  // each other. It gives way before any state would be cut.
+  const versionColumnWidth = getPickerVersionColumnWidth({
+    versionLabels: [...versionLabels.values()],
+    room: width - nameWidth - kindWidth - 12,
+    trailingWidth: stateWidth,
+  });
   const rows: MachinePickerRow[] = [];
-  targets.forEach((target, index) => {
-    const previous = targets[index - 1];
+  entries.forEach((entry, index) => {
+    const previous = entries[index - 1];
     if (
       showHeadings &&
-      (!previous || sectionOf(previous) !== sectionOf(target))
+      (!previous || sectionOf(previous) !== sectionOf(entry))
     ) {
       rows.push({
         kind: MachinePickerRowKind.Heading,
-        section: sectionOf(target),
+        section: sectionOf(entry),
       });
     }
-    rows.push({ kind: MachinePickerRowKind.Target, target, index });
+    rows.push({ ...entry, index });
   });
-  const catalogNote =
-    templatesEnabled &&
-    (templateCatalog.loading ||
-      templateCatalog.error ||
-      templateCatalog.templates.length === 0);
+  const catalogLoading = templatesEnabled && templateCatalog.loading;
+  const catalogError =
+    templatesEnabled && !catalogLoading ? templateCatalog.error : undefined;
+  const createHost = getMachinePickerCreateHost();
   const pickerWindow = usePickerWindow(rows, {
     selectedRow: rows.findIndex(
       (row) =>
-        row.kind === MachinePickerRowKind.Target && row.index === selectedIndex
+        row.kind !== MachinePickerRowKind.Heading && row.index === selectedIndex
     ),
     visibleCount: getPickerVisibleRows(
       rows.length,
       maxHeight,
-      PICKER_FRAME_ROWS + (catalogNote ? 1 : 0)
+      PICKER_FRAME_ROWS + (catalogLoading || catalogError ? 1 : 0)
     ),
     isHeading: (row) => row.kind === MachinePickerRowKind.Heading,
   });
@@ -269,6 +318,27 @@ export function MachinePicker({
             <Text key={`heading:${row.section}`} bold color={COLORS.text.muted}>
               {sectionHeadings[row.section]}
             </Text>
+          );
+        }
+        if (row.kind === MachinePickerRowKind.Create) {
+          return (
+            <PickerRow
+              key={getMachinePickerEntryKey(row)}
+              selected={row.index === selectedIndex}
+            >
+              {'+ '}
+              {padEndByDisplayWidth(
+                truncateEndByDisplayWidth(
+                  getMachinePickerCreateLabel(row.create),
+                  nameWidth
+                ),
+                nameWidth
+              )}
+              {'  '}
+              <Text color={COLORS.text.muted}>
+                {t('common:droidsView.createOpensHost', { host: createHost })}
+              </Text>
+            </PickerRow>
           );
         }
         const { target, index } = row;
@@ -300,6 +370,7 @@ export function MachinePicker({
                 : name}
               {showProviders ? (
                 <Text color={COLORS.text.muted}>
+                  {' '.repeat(versionColumnWidth)}
                   {'  '}
                   {padEndByDisplayWidth(
                     truncateEndByDisplayWidth(
@@ -322,14 +393,7 @@ export function MachinePicker({
         const machine = machines.get(target.machineId);
         if (!machine) return null;
         const { glyph, color } = machineGlyph(machine);
-        // "This machine" already says it runs this TUI, so it needs no state.
-        // Picking a paused machine wakes it to list its skills and commands.
-        const state =
-          machine.kind === MachineKind.ThisMachine
-            ? undefined
-            : machine.state === MachineState.Paused
-              ? t('common:droidsView.machineStatePausedWakesOnPick')
-              : getMachineStateLabel(machine);
+        const state = machineState(machine);
         return (
           <PickerRow
             key={machine.id}
@@ -341,12 +405,24 @@ export function MachinePicker({
               truncateEndByDisplayWidth(safeDroidText(machine.name), nameWidth),
               nameWidth
             )}
+            {versionColumnWidth > 0 ? (
+              <Text color={COLORS.text.muted}>
+                {' '}
+                {padEndByDisplayWidth(
+                  versionLabels.get(machine.id) ?? '',
+                  versionColumnWidth - 1
+                )}
+              </Text>
+            ) : null}
             {'  '}
             <Text color={COLORS.text.muted}>
               {state
                 ? `${padEndByDisplayWidth(getMachineKindLabel(machine), kindWidth)}  ${truncateEndByDisplayWidth(
                     state,
-                    Math.max(1, width - nameWidth - kindWidth - 12)
+                    Math.max(
+                      1,
+                      width - nameWidth - versionColumnWidth - kindWidth - 12
+                    )
                   )}`
                 : getMachineKindLabel(machine)}
             </Text>
@@ -354,18 +430,15 @@ export function MachinePicker({
         );
       })}
       <PickerHiddenRows pickerWindow={pickerWindow} />
-      {catalogNote ? (
-        <Text
-          color={templateCatalog.error ? COLORS.error : COLORS.text.muted}
-          wrap="truncate-end"
-        >
-          {templateCatalog.loading
-            ? t('common:droidsView.templatesLoading')
-            : templateCatalog.error
-              ? t('common:droidsView.templatesLoadFailed', {
-                  error: safeDroidText(templateCatalog.error),
-                })
-              : t('common:droidsView.templatesEmpty')}
+      {catalogLoading ? (
+        <Text color={COLORS.text.muted} wrap="truncate-end">
+          {t('common:droidsView.templatesLoading')}
+        </Text>
+      ) : catalogError ? (
+        <Text color={COLORS.error} wrap="truncate-end">
+          {t('common:droidsView.templatesLoadFailed', {
+            error: safeDroidText(catalogError),
+          })}
         </Text>
       ) : null}
     </PickerFrame>

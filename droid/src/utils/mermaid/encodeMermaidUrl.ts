@@ -14,6 +14,8 @@ import {
 import { getFactoryDirName } from '@factory/utils/environment';
 
 import { getThemedColors } from '@/components/chat/themedColors';
+import { getOrComputeStaticRenderCache } from '@/utils/staticRenderCache';
+import { MAX_STATIC_RENDER_ENTRY_CHARACTERS } from '@/utils/staticRenderCache/constants';
 
 const SVG_FONT_FAMILY =
   '-apple-system, BlinkMacSystemFont, Segoe UI, Roboto, sans-serif';
@@ -133,13 +135,60 @@ export function sanitizeMermaidSource(source: string): string {
   return lines.join('\n');
 }
 
-// Layout measures every frame, so invalid sources must not re-render each time.
-const failedRenders = new Set<string>();
+/** A diagram that draws, but too large for the cache to remember. */
+const OVERSIZED_SVG = Symbol('oversized SVG');
+
+/** The diagram in `palette`; `undefined` when Pele or the theme cannot draw it. */
+function renderThemedSvg(
+  source: string,
+  palette: DiagramPalette
+): string | undefined {
+  try {
+    const { render }: typeof import('pele') = require('pele');
+    const { svg } = render(sanitizeMermaidSource(source), {
+      ...DIAGRAM_RENDER_OPTIONS,
+      fontFamily: SVG_FONT_FAMILY,
+    });
+    return themeDiagramSvg(svg, palette);
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * {@link renderThemedSvg}, once per `hash` because layout measures every
+ * frame. A diagram too large to remember is remembered as
+ * {@link OVERSIZED_SVG}, so it is neither drawn inline nor rendered again.
+ */
+function themedSvg(
+  source: string,
+  palette: DiagramPalette,
+  hash: string
+): string | typeof OVERSIZED_SVG | undefined {
+  return getOrComputeStaticRenderCache(
+    `mermaid-svg|${hash}`,
+    (svg: string | typeof OVERSIZED_SVG | undefined) =>
+      typeof svg === 'string' ? svg.length : 0,
+    () => {
+      const svg = renderThemedSvg(source, palette);
+      return svg !== undefined &&
+        svg.length > MAX_STATIC_RENDER_ENTRY_CHARACTERS
+        ? OVERSIZED_SVG
+        : svg;
+    }
+  );
+}
+
+/** The diagram as literal SVG in the terminal theme, if it draws inline. */
+export function renderMermaidSvg(source: string): string | undefined {
+  const palette = getDiagramPalette();
+  const svg = themedSvg(source, palette, getHashPrefix(source, palette));
+  return typeof svg === 'string' ? svg : undefined;
+}
 
 export function writeMermaidImage(source: string): string | null {
   const palette = getDiagramPalette();
   const hash = getHashPrefix(source, palette);
-  if (failedRenders.has(hash)) return null;
   const mermaidDir = getMermaidDir();
   const svgPath = join(mermaidDir, `${hash}.svg`);
 
@@ -147,18 +196,11 @@ export function writeMermaidImage(source: string): string | null {
     return svgPath;
   }
 
-  let themedSvg: string;
-  try {
-    const { render }: typeof import('pele') = require('pele');
-    const { svg } = render(sanitizeMermaidSource(source), {
-      ...DIAGRAM_RENDER_OPTIONS,
-      fontFamily: SVG_FONT_FAMILY,
-    });
-    themedSvg = themeDiagramSvg(svg, palette);
-  } catch {
-    failedRenders.add(hash);
-    return null;
-  }
+  const cached = themedSvg(source, palette, hash);
+  // Rendered again only on a disk miss: the file then serves every later call.
+  const svg =
+    cached === OVERSIZED_SVG ? renderThemedSvg(source, palette) : cached;
+  if (svg === undefined) return null;
 
   // A full disk or a missing directory is transient, so the next call retries
   // instead of remembering the failure. The atomic write stages the image
@@ -169,7 +211,7 @@ export function writeMermaidImage(source: string): string | null {
     // One attempt, no fsync: this runs on the render path, and the writer's
     // default retries busy-wait up to a second on a cache dir that stays
     // unwritable, which would stall every frame instead of the next call.
-    writeFileAtomicSync(svgPath, themedSvg, { fsync: false, timeout: 0 });
+    writeFileAtomicSync(svgPath, svg, { fsync: false, timeout: 0 });
     return svgPath;
   } catch {
     return null;

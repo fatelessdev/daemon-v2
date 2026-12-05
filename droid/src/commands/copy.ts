@@ -1,14 +1,11 @@
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
 import { MessageRole, MessageType } from '@/hooks/enums';
 import { getI18n } from '@/i18n';
 import { copyToClipboard } from '@/utils/clipboard';
-import {
-  countLines,
-  findLastTextByRole,
-  getConversationHistoryForCopy,
-} from '@/utils/conversationCopy';
+import { countLines, findLastTextByRole } from '@/utils/conversationCopy';
 
 // eslint-disable-next-line factory/constants-file-organization
 export const copyCommand: SlashCommand = {
@@ -22,13 +19,13 @@ export const copyCommand: SlashCommand = {
     const { addEphemeralSystemMessage: addMessage, showCopySelector } = context;
 
     // Interactive TUI path: open the selector overlay.
-    if (showCopySelector && showCopySelector()) {
+    if (showCopySelector && (await showCopySelector())) {
       return { handled: true };
     }
 
     // Fallback: non-interactive path (no selector available). Copy the last
     // assistant response, preserving prior /copy behavior for exec/non-TUI.
-    const history = getConversationHistoryForCopy();
+    const history = await getCommandSession(context).loadHistoryForCopy();
     const textToCopy = findLastTextByRole(history, MessageRole.Assistant);
 
     if (!textToCopy) {

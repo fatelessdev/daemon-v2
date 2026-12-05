@@ -39,6 +39,15 @@ export function getAgentSettingsManager(): SettingsManager {
   );
 }
 
+/** The agent's settings manager if one exists; creating one would start
+ * settings I/O and logging, so logging paths use this, not the getter. */
+export function peekAgentSettingsManager(): SettingsManager | undefined {
+  const scope = getAgentRuntimeScope();
+  return scope
+    ? scope.findService(settingsManagerDescriptor)
+    : SettingsManager.peekInstance();
+}
+
 const mcpSettingsManagerDescriptor = createAgentServiceDescriptor({
   name: 'AgentMcpSettingsManager',
   lifecycle: 'cwd',

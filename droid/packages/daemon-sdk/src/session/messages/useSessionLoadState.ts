@@ -2,8 +2,8 @@ import { useMemo, useSyncExternalStore } from 'react';
 
 import { SessionLoadState } from '@factory/droid-sdk-core/protocol/daemon';
 
-import { createSessionStoreSubscribe } from './createSessionStoreSubscribe';
 import { SessionStateEvent } from '../state/enums';
+import { createSessionStoreSubscribe } from './createSessionStoreSubscribe';
 
 import type { MultiSessionStateManager } from '../state/MultiSessionStateManager';
 

@@ -1,6 +1,5 @@
 import { z } from 'zod';
 
-import { DaemonDroidMethod } from './enums';
 import { WorktreeLifecycle } from '../../droid';
 import {
   JsonRpcBaseRequestSchema,
@@ -8,6 +7,7 @@ import {
   JsonRpcBaseResponseFailureSchema,
 } from '../../shared';
 import { filterInvalidArrayEntries } from '../../shared/schemas';
+import { DaemonDroidMethod } from './enums';
 
 // ============================================================
 // List Managed Worktrees
@@ -26,6 +26,14 @@ export const DaemonManagedWorktreeSchema = z.object({
   branch: z.string().optional(),
   lifecycle: z.nativeEnum(WorktreeLifecycle),
   sessions: z.array(DaemonManagedWorktreeSessionSchema),
+  /**
+   * Whether the daemon's removal would accept the checkout now: Factory
+   * created it, and no Droid process holds it but the ones this daemon
+   * hosts the checkout's sessions in, which a removal closes. The only
+   * answer a client offers deletion on; one an older daemon omits counts as
+   * false. Opening the checkout does not depend on it.
+   */
+  removable: z.boolean().optional(),
   /**
    * Whether the checkout has no uncommitted user work. Setup-profile output
    * covered by the setup snapshot does not make the checkout dirty.
@@ -84,8 +92,10 @@ export const DaemonListManagedWorktreesResponseSchema = z.union([
 
 /**
  * Why a worktree directory survived a cleanup request. A cleanup request is
- * the user asking for the checkout to go, so the daemon always forces it and
- * only ever reports `removal_failed` — an outcome it could not help. The
+ * the user asking for the checkout to go, so the daemon forces it and reports
+ * `removal_failed` for an outcome it could not help, or `in_use` when a
+ * Droid process holds the checkout that the removal does not close: force
+ * overrides a dirty tree, never an occupant. The
  * `uncommitted_changes` member mirrors the internal cleanup union, where the
  * unforced auto-delete and orphan sweeps do preserve a dirty checkout; a
  * cleanup response never carries it.
@@ -93,6 +103,7 @@ export const DaemonListManagedWorktreesResponseSchema = z.union([
 export const DaemonWorktreePreservedReasonSchema = z.enum([
   'uncommitted_changes',
   'removal_failed',
+  'in_use',
 ]);
 
 export const DaemonCleanupWorktreeRequestParamsSchema = z

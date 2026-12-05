@@ -1,12 +1,32 @@
 import { MissionV2SessionKind } from '../session/tags/enums';
+import {
+  STORED_TOP_LEVEL_SENDER_HEADER,
+  WORK_UPDATE_SENDER_KIND,
+} from './constants';
+import {
+  buildAgentMentionRoster,
+  formatMessageAuthorName,
+  formatMention,
+} from './mentions';
+import { MessageContentBlockType } from './messages/enums';
+import { isVisibleProgressUpdate } from './messages/schemas';
 
 import type {
   FactoryDroidMessage,
   MessageAuthor,
   MessageSender,
 } from './messages/types';
+import type { SerializeOptions } from './types';
 
 const MAX_THINKING_CHARS = 500;
+
+const TOP_LEVEL_SENDER_NAME = 'Personal Partner';
+
+/**
+ * For a sender kind this build doesn't know, which a reader that skips the
+ * message schema (such as a local transcript read) can still pass in.
+ */
+const UNKNOWN_SENDER_NAME = 'another session';
 
 /** How clients name the mission session that sent a message. */
 export function formatMessageSenderName(sender: MessageSender): string {
@@ -15,9 +35,13 @@ export function formatMessageSenderName(sender: MessageSender): string {
       return 'orchestrator';
     case MissionV2SessionKind.Agent:
       return sender.title;
+    case MissionV2SessionKind.TopLevel:
+      return TOP_LEVEL_SENDER_NAME;
+    case WORK_UPDATE_SENDER_KIND:
+      return sender.sessions.map(({ title }) => title).join(', ');
     default: {
-      const exhaustive: never = sender;
-      return exhaustive;
+      sender satisfies never;
+      return UNKNOWN_SENDER_NAME;
     }
   }
 }
@@ -41,38 +65,86 @@ export function formatMessageSenderHeader(sender: MessageSender): string {
       return '[From orchestrator]';
     case MissionV2SessionKind.Agent:
       return `[From agent ${quoteHeaderName(sender.title)}]`;
+    case MissionV2SessionKind.TopLevel:
+      return `[From ${TOP_LEVEL_SENDER_NAME}]`;
+    case WORK_UPDATE_SENDER_KIND:
+      return `[Update from ${sender.sessions
+        .map(({ title }) => quoteHeaderName(title))
+        .join(', ')}]`;
     default: {
-      const exhaustive: never = sender;
-      return exhaustive;
+      sender satisfies never;
+      return `[From ${UNKNOWN_SENDER_NAME}]`;
     }
   }
 }
 
-const MAX_AUTHOR_NAME_CHARS = 120;
+/**
+ * The header written into a stored message for a reader that predates the
+ * sender kind. A top-level session keeps the header's earlier name there:
+ * older readers recognise only that one, and would otherwise take the message
+ * for a person's.
+ */
+function formatStoredMessageSenderHeader(sender: MessageSender): string {
+  return sender.kind === MissionV2SessionKind.TopLevel
+    ? STORED_TOP_LEVEL_SENDER_HEADER
+    : formatMessageSenderHeader(sender);
+}
 
 /**
- * How clients name the shared-session member who wrote a message. The name is
- * a snapshot from the member's profile, so it is reduced to one bounded line
- * before it is shown or interpolated into a header.
+ * A message's text with its sender's header written in, the form a reader
+ * that predates the sender kind stores instead of the sender field.
  */
-export function formatMessageAuthorName(
-  author: MessageAuthor
-): string | undefined {
-  const name = author.name
-    ?.replace(/\p{Cc}+/gu, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, MAX_AUTHOR_NAME_CHARS)
-    .trim();
-  return name || undefined;
+export function withMessageSenderHeader(
+  sender: MessageSender,
+  text: string
+): string {
+  return `${formatStoredMessageSenderHeader(sender)}\n\n${text}`;
+}
+
+/**
+ * A message's content with its sender's header written into the first text
+ * block, or in a text block of its own when the message starts with
+ * something else, such as an image.
+ */
+export function withMessageSenderHeaderInContent<
+  Block extends { type: string; text?: unknown },
+>(
+  sender: MessageSender,
+  content: readonly Block[]
+): (Block | { type: MessageContentBlockType.Text; text: string })[] {
+  const [first, ...rest] = content;
+  if (
+    first?.type === MessageContentBlockType.Text &&
+    typeof first.text === 'string'
+  ) {
+    return [
+      { ...first, text: withMessageSenderHeader(sender, first.text) },
+      ...rest,
+    ];
+  }
+  return [
+    {
+      type: MessageContentBlockType.Text,
+      text: formatStoredMessageSenderHeader(sender),
+    },
+    ...content,
+  ];
 }
 
 /**
  * The header the model reads at the top of a user message a shared-session
- * member wrote, so it can tell the members of the session apart. Never stored
- * with the message.
+ * member wrote, so it can tell the members of the session apart. A stamped
+ * member is named by the mention a reply writes for them (`formatMention`),
+ * so two members with one name stay apart in every transcript the model
+ * reads, a request or a summarized history alike. Read from the message
+ * alone, so a row's header never changes once sent. Never stored with the
+ * message.
  */
 export function formatMessageAuthorHeader(author: MessageAuthor): string {
+  const [member] = author.sharedSessionMember
+    ? buildAgentMentionRoster([author]).members
+    : [];
+  if (member) return `[From member ${formatMention(member)}]`;
   const name = formatMessageAuthorName(author);
   return name ? `[From member ${quoteHeaderName(name)}]` : '[From member]';
 }
@@ -87,29 +159,6 @@ export function formatUserMessageAttributionHeader(
   if (message.sender) return formatMessageSenderHeader(message.sender);
   if (message.author) return formatMessageAuthorHeader(message.author);
   return undefined;
-}
-
-/**
- * Options for serializing messages
- */
-export interface SerializeOptions {
-  abbreviateTools?: boolean;
-  /**
-   * Prefix each serialized message with its id (`ROLE [id=<messageId>]:`) so a
-   * consumer can reference specific messages (e.g. the local-signals friction
-   * rubric's `relatedEventIds`). Ids are opaque, not user content.
-   */
-  includeMessageIds?: boolean;
-  /**
-   * Replace machine-formatted transcript markers (`USER:`, `ASSISTANT:`,
-   * `TOOL_CALL:`, `TOOL_RESULT:`) with neutral prose labels. Required for
-   * models with `neutralTranscriptSerialization` in the registry: their
-   * provider-side `reasoning_extraction` classifier refuses prompts that
-   * read as verbatim agent-trajectory dumps. `[Thinking: ...]` excerpts are
-   * preserved; do NOT relabel them with reasoning-flavored markers, which
-   * the same classifier targets.
-   */
-  neutralLabels?: boolean;
 }
 
 /**
@@ -168,6 +217,8 @@ function serializeContentBlock(
     }
 
     case 'thinking':
+      // A progress update is text the user read, not reasoning to excerpt.
+      if (isVisibleProgressUpdate(block)) return block.thinking;
       return `[Thinking: ${block.thinking.slice(0, MAX_THINKING_CHARS)}${block.thinking.length > MAX_THINKING_CHARS ? '...' : ''}]`;
 
     case 'redacted_thinking':

@@ -29,8 +29,9 @@ import {
   HB_SOCKET_PATH,
 } from '@/sandbox/hackbotAirgapPolicy';
 import {
-  formatMissionBrief,
-  formatMissionMachines,
+  formatAgentMissionBrief,
+  getMissionV2OrchestratorBrief,
+  type MissionV2RoleGuidanceOptions,
 } from '@/services/mission/prompts';
 import { getSessionService } from '@/services/SessionService';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
@@ -146,12 +147,6 @@ ${COMMUNICATION_GUIDANCE}`;
 // Block 4: workstream role guidance
 // ---------------------------------------------------------------------------
 
-export interface HackbotRoleGuidanceOptions {
-  missionTitle?: string;
-  sessionId?: string;
-  templateRepositories?: ReadonlyMap<string, readonly string[]>;
-}
-
 const HACKBOT_LEAD_GUIDANCE = `## Coordination
 
 You lead an authorized security audit workstream. Follow your opening prompt and active skill to split the target along its natural seams and assign each area to an agent: a separate droid session that owns one area for its whole duration. Talk with your agents both ways: answer their questions, redirect them, and pass on findings that touch another area. Use ListAgents({}) to find an existing agent whose area covers an assignment before spawning another.
@@ -166,8 +161,6 @@ InterruptAgent({ sessionId }) stops an agent's current turn without ending its s
 
 RenameAgent({ sessionId, title }) changes an agent's title when its area changes, never to show progress. ArchiveAgent({ sessionId }) archives an agent whose area is finished; ListAgents leaves archived agents out unless you pass includeArchived, and SendMessage to one restores it.
 
-When your active skill or opening prompt enables local listeners or watchdogs, CreateListener and Loop operate locally inside this workstream.
-
 ## Reporting
 
 Follow your active skill and opening prompt for how to inspect or test the target, what you may create or modify, how to record findings and proofs, and when to stop. Keep shared notes in the folder your opening message names. When an agent finds a bug or a partial primitive, look for chains with other findings and check sibling areas for the same pattern. Before you stop, wait for every active agent to finish, then review all their findings together for cross-area chains and mismatched assumptions.`;
@@ -177,13 +170,10 @@ function getHackbotLeadGuidance(
     MissionV2SessionTagMetadata,
     { kind: MissionV2SessionKind.Orchestrator }
   >,
-  { missionTitle, templateRepositories }: HackbotRoleGuidanceOptions
+  options: MissionV2RoleGuidanceOptions
 ): string {
   return `# Workstream orchestrator
-
-${formatMissionBrief(missionTitle)}
-
-${formatMissionMachines(identity.machines, identity.defaultMachineLabel, templateRepositories)}
+${getMissionV2OrchestratorBrief(identity, options)}
 
 ${HACKBOT_LEAD_GUIDANCE}`;
 }
@@ -193,14 +183,14 @@ function getHackbotAgentGuidance(
     MissionV2SessionTagMetadata,
     { kind: MissionV2SessionKind.Agent }
   >,
-  { missionTitle, sessionId }: HackbotRoleGuidanceOptions
+  { missionTitle }: MissionV2RoleGuidanceOptions
 ): string {
-  const ownSession = sessionId ? ` Your own session id is ${sessionId}.` : '';
+  // The agent's own session id reaches it after the cache breakpoint, as
+  // Factory's getMissionV2AgentSessionIdentity block.
   return `# Workstream agent
+${formatAgentMissionBrief(missionTitle)}
 
-${formatMissionBrief(missionTitle)}
-
-You are an agent in a security audit workstream run by an orchestrator (session ${identity.missionId}).${ownSession} Your session title names the area of the target you own. The orchestrator's opening message provides workstream and machine context, your area and its scope, which skills to load, and your first assignment; own it end to end within the constraints you are given and do not take over other agents' areas.
+You are an agent in a security audit workstream run by an orchestrator (session ${identity.missionId}). Your session title names the area of the target you own. The orchestrator's opening message provides workstream and machine context, your area and its scope, which skills to load, and your first assignment; own it end to end within the constraints you are given and do not take over other agents' areas.
 
 Messages headed [From orchestrator] are your instructions. Messages without a header come from the human.
 
@@ -217,7 +207,7 @@ Follow your active skill and opening prompt for how to inspect or test the targe
  */
 export function getHackbotRoleGuidance(
   identity: MissionV2SessionTagMetadata,
-  options: HackbotRoleGuidanceOptions,
+  options: MissionV2RoleGuidanceOptions,
   source: HackbotProfileSource = getSessionService()
 ): string | undefined {
   if (!isHackbotHqProfile(source)) return undefined;
@@ -226,6 +216,9 @@ export function getHackbotRoleGuidance(
       return getHackbotLeadGuidance(identity, options);
     case MissionV2SessionKind.Agent:
       return getHackbotAgentGuidance(identity, options);
+    // The Personal Partner is not a workstream; it keeps Factory's guidance.
+    case MissionV2SessionKind.TopLevel:
+      return undefined;
     default:
       return assertNever(identity);
   }

@@ -36,11 +36,7 @@ export async function bootstrapLightweight(
   await import('@/api/init');
 
   const { CliTelemetryClient } = await import('@/utils/cliTelemetryClient');
-  try {
-    CliTelemetryClient.initializeSync();
-  } catch {
-    // Non-fatal: telemetry is optional for lightweight commands
-  }
+  CliTelemetryClient.initializeSync();
 
   const { initI18nFromLocalSettings } = await import('@/i18n/localeDetection');
   await initI18nFromLocalSettings();
@@ -48,9 +44,11 @@ export async function bootstrapLightweight(
   const { bootstrapPlatform } = await import('./platform.js');
   await bootstrapPlatform();
 
-  const { bootstrapAuth, registerOrgIdentityProviders } =
-    await import('./auth.js');
-  registerOrgIdentityProviders();
+  const [
+    { bootstrapAuth, registerOrgIdentityProviders },
+    { getRuntimeAuthConfig },
+  ] = await Promise.all([import('./auth.js'), import('@/environment')]);
+  registerOrgIdentityProviders(getRuntimeAuthConfig);
   if (!options.skipAuth) await bootstrapAuth(options);
 }
 

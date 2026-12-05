@@ -51,10 +51,13 @@ export function parseFactoryEnv(value: string | undefined): FactoryEnvType {
     return TEST_DEFAULTS.env;
   }
 
-  throw new EnvironmentError('Invalid FACTORY_ENV value', {
-    value: value ?? 'undefined',
-    allowedValues: VALID_ENVS,
-  });
+  throw new EnvironmentError(
+    `FACTORY_ENV must be one of: ${VALID_ENVS.join(', ')}`,
+    {
+      value: value ?? 'undefined',
+      allowedValues: VALID_ENVS,
+    }
+  );
 }
 
 /**
@@ -78,10 +81,13 @@ export function parseDeploymentEnv(value: string | undefined): DeploymentEnv {
     return TEST_DEFAULTS.deploymentEnv;
   }
 
-  throw new EnvironmentError('Invalid FACTORY_DEPLOYMENT_ENV value', {
-    value: value ?? 'undefined',
-    allowedValues: VALID_DEPLOYMENT_ENVS,
-  });
+  throw new EnvironmentError(
+    `FACTORY_DEPLOYMENT_ENV must be one of: ${VALID_DEPLOYMENT_ENVS.join(', ')}`,
+    {
+      value: value ?? 'undefined',
+      allowedValues: VALID_DEPLOYMENT_ENVS,
+    }
+  );
 }
 
 /**

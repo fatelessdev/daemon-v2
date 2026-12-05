@@ -1,9 +1,10 @@
-import { CreateElicitationResponse } from '@agentclientprotocol/sdk';
+import { CreateElicitationResponse } from '@agentclientprotocol/sdk/unstable';
 
 import type {
   CreateElicitationRequest,
   ElicitationPropertySchema,
-} from '@agentclientprotocol/sdk';
+  EnumOption,
+} from '@agentclientprotocol/sdk/unstable';
 import type { PendingAskUserRequest } from '@factory/daemon-sdk';
 import type { AskUserResult } from '@factory/droid-sdk-core/protocol/droid';
 
@@ -14,26 +15,35 @@ export function buildAskUserElicitation(
   const required: string[] = [];
   for (const question of request.questions) {
     const key = `question_${question.index}`;
+    // ACP has no field for a question's context, so it follows the question
+    // in the field description, whole: the editor's form is where it is read.
+    const fieldDescription = question.context
+      ? `${question.question}\n\n${question.context}`
+      : question.question;
     required.push(key);
     if (question.options.length === 0) {
       properties[key] = {
         type: 'string',
         title: question.topic,
-        description: question.question,
+        description: fieldDescription,
         minLength: 1,
       };
       continue;
     }
-    const options = question.options.map((title, index) => ({
-      const: `option_${index}`,
-      title,
-    }));
+    const options: EnumOption[] = question.options.map((title, index) => {
+      const description = question.optionDescriptions?.[index];
+      return {
+        const: `option_${index}`,
+        title,
+        ...(description && { description }),
+      };
+    });
     options.push({ const: 'other', title: 'Other answer' });
     properties[key] = question.multiSelect
       ? {
           type: 'array',
           title: question.topic,
-          description: question.question,
+          description: fieldDescription,
           items: { anyOf: options },
           minItems: 1,
           uniqueItems: true,
@@ -41,7 +51,7 @@ export function buildAskUserElicitation(
       : {
           type: 'string',
           title: question.topic,
-          description: question.question,
+          description: fieldDescription,
           oneOf: options,
         };
     properties[`${key}_other`] = {

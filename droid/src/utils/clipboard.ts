@@ -2,13 +2,14 @@
  * Cross-platform clipboard utilities for terminal applications
  */
 
-import { spawn, execSync, exec } from 'child_process';
+import { spawn, execSync, exec, execFile } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { promisify } from 'util';
 
 import { SUPPORTED_IMAGE_TYPES } from '@factory/droid-core/tools/definitions/cli/constants';
 import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
+import { createConcurrencyLimiter } from '@factory/utils/promise';
 
 import { getI18n } from '@/i18n';
 import { getImageStorage, ImageStorageService } from '@/services/imageStorage';
@@ -17,22 +18,32 @@ import {
   ImageFileDetection,
   ImagePasteResult,
 } from '@/types/types';
-import { isWsl } from '@/utils/isWsl';
 import {
+  wrapScreenPassthrough,
+  wrapTmuxPassthrough,
+} from '@/utils/clearTerminal';
+import { SelectionCopyKind } from '@/utils/enums';
+import { isWsl } from '@/utils/isWsl';
+import { answersOnlyAsVt100 } from '@/utils/terminalCapabilityProbe';
+import {
+  queryTerminalClipboardMimeTypes,
   requestTerminalClipboardData,
   requestTerminalClipboardMimeList,
 } from '@/utils/terminalClipboardProtocol';
+import { getTerminalInfo, isSshSession } from '@/utils/terminalInfo';
+import type { SelectionCopyResult } from '@/utils/types';
 import {
+  resolveWindowsPowerShellExecutable,
   withWindowsPowerShellFallback,
   withWindowsPowerShellFallbackSync,
 } from '@/utils/windowsShell';
 
-import type { exec as execType, execSync as execSyncType } from 'child_process';
+import type { execSync as execSyncType } from 'child_process';
 
-type ExecAsyncOptions = Parameters<typeof execType>[1];
 type ExecSyncOptions = Parameters<typeof execSyncType>[1];
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const IMAGE_FILE_EXTENSIONS = [
   '.png',
@@ -114,47 +125,58 @@ function getClipboardTempDir(): string {
 }
 
 /**
- * Run a multi-line PowerShell script on Windows.
+ * Run a multi-line PowerShell script on Windows and return its text output.
  * Passing the script as `exec`'s command with `shell: powershell` mangles it:
  * newlines must be collapsed for the shell invocation, which turns the script
  * into a single statement-separator-free line that PowerShell fails to parse.
  * -STA is required for the System.Windows.Forms clipboard APIs.
  */
 async function execWindowsPowerShellScript(
-  script: string,
-  options: ExecAsyncOptions = {}
-): Promise<{ stdout: string | Buffer; stderr: string | Buffer }> {
+  script: string
+): Promise<{ stdout: string; stderr: string }> {
   if (process.platform !== 'win32') {
     // WSL: Windows PowerShell cannot read scripts from the Linux filesystem,
     // but Linux argv limits are large enough for -EncodedCommand.
     const encodedCommand = Buffer.from(script, 'utf16le').toString('base64');
-    return withWindowsPowerShellFallback(
-      (powershellPath) =>
-        execAsync(
-          `${powershellPath} -NoProfile -NonInteractive -STA -EncodedCommand ${encodedCommand}`,
-          options
-        ) as Promise<{ stdout: string | Buffer; stderr: string | Buffer }>
+    return await withWindowsPowerShellFallback((powershellPath) =>
+      execFileAsync(powershellPath, [
+        '-NoProfile',
+        '-NonInteractive',
+        '-STA',
+        '-EncodedCommand',
+        encodedCommand,
+      ])
     );
   }
 
-  // win32: -EncodedCommand can exceed the ~8k cmd.exe command-line limit for
-  // longer scripts, so run from a temp .ps1 file instead.
+  // win32: Windows caps a command line at 32,767 characters and
+  // -EncodedCommand nearly triples the script (UTF-16, then base64), so run
+  // it from a temp .ps1 file and pass only the file's path.
   const scriptFile = path.join(
     getClipboardTempDir(),
     `ps-script-${Date.now()}-${Math.random().toString(36).slice(2)}.ps1`
   );
   await fs.promises.writeFile(scriptFile, script, 'utf8');
   try {
-    return await withWindowsPowerShellFallback(
-      (powershellPath) =>
-        execAsync(
-          `${powershellPath} -NoProfile -NonInteractive -STA -ExecutionPolicy Bypass -File "${scriptFile}"`,
-          options
-        ) as Promise<{ stdout: string | Buffer; stderr: string | Buffer }>
+    return await withWindowsPowerShellFallback((powershellPath) =>
+      execFileAsync(powershellPath, [
+        '-NoProfile',
+        '-NonInteractive',
+        '-STA',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-File',
+        scriptFile,
+      ])
     );
   } finally {
     await fs.promises.unlink(scriptFile).catch(() => undefined);
   }
+}
+
+/** osascript reads a multi-line script as one `-e` argument per line. */
+function osascriptLineArgs(script: string): string[] {
+  return script.split('\n').flatMap((line) => ['-e', line]);
 }
 
 function isWindowsPath(filePath: string): boolean {
@@ -250,23 +272,59 @@ function looksLikeSingleImageFilePath(filePath: string): boolean {
   return hasImageExtension(filePath);
 }
 
-/**
- * Copy text via OSC 52 terminal escape sequence.
- * Works over SSH when the terminal emulator supports it (VSCode, iTerm2,
- * kitty, alacritty, WezTerm, Windows Terminal, Ghostty, etc.).
- * Returns true optimistically -- there is no ACK mechanism.
- */
-function copyViaOsc52(text: string): boolean {
-  try {
-    if (!process.stdout.isTTY) {
-      return false;
-    }
-    const encoded = Buffer.from(text).toString('base64');
-    process.stdout.write(`\x1b]52;c;${encoded}\x07`);
-    return true;
-  } catch {
-    return false;
+/** An OSC 52 payload past this many bytes is cut; terminals drop larger ones. */
+const OSC52_MAX_BYTES = 100_000;
+/** GNU screen drops a longer DCS string, so OSC 52 passes through in pieces. */
+const SCREEN_DCS_CHUNK_BYTES = 252;
+/** Windows Terminal can lose an OSC 52 that closely follows another. */
+const OSC52_MIN_INTERVAL_MS = 250;
+/** Terminals that drop OSC 52, by TERM_PROGRAM or TERMINAL_EMULATOR. */
+const OSC52_DROPPING_TERMINALS: ReadonlySet<string> = new Set([
+  'Apple_Terminal',
+  'JetBrains-JediTerm',
+]);
+// clip.exe decodes stdin by the console code page, so text past ASCII is
+// read as UTF-8 by PowerShell instead.
+const SET_CLIPBOARD_FROM_STDIN =
+  '[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd())';
+
+type WriteViaCommand = (
+  command: string,
+  args: string[],
+  text: string
+) => Promise<boolean>;
+
+/** `text` cut to at most {@link OSC52_MAX_BYTES} of UTF-8, between characters. */
+function capUtf8(text: string): string {
+  if (Buffer.byteLength(text) <= OSC52_MAX_BYTES) return text;
+  let bytes = 0;
+  let end = 0;
+  for (const character of text) {
+    bytes += Buffer.byteLength(character);
+    if (bytes > OSC52_MAX_BYTES) break;
+    end += character.length;
   }
+  return text.slice(0, end);
+}
+
+/**
+ * The OSC 52 sequence that sets the clipboard to `text`: through tmux's
+ * passthrough under tmux, else in DCS pieces under GNU screen.
+ */
+function buildOsc52Sequence(
+  text: string,
+  { tmux, screen }: { tmux: boolean; screen: boolean }
+): string {
+  const osc = `\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`;
+  if (tmux) return wrapTmuxPassthrough(osc);
+  if (!screen) return osc;
+  let pieces = '';
+  for (let start = 0; start < osc.length; start += SCREEN_DCS_CHUNK_BYTES) {
+    pieces += wrapScreenPassthrough(
+      osc.slice(start, start + SCREEN_DCS_CHUNK_BYTES)
+    );
+  }
+  return pieces;
 }
 
 /**
@@ -303,49 +361,249 @@ function writeTextViaCommand(
  * Linux-specific text clipboard write with injectable dependencies. Tries
  * wl-copy first (writing via xclip on a Wayland session only updates the
  * XWayland selection and leaves the Wayland clipboard stale, see CLI-1195),
- * then xclip, then xsel, then OSC 52.
+ * then xclip, then xsel.
  */
 export async function writeLinuxClipboardText(
   text: string,
   deps: {
-    writeViaCommand?: (
-      command: string,
-      args: string[],
-      value: string
-    ) => Promise<boolean>;
-    writeViaOsc52?: (value: string) => boolean;
+    writeViaCommand?: WriteViaCommand;
+    /** Also sets X11's primary selection, as a terminal's own selection does. */
+    primary?: boolean;
   } = {}
 ): Promise<boolean> {
   const writeViaCommand = deps.writeViaCommand ?? writeTextViaCommand;
-  const writeViaOsc52 = deps.writeViaOsc52 ?? copyViaOsc52;
 
   if (await writeViaCommand('wl-copy', [], text)) return true;
-  if (await writeViaCommand('xclip', ['-selection', 'clipboard'], text)) {
-    return true;
+  const x11Tools: readonly [string, string[], string[]][] = [
+    ['xclip', ['-selection', 'clipboard'], ['-selection', 'primary']],
+    ['xsel', ['--clipboard', '--input'], ['--primary', '--input']],
+  ];
+  for (const [command, clipboard, primary] of x11Tools) {
+    if (await writeViaCommand(command, clipboard, text)) {
+      if (deps.primary) await writeViaCommand(command, primary, text);
+      return true;
+    }
   }
-  if (await writeViaCommand('xsel', ['--clipboard', '--input'], text)) {
-    return true;
-  }
-  return writeViaOsc52(text);
+  return false;
+}
+
+/** Sets the Windows clipboard with clip.exe, or PowerShell for text past ASCII. */
+async function writeWindowsSelection(
+  text: string,
+  writeViaCommand: WriteViaCommand
+): Promise<boolean> {
+  const ascii = !/[\u0080-\uffff]/.test(text);
+  if (ascii && (await writeViaCommand('clip.exe', [], text))) return true;
+  const shell = await resolveWindowsPowerShellExecutable().catch(
+    () => undefined
+  );
+  return Boolean(
+    shell &&
+    (await writeViaCommand(
+      shell,
+      ['-NoProfile', '-NonInteractive', '-Command', SET_CLIPBOARD_FROM_STDIN],
+      text
+    ))
+  );
 }
 
 /**
- * Copy text to clipboard using system commands
+ * Sets this machine's clipboard: pbcopy; clip.exe on Windows and WSL; else
+ * the tools {@link writeLinuxClipboardText} tries. `selection` copies as a
+ * terminal copies what is selected in it: text past ASCII through PowerShell
+ * on Windows and WSL (WSL falling back to the Linux tools, as under WSLg),
+ * and X11's primary selection set too.
  */
-export async function copyToClipboard(text: string): Promise<boolean> {
-  try {
-    const platform = process.platform;
+async function writeNativeClipboard(
+  text: string,
+  {
+    platform = process.platform,
+    wsl = isWsl(),
+    writeViaCommand,
+    selection,
+  }: {
+    platform?: NodeJS.Platform;
+    wsl?: boolean;
+    writeViaCommand: WriteViaCommand;
+    selection: boolean;
+  }
+): Promise<boolean> {
+  if (platform === 'darwin') return writeViaCommand('pbcopy', [], text);
+  if (platform === 'win32' || wsl) {
+    if (!selection) return writeViaCommand('clip.exe', [], text);
+    if (await writeWindowsSelection(text, writeViaCommand)) return true;
+    if (platform === 'win32') return false;
+  }
+  return writeLinuxClipboardText(text, { writeViaCommand, primary: selection });
+}
 
-    if (platform === 'darwin') {
-      return await writeTextViaCommand('pbcopy', [], text);
-    }
-    if (platform === 'win32' || isWsl()) {
-      return await writeTextViaCommand('clip.exe', [], text);
-    }
-    return await writeLinuxClipboardText(text);
+let lastOsc52WriteAt = Number.NEGATIVE_INFINITY;
+
+/**
+ * Writes an OSC 52 sequence to the terminal, first waiting out what is left
+ * of {@link OSC52_MIN_INTERVAL_MS} since the last one. The copy that sends
+ * it waits too, so the write can never land after a later copy.
+ */
+async function writeOsc52Spaced(sequence: string): Promise<boolean> {
+  if (!process.stdout.isTTY) return false;
+  const wait = lastOsc52WriteAt + OSC52_MIN_INTERVAL_MS - performance.now();
+  if (wait > 0) {
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, wait);
+    });
+  }
+  lastOsc52WriteAt = performance.now();
+  try {
+    process.stdout.write(sequence);
+    return true;
   } catch {
     return false;
   }
+}
+
+/**
+ * Over SSH this machine's clipboard is not the user's, so only the terminal
+ * can hand over what they copied. A Linux session with a display (X11 or
+ * Wayland forwarding) still reaches the user's clipboard through its tools.
+ */
+function readsOnlyTerminalClipboard(): boolean {
+  if (!isSshSession()) return false;
+  return !(
+    process.platform === 'linux' &&
+    !isWsl() &&
+    Boolean(process.env.DISPLAY || process.env.WAYLAND_DISPLAY)
+  );
+}
+
+/**
+ * Runs terminal clipboard reads one at a time. The terminal protocol holds a
+ * single pending request and a new one cancels it, so overlapping pastes
+ * would otherwise cancel each other's reads.
+ */
+const serializeTerminalRead = createConcurrencyLimiter(1);
+
+/**
+ * VS Code runs in a browser: code-server, or a session the Factory extension
+ * marks as web. Its terminal reaches neither OSC 52 nor this machine's
+ * clipboard back to the user's.
+ */
+export function isBrowserVscode(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(env.VSCODE_PROXY_URI) || env.FACTORY_VSCODE_UI_KIND === 'web';
+}
+
+interface CopyDeps {
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  wsl?: boolean;
+  terminal?: string;
+  /** The terminal answered the startup probe only as a VT100 would. */
+  vt100Only?: boolean;
+  writeViaCommand?: WriteViaCommand;
+  writeTerminal?: (sequence: string) => boolean | Promise<boolean>;
+}
+
+let copies: Promise<unknown> = Promise.resolve();
+
+async function copyTextNow(
+  text: string,
+  deps: CopyDeps & { selection: boolean }
+): Promise<SelectionCopyResult> {
+  const env = deps.env ?? process.env;
+  const writeViaCommand = deps.writeViaCommand ?? writeTextViaCommand;
+  const characters = (value: string) => Array.from(value).length;
+  const tmux = Boolean(env.TMUX);
+  const tmuxLoaded =
+    tmux && (await writeViaCommand('tmux', ['load-buffer', '-w', '-'], text));
+  const native =
+    !isSshSession(env) &&
+    (await writeNativeClipboard(text, {
+      platform: deps.platform,
+      wsl: deps.wsl,
+      writeViaCommand,
+      selection: deps.selection,
+    }));
+  // Terminal.app on macOS 26 prints an OSC it doesn't know as text, and over
+  // SSH only its probe replies give it away.
+  const drops =
+    OSC52_DROPPING_TERMINALS.has(deps.terminal ?? getTerminalInfo().name) ||
+    (deps.vt100Only ?? answersOnlyAsVt100());
+  const sent = capUtf8(text);
+  // The terminal may be this machine's own, where a cut copy would replace
+  // the whole one its clipboard tool just made.
+  const written =
+    !tmuxLoaded &&
+    !drops &&
+    !(native && sent !== text) &&
+    (await (deps.writeTerminal ?? writeOsc52Spaced)(
+      buildOsc52Sequence(sent, { tmux, screen: Boolean(env.STY) })
+    ));
+  // A selection's notice can say how to copy natively instead; other
+  // callers keep reporting the copy by where it went.
+  if (
+    deps.selection &&
+    isBrowserVscode(env) &&
+    (native || tmuxLoaded || written)
+  ) {
+    return { kind: SelectionCopyKind.BrowserVscode };
+  }
+  if (native) {
+    return { kind: SelectionCopyKind.Copied, characters: characters(text) };
+  }
+  if (tmuxLoaded) {
+    return {
+      kind: SelectionCopyKind.SentToTerminal,
+      characters: characters(text),
+    };
+  }
+  if (drops) return { kind: SelectionCopyKind.TerminalDrops };
+  return written
+    ? { kind: SelectionCopyKind.SentToTerminal, characters: characters(sent) }
+    : { kind: SelectionCopyKind.Failed };
+}
+
+/**
+ * Copies text to this machine's clipboard and to the terminal, saying where
+ * it went. On this machine (no SSH) its clipboard tool copies it. The
+ * terminal gets it as well, because whoever reads the TUI may be on another
+ * device (SSH, Mosh, a second viewer of a shared session): under tmux by
+ * loading tmux's buffer (`-w` also has tmux set the outer terminal's
+ * clipboard), else by OSC 52, though not in terminals known, by name or
+ * probe replies, to drop it. Each copy waits for the one before, so neither
+ * a slow tool (PowerShell) nor a spaced OSC 52 ever overwrites a later one.
+ */
+function copyText(
+  text: string,
+  deps: CopyDeps & { selection: boolean }
+): Promise<SelectionCopyResult> {
+  const copy = copies.then(() => copyTextNow(text, deps));
+  copies = copy.catch(() => undefined);
+  return copy;
+}
+
+/** Copies text the user selected in the TUI, as {@link copyText} does. */
+export function copySelectionText(
+  text: string,
+  deps: CopyDeps = {}
+): Promise<SelectionCopyResult> {
+  return copyText(text, { ...deps, selection: true });
+}
+
+/**
+ * Copies text as {@link copyText} does, resolving with whether all of it was
+ * taken: these callers have no way to say a copy was cut short.
+ */
+export async function copyToClipboard(
+  text: string,
+  deps: CopyDeps = {}
+): Promise<boolean> {
+  const result = await copyText(text, { ...deps, selection: false }).catch(
+    () => ({ kind: SelectionCopyKind.Failed as const })
+  );
+  return (
+    result.kind === SelectionCopyKind.Copied ||
+    (result.kind === SelectionCopyKind.SentToTerminal &&
+      result.characters === Array.from(text).length)
+  );
 }
 
 const PLAIN_TEXT_TARGET_REGEX =
@@ -361,6 +619,43 @@ function hasPlainTextTarget(targetsBlob: string): boolean {
   return targetsBlob
     .split(/\r?\n/)
     .some((line) => PLAIN_TEXT_TARGET_REGEX.test(line.trim()));
+}
+
+/**
+ * Plain-text clipboard keys whose bytes decode as UTF-8, most preferred
+ * first. US-ASCII is a subset but lossy, so it comes after every UTF-8 key.
+ * X11's `STRING` and `TEXT` are Latin-1 or locale encoded, so they are
+ * not read: callers decode the bytes as UTF-8.
+ */
+const UTF8_TEXT_TARGETS: readonly RegExp[] = [
+  /^text\/plain$/i,
+  /^text\/plain;\s*charset=(?:utf-?8|"utf-?8")$/i,
+  /^UTF8_STRING$/,
+  /^text\/plain;\s*charset=(?:us-ascii|"us-ascii")$/i,
+];
+
+/**
+ * Text from the terminal's clipboard over OSC 5522. The types are listed
+ * first: a terminal without the protocol never answers, and the list gives
+ * up far sooner than a data read, which waits for the user to allow it.
+ */
+export async function readTerminalClipboardText(
+  deps: {
+    readTerminalMimeTypes?: () => Promise<string[] | null>;
+    readTerminalData?: (mime: string) => Promise<Buffer | null>;
+  } = {}
+): Promise<Buffer | null> {
+  const types = await (
+    deps.readTerminalMimeTypes ?? queryTerminalClipboardMimeTypes
+  )();
+  let mime: string | undefined;
+  for (const target of UTF8_TEXT_TARGETS) {
+    mime = types?.find((type) => target.test(type));
+    if (mime) break;
+  }
+  return mime
+    ? (deps.readTerminalData ?? requestTerminalClipboardData)(mime)
+    : null;
 }
 
 /**
@@ -390,8 +685,7 @@ export async function readLinuxClipboardText(
       const { stdout } = await execAsync(cmd);
       return { stdout: stdout.toString() };
     });
-  const readTerminalText =
-    deps.readTerminalText ?? (() => requestTerminalClipboardData('text/plain'));
+  const readTerminalText = deps.readTerminalText ?? readTerminalClipboardText;
 
   try {
     const { stdout } = await execCommand('wl-paste --list-types');
@@ -443,6 +737,13 @@ export async function readFromClipboard(): Promise<string | null> {
   try {
     const platform = process.platform;
 
+    if (readsOnlyTerminalClipboard()) {
+      const text = await serializeTerminalRead(() =>
+        readTerminalClipboardText()
+      );
+      return text && text.length > 0 ? text.toString('utf8') : null;
+    }
+
     if (platform === 'darwin') {
       const result = execSync('pbpaste', { encoding: 'utf8' });
       return result;
@@ -470,6 +771,27 @@ function imageFormatFromTargets(blob: string): 'png' | 'jpeg' | 'gif' | null {
   // Some terminals report only the generic `image/*` family.
   if (blob.includes('image/')) return 'png';
   return null;
+}
+
+/**
+ * Probes the terminal's clipboard over OSC 5522 for an image. A terminal
+ * that never answers cannot share its clipboard, so the result says how to
+ * attach an image another way instead of failing silently.
+ */
+export async function checkTerminalClipboardForImage(
+  deps: { readTerminalMimeTypes?: () => Promise<string[] | null> } = {}
+): Promise<ClipboardImageInfo> {
+  const types = await (
+    deps.readTerminalMimeTypes ?? queryTerminalClipboardMimeTypes
+  )();
+  if (!types) {
+    return {
+      hasImage: false,
+      error: getI18n().t('common:clipboard.terminalClipboardUnavailable'),
+    };
+  }
+  const format = imageFormatFromTargets(types.join('\n'));
+  return format ? { hasImage: true, format } : { hasImage: false };
 }
 
 /**
@@ -528,6 +850,12 @@ export async function checkClipboardForImageOnLinux(
 export async function checkClipboardForImage(): Promise<ClipboardImageInfo> {
   try {
     const platform = process.platform;
+
+    if (readsOnlyTerminalClipboard()) {
+      return await serializeTerminalRead(() =>
+        checkTerminalClipboardForImage()
+      );
+    }
 
     if (platform === 'darwin') {
       // macOS - use osascript to check clipboard type
@@ -627,6 +955,30 @@ export async function checkClipboardForImage(): Promise<ClipboardImageInfo> {
   }
 }
 
+/** The image on the terminal's clipboard over OSC 5522, PNG preferred. */
+export async function readTerminalClipboardImageBytes(
+  deps: {
+    readTerminalMimeTypes?: () => Promise<string[]>;
+    readTerminalData?: (mime: string) => Promise<Buffer | null>;
+  } = {}
+): Promise<{ data: Buffer; mimeType: string } | null> {
+  const terminalMimeTypes = await (
+    deps.readTerminalMimeTypes ?? requestTerminalClipboardMimeList
+  )();
+  const preferredMime =
+    terminalMimeTypes.find((mime) => mime === 'image/png') ||
+    terminalMimeTypes.find((mime) => mime === 'image/jpeg') ||
+    terminalMimeTypes.find((mime) => mime.startsWith('image/'));
+  if (!preferredMime) return null;
+  const terminalData = await (
+    deps.readTerminalData ?? requestTerminalClipboardData
+  )(preferredMime);
+  if (terminalData && terminalData.length > 0) {
+    return { data: terminalData, mimeType: preferredMime };
+  }
+  return null;
+}
+
 /**
  * Linux-specific image clipboard read with injectable dependencies. Tries
  * Wayland first, then X11, then OSC 5522 terminal clipboard protocol.
@@ -690,17 +1042,10 @@ export async function readLinuxClipboardImageBytes(
     }
   }
 
-  const terminalMimeTypes = await readTerminalMimeTypes();
-  const preferredMime =
-    terminalMimeTypes.find((mime) => mime === 'image/png') ||
-    terminalMimeTypes.find((mime) => mime === 'image/jpeg') ||
-    terminalMimeTypes.find((mime) => mime.startsWith('image/'));
-  if (!preferredMime) return null;
-  const terminalData = await readTerminalData(preferredMime);
-  if (terminalData && terminalData.length > 0) {
-    return { data: terminalData, mimeType: preferredMime };
-  }
-  return null;
+  return readTerminalClipboardImageBytes({
+    readTerminalMimeTypes,
+    readTerminalData,
+  });
 }
 
 /**
@@ -712,7 +1057,19 @@ export async function pasteImageFromClipboard(): Promise<ImagePasteResult> {
     let imageData: Buffer | null = null;
     let mimeType = 'image/png';
 
-    if (platform === 'darwin') {
+    if (readsOnlyTerminalClipboard()) {
+      const terminalResult = await serializeTerminalRead(() =>
+        readTerminalClipboardImageBytes()
+      );
+      if (!terminalResult) {
+        return {
+          success: false,
+          error: getI18n().t('common:clipboard.failedToExtract'),
+        };
+      }
+      imageData = terminalResult.data;
+      mimeType = terminalResult.mimeType;
+    } else if (platform === 'darwin') {
       // macOS - use pngpaste if available
       const tempFile = path.join(
         getClipboardTempDir(),
@@ -722,7 +1079,7 @@ export async function pasteImageFromClipboard(): Promise<ImagePasteResult> {
       try {
         // First try pngpaste (more reliable for clipboard images)
         try {
-          await execAsync(`pngpaste "${tempFile}"`);
+          await execFileAsync('pngpaste', [tempFile]);
           imageData = await fs.promises.readFile(tempFile);
           mimeType = 'image/png';
 
@@ -765,7 +1122,7 @@ export async function pasteImageFromClipboard(): Promise<ImagePasteResult> {
             close access the_file
           `;
 
-          await execAsync(`osascript -e '${script.replace(/\n/g, "' -e '")}'`);
+          await execFileAsync('osascript', osascriptLineArgs(script));
 
           // Read the file
           imageData = await fs.promises.readFile(formatTempFile);
@@ -787,9 +1144,7 @@ export async function pasteImageFromClipboard(): Promise<ImagePasteResult> {
             close access the_file
           `;
 
-          await execAsync(
-            `osascript -e '${tiffScript.replace(/\n/g, "' -e '")}'`
-          );
+          await execFileAsync('osascript', osascriptLineArgs(tiffScript));
           imageData = await fs.promises.readFile(tempFile);
           mimeType = 'image/tiff';
 
@@ -883,10 +1238,8 @@ export async function pasteImageFromClipboard(): Promise<ImagePasteResult> {
           }
         `;
 
-        const { stdout, stderr } = await execWindowsPowerShellScript(
-          saveScript,
-          { encoding: 'utf8' }
-        );
+        const { stdout, stderr } =
+          await execWindowsPowerShellScript(saveScript);
 
         if (stderr && stderr.includes('No image')) {
           return {

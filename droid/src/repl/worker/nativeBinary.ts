@@ -9,6 +9,8 @@ import { getFactoryDirName } from '@factory/utils/environment';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
 
 import embeddedRuntimePath from '@/generated/bin/script-runtime' with { type: 'file' };
+import { BundledBinaryState } from '@/utils/enums';
+import type { BundledBinaryInspection } from '@/utils/types';
 
 let runtime: Promise<string> | undefined;
 
@@ -41,19 +43,15 @@ async function readInstalledRuntime(file: string): Promise<Buffer | undefined> {
   }
 }
 
-async function extractScriptRuntimeBinary(): Promise<string> {
-  let bytes: Buffer;
-  try {
-    // Bun 1.4.2 compiled executables serve embedded assets through readFile
-    // (async form runs on its work pool) but not open or streams, so the
-    // asset is read whole rather than piped.
-    bytes = await fs.promises.readFile(embeddedRuntimePath);
-  } catch (error) {
-    throw new MetaError(
-      'The isolated Script runtime is not installed. Rebuild or reinstall Droid.',
-      { cause: error }
-    );
-  }
+function readEmbeddedRuntime(): Promise<Buffer> {
+  // Bun 1.4.2 compiled executables serve embedded assets through readFile
+  // (async form runs on its work pool) but not open or streams, so the
+  // asset is read whole rather than piped.
+  return fs.promises.readFile(embeddedRuntimePath);
+}
+
+/** The content-addressed location of this build's worker. */
+async function runtimeLocation(bytes: Buffer) {
   const hash = await sha256Hex(bytes);
   const directory = path.join(
     getFactoryHome(),
@@ -67,12 +65,48 @@ async function extractScriptRuntimeBinary(): Promise<string> {
       ? 'droid-script-runtime.exe'
       : 'droid-script-runtime'
   );
+  return { directory, target };
+}
+
+/**
+ * Whether the worker at `target` is this build's. Content addressing lets
+ * different CLI versions run side by side, so the file is verified rather
+ * than trusted from a stamp. A byte comparison verifies it without a second
+ * digest, whose input copy would land on the JavaScript thread again.
+ */
+async function installedRuntimeState(target: string, bytes: Buffer) {
+  const installed = await readInstalledRuntime(target);
+  if (installed === undefined) return BundledBinaryState.Missing;
+  return installed.equals(bytes)
+    ? BundledBinaryState.Current
+    : BundledBinaryState.Modified;
+}
+
+/**
+ * The worker {@link ensureScriptRuntimeBinary} would start, and whether it
+ * would extract a copy first. Never extracts or creates anything.
+ */
+export async function inspectScriptRuntimeBinary(): Promise<BundledBinaryInspection> {
+  const bytes = await readEmbeddedRuntime();
+  const { target } = await runtimeLocation(bytes);
+  return { state: await installedRuntimeState(target, bytes), path: target };
+}
+
+async function extractScriptRuntimeBinary(): Promise<string> {
+  let bytes: Buffer;
+  try {
+    bytes = await readEmbeddedRuntime();
+  } catch (error) {
+    throw new MetaError(
+      'The isolated Script runtime is not installed. Rebuild or reinstall Droid.',
+      { cause: error }
+    );
+  }
+  const { directory, target } = await runtimeLocation(bytes);
   await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-  // Content-addressing permits different CLI versions to run concurrently.
-  // Verify an existing file rather than trusting a version stamp. A byte
-  // comparison verifies it without a second digest, whose input copy would
-  // land on the JavaScript thread again.
-  if (!(await readInstalledRuntime(target))?.equals(bytes)) {
+  if (
+    (await installedRuntimeState(target, bytes)) !== BundledBinaryState.Current
+  ) {
     const temporary = path.join(directory, `${randomUUID()}.tmp`);
     try {
       await fs.promises.writeFile(temporary, bytes, {

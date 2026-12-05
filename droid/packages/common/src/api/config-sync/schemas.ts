@@ -1,5 +1,7 @@
 import { z } from 'zod';
 
+import { configPathKey } from '@factory/droid-sdk-core/protocol/shared';
+
 import {
   CONFIG_SYNC_MARKER_FILE_NAME,
   CONFIG_SYNC_MARKER_SCHEMA_VERSION,
@@ -26,11 +28,6 @@ export const ConfigRevisionSchema = z
 
 const ConfigItemCategorySchema = z.nativeEnum(ConfigItemCategory);
 const ConfigContentHashSchema = z.string().regex(/^[a-f0-9]{64}$/);
-
-/** Comparison only: keep the original spelling in manifests and markers. */
-function configPathKey(path: string): string {
-  return path.normalize('NFC').toUpperCase().toLowerCase();
-}
 
 /**
  * Portable regular-file paths. Reject unsafe names instead of silently

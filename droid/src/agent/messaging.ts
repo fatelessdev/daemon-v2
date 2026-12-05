@@ -13,12 +13,21 @@ import {
   FactoryDroidMessageWithCaching,
   TextBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { TOOL_LLM_ID_SCRIPT } from '@factory/droid-sdk-core/protocol/tools';
 import { logInfo } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
 
+import type { AdvertisedMcpTools } from '@/agent/types';
 import type { FinalizeAssistantMessageParams } from '@/core/types';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import { recordReportedPromptUsage } from '@/hooks/compaction/CompactionManager';
 import { AgentStatusState } from '@/hooks/enums';
 import { AgentState } from '@/hooks/types';
+import { advertisedMcpToolsOf, getReplBindingSnapshot } from '@/repl/bindings';
+import { getScriptOracle } from '@/repl/scriptOracle';
+import type { ScriptBinding } from '@/repl/types';
+import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { getServedFallbackModelId } from '@/services/message-converters';
 import { startLlmCall } from '@/telemetry/agent/AgentTelemetry';
 import type { LlmCallSpanHandle } from '@/telemetry/agent/types';
 import { generateUUID } from '@/utils/uuid';
@@ -38,7 +47,6 @@ interface DoSendParams {
   sendMessage: (params: {
     conversationHistory: FactoryDroidMessage[];
     systemMessage: TextBlock[];
-    allowContextLimitS3Logging?: boolean;
     fallbackCreditToken?: string;
     callbacks: StreamingCallbacks;
     sessionId: string;
@@ -58,11 +66,11 @@ interface DoSendParams {
     id: string,
     partialInput: Record<string, unknown>
   ) => void;
-  updateThinkingBlock: (
-    thinkingContent: string,
-    thinkingSignature?: string
+  appendThinkingDelta: (
+    blockIndex: number,
+    delta: string,
+    progressUpdate?: boolean
   ) => void;
-  appendThinkingDelta: (blockIndex: number, delta: string) => void;
   markThinkingComplete: (
     blockIndex: number,
     durationMs?: number
@@ -86,20 +94,20 @@ interface DoSendParams {
     reasoningContent: string
   ) => void;
   finalizeContentBlocks?: (contentBlocks: StreamingContentBlock[]) => void;
-  // Controls whether context-limit errors should be logged to S3 at this stage
-  // We disable logging before compaction and enable it for post-compaction retries
-  allowContextLimitS3Logging?: boolean;
   clearUnfinishedToolCallInvocations: () => void;
   /**
    * Drops the partially streamed assistant message when an attempt fails
-   * mid-stream and is retried, returning its id so listeners can retract it.
+   * mid-stream and is retried, returning its id when it dropped one, so the
+   * retry reopens the same draft. The callback's provider announces the
+   * retraction to the client.
    */
   discardInFlightAssistantMessage?: () => string | undefined;
   onReasoningEffortChange?: (
     from: ReasoningEffort,
     to: ReasoningEffort
   ) => void;
-  onRequestHistoryPrepared?: StreamingCallbacks['onRequestHistoryPrepared'];
+  /** The MCP tools the request declared, once its catalog resolves. */
+  onToolCatalogResolved?: (advertisedMcpTools: AdvertisedMcpTools) => void;
   onPromptCacheSessionIdResolved?: StreamingCallbacks['onPromptCacheSessionIdResolved'];
   // Locked model context for the entire agent turn
   modelId?: string;
@@ -154,7 +162,6 @@ export function createDoSendFunction({
   startAssistantMessage,
   appendAssistantText,
   updateToolCallInput,
-  updateThinkingBlock: _updateThinkingBlock,
   appendThinkingDelta,
   markThinkingComplete,
   markTextComplete,
@@ -163,11 +170,10 @@ export function createDoSendFunction({
   addChatCompletionReasoning,
   addReasoningBlock,
   finalizeContentBlocks,
-  allowContextLimitS3Logging,
   clearUnfinishedToolCallInvocations,
   discardInFlightAssistantMessage,
   onReasoningEffortChange,
-  onRequestHistoryPrepared,
+  onToolCatalogResolved,
   onPromptCacheSessionIdResolved,
   modelId,
   isSpecMode,
@@ -177,8 +183,40 @@ export function createDoSendFunction({
   maxTokensOverride,
 }: DoSendParams) {
   const assistantMessageId = generateUUID();
+  let servedReasoningEffort = reasoningEffort;
 
   const pendingToolCallProgress = new Map<string, PendingToolCallProgress>();
+
+  // The oracle dry-runs each Script's text as it streams; its rows are what
+  // every surface previews, so clients never parse programs. The registry
+  // lets them go when the send settles; a completed send first publishes
+  // each Script's rows from its complete text, which clients keep.
+  let advertisedMcpTools: AdvertisedMcpTools | undefined;
+  let scriptBindings: Promise<readonly ScriptBinding[]> | undefined;
+  const oracleContext = {
+    sessionId,
+    cwd: getAgentWorkingDirectory(),
+    bindings: () => {
+      if (!advertisedMcpTools) {
+        throw new MetaError(
+          'A Script streamed before its request declared its tools'
+        );
+      }
+      scriptBindings ??= getReplBindingSnapshot(sessionId, advertisedMcpTools);
+      return scriptBindings;
+    },
+  };
+  const observeScript = (
+    id: string,
+    name: string | undefined,
+    input: Record<string, unknown>
+  ) => {
+    if (name !== undefined && name !== TOOL_LLM_ID_SCRIPT) return;
+    // A delta names no tool; it belongs to a Script the oracle already has.
+    if (name === undefined && !getScriptOracle().get(sessionId, id)) return;
+    const text = typeof input.script === 'string' ? input.script : '';
+    getScriptOracle().observe(id, text, oracleContext);
+  };
 
   const emitToolCallProgress = (
     id: string,
@@ -245,17 +283,17 @@ export function createDoSendFunction({
 
   const discardFailedAttempt = () => {
     discardAllToolCallProgress();
+    // The retry streams its Scripts under the same ids; their previews
+    // start over with it.
+    getScriptOracle().releaseSession(sessionId);
     const retractedMessageId = discardInFlightAssistantMessage?.();
     if (retractedMessageId) {
-      agentEventBus.emit(AgentEvent.AssistantMessageRetracted, {
-        messageId: retractedMessageId,
-        sessionId,
-      });
       // onMessageStart fires once per send, before the retry loop, so the
       // discarded draft must be reopened here under the same id. Otherwise
       // the retry's first delta would auto-create a draft with a random id
       // while the deltas emitted below still carry `assistantMessageId`, and
-      // a third attempt would retract the wrong id.
+      // a third attempt would retract the wrong id. The callback that
+      // discarded the draft already told the client it was retracted.
       startAssistantMessage(assistantMessageId);
     } else {
       clearUnfinishedToolCallInvocations();
@@ -265,7 +303,6 @@ export function createDoSendFunction({
       status: {
         ...prev.status,
         invokingTools: false,
-        toolUseCount: 0,
         retrying: true,
       },
     }));
@@ -279,7 +316,6 @@ export function createDoSendFunction({
     await sendMessage({
       conversationHistory,
       systemMessage,
-      allowContextLimitS3Logging,
       callbacks: {
         beginProviderRequestAttempt: () => {
           // A second attempt within one send is a retry: droid-core fires this
@@ -312,7 +348,6 @@ export function createDoSendFunction({
             status: {
               ...prev.status,
               state: AgentStatusState.Thinking,
-              toolUseCount: 0,
               invokingTools: false,
               retrying: false,
             },
@@ -326,9 +361,6 @@ export function createDoSendFunction({
           // Aborted streams can skip onMessageComplete; flush here so no
           // throttled input is left behind or emitted after the turn ends.
           flushAllToolCallProgress();
-          // NOTE: Don't call updateThinkingBlock here - thinking content is already
-          // accumulated via appendThinkingDelta during streaming. The signature will be
-          // added by finalizeContentBlocks below.
 
           // Update OpenAI reasoning summary if available
           // The encrypted content and ID were already stored via onEncryptedThinking during streaming
@@ -358,6 +390,20 @@ export function createDoSendFunction({
             finalizeContentBlocks(result.contentBlocks);
           }
 
+          const servedModelId =
+            getServedFallbackModelId(result.contentBlocks) ?? modelId;
+          if (!wasAborted && result.usage) {
+            recordReportedPromptUsage({
+              assistantMessageId,
+              modelId: servedModelId,
+              promptTokens:
+                result.usage.inputTokens +
+                (result.usage.cacheReadInputTokens ?? 0) +
+                (result.usage.cacheCreationInputTokens ?? 0),
+              requestMessages: conversationHistory,
+            });
+          }
+
           // Finalize the assistant message with OpenAI message ID and phase if available
           finalizeAssistantMessage({
             openaiMessageId: result.openaiMessageId,
@@ -365,13 +411,9 @@ export function createDoSendFunction({
             wasAborted,
             usedApiProvider: result.usedApiProvider,
             toolUses: result.toolUses,
-            geminiReplayMetadata: result.geminiNativeContent
-              ? {
-                  geminiNativeContent: result.geminiNativeContent,
-                  modelId,
-                  apiProvider: result.usedApiProvider,
-                }
-              : undefined,
+            modelId: servedModelId,
+            reasoningEffort: servedReasoningEffort,
+            geminiNativeContent: result.geminiNativeContent,
           });
           // Note: Tool cancellation errors are handled by stopAgent() to avoid duplication
 
@@ -426,6 +468,7 @@ export function createDoSendFunction({
         ) => {
           llmCall.recordFirstToken();
           updateToolCallInput(id, partialInput);
+          observeScript(id, undefined, partialInput);
           // Mark that the model is actively constructing tool invocations
           setState((prev) => ({
             ...prev,
@@ -470,16 +513,17 @@ export function createDoSendFunction({
             return prev;
           });
         },
-        onThinkingDelta: (blockIndex: number, delta: string) => {
+        onThinkingDelta: (blockIndex, delta, options) => {
           llmCall.recordFirstToken();
           // Append thinking delta progressively during streaming
           // This ensures thinking appears in UI before text/tools
-          appendThinkingDelta(blockIndex, delta);
+          appendThinkingDelta(blockIndex, delta, options?.progressUpdate);
           agentEventBus.emit(AgentEvent.ThinkingTextDelta, {
             messageId: assistantMessageId,
             blockIndex,
             textDelta: delta,
             sessionId,
+            ...(options?.progressUpdate && { progressUpdate: true }),
           });
         },
         onContentBlockComplete: (blockIndex: number, block) => {
@@ -494,6 +538,7 @@ export function createDoSendFunction({
               blockIndex,
               sessionId,
               durationMs,
+              ...(block.progressUpdate && { progressUpdate: true }),
             });
           } else if (block.type === 'text') {
             markTextComplete(blockIndex);
@@ -515,8 +560,14 @@ export function createDoSendFunction({
             logInfo('[Agent] addReasoningBlock not provided!');
           }
         },
-        onReasoningEffortChange,
-        onRequestHistoryPrepared,
+        onReasoningEffortChange: (from, to) => {
+          servedReasoningEffort = to;
+          onReasoningEffortChange?.(from, to);
+        },
+        onToolCatalogResolved: (descriptors) => {
+          advertisedMcpTools = advertisedMcpToolsOf(descriptors);
+          onToolCatalogResolved?.(advertisedMcpTools);
+        },
         onPromptCacheSessionIdResolved,
 
         onToolUseDetected: (toolUse: {
@@ -536,14 +587,12 @@ export function createDoSendFunction({
             toolUse.thoughtSignature,
             toolUse.namespace
           );
-          // Increment tool use count during streaming
           setState((prev) => ({
             ...prev,
             status: {
               ...prev.status,
               state: AgentStatusState.Streaming,
               invokingTools: true,
-              toolUseCount: (prev.status.toolUseCount ?? 0) + 1,
             },
           }));
 
@@ -553,6 +602,10 @@ export function createDoSendFunction({
             input: toolUse.input,
             sessionId,
           });
+          // A client places a Script's preview on the newest block with its
+          // id, which the start creates; a preview sent first lands on an
+          // earlier turn's Script that reused the id.
+          observeScript(toolUse.id, toolUse.name, toolUse.input);
           // Start carries the initial input, so deltas arriving inside the
           // first window coalesce onto the trailing timer.
           const existing = pendingToolCallProgress.get(toolUse.id);
@@ -596,9 +649,11 @@ export function createDoSendFunction({
         llmCall
       );
       llmCall.end({ result });
+      getScriptOracle().settleSession(sessionId);
       return result;
     } catch (error) {
       llmCall.end({ error });
+      getScriptOracle().releaseSession(sessionId);
       throw error;
     }
   };

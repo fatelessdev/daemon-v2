@@ -6,6 +6,7 @@ import { getFactoryDirName } from '@factory/utils/environment';
 import { buildSkillCreationPrompt } from '@factory/utils/skills';
 
 import { CommandContext, CommandResult, SlashCommand } from '@/commands/types';
+import { areAutomationMemoryToolsEnabled } from '@/feature-flags/service';
 import { MessageType } from '@/hooks/enums';
 import type { SkillCreatorMessageComponents } from '@/hooks/skill-creation/types';
 import { getI18n } from '@/i18n';
@@ -66,6 +67,10 @@ export async function getSkillCreatorMessage(
       personalSkillsDir: `${factoryDir}/skills`,
       sessionsDir: `${factoryDir}/sessions`,
       existingSkillFilePaths,
+      // What registers EditAutomationFiles in a session this machine's
+      // droid runs. A session on another machine checks for the tool itself,
+      // as the prompt asks.
+      automationSkillsEnabled: areAutomationMemoryToolsEnabled(),
     }),
   };
 }

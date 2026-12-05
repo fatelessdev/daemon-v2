@@ -3,13 +3,20 @@ import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getCustomerPremOrigin } from '@factory/runtime/auth';
 import { subscribeFeatureFlagChanges } from '@factory/runtime/feature-flags';
-import { startFactorydCgroupMonitor } from '@factory/runtime/shell';
+import {
+  FactorydToolsIsolation,
+  startFactorydCgroupMonitor,
+  startFactorydMemoryGuard,
+} from '@factory/runtime/shell';
+import { assertCustomerRelayUrl } from '@factory/utils/computers';
 
 import { DaemonServer } from './server/daemon-server';
-import { FactoryApiClient } from './services/ApiClient';
-import { ensureManagedFactorydUnit } from './services/ensureManagedFactorydUnit';
+import {
+  ensureManagedFactorydUnit,
+  relaunchManagedFactoryd,
+} from './services/ensureManagedFactorydUnit';
 import { ensureManagedLoginShellEnv } from './services/ensureManagedLoginShellEnv';
-import { ensureProvisionedRepoTrust } from './services/ensureProvisionedRepoTrust';
+import { FactorydStartOutcome } from './services/enums';
 
 import type { DaemonConfig } from './server/types';
 import type { DaemonCoreConfig } from './types';
@@ -21,6 +28,42 @@ import type { RelayCloseCode } from '@factory/common/shared';
  * contended systemd) can never hold the daemon's shutdown hostage.
  */
 const SELF_HEAL_DRAIN_TIMEOUT_MS = 3_000;
+
+/**
+ * How long an admitted start waits for its first unit pass before serving
+ * without it. The image's factoryd unit is `Type=notify` with
+ * `TimeoutStartSec=120`, and the pass's 26 sudo commands may each take up to
+ * their 10 s timeout, so an unbounded wait could fail the start job.
+ */
+const RELAUNCH_DECISION_TIMEOUT_MS = 30_000;
+
+/**
+ * The admitted first pass's outcome, or Serve once stop() began or the pass
+ * outlasted {@link RELAUNCH_DECISION_TIMEOUT_MS}. A pass that serves late
+ * still publishes its files for the next start, as every later pass does.
+ */
+async function decideFirstStart(
+  stopped: Promise<void>,
+  initialPass: Promise<FactorydStartOutcome>
+): Promise<FactorydStartOutcome> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const undecided = new Promise<FactorydStartOutcome>((resolve) => {
+    timer = setTimeout(() => {
+      logWarn('[Daemon] Factoryd unit pass undecided; serving without it', {
+        timeout: RELAUNCH_DECISION_TIMEOUT_MS,
+      });
+      resolve(FactorydStartOutcome.Serve);
+    }, RELAUNCH_DECISION_TIMEOUT_MS);
+  });
+  try {
+    return (
+      (await Promise.race([stopped, initialPass, undecided])) ??
+      FactorydStartOutcome.Serve
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * DaemonCore is the main entry point for running a daemon instance.
@@ -55,15 +98,31 @@ export class DaemonCore {
   private parentPidInterval: ReturnType<typeof setInterval> | null = null;
 
   /**
-   * Best-effort self-heal migrations kicked off (but not awaited) in `start()`
-   * so they stay off the readiness-critical path. Tracked here rather than left
-   * as floating promises, and joined in `stop()` so shutdown never interrupts
-   * an in-flight unit/profile rewrite. The tasks catch internally, so awaiting
+   * Best-effort self-heal migrations started in `start()`, which awaits only
+   * an admitted daemon's first unit pass. Tracked here rather than left as
+   * floating promises, and joined in `stop()` so shutdown never interrupts an
+   * in-flight unit/profile rewrite. The tasks catch internally, so awaiting
    * them never rejects.
    */
-  private selfHealTasks: Array<Promise<void>> = [];
+  private selfHealTasks: Array<Promise<unknown>> = [];
 
-  private stopCgroupMonitor: (() => void) | undefined;
+  /**
+   * The instance's one lifetime, aborted first in `stop()`. Once it is
+   * aborted, `start()` acquires nothing more and requests no factoryd
+   * relaunch, whatever a unit pass it already awaited returned, and the
+   * server's startup unwinds through its own rollback. systemd's SIGTERM
+   * usually reaches `stop()` before a relaunch request returns.
+   */
+  private readonly lifetime = new AbortController();
+
+  /** Settles when {@link lifetime} aborts; wakes an admitted `start()`. */
+  private readonly stopped = new Promise<void>((resolve) => {
+    this.lifetime.signal.addEventListener('abort', () => resolve(), {
+      once: true,
+    });
+  });
+
+  private stopToolsMonitors: (() => void) | undefined;
 
   private unsubscribeCgroupAdmission: (() => void) | undefined;
 
@@ -71,16 +130,27 @@ export class DaemonCore {
     const runtimeAuthConfig = config.runtimeAuthConfig;
     const origin = getCustomerPremOrigin(runtimeAuthConfig);
     if (origin) {
+      if (runtimeAuthConfig.airgapEnabled && config.relay) {
+        throw new MetaError(
+          'Remote Control is unavailable in air-gapped mode.'
+        );
+      }
+      // A provisioned computer is reachable only through its startup Relay,
+      // which the host resolved from the Prem-authorized computer record.
+      const relayComputer =
+        config.machineType === MachineType.Computer && config.relay;
       if (
-        config.relay ||
         config.relayCapable ||
+        (config.relay && !relayComputer) ||
         (config.machineType !== undefined &&
-          config.machineType !== MachineType.Local) ||
+          config.machineType !== MachineType.Local &&
+          !relayComputer) ||
         (config.host !== undefined &&
           !['localhost', '127.0.0.1', '::1'].includes(config.host))
       ) {
         throw new MetaError('Customer deployments support local daemons only.');
       }
+      if (config.relay) assertCustomerRelayUrl(config.relay.relayUrl, origin);
     }
     this.config = {
       ...config,
@@ -95,65 +165,99 @@ export class DaemonCore {
    * Initialize and start the daemon server.
    */
   async start(): Promise<void> {
+    if (this.lifetime.signal.aborted) return;
     // On managed computers, kick off the best-effort self-heal migrations
     // (existing computers reach these via auto-update):
     // - ensureManagedLoginShellEnv: interactive `droid` over SSH uses the
     //   machine API key instead of prompting a sign-in.
-    // - ensureManagedFactorydUnit: reconcile the systemd unit (NotifyAccess=main
-    //   + memory hardening). It never restarts factoryd and only needs to land
-    //   before the next restart.
-    // - ensureProvisionedRepoTrust: one-time trust of the repos cloned during
-    //   provisioning, for computers whose clone step did not do it.
-    // All are started before the first `await` so they are tracked in
+    // - ensureManagedFactorydUnit: publish factoryd's managed drop-in
+    //   (NotifyAccess=main + memory hardening + session bus), the session bus
+    //   unit, and the stock or bootstrap ExecStart. Limits apply at its
+    //   daemon-reload, the environment and ExecStart at factoryd's next start.
+    //   An admitted daemon awaits this first pass or stop(), whichever comes
+    //   first. When systemd launched the daemon without the bootstrap, the
+    //   pass resolves Relaunch and this start brings that bootstrap launch
+    //   forward: it relaunches factoryd and parks until stop() without
+    //   opening a transport. Later passes never restart factoryd.
+    // Both are started before the first `await` so they are tracked in
     // selfHealTasks up front; otherwise a stop() that interleaves during
     // server.start() could drain the list before a task is pushed, leaving it
-    // un-joined. They are not awaited here, so they stay off the
-    // readiness-critical path, and are joined in stop().
+    // un-joined. Apart from that admitted first pass they are not awaited
+    // here, so they stay off the readiness-critical path, and are joined in
+    // stop().
     if (this.config.machineType === MachineType.Computer) {
-      this.stopCgroupMonitor = startFactorydCgroupMonitor();
-      let previousAdmission = this.config.managedCgroupIsolation?.() ?? false;
-      let reconciliation = ensureManagedFactorydUnit(undefined, {
-        cgroupIsolation: previousAdmission,
+      const reserveOverride = this.config.managedCgroupReserveOverride;
+      const isCgroupAdmitted = () =>
+        this.config.toolsIsolation?.() === FactorydToolsIsolation.Cgroup;
+      const isGuardAdmitted = () =>
+        this.config.toolsIsolation?.() === FactorydToolsIsolation.Guard;
+      const stopCgroupMonitor = startFactorydCgroupMonitor();
+      // A guard admitted later waits for the next start, as cgroup placement does.
+      const stopMemoryGuard = isGuardAdmitted()
+        ? startFactorydMemoryGuard({ admitted: isGuardAdmitted })
+        : () => {};
+      this.stopToolsMonitors = () => {
+        stopCgroupMonitor();
+        stopMemoryGuard();
+      };
+      const admittedAtStart = isCgroupAdmitted();
+      let previousAdmission = admittedAtStart;
+      const initialPass = ensureManagedFactorydUnit(undefined, {
+        cgroupIsolation: admittedAtStart,
+        reserveOverride,
       });
-      if (this.config.managedCgroupIsolation) {
+      let reconciliation = initialPass;
+      if (this.config.toolsIsolation) {
         this.unsubscribeCgroupAdmission = subscribeFeatureFlagChanges(() => {
-          const admitted = this.config.managedCgroupIsolation?.() ?? false;
+          const admitted = isCgroupAdmitted();
           if (admitted === previousAdmission) return;
           previousAdmission = admitted;
           // Serialize admission changes with the first install so a rollback
           // cannot race an older admitted write back onto disk.
           reconciliation = reconciliation.then(() =>
-            ensureManagedFactorydUnit(undefined, { cgroupIsolation: admitted })
+            ensureManagedFactorydUnit(undefined, {
+              cgroupIsolation: admitted,
+              reserveOverride,
+            })
           );
           this.selfHealTasks.push(reconciliation);
         });
       }
       this.selfHealTasks.push(
         ensureManagedLoginShellEnv(this.config.homeDir),
-        reconciliation,
-        ensureProvisionedRepoTrust({
-          computerId: this.config.machineId,
-          apiClient: new FactoryApiClient(
-            this.config.runtimeAuthConfig,
-            this.config.resolveOperation
-          ),
-        })
+        reconciliation
       );
+      // The pass outlives this lifetime, since stop() drains it, so it only
+      // decides; a restart requested after stop() would cancel the operator's
+      // stop job and launch a replacement daemon.
+      if (
+        admittedAtStart &&
+        (await decideFirstStart(this.stopped, initialPass)) ===
+          FactorydStartOutcome.Relaunch &&
+        !this.lifetime.signal.aborted &&
+        (await relaunchManagedFactoryd()) === FactorydStartOutcome.Relaunch
+      )
+        await this.stopped;
     }
+    if (this.lifetime.signal.aborted) return;
 
     const serverConfig = this.buildServerConfig();
 
     this.server = new DaemonServer(serverConfig);
     try {
-      await this.server.start();
+      await this.server.start(this.lifetime.signal);
     } catch (err) {
       this.server = null;
       this.unsubscribeCgroupAdmission?.();
       this.unsubscribeCgroupAdmission = undefined;
-      this.stopCgroupMonitor?.();
-      this.stopCgroupMonitor = undefined;
+      this.stopToolsMonitors?.();
+      this.stopToolsMonitors = undefined;
       throw err;
     }
+    // A stop() that began while the server started has already cleared the
+    // monitors; the server either rolled its startup back or is stopped by
+    // that stop().
+    if (this.lifetime.signal.aborted) return;
 
     if (this.config.parentPid != null) {
       this.startParentPidMonitor();
@@ -189,10 +293,11 @@ export class DaemonCore {
    * @param closeCode reported to relay clients; see {@link RelayCloseCode}.
    */
   async stop(closeCode?: RelayCloseCode): Promise<void> {
+    this.lifetime.abort();
     this.unsubscribeCgroupAdmission?.();
     this.unsubscribeCgroupAdmission = undefined;
-    this.stopCgroupMonitor?.();
-    this.stopCgroupMonitor = undefined;
+    this.stopToolsMonitors?.();
+    this.stopToolsMonitors = undefined;
     this.stopLivenessMonitor();
     this.stopParentPidMonitor();
 
@@ -351,9 +456,13 @@ export class DaemonCore {
       debug: this.config.debug ?? false,
       droidExecPath: this.config.droidExecPath,
       agentHostFactory: this.config.agentHostFactory,
+      startConfigPull: this.config.startConfigPull,
+      onAuthenticatedConnection: this.config.onAuthenticatedConnection,
       discoverConfigInstructions: this.config.discoverConfigInstructions,
       areSettingsWritesProhibited: this.config.areSettingsWritesProhibited,
+      testCustomModel: this.config.testCustomModel,
       prepareDroidChildLaunch: this.config.prepareDroidChildLaunch,
+      connectSharedSessionPeer: this.config.connectSharedSessionPeer,
       resolveRipgrepPath: this.config.resolveRipgrepPath,
       isProductionTier: this.config.isProductionTier,
       apiBaseUrl: this.config.apiBaseUrl,
@@ -365,10 +474,12 @@ export class DaemonCore {
       shell: this.config.shell,
       loginShellEnv: this.config.loginShellEnv,
       version: this.config.version ?? 'unknown',
+      releaseVersion: this.config.releaseVersion,
       machineId: this.config.machineId,
       machineType: this.config.machineType,
       scmCredentialMode: this.config.scmCredentialMode,
       scmCredentialPremOrigin: this.config.scmCredentialPremOrigin,
+      onScmCredentialsChanged: this.config.onScmCredentialsChanged,
       testingBypassTokenPassword: this.config.testingBypassTokenPassword,
       relay: this.config.relay,
       relayCapable: this.config.relayCapable,
@@ -376,9 +487,12 @@ export class DaemonCore {
       getFreshHostIdentity: this.config.getFreshHostIdentity,
       getComputerIdentity: this.config.getComputerIdentity,
       onIdleUpdate: this.config.onIdleUpdate,
+      maxSessions: this.config.maxSessions,
       sessionTimeoutMsOverride: this.config.sessionTimeoutMsOverride,
+      heartbeatIntervalMsOverride: this.config.heartbeatIntervalMsOverride,
+      checkInDelayMsOverride: this.config.checkInDelayMsOverride,
       shouldRetainSessionForCleanup: this.config.shouldRetainSessionForCleanup,
-      softwareFactoryWorkstream: this.config.softwareFactoryWorkstream,
+      canReclaimSession: this.config.canReclaimSession,
     };
 
     if (this.config.ipcOnly) {

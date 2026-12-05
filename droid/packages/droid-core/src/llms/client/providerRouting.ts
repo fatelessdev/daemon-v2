@@ -12,10 +12,11 @@ import {
   ModelApiEndpoint,
   resolveCustomModelCapabilityId,
 } from '@factory/utils/llm';
+import { isOpenAIPlatformApiProvider } from '@factory/utils/llm/providers/openai';
 
+import { getLeasedCredentialProvider } from '../provider/leased-credentials';
 import { BEDROCK_LEGACY_TOOL_STREAMING_MODEL } from './constants';
 import { EagerInputStreamingCapability, ProviderRoute } from './enums';
-import { getLeasedCredentialProvider } from '../provider/leased-credentials';
 
 import type { ManagedLlmProxyUrls } from './types';
 import type { CustomModel } from '@factory/common/settings';
@@ -149,6 +150,78 @@ export function supportsMidConversationToolChanges(
   );
 }
 
+/**
+ * Whether a request can carry in-band effort changes (see
+ * `planMidConversationEffort`). Requires a model whose registry entry opts
+ * in (`LLMModelConfig.supportsMidConversationEffortChanges`) and an
+ * ApiProvider that accepts OpenAI's `configuration_update` items: OpenAI,
+ * Azure OpenAI and Databricks. Bedrock's and Snowflake's Responses endpoints
+ * reject them for the same models. Claude is absent: it holds a change made
+ * inside a tool loop until the next user message with new input, and a
+ * top-level effort change keeps its cached prefix.
+ */
+export function supportsMidConversationEffortChanges(
+  provider: ApiProvider | undefined,
+  modelConfig:
+    | Pick<LLMModelConfig, 'supportsMidConversationEffortChanges'>
+    | undefined
+): boolean {
+  return (
+    modelConfig?.supportsMidConversationEffortChanges === true &&
+    (provider === ApiProvider.OPENAI ||
+      provider === ApiProvider.AZURE_OPENAI ||
+      provider === ApiProvider.DATABRICKS)
+  );
+}
+
+/**
+ * Whether a Responses request sends the reminder rows the harness wrote in
+ * full as `developer` messages. Requires a built-in OpenAI model and an
+ * ApiProvider whose wire accepts mid-conversation developer messages: OpenAI
+ * and Azure OpenAI both document the role. Bedrock, Snowflake and Databricks
+ * are absent until their OpenAI-compatible endpoints are verified. A custom
+ * model can fuzzy-match a registry entry without being served by its
+ * provider, so it always keeps user-role reminders.
+ */
+export function supportsDeveloperRoleSystemReminders(
+  provider: ApiProvider | undefined,
+  modelConfig: Pick<LLMModelConfig, 'provider'> | undefined,
+  { isCustomModel }: { isCustomModel: boolean }
+): boolean {
+  return (
+    !isCustomModel &&
+    modelConfig?.provider === ModelProvider.OPENAI &&
+    isOpenAIPlatformApiProvider(provider)
+  );
+}
+
+/**
+ * Whether an Anthropic Messages request sends the reminder rows the harness
+ * wrote in full as mid-conversation `system` messages. Requires a model whose
+ * registry entry opts in (`LLMModelConfig.supportsMidConversationSystemMessages`;
+ * models without it reject the role with a 400) and an ApiProvider that
+ * serves the role for those models: the Claude API, Vertex, Bedrock and
+ * Azure Foundry. Snowflake and other wire-compatible providers are absent. A
+ * custom model can fuzzy-match a registry entry without being served by its
+ * provider, so it always keeps user-role reminders.
+ */
+export function supportsMidConversationSystemMessages(
+  provider: ApiProvider | undefined,
+  modelConfig:
+    | Pick<LLMModelConfig, 'supportsMidConversationSystemMessages'>
+    | undefined,
+  { isCustomModel }: { isCustomModel: boolean }
+): boolean {
+  return (
+    !isCustomModel &&
+    modelConfig?.supportsMidConversationSystemMessages === true &&
+    (provider === ApiProvider.ANTHROPIC ||
+      provider === ApiProvider.VERTEX_ANTHROPIC ||
+      provider === ApiProvider.BEDROCK_ANTHROPIC ||
+      provider === ApiProvider.AZURE_ANTHROPIC)
+  );
+}
+
 function isOpenAIClientToolSearchModel(modelId: string): boolean {
   const version = /(?:^|[._-])gpt[._-]?(\d+)(?:[.-](\d+))?/i.exec(modelId);
   if (version === null) return false;
@@ -196,8 +269,6 @@ export function supportsOpenAIClientToolSearch(
  *
  * Note: Google is NOT included here because it uses the Gemini native API
  * (`/api/llm/g/v1/generate`) with raw fetch + SSE, not the OpenAI SDK.
- * However, Google still creates an OpenAI client as a placeholder — see
- * {@link needsOpenAIClient} for that broader check.
  */
 function isOpenAICompatibleProvider(modelProvider: ModelProvider): boolean {
   return (
@@ -251,39 +322,6 @@ export function isFireworksAnthropicCompatModel(
     );
     return false;
   }
-}
-
-/**
- * Determine whether the Anthropic SDK should be used for the given model.
- * Returns true for native Anthropic models and Fireworks Anthropic-compat models.
- * Returns false for Google (uses Gemini native), OpenAI/XAI (uses responses API),
- * and Factory/Generic (uses chat completions).
- */
-export function shouldUseAnthropicSDK(
-  modelId: string,
-  modelProvider: ModelProvider
-): boolean {
-  if (isFireworksAnthropicCompatModel(modelId, modelProvider)) return true;
-  if (isGoogleProvider(modelProvider)) return false;
-  return !isOpenAICompatibleProvider(modelProvider);
-}
-
-/**
- * Whether a model provider needs an OpenAI client instance.
- * Returns true for OPENAI, XAI, FACTORY, GENERIC, **and GOOGLE**.
- *
- * Google is included because `useLLMStreaming` creates an OpenAI client as a
- * placeholder for the base URL / header setup, even though Gemini actually
- * sends requests via raw fetch to `/api/llm/g/v1/generate`.
- *
- * Note: Fireworks Anthropic-compat models (FACTORY with Anthropic wire format)
- * should be checked via `shouldUseAnthropicSDK` **first** — this function
- * does not account for them and would return `true` for their FACTORY provider.
- */
-export function needsOpenAIClient(modelProvider: ModelProvider): boolean {
-  return (
-    isOpenAICompatibleProvider(modelProvider) || isGoogleProvider(modelProvider)
-  );
 }
 
 /**
@@ -351,7 +389,7 @@ export function getProxyBaseURL(
   if (isFireworksAnthropicCompatModel(modelId, modelProvider)) {
     return proxyUrls.anthropicMessagesBaseUrl;
   }
-  // Google gets /o/v1 because useLLMStreaming creates an OpenAI client
+  // Google gets /o/v1 because AgentLoop creates an OpenAI client
   // as a placeholder, even though Gemini uses raw fetch to a different endpoint.
   if (
     isOpenAICompatibleProvider(modelProvider) ||

@@ -25,6 +25,8 @@ export const McpServerStatusInfoSchema = z.object({
   status: z.nativeEnum(McpServerStatus),
   source: z.nativeEnum(SettingsLevel),
   isManaged: z.boolean(),
+  /** Read it with {@link canMemberToggleMcpServer}: an older daemon omits it. */
+  memberCanToggle: z.boolean().optional(),
   blockedByPolicy: z.boolean().optional(),
   error: z.string().optional(),
   toolCount: z.number().optional(),
@@ -35,6 +37,21 @@ export const McpServerStatusInfoSchema = z.object({
   pendingAuthMessage: z.string().optional(),
   pendingAuthState: z.string().optional(),
 });
+
+/**
+ * Whether the member can turn the server off or on. The daemon decides when it
+ * sends `memberCanToggle`. A daemon that predates the field (a remote computer
+ * on an older build) omits it, and the rule of that daemon then applies: every
+ * server but an organization one can be toggled.
+ */
+export function canMemberToggleMcpServer(
+  server: Pick<
+    z.infer<typeof McpServerStatusInfoSchema>,
+    'source' | 'memberCanToggle'
+  >
+): boolean {
+  return server.memberCanToggle ?? server.source !== SettingsLevel.Org;
+}
 
 // MCP status summary (shared between LIST_MCP_SERVERS result and MCP_STATUS_CHANGED notification)
 export const McpStatusSummarySchema = z.object({
@@ -66,6 +83,8 @@ export const McpRegistryServerSchema = McpRegistryServerBaseSchema.merge(
     displayName: z.string().optional(),
     note: z.string().optional(),
     logoUrl: z.string().optional(),
+    /** Shown as disabled; the daemon refuses to start it. An older daemon omits it. */
+    blockedByPolicy: z.boolean().optional(),
   });
 
 // MCP tool entity

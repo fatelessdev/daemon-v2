@@ -25,13 +25,18 @@ export const GOOGLE_CHAT_APP_COMMANDS: Readonly<
     slashCommand: '/stop',
     description: "Stop Factory's run in this thread",
   },
+  [GoogleChatAppCommand.Bug]: {
+    id: 4,
+    slashCommand: '/bug',
+    description: 'Report a bug (only visible to you)',
+  },
 };
 
 /**
  * The only scope the Workspace admin connect flow requests: it reads the
- * Workspace customer ID (the `user.domainId` on Chat events) and primary
- * domain from the Admin SDK. Only Workspace admins can use it, which is what
- * makes the flow admin-only. Each hosted app's OAuth consent screen must list
+ * Workspace customer ID and primary domain from the Admin SDK (the ID is
+ * stored in the `user.domainId` form Chat events carry). Only Workspace admins
+ * can use it, which is what makes the flow admin-only. Each hosted app's OAuth consent screen must list
  * it under Data Access, where Google classifies it as sensitive.
  */
 export const GOOGLE_CHAT_CONNECT_SCOPE =

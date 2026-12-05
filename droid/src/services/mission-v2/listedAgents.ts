@@ -1,6 +1,6 @@
-import { MissionV2SessionKind } from '@factory/common/session';
 import { SessionStateEvent } from '@factory/daemon-sdk/session';
 import { LOCAL_MACHINE_ID } from '@factory/droid-sdk-core/protocol/daemon';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
 import { logWarn } from '@factory/logging';
 import { promisePool } from '@factory/utils/promise';
 
@@ -134,7 +134,7 @@ export class ListedMissionAgents {
    */
   awaitsAgents(lead: Droid, listedLeads: ReadonlySet<string>): boolean {
     return (
-      lead.mission?.kind === MissionV2SessionKind.Orchestrator &&
+      isMissionV2Lead(lead.mission) &&
       isRegistered(lead) &&
       !listedLeads.has(lead.sessionId) &&
       !this.deps.isMissionHeld(lead.sessionId)
@@ -156,7 +156,7 @@ export class ListedMissionAgents {
     this.active = true;
     const next = new Map<string, FollowedLead>();
     for (const lead of leads) {
-      if (lead.mission?.kind !== MissionV2SessionKind.Orchestrator) continue;
+      if (!isMissionV2Lead(lead.mission)) continue;
       const known = this.followed.get(lead.sessionId);
       const sameMachine = known?.lead.machineId === lead.machineId;
       // A held mission's roster lists it meanwhile; once let go it is listed

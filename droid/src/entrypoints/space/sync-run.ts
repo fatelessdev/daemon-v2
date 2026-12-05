@@ -6,6 +6,7 @@ import {
   printJson,
   readDocumentInput,
   readTextInput,
+  refuseDocCommentPath,
   runAndExit,
 } from '@/entrypoints/space/run';
 import type {
@@ -304,6 +305,8 @@ export async function runWriteDocument(
 ): Promise<void> {
   await runAndExit(async () => {
     assertSpaceId(spaceId);
+    refuseDocCommentPath(docPath);
+
     if (
       (options.documentId === undefined) !==
       (options.expectedVersion === undefined)

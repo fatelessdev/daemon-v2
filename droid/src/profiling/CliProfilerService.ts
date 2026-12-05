@@ -77,17 +77,55 @@ function writeJson(filePath: string, value: unknown): void {
   fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-function percentile(values: number[], p: number): number {
-  if (values.length === 0) {
+// Random-pivot Hoare quickselect: expected linear time on any input, and
+// equal frame times split across the pivot instead of degrading the scan.
+// Reorders `values` in place to place the requested rank; callers pass an
+// array they own.
+function selectRankInPlace(values: number[], rank: number): number {
+  let left = 0;
+  let right = values.length - 1;
+  while (left < right) {
+    const pivot =
+      values[left + Math.floor(Math.random() * (right - left + 1))]!;
+    let i = left;
+    let j = right;
+    while (i <= j) {
+      while (values[i]! < pivot) i++;
+      while (values[j]! > pivot) j--;
+      if (i <= j) {
+        const swap = values[i]!;
+        values[i] = values[j]!;
+        values[j] = swap;
+        i++;
+        j--;
+      }
+    }
+    if (rank <= j) right = j;
+    else if (rank >= i) left = i;
+    else return values[rank]!;
+  }
+  return values[rank]!;
+}
+
+/**
+ * Nearest-rank percentile of `project` over `items`, which stay as read. The
+ * projector's values go into the one array this builds and reorders, so no
+ * caller-owned collection is written.
+ */
+function nearestRankPercentile<T>(
+  items: readonly T[],
+  project: (item: T) => number,
+  p: number
+): number {
+  if (items.length === 0) {
     return 0;
   }
-
-  const sorted = [...values].sort((a, b) => a - b);
+  const values = items.map(project);
   const index = Math.min(
-    sorted.length - 1,
-    Math.max(0, Math.ceil((p / 100) * sorted.length) - 1)
+    values.length - 1,
+    Math.max(0, Math.ceil((p / 100) * values.length) - 1)
   );
-  return Number(sorted[index]!.toFixed(3));
+  return Number(selectRankInPlace(values, index).toFixed(3));
 }
 
 export class CliProfilerService {
@@ -488,8 +526,9 @@ export class CliProfilerService {
       external: latestResource?.external,
       arrayBuffers: latestResource?.arrayBuffers,
       cpuUtilization: latestResource?.cpuUtilization,
-      inkRenderP95: percentile(
-        this.inkRenderSamples.map((sample) => sample.renderTime),
+      inkRenderP95: nearestRankPercentile(
+        this.inkRenderSamples,
+        (sample) => sample.renderTime,
         95
       ),
       inkRenderLast: latestInk?.renderTime,

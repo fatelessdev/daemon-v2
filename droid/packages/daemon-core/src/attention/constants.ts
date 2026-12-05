@@ -20,6 +20,24 @@ export const ATTENTION_OUTBOX_MAX_EVENTS = 2_000;
  * are exempt so their revisions stay monotonic.
  */
 export const ATTENTION_OUTBOX_MAX_REVISIONS = 10_000;
+/**
+ * An outbox at capacity evicts on every append, so evictions are reported in
+ * windows: one warning per interval, or sooner once this many have piled up,
+ * naming at most this many of the sessions they came from.
+ */
+export const ATTENTION_OUTBOX_EVICTION_LOG_INTERVAL_MS = 60 * 1_000;
+export const ATTENTION_OUTBOX_EVICTION_LOG_MAX_COUNT = 100;
+export const ATTENTION_OUTBOX_EVICTION_LOG_MAX_SESSIONS = 10;
+/**
+ * Requests one session may raise in a window before the producer stops
+ * filing them for the rest of it. A healthy session asks a handful of
+ * questions an hour; the fleet's evictions came from a few sessions
+ * raising hundreds of thousands, and nothing they filed past the first few
+ * hundred could have been read. Resolutions and terminations still go
+ * through, so whatever did reach the inbox is still closed.
+ */
+export const ATTENTION_REQUEST_BURST_LIMIT = 200;
+export const ATTENTION_REQUEST_BURST_WINDOW_MS = 10 * 60 * 1_000;
 
 export const ATTENTION_PUBLISH_BACKOFF_MIN_MS = 1_000;
 export const ATTENTION_PUBLISH_BACKOFF_MAX_MS = 5 * 60 * 1_000;
@@ -30,6 +48,13 @@ export const ATTENTION_PUBLISH_BACKOFF_MAX_MS = 5 * 60 * 1_000;
  * configuration changes.
  */
 export const ATTENTION_PUBLISH_AUTH_PAUSE_MS = 5 * 60 * 1_000;
+/**
+ * How long the host found for an organization other than the active one is
+ * trusted before `whoami` is asked again. Organizations change region or
+ * gain a Prem host rarely, and a host that refuses the organization (451)
+ * forgets the route at once.
+ */
+export const ATTENTION_ROUTE_TTL_MS = 60 * 60 * 1_000;
 /**
  * Transient failures one session's head batch may accumulate before the
  * publisher stops retrying it in line: roughly twenty minutes at the backoff
@@ -44,6 +69,8 @@ export const ATTENTION_PUBLISH_AUTH_PAUSE_MS = 5 * 60 * 1_000;
 export const ATTENTION_PUBLISH_MAX_CONSECUTIVE_FAILURES = 12;
 
 export const ATTENTION_SNAPSHOT_DEBOUNCE_MS = 2_000;
+/** Wait before the one retry a snapshot gets after a transient failure. */
+export const ATTENTION_SNAPSHOT_RETRY_DELAY_MS = 1_000;
 /**
  * How long emission and snapshots stay paused after the backend reports the
  * recipient is disabled (flag off or non-human principal). Every daemon of
@@ -55,6 +82,12 @@ export const ATTENTION_SNAPSHOT_DEBOUNCE_MS = 2_000;
  * most one window late.
  */
 export const ATTENTION_RECIPIENT_DISABLED_PAUSE_MS = 4 * 60 * 60 * 1_000;
+/**
+ * Longest the backend's `retryAfterMs` hint is honored for: a recipient
+ * enabled after that still publishes within a week of a hint gone wrong.
+ */
+export const ATTENTION_RECIPIENT_DISABLED_PAUSE_MAX_MS =
+  7 * 24 * 60 * 60 * 1_000;
 
 /** Bound on how long graceful shutdown waits for the outbox to drain. */
 export const ATTENTION_FLUSH_TIMEOUT_MS = 3_000;

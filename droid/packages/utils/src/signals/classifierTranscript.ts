@@ -1,4 +1,7 @@
-import { serializeConversation } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  isWorkstreamSetupMessage,
+  serializeConversation,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import {
   LOCAL_SIGNALS_RUBRIC_MULTIPLE_ARTIFACTS,
@@ -95,19 +98,24 @@ export function resolveRubricMultipleArtifacts(
  * bearing tool payloads shown) when `toolPayloads` is set, else the
  * abbreviated `serializeConversation` form. The one place both the CLI live
  * path and the signals-async engine turn a message window into classifier
- * text, so the two cannot drift in what the model sees of tool calls.
+ * text, so the two cannot drift in what the model sees of tool calls. A
+ * workstream's setup row is a user message the user never said, so it is
+ * left out.
  */
 export function serializeClassifierWindow(
-  messages: readonly FactoryDroidMessage[],
+  window: readonly FactoryDroidMessage[],
   {
     toolPayloads,
     includeMessageIds,
     neutralLabels,
   }: SerializeClassifierWindowOptions
 ): string {
+  const messages = window.filter(
+    (message) => !isWorkstreamSetupMessage(message)
+  );
   return toolPayloads
     ? serializeForClassifier(messages, { includeMessageIds, neutralLabels })
-    : serializeConversation([...messages], {
+    : serializeConversation(messages, {
         abbreviateTools: true,
         includeMessageIds,
         neutralLabels,

@@ -1,13 +1,14 @@
 import { createHash } from 'node:crypto';
 
-import { SOFTWARE_FACTORY_CREATION_INTRO } from '@factory/common/api/software-factory';
-import { FactoryFeatureFlags } from '@factory/common/feature-flags';
+import { TurnTrigger } from '@factory/common/llm';
 import {
   DroidExecutionStatus,
+  MissionV2SessionKind,
+  REQUEST_INTERRUPTED_BY_SHUTDOWN_RESULT_TEXT,
   REQUEST_INTERRUPTED_BY_USER_RESULT_TEXT,
-  TOOL_EXECUTION_CANCELLED_BY_USER_RESULT_TEXT,
 } from '@factory/common/session';
 import { SessionTitleAutoStage } from '@factory/common/session/summary';
+import { TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT } from '@factory/common/sessionV2';
 import { FileEditToolProfile, type Skill } from '@factory/common/settings';
 import { NetworkFailureCause } from '@factory/droid-core/core/enums';
 import { providerClosedAssistantTurn } from '@factory/droid-core/llms/client/chunk-processing';
@@ -28,6 +29,7 @@ import { getProxyBaseURL } from '@factory/droid-core/llms/client/providerRouting
 import { StructuredOutputError } from '@factory/droid-core/llms/client/structured-output/errors';
 import { buildFinalMessageStructuredOutputInstruction } from '@factory/droid-core/llms/client/structured-output/prompts';
 import {
+  classifyLlmFailureFacts,
   classifyNetworkFailureCause,
   extractEmptyResponseTelemetry,
   FACTORY_402_REASON_USER_OVER_QUOTA,
@@ -37,14 +39,18 @@ import {
   isContentModerationError,
   isContextLimitError,
   isFallbackCreditRejection,
+  isNoActiveSubscription402Body,
   isOverloadedError,
+  getReasoningEffortPolicyRejectionMessage,
   isProxyGateForbiddenError,
+  isProxyInvalidModelError,
   isRequestTooLargeError,
   isThinkingSignatureError,
   isTimeoutError,
   LLMContentModerationError,
   LLMContextLengthExceededError,
   LLMEmptyResponseError,
+  LLMError,
   LLMOutputDegenerationError,
   LLMRequestTooLargeError,
 } from '@factory/droid-core/llms/errors';
@@ -52,12 +58,15 @@ import { ExplicitHeadersAnthropic } from '@factory/droid-core/llms/provider/anth
 import { isLeasedCredentialFailure } from '@factory/droid-core/llms/provider/index';
 import { ExplicitHeadersOpenAI } from '@factory/droid-core/llms/provider/openai/client';
 import { LanguageModelFinishReason } from '@factory/droid-core/streaming/enums';
+import { taskCliTool } from '@factory/droid-core/tools/definitions/cli/taskCli';
 import {
   AgentTurnCompletionReason,
   DroidWorkingState,
+  InterruptReason,
   MissionState,
   SessionNotificationType,
   StructuredOutputErrorCode,
+  type AddUserMessageParams,
   type OutputFormat,
   type ToolStreamingUpdate,
   SessionTitleUpdateType,
@@ -67,8 +76,17 @@ import {
   BillingPool,
   ModelID,
   ModelProvider,
+  type ReasoningEffort,
   type RouterID,
 } from '@factory/droid-sdk-core/protocol/llm';
+import { isMissionV2Lead } from '@factory/droid-sdk-core/protocol/session';
+import {
+  getStartedByTopLevelSessionId,
+  SESSION_TAG_PULL_REQUEST_LAYER_MANIFEST,
+  SESSION_TAG_SEMANTIC_DIFF,
+  type SessionOrigin,
+  type SessionTag,
+} from '@factory/droid-sdk-core/protocol/session';
 import {
   ContentBlock,
   DocumentSource,
@@ -76,35 +94,39 @@ import {
   FactoryDroidMessageWithCaching,
   MessageContentBlockType,
   type MessageAuthor,
+  type MessageMention,
   type MessageSender,
   MessageVisibility,
+  SystemNoticeKind,
   TextBlock,
   ThinkingBlock,
   ToolResultBlock,
   ToolUseBlock,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
+import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 import {
-  AutonomyMode,
-  ToolExecutionMode,
-} from '@factory/droid-sdk-core/protocol/shared';
-import {
+  getStopHookContinuationMessageId,
+  TOOL_LLM_ID_ASK_USER,
   TOOL_LLM_ID_START_MISSION_RUN,
   TOOL_LLM_ID_WAIT_FOR_SCRIPT,
 } from '@factory/droid-sdk-core/protocol/tools';
-import { resolveLocale } from '@factory/i18n';
 import {
   logInfo,
   logWarn,
   logException,
   Metrics,
   Metric,
+  runWithAttribution,
 } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { getAuthedUser, getCachedInferenceRegion } from '@factory/runtime/auth';
-import { getFlag } from '@factory/runtime/feature-flags';
+import {
+  getAuthedUser,
+  getCachedInferenceRegion,
+  getCachedPrincipalKind,
+} from '@factory/runtime/auth';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever } from '@factory/utils/errors';
-import { isAbortError } from '@factory/utils/function';
+import { isAbortError, raceWithAbort } from '@factory/utils/function';
 import { withTimeout } from '@factory/utils/function/timeout';
 import {
   approxTokensFromChars,
@@ -119,57 +141,102 @@ import {
 import {
   normalizeScriptProgressContent,
   toolResultDisplayText,
+  toolResultErrorMessage,
 } from '@factory/utils/messages';
-import { evaluateMissionAccess } from '@factory/utils/mission';
+import {
+  evaluateMissionAccess,
+  ORG_ACCESS_SETTINGS_UNVERIFIED_MESSAGE,
+  WORKSTREAMS_ACCESS_UNVERIFIED_MESSAGE,
+} from '@factory/utils/mission';
 import { findCustomModel, isBedrockCustomModel } from '@factory/utils/models';
 import { isModelAllowedInDeployment } from '@factory/utils/models/policy';
 import {
+  GENERATED_SESSION_SOURCES,
   getMissionV2SessionTagMetadata,
+  getPullRequestReviewTitleFormatter,
   hasAutomationSessionTag,
   hasMissionV2SessionTag,
   hasRemoteDelegationsSessionTag,
   hasSubagentSessionTag,
   isMissionV2LedgerOn,
+  isMissionV2ToolMessagingOn,
+  isSessionPlaceholderTitle,
+  isSessionTurnUserMessage,
 } from '@factory/utils/session';
+import { commitAgentMentions } from '@factory/utils/text';
 
 import {
+  catalogLedgerOf,
   isUnifiedToolsDeltaReminder,
   isUnifiedToolsReminder,
   planUnifiedCatalogAnnouncement,
-  rewriteReminderForToolExecutionMode,
 } from '@/agent/deferredTools';
 import { createDoSendFunction } from '@/agent/messaging';
 import {
+  getActiveModelRegistryProvider,
+  getQuietTurnReminder,
+  usesClaudeProgressUpdateCadence,
+} from '@/agent/progressUpdateCadence';
+import {
   assembleContextMessageContent,
   assembleRequestHistory,
+  findLatestOpenFileReminderAfterSummary,
   historyContainsCurrentDateReminderAfterSummary,
   historyContainsReminderAfterSummary,
   historyEndsWithLlmOnlyText,
   messageContainsText,
+  messageTextMatches,
+  projectRetainedSkillsReminders,
   stripMessageAttributionHeaders,
 } from '@/agent/requestAssembly';
-import { getAdvertisableSkills } from '@/agent/tools';
-import { openTurnToolContext } from '@/agent/turnContext';
-import type { ApprovedSpecNewSessionPayload } from '@/agent/types';
+import {
+  canModelCallTool,
+  getAdvertisableSkills,
+  sessionToolPredicate,
+} from '@/agent/tools';
+import {
+  addTurnContributors,
+  getTurnToolContext,
+  openTurnToolContext,
+  retireTurnCapture,
+} from '@/agent/turnContext';
+import type {
+  AdvertisedMcpTools,
+  ApprovedSpecNewSessionPayload,
+  UsageTurnAttribution,
+} from '@/agent/types';
+import { resolveUsageTurnAttribution } from '@/agent/usageTurnAttribution';
+import { getClientRequestAttribution } from '@/api/config';
 import { getAuthErrorMessage } from '@/commands/authHelpers';
 import { ABORT_NOTICE_TEXT } from '@/components/chat/constants';
-import {
-  CONTEXT_MESSAGE_ID_PREFIX,
-  ERROR_PREFIX,
-  SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
-} from '@/constants/constants';
+import { ERROR_PREFIX, HOOK_CONTEXT_EVENTS } from '@/constants/constants';
 import { getSessionController } from '@/controllers/SessionController';
 import {
+  compressTriggerFromEnv,
+  isContextMeterEnabled,
+} from '@/core/compressArms';
+import {
+  ACTIVE_SUBAGENTS_REMINDER_MESSAGE_ID_PREFIX,
+  APP_OPEN_FILE_MAX_PATH_LENGTH,
+  BACKGROUND_EXECUTES_REMINDER_MESSAGE_ID_PREFIX,
   LATE_TOOL_CATALOG_SOURCES,
   QUEUED_MESSAGES_AT_TURN_END_CONTINUATION,
   REASONING_DISCARDED_NUDGE,
-  SPEC_MODE_EXITED_REMINDER,
+  RUNNING_SCRIPTS_REMINDER_MESSAGE_ID_PREFIX,
   TOOL_CATALOG_SETTLED_REMINDER,
 } from '@/core/constants';
 import {
+  CompactionReason,
+  CompressTrigger,
   EndOfTurnContinuationAction,
   LateToolCatalogFollowUpOutcome,
 } from '@/core/enums';
+import {
+  SubmittedMessageNotSavedError,
+  SubmittedMessageTooLargeError,
+  TurnRecordNotSavedError,
+  type SubmittedMessageRefusedError,
+} from '@/core/errors';
 import { getExecutionPolicy } from '@/core/executionPolicy';
 import {
   addedToolNames,
@@ -185,9 +252,29 @@ import {
   takeLateToolCatalogWake,
   wakeForSettledToolCatalog,
 } from '@/core/lateToolCatalogWake';
-import { buildSpecModeReminder } from '@/core/specModeReminder';
+import {
+  beginSessionCompression,
+  contextLimitCompactionFailureReason,
+  contextMeterReminder,
+  dropPendingSessionCompressRequests,
+  endSessionCompression,
+  planCompressionBoundary,
+  recordContextUsage,
+  restartSessionCompressAccrual,
+  sessionCompressAcknowledgement,
+  thresholdCompaction,
+} from '@/core/sessionCompress';
+import {
+  buildSpecModeReminder,
+  latestSpecModeInstruction,
+  SPEC_MODE_EXIT_INSTRUCTION,
+  specModeInstructionMessageId,
+} from '@/core/specModeReminder';
 import { StructuredOutputObligation } from '@/core/StructuredOutputObligation';
 import {
+  buildStaleTodoReminder,
+  buildTodoCompletionReminder,
+  buildTodoWriteSuggestion,
   countToolCallsSinceLastTodoWrite,
   hasPendingTodos,
   isExemptFromTodoNudges,
@@ -199,17 +286,21 @@ import {
 import { ToolExecutor } from '@/core/ToolExecutor';
 import type {
   AgentLoopParams,
+  CompressionTrigger,
   LateToolCatalogSettlement,
   LateToolCatalogSource,
   LateToolCatalogToolNames,
   LateToolCatalogWakeTurn,
   ResumablePendingToolItem,
+  SettledToolCall,
   TokenLimitChoice,
+  ToolErrorOptions,
   ToolUseItem,
 } from '@/core/types';
 import {
   buildUserMessageContentWithAttachedImageReminder,
   injectQueuedUserMessages,
+  isUserRequest,
 } from '@/core/userMessageInjection';
 import { getRuntimeAuthConfig } from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
@@ -217,24 +308,32 @@ import {
   buildMcpAuthRequiredServerNames,
   buildMcpReadinessRecoveryContext,
   computeMcpAuthStateFingerprint,
+  isMcpStatusWarningOwed,
   planMcpAuthReminder,
 } from '@/exec/mcpStatusHandler';
+import type { McpStatusWarning } from '@/exec/types';
 import {
   capOutputTokensToModelWindow,
+  claimOpaqueContextOverflowRetry,
   compactAfterContextLimit as compactConversation,
   estimateMessageInputTokens,
+  estimateRequestInputTokens,
   isOverModelInputWindow,
   resolveSummarySuffixStart,
 } from '@/hooks/compaction/CompactionManager';
 import { CompactionSummaryKind } from '@/hooks/compaction/enums';
 import {
+  findRequestWriter,
   isAnchoredAtLastMessage,
   persistSignatureRecoveryBoundary,
   serializeAndPersistForProviderSwitch,
   splitProviderSwitchHistoryForActiveTurn,
 } from '@/hooks/compaction/providerSwitchUtils';
 import { createSummarizer } from '@/hooks/compaction/Summarizer';
-import { loadLastSummaryMetas } from '@/hooks/compaction/summaryMeta';
+import {
+  loadLastSummaryMetas,
+  prepareCompactionSummary,
+} from '@/hooks/compaction/summaryMeta';
 import type { LastSummaryMeta, SummarizeFn } from '@/hooks/compaction/types';
 import {
   IDENTICAL_TOOL_CALL_NUDGE_THRESHOLD,
@@ -242,20 +341,16 @@ import {
   MAX_CONSECUTIVE_IDENTICAL_WAIT_FOR_SCRIPT_CALLS,
   MAX_CONSECUTIVE_NO_OUTPUT_TURNS,
   MAX_OUTPUT_DEGENERATION_RESAMPLES_PER_RUN,
-  TODO_COMPLETION_REMINDER,
   TODO_STALE_THRESHOLD,
-  TODO_WRITE_NOT_CALLED_REMINDER,
   TODO_WRITE_NOT_CALLED_REMINDER_LEAD,
   TODO_WRITE_SUGGEST_THRESHOLD,
 } from '@/hooks/constants';
+import { AgentStatusState, HookEventName, MessageRole } from '@/hooks/enums';
+import { HookStopError } from '@/hooks/errors';
 import {
-  AgentStatusState,
-  HookEventName,
-  MessageRole,
-  MessageType,
-} from '@/hooks/enums';
-import { AgentAbortError, HookStopError } from '@/hooks/errors';
-import { resolveSessionOutputStylePrompt } from '@/hooks/outputStyles';
+  previewSessionOutputStylePrompt,
+  resolveSessionOutputStylePrompt,
+} from '@/hooks/outputStyles';
 import {
   AgentState,
   HistoryMessage,
@@ -263,15 +358,23 @@ import {
   ToolExecutionResult,
   ToolResultContent,
 } from '@/hooks/types';
-import { getI18n, loadLocale } from '@/i18n';
-import { getManagedLlmProxyUrls } from '@/llm-proxy/utils';
+import { getI18n, loadUserLocale } from '@/i18n';
+import {
+  getManagedLlmProxyUrls,
+  getManagedLlmTransport,
+} from '@/llm-proxy/utils';
 import { isModelAllowed } from '@/models/availability';
 import {
   getModelDisplayName,
   getTuiModelConfig,
   getTuiModelDisplayInfo,
+  predictModelSwitchEffects,
 } from '@/models/config';
 import { getFactoryRouterCandidateInputWindows } from '@/models/factoryRouterAvailability';
+import {
+  isFusionContextSession,
+  isFusionHelperSession,
+} from '@/models/fusionSidekick';
 import { buildCliModelRoutingDeps } from '@/models/modelRoutingDeps';
 import { buildDeferredScriptToolReminder } from '@/repl/bridge';
 import {
@@ -281,23 +384,37 @@ import {
 } from '@/repl/ScriptRunPolicy';
 import { getScriptRunsIfStarted } from '@/repl/ScriptRuns';
 import { getEffectiveToolExecutionMode } from '@/repl/settings';
-import {
-  getScriptToolsCalledDirectlyText,
-  getToolExecutionModeTransitionText,
-} from '@/repl/toolExecutionMode';
+import { getToolExecutionModeTransitionText } from '@/repl/toolExecutionMode';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import { getDiskAdmission } from '@/runtime/agent/DiskAdmission';
+import { DiskAdmissionRefusedError } from '@/runtime/agent/errors';
+import {
+  createAgentMentionRosterReader,
+  notifyAgentMessageMentions,
+  planSessionMembersNote,
+  readAnnouncedMentionRoster,
+} from '@/services/agentMessageMentions';
+import { QUEUED_ASK_USER_COMPACTION_REMINDER_MESSAGE_ID_PREFIX } from '@/services/askUser/constants';
+import {
+  isAskUserAnswerRecord,
+  takeQueuedAskUserCompactionReminder,
+} from '@/services/askUser/queuedAskUser';
 import { formatRunningBackgroundExecutesReminder } from '@/services/backgroundExecuteWakes';
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
+import type { SideChatPrefixSnapshot } from '@/services/btw/types';
 import {
   getConversationStateManager,
   getResumablePendingToolItems,
 } from '@/services/ConversationStateManager';
 import { getDeferredToolsService } from '@/services/deferredTools/DeferredToolsService';
 import { announcedScriptToolDeclarations } from '@/services/deferredTools/reconstructLoadedTools';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { TokenLimitAction } from '@/services/enums';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
+import { getFileTimestampTracker } from '@/services/FileTimestampTracker';
 import {
+  convertAutonomyModeToPermissionMode,
   emitNotificationHook,
   executeHooksWithDisplay,
 } from '@/services/hook-utils';
@@ -308,33 +425,62 @@ import {
   prepareDeferredToolsForTurn,
 } from '@/services/llmStreamingClient';
 import { setChatPrefixSnapshot } from '@/services/local-signals/chatPrefixCacheContext';
-import type { ChatPrefixSnapshot } from '@/services/local-signals/types';
-import {
-  dispatchLocalSignalsSessionEnd,
-  getLocalSignalsService,
-} from '@/services/LocalSignalsService';
+import { getLocalSignalsService } from '@/services/LocalSignalsService';
+import { getLocalMachineName } from '@/services/machines/utils';
 import { McpServiceEventType } from '@/services/mcp/enums';
 import { getMcpServiceIfCreated } from '@/services/mcp/McpService';
-import {
-  convertStreamingBlocksToContentBlocks,
-  getServedFallbackModelId,
-} from '@/services/message-converters';
+import { convertStreamingBlocksToContentBlocks } from '@/services/message-converters';
+import { planMessageReactionNote } from '@/services/messageReactionNote';
 import { getActiveMigrationRecord } from '@/services/migration/store';
-import { collectAndMarkNewWorkerHandoffs } from '@/services/mission/handoffs';
+import {
+  collectNewWorkerHandoffs,
+  markWorkerHandoffsReviewed,
+} from '@/services/mission/handoffs';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
 import {
   completeMissionAtOrchestratorTurnEnd,
   pauseMissionRunner,
 } from '@/services/mission/missionRunnerOperations';
-import { assertMissionV2Access } from '@/services/mission/missionV2Access';
-import { getMissionPausedReminder } from '@/services/mission/prompts';
+import {
+  assertMissionV2Access,
+  assertSharedWorkstreamAllowed,
+  assertWorkstreamReachableHere,
+  isMissionsV2SharedContextEnabled,
+  isWorkstreamDocCollabM2Enabled,
+} from '@/services/mission/missionV2Access';
+import {
+  findLatestMissionMachinesNoticeKey,
+  findLatestWorkstreamTitleNoticeKey,
+  getMissionOrchestratorMachineName,
+  getMissionPausedReminder,
+  missionMachinesStateKey,
+  planMissionMachinesNotice,
+  planWorkstreamTitleNotice,
+} from '@/services/mission/prompts';
 import {
   isDelegatedTurnExitSession,
   isMissionOrchestratorSession,
   isMissionWorkerSession,
 } from '@/services/mission/sessionTags';
 import type { ArtifactLayoutMarker } from '@/services/mission/types';
-import { readMissionAgentRenameReminder } from '@/services/mission-v2/agentTitles';
+import {
+  persistMissionAgentRenameReminder,
+  startMissionAgentRenameCheck,
+} from '@/services/mission-v2/agentTitles';
+import { SpawnAgentTaskIdMode } from '@/services/mission-v2/enums';
+import { canStartAgentsOnFreshComputer } from '@/services/mission-v2/machines';
+import {
+  getMessageReminders,
+  getRequestChatThreads,
+  getWorkstreamDocsReminder,
+  getWorkstreamTasksReminder,
+  isLedgerMessageReminder,
+  LEDGER_MESSAGE_REMINDER,
+  MESSAGE_USER_REMINDER,
+  owesMessageUserReminder,
+} from '@/services/mission-v2/messages';
+import { getMissionMachineRemovalEnforcer } from '@/services/mission-v2/removal';
+import { getSpawnAgentTaskIdMode } from '@/services/mission-v2/tasks';
 import {
   omitsWorkstreamExtras,
   readHackbotLeadRosterReminder,
@@ -344,15 +490,19 @@ import {
   abortActiveModelInit,
   prewarmModelConnection,
 } from '@/services/modelInit';
-import { cancelPromptCachePromotion } from '@/services/promptCachePromotion';
 import {
-  getPermissionModeString,
-  getSessionService,
-} from '@/services/SessionService';
+  releaseIdlePromptCachePrefix,
+  usesOneHourConversationCache,
+} from '@/services/promptCacheLifetime';
+import { anchorSummaryInRequestHistory } from '@/services/requestHistory';
+import { getSessionService } from '@/services/SessionService';
 import { generateAndUpdateSessionTitle } from '@/services/SessionTitleGenerator';
 import { getSettingsService } from '@/services/SettingsService';
 import { getFileSnapshotService } from '@/services/snapshots/FileSnapshotService';
-import { findLatestSharedFolderNoticeKey } from '@/services/space-sync/guidance';
+import {
+  findLatestSharedFolderNoticeKey,
+  isReadableSharedFolder,
+} from '@/services/space-sync/guidance';
 import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import {
   formatActiveSubagentsReminder,
@@ -360,20 +510,23 @@ import {
   readUnfinishedSubagents,
   takePendingCompactionRosterAnnouncement,
 } from '@/services/task-invocations/compactionContext';
-import { isNestedTaskAvailable } from '@/services/task-invocations/nestedTaskPolicy';
+import { getTaskTimeLimitReminder } from '@/services/task-invocations/timeLimit';
 import {
   type BillingLimitsFetchResult,
   deriveOveragePreferenceStatus,
   fetchBillingLimitsRaw,
   handleTokenLimitAction,
 } from '@/services/TokenLimitService';
-import { DroidSession } from '@/services/types';
 import {
-  deriveAnnouncedSkillNames,
-  extractSkillReminderNames,
+  type AppendMessageToSessionResult,
+  DroidSession,
+} from '@/services/types';
+import {
+  deriveShownSkillEntries,
   formatAvailableSkillsReminder,
   planSkillsAnnouncement,
 } from '@/skills/availableSkillsReminder';
+import { getAllSkills } from '@/skills/builtin';
 import { skillReminderPriority } from '@/skills/skillListingRenderer';
 import {
   ensureTurnStarted,
@@ -387,15 +540,19 @@ import {
 import {
   AgentInitializationStep,
   AgentPhaseOutcome,
+  AgentTurnEnding,
   AgentWrapUpStep,
   AgentTurnKind,
+  StopHookDecision,
 } from '@/telemetry/agent/enums';
+import type { AgentTurnExit } from '@/telemetry/agent/types';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { buildAvailableSubagentsReminder } from '@/tools/descriptions/taskToolDescription';
 import { getDeferredToolsForSearch } from '@/tools/executors/client/tool-search-cli';
 import { ImageAttachment } from '@/types/types';
 import type {
   BatchToolConfirmationDetails,
+  QueuedUserMessageRunParams,
   UserMessageContentBlock,
 } from '@/types/types';
 import {
@@ -404,14 +561,20 @@ import {
 } from '@/utils/agentErrorLogger';
 import { classifyAgentTurnCompletionReason } from '@/utils/agentTurnCompletion';
 import { selectByokErrorMessage } from '@/utils/byokErrorMessage';
-import { validateByokProviderConfig } from '@/utils/byokValidation';
-import { getVisibleAssistantText } from '@/utils/cleanMessage';
+import {
+  getByokUnmappedModelNotice,
+  validateByokProviderConfig,
+} from '@/utils/byokValidation';
+import { getVisibleAssistantOutput } from '@/utils/cleanMessage';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import {
   STANDARD_RESTORE_BILLING_TIMEOUT_MS,
   UNKNOWN_DROID_CORE_OVERAGE_SNAPSHOT,
 } from '@/utils/constants';
-import { computeLastCallCompactionTokens } from '@/utils/contextUsage';
+import {
+  computeLastCallCompactionTokens,
+  computeWithheldContextTokens,
+} from '@/utils/contextUsage';
 import {
   hasPendingStandardRestore,
   resolveDroidCoreOverageSnapshot,
@@ -425,19 +588,44 @@ import {
   DynamicContextDiscovery,
   prepareDynamicDiscoveryReminder,
   preparePluginSetupReminder,
+  formatUntrustedFolderNotice,
 } from '@/utils/dynamicContextDiscovery';
+import { OpenFileReminderSource } from '@/utils/enums';
+import { stoppedToolResultText } from '@/utils/error-messages';
 import {
   ghosttyProgressClear,
   ghosttyProgressMarkError,
   ghosttyProgressStartIndeterminate,
 } from '@/utils/ghosttyProgress';
+import { HarnessReminder } from '@/utils/messages/enums';
 import {
+  buildCompactionNotice,
+  buildLlmOnlyContextRow,
+  buildLlmOnlyReminder,
+  buildSystemNotice,
+  persistCompactionSessionStartContext,
   persistLlmOnlyReminder,
   persistSystem as persistSystemHelper,
+  persistThenPublish,
+  persistTurnRow,
+  persistUnrunToolSettlementsInBackground,
+  showUnstoredSystemNotice,
 } from '@/utils/messages/persistSystem';
+import {
+  hookContextMessageId,
+  isCompactionContextRow,
+  isHookContextRow,
+  isPromptOwnedRow,
+  planPromptOwnedRowId,
+  promptContextMessageId,
+  promptOwnedRowIds,
+} from '@/utils/messageUtils';
 import { resolveActiveSessionModel } from '@/utils/modelResolution';
 import {
+  buildReasoningEffortDisabledNotice,
+  lowerReasoningEffortForModel,
   resolveActiveModel,
+  resolveReasoningEffortForTurn,
   resolveTurnModelContext,
 } from '@/utils/modelUtils';
 import { isFactoryUsageLimitFailure } from '@/utils/modelValidation';
@@ -452,29 +640,35 @@ import {
   buildStructuredOutputRetryMessage,
   validateStructuredOutputText,
 } from '@/utils/structuredOutput';
-import { maybeInjectUpgradeNudge } from '@/utils/stuckPhraseDetector';
+import { planUpgradeNudge } from '@/utils/stuckPhraseDetector';
 import {
   formatBtwForkReminder,
-  formatSoftwareFactoryCreationInterviewReminder,
-  formatSoftwareFactorySavedDraftReminder,
-  resolveSoftwareFactoryCreationInterviewScope,
   formatSystemReminder,
   formatWorkspaceStateReminder,
   getModelSwitchReminder,
   getSystemInfo,
+  isStandaloneSystemInfoReminder,
+  forgetSessionPersonalInstructions,
   prefetchSystemInfo,
+  resolveSessionPersonalInstructions,
+  snapshotNamesWorkingDirectory,
 } from '@/utils/systemInfo';
 import {
   formatIdeContextMessage,
-  formatFileChangeReminder,
   formatCurrentDateReminder,
+  formatHookStopReminder,
   formatWorktreeReminder,
   lastReminderTextMatching,
+  planFileChangeReminder,
   wrapInSystemReminder,
 } from '@/utils/systemReminderUtils';
 import { buildTaggedPathReminderBlocks } from '@/utils/tagged-files';
 import { isTodoWriteEnabledForSession } from '@/utils/toolAvailability';
-import type { DroidCoreOverageSnapshot } from '@/utils/types';
+import type {
+  DroidCoreOverageSnapshot,
+  ResolvedReasoningEffort,
+  SystemNoticeVisibility,
+} from '@/utils/types';
 import { SystemInfo } from '@/utils/types';
 import { deriveUiRenderCutoffMessageId } from '@/utils/uiRenderCutoff';
 import { generateUUID } from '@/utils/uuid';
@@ -485,37 +679,8 @@ import type {
   LlmClients,
   StreamingResult,
 } from '@factory/droid-core/llms/client/types';
-import type {
-  SessionOrigin,
-  SessionTag,
-} from '@factory/droid-sdk-core/protocol/session';
 
 // ─── Utility functions (moved from useAgent.ts) ───────────────────────
-
-/**
- * Skills-reminder bytes used for request-time re-attachment, frozen per
- * session and compaction summary so the synthesized copy stays prompt-cache
- * stable while the live listing drifts with session tags. Module scope
- * because a fresh AgentLoop instance is built for every turn.
- *
- * `announcedSkillNames` is the announced-skills ledger: derived from the
- * transcript once per session load (`undefined` until then), maintained
- * incrementally as baselines/deltas persist, and reset alongside the freeze
- * on a summary change so ordinary turns never re-scan the transcript.
- */
-const reattachSkillsReminderFreezeBySession = new Map<
-  string,
-  {
-    summaryId: string | null;
-    text: string;
-    announcedSkillNames?: Set<string> | null;
-  }
->();
-
-/** Clears the module-global freeze so it cannot leak between tests. */
-export function resetSkillsReminderFreezeForTests(): void {
-  reattachSkillsReminderFreezeBySession.clear();
-}
 
 function isToolUseBlock(block: ContentBlock): block is ToolUseBlock {
   return block.type === MessageContentBlockType.ToolUse;
@@ -620,6 +785,15 @@ const REFUSAL_CONTINUE_REMINDER =
  */
 const MAX_REFUSAL_CONTINUATIONS_PER_RUN = 2;
 
+/** Context-limit compactions allowed between two successful sends. */
+const MAX_CONTEXT_LIMIT_COMPACTIONS = 2;
+
+/**
+ * Plans of a machines notice per request when machine edits keep landing
+ * during its repository reads; the next request plans again.
+ */
+const MISSION_MACHINES_NOTICE_PLAN_ATTEMPTS = 3;
+
 /**
  * Provider refusal categories (Anthropic `stop_details.category`) that end
  * the turn once the ladder is spent, instead of continuing past the refusal.
@@ -645,6 +819,11 @@ function isTerminalRefusal(error: unknown): boolean {
 }
 
 type RefusalOutcome = 'resampled' | 'retried' | 'continued' | 'ended';
+
+/** A catalog snapshot with the reminder that lists it and the mode it lists it for. */
+type PreparedDeferredTools = Awaited<
+  ReturnType<typeof prepareDeferredToolsForTurn>
+>;
 
 function recordRefusalOutcome(
   outcome: RefusalOutcome,
@@ -760,13 +939,28 @@ function computeToolCallSignature(
 }
 
 /**
+ * The result signature of a turn whose every call was refused before the
+ * user saw it (`modelOnly`). The user sees nothing of such a turn, so turns
+ * of them count as repeats whatever their inputs and refusal reasons.
+ */
+const HIDDEN_REFUSALS_SIGNATURE = 'hidden-refusals';
+
+/**
  * After how many byte-identical turns of these tool calls the run stops, and
  * on which one the model is nudged to change course (never when undefined).
+ * A turn of hidden refusals gets no nudge: each refusal already tells the
+ * model what to fix.
  */
-function getIdenticalToolCallPolicy(toolUses: readonly { name: string }[]): {
+function getIdenticalToolCallPolicy(
+  toolUses: readonly { name: string }[],
+  hiddenRefusals: boolean
+): {
   stopAt: number;
   nudgeAt: number | undefined;
 } {
+  if (hiddenRefusals) {
+    return { stopAt: MAX_CONSECUTIVE_IDENTICAL_TOOL_CALLS, nudgeAt: undefined };
+  }
   const onlyWaitsForScript =
     toolUses.length > 0 &&
     toolUses.every((toolUse) => toolUse.name === TOOL_LLM_ID_WAIT_FOR_SCRIPT);
@@ -788,10 +982,10 @@ function getIdenticalToolCallPolicy(toolUses: readonly { name: string }[]): {
  * retaining a second copy of potentially large tool output in the agent loop.
  */
 function computeToolResultSignature(
-  toolUses: readonly { id: string; name: string }[],
+  toolUses: readonly Pick<ToolUseItem, 'id' | 'name' | 'inputParseFailure'>[],
   toolResults: readonly Pick<
     ToolExecutionResult,
-    'toolUseId' | 'content' | 'isError'
+    'toolUseId' | 'content' | 'isError' | 'modelOnly'
   >[]
 ): string | null {
   try {
@@ -799,10 +993,23 @@ function computeToolResultSignature(
     const resultByToolUseId = new Map(
       toolResults.map((result) => [result.toolUseId, result])
     );
+    if (
+      toolUses.length > 0 &&
+      toolUses.every((toolUse) => resultByToolUseId.get(toolUse.id)?.modelOnly)
+    ) {
+      return HIDDEN_REFUSALS_SIGNATURE;
+    }
     for (const toolUse of toolUses) {
       const result = resultByToolUseId.get(toolUse.id);
       if (!result) {
         hash.update('missing;');
+        continue;
+      }
+      if (toolUse.inputParseFailure) {
+        // The rejection quotes the argument length, which differs between
+        // resends of the same broken call; hash only the kind so those resends
+        // still reach the repeat stop.
+        hash.update(`unparsed:${toolUse.inputParseFailure.kind};`);
         continue;
       }
 
@@ -976,6 +1183,41 @@ function emitToolStreamingUpdate({
 
 // ─── AgentLoop Class ──────────────────────────────────────────────────
 
+/**
+ * Reasoning levels taken off the selected effort after thinking-only length
+ * stops, for the model and selected effort they were taken from.
+ * `announcedLevels` is how many of them the user has been told about. A step
+ * is announced once, after the first completed response to a request sent at
+ * it. A step no response was received for stays pending (the no-output cap
+ * ended the run, or the request failed before or during the send); a user
+ * request clears the record, pending steps included.
+ */
+type ReasoningEffortStepDown = {
+  modelId: string;
+  selectedEffort: ReasoningEffort;
+  levels: number;
+  announcedLevels: number;
+};
+
+// Keyed by session rather than held on the loop: exec and daemon hosts dispose
+// the loop after every turn, and the loop-generated turns that follow (catalog
+// wakes, background completions, resumes) must still see the lowered effort.
+const reasoningEffortStepDowns = new Map<string, ReasoningEffortStepDown>();
+
+/**
+ * Run state a loop-generated continuation (stop hook, end-of-turn) carries
+ * into its recursion, which is still the same user turn. Its presence also
+ * marks that run as the loop's own rather than a new user message.
+ */
+type TurnContinuation = {
+  /** The one tool-catalog request a user turn may earn is already spent. */
+  catalogContinuationSpent: boolean;
+  /** This run answers a Stop hook's block. */
+  stopHookActive: boolean;
+  /** The origin the continued turn reports with its usage, which this run keeps. */
+  usageTurnAttribution: UsageTurnAttribution | undefined;
+};
+
 type UserMessageRunParams = {
   message: string;
   content?: UserMessageContentBlock[];
@@ -984,6 +1226,8 @@ type UserMessageRunParams = {
   files?: DocumentSource[];
   hookContext?: string;
   messageId?: string;
+  /** An end-of-loop queued message whose outcome belongs to the host turn. */
+  coalesced?: boolean;
   providerRoutingTurnId?: string;
   requestId?: string;
   role?: string;
@@ -991,32 +1235,146 @@ type UserMessageRunParams = {
   userMessageSource?: SessionOrigin;
   sender?: MessageSender;
   author?: MessageAuthor;
+  mentions?: MessageMention[];
+  docCommentThread?: AddUserMessageParams['docCommentThread'];
+  replyTo?: string[];
   outputFormat?: OutputFormat;
   structuredOutputObligation?: StructuredOutputObligation;
   /** Set when this turn is a tool-catalog wake continuing an earlier turn. */
   lateToolCatalogWake?: LateToolCatalogWakeTurn;
-  /**
-   * Carried by loop-generated continuations (stop hook, end-of-turn) so the
-   * one tool-catalog request a user turn may earn is not re-earned by each
-   * recursion of that same turn.
-   */
-  catalogContinuationSpent?: boolean;
+  activeFile?: AddUserMessageParams['activeFile'];
+  /** Set for an automation's event: nobody typed its text into the session. */
+  literalText?: true;
+  /** The one session the prompt may be stored in; see SharedAgentRunParams. */
+  boundSessionId?: string;
 };
 
-type RunAgentMode =
-  | { kind: AgentTurnKind.User; userMessageRun: UserMessageRunParams }
+const NON_USER_GOAL_TURN_TRIGGERS: ReadonlySet<TurnTrigger> = new Set([
+  TurnTrigger.AgentMessage,
+  TurnTrigger.OrchestratorMessage,
+  TurnTrigger.Automation,
+  TurnTrigger.PrAutofix,
+  TurnTrigger.QueuedAnswer,
+  TurnTrigger.BackgroundCompletion,
+  TurnTrigger.SubagentTask,
+]);
+
+function isNonUserGoalSession(
+  tags: readonly SessionTag[] | undefined
+): boolean {
+  return (
+    hasAutomationSessionTag(tags) ||
+    (tags?.some(
+      (tag) =>
+        tag.name === SESSION_TAG_PULL_REQUEST_LAYER_MANIFEST ||
+        tag.name === SESSION_TAG_SEMANTIC_DIFF
+    ) ??
+      false)
+  );
+}
+
+type InternalUserMessageRunParams = UserMessageRunParams & {
+  continuation?: TurnContinuation;
+  /**
+   * The outer physical turn id that the host will emit in `agent_turn_completed`,
+   * propagated across `continueTurn` recursions (coalesced queued messages,
+   * stop-hook / end-of-turn continuations) so a goal set inside a coalesced
+   * user message binds to the physical turn the daemon observes ending.
+   */
+  hostTurnId?: string;
+};
+
+type RunAgentMode = (
+  | { kind: AgentTurnKind.User; userMessageRun: InternalUserMessageRunParams }
   | {
       kind: AgentTurnKind.Resume;
       pendingToolUseItems: ResumablePendingToolItem[];
       turnId?: string;
-    };
+    }
+) & {
+  /**
+   * What the readiness gate that held this turn found wrong with MCP. The
+   * loop's own continuations pass none: one gate, at most one warning.
+   */
+  mcpStatusWarning?: McpStatusWarning;
+};
+
+/** A run's stops: the reason of the first one, once it lands. */
+type StopGeneration = { reason: InterruptReason | null };
+
+/**
+ * Who a resumed turn's tool calls are attributed to, read from the history
+ * the turn continues. Only a message the turn rule (`isSessionTurnUserMessage`)
+ * calls a prompt can name a person, so neither a reminder nor a message the
+ * model never reads does, whoever authored it. The opener is the prompt that
+ * opened the turn when the history still holds it, otherwise the latest
+ * prompt, so a reminder saved after a compaction cut the opener away does not
+ * stand in for it; it is named only when it has an author. Its contributors
+ * are the people the model heard from after the opener, in order: the authors
+ * of later prompts, and whoever answered a later AskUser call. A resumed turn
+ * injects none of those messages again, so nothing else would record them.
+ */
+function findResumedTurnPeople(
+  history: readonly FactoryDroidMessage[],
+  turnId: string | undefined
+): {
+  messageId: string | undefined;
+  author: MessageAuthor | undefined;
+  contributors: MessageAuthor[];
+} {
+  const turnOpenerIndex =
+    turnId !== undefined
+      ? history.findIndex(
+          (message) =>
+            message.id === turnId && isSessionTurnUserMessage(message)
+        )
+      : -1;
+  const openerIndex =
+    turnOpenerIndex !== -1
+      ? turnOpenerIndex
+      : history.findLastIndex(isSessionTurnUserMessage);
+  const opener = openerIndex !== -1 ? history[openerIndex] : undefined;
+  if (opener === undefined) {
+    return { messageId: undefined, author: undefined, contributors: [] };
+  }
+
+  const contributors: MessageAuthor[] = [];
+  const askUserCallIds = new Set<string>();
+  for (const message of history.slice(openerIndex + 1)) {
+    if (isSessionTurnUserMessage(message) && message.author) {
+      contributors.push(message.author);
+    }
+    for (const block of message.content) {
+      if (
+        block.type === MessageContentBlockType.ToolUse &&
+        block.name === TOOL_LLM_ID_ASK_USER
+      ) {
+        askUserCallIds.add(block.id);
+      } else if (
+        block.type === MessageContentBlockType.ToolResult &&
+        block.respondedBy &&
+        askUserCallIds.has(block.toolUseId)
+      ) {
+        contributors.push(block.respondedBy);
+      }
+    }
+  }
+  return {
+    messageId: opener.author !== undefined ? opener.id : undefined,
+    author: opener.author,
+    contributors,
+  };
+}
 
 function shouldGenerateAutomaticTitleForSubmittedMessage(params: {
   hasPriorVisibleUserMessage: boolean;
   role: string | undefined;
   visibility: string | undefined;
+  literalText: true | undefined;
 }): boolean {
-  if (params.hasPriorVisibleUserMessage) {
+  // Text nobody typed does not name the session; the first prompt typed
+  // after it still does.
+  if (params.hasPriorVisibleUserMessage || params.literalText) {
     return false;
   }
 
@@ -1089,10 +1447,36 @@ function findTurnModelWindowOverflow(
   return tokens > limit ? { tokens, limit, modelId: modelSetting } : undefined;
 }
 
-function buildStaleTodoReminder(toolCallCount: number): string {
-  return wrapInSystemReminder(
-    `REMINDER: Your TodoWrite plan has open items but has not been updated in ${toolCallCount} tool calls. Update it to reflect current progress.`
-  );
+/**
+ * The window overflow a turn may refuse this visible user message for (see
+ * `refuseOversizedUserMessage`), judged without routing: an Auto Model turn
+ * that has not routed yet may route to its smallest candidate.
+ */
+export function findPossibleTurnModelWindowOverflow(
+  message: FactoryDroidMessage
+): OversizedUserMessage | undefined {
+  const tokens = estimateMessageInputTokens(message);
+  const routerModelId = getUnprimedFactoryRouterModel();
+  if (!routerModelId) return findTurnModelWindowOverflow(tokens);
+  const windows = getFactoryRouterCandidateInputWindows(routerModelId);
+  if (windows.length === 0) return undefined;
+  const smallestWindow = Math.min(...windows);
+  return tokens > smallestWindow
+    ? { tokens, limit: smallestWindow, modelId: routerModelId }
+    : undefined;
+}
+
+/** The user-only notice for a user message refused as too large. */
+export function formatUserMessageTooLargeNotice({
+  tokens,
+  limit,
+  modelId,
+}: OversizedUserMessage): string {
+  return getI18n().t('errors:agent.userMessageTooLarge', {
+    tokens: tokens.toLocaleString(),
+    model: getTuiModelDisplayInfo(modelId).displayName,
+    limit: limit.toLocaleString(),
+  });
 }
 
 /**
@@ -1100,19 +1484,48 @@ function buildStaleTodoReminder(toolCallCount: number): string {
  * persisted row identifies the compaction it belongs to.
  */
 function activeSubagentsReminderMessageId(compactionSummaryId: string): string {
-  return `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}active-subagents__${compactionSummaryId}`;
+  return `${ACTIVE_SUBAGENTS_REMINDER_MESSAGE_ID_PREFIX}${compactionSummaryId}`;
 }
 
 /** Stable id for the running-Scripts roster of one compaction. */
 function runningScriptsReminderMessageId(compactionSummaryId: string): string {
-  return `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}running-scripts__${compactionSummaryId}`;
+  return `${RUNNING_SCRIPTS_REMINDER_MESSAGE_ID_PREFIX}${compactionSummaryId}`;
+}
+
+/** Stable id for the pending queued AskUser roster of one compaction. */
+function queuedAskUserReminderMessageId(compactionSummaryId: string): string {
+  return `${QUEUED_ASK_USER_COMPACTION_REMINDER_MESSAGE_ID_PREFIX}${compactionSummaryId}`;
 }
 
 /** Stable id for the running background Executes roster of one compaction. */
 function backgroundExecutesReminderMessageId(
   compactionSummaryId: string
 ): string {
-  return `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}background-executes__${compactionSummaryId}`;
+  return `${BACKGROUND_EXECUTES_REMINDER_MESSAGE_ID_PREFIX}${compactionSummaryId}`;
+}
+
+/** The receipt the model reads for a request a stop for `reason` cut off. */
+function requestInterruptedText(reason: InterruptReason): string {
+  switch (reason) {
+    case InterruptReason.User:
+      return REQUEST_INTERRUPTED_BY_USER_RESULT_TEXT;
+    case InterruptReason.Shutdown:
+      return REQUEST_INTERRUPTED_BY_SHUTDOWN_RESULT_TEXT;
+    default:
+      return assertNever(reason);
+  }
+}
+
+/** The idle_prompt Notification of a turn a stop for `reason` ended. */
+function stoppedIdlePromptText(reason: InterruptReason): string {
+  switch (reason) {
+    case InterruptReason.User:
+      return 'Agent stopped by user and is waiting for input';
+    case InterruptReason.Shutdown:
+      return 'Agent stopped because the process hosting this session shut down';
+    default:
+      return assertNever(reason);
+  }
 }
 
 export class AgentLoop {
@@ -1140,33 +1553,58 @@ export class AgentLoop {
   // because a tool needed a permission it was denied.
   private _endedEarlyForInsufficientPermission = false;
 
+  // The hook stop that ended the most recent turn, when one did. Read by
+  // the runner, whose terminal error is then the stop reason, and which
+  // learns from it whether the hook owner's notice already presented it.
+  private _hookStop: HookStopError | undefined;
+
+  // True when the most recent turn ended cancelled. Besides a user stop, this
+  // covers a tool whose own user cancellation (e.g. a dismissed question)
+  // aborted its batch, which no host stop latch observes.
+  private _endedCancelled = false;
+
+  // How the latest run ended, for the turn's record (see consumeTurnExit).
+  private turnExit: AgentTurnExit = {};
+
   // ── Refs (replaces useRef) ──
   private cancellationPromiseRef: Promise<void> | null = null;
 
-  // The session-wide Script interruption started by the latest stopAgent. The
-  // cancelled turn awaits it before publishing the interrupt notice so a
-  // detached run cancelled late still lands in the same notice.
-  private scriptInterruptionRef: Promise<unknown> | null = null;
-
-  private lastActiveFileRef: string | null = null;
+  // The sessions stopAgent interrupted since a turn last published their
+  // interrupt notice, each with that stop's cancellation. The turn awaits it
+  // before publishing so a detached run cancelled late still lands in the
+  // same notice. Keyed by the session a stop interrupted, which a load can
+  // have replaced as the current one by the time the turn wraps up.
+  private readonly scriptInterruptions = new Map<string, Promise<void>>();
 
   private compactionAbortRef: AbortController | null = null;
 
-  private lastSummaryRef: LastSummaryMeta | undefined = undefined;
+  // Ends a request's wait to plan its machines notice when the turn stops.
+  private machinesNoticeAbortRef: AbortController | null = null;
 
-  private lastLlmSummaryRef: LastSummaryMeta | undefined = undefined;
+  private wrapUpAbortRef: AbortController | null = null;
 
-  private thresholdCompactionSuppressionRef: {
-    sessionId: string;
-    modelId: string;
-    limit: number;
-  } | null = null;
+  private summaryRefs: {
+    latest?: LastSummaryMeta;
+    latestLlm?: LastSummaryMeta;
+  } = {};
+
+  // Re-anchoring projects the whole transcript, and boundary reads run many
+  // times per request, so a result is kept until the tool mode, the stored
+  // anchor's position, or the row count changes. Rows after the anchor count:
+  // a Script call projects through the nested rows stored after it.
+  private readonly requestAnchoredSummaries = new WeakMap<
+    LastSummaryMeta,
+    {
+      mode: ToolExecutionMode;
+      position: number;
+      rows: number;
+      summary: LastSummaryMeta;
+    }
+  >();
 
   private runningRef = false;
 
   private _pendingSpecHandoff: ApprovedSpecNewSessionPayload | null = null;
-
-  private stopHookActiveRef = false;
 
   // ── MCP auth push reminders ──
   private mcpAuthWatcherCleanup: (() => void) | null = null;
@@ -1183,10 +1621,31 @@ export class AgentLoop {
   // longer matches this one.
   private mcpAuthReminderSessionId: string | null = null;
 
-  // Set by the stopAgent() that ends the current turn and cleared at each
-  // turn start. Unlike _isCancelling it stays set after stopAgent() settles,
-  // so a wrap-up step that resumes later still sees the stop.
-  private turnStopRequested = false;
+  // The stop generation a call entering now joins, and the one the current
+  // run joined when its call entered. A stop names the open generation and
+  // opens the next, so a run reads the first stop since its call entered:
+  // one that lands before the run first reads it still ends the turn, and
+  // one from an earlier turn does not. Unlike _isCancelling the record stays
+  // after stopAgent() settles, so a wrap-up step that resumes later still
+  // sees the stop, and what the run writes after it names that first stop.
+  private openStopGeneration: StopGeneration = { reason: null };
+
+  private runStopGeneration = this.openStopGeneration;
+
+  private get turnStopRequested(): boolean {
+    return this.runStopGeneration.reason !== null;
+  }
+
+  // A turn that ended cancelled with no stop recorded (an abort no stop of
+  // this run caused) reads as the user's.
+  private get turnStopCause(): InterruptReason {
+    return this.runStopGeneration.reason ?? InterruptReason.User;
+  }
+
+  // Id of the assistant message whose append the run loop is awaiting. The
+  // id is committed before that append resolves, so a stop sweep in between
+  // would see a durable owner; the loop records this response's calls itself.
+  private appendingResponseId: string | null = null;
 
   // Fingerprint of the MCP state behind the last completed mid-turn auth
   // plan. Consuming the dirty bit rebuilds the full MCP status snapshot
@@ -1194,7 +1653,12 @@ export class AgentLoop {
   // that nets out to the same state is skipped by comparing this first.
   private lastMcpAuthPlanFingerprint: string | null = null;
 
-  // ── LLM streaming core (replaces useLLMStreaming) ──
+  // The workstream lead this machine was found to have saved. A saved
+  // session stays saved, so admission reads each lead once; a lead not found
+  // is read again, since its agent's turns are refused before any model work.
+  private leadSavedHere: string | undefined;
+
+  // ── LLM streaming core ──
   private llmClientsRef: { current: LlmClients } = {
     current: createLlmClients(),
   };
@@ -1203,13 +1667,7 @@ export class AgentLoop {
     current: null,
   };
 
-  private ideToolsRef: { current: Anthropic.Tool[] | null } = {
-    current: null,
-  };
-
   private systemPromptOverrideRef: { current: string | undefined };
-
-  private isS3LoggingEnabledRef: { current: boolean } = { current: false };
 
   private llmCore: ReturnType<typeof createLLMStreamingCore>;
 
@@ -1220,9 +1678,6 @@ export class AgentLoop {
 
   constructor(params: AgentLoopParams) {
     this.params = params;
-    // Registered here because SessionService cannot import Local Signals
-    // (it depends on SessionService); the listener set dedupes repeat loops.
-    getSessionService().addSessionEndListener(dispatchLocalSignalsSessionEnd);
     this.structuredOutputObligation =
       params.toolExecutionContext?.structuredOutputObligation;
 
@@ -1238,13 +1693,11 @@ export class AgentLoop {
     this.llmCore = createLLMStreamingCore({
       llmClientsRef: this.llmClientsRef,
       abortControllerRef: this.abortControllerRef,
-      ideToolsRef: this.ideToolsRef,
       getSystemPromptOverride: () => this.systemPromptOverrideRef.current,
       getOutputStylePrompt: () => resolveSessionOutputStylePrompt(),
-      isS3LoggingEnabled: () => this.isS3LoggingEnabledRef.current,
+      getPersonalInstructions: resolveSessionPersonalInstructions,
       session: getSessionService(),
       settings: getSettingsService(),
-      ide: { getIdeClient: () => self.params.getIdeClient?.() },
       getRetryStrategy,
     });
 
@@ -1263,6 +1716,7 @@ export class AgentLoop {
         get structuredOutputObligation() {
           return self.structuredOutputObligation;
         },
+        interruptReason: () => self.runStopGeneration.reason ?? undefined,
       },
       updateAction: params.updateAction,
       getToolExecutions: params.getToolExecutions,
@@ -1315,6 +1769,24 @@ export class AgentLoop {
     return this._endedEarlyForInsufficientPermission;
   }
 
+  get hookStop(): HookStopError | undefined {
+    return this._hookStop;
+  }
+
+  didEndCancelled(): boolean {
+    return this._endedCancelled;
+  }
+
+  /**
+   * How the latest run ended. Clears it, so a turn that ends before its run
+   * records anything reads as unknown rather than as the previous turn.
+   */
+  consumeTurnExit(): AgentTurnExit {
+    const exit = this.turnExit;
+    this.turnExit = {};
+    return exit;
+  }
+
   get pendingConfirmation(): BatchToolConfirmationDetails | null {
     return this.toolExecutor.getPendingConfirmation();
   }
@@ -1351,44 +1823,7 @@ export class AgentLoop {
     this.params.onCancellingChange?.(value);
   }
 
-  // ── Param updates (for keeping in sync with React re-renders) ──
-
-  updateParams(params: Partial<AgentLoopParams>): void {
-    this.params = { ...this.params, ...params };
-
-    // Unconditionally sync refs from merged params so explicit `undefined` clears them
-    this.systemPromptOverrideRef.current = this.params.systemPromptOverride;
-
-    // Update tool executor context with lazy ideClient getter
-
-    const instance = this;
-    this.toolExecutor.updateParams({
-      updateToolResult: this.wrappedUpdateToolResult.bind(this),
-      setToolError: this.wrappedSetToolError.bind(this),
-      updateToolStatus: this.params.updateToolStatus,
-      updateToolCallInput: this.params.updateToolCallInput,
-      context: {
-        ...this.params.toolExecutionContext,
-        get ideClient() {
-          return instance.params.getIdeClient?.();
-        },
-        get structuredOutputObligation() {
-          return instance.structuredOutputObligation;
-        },
-      },
-      updateAction: this.params.updateAction,
-      getToolExecutions: this.params.getToolExecutions,
-      onToolStreamingUpdate: emitToolStreamingUpdate,
-      keypressCallbacks: this.params.keypressCallbacks,
-    });
-
-    // Update S3 logging flag from feature flag service
-    this.isS3LoggingEnabledRef.current = getFlag(
-      FactoryFeatureFlags.LogFailedLLMRequestsToS3
-    );
-  }
-
-  // ── Initialize LLM clients (mirrors useLLMStreaming's client setup) ──
+  // ── Initialize LLM clients ──
 
   initializeLLMClients(): boolean {
     try {
@@ -1448,8 +1883,7 @@ export class AgentLoop {
           modelProvider,
           getManagedLlmProxyUrls()
         ),
-        organization: null,
-        project: null,
+        fetch: getManagedLlmTransport(),
       };
 
       const apiTimeout = getSettingsService().getLlmRequestTimeout();
@@ -1512,90 +1946,151 @@ export class AgentLoop {
   ): void {
     const sessionId = getSessionService().getCurrentSessionId();
     const contentStr = toolResultDisplayText(content);
-    const isError = contentStr.startsWith(ERROR_PREFIX);
 
-    this.params.updateToolResult(toolId, content, modelContent, respondedBy);
+    const messageId = this.params.updateToolResult(
+      toolId,
+      content,
+      modelContent,
+      respondedBy
+    );
 
     if (sessionId) {
-      const payload = {
-        id: toolId,
+      this.emitToolCompletion({
+        toolId,
         result: contentStr,
-        isError,
-        sessionId,
-      };
-      agentEventBus.emit(AgentEvent.ToolCallComplete, payload);
-
-      // Emit individual tool result so the SessionStore updates incrementally.
-      // Without this, tool completion only reaches the SessionStore when the
-      // entire batch is persisted via appendMessage, causing all tool headers
-      // to switch from shimmer (pending) to orange (complete) at once.
-      // Pass the structured content so non-text blocks (e.g. generated
-      // images) reach clients live instead of only after a session reload.
-      // The payload stays byte for byte what persistence keeps: the tool's
-      // content is what a person sees, and guidance for the model alone
-      // travels beside it as `modelContent`, so no reader strips tags from it.
-      this.emitIncrementalToolResult(
-        toolId,
         content,
-        isError,
+        isError: contentStr.startsWith(ERROR_PREFIX),
         sessionId,
-        respondedBy
-      );
-    }
-  }
-
-  private wrappedSetToolError(
-    toolId: string,
-    error: string,
-    llmError?: string,
-    respondedBy?: MessageAuthor
-  ): void {
-    const sessionId = getSessionService().getCurrentSessionId();
-
-    this.params.setToolError(toolId, error, llmError, respondedBy);
-
-    if (sessionId) {
-      const errorContent = `${ERROR_PREFIX} ${error}`;
-      const payload = {
-        id: toolId,
-        result: errorContent,
-        isError: true,
-        sessionId,
-      };
-      agentEventBus.emit(AgentEvent.ToolCallComplete, payload);
-
-      this.emitIncrementalToolResult(
-        toolId,
-        errorContent,
-        true,
-        sessionId,
-        respondedBy
-      );
+        messageId,
+        respondedBy,
+      });
     }
   }
 
   /**
-   * Emit an individual tool result so the SessionStore (and therefore the UI)
-   * can update incrementally as each tool completes, rather than waiting for
-   * the entire batch to be persisted via appendMessage.
+   * Settles pending calls the loop will never run: in memory and for live
+   * clients at once; in the transcript only when the owning assistant message
+   * is already there and the loop is not about to record them itself, as a
+   * record without a durable owner answers no tool_use on reload. Returns
+   * the persisted ids.
    */
-  private emitIncrementalToolResult(
+  private settlePendingToolCalls(
+    toolIds: readonly string[],
+    error: string,
+    messageId: string
+  ): string[] {
+    const sessionService = getSessionService();
+    const executions = this.params.getToolExecutions();
+    const persistedToolIds = toolIds.filter((toolId) => {
+      const settled = this.wrappedSetToolError(
+        toolId,
+        error,
+        toolResultErrorMessage(error),
+        undefined,
+        messageId
+      );
+      const ownerId = executions.get(toolId)?.batchId;
+      return (
+        settled !== undefined &&
+        ownerId !== undefined &&
+        ownerId !== this.appendingResponseId &&
+        sessionService.hasPersistedMessage(ownerId)
+      );
+    });
+    persistUnrunToolSettlementsInBackground({
+      toolIds: persistedToolIds,
+      error,
+      messageId,
+    });
+    return persistedToolIds;
+  }
+
+  /**
+   * A settled call's live result is keyed on the message holding its block;
+   * a settlement persisted outside the batch passes the `messageId` it was
+   * appended under instead.
+   */
+  private wrappedSetToolError(
     toolId: string,
-    content: ToolResultContent,
-    isError: boolean,
-    sessionId: string,
-    respondedBy?: MessageAuthor
-  ): void {
-    const toolMessageId = this.params.getLastToolMessageId();
-    if (!toolMessageId) return;
+    error: string,
+    modelContent: ToolResultContent,
+    options?: ToolErrorOptions,
+    messageId?: string
+  ): SettledToolCall | undefined {
+    const sessionId = getSessionService().getCurrentSessionId();
+
+    const settled = this.params.setToolError(
+      toolId,
+      error,
+      modelContent,
+      options
+    );
+
+    if (sessionId) {
+      // A failed call that produced blocks shows them to the user, as a reload
+      // does. A failure that is only a message shows the user's `error` under
+      // the same envelope a reload will read, because `modelContent` may carry
+      // guidance worded for the model alone.
+      const displayed: ToolResultContent = Array.isArray(modelContent)
+        ? modelContent
+        : toolResultErrorMessage(error);
+      this.emitToolCompletion({
+        toolId,
+        result: toolResultDisplayText(displayed),
+        content: displayed,
+        isError: true,
+        sessionId,
+        messageId: settled && (messageId ?? settled.carrierId),
+        ...options,
+      });
+    }
+    return settled;
+  }
+
+  /**
+   * Emit one tool's completion so the SessionStore (and therefore the UI)
+   * updates as each tool completes instead of when the whole batch is
+   * persisted via appendMessage. `result` is the text ToolCallComplete shows;
+   * `content` is what ToolResult carries so non-text blocks reach clients
+   * live, byte for byte what persistence keeps (model-only guidance travels
+   * beside it as `modelContent`). The ToolResult is keyed on the message
+   * holding the result, whatever that message's role, so a client places it
+   * where a reload would; a result no message holds sends only
+   * ToolCallComplete.
+   */
+  private emitToolCompletion({
+    toolId,
+    result,
+    content,
+    isError,
+    sessionId,
+    messageId,
+    respondedBy,
+    modelOnly,
+  }: {
+    toolId: string;
+    result: string;
+    content: ToolResultContent;
+    isError: boolean;
+    sessionId: string;
+    messageId: string | undefined;
+  } & ToolErrorOptions): void {
+    agentEventBus.emit(AgentEvent.ToolCallComplete, {
+      id: toolId,
+      result,
+      isError,
+      sessionId,
+    });
+    if (!messageId) return;
 
     agentEventBus.emit(AgentEvent.ToolResult, {
       toolUseId: toolId,
-      messageId: toolMessageId,
+      messageId,
       content,
       isError,
       sessionId,
       ...(respondedBy && { respondedBy }),
+      ...(modelOnly && { modelOnly }),
     });
   }
 
@@ -1603,9 +2098,188 @@ export class AgentLoop {
 
   private persistSystem(
     text: string,
-    visibility: MessageVisibility = MessageVisibility.Both
+    visibility: SystemNoticeVisibility = MessageVisibility.Both
   ): HistoryMessage {
     return persistSystemHelper(this.params.updateAction, text, visibility);
+  }
+
+  /**
+   * Tells the user that the organization disabled the reasoning level a
+   * request asks its model for and which level runs instead, once per
+   * step-down. `sessionId` is the session the request is sent in, whatever is
+   * current by the time the notice is written. That session's transcript
+   * decides "already told": its latest notice for the model and asked level
+   * names the same running level, and the model has not answered at the
+   * asked level since (the rule was lifted in between). The notice is for
+   * display: a failure to read or write it is logged, never thrown.
+   */
+  private async postReasoningEffortPolicyNotice(
+    sessionId: string,
+    stepDown: ResolvedReasoningEffort
+  ): Promise<void> {
+    if (stepDown.requested === stepDown.used) return;
+    const sessionService = getSessionService();
+    try {
+      if (
+        sessionService.getNotifiedReasoningEffortStepDown(
+          sessionId,
+          stepDown.modelId,
+          stepDown.requested
+        ) === stepDown.used
+      ) {
+        return;
+      }
+      await sessionService.appendUserOnlySystemMessage(
+        buildReasoningEffortDisabledNotice(stepDown).message,
+        {
+          sessionId,
+          noticeKind: SystemNoticeKind.ReasoningEffortDisabled,
+          reasoningEffortStepDown: stepDown,
+        }
+      );
+    } catch (error) {
+      logWarn('[Agent] Could not save the reasoning level notice', {
+        cause: error,
+      });
+    }
+  }
+
+  /**
+   * The one way a submitted or queued message is refused, reported where the
+   * refusal happens (a failed save, or a size check) so the user hears of
+   * every refused message even though the turn only carries the first failed
+   * save out, and the turn owner learns of each one it must hand back. The
+   * notice names no request: clients read a request-correlated message as
+   * that request's prompt confirmed and would drop the prompt being handed
+   * back. A transcript that just refused the message cannot hold its notice
+   * either.
+   */
+  private refuseSubmittedMessage(refusal: SubmittedMessageRefusedError): void {
+    if (refusal instanceof SubmittedMessageNotSavedError) {
+      showUnstoredSystemNotice(this.params.updateAction, refusal.message);
+    } else {
+      this.persistSystem(refusal.message, MessageVisibility.UserOnly);
+    }
+    this.params.onSubmittedMessageRefused?.(refusal);
+  }
+
+  /**
+   * Ends the turn on the one failure it carries out of a save. The user
+   * already saw the notice at the failed append, and the transcript that
+   * refused the message cannot hold a generic error notice either. Every
+   * path that raises the error ends here, the turn body and the wrap-up
+   * drains alike, so no host hears of it twice.
+   */
+  private endTurnOnUnsavedSubmission(
+    error: SubmittedMessageNotSavedError,
+    turnSessionId: string | undefined
+  ): void {
+    logWarn('[Agent] Ended a turn whose message could not be saved', {
+      cause: error.refusal,
+    });
+    this.recordRefusedSave(AgentTurnEnding.MessageNotSaved, error);
+    this.endTurnOnReportedError(
+      error,
+      classifyAgentTurnCompletionReason(error),
+      turnSessionId
+    );
+  }
+
+  /**
+   * Ends the turn on a record the transcript refused, as a failed save
+   * whatever the refusal reads like. The transcript that refused the record
+   * cannot hold a notice about it either, and clients learn of a stored
+   * notice only once its append succeeds.
+   */
+  private endTurnOnUnsavedRecord(
+    error: TurnRecordNotSavedError,
+    turnSessionId: string | undefined
+  ): void {
+    logWarn('[Agent] Turn ended: a record it needs was not saved', {
+      cause: error.refusal,
+    });
+    this.recordRefusedSave(AgentTurnEnding.RecordNotSaved, error);
+    this.endTurnOnReportedError(
+      error,
+      AgentTurnCompletionReason.Error,
+      turnSessionId,
+      error.shownMessage
+    );
+    showUnstoredSystemNotice(
+      this.params.updateAction,
+      getI18n().t('errors:agent.errorPrefix', { message: error.shownMessage })
+    );
+  }
+
+  /**
+   * Records a refused save on the turn's exit, named as the progress counter
+   * names it. A run that reached another exit before a wrap-up save was
+   * refused keeps that exit, and the first refusal of the run is the one
+   * named.
+   */
+  private recordRefusedSave(
+    ending: AgentTurnEnding,
+    error: SubmittedMessageNotSavedError | TurnRecordNotSavedError
+  ): void {
+    this.turnExit.ending ??= ending;
+    this.turnExit.errorType ??= extractAgentErrorType(error);
+  }
+
+  /**
+   * Ends the turn on a failure whose notice its caller shows: the turn's
+   * record of it, and the error clients learn the turn ended with, both
+   * under `shown`. Nothing else is said.
+   */
+  private endTurnOnReportedError(
+    error: Error,
+    reason: AgentTurnCompletionReason,
+    turnSessionId: string | undefined,
+    shown = error.message
+  ): void {
+    this.setState((prev) => ({
+      ...prev,
+      error: shown,
+      errorCompletionReason: reason,
+    }));
+    ghosttyProgressMarkError();
+    this.emitTurnError({ error, turnSessionId, userMessage: shown });
+  }
+
+  /**
+   * Publishes the error a turn ended with under the session the turn started
+   * in: a session loaded while the turn ran is the current one by now, and
+   * the error is not that session's. A turn refused before it takes its
+   * session (both structured-output deliveries requested) fails in the
+   * session it would have run in.
+   */
+  private emitTurnError({
+    error,
+    turnSessionId,
+    userMessage,
+  }: {
+    error: unknown;
+    turnSessionId: string | undefined;
+    userMessage?: string;
+  }): void {
+    const sessionId =
+      turnSessionId ?? getSessionService().getCurrentSessionId();
+    if (sessionId) {
+      agentEventBus.emit(AgentEvent.AgentError, {
+        error,
+        sessionId,
+        userMessage,
+      });
+    }
+  }
+
+  /** The names of the deferred tools the session has loaded, as its catalog snapshot names them now. */
+  private namesOfLoadedDeferredTools(sessionId: string): Set<string> {
+    const loaded = getDeferredToolsService().getLoaded(sessionId);
+    return new Set(
+      getDeferredToolsForSearch(sessionId)
+        .filter(({ deferred, selector }) => deferred && loaded.has(selector))
+        .map(({ spec }) => spec.name)
+    );
   }
 
   private async persistDeferredScriptToolReminder(
@@ -1650,33 +2324,50 @@ export class AgentLoop {
    * moved to AwaitingInput instead of Paused).
    */
   /**
-   * Tell the model which Script runs the user's stop terminated. Runs the
+   * Tell the model which Script runs the stop terminated, and why. Runs the
    * model had released as running have no outer tool result left, so this
    * LLM-only notice is their terminal publication. A stop during tool
    * execution ends the turn without wasCancelled, so this runs on every turn
-   * end and is a no-op when no run was interrupted.
+   * end, and again when wrap-up finishes after a stop that landed during it;
+   * it is a no-op when no run was interrupted.
+   *
+   * It publishes for each session a stop interrupted, and for the turn's own
+   * so a run whose stamp failed there is stamped again. It never reads the
+   * current session to choose: a load can have replaced the stopped session
+   * by now, and the notice's writer then refuses it, which leaves its runs
+   * held for that session's next notice.
    */
-  private async publishScriptInterruptNotice(): Promise<void> {
-    const sessionId = getSessionService().getCurrentSessionId();
+  private async publishScriptInterruptNotice(
+    turnSessionId: string | undefined
+  ): Promise<void> {
+    const interruptions = new Map(this.scriptInterruptions);
+    this.scriptInterruptions.clear();
     const scriptRuns = getScriptRunsIfStarted();
-    if (!sessionId || !scriptRuns) return;
-    try {
-      await withTurnWrapUpStep({
-        sessionId,
-        step: AgentWrapUpStep.InterruptNotice,
-        run: async () => {
-          await this.scriptInterruptionRef;
-          this.scriptInterruptionRef = null;
-          await scriptRuns.publishInterruptNotice(sessionId, (text) =>
-            this.persistSystem(text, MessageVisibility.LLMOnly)
-          );
-        },
-      });
-    } catch (error) {
-      logWarn('[Agent] Failed to publish Script interrupt notice', {
-        cause: error,
-      });
-    }
+    // A stop that found no ScriptRuns held no run.
+    if (!scriptRuns) return;
+    const sessionIds = new Set(interruptions.keys());
+    if (turnSessionId) sessionIds.add(turnSessionId);
+    await Promise.all(
+      [...sessionIds].map(async (sessionId) => {
+        try {
+          await withTurnWrapUpStep({
+            sessionId: turnSessionId,
+            step: AgentWrapUpStep.InterruptNotice,
+            run: async () => {
+              await interruptions.get(sessionId);
+              await scriptRuns.publishInterruptNotice(
+                sessionId,
+                this.params.updateAction
+              );
+            },
+          });
+        } catch (error) {
+          logWarn('[Agent] Failed to publish Script interrupt notice', {
+            cause: error,
+          });
+        }
+      })
+    );
   }
 
   /**
@@ -1690,17 +2381,22 @@ export class AgentLoop {
     const scriptRuns = getScriptRunsIfStarted();
     if (!scriptRuns) return;
     try {
-      await scriptRuns.interruptSession(sessionId);
-      // The session flag, not the effective one: the mode is already direct,
-      // yet Tasks the stopped runs launched under the flag keep running.
-      await scriptRuns.publishInterruptNotice(
-        sessionId,
-        (text) => this.persistSystem(text, MessageVisibility.LLMOnly),
-        (states) =>
+      // An automatic cleanup, not a stop of the agent: its runs take the
+      // ordinary cancellation receipt on purpose, and its notice is its own.
+      await scriptRuns.interruptSession(sessionId, InterruptReason.User, {
+        // The session flag, not the effective one: the mode is already
+        // direct, yet Tasks the stopped runs launched under the flag keep
+        // running.
+        formatNotice: (states, _reason, carried) =>
           getScriptStoppedForDirectToolsNoticeText(
             states,
-            getSessionService().getAllowSubagentsInScripts()
-          )
+            getSessionService().getAllowSubagentsInScripts(),
+            carried
+          ),
+      });
+      await scriptRuns.publishInterruptNotice(
+        sessionId,
+        this.params.updateAction
       );
     } catch (error) {
       logWarn('[Agent] Failed to stop Script runs for direct tools', {
@@ -1712,7 +2408,7 @@ export class AgentLoop {
   private async pauseMissionOnInterrupt(): Promise<void> {
     const sessionService = getSessionService();
     const tags = sessionService.getCurrentSessionTags?.() ?? [];
-    if (isDelegatedTurnExitSession(tags)) {
+    if (isDelegatedTurnExitSession(tags) || isSideChatSession()) {
       return;
     }
     const sessionId = sessionService.getCurrentSessionId();
@@ -1731,7 +2427,28 @@ export class AgentLoop {
     }
   }
 
-  async stopAgent(): Promise<void> {
+  /**
+   * @param reason why the turn stops; the run names the reason of the first
+   *   stop counted against it, so a later stop of the same run changes nothing
+   */
+  async stopAgent(reason: InterruptReason): Promise<void> {
+    // Every stop aborts the wrap-up, request, compaction and transcript disk
+    // waits in flight (or arms the client to abort the next request) and
+    // counts against the current run. That includes a stop the dedup below
+    // folds into a cancellation that is still running: that cancellation can
+    // be an earlier run's, whose aborts came before this run's request
+    // existed.
+    this.wrapUpAbortRef?.abort();
+    this.openStopGeneration.reason = reason;
+    this.openStopGeneration = { reason: null };
+    this.llmCore.abortStreaming();
+    getSessionService().abortMessageWrites();
+    try {
+      this.compactionAbortRef?.abort();
+    } catch {
+      logWarn('[Compaction] Failed to abort compaction summarization');
+    }
+    this.machinesNoticeAbortRef?.abort();
     // Prevent duplicate cancellations
     if (this.cancellationPromiseRef) {
       logInfo(
@@ -1741,105 +2458,84 @@ export class AgentLoop {
     }
 
     const cancellationPromise = (async () => {
+      // Published with the stop request so a wrap-up that reads
+      // turnStopRequested waits for the Script interruption below, including
+      // while cancelAllTools is still running. A stop the dedup above folds
+      // in shares this cancellation's interruption instead of starting one.
+      const scriptsInterrupted = Promise.withResolvers<void>();
       try {
         this.setIsCancelling(true);
-        this.turnStopRequested = true;
         logInfo('[Agent] stopAgent called');
         const stoppedSessionId = getSessionService().getCurrentSessionId();
         if (stoppedSessionId) {
+          this.scriptInterruptions.set(
+            stoppedSessionId,
+            scriptsInterrupted.promise
+          );
           takeLateToolCatalogWake(stoppedSessionId);
         }
-        this.llmCore.abortStreaming();
-        // Abort any in-flight compaction summarization
-        try {
-          this.compactionAbortRef?.abort();
-        } catch {
-          logWarn('[Compaction] Failed to abort compaction summarization');
-        }
 
-        let committedToolIds: ReadonlySet<string> = new Set();
+        // cancelAllTools aborts the batch before it first awaits, so a
+        // foreground Script or WaitForScript claims its run's cancellation
+        // result before the session interruption below joins it.
+        const toolsCancelled = this.toolExecutor.cancelAllTools();
+        // Script is a meta tool call, so a stop also interrupts runs the
+        // model already released as running; cancelAllTools only reaches the
+        // one still observed by a foreground Script or WaitForScript call.
+        // Started before anything here awaits: it holds the runs' output out
+        // of new turns, and hosts drain their queued turns as soon as the
+        // stop starts.
+        const scriptRuns = getScriptRunsIfStarted();
+        const scriptInterruption =
+          stoppedSessionId && scriptRuns
+            ? scriptRuns
+                .interruptSession(stoppedSessionId, reason)
+                .catch((error) => {
+                  logWarn('[Agent] Error interrupting session Scripts', {
+                    cause: error,
+                  });
+                })
+            : undefined;
+
+        let batchToolIds: ReadonlySet<string> = new Set();
         try {
-          committedToolIds = await this.toolExecutor.cancelAllTools();
+          batchToolIds = await toolsCancelled;
         } catch (error) {
           logWarn('[Agent] Error cancelling tools', { cause: error });
         }
-
-        // Script is a meta tool call, so a user stop also interrupts runs the
-        // model already released as running; cancelAllTools only reaches the
-        // one still observed by a foreground Script or WaitForScript call.
-        const interruptedSessionId = getSessionService().getCurrentSessionId();
-        const scriptRuns = getScriptRunsIfStarted();
-        if (interruptedSessionId && scriptRuns) {
-          const scriptInterruption = scriptRuns
-            .interruptSession(interruptedSessionId)
-            .catch((error) => {
-              logWarn('[Agent] Error interrupting session Scripts', {
-                cause: error,
-              });
-            });
-          this.scriptInterruptionRef = scriptInterruption;
-          await scriptInterruption;
-        }
+        await scriptInterruption;
 
         ghosttyProgressMarkError();
 
-        // Read after cancelAllTools on purpose: tools it cancelled settle
-        // through the batch (which persists their cancelled results), so this
-        // covers only pending tools the batch never owned.
+        // Read after cancelAllTools on purpose: every tool the batch owns
+        // settles through the batch (which persists their cancelled results,
+        // a tool still waiting for approval included), so this covers only
+        // pending tools the batch never owned.
         const pendingToolIds = this.params
           .getPendingToolIds()
-          .filter((toolId) => !committedToolIds.has(toolId));
+          .filter((toolId) => !batchToolIds.has(toolId));
 
         if (pendingToolIds.length > 0) {
-          pendingToolIds.forEach((toolId) => {
-            this.wrappedSetToolError(
-              toolId,
-              TOOL_EXECUTION_CANCELLED_BY_USER_RESULT_TEXT
-            );
-          });
+          const persistedToolIds = this.settlePendingToolCalls(
+            pendingToolIds,
+            stoppedToolResultText(reason),
+            // Never the last tool message id: a batch persists its own
+            // results under it, possibly while this append is in flight.
+            generateUUID()
+          );
 
-          // Persist tool cancellation results so the daemon emits TOOL_RESULT
-          // notifications to connected TUI clients via SessionService → MessageCreated.
-          const toolResults = pendingToolIds.map((toolId) => ({
-            type: MessageContentBlockType.ToolResult as const,
-            toolUseId: toolId,
-            content: `${ERROR_PREFIX} ${TOOL_EXECUTION_CANCELLED_BY_USER_RESULT_TEXT}`,
-            isError: true,
-          }));
-          // Client mirrors key this tool message on the in-memory id, so it
-          // must be reused here.
-          const toolResultMessage: FactoryDroidMessage = {
-            id: this.params.getLastToolMessageId() || generateUUID(),
-            role: MessageRole.Tool,
-            content: toolResults,
-            visibility: MessageVisibility.UserOnly,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-          };
-          const sessionService = getSessionService();
-          const sessionId = sessionService.getCurrentSessionId();
-          void sessionService
-            .appendMessage(toolResultMessage)
-            .catch((error) => {
-              logWarn('[Agent] Failed to persist cancelled tool results', {
-                cause: error,
-              });
-            })
-            .finally(() => {
-              if (sessionId) {
-                agentEventBus.emit(AgentEvent.ToolMessage, {
-                  message: toolResultMessage,
-                  sessionId,
-                });
-              }
+          // The note goes with the results it explains. A stream still open
+          // has no tool message yet, and the last one holds an earlier
+          // batch's results.
+          if (persistedToolIds.length > 0) {
+            this.params.updateAction({
+              type: 'APPEND_TO_TOOL_RESULTS',
+              content: requestInterruptedText(reason),
             });
-
-          this.params.updateAction({
-            type: 'APPEND_TO_TOOL_RESULTS',
-            content: REQUEST_INTERRUPTED_BY_USER_RESULT_TEXT,
-          });
+          }
         }
       } finally {
+        scriptsInterrupted.resolve();
         // Pause in a finally so a failing cancellation step cannot leave the
         // mission stranded in an active state (pause button + disabled
         // composer) until a second interrupt.
@@ -1864,7 +2560,7 @@ export class AgentLoop {
     let timeoutId: ReturnType<typeof setTimeout> | null = null;
 
     await Promise.race([
-      this.stopAgent().finally(() => {
+      this.stopAgent(InterruptReason.User).finally(() => {
         // Cancel the timeout if stopAgent resolves before it fires
         if (timeoutId !== null) {
           clearTimeout(timeoutId);
@@ -1897,33 +2593,95 @@ export class AgentLoop {
   }
 
   clearSummary(): void {
-    this.setSummaryRefs(undefined, undefined);
+    this.setSummaryRefs(undefined);
   }
 
+  // Every summary boundary read goes through these two, so request assembly,
+  // the reminder planners, and compaction resolve the same suffix even for a
+  // stored anchor that request history drops.
+  private get lastSummaryRef(): LastSummaryMeta | undefined {
+    return this.anchoredInRequestHistory(this.summaryRefs.latest);
+  }
+
+  private get lastLlmSummaryRef(): LastSummaryMeta | undefined {
+    return this.anchoredInRequestHistory(this.summaryRefs.latestLlm);
+  }
+
+  private anchoredInRequestHistory(
+    summary: LastSummaryMeta | undefined
+  ): LastSummaryMeta | undefined {
+    if (!summary) return undefined;
+    const messages = this.params.getRawConversationHistory();
+    const position = messages.findIndex(
+      (message) => message.id === summary.anchorId
+    );
+    const mode = getEffectiveToolExecutionMode();
+    const cached = this.requestAnchoredSummaries.get(summary);
+    if (
+      cached?.mode === mode &&
+      cached.position === position &&
+      cached.rows === messages.length
+    ) {
+      return cached.summary;
+    }
+    const anchored = anchorSummaryInRequestHistory(summary, messages, mode);
+    this.requestAnchoredSummaries.set(summary, {
+      mode,
+      position,
+      rows: messages.length,
+      summary: anchored,
+    });
+    return anchored;
+  }
+
+  /** Tell the user, once per session, about folders a persisted reminder skipped. */
+  private noticeSkippedFolders(folders: readonly string[]): void {
+    if (folders.length === 0) return;
+    const notice = formatUntrustedFolderNotice(
+      getSessionService().takeUnnotifiedUntrustedFolders(folders)
+    );
+    if (notice) this.persistSystem(notice, MessageVisibility.UserOnly);
+  }
+
+  private visibleHistoryTextMatches = (
+    predicate: (text: string) => boolean
+  ): boolean => {
+    const history = this.params.getConversationHistory();
+    // LLM-only rows only: a user message can quote a reminder verbatim.
+    return history
+      .slice(resolveSummarySuffixStart(history, this.lastSummaryRef))
+      .some(
+        (message) =>
+          message.visibility === MessageVisibility.LLMOnly &&
+          messageTextMatches(message, predicate)
+      );
+  };
+
   /**
-   * Single write path for the compaction summary refs. Also forwards the
-   * anchor message ids to the ConversationStateManager, whose env-block
-   * collapse must never drop an anchor: a dropped anchor forces the fail-open
-   * keep-everything boundary in resolveSummarySuffixStart.
+   * Single write path for the compaction summary refs. Also installs them in
+   * the ConversationStateManager, whose env-block collapse must never drop an
+   * anchor: a dropped anchor forces the fail-open keep-everything boundary in
+   * resolveSummarySuffixStart. Adopting a summary starts its discovery epoch,
+   * whichever process saved it: the guidelines and skills discovered before
+   * it are in the history it replaces.
    */
   private setSummaryRefs(
-    latest?: LastSummaryMeta,
-    latestLlm?: LastSummaryMeta
+    refs:
+      | {
+          sessionId: string;
+          latest?: LastSummaryMeta;
+          latestLlm?: LastSummaryMeta;
+        }
+      | undefined
   ): void {
-    this.lastSummaryRef = latest;
-    this.lastLlmSummaryRef = latestLlm;
-    const conversationStateManager = getConversationStateManager();
-    conversationStateManager.setProtectedMessageIds(
-      [...new Set([latest?.anchorId, latestLlm?.anchorId])].filter(
-        (id): id is string => id !== undefined
-      )
-    );
-    // The summary attached to each request embeds its own environment
-    // snapshot, superseding any older block still in retained history. Runs
-    // after the protected ids above so anchors survive the collapse.
-    if (latest?.systemInfo && latest.createdAt) {
-      conversationStateManager.collapseSystemInfoBlocksSupersededBySummary(
-        Date.parse(latest.createdAt)
+    const latest = refs?.latest;
+    const latestLlm = refs?.latestLlm;
+    this.summaryRefs = { latest, latestLlm };
+    getConversationStateManager().installSummaries(latest, latestLlm);
+    if (refs && latest) {
+      DynamicContextDiscovery.getInstance().startPostCompactionDiscoveryEpoch(
+        refs.sessionId,
+        latest.id
       );
     }
   }
@@ -1931,8 +2689,8 @@ export class AgentLoop {
   /**
    * Announce the Task subagents the ledger still records as unfinished, the
    * background Execute commands still running whose completions the session
-   * is owed, and the Script runs still evaluating whose calls precede the
-   * boundary, before
+   * is owed, the Script runs still evaluating whose calls precede the
+   * boundary, and the queued AskUser sets still awaiting the user, before
    * the first request that uses the boundary — a compaction or a
    * serialization — which just dropped them from the transcript. A Script
    * whose call the boundary kept verbatim is still visible and goes unnamed. Returns whether a reminder was persisted, so the caller
@@ -2001,7 +2759,8 @@ export class AgentLoop {
         history,
         resolveSummarySuffixStart(history, this.lastSummaryRef)
       ),
-      Date.now()
+      Date.now(),
+      isFusionContextSession(getSessionService())
     );
     if (scriptsReminder) {
       const persistedScripts = await persistLlmOnlyReminder(
@@ -2029,6 +2788,19 @@ export class AgentLoop {
       );
       persisted = persisted || persistedExecutes;
     }
+    const queuedAskUserReminder =
+      takeQueuedAskUserCompactionReminder(sessionId);
+    if (queuedAskUserReminder) {
+      const persistedQueuedAskUser = await persistLlmOnlyReminder(
+        this.params.updateAction,
+        queuedAskUserReminder,
+        {
+          compactionSummaryId,
+          messageId: queuedAskUserReminderMessageId(compactionSummaryId),
+        }
+      );
+      persisted = persisted || persistedQueuedAskUser;
+    }
     return persisted;
   }
 
@@ -2041,6 +2813,37 @@ export class AgentLoop {
     const spaceSync = getSpaceSyncService();
     void spaceSync.prepareMissionSession(sessionId);
     await spaceSync.refreshAttachedSpaces(sessionId);
+  }
+
+  /**
+   * The open-file reminder for a user's message, or null when nothing is open
+   * or the open file is the one last announced after the latest summary. A
+   * file the client sent with the message wins over the IDE's focus unless
+   * its path is empty or too long to announce.
+   */
+  private getOpenFileReminder(
+    appActiveFile: AddUserMessageParams['activeFile'],
+    history: FactoryDroidMessage[]
+  ): string | null {
+    const appFile =
+      appActiveFile?.path &&
+      appActiveFile.path.length <= APP_OPEN_FILE_MAX_PATH_LENGTH
+        ? appActiveFile
+        : undefined;
+    const ideState = appFile ? undefined : this.params.getIdeState?.();
+    const openFileMessage = appFile
+      ? formatIdeContextMessage(appFile, null, OpenFileReminderSource.App)
+      : formatIdeContextMessage(
+          ideState?.activeFile ?? null,
+          ideState?.activeFileSelection,
+          OpenFileReminderSource.Ide
+        );
+    if (!openFileMessage) return null;
+    const reminder = wrapInSystemReminder(`\n${openFileMessage}\n`);
+    return reminder ===
+      findLatestOpenFileReminderAfterSummary(history, this.lastSummaryRef)
+      ? null
+      : reminder;
   }
 
   /**
@@ -2071,6 +2874,182 @@ export class AgentLoop {
     });
   }
 
+  private async persistMissionMachinesNotice(sessionId: string): Promise<void> {
+    const stop = new AbortController();
+    this.machinesNoticeAbortRef = stop;
+    if (this.turnStopRequested) stop.abort();
+    try {
+      await this.persistMissionMachinesNoticeUntil(sessionId, stop.signal);
+    } finally {
+      if (this.machinesNoticeAbortRef === stop) {
+        this.machinesNoticeAbortRef = null;
+      }
+    }
+  }
+
+  private async persistMissionMachinesNoticeUntil(
+    sessionId: string,
+    stopped: AbortSignal
+  ): Promise<void> {
+    const sessionService = getSessionService();
+    // An edit that added machines back owes its notice before any state
+    // notice, which can't show a removal that came and went.
+    const enforcer = getMissionMachineRemovalEnforcer();
+    for (const notice of enforcer.getAddedBackNotices(sessionId)) {
+      const persisted = await persistLlmOnlyReminder(
+        this.params.updateAction,
+        notice.text,
+        {
+          sessionId,
+          compactionSummaryId: this.lastSummaryRef?.id,
+          messageId: notice.messageId,
+        }
+      );
+      if (
+        persisted ||
+        sessionService.hasPersistedMessage(notice.messageId, sessionId)
+      ) {
+        enforcer.acknowledgeAddedBackNotice(notice.messageId);
+      }
+    }
+    this.syncMissionMachinesPromptBaseline(sessionId);
+    // Planning can wait for repository reads. A machine edit made meanwhile
+    // is planned again rather than announcing the state it replaced.
+    for (
+      let attempt = 0;
+      attempt < MISSION_MACHINES_NOTICE_PLAN_ATTEMPTS &&
+      !stopped.aborted &&
+      // Reading the baseline captures one for the session the service holds.
+      sessionService.getCurrentSessionId() === sessionId;
+      attempt++
+    ) {
+      const tags = sessionService.getCurrentSessionTags();
+      const current = getMissionV2SessionTagMetadata(tags);
+      if (!isMissionV2Lead(current)) return;
+      // Its Machines section says every agent runs here, whatever the tag lists.
+      if (getSpaceSyncService().isOneMachineOrchestrator(sessionId, tags)) {
+        return;
+      }
+      const baseline = sessionService.getMissionMachinesPromptBaseline();
+      if (!baseline) return;
+      const history = this.params.getConversationHistory();
+      let notice: Awaited<ReturnType<typeof planMissionMachinesNotice>>;
+      try {
+        // A stop ends only this wait: the repository read it waits on is
+        // shared and keeps filling the cache.
+        notice = await raceWithAbort(
+          planMissionMachinesNotice({
+            current,
+            orchestratorMachineName: getMissionOrchestratorMachineName(
+              current.kind === MissionV2SessionKind.Orchestrator ? current : {},
+              getLocalMachineName()
+            ),
+            baseline,
+            previousKey: findLatestMissionMachinesNoticeKey(
+              history.slice(
+                resolveSummarySuffixStart(history, this.lastSummaryRef)
+              )
+            ),
+          }),
+          stopped
+        );
+      } catch (error) {
+        if (stopped.aborted) return;
+        throw error;
+      }
+      const latest = getMissionV2SessionTagMetadata(
+        sessionService.getCurrentSessionTags()
+      );
+      if (
+        latest?.kind === MissionV2SessionKind.Orchestrator &&
+        missionMachinesStateKey(latest) !== missionMachinesStateKey(current)
+      ) {
+        continue;
+      }
+      // A stop can land once planning has answered.
+      if (!notice || stopped.aborted) return;
+      await persistLlmOnlyReminder(this.params.updateAction, notice.text, {
+        sessionId,
+        compactionSummaryId: this.lastSummaryRef?.id,
+        messageId: notice.messageId,
+      });
+      return;
+    }
+  }
+
+  /**
+   * A compaction summary drops the machines notices sent before it, so an
+   * orchestrator's Machines section is captured again at each new summary
+   * and shows the machines in effect from there.
+   */
+  private syncMissionMachinesPromptBaseline(sessionId: string): void {
+    getSessionService().syncMissionMachinesPromptBaseline(
+      this.lastSummaryRef?.id,
+      sessionId
+    );
+  }
+
+  /**
+   * Tells a Missions 2.0 orchestrator its workstream title with an
+   * append-only reminder whenever it differs from the last one in the active
+   * transcript. The title is generated while the first request is in flight
+   * and can be renamed later, so it stays out of the system prompt, whose
+   * every change rewrites the whole cached prefix. A side chat names the
+   * workstream by the main session it was forked from.
+   */
+  private async persistWorkstreamTitleNotice(sessionId: string): Promise<void> {
+    const sessionService = getSessionService();
+    const identity = getMissionV2SessionTagMetadata(
+      sessionService.getCurrentSessionTags()
+    );
+    if (identity?.kind !== MissionV2SessionKind.Orchestrator) return;
+    const titleSessionId =
+      (isSideChatSession() && sessionService.getBtwSourceSessionId()) ||
+      sessionId;
+    const history = this.params.getConversationHistory();
+    const notice = planWorkstreamTitleNotice({
+      title: sessionService.getSessionTitle(titleSessionId),
+      previousKey: findLatestWorkstreamTitleNoticeKey(
+        history.slice(resolveSummarySuffixStart(history, this.lastSummaryRef))
+      ),
+    });
+    if (!notice) return;
+    await persistLlmOnlyReminder(this.params.updateAction, notice.text, {
+      compactionSummaryId: this.lastSummaryRef?.id,
+      messageId: notice.messageId,
+    });
+  }
+
+  /**
+   * Stores the Auto Model upgrade nudge the retained transcript is owed and
+   * reports whether it did. Called before a request is assembled, so the
+   * request that first carries the nudge reads it from the transcript and
+   * every later request finds it in the same place.
+   */
+  private async persistUpgradeNudge(sessionId: string): Promise<boolean> {
+    const history = this.params.getConversationHistory();
+    const nudge = await planUpgradeNudge(
+      history.slice(resolveSummarySuffixStart(history, this.lastSummaryRef))
+    );
+    if (!nudge) return false;
+    const stored = await persistLlmOnlyReminder(
+      this.params.updateAction,
+      nudge.text,
+      {
+        compactionSummaryId: this.lastSummaryRef?.id,
+        messageId: nudge.messageId,
+        sessionId,
+      }
+    );
+    if (stored) {
+      logInfo('[Model-Router] Injected upgrade nudge', {
+        sessionId,
+        reason: 'stuck_phrase',
+      });
+    }
+    return stored;
+  }
+
   /**
    * The Auto Model router's view of the transcript: the full history plus
    * the compaction boundary the request itself is assembled from, so the
@@ -2096,34 +3075,36 @@ export class AgentLoop {
   /**
    * Refuses a visible user message that alone exceeds the window of the model
    * its turn dispatches to: the first request would fail at the context limit
-   * and compaction would keep only a fraction of the message. The notice
-   * carries the message's request id so clients retire its pending row.
-   * Returns the notice when refused.
+   * and compaction would keep only a fraction of the message. Returns the
+   * refusal when refused. A queued AskUser record's set is asked again, and
+   * its next record reuses the id, so that refusal is resendable. Routing
+   * calls the Auto Model classifier, so a turn the disk refused does not
+   * route: it is refused only for what no routing can change, and its stored
+   * message is checked again on retry.
    */
   private async refuseOversizedUserMessage(
     message: FactoryDroidMessage,
-    requestId: string | undefined
-  ): Promise<string | undefined> {
+    requestId: string | undefined,
+    { mayRoute }: { mayRoute: boolean }
+  ): Promise<SubmittedMessageTooLargeError | undefined> {
     if (!isVisibleUserMessage(message)) return undefined;
-    const oversized = await this.findOversizedUserMessage(message);
+    const oversized = await this.findOversizedUserMessage(message, mayRoute);
     if (!oversized) return undefined;
     logWarn('[Agent] Refused a user message larger than the model window', {
       modelId: oversized.modelId,
       tokens: oversized.tokens,
       limit: oversized.limit,
     });
-    const notice = getI18n().t('errors:agent.userMessageTooLarge', {
-      tokens: oversized.tokens.toLocaleString(),
-      model: getTuiModelDisplayInfo(oversized.modelId).displayName,
-      limit: oversized.limit.toLocaleString(),
-    });
-    persistSystemHelper(
-      this.params.updateAction,
-      notice,
-      MessageVisibility.UserOnly,
-      requestId ? { requestId } : undefined
+    const refusal = new SubmittedMessageTooLargeError(
+      formatUserMessageTooLargeNotice(oversized),
+      {
+        messageId: message.id,
+        requestId,
+        resendable: isAskUserAnswerRecord({ messageId: message.id }),
+      }
     );
-    return notice;
+    this.refuseSubmittedMessage(refusal);
+    return refusal;
   }
 
   /**
@@ -2133,7 +3114,8 @@ export class AgentLoop {
    * check reads the model the turn will use.
    */
   private async findOversizedUserMessage(
-    message: FactoryDroidMessage
+    message: FactoryDroidMessage,
+    mayRoute: boolean
   ): Promise<OversizedUserMessage | undefined> {
     const tokens = estimateMessageInputTokens(message);
     const routerModelId = getUnprimedFactoryRouterModel();
@@ -2147,7 +3129,9 @@ export class AgentLoop {
     if (tokens > largestWindow) {
       return { tokens, limit: largestWindow, modelId: routerModelId };
     }
-    if (!(await this.primeRouterWithMessage(message))) return undefined;
+    if (!mayRoute || !(await this.primeRouterWithMessage(message))) {
+      return undefined;
+    }
     const oversized = findTurnModelWindowOverflow(tokens);
     // The pick was classified on a message the session will not keep.
     if (oversized) getSessionService().clearEffectiveFactoryRouterModel();
@@ -2189,12 +3173,10 @@ export class AgentLoop {
     // fail-open keep-everything boundary in resolveSummarySuffixStart. On
     // failure, keep the previous refs rather than clearing protection.
     try {
-      const sessionService = getSessionService();
-      const { latest, latestLlm } = await loadLastSummaryMetas(
-        sessionService,
-        session.id
-      );
-      this.setSummaryRefs(latest, latestLlm);
+      this.setSummaryRefs({
+        sessionId: session.id,
+        ...(await loadLastSummaryMetas(getSessionService(), session.id)),
+      });
 
       if (this.lastSummaryRef) {
         logInfo('[Compaction] Loaded latest compaction summary', {
@@ -2276,7 +3258,6 @@ export class AgentLoop {
         status: {
           ...prev.status,
           state: AgentStatusState.ExecutingTool,
-          executionStartTime: Date.now(),
         },
       }));
     }
@@ -2350,6 +3331,32 @@ export class AgentLoop {
     this.setTokenLimitChoice(null);
   }
 
+  /** Saves a record the turn cannot go on without ({@link TurnRecordNotSavedError}). */
+  private async saveTurnRecord<T>(save: () => Promise<T>): Promise<T> {
+    try {
+      return await save();
+    } catch (error) {
+      // A Stop rejects a save with its abort reason, an error named
+      // AbortError; in a run a Stop was requested for, that ends the turn
+      // cancelled. Any other refusal is a failed save, whatever its text says.
+      throw this.turnStopRequested &&
+        error instanceof Error &&
+        error.name === 'AbortError'
+        ? error
+        : new TurnRecordNotSavedError(error);
+    }
+  }
+
+  private async appendTurnRecord(
+    message: FactoryDroidMessage
+  ): Promise<AppendMessageToSessionResult> {
+    return await this.saveTurnRecord(() =>
+      getSessionService().appendMessage(message, {
+        compactionSummaryId: this.lastSummaryRef?.id,
+      })
+    );
+  }
+
   /**
    * Run a batch of tool_use items and persist the resulting tool-result message.
    * Used both by the normal agent loop iteration and by the resume-after-interrupt
@@ -2358,7 +3365,14 @@ export class AgentLoop {
   private async executeToolsAndPersist(
     toolUses: ToolUseItem[],
     assistantMessageId: string,
-    sessionId: string
+    sessionId: string,
+    // The response the calls came from, with the tools its request offered.
+    // Absent when the batch replays calls a resume found pending: their
+    // advertisement is gone, so MCP fails closed rather than reading old
+    // names against a new catalog.
+    response?: {
+      advertisedMcpTools: AdvertisedMcpTools;
+    }
   ): Promise<{
     wasCancelled: boolean;
     permissionRejected: boolean;
@@ -2372,7 +3386,6 @@ export class AgentLoop {
       status: {
         ...prev.status,
         state: AgentStatusState.ExecutingTool,
-        executionStartTime: Date.now(),
         invokingTools: false,
       },
     }));
@@ -2389,20 +3402,15 @@ export class AgentLoop {
         permissionRejected,
         shouldStopAfterTools,
         specHandoffPayload,
-        scriptToolsCalledDirectly,
+        llmOnlyReminders,
+        hookTurnEnd,
       } = await this.toolExecutor.executeTools(
         toolUses,
         assistantMessageId,
-        publication.signal
+        publication.signal,
+        response?.advertisedMcpTools ?? new Map(),
+        !response
       );
-
-      if (this.structuredOutputObligation?.hasExceededCorrectionBudget()) {
-        throw new StructuredOutputError({
-          code: StructuredOutputErrorCode.SchemaValidationFailed,
-          message:
-            'StructuredOutput did not satisfy the configured schema after repeated correction attempts.',
-        });
-      }
 
       if (permissionRejected) {
         this._endedDueToPermissionRejection = true;
@@ -2418,14 +3426,8 @@ export class AgentLoop {
         updatedAt: Date.now(),
       };
 
-      let toolResultPersisted = false;
       try {
-        await getSessionService().appendMessage(toolResultMessage, {
-          compactionSummaryId: this.lastSummaryRef?.id,
-        });
-        toolResultPersisted = true;
-      } catch (error) {
-        logException(error, '[Agent] Failed to persist tool results');
+        await this.appendTurnRecord(toolResultMessage);
       } finally {
         agentEventBus.emit(AgentEvent.ToolMessage, {
           message: toolResultMessage,
@@ -2434,34 +3436,71 @@ export class AgentLoop {
         publicationFinished = true;
       }
 
-      // Persisted right behind the tool results so the model reads the
-      // correction next to the direct calls it made.
-      if (toolResultPersisted && scriptToolsCalledDirectly?.length) {
-        await persistLlmOnlyReminder(
-          this.params.updateAction,
-          wrapInSystemReminder(
-            getScriptToolsCalledDirectlyText(scriptToolsCalledDirectly)
-          ),
-          { compactionSummaryId: this.lastSummaryRef?.id }
-        );
+      // What the batch says to the model alone is stored behind its results
+      // and ahead of every ending below: a turn that ends here has still said
+      // it. A row enters history once the transcript holds it, under an id no
+      // reader takes for a prompt. One the transcript refuses ends the turn,
+      // as refused results do, unless a Stop was requested for it: a stopped
+      // turn sends no further request, and it stays cancelled.
+      for (const text of llmOnlyReminders ?? []) {
+        try {
+          await this.saveTurnRecord(() =>
+            persistTurnRow(
+              this.params.updateAction,
+              buildLlmOnlyReminder(text),
+              { compactionSummaryId: this.lastSummaryRef?.id, sessionId }
+            )
+          );
+        } catch (error) {
+          if (this.turnStopRequested) {
+            logException(
+              error instanceof TurnRecordNotSavedError ? error.refusal : error,
+              '[Agent] Failed to persist a batch reminder',
+              { sessionId }
+            );
+          } else {
+            throw error;
+          }
+        }
       }
 
-      const pluginSetupReminder = toolResultPersisted
-        ? preparePluginSetupReminder()
-        : '';
-      if (toolResultPersisted) {
-        const preparedReminder = await prepareDynamicDiscoveryReminder();
-        if (preparedReminder) {
-          const persisted = await persistLlmOnlyReminder(
-            this.params.updateAction,
-            preparedReminder.text,
-            {
-              compactionSummaryId: this.lastSummaryRef?.id,
-            }
-          );
-          if (persisted) {
-            acknowledgeDynamicDiscoveryReminder(sessionId, preparedReminder);
+      // An ending records the turn's outcome, so none is decided before the
+      // append above: a call with no saved result runs again on the next load,
+      // under a turn that already ended. A failed append ends the turn with
+      // its error, leaving the call unanswered for the next load to settle. A
+      // hook's end of the turn outranks a spent StructuredOutput budget.
+      if (hookTurnEnd) {
+        await persistLlmOnlyReminder(
+          this.params.updateAction,
+          formatHookStopReminder(hookTurnEnd.message),
+          { sessionId, compactionSummaryId: this.lastSummaryRef?.id }
+        );
+        throw hookTurnEnd;
+      }
+      if (this.structuredOutputObligation?.hasExceededCorrectionBudget()) {
+        throw new StructuredOutputError({
+          code: StructuredOutputErrorCode.SchemaValidationFailed,
+          message:
+            'StructuredOutput did not satisfy the configured schema after repeated correction attempts.',
+        });
+      }
+
+      const pluginSetupReminder = preparePluginSetupReminder();
+      const preparedReminder = await prepareDynamicDiscoveryReminder(
+        this.visibleHistoryTextMatches
+      );
+      if (preparedReminder) {
+        const persisted = await persistLlmOnlyReminder(
+          this.params.updateAction,
+          preparedReminder.text,
+          {
+            compactionSummaryId: this.lastSummaryRef?.id,
           }
+        );
+        if (persisted) {
+          this.noticeSkippedFolders(
+            acknowledgeDynamicDiscoveryReminder(preparedReminder)
+          );
         }
       }
 
@@ -2490,6 +3529,7 @@ export class AgentLoop {
         reminder,
         {
           compactionSummaryId: this.lastSummaryRef?.id,
+          harnessReminder: HarnessReminder.PluginSetup,
         }
       );
       if (!persisted) return false;
@@ -2511,6 +3551,14 @@ export class AgentLoop {
 
   // ── Main agent loop ──
 
+  /**
+   * Drops the in-flight assistant draft. The callback that owns the discard
+   * also tells the client its message is retracted.
+   */
+  private retractInFlightAssistantMessage(): void {
+    this.params.discardInFlightAssistantMessage?.();
+  }
+
   private async sendWithOutputDegenerationRecovery({
     send,
     currentModel,
@@ -2529,15 +3577,7 @@ export class AgentLoop {
     } catch (error) {
       if (!(error instanceof LLMOutputDegenerationError)) throw error;
 
-      const retractedMessageId =
-        this.params.discardInFlightAssistantMessage?.();
-      const sessionId = getSessionService().getCurrentSessionId();
-      if (retractedMessageId && sessionId) {
-        agentEventBus.emit(AgentEvent.AssistantMessageRetracted, {
-          messageId: retractedMessageId,
-          sessionId,
-        });
-      }
+      this.retractInFlightAssistantMessage();
       if (
         retryState.attempted ||
         retryState.resamples >= MAX_OUTPUT_DEGENERATION_RESAMPLES_PER_RUN
@@ -2570,17 +3610,16 @@ export class AgentLoop {
   }
 
   // User-driven entry point; runs the agent loop with an explicit user message.
-  async runAgentWithUserMessage(
-    params: UserMessageRunParams
-  ): Promise<boolean> {
-    try {
-      return await this.runAgentInternal({
-        kind: AgentTurnKind.User,
-        userMessageRun: params,
-      });
-    } finally {
-      this.llmCore.clearPendingAbort();
-    }
+  async runAgentWithUserMessage({
+    mcpStatusWarning,
+    ...params
+  }: UserMessageRunParams &
+    Pick<RunAgentMode, 'mcpStatusWarning'>): Promise<boolean> {
+    return await this.runAgentInternal({
+      kind: AgentTurnKind.User,
+      userMessageRun: params,
+      mcpStatusWarning,
+    });
   }
 
   /**
@@ -2613,7 +3652,7 @@ export class AgentLoop {
       getSessionService().setRefusalPin({ fromModel, toModel, restore });
     }
 
-    logInfo('[Agent] Refusal retry succeeded on another model', {
+    logWarn('[Agent] Refusal retry succeeded on another model', {
       modelId: fromModel,
       fallbackModelId: toModel,
     });
@@ -2738,6 +3777,7 @@ export class AgentLoop {
    */
   private async persistLoopNudge(
     text: string,
+    harnessReminder: HarnessReminder,
     { skipIfLast = false }: { skipIfLast?: boolean } = {}
   ): Promise<boolean> {
     if (this.turnStopRequested) return false;
@@ -2754,7 +3794,7 @@ export class AgentLoop {
       const persisted = await persistLlmOnlyReminder(
         this.params.updateAction,
         text,
-        { compactionSummaryId: this.lastSummaryRef?.id }
+        { compactionSummaryId: this.lastSummaryRef?.id, harnessReminder }
       );
       // The append awaits visibility and credential reads, so a stop can
       // settle while it is pending with nothing in flight for stopAgent() to
@@ -2773,49 +3813,60 @@ export class AgentLoop {
   }
 
   /** Resume pending allow-listed elicitation tools after a daemon respawn. */
-  async resumeLoop(turnId?: string): Promise<boolean> {
-    try {
-      const { items, nonResumable } = getResumablePendingToolItems(
-        this.params,
-        this.isSubagentSession()
+  async resumeLoop(
+    turnId?: string,
+    mcpStatusWarning?: McpStatusWarning
+  ): Promise<boolean> {
+    const { items, nonResumable } = getResumablePendingToolItems(
+      this.params,
+      this.isSubagentSession()
+    );
+
+    if (nonResumable.length > 0) {
+      logInfo('[Agent] Settling non-resumable orphan tool_uses on resume', {
+        count: nonResumable.length,
+        toolIds: nonResumable.map((t) => t.name),
+      });
+      this.settlePendingToolCalls(
+        nonResumable.map((t) => t.id),
+        TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
+        // Never the last tool message id: on resume it belongs to the sibling
+        // batch about to be replayed, and two appends under one id collide.
+        generateUUID()
       );
-
-      if (nonResumable.length > 0) {
-        logInfo(
-          '[Agent] Leaving non-resumable orphan tool_uses in Pending state on resume',
-          {
-            count: nonResumable.length,
-            toolIds: nonResumable.map((t) => t.name),
-          }
-        );
-      }
-
-      if (items.length === 0) {
-        return true;
-      }
-
-      logInfo('[Agent] Resuming pending resumable tools', {
-        count: items.length,
-        toolIds: items.map((t) => t.name),
-      });
-
-      // Avoid re-playing the awaiting-input sound for auto-resumed prompts.
-      this.toolExecutor.setSuppressNextAwaitingSound(true);
-
-      return await this.runAgentInternal({
-        kind: AgentTurnKind.Resume,
-        pendingToolUseItems: items,
-        turnId,
-      });
-    } finally {
-      this.llmCore.clearPendingAbort();
     }
+
+    if (items.length === 0) {
+      return true;
+    }
+
+    logInfo('[Agent] Resuming pending resumable tools', {
+      count: items.length,
+      toolIds: items.map((t) => t.name),
+    });
+
+    // Avoid re-playing the awaiting-input sound for auto-resumed prompts.
+    this.toolExecutor.setSuppressNextAwaitingSound(true);
+
+    return await this.runAgentInternal({
+      kind: AgentTurnKind.Resume,
+      pendingToolUseItems: items,
+      turnId,
+      mcpStatusWarning,
+    });
   }
 
   // Shared loop used by user-message and resume entry points.
   // Private so callers must go through runAgentWithUserMessage() or resumeLoop()
   // and cannot accidentally trigger a resume by calling a no-arg public method.
-  private async runAgentInternal(mode: RunAgentMode): Promise<boolean> {
+  // `stopGeneration` is the stop generation the run's stops are read from.
+  // An entry point's call joins it before the first await, since a host
+  // sends its early stop as soon as it holds the promise; a recursion passes
+  // its run's (continueTurn).
+  private async runAgentInternal(
+    mode: RunAgentMode,
+    stopGeneration = this.openStopGeneration
+  ): Promise<boolean> {
     await getSessionController().waitForConnectorToolCatalogRefresh();
     const userMessageRun =
       mode.kind === AgentTurnKind.User ? mode.userMessageRun : null;
@@ -2840,47 +3891,46 @@ export class AgentLoop {
     const visibility = userMessageRun?.visibility;
     const sender = userMessageRun?.sender;
     const author = userMessageRun?.author;
+    const mentions = userMessageRun?.mentions;
+    const docCommentThread = userMessageRun?.docCommentThread;
+    const literalText = userMessageRun?.literalText;
+    const boundSessionId = userMessageRun?.boundSessionId;
+    const replyTo = userMessageRun?.replyTo;
     let userMessageSource = userMessageRun?.userMessageSource;
     const sessionService = getSessionService();
-    // A model-only delivery already in the transcript is never appended
-    // twice. Its delivery turn's durable outcome is the one record that a turn
-    // served it: with that outcome the turn ends here; without it the turn
-    // runs on the history that holds it, since no record shows that a model
-    // request read it. A visible message is still run: the user is owed an
-    // answer to it.
-    const redeliveredMessageId =
-      visibility === MessageVisibility.LLMOnly &&
-      userMessageRun?.messageId !== undefined &&
-      sessionService.hasPersistedMessage(userMessageRun.messageId)
-        ? userMessageRun.messageId
-        : undefined;
+    // A held model-only delivery was served once its turn left a durable
+    // outcome. Without one nothing shows a model read it, so it runs on the
+    // history holding it. A visible message always runs: an answer is owed.
+    // A queued AskUser record is the exception: its wake turn starts only
+    // after the record was persisted on its own.
     if (
-      redeliveredMessageId !== undefined &&
+      (visibility === MessageVisibility.LLMOnly ||
+        isAskUserAnswerRecord({ messageId: userMessageRun?.messageId })) &&
+      userMessageRun?.messageId !== undefined &&
+      sessionService.hasPersistedMessage(userMessageRun.messageId) &&
       (await sessionService.hasAgentTurnOutcome({
-        turnId: redeliveredMessageId,
+        turnId: userMessageRun.messageId,
       }))
     ) {
       return true;
     }
-    // Resume runs skip user-message insertion to preserve tool_use/tool_result pairing.
-    const skipUserMessageInsertion =
-      mode.kind === AgentTurnKind.Resume || redeliveredMessageId !== undefined;
-    const preparedUserMessage =
-      userMessageRun && !skipUserMessageInsertion
-        ? prepareUserMessageContent({
-            text: message,
-            content,
-            images,
-            files,
-            sessionTags: sessionService.getCurrentSessionTags(),
-            additionalContentBlocks,
-          })
-        : undefined;
+    const preparedUserMessage = userMessageRun
+      ? prepareUserMessageContent({
+          text: message,
+          content,
+          images,
+          files,
+          sessionTags: sessionService.getCurrentSessionTags(),
+          additionalContentBlocks,
+        })
+      : undefined;
 
     let finalStructuredOutputObligation: StructuredOutputObligation | undefined;
 
     this._endedDueToPermissionRejection = false;
     this._endedEarlyForInsufficientPermission = false;
+    this._hookStop = undefined;
+    this._endedCancelled = false;
 
     if (this.runningRef) {
       logException(
@@ -2889,7 +3939,22 @@ export class AgentLoop {
       );
       return false;
     }
-    this.turnStopRequested = false;
+    this.runStopGeneration = stopGeneration;
+    // The client's armed abort is for the stops this run counts. One armed
+    // by a stop before this call came after an earlier run's last request,
+    // and would cancel a request no stop is for. A refused or served call
+    // returns above, so it never withdraws the abort of the run in progress.
+    // A run its stop generation already stopped keeps the latch, so its
+    // wrap-up writes still fail fast on a full disk.
+    if (!this.turnStopRequested) {
+      this.llmCore.clearPendingAbort();
+      sessionService.beginMessageWrites();
+    }
+    // A Stop-hook, continuation or queued-message recursion is a new run, so
+    // the turn's record reads the run that ended it. Reset only past the two
+    // early returns above, so neither a held message already served nor a
+    // refused concurrent call clears what the running or last run recorded.
+    this.turnExit = { stopHookDecision: StopHookDecision.None };
     // A user turn withdraws the session's armed tool-catalog wake
     // unconditionally (its own snapshot sees whatever settled). A wake turn
     // may run only while its own arm is still pending, so a stop or a newer
@@ -2905,11 +3970,15 @@ export class AgentLoop {
         sessionId: currentSessionIdAtStart ?? undefined,
         source: wake.source,
       });
+      this.turnExit.ending = AgentTurnEnding.CatalogWakeDropped;
       return false;
     }
     if (currentSessionIdAtStart) {
       takeLateToolCatalogWake(currentSessionIdAtStart);
     }
+    // Past the returns above, which are no run and must leave the run in
+    // progress its request, and before the next await.
+    dropPendingSessionCompressRequests();
     const providerRoutingTurnId =
       userMessageRun?.providerRoutingTurnId ??
       (wake ? (armedWake?.providerRoutingTurnId ?? wake.turnId) : undefined) ??
@@ -2939,8 +4008,16 @@ export class AgentLoop {
           isMissionOrchestratorSession(tags) ||
           isMissionWorkerSession(tags))
       ) {
-        const missionPolicy =
-          getSettingsService().getSettings().general?.missionPolicy;
+        const orgAccess = await getSettingsService().getOrgAccessSettings();
+        if (!orgAccess.verified) {
+          this.persistSystem(
+            ORG_ACCESS_SETTINGS_UNVERIFIED_MESSAGE,
+            MessageVisibility.UserOnly
+          );
+          this.turnExit.ending = AgentTurnEnding.MissionAccessDenied;
+          return false;
+        }
+        const { missionPolicy } = orgAccess;
         const user = missionPolicy?.restrictedAccess
           ? await getAuthedUser(getRuntimeAuthConfig())
           : undefined;
@@ -2958,32 +4035,183 @@ export class AgentLoop {
         });
         if (!access.allowed) {
           this.persistSystem(access.reason, MessageVisibility.UserOnly);
+          this.turnExit.ending = AgentTurnEnding.MissionAccessDenied;
           return false;
         }
       }
     }
 
-    if (hasMissionV2SessionTag(getSessionService().getCurrentSessionTags())) {
+    const missionTags = getSessionService().getCurrentSessionTags();
+    if (hasMissionV2SessionTag(missionTags)) {
       try {
-        assertMissionV2Access();
+        const hasMissionAttachment = (orchestratorId: string) =>
+          getSpaceSyncService().hasMissionAttachment(orchestratorId);
+        await assertMissionV2Access();
+        await assertWorkstreamReachableHere(missionTags, {
+          hasMissionAttachment,
+          isSavedHere: (sessionId) => {
+            if (this.leadSavedHere !== sessionId) {
+              if (!getSessionService().readSavedSessionTagsById(sessionId)) {
+                return false;
+              }
+              this.leadSavedHere = sessionId;
+            }
+            return true;
+          },
+        });
+        await assertSharedWorkstreamAllowed(missionTags, hasMissionAttachment);
       } catch (error) {
         logWarn('[Agent] Missions 2.0 turn rejected', { cause: error });
         this.persistSystem(
           error instanceof Error
             ? error.message
-            : 'Workstream access could not be verified. Try again.',
+            : WORKSTREAMS_ACCESS_UNVERIFIED_MESSAGE,
           MessageVisibility.UserOnly
         );
+        this.turnExit.ending = AgentTurnEnding.MissionAccessDenied;
         return false;
       }
     }
 
     this.runningRef = true;
+    // Adopted when the loop starts, a resumed turn included, and never
+    // between its requests: a start that succeeds mid-turn must not switch
+    // this turn's tools to Script.
+    sessionService.adoptReplWorkerStart();
     this.ensureMcpAuthReminderWatcher();
     // Every catalog and skills read below, including the ones droid-core makes
     // per request, joins this turn's context; an eager initialize build is
     // adopted here rather than rebuilt.
-    openTurnToolContext(logicalTurnId ?? generateUUID());
+    const resumedTurnPeople =
+      mode.kind === AgentTurnKind.Resume
+        ? findResumedTurnPeople(
+            this.params.getConversationHistory(),
+            logicalTurnId
+          )
+        : undefined;
+    // A run the loop starts itself to continue a turn keeps that turn's
+    // origin, and so does a tool-catalog wake, which runs under a message id
+    // of its own: it takes the origin from the arm it delivers, read above
+    // before the arm was taken. A resumed turn reads its opening message back
+    // from history; the caller resuming it did not submit that message, so
+    // its surface says nothing about what started the turn.
+    const resumedTurnOpener =
+      mode.kind === AgentTurnKind.Resume && logicalTurnId !== undefined
+        ? this.params
+            .getConversationHistory()
+            .find((historyMessage) => historyMessage.id === logicalTurnId)
+        : undefined;
+    const turnOpener = userMessageRun
+      ? {
+          sender,
+          source: userMessageSource,
+          authorSource: author?.source,
+          role: role ?? MessageRole.User,
+          visibility: visibility ?? MessageVisibility.Both,
+          caller: getClientRequestAttribution(),
+        }
+      : resumedTurnOpener && {
+          sender: resumedTurnOpener.sender,
+          source: resumedTurnOpener.userMessageSource,
+          authorSource: resumedTurnOpener.author?.source,
+          role: resumedTurnOpener.role,
+          visibility: resumedTurnOpener.visibility ?? MessageVisibility.Both,
+          caller: undefined,
+        };
+    const hostTurnId = userMessageRun?.hostTurnId ?? logicalTurnId;
+    const turnSessionTags = getSessionService().getCurrentSessionTags();
+    const turnIsSideChat = isSideChatSession(turnSessionTags ?? []);
+    const usageTurnAttribution: UsageTurnAttribution | undefined =
+      userMessageRun?.continuation
+        ? userMessageRun.continuation.usageTurnAttribution
+        : wake !== undefined && armedWake?.usageTurnAttribution !== undefined
+          ? armedWake.usageTurnAttribution
+          : logicalTurnId !== undefined
+            ? resolveUsageTurnAttribution({
+                turnId: logicalTurnId,
+                sender: turnOpener?.sender,
+                source: turnOpener?.source,
+                authorSource: turnOpener?.authorSource,
+                isVisiblePrompt:
+                  turnOpener !== undefined && isVisibleUserMessage(turnOpener),
+                callerSurface: turnOpener?.caller?.requestSurface,
+                callerClient: turnOpener?.caller?.client,
+                callerExecOutputFormat: turnOpener?.caller?.execOutputFormat,
+                tags: turnSessionTags,
+              })
+            : undefined;
+    // The in-memory history is not the whole transcript: a resume loaded
+    // with compaction truncation starts at a compaction anchor, and the
+    // stretch after it can be all tool results and hidden notices with the
+    // user's prompts compacted away before it. That history cannot vouch
+    // for the user having spoken; the truncation itself can, since a
+    // compaction only ever follows a completed turn.
+    const rawConversationHistory = this.params.getRawConversationHistory();
+    const hasPriorVisibleUserMessage =
+      sessionService.isHistoryTruncatedAtCompaction() ||
+      hasVisibleUserMessage(rawConversationHistory);
+    // A notice recorded ahead of the first prompt leaves the conversation
+    // non-empty without anyone having taken a turn, so the turn that prompt
+    // starts is still the session's first.
+    const isFirstMessage =
+      this.params.isConversationEmpty() || !hasPriorVisibleUserMessage;
+    // A retried unfinished opening prompt already persisted its own row under
+    // the same `messageId`; exclude it so generated opening turns stay blocked
+    // on retry while later follow-up prompts still see the earlier opener.
+    const hasPriorVisibleUserMessageBeforeTurn =
+      sessionService.isHistoryTruncatedAtCompaction() ||
+      rawConversationHistory.some(
+        (msg) =>
+          (messageId === undefined || msg.id !== messageId) &&
+          isVisibleUserMessage(msg)
+      );
+    const isOpeningTurnForGoal =
+      this.params.isConversationEmpty() ||
+      !hasPriorVisibleUserMessageBeforeTurn;
+    const isModelStartedOpeningTurn =
+      Boolean(currentSessionIdAtStart) &&
+      messageId === currentSessionIdAtStart &&
+      getStartedByTopLevelSessionId(turnSessionTags) !== undefined;
+    const isServiceAccountTurn =
+      getCachedPrincipalKind() === 'service' && author === undefined;
+    const sessionSourcePlatform = sessionService.getSessionSource?.()?.platform;
+    const canSetGoalInTurn =
+      userMessageRun !== null &&
+      userMessageRun.continuation === undefined &&
+      wake === undefined &&
+      sender === undefined &&
+      !turnIsSideChat &&
+      !isNonUserGoalSession(turnSessionTags) &&
+      !isModelStartedOpeningTurn &&
+      !isServiceAccountTurn &&
+      !(
+        isOpeningTurnForGoal &&
+        sessionSourcePlatform !== undefined &&
+        GENERATED_SESSION_SOURCES.has(sessionSourcePlatform)
+      ) &&
+      (userMessageSource === undefined ||
+        !GENERATED_SESSION_SOURCES.has(userMessageSource)) &&
+      (usageTurnAttribution?.turnTrigger === undefined ||
+        !NON_USER_GOAL_TURN_TRIGGERS.has(usageTurnAttribution.turnTrigger)) &&
+      isUserRequest({
+        role,
+        visibility,
+        userMessageSource,
+        literalText,
+      });
+    const openedTurnContext = openTurnToolContext(
+      logicalTurnId ?? generateUUID(),
+      {
+        isSideChat: turnIsSideChat,
+        messageId: messageId ?? resumedTurnPeople?.messageId,
+        goalTurnId: canSetGoalInTurn ? hostTurnId : undefined,
+        author: author ?? resumedTurnPeople?.author,
+        usageTurnAttribution,
+      }
+    );
+    if (resumedTurnPeople) {
+      addTurnContributors(resumedTurnPeople.contributors);
+    }
 
     getSessionService().syncDroidStatusToCloud(
       DroidExecutionStatus.Running,
@@ -2994,10 +4222,6 @@ export class AgentLoop {
 
     // Initialize LLM clients before each run
     const isInitialized = this.initializeLLMClients();
-    // Update S3 logging flag
-    this.isS3LoggingEnabledRef.current = getFlag(
-      FactoryFeatureFlags.LogFailedLLMRequestsToS3
-    );
 
     if (!isInitialized) {
       const errorMsg = getI18n().t('errors:agent.initFailed');
@@ -3012,6 +4236,8 @@ export class AgentLoop {
       this.persistSystem(errorMsg, MessageVisibility.UserOnly);
       this.setAgentIdle();
       telemetryClient.setModelId(null);
+      retireTurnCapture(openedTurnContext);
+      this.turnExit.ending = AgentTurnEnding.InitFailed;
       return true;
     }
 
@@ -3035,12 +4261,25 @@ export class AgentLoop {
           this.setAgentIdle();
           telemetryClient.setModelId(null);
           this.runningRef = false;
+          retireTurnCapture(openedTurnContext);
+          this.turnExit.ending = AgentTurnEnding.AirgapModelRefused;
           return true;
         }
       }
     }
 
-    const oversizedMessageNotice =
+    // The one disk admission for every turn this loop runs, recursive and
+    // resumed ones included, read before the size check below, whose Auto
+    // Model routing is the turn's first inference. Its refusal is raised
+    // only once the message is handed to the transcript (see below).
+    const diskRefusal = await getDiskAdmission().refusal();
+    // A refused turn does no work worth holding for space, so its appends
+    // fail at once on the full disk, each with its own error, instead of
+    // waiting.
+    if (diskRefusal) sessionService.abortMessageWrites(diskRefusal);
+    const routerPickBeforeAdmission =
+      sessionService.getEffectiveFactoryRouterModel();
+    const oversizedMessageRefusal =
       preparedUserMessage &&
       (await this.refuseOversizedUserMessage(
         {
@@ -3051,17 +4290,20 @@ export class AgentLoop {
           updatedAt: 0,
           ...(visibility && { visibility: visibility as MessageVisibility }),
         },
-        requestId
+        requestId,
+        { mayRoute: diskRefusal === undefined }
       ));
-    if (oversizedMessageNotice) {
+    if (oversizedMessageRefusal) {
       this.setState((prev) => ({
         ...prev,
-        error: oversizedMessageNotice,
+        error: oversizedMessageRefusal.message,
         errorCompletionReason: AgentTurnCompletionReason.PromptRejected,
       }));
       this.setAgentIdle();
       telemetryClient.setModelId(null);
       this.runningRef = false;
+      retireTurnCapture(openedTurnContext);
+      this.turnExit.ending = AgentTurnEnding.PromptTooLarge;
       return true;
     }
 
@@ -3070,7 +4312,6 @@ export class AgentLoop {
       status: {
         ...prev.status,
         state: AgentStatusState.Thinking,
-        toolUseCount: 0,
         invokingTools: false,
       },
       error: null,
@@ -3107,7 +4348,15 @@ export class AgentLoop {
     let errorMessage: string | null = null;
     // Bounded failure family of the error that ended the turn.
     let terminalErrorType: string | undefined;
-    let failedCompaction: { error: unknown; isCustom: boolean } | undefined;
+    let failedCompaction:
+      | {
+          error: unknown;
+          isCustom: boolean;
+          modelId?: string;
+          refusedModelId?: string;
+          reason?: CompactionReason;
+        }
+      | undefined;
 
     // One-shot per runAgent so a 402 from the core model can't loop.
     let hasAttemptedDroidCoreSwap = false;
@@ -3139,14 +4388,21 @@ export class AgentLoop {
 
     let shouldContinueFromStopHook = false;
     let stopHookReasonToInject: string | null = null;
-    let queuedEndOfLoopMessage: UserMessageRunParams | null = null;
+    let queuedEndOfLoopMessage: QueuedUserMessageRunParams | undefined;
     let endOfTurnContinuationText: string | null = null;
     let endOfTurnContinuationError: Error | undefined;
-    // Bound once the loop body defines it; a turn that fails before then
-    // has nothing queued to fold in.
-    let injectQueuedUserMessagesAtTurnEnd: (() => Promise<boolean>) | undefined;
+    // Bound once the loop body defines it. Until then the turn takes nothing
+    // from its queue: input it could not persist after a stop stays queued
+    // for the host instead.
+    let injectQueuedUserMessagesAtTurnEnd:
+      | ((drained?: readonly QueuedUserMessageRunParams[]) => Promise<boolean>)
+      | undefined;
     let missionWrapUpFailure: { error: unknown } | undefined;
-    let shouldSkipEndOfLoopQueueDrain = false;
+    let endsWithoutFollowUp = false;
+    // Set when the submitted message never reached the transcript. The
+    // session context this turn consumed may stay in history, but the message
+    // itself is nowhere, so no follow-up may answer on its behalf.
+    let submittedMessageNotSaved = false;
     let todoCompletionReminderSent = false;
     // Latched once the suggestion lands, from either the turn-start check or
     // the mid-turn one, so a burst of tool calls cannot nudge repeatedly.
@@ -3155,6 +4411,12 @@ export class AgentLoop {
     // latch, every tool batch after the threshold would append another copy.
     let todoStaleReminderSent = false;
     let consecutiveNoOutputTurns = 0;
+    // Only a visible user message or a change of model or selected effort
+    // restores the selected effort. A tool call does not: the no-output count
+    // resets on one, and an effort that reset with it could climb back up
+    // between stops. Nor does the end of a run: the record is kept per
+    // session and loaded once this turn's session is known.
+    let reasoningEffortStepDown: ReasoningEffortStepDown | undefined;
     // Per source, the tools the model has been shown so far this turn (null
     // while that source was unknown): the names the turn's catalog reminder
     // listed, then those plus what each inference request's tool array
@@ -3184,7 +4446,7 @@ export class AgentLoop {
     // more.
     let catalogFollowUpSpent =
       this.finalMessageIsTheResult(userMessageRun?.outputFormat) ||
-      (userMessageRun?.catalogContinuationSpent ?? false) ||
+      (userMessageRun?.continuation?.catalogContinuationSpent ?? false) ||
       wake !== undefined;
     // The request a settled catalog earned, from the moment it is earned
     // until its response lands: the sources that earned it and what the
@@ -3207,17 +4469,33 @@ export class AgentLoop {
     let lastToolCallSignature: string | null = null;
     let lastToolResultSignature: string | null = null;
     let turnSessionId: string | undefined;
+    // The provider reported the answer that ended the model loop as a normal
+    // stop, whether the answer had visible text or the provider closed it
+    // empty. Other finish reasons reach the same exits: a filtered or refused
+    // answer with visible text, or a provider that reported none.
+    let finishedOnModelStop = false;
 
     const settingsService = getSettingsService();
     const _settings = settingsService.getSettings();
     const agentRunStartTime = Date.now();
+    const toolExecutionsBeforeRun =
+      this.toolExecutor.getStartedExecutionCount();
 
     const wrapUpTurn = async (): Promise<void> => {
       const wrapUpSpan = startTurnWrapUp(turnSessionId);
+      // Aborted by any stop that lands during wrap-up; a stop recorded earlier,
+      // during a tool, leaves the controller alone.
+      const wrapUpAbort = new AbortController();
+      this.wrapUpAbortRef = wrapUpAbort;
+      let wrapUpFailure:
+        | { error: unknown; outcome: AgentPhaseOutcome }
+        | undefined;
       try {
         if (wasCancelled) {
           progressOutcome = AgentPhaseOutcome.Cancelled;
         }
+        this._endedCancelled = progressOutcome === AgentPhaseOutcome.Cancelled;
+        this.turnExit.phaseOutcome = progressOutcome ?? undefined;
 
         Metrics.addToCounter(Metric.AGENT_PROGRESS_COUNT, 1, {
           outcome: progressOutcome || undefined,
@@ -3225,6 +4503,11 @@ export class AgentLoop {
           modelId: modelSetting,
           modelProvider: provider,
           reasoningEffort,
+          // The generic `count` label rather than a new one: labels share the
+          // telemetry dataset's capped field budget.
+          ...(reasoningEffortStepDown
+            ? { count: reasoningEffortStepDown.levels }
+            : {}),
           ...(outputDegenerationRetryState.resamples > 0
             ? { type: 'outputDegeneration' }
             : {}),
@@ -3257,7 +4540,7 @@ export class AgentLoop {
             MessageVisibility.UserOnly
           );
         }
-        await this.publishScriptInterruptNotice();
+        await this.publishScriptInterruptNotice(turnSessionId);
 
         // Completion sounds are owned by the TUI parent, which subscribes to
         // this turn's AGENT_TURN_COMPLETED notification (app.tsx). Playing here
@@ -3268,162 +4551,122 @@ export class AgentLoop {
         // idle_prompt Notification rather than Stop hooks, whose block/continue
         // control flow would override an explicit user cancellation. The
         // Notification is fired without awaiting so a slow hook cannot delay
-        // the TUI's return to idle after Esc.
-        {
-          const currentSessionId = getSessionService().getCurrentSessionId();
-          if (currentSessionId && wasCancelled) {
+        // the TUI's return to idle after Esc. turnStopRequested records a
+        // stop in any phase up to here, a running tool included, which ends
+        // the turn without wasCancelled. wasCancelled also covers an abort no
+        // stop of this run recorded. Once the hooks run, a stop aborts them
+        // through wrapUpAbort.
+        const currentSessionId = sessionService.getCurrentSessionId();
+        if (currentSessionId && (wasCancelled || this.turnStopRequested)) {
+          await withTurnWrapUpStep({
+            sessionId: turnSessionId,
+            step: AgentWrapUpStep.NotificationStart,
+            run: async () => {
+              let notifyHookStarted: () => void = () => undefined;
+              const hookStarted = new Promise<void>((resolve) => {
+                notifyHookStarted = resolve;
+              });
+              void emitNotificationHook({
+                message: stoppedIdlePromptText(this.turnStopCause),
+                notificationType: 'idle_prompt',
+                sessionId: currentSessionId,
+                messageId,
+                updateAction: this.params.updateAction,
+                // The hook reports the turn's stop: no run is left waiting on
+                // it for a later Stop to end.
+                abortSignal: undefined,
+                onStarted: notifyHookStarted,
+              });
+              await hookStarted;
+            },
+          });
+        } else if (currentSessionId) {
+          try {
             await withTurnWrapUpStep({
               sessionId: turnSessionId,
-              step: AgentWrapUpStep.NotificationStart,
+              step: AgentWrapUpStep.StopHooks,
               run: async () => {
-                let notifyHookStarted: () => void = () => undefined;
-                const hookStarted = new Promise<void>((resolve) => {
-                  notifyHookStarted = resolve;
-                });
-                void emitNotificationHook({
-                  message: 'Agent stopped by user and is waiting for input',
-                  notificationType: 'idle_prompt',
-                  sessionId: currentSessionId,
-                  messageId,
-                  updateAction: this.params.updateAction,
-                  onStarted: notifyHookStarted,
-                });
-                await hookStarted;
+                const currentMode = sessionService.getCurrentAutonomyMode();
+                const outcome = await executeHooksWithDisplay(
+                  HookEventName.Stop,
+                  {
+                    session_id: currentSessionId,
+                    transcript_path:
+                      sessionService.getSessionTranscriptPath() || '',
+                    cwd: getAgentWorkingDirectory(),
+                    permission_mode:
+                      convertAutonomyModeToPermissionMode(currentMode),
+                    hook_event_name: HookEventName.Stop,
+                    message_id:
+                      sessionService.getParentMessageId() ?? undefined,
+                    stop_hook_active:
+                      userMessageRun?.continuation?.stopHookActive ?? false,
+                    tool_execution_count:
+                      this.toolExecutor.getStartedExecutionCount() -
+                      toolExecutionsBeforeRun,
+                    elapsed_time: Date.now() - agentRunStartTime,
+                  },
+                  {
+                    updateAction: this.params.updateAction,
+                    sessionId: currentSessionId,
+                    abortSignal: wrapUpAbort.signal,
+                  }
+                );
+
+                if (outcome.kind === 'stop') {
+                  endsWithoutFollowUp = true;
+                } else if (outcome.kind === 'block') {
+                  shouldContinueFromStopHook = true;
+                  stopHookReasonToInject = outcome.reason;
+                  logInfo('[Agent] Stop hook requested continuation');
+                }
+
+                // Ranked by what the results above did to the turn.
+                this.turnExit.stopHookDecision = shouldContinueFromStopHook
+                  ? StopHookDecision.Block
+                  : outcome.kind === 'stop'
+                    ? StopHookDecision.Stop
+                    : StopHookDecision.None;
               },
             });
-          } else if (currentSessionId) {
-            try {
-              await withTurnWrapUpStep({
-                sessionId: turnSessionId,
-                step: AgentWrapUpStep.StopHooks,
-                run: async () => {
-                  const currentMode =
-                    getSessionService().getCurrentAutonomyMode();
-                  const transcriptPath =
-                    getSessionService().getSessionTranscriptPath() || '';
-                  const executionTime = this._state.status.executionStartTime
-                    ? Date.now() - this._state.status.executionStartTime
-                    : 0;
-                  const toolCount = this._state.status.toolUseCount || 0;
-                  const stopParentMessageId =
-                    getSessionService().getParentMessageId() ?? undefined;
-
-                  const hookResults = await executeHooksWithDisplay(
-                    HookEventName.Stop,
-                    {
-                      session_id: currentSessionId,
-                      transcript_path: transcriptPath,
-                      cwd: getAgentWorkingDirectory(),
-                      permission_mode: getPermissionModeString(currentMode),
-                      hook_event_name: HookEventName.Stop,
-                      message_id: stopParentMessageId,
-                      stop_hook_active: this.stopHookActiveRef,
-                      tool_execution_count: toolCount,
-                      elapsed_time: executionTime,
-                    },
-                    undefined,
-                    {
-                      updateAction: this.params.updateAction,
-                      sessionId: currentSessionId,
-                    }
-                  );
-
-                  const stopResult = hookResults.find(
-                    (r) => r.continue === false
-                  );
-                  if (stopResult) {
-                    shouldSkipEndOfLoopQueueDrain = true;
-                    const reason =
-                      stopResult.stopReason || 'Hook requested immediate stop';
-                    this.params.addMessage(
-                      MessageRole.System,
-                      getI18n().t('commands:slashMessages.stopHook', {
-                        reason,
-                      }),
-                      { visibility: MessageVisibility.UserOnly }
-                    );
-                  }
-
-                  const systemMsgResult = hookResults.find(
-                    (r) => r.systemMessage
-                  );
-                  if (systemMsgResult) {
-                    this.params.addMessage(
-                      MessageRole.System,
-                      getI18n().t('common:appMessages.hookMessage', {
-                        message: systemMsgResult.systemMessage,
-                      }),
-                      { visibility: MessageVisibility.UserOnly }
-                    );
-                  }
-
-                  const abortResult = hookResults.find((r) => r.exitCode === 3);
-                  if (abortResult) {
-                    shouldSkipEndOfLoopQueueDrain = true;
-                    const errorMsg =
-                      abortResult.stderr || 'Agent aborted by Stop hook';
-                    this.params.addMessage(
-                      MessageRole.System,
-                      getI18n().t('commands:slashMessages.agentAborted', {
-                        message: errorMsg,
-                      }),
-                      { visibility: MessageVisibility.UserOnly }
-                    );
-                  }
-
-                  const blockDecisionResult = hookResults.find(
-                    (r) => r.decision === 'block'
-                  );
-                  if (blockDecisionResult && blockDecisionResult.reason) {
-                    shouldContinueFromStopHook = true;
-                    stopHookReasonToInject = blockDecisionResult.reason;
-                    logInfo('[Agent] Stop hook blocking with decision: block');
-                  }
-
-                  if (!blockDecisionResult) {
-                    const exitCode2Result = hookResults.find(
-                      (r) => r.exitCode === 2
-                    );
-                    if (exitCode2Result) {
-                      shouldContinueFromStopHook = true;
-                      stopHookReasonToInject =
-                        exitCode2Result.stderr ||
-                        'Stop hook requested continuation';
-                      logInfo('[Agent] Stop hook blocking with exit code 2');
-                    }
-                  }
-
-                  const errorResult = hookResults.find((r) => r.exitCode === 1);
-                  if (errorResult && errorResult.stderr) {
-                    this.params.addMessage(
-                      MessageRole.System,
-                      getI18n().t('common:appMessages.stopHookWarning', {
-                        stderr: errorResult.stderr,
-                      }),
-                      { visibility: MessageVisibility.UserOnly }
-                    );
-                  }
-                },
-              });
-            } catch (error) {
-              logException(
-                error,
-                '[Agent] Failed to execute end-of-turn hooks'
-              );
-            }
-          }
-          if (wasCancelled) {
-            this.persistSystem(
-              REQUEST_INTERRUPTED_BY_USER_RESULT_TEXT,
-              MessageVisibility.LLMOnly
-            );
+          } catch (error) {
+            logException(error, '[Agent] Failed to execute end-of-turn hooks');
           }
         }
+        if (wasCancelled) {
+          await withTurnWrapUpStep({
+            sessionId: turnSessionId,
+            step: AgentWrapUpStep.InterruptNotice,
+            run: () =>
+              persistLlmOnlyReminder(
+                this.params.updateAction,
+                requestInterruptedText(this.turnStopCause),
+                {
+                  sessionId: turnSessionId,
+                  harnessReminder: HarnessReminder.RequestInterrupted,
+                }
+              ),
+          });
+        }
 
+        // A no-progress stop is final: Stop hooks still see it, but a block
+        // would restart the loop with a fresh repeat budget.
+        if (
+          this.turnExit.ending === AgentTurnEnding.RepeatedIdenticalToolCalls
+        ) {
+          shouldContinueFromStopHook = false;
+        }
+
+        // wasCancelled covers only the model and tool loop; a stop can also
+        // arrive while each wrap-up step below awaits, which is why every
+        // later decision also reads turnStopRequested.
         if (
           !wasCancelled &&
-          !shouldSkipEndOfLoopQueueDrain &&
+          !this.turnStopRequested &&
+          !endsWithoutFollowUp &&
+          !submittedMessageNotSaved &&
           !shouldContinueFromStopHook &&
+          injectQueuedUserMessagesAtTurnEnd &&
           this.params.drainEndOfLoopQueuedUserMessage
         ) {
           const queuedMessage = await withTurnWrapUpStep({
@@ -3438,33 +4681,21 @@ export class AgentLoop {
               (queuedMessage.images?.length ?? 0) > 0 ||
               (queuedMessage.files?.length ?? 0) > 0)
           ) {
-            queuedEndOfLoopMessage = {
-              message: queuedMessage.text,
-              content: queuedMessage.content,
-              images: queuedMessage.images,
-              files: queuedMessage.files,
-              outputFormat: queuedMessage.outputFormat,
-              messageId: queuedMessage.messageId,
-              role: queuedMessage.role,
-              visibility: queuedMessage.visibility,
-              requestId: queuedMessage.requestId,
-              userMessageSource: queuedMessage.userMessageSource,
-              sender: queuedMessage.sender,
-              author: queuedMessage.author,
-            };
+            queuedEndOfLoopMessage = queuedMessage;
           }
         }
 
         if (
           progressOutcome === AgentPhaseOutcome.Success &&
           !wasCancelled &&
-          !shouldSkipEndOfLoopQueueDrain &&
+          !this.turnStopRequested &&
+          !endsWithoutFollowUp &&
           !shouldContinueFromStopHook &&
           !queuedEndOfLoopMessage &&
           this.params.getEndOfTurnContinuationMessage
         ) {
           try {
-            for (;;) {
+            while (!this.turnStopRequested) {
               const continuation = await withTurnWrapUpStep({
                 sessionId: turnSessionId,
                 step: AgentWrapUpStep.Continuation,
@@ -3482,6 +4713,9 @@ export class AgentLoop {
               ) {
                 assertNever(continuation.action);
               }
+              // A stop that landed while the continuation waited leaves the
+              // queue untaken, as any cancel does.
+              if (this.turnStopRequested) break;
               // The continuation waited for work that arrives through the
               // queue. If nothing was left to fold in (a response boundary
               // already took it), ask again: the continuation only names
@@ -3494,17 +4728,81 @@ export class AgentLoop {
               }
             }
           } catch (error) {
+            // A queued message the drain could not save ends the turn the
+            // way every failed save does, below.
+            if (error instanceof SubmittedMessageNotSavedError) throw error;
             // The continuation decides whether the turn may end; a failure
             // here (missing structured output, Script runs lost at the cap)
             // is the turn's terminal error, not a reason to go idle as if
             // the turn had succeeded.
-            wrapUpSpan.end({ error, outcome: AgentPhaseOutcome.Error });
+            wrapUpFailure = { error, outcome: AgentPhaseOutcome.Error };
             endOfTurnContinuationError =
               error instanceof Error
                 ? error
                 : new MetaError('End-of-turn continuation failed', {
                     cause: error,
                   });
+          }
+        }
+
+        if (
+          progressOutcome === AgentPhaseOutcome.Success &&
+          !wasCancelled &&
+          !this.turnStopRequested &&
+          !endsWithoutFollowUp &&
+          !submittedMessageNotSaved &&
+          !shouldContinueFromStopHook &&
+          !queuedEndOfLoopMessage &&
+          !endOfTurnContinuationText &&
+          !endOfTurnContinuationError
+        ) {
+          // The whole logical history, not the post-summary suffix: a
+          // compaction can anchor its summary on this turn's own reply.
+          if (
+            owesMessageUserReminder(
+              sessionService.getCurrentSessionTags(),
+              () => this.params.getConversationHistory()
+            )
+          ) {
+            endOfTurnContinuationText = MESSAGE_USER_REMINDER;
+          }
+        }
+
+        // A turn that must end here starts nothing on its own, whatever a
+        // Stop hook's block asked for: a refused turn would only be refused
+        // again, for as long as the hook keeps blocking.
+        if (endsWithoutFollowUp) shouldContinueFromStopHook = false;
+
+        // A turn whose message was never saved goes idle below: a
+        // continuation would answer the hook's reason alone, with the user's
+        // prompt nowhere in history.
+        if (submittedMessageNotSaved) {
+          shouldContinueFromStopHook = false;
+          endOfTurnContinuationText = null;
+        }
+
+        // Stop wins over anything this turn would start on its own: the
+        // automatic continuations are dropped, and end-of-loop input the turn
+        // already took from its queue is persisted for the next explicit turn
+        // instead of answered now (input the continuation's drain took is
+        // already persisted). With an unstopped pending handoff nothing
+        // awaits between here and wrap-up's return; the caller's await of
+        // this wrap-up is the one yield left before dispatch. A stop that
+        // lands there counts against the dispatched run, which starts from
+        // this run's baseline (continueTurn) and ends cancelled before its
+        // first request, as when the stop lands during that request: its
+        // prompt is saved and nothing is sent. The stopped and no-handoff
+        // paths still await preservation, the Idle step, possibly mission
+        // completion, and the stopped turn's Script notice below.
+        if (this.turnStopRequested) {
+          shouldContinueFromStopHook = false;
+          endOfTurnContinuationText = null;
+          if (queuedEndOfLoopMessage) {
+            // Taken before the drain: a message whose save fails is reported
+            // unsent and must not be dispatched as the next turn.
+            const taken = queuedEndOfLoopMessage;
+            queuedEndOfLoopMessage = undefined;
+            await injectQueuedUserMessagesAtTurnEnd?.([taken]);
           }
         }
 
@@ -3523,17 +4821,19 @@ export class AgentLoop {
             pendingCatalogSettlements.length > 0 &&
             !wasCancelled &&
             !this.turnStopRequested &&
-            !shouldSkipEndOfLoopQueueDrain &&
+            !endsWithoutFollowUp &&
             !catalogFollowUpSpent &&
             turnSessionId !== undefined &&
             logicalTurnId !== undefined
           ) {
             const idleWake = {
+              requestAttribution: getClientRequestAttribution(),
               sessionId: turnSessionId,
               turnId: logicalTurnId,
               ...(providerRoutingTurnId !== logicalTurnId
                 ? { providerRoutingTurnId }
                 : {}),
+              usageTurnAttribution,
               offered: offeredToolNames,
             };
             if (armLateToolCatalogWake(idleWake)) {
@@ -3558,7 +4858,6 @@ export class AgentLoop {
                 ...prev,
                 status: {
                   ...prev.status,
-                  executionStartTime: undefined,
                   state: AgentStatusState.Idle,
                 },
               }));
@@ -3576,7 +4875,10 @@ export class AgentLoop {
           // done and must be stamped Completed here or it stays active forever.
           if (
             progressOutcome === AgentPhaseOutcome.Success &&
-            isMissionOrchestratorSession(sessionService.getCurrentSessionTags())
+            isMissionOrchestratorSession(
+              sessionService.getCurrentSessionTags()
+            ) &&
+            !isSideChatSession()
           ) {
             try {
               await withTurnWrapUpStep({
@@ -3585,23 +4887,62 @@ export class AgentLoop {
                 run: completeMissionAtOrchestratorTurnEnd,
               });
             } catch (error) {
-              wrapUpSpan.end({ error, outcome: AgentPhaseOutcome.Error });
+              wrapUpFailure = { error, outcome: AgentPhaseOutcome.Error };
               missionWrapUpFailure = { error };
             }
           }
+
+          // Read after every wrap-up step of a turn that starts nothing
+          // more, so a stop that landed during any of them still wins.
+          if (
+            finishedOnModelStop &&
+            progressOutcome === AgentPhaseOutcome.Success &&
+            this.turnExit.stopHookDecision === StopHookDecision.None &&
+            !wasCancelled &&
+            !this.turnStopRequested &&
+            !endsWithoutFollowUp &&
+            !submittedMessageNotSaved &&
+            !wrapUpFailure
+          ) {
+            this.turnExit.naturalStop = true;
+          }
         }
       } catch (error) {
-        wrapUpSpan.end({
+        wrapUpFailure = {
           error,
           outcome: isAbortError(error)
             ? AgentPhaseOutcome.Cancelled
             : AgentPhaseOutcome.Error,
-        });
-        throw error;
+        };
+        // The wrap-up drains save queued messages after the turn body's
+        // catch has run; a save they fail ends the turn through the same
+        // handler, and the host learns of it from the turn's state alone.
+        if (error instanceof SubmittedMessageNotSavedError) {
+          this.endTurnOnUnsavedSubmission(error, turnSessionId);
+        } else {
+          throw error;
+        }
       } finally {
-        wrapUpSpan.end({ outcome: progressOutcome ?? undefined });
+        this.wrapUpAbortRef = null;
+        // A stop that landed during wrap-up interrupted Scripts after the
+        // turn-end publication above, so every exit of wrap-up publishes
+        // their notice again.
+        if (this.turnStopRequested) {
+          await this.publishScriptInterruptNotice(turnSessionId);
+        }
+        // A failed wrap-up skips the Idle step, but its run still ends.
+        if (wrapUpFailure && this.runningRef) this.setAgentIdle();
+        wrapUpSpan.end(
+          wrapUpFailure ?? { outcome: progressOutcome ?? undefined }
+        );
       }
     };
+
+    // Set while this turn holds context the session is owed and no stored row
+    // carries: the refresh it took from the session, or a prompt's context
+    // message. Whatever is left when the turn ends, however it ends, is
+    // collected again by the next one.
+    let systemInfoRefreshOwed = false;
 
     try {
       if (userMessageRun) {
@@ -3632,29 +4973,52 @@ export class AgentLoop {
               : undefined);
       }
 
-      // The in-memory history is not the whole transcript: a resume loaded
-      // with compaction truncation starts at a compaction anchor, and the
-      // stretch after it can be all tool results and hidden notices with the
-      // user's prompts compacted away before it. That history cannot vouch
-      // for the user having spoken; the truncation itself can, since a
-      // compaction only ever follows a completed turn.
-      const hasPriorVisibleUserMessage =
-        sessionService.isHistoryTruncatedAtCompaction() ||
-        hasVisibleUserMessage(this.params.getRawConversationHistory());
-      // A notice recorded ahead of the first prompt leaves the conversation
-      // non-empty without anyone having taken a turn, so the turn that prompt
-      // starts is still the session's first.
-      const isFirstMessage =
-        this.params.isConversationEmpty() || !hasPriorVisibleUserMessage;
+      // A pending tool_use here belongs to a turn that will never finish it.
+      // The refusals above hand the prompt back before this point; a save
+      // that fails below still leaves that turn abandoned. A resume turn
+      // skips this: resumeLoop settled what it does not replay and runs the
+      // rest.
+      if (mode.kind === AgentTurnKind.User) {
+        this.settlePendingToolCalls(
+          this.params.getPendingToolIds(),
+          TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT,
+          generateUUID()
+        );
+      }
 
-      let sessionId = sessionService.getCurrentSessionId();
+      const sessionId = sessionService.getCurrentSessionId();
       if (!sessionId) {
-        sessionId = await sessionService.createNewSession({
-          firstUserMessage: message,
-        });
-        if (shouldPrewarmConnection) prewarmModelConnection(modelSetting);
+        throw new MetaError(
+          getI18n().t('common:execRunner.noActiveSessionController')
+        );
       }
       turnSessionId = sessionId;
+      // Every loop-generated turn (a continuation, a catalog wake, a queued
+      // completion, a resume) inherits the session's lowered effort, and so
+      // does a turn opened by text nobody typed; only a user request lifts it.
+      if (
+        userMessageRun !== null &&
+        userMessageRun.continuation === undefined &&
+        wake === undefined &&
+        isUserRequest({
+          role,
+          visibility,
+          userMessageSource: userMessageRun.userMessageSource,
+          literalText,
+        })
+      ) {
+        thresholdCompaction.startUserTurn(messageId);
+        reasoningEffortStepDowns.delete(sessionId);
+        sessionService.applyNewSessionPromptSettings();
+      }
+      reasoningEffortStepDown = reasoningEffortStepDowns.get(sessionId);
+      const setReasoningEffortStepDown = (
+        next: ReasoningEffortStepDown | undefined
+      ) => {
+        reasoningEffortStepDown = next;
+        if (next) reasoningEffortStepDowns.set(sessionId, next);
+        else reasoningEffortStepDowns.delete(sessionId);
+      };
       sessionService.beginProviderRoutingTurn(providerRoutingTurnId);
       this.mcpAuthReminderSessionId = sessionId;
 
@@ -3694,29 +5058,30 @@ export class AgentLoop {
         });
       }
 
-      // Refresh latest compaction summary
+      // Refresh latest compaction summary. A session's first usage measurement
+      // counts accrual from zero only when this read succeeds and finds no LLM
+      // summary. A read that throws leaves the answer unknown and does not end
+      // the turn. A record the reader rejects as invalid is skipped, so the
+      // summary this turn sends and this answer both come from the valid
+      // records that remain. Decided here and set again by this turn's commit,
+      // never read from the refs at the boundary: a provider switch or
+      // signature recovery overwrites them with its serialization, which is no
+      // compression.
+      let transcriptMayHoldLlmSummary = true;
       try {
-        const { latest, latestLlm } = await withTurnInitializationStep({
+        const summaries = await withTurnInitializationStep({
           sessionId,
           step: AgentInitializationStep.Summary,
           run: () => loadLastSummaryMetas(sessionService, sessionId),
         });
-        this.setSummaryRefs(latest, latestLlm);
+        this.setSummaryRefs({ sessionId, ...summaries });
+        transcriptMayHoldLlmSummary =
+          summaries.latestLlm?.summaryKind === CompactionSummaryKind.LlmSummary;
       } catch {
         // ignore
       }
 
       const batchActions: StateAction[] = [];
-
-      const resolvedIdeState = this.params.getIdeState?.();
-
-      const hasRealSelection =
-        resolvedIdeState?.activeFileSelection != null &&
-        resolvedIdeState.activeFileSelection.selectedText.length > 0;
-      const shouldIncludeIdeContext =
-        resolvedIdeState?.activeFile &&
-        (resolvedIdeState.activeFile.path !== this.lastActiveFileRef ||
-          hasRealSelection);
 
       // Block order inside this context message is NOT a contract (match by
       // content, not position), except two e2e-pinned rules
@@ -3733,36 +5098,68 @@ export class AgentLoop {
       // assembleContextMessageContent appends them after the
       // CACHE_PIN_BLOCK_ID boundary.
       const stableContextBlocks: ContentBlock[] = [];
+      let announcesStateChange = false;
       const userMessageContent: ContentBlock[] = [];
+      let openFileReminder: ReturnType<typeof buildLlmOnlyReminder> | null =
+        null;
       const volatileContextBlocks: ContentBlock[] = [];
 
-      // Resume runs discard the assembled context message (no user message is
-      // appended), so consuming these one-shot flags there would silently
-      // swallow a pending env refresh; leave them for the next real turn.
-      const isSessionResume = skipUserMessageInsertion
-        ? false
-        : sessionService.checkAndClearWasSessionResumed();
-      const needsSystemInfoRefresh = skipUserMessageInsertion
-        ? false
-        : sessionService.checkAndClearSystemInfoRefreshNeeded();
       const llmHistoryForReminders = this.params.getConversationHistory();
+      // Post-summary slice of the transcript: reminder state-diffing (catalog
+      // deltas, MCP auth) compares against it, re-announcing summarized state.
+      const retainedHistoryForReminders = llmHistoryForReminders.slice(
+        resolveSummarySuffixStart(llmHistoryForReminders, this.lastSummaryRef)
+      );
+      /** The row this turn's request puts in front of the model under `id`. */
+      const rowInView = (id: string): FactoryDroidMessage | undefined =>
+        retainedHistoryForReminders.find((row) => row.id === id);
+      // Only a prompt the model has not seen is submitted (rows inserted,
+      // one-shot inputs consumed); one the transcript holds is answered on the
+      // history holding it, so no one-shot input is consumed for it.
+      const isPromptTurn =
+        messageId !== undefined &&
+        rowInView(messageId) === undefined &&
+        !sessionService.hasPersistedMessage(messageId);
+      const isSessionResume = isPromptTurn
+        ? sessionService.checkAndClearWasSessionResumed()
+        : false;
+      const summaryEmbedsEnvironment = Boolean(this.lastSummaryRef?.systemInfo);
+      // A fork or resume into another directory changes no in-process cwd,
+      // so no flag records it; the newest snapshot the model can see does.
+      // The first turn snapshots anyway and must not also read as drift.
+      const needsSystemInfoRefresh =
+        (isPromptTurn || mode.kind === AgentTurnKind.Resume) &&
+        (sessionService.checkAndClearSystemInfoRefreshNeeded() ||
+          (isPromptTurn &&
+            !(isFirstMessage && !summaryEmbedsEnvironment) &&
+            !snapshotNamesWorkingDirectory(
+              retainedHistoryForReminders,
+              this.lastSummaryRef?.systemInfo,
+              getAgentWorkingDirectory()
+            )));
+      systemInfoRefreshOwed = needsSystemInfoRefresh;
+      // A refresh re-reads every instruction file, the personal ones included.
+      if (needsSystemInfoRefresh && sessionId) {
+        forgetSessionPersonalInstructions(sessionId);
+      }
       const canonicalHistory = this.params.getRawConversationHistory();
       const currentSessionTags = sessionService.getCurrentSessionTags();
+      // The turn sends main's captured tools, so announcements built from this
+      // session's own catalog would describe tools the request does not carry.
+      // A side chat may read main's mission but never change its state.
+      const isSideChat = isSideChatSession();
+      const replaysPinnedPrefix =
+        isSideChat &&
+        sessionService.getRequestPrefixPin(
+          modelSetting,
+          getEffectiveToolExecutionMode()
+        ) !== undefined;
       const isSubagent = this.isSubagentSession();
       const isTodoNudgeExempt = isExemptFromTodoNudges(currentSessionTags);
       const todoWriteEnabled = isTodoWriteEnabledForSession(currentSessionTags);
-      let currentDeferredToolsReminder = '';
+      // The catalog list this turn holds, with the mode it lists tools for.
+      let turnCatalog: PreparedDeferredTools | null = null;
       let currentSkillsReminder = '';
-      const specModeExitReminder = wrapInSystemReminder(
-        SPEC_MODE_EXITED_REMINDER
-      );
-      let currentSpecModeReminder = historyContainsReminderAfterSummary(
-        llmHistoryForReminders,
-        specModeExitReminder,
-        this.lastSummaryRef
-      )
-        ? specModeExitReminder
-        : '';
       let preparedTurnDynamicDiscoveryReminder: Awaited<
         ReturnType<typeof prepareDynamicDiscoveryReminder>
       > = null;
@@ -3783,46 +5180,60 @@ export class AgentLoop {
       };
 
       const persistCurrentSpecModeReminder = async (): Promise<void> => {
-        let correctingStaleReminder = false;
         while (true) {
           const specModeActive =
             sessionService.isSpecMode() && !sessionService.isMissionMode();
           const entered = sessionService.hasPendingSpecModeReminder();
           const exited = sessionService.hasPendingSpecModeExitReminder();
-          currentSpecModeReminder = specModeActive
+          const history = this.params.getConversationHistory();
+          // The model follows its latest mode instruction, so only the latest
+          // retained one counts as announced. A run that applied a mode
+          // without saving it (exec over a saved session) leaves the saved
+          // mode contradicted by the transcript with no pending transition.
+          const {
+            text: latestInstruction,
+            outranked: latestOutranked,
+            harnessAuthoredRetained,
+          } = latestSpecModeInstruction(
+            history.slice(
+              resolveSummarySuffixStart(history, this.lastSummaryRef)
+            )
+          );
+          const reminder = specModeActive
             ? resolveCurrentSpecModeReminder()
             : exited ||
-                correctingStaleReminder ||
-                currentSpecModeReminder === specModeExitReminder
-              ? specModeExitReminder
+                (latestInstruction !== null &&
+                  (latestInstruction !== SPEC_MODE_EXIT_INSTRUCTION ||
+                    latestOutranked))
+              ? SPEC_MODE_EXIT_INSTRUCTION
               : '';
           if (
-            !currentSpecModeReminder ||
-            (!correctingStaleReminder &&
-              !entered &&
+            !reminder ||
+            (!entered &&
               !exited &&
-              historyContainsReminderAfterSummary(
-                this.params.getConversationHistory(),
-                currentSpecModeReminder,
-                this.lastSummaryRef
-              ))
+              latestInstruction === reminder &&
+              !latestOutranked)
           ) {
             return;
           }
 
           const persisted = await persistLlmOnlyReminder(
             this.params.updateAction,
-            currentSpecModeReminder,
-            { compactionSummaryId: this.lastSummaryRef?.id }
+            reminder,
+            {
+              compactionSummaryId: this.lastSummaryRef?.id,
+              messageId: specModeInstructionMessageId({
+                harnessAuthoredRetained,
+              }),
+            }
           );
           if (!persisted) return;
 
+          // The mode moved while the write was in flight: the next pass
+          // reads the instruction just written as the latest and corrects it.
           const latestSpecModeActive =
             sessionService.isSpecMode() && !sessionService.isMissionMode();
-          if (latestSpecModeActive !== specModeActive) {
-            correctingStaleReminder = true;
-            continue;
-          }
+          if (latestSpecModeActive !== specModeActive) continue;
 
           if (entered) sessionService.checkAndClearPendingSpecModeReminder();
           if (exited) sessionService.checkAndClearPendingSpecModeExitReminder();
@@ -3831,8 +5242,43 @@ export class AgentLoop {
       };
 
       const persistBtwForkReminder = async (): Promise<boolean> => {
-        const reminder = formatBtwForkReminder(
-          sessionService.getCurrentSessionTags()
+        const sessionTags = sessionService.getCurrentSessionTags();
+        const reminder = isSideChatSession(sessionTags)
+          ? formatBtwForkReminder(
+              sessionTags,
+              sessionService.getBtwInFlightTail()
+            )
+          : '';
+        if (
+          !reminder ||
+          historyContainsReminderAfterSummary(
+            this.params.getConversationHistory(),
+            reminder,
+            this.lastSummaryRef
+          )
+        ) {
+          return false;
+        }
+        return await persistLlmOnlyReminder(
+          this.params.updateAction,
+          reminder,
+          {
+            compactionSummaryId: this.lastSummaryRef?.id,
+          }
+        );
+      };
+
+      const persistWorkstreamTasksReminder = async (): Promise<boolean> => {
+        const reminder = getWorkstreamTasksReminder(
+          sessionService.getCurrentSessionTags(),
+          {
+            workstreamTasks: () => sessionService.getWorkstreamTasks(),
+            spawnTaskRequired: () =>
+              getSpawnAgentTaskIdMode(
+                sessionId,
+                sessionService.getCurrentSessionTags()
+              ) === SpawnAgentTaskIdMode.Required,
+          }
         );
         if (
           !reminder ||
@@ -3853,19 +5299,68 @@ export class AgentLoop {
         );
       };
 
-      // Post-summary slice of the transcript: state-diffing reminder logic
-      // (catalog deltas, MCP auth) compares against this slice
-      // so state swallowed by compaction is re-announced.
-      const retainedHistoryForReminders = llmHistoryForReminders.slice(
-        resolveSummarySuffixStart(llmHistoryForReminders, this.lastSummaryRef)
-      );
+      const persistWorkstreamDocsReminder = async (): Promise<boolean> => {
+        const tags = sessionService.getCurrentSessionTags();
+
+        const reminder = getWorkstreamDocsReminder(tags, {
+          sharedContext: isMissionsV2SharedContextEnabled,
+          docCollab: isWorkstreamDocCollabM2Enabled,
+          workstreamTasks: () => sessionService.getWorkstreamTasks(),
+          sharedFolderUnavailable: () => {
+            // Without shared folders (missions_v2_tui alone) describeSharedFolder
+            // reports none rather than Off. Airgap's are local directories.
+            if (!getSpaceSyncService().foldersEnabled()) return true;
+            return !isReadableSharedFolder(
+              getSpaceSyncService().describeSharedFolder(sessionId, tags)
+            );
+          },
+        });
+
+        if (
+          !reminder ||
+          historyContainsReminderAfterSummary(
+            this.params.getConversationHistory(),
+            reminder,
+            this.lastSummaryRef
+          )
+        ) {
+          return false;
+        }
+
+        return await persistLlmOnlyReminder(
+          this.params.updateAction,
+          reminder,
+          {
+            compactionSummaryId: this.lastSummaryRef?.id,
+          }
+        );
+      };
+
+      // Whether a Ledger reminder followed a message this turn. A compaction in
+      // the turn can summarize it away while the turn still owes the progress
+      // update, so the next request files it once more.
+      let ledgerRemindedThisTurn = false;
+      const renewLedgerReminderAfterCompaction = async (): Promise<boolean> => {
+        if (!ledgerRemindedThisTurn) return false;
+        const history = this.params.getConversationHistory();
+        return (
+          !history
+            .slice(resolveSummarySuffixStart(history, this.lastSummaryRef))
+            .some(isLedgerMessageReminder) &&
+          (await persistLlmOnlyReminder(
+            this.params.updateAction,
+            LEDGER_MESSAGE_REMINDER,
+            {
+              compactionSummaryId: this.lastSummaryRef?.id,
+              harnessReminder: HarnessReminder.LedgerProgress,
+            }
+          ))
+        );
+      };
 
       try {
-        // Rebuilds the loaded-deferred-tools set from the raw transcript
-        // (the LLM projection drops the visibility that proves a bindings
-        // reminder is CLI-authored) and the reminder from one catalog build;
-        // persisted once into history, append-only and byte-stable as tools
-        // load. Mid-session
+        // Builds the reminder from one catalog build; persisted once into
+        // history, append-only and byte-stable as tools load. Mid-session
         // catalog changes are announced as append-only deltas, never baseline
         // rewrites. The planner also runs when the catalog is empty on a
         // unified-gateway turn: with a retained baseline that means every
@@ -3876,24 +5371,20 @@ export class AgentLoop {
         const preparedDeferredTools = await withTurnInitializationStep({
           sessionId,
           step: AgentInitializationStep.ToolCatalog,
-          run: () =>
-            prepareDeferredToolsForTurn(
-              canonicalHistory,
-              sessionId,
-              catalogTurnId
-            ),
+          run: () => prepareDeferredToolsForTurn(sessionId, catalogTurnId),
         });
-        currentDeferredToolsReminder = preparedDeferredTools.reminder;
+        turnCatalog = preparedDeferredTools;
         offeredToolNames = preparedDeferredTools.offeredToolNames;
         const announcement = this.planCatalogAnnouncement(
           retainedHistoryForReminders,
           preparedDeferredTools
         );
-        if (announcement !== null) {
+        if (announcement !== null && !replaysPinnedPrefix) {
           stableContextBlocks.push({
             type: MessageContentBlockType.Text,
             text: announcement,
           });
+          announcesStateChange = true;
         }
       } catch (error) {
         logWarn('[Agent] Failed to build deferred tools reminder', {
@@ -3919,6 +5410,7 @@ export class AgentLoop {
             type: MessageContentBlockType.Text,
             text: authAnnouncement,
           });
+          announcesStateChange = true;
         }
       } catch (error) {
         logWarn('[Agent] Failed to build MCP auth reminder', {
@@ -3927,13 +5419,10 @@ export class AgentLoop {
         });
       }
 
-      stableContextBlocks.push(
-        ...(await buildMcpReadinessRecoveryContext({
-          sessionId,
-          getRawHistory: () => this.params.getRawConversationHistory(),
-          getSummaryAnchor: () => this.lastSummaryRef,
-        }))
-      );
+      // A resumed turn settles readiness behind its tool results.
+      if (mode.kind === AgentTurnKind.User) {
+        await this.settleMcpReadiness(mode.mcpStatusWarning, sessionId);
+      }
 
       const currentDate = new Date();
       const currentDateReminder = formatCurrentDateReminder(currentDate);
@@ -3951,150 +5440,168 @@ export class AgentLoop {
         });
       }
 
-      let availableSkillsForReminder: Skill[] = [];
-      const skillsWorkingTokenLimit =
-        getSettingsService().getCompactionTokenLimitForModel(modelSetting);
-      try {
-        availableSkillsForReminder = await withTurnInitializationStep({
-          sessionId,
-          step: AgentInitializationStep.Skills,
-          run: () =>
-            getAdvertisableSkills({
-              sessionId,
-              compactionId: this.lastSummaryRef?.id,
-            }),
-        });
-        currentSkillsReminder = formatAvailableSkillsReminder(
-          availableSkillsForReminder,
-          {
-            workingTokenLimit: skillsWorkingTokenLimit,
-            priority: skillReminderPriority,
+      // A reaction never starts a turn: the next prompt's context row tells
+      // Droid what people changed since the last note. The note names the last
+      // reaction change it covers, so what it told is saved with it.
+      if (isPromptTurn && !isSideChat && !isSubagent) {
+        try {
+          const note = planMessageReactionNote({
+            events: await sessionService.getMessageReactionEvents(),
+            history: canonicalHistory,
+            summary: this.lastSummaryRef,
+          });
+          if (note) {
+            volatileContextBlocks.push({
+              type: MessageContentBlockType.Text,
+              text: note,
+            });
+            announcesStateChange = true;
           }
-        );
-      } catch (error) {
-        logWarn('[Agent] Failed to build skills reminder', {
-          error: error instanceof Error ? error.message : 'Unknown error',
-        });
-      }
-
-      // The re-attached copy is synthesized per request (never persisted), so
-      // its bytes must not drift with session tags mid-generation or every
-      // post-compaction request would rewrite the cached prefix. Freeze the
-      // text per session and compaction summary (module scope: a fresh AgentLoop
-      // is built per turn); changed listings still go out append-only via the
-      // first-message/resume/refresh baseline or the mid-session delta below.
-      const skillsFreezeSessionId = sessionService.getCurrentSessionId() ?? '';
-      const skillsFreezeSummaryId = this.lastSummaryRef?.id ?? null;
-      const existingSkillsFreeze = reattachSkillsReminderFreezeBySession.get(
-        skillsFreezeSessionId
-      );
-      if (
-        !existingSkillsFreeze ||
-        existingSkillsFreeze.summaryId !== skillsFreezeSummaryId
-      ) {
-        reattachSkillsReminderFreezeBySession.set(skillsFreezeSessionId, {
-          summaryId: skillsFreezeSummaryId,
-          text: currentSkillsReminder,
-          // On a summary change the retained slice restarts at the new
-          // summary, so the replay-equivalent ledger is exactly the newly
-          // frozen listing. On first sight of a session leave it unset; the
-          // one transcript derivation happens lazily below.
-          announcedSkillNames: existingSkillsFreeze
-            ? currentSkillsReminder
-              ? extractSkillReminderNames(currentSkillsReminder)
-              : null
-            : undefined,
-        });
-      }
-      const skillsSessionState = reattachSkillsReminderFreezeBySession.get(
-        skillsFreezeSessionId
-      );
-      // Resume/refresh is an explicit skills-baseline boundary. Refresh the
-      // frozen reattachment copy so request assembly replaces an obsolete
-      // listing instead of discarding the newly persisted baseline in favor
-      // of the stale one.
-      if (
-        (isFirstMessage || isSessionResume || needsSystemInfoRefresh) &&
-        skillsSessionState &&
-        skillsSessionState.text !== currentSkillsReminder
-      ) {
-        skillsSessionState.text = currentSkillsReminder;
-        skillsSessionState.announcedSkillNames = currentSkillsReminder
-          ? extractSkillReminderNames(currentSkillsReminder)
-          : null;
-      }
-      const skillsReminderForReattach =
-        skillsSessionState?.text ?? currentSkillsReminder;
-
-      // The ledger only advances when the assembled context message actually
-      // persists: resume-mode runs discard it, so advancing there would
-      // silently swallow the announcement it planned.
-      const persistAnnouncedSkillNames = (announced: Set<string>): void => {
-        if (!skipUserMessageInsertion && skillsSessionState) {
-          skillsSessionState.announcedSkillNames = announced;
+        } catch (error) {
+          logException(error, '[Agent] Failed to note message reactions');
         }
+      }
+
+      // Writes the members note owed to the next request, read from the
+      // transcript it sends, so it names members who joined mid-turn and
+      // returns after a compaction summarized it away; true when the history
+      // grew. A reply mentions whom its request's note names
+      // (`readAnnouncedMentionRoster`), so a note that could not be written
+      // leaves the one before it in force. People read a MessageUser
+      // orchestrator only through its posts, never its reply text, so a
+      // mention it commits there would notify someone who sees no chip.
+      const mentionsMembers =
+        !isSideChat &&
+        !isSubagent &&
+        !isMissionV2ToolMessagingOn(
+          getMissionV2SessionTagMetadata(currentSessionTags)
+        );
+      const readRosterFrom = createAgentMentionRosterReader();
+      const persistSessionMembersNote = async (): Promise<boolean> => {
+        const roster = mentionsMembers
+          ? await readRosterFrom(this.params.getRawConversationHistory())
+          : undefined;
+        if (!roster) return false;
+        const history = this.params.getConversationHistory();
+        const note = planSessionMembersNote({
+          roster,
+          history: history.slice(
+            resolveSummarySuffixStart(history, this.lastSummaryRef)
+          ),
+        });
+        return (
+          note !== null &&
+          persistLlmOnlyReminder(this.params.updateAction, note, {
+            compactionSummaryId: this.lastSummaryRef?.id,
+          })
+        );
       };
 
-      if (isFirstMessage || isSessionResume || needsSystemInfoRefresh) {
-        if (
-          currentSkillsReminder &&
-          !llmHistoryForReminders.some((msg) =>
-            messageContainsText(msg, currentSkillsReminder)
-          )
-        ) {
-          stableContextBlocks.push({
-            type: MessageContentBlockType.Text,
-            text: currentSkillsReminder,
+      // `null` is a failed read, which the planner keeps apart from a read
+      // that found no skills.
+      const readSkills = async (
+        read: () => Promise<Skill[]>
+      ): Promise<Skill[] | null> => {
+        try {
+          return await read();
+        } catch (error) {
+          logWarn('[Agent] Failed to read skills', {
+            error: error instanceof Error ? error.message : 'Unknown error',
           });
-          persistAnnouncedSkillNames(
-            extractSkillReminderNames(currentSkillsReminder)
-          );
+          return null;
         }
-      } else {
-        // Mid-session skills growth (a plugin installed, a skill file added)
-        // is announced as an append-only delta against the announced-skills
-        // ledger, never by rewriting the baseline, keeping the cached prefix
-        // byte-stable. The ledger is derived from the transcript at most once
-        // per session load (seeded with the frozen re-attach copy so a
-        // compaction-dropped baseline does not re-announce the whole
-        // listing); every later turn reads and advances it in memory.
-        let announcedSkillNames = skillsSessionState?.announcedSkillNames;
-        if (announcedSkillNames === undefined) {
-          announcedSkillNames = deriveAnnouncedSkillNames({
-            retainedHistory: retainedHistoryForReminders,
-            reattachedBaselineText: skillsReminderForReattach,
-          });
-          if (skillsSessionState) {
-            skillsSessionState.announcedSkillNames = announcedSkillNames;
-          }
+      };
+      let availableSkillsForReminder: Skill[] | null = null;
+      let skillsReadBehindSummaryId: string | undefined;
+      const skillsWorkingTokenLimit =
+        getSettingsService().getCompactionTokenLimitForModel(modelSetting);
+      const readSkillsForReminder = async (
+        traced: (read: () => Promise<Skill[]>) => Promise<Skill[]> = (read) =>
+          read()
+      ): Promise<void> => {
+        skillsReadBehindSummaryId = this.lastSummaryRef?.id;
+        availableSkillsForReminder = await readSkills(() =>
+          traced(() => getAdvertisableSkills({ sessionId }))
+        );
+        currentSkillsReminder =
+          availableSkillsForReminder === null
+            ? ''
+            : formatAvailableSkillsReminder(availableSkillsForReminder, {
+                workingTokenLimit: skillsWorkingTokenLimit,
+                priority: skillReminderPriority,
+              });
+      };
+      await readSkillsForReminder((read) =>
+        withTurnInitializationStep({
+          sessionId,
+          step: AgentInitializationStep.Skills,
+          run: read,
+        })
+      );
+
+      // The only producer of skills announcements, the first message
+      // included: with nothing shown it sends the full listing, and later
+      // growth or an edited trigger (a plugin installed, a skill file added or
+      // changed, a resume or directory change) goes out as an append-only
+      // delta, never a rewritten baseline, so the cached prefix stays
+      // byte-stable. The shown entries are recomputed from the reminders
+      // `history` shows, so they cannot outlive the history they describe (a
+      // reload, a failed append, a context row discarded or never inserted).
+      // Behind a summary they start from the listing saved with it, which
+      // request assembly puts in the slot, a handoff child's first prompt
+      // included. After a summary that saved none, the retained transcript
+      // alone says what was shown, so a missing listing is persisted rather
+      // than prepended ahead of the cached history. A side chat replaying
+      // main's prefix keeps main's listing.
+      //
+      // The current skills are read behind the summary the shown entries
+      // start from. A summary adopted mid-turn saved the listing it read
+      // itself, which can be newer than the turn's read; planned against the
+      // older read, its entries would look stale and a delta would restore
+      // the outdated descriptions.
+      const planOwedSkillsAnnouncement = async (
+        history: FactoryDroidMessage[],
+        replaysPin: boolean
+      ): Promise<string | null> => {
+        if (skillsReadBehindSummaryId !== this.lastSummaryRef?.id) {
+          await readSkillsForReminder();
         }
-        const skillsAnnouncement = planSkillsAnnouncement({
-          announcedSkillNames,
+        if (replaysPin) return null;
+        const announcement = await planSkillsAnnouncement({
+          shownSkillEntries: deriveShownSkillEntries(
+            projectRetainedSkillsReminders(history, this.lastSummaryRef)
+          ),
           currentSkills: availableSkillsForReminder,
           currentReminder: currentSkillsReminder,
+          // The Skill tool's own read, so a withdrawn name is one it no
+          // longer activates.
+          readSkillToolSkills: () => readSkills(() => getAllSkills()),
           workingTokenLimit: skillsWorkingTokenLimit,
           priority: skillReminderPriority,
         });
-        if (skillsAnnouncement.kind !== 'none') {
-          stableContextBlocks.push({
-            type: MessageContentBlockType.Text,
-            text: skillsAnnouncement.text,
-          });
-          const announcedByBlock = extractSkillReminderNames(
-            skillsAnnouncement.text
-          );
-          persistAnnouncedSkillNames(
-            skillsAnnouncement.kind === 'full'
-              ? announcedByBlock
-              : new Set([...(announcedSkillNames ?? []), ...announcedByBlock])
-          );
-        }
+        return announcement.kind === 'none' ? null : announcement.text;
+      };
+      // A prompt turn's context row carries the announcement ahead of the
+      // prompt, the first listing inside the pinned prefix; what a request
+      // still lacks is persisted at its boundary.
+      const turnSkillsAnnouncement = await planOwedSkillsAnnouncement(
+        llmHistoryForReminders,
+        replaysPinnedPrefix
+      );
+      if (turnSkillsAnnouncement !== null) {
+        stableContextBlocks.push({
+          type: MessageContentBlockType.Text,
+          text: turnSkillsAnnouncement,
+        });
+        announcesStateChange = true;
       }
 
-      if (!skipUserMessageInsertion) {
+      if (isPromptTurn) {
         try {
           preparedTurnDynamicDiscoveryReminder =
-            await prepareDynamicDiscoveryReminder();
+            await prepareDynamicDiscoveryReminder(
+              this.visibleHistoryTextMatches
+            );
           if (preparedTurnDynamicDiscoveryReminder) {
             stableContextBlocks.push({
               type: MessageContentBlockType.Text,
@@ -4108,25 +5615,27 @@ export class AgentLoop {
         }
       }
 
-      // Built once per turn when Task can be used so it can be both announced
-      // at turn start and re-attached after compaction drops it: the Task tool
-      // relies on this reminder for the set of valid subagent_type names.
-      const taskCatalogAvailable = !isSubagent || isNestedTaskAvailable();
+      // Built once per turn when the session's role allows Task, so it can be
+      // both announced at turn start and re-attached after compaction drops it:
+      // the Task tool relies on this reminder for the set of valid
+      // subagent_type names.
       let subagentsReminderForReattach = '';
-      if (taskCatalogAvailable) {
+      if (!isSubagent) {
         try {
-          subagentsReminderForReattach =
-            (await withTurnInitializationStep({
-              sessionId,
-              step: AgentInitializationStep.SubagentCatalog,
-              run: () =>
-                buildAvailableSubagentsReminder({
-                  workingTokenLimit:
-                    getSettingsService().getCompactionTokenLimitForModel(
-                      modelSetting
-                    ),
-                }),
-            })) ?? '';
+          if (sessionToolPredicate()(taskCliTool)) {
+            subagentsReminderForReattach =
+              (await withTurnInitializationStep({
+                sessionId,
+                step: AgentInitializationStep.SubagentCatalog,
+                run: () =>
+                  buildAvailableSubagentsReminder({
+                    workingTokenLimit:
+                      getSettingsService().getCompactionTokenLimitForModel(
+                        modelSetting
+                      ),
+                  }),
+              })) ?? '';
+          }
         } catch (error) {
           logWarn('[Agent] Failed to build subagents reminder', {
             error: error instanceof Error ? error.message : 'Unknown error',
@@ -4135,7 +5644,6 @@ export class AgentLoop {
       }
 
       if (
-        taskCatalogAvailable &&
         (isFirstMessage || isSessionResume || needsSystemInfoRefresh) &&
         subagentsReminderForReattach &&
         !llmHistoryForReminders.some((msg) =>
@@ -4149,16 +5657,43 @@ export class AgentLoop {
       }
 
       // The environment block is snapshotted only where the prompt cache is
-      // already cold or broken: first message, /cwd change, provider switch.
-      // Resume and same-provider model changes deliberately do NOT
-      // re-snapshot; that would spend a full prefix invalidation on
+      // already cold or broken: first message, /cwd change, provider switch,
+      // a resume or fork whose newest snapshot names another directory.
+      // Same-directory resume and same-provider model changes deliberately
+      // do NOT re-snapshot; that would spend a full prefix invalidation on
       // live-state lines the model can rediscover, and compaction/provider
       // switch summaries embed a fresh block anyway — which also covers a
       // /compact handoff's first turn, so appending another here would put
       // two same-turn environment blocks in front of the model.
-      const summaryEmbedsEnvironment = Boolean(this.lastSummaryRef?.systemInfo);
+      const activeCustomModel = findCustomModel(
+        modelSetting,
+        getSettingsService().getCustomModels()
+      );
+      const unmappedNotice =
+        activeCustomModel && getByokUnmappedModelNotice(activeCustomModel);
+      // Hosts build a fresh AgentLoop per turn and compaction can drop the
+      // notice from hydrated history, so session settings record it.
       if (
-        (isFirstMessage && !summaryEmbedsEnvironment) ||
+        activeCustomModel &&
+        unmappedNotice &&
+        !sessionService.hasShownByokUnmappedNotice(activeCustomModel.id)
+      ) {
+        this.persistSystem(unmappedNotice, MessageVisibility.UserOnly);
+        sessionService.markByokUnmappedNoticeShown(activeCustomModel.id);
+      }
+
+      // A side chat forked during main's first request already carries main's
+      // environment block; a fresh one would supersede it and reorder the
+      // prefix the fork shares with main's request.
+      const inheritsEnvironment =
+        isSideChatSession() &&
+        lastReminderTextMatching(
+          retainedHistoryForReminders,
+          isStandaloneSystemInfoReminder
+        ) !== null;
+      let systemInfoRefreshCollected = false;
+      if (
+        (isFirstMessage && !summaryEmbedsEnvironment && !inheritsEnvironment) ||
         needsSystemInfoRefresh
       ) {
         try {
@@ -4196,6 +5731,7 @@ export class AgentLoop {
             hasState: (systemInfo.guidelinesInfo ?? []).length > 0,
             count: (systemInfo.guidelinesInfo ?? []).length,
           });
+          announcesStateChange ||= needsSystemInfoRefresh;
           stableContextBlocks.push({
             type: MessageContentBlockType.Text,
             text: formatSystemReminder(systemInfo, {
@@ -4205,6 +5741,7 @@ export class AgentLoop {
               includeVolatileState: false,
             }),
           });
+          systemInfoRefreshCollected = needsSystemInfoRefresh;
           const workspaceStateReminder =
             formatWorkspaceStateReminder(systemInfo);
           if (workspaceStateReminder) {
@@ -4249,14 +5786,12 @@ export class AgentLoop {
         ) {
           stableContextBlocks.push({
             type: MessageContentBlockType.Text,
-            text: wrapInSystemReminder(
-              TODO_WRITE_NOT_CALLED_REMINDER[getEffectiveToolExecutionMode()]
-            ),
+            text: buildTodoWriteSuggestion(getEffectiveToolExecutionMode()),
           });
           // Resume runs discard the context message, so the nudge is not
           // actually delivered there; leave the latch unset so the mid-turn
           // gate can still fire during the resumed turn.
-          todoSuggestionSent = !skipUserMessageInsertion;
+          todoSuggestionSent = isPromptTurn;
         } else if (
           shouldSendStaleTodoReminder({
             todoWriteEnabled,
@@ -4272,36 +5807,45 @@ export class AgentLoop {
           });
           // Resume runs discard the context message, so allow the mid-turn
           // gate to deliver the reminder at the next safe boundary instead.
-          todoStaleReminderSent = !skipUserMessageInsertion;
+          todoStaleReminderSent = isPromptTurn;
         }
       }
 
-      if (shouldIncludeIdeContext && resolvedIdeState?.activeFile) {
-        this.lastActiveFileRef = resolvedIdeState.activeFile.path;
-        const ideContextMessage = formatIdeContextMessage(
-          resolvedIdeState.activeFile,
-          resolvedIdeState.activeFileSelection
+      // Only prompts the user sent announce the open file, matching the
+      // user-role history the dedupe reads. System-authored turns, such as
+      // background task completions, are not the user looking at a file.
+      if (
+        isPromptTurn &&
+        (role ?? MessageRole.User) === MessageRole.User &&
+        userMessageRun?.continuation === undefined
+      ) {
+        const openFileReminderText = this.getOpenFileReminder(
+          userMessageRun?.activeFile,
+          llmHistoryForReminders
         );
-        // The opened-file path is per-session, per-focus-switch state. Prepend
-        // it to the actual user turn so the first-context endpoint remains on
-        // the workspace-state reminder instead of caching IDE state.
-        userMessageContent.push({
-          type: MessageContentBlockType.Text,
-          text: wrapInSystemReminder(`\n${ideContextMessage}\n`),
-        });
+        // The opened-file path is per-session, per-focus-switch state. Its
+        // own reminder row sits between the context message and the user
+        // turn, so the first-context endpoint remains on the workspace-state
+        // reminder instead of caching open-file state.
+        if (openFileReminderText) {
+          openFileReminder = buildLlmOnlyReminder(openFileReminderText);
+        }
       }
 
+      const fileTracker = getFileTimestampTracker();
+      let fileAccessSeq = 0;
       try {
         const fileChangeReminder = await withTurnInitializationStep({
           sessionId,
           step: AgentInitializationStep.FileChanges,
-          run: formatFileChangeReminder,
+          run: planFileChangeReminder,
         });
         if (fileChangeReminder) {
           stableContextBlocks.push({
             type: MessageContentBlockType.Text,
-            text: wrapInSystemReminder(`\n${fileChangeReminder}\n`),
+            text: wrapInSystemReminder(`\n${fileChangeReminder.text}\n`),
           });
+          fileAccessSeq = fileChangeReminder.accessSeq;
         }
       } catch (error) {
         logWarn('[Agent] Failed to check for file changes', {
@@ -4320,11 +5864,12 @@ export class AgentLoop {
         });
       }
 
-      let missionFileServiceForNotice:
+      let missionFileServiceForContext:
         | ReturnType<typeof getMissionFileService>
         | undefined;
       let pendingCanonicalArtifactLayoutNotice: ArtifactLayoutMarker | null =
         null;
+      let pendingReviewedHandoffCount: number | undefined;
       if (
         isMissionOrchestratorSession(sessionService.getCurrentSessionTags?.())
       ) {
@@ -4339,9 +5884,9 @@ export class AgentLoop {
           const missionSessionId =
             getSessionService().getDecompMissionId() ?? sessionId;
           const missionFileService = getMissionFileService(missionSessionId);
-          missionFileServiceForNotice = missionFileService;
+          missionFileServiceForContext = missionFileService;
 
-          if (mode.kind === AgentTurnKind.User) {
+          if (mode.kind === AgentTurnKind.User && !isSideChat) {
             try {
               await missionFileService.ensurePlanningState(
                 getAgentWorkingDirectory()
@@ -4364,8 +5909,9 @@ export class AgentLoop {
                 `MISSION CONTEXT: The current mission directory is ${missionDir}. All mission artifacts (features.json, AGENTS.md, etc.) are located there.`
               ),
             });
-            pendingCanonicalArtifactLayoutNotice =
-              await missionFileService.getPendingCanonicalArtifactLayoutNotice();
+            pendingCanonicalArtifactLayoutNotice = isSideChat
+              ? null
+              : await missionFileService.getPendingCanonicalArtifactLayoutNotice();
             if (pendingCanonicalArtifactLayoutNotice) {
               stableContextBlocks.push({
                 type: MessageContentBlockType.Text,
@@ -4379,15 +5925,20 @@ export class AgentLoop {
             }
 
             // If the last StartMissionRun was cancelled (paused), inject resume context
+            // Collecting marks handoffs reviewed, so only a prompt collects.
             const rawHistory = this.params.getConversationHistory();
-            if (wasLastStartMissionRunCancelled(rawHistory)) {
+            if (isPromptTurn && wasLastStartMissionRunCancelled(rawHistory)) {
               try {
                 const [state, interruptedWorkerSessionId, handoffResult] =
                   await Promise.all([
                     missionFileService.readState(),
                     missionFileService.getInterruptedWorkerSessionId(),
-                    collectAndMarkNewWorkerHandoffs({ missionFileService }),
+                    isSideChat
+                      ? { workerHandoffs: [], reviewedHandoffCount: undefined }
+                      : collectNewWorkerHandoffs({ missionFileService }),
                   ]);
+                pendingReviewedHandoffCount =
+                  handoffResult.reviewedHandoffCount;
                 if (state?.state === MissionState.Paused) {
                   const inProgressFeature =
                     await missionFileService.getInProgressFeature();
@@ -4425,23 +5976,27 @@ export class AgentLoop {
           }))
       );
 
-      try {
-        const cwd = getAgentWorkingDirectory();
-        const reminders = await withTurnInitializationStep({
-          sessionId,
-          step: AgentInitializationStep.TaggedPaths,
-          run: () => buildTaggedPathReminderBlocks(message, cwd),
-        });
-        if (reminders.length) {
-          stableContextBlocks.push(...reminders);
-          logInfo('[Agent] Injected tagged path reminders', {
-            count: reminders.length / 2,
+      // Text nobody typed into the session tags no file: a path it names is
+      // its writer's to pick, not the user's, so nothing is opened for it.
+      if (!literalText) {
+        try {
+          const cwd = getAgentWorkingDirectory();
+          const reminders = await withTurnInitializationStep({
+            sessionId,
+            step: AgentInitializationStep.TaggedPaths,
+            run: () => buildTaggedPathReminderBlocks(message, cwd),
+          });
+          if (reminders.length) {
+            stableContextBlocks.push(...reminders);
+            logInfo('[Agent] Injected tagged path reminders', {
+              count: reminders.length / 2,
+            });
+          }
+        } catch (e) {
+          logWarn('[Agent] Failed injecting tagged-file reminders', {
+            error: e,
           });
         }
-      } catch (e) {
-        logWarn('[Agent] Failed injecting tagged-file reminders', {
-          error: e,
-        });
       }
 
       if (additionalContentBlocks && additionalContentBlocks.length > 0) {
@@ -4464,263 +6019,101 @@ export class AgentLoop {
       );
 
       const userMessageId = messageId ?? generateUUID();
+      const promptOwnedIds = promptOwnedRowIds(userMessageId);
+      // The rows a prompt owns (hook context, context message) are keyed to it,
+      // so a retry finds them. A fork before the prompt drops its hook rows;
+      // its context rows stay, as the prefix of the request that carried it.
+      // A delivered revision stands, with the bookkeeping that advanced for
+      // it, unless the context row announces a state change (a catalog, auth
+      // or skills delta, a refreshed environment): planned
+      // against the rows in view, it is owed even if an older revision says
+      // the same. A revision is superseded for a context row by an access to a
+      // file it warns about after it was written (the path-only warning then
+      // reports a later change in the same words), and for a hook row by a
+      // later prompt's hook row or compaction's SessionStart row (hook output
+      // is not planned, so the newer stands). Rows the interrupted attempt
+      // appended itself (request reminders, an answer) supersede nothing.
+      const isOwnedRowIdTaken = (id: string) =>
+        rowInView(id) !== undefined || sessionService.hasPersistedMessage(id);
       const contextMessageId =
         contextMessageContent.length > 0
-          ? `${CONTEXT_MESSAGE_ID_PREFIX}${userMessageId}`
+          ? planPromptOwnedRowId({
+              baseId: promptContextMessageId(userMessageId),
+              blocks: contextMessageContent,
+              retained: retainedHistoryForReminders,
+              superseded: (revision) =>
+                fileTracker.accessFollowsContextRow(fileAccessSeq, revision.id),
+              reusable: !announcesStateChange,
+              isTaken: isOwnedRowIdTaken,
+            })
           : undefined;
-
-      const creationInterview = resolveSoftwareFactoryCreationInterviewScope(
-        sessionService.getCurrentSessionTags(),
-        sessionId
-      );
-      if (
-        creationInterview &&
-        !skipUserMessageInsertion &&
-        isVisibleUserMessage({ role: role ?? MessageRole.User, visibility }) &&
-        !sessionService.hasPersistedMessage(
-          `sf-creation-intro-${creationInterview.requestId}`
-        )
-      ) {
-        const sessionPath = sessionService.getSessionTranscriptPath();
-        if (!sessionPath) {
-          throw new MetaError('Session transcript is required for creation');
-        }
-        // A request-addressed append survives retries, reloads, and compaction.
-        // Persist before adding the goal, and never recreate compacted intros.
-        const introId = `sf-creation-intro-${creationInterview.requestId}`;
-        const result = await sessionService.appendMessageToSession(
-          {
-            id: introId,
-            role: MessageRole.Assistant,
-            createdAt: Date.now(),
-            updatedAt: Date.now(),
-            content: [
-              {
-                type: MessageContentBlockType.Text,
-                text: SOFTWARE_FACTORY_CREATION_INTRO,
-              },
-            ],
-          },
-          {
-            sessionId,
-            sessionPath,
-            id: introId,
-            meta: { compactionSummaryId: this.lastSummaryRef?.id },
-          }
-        );
-        if (result.appended) {
-          this.params.updateAction({
-            type: 'ADD_USER_MESSAGE',
-            id: introId,
-            role: MessageRole.Assistant,
-            content: [
-              {
-                type: MessageContentBlockType.Text,
-                text: SOFTWARE_FACTORY_CREATION_INTRO,
-              },
-            ],
-          });
-        }
-      }
 
       const conversationHistory = this.params.getConversationHistory();
       const messageIndex =
-        conversationHistory.length + (contextMessageId ? 1 : 0);
+        conversationHistory.length +
+        (contextMessageId ? 1 : 0) +
+        (openFileReminder ? 1 : 0);
       const snapshotService = getFileSnapshotService();
       snapshotService.setMessageContext(userMessageId, messageIndex);
 
+      // Hook context is model input, so it persists in request order: a reload
+      // that dropped it would shift later messages and re-bill the prefix.
+      const hookContextRows: {
+        event: (typeof HOOK_CONTEXT_EVENTS)[number];
+        text: string;
+        message: FactoryDroidMessage;
+        action: StateAction;
+      }[] = [];
+      const addHookContext = (
+        event: (typeof HOOK_CONTEXT_EVENTS)[number],
+        text: string
+      ): void => {
+        const id = planPromptOwnedRowId({
+          baseId: hookContextMessageId(userMessageId, event),
+          blocks: [{ type: MessageContentBlockType.Text, text }],
+          retained: retainedHistoryForReminders,
+          superseded: (_, after) =>
+            after.some(
+              (row) =>
+                (isHookContextRow(row) &&
+                  !isPromptOwnedRow(row, promptOwnedIds)) ||
+                isCompactionContextRow(row)
+            ),
+          isTaken: isOwnedRowIdTaken,
+        });
+        if (id !== undefined) {
+          const row = { event, text, ...buildLlmOnlyReminder(text, { id }) };
+          hookContextRows.push(row);
+          batchActions.push(row.action);
+        }
+        logInfo('[Agent] Injected hook context', {
+          sessionId,
+          name: event,
+          length: text.length,
+          outcome: id === undefined ? 'reused' : 'inserted',
+        });
+      };
+
       // SessionStart hooks run during session creation/loading, but their
       // context should not be consumed until a real user message is submitted.
-      // Resume-only runs do not insert a user message, so leave the context
-      // pending for the next user-driven turn.
-      if (!skipUserMessageInsertion) {
+      // A refused row returns it to the session it is consumed from here.
+      const sessionStartContextOwner = sessionService.getCurrentSessionId();
+      if (isPromptTurn) {
         const sessionStartContext =
           sessionService.consumePendingSessionStartContext();
         if (sessionStartContext) {
-          batchActions.push({
-            type: 'ADD_MESSAGE',
-            role: MessageRole.System,
-            content: sessionStartContext,
-            options: { visibility: MessageVisibility.LLMOnly },
-          });
-          logInfo('[Agent] Injected SessionStart hook context', {
-            sessionId,
-            length: sessionStartContext.length,
-          });
+          addHookContext(HookEventName.SessionStart, sessionStartContext);
         }
-      }
-
-      if (hookContext) {
-        batchActions.push({
-          type: 'ADD_MESSAGE',
-          role: MessageRole.System,
-          content: hookContext,
-          options: { visibility: MessageVisibility.LLMOnly },
-        });
-        logInfo('[Agent] Injected UserPromptSubmit hook context', {
-          sessionId,
-          length: hookContext.length,
-        });
-      }
-
-      let submittedMessagesPersistence = Promise.resolve();
-      // Resume runs apply non-user actions but do not append a user message.
-      if (skipUserMessageInsertion) {
-        if (batchActions.length > 0) {
-          this.params.updateAction(batchActions);
+        if (hookContext) {
+          addHookContext(HookEventName.UserPromptSubmit, hookContext);
         }
-      } else {
-        if (contextMessageId) {
-          batchActions.push({
-            type: 'ADD_CONTEXT_MESSAGE',
-            id: contextMessageId,
-            content: contextMessageContent,
-          });
-        }
-
-        batchActions.push({
-          type: 'ADD_USER_MESSAGE',
-          content: userMessageContent,
-          id: userMessageId,
-          role: (role as MessageRole) ?? MessageRole.User,
-          ...(sender ? { sender } : {}),
-          ...(author ? { author } : {}),
-          ...(visibility && {
-            visibility: visibility as MessageVisibility,
-          }),
-        });
-
-        this.params.updateAction(batchActions);
-        if (
-          pendingCanonicalArtifactLayoutNotice &&
-          missionFileServiceForNotice
-        ) {
-          try {
-            await missionFileServiceForNotice.markCanonicalArtifactLayoutNoticeShown();
-          } catch (error) {
-            logWarn(
-              '[Agent] Failed to mark canonical artifact layout notice shown',
-              {
-                cause: error,
-              }
-            );
-          }
-        }
-
-        const userMessageToEmit = {
-          id: userMessageId,
-          role: (role as MessageRole) ?? MessageRole.User,
-          content: userMessageContent,
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
-          interactionMode: sessionService.getInteractionMode(),
-          ...(userMessageSource ? { userMessageSource } : {}),
-          ...(sender ? { sender } : {}),
-          ...(author ? { author } : {}),
-          ...(visibility && {
-            visibility: visibility as MessageVisibility,
-          }),
-        };
-
-        const parentId = sessionService.getParentMessageId() ?? undefined;
-        const contextMessageToPersist: FactoryDroidMessage | null =
-          contextMessageId
-            ? {
-                id: contextMessageId,
-                role: MessageRole.User,
-                content: contextMessageContent,
-                visibility: MessageVisibility.LLMOnly,
-                createdAt: Date.now(),
-                updatedAt: Date.now(),
-              }
-            : null;
-
-        const persistContextMessage = contextMessageToPersist
-          ? sessionService.appendMessage(contextMessageToPersist, {
-              compactionSummaryId: this.lastSummaryRef?.id,
-            })
-          : Promise.resolve();
-
-        submittedMessagesPersistence = persistContextMessage
-          .then(() => {
-            if (preparedTurnDynamicDiscoveryReminder) {
-              acknowledgeDynamicDiscoveryReminder(
-                sessionId,
-                preparedTurnDynamicDiscoveryReminder
-              );
-            }
-          })
-          .then(() =>
-            sessionService.appendMessage(userMessageToEmit, {
-              compactionSummaryId: this.lastSummaryRef?.id,
-              requestId,
-              isUserSubmission: userMessageRun?.userMessageSource !== undefined,
-            })
-          )
-          .then(() => {
-            if (
-              shouldGenerateAutomaticTitleForSubmittedMessage({
-                hasPriorVisibleUserMessage,
-                role,
-                visibility,
-              }) &&
-              !sessionService.isSessionTitleManuallySet(sessionId)
-            ) {
-              void sessionService
-                .generateSessionTitle(message)
-                .then((title) => {
-                  if (title) {
-                    agentEventBus.emit(AgentEvent.SessionTitleUpdated, {
-                      sessionId,
-                      title,
-                      updateType: SessionTitleUpdateType.FirstUserMessage,
-                    });
-                  }
-
-                  if (sessionService.isCurrentSessionBtwFork) {
-                    return null;
-                  }
-
-                  return generateAndUpdateSessionTitle({
-                    sessionId,
-                    stage: SessionTitleAutoStage.FirstMessage,
-                    firstUserText: message,
-                  });
-                })
-                .then((title) => {
-                  if (title) {
-                    agentEventBus.emit(AgentEvent.SessionTitleUpdated, {
-                      sessionId,
-                      title,
-                      updateType: SessionTitleUpdateType.LlmGenerated,
-                    });
-                  }
-                })
-                .catch((error) => {
-                  logException(
-                    error,
-                    '[Agent] Failed to generate first-message session title'
-                  );
-                });
-            }
-          })
-          .catch((error) => {
-            logException(error, '[Agent] Failed to persist submitted messages');
-          })
-          .finally(() => {
-            const payload = {
-              message: { ...userMessageToEmit, parentId },
-              sessionId,
-              requestId,
-            };
-            agentEventBus.emit(AgentEvent.UserMessage, payload);
-          });
       }
 
       // Keep fetching billing for every model, including BYOK, without
       // delaying first inference. Only eligible 402 recovery, mission turns
       // (which reuse the limits their access gate fetched), and sessions
       // waiting to return to Standard wait for the network.
+      // Started before the submitted messages are saved so the two overlap.
       const droidCoreOverageSnapshotPromise: Promise<DroidCoreOverageSnapshot> =
         withTurnInitializationStep({
           sessionId,
@@ -4740,6 +6133,375 @@ export class AgentLoop {
           );
           return UNKNOWN_DROID_CORE_OVERAGE_SNAPSHOT;
         });
+
+      // A prompt the transcript holds is answered on the history holding it:
+      // nothing is inserted or saved for it.
+      if (!isPromptTurn) {
+        // The prompt's reminder from an earlier attempt still owes this turn
+        // the progress update.
+        const promptIndex = retainedHistoryForReminders.findIndex(
+          (row) => row.id === messageId
+        );
+        ledgerRemindedThisTurn =
+          promptIndex >= 0 &&
+          retainedHistoryForReminders
+            .slice(promptIndex + 1, promptIndex + 2)
+            .some(isLedgerMessageReminder);
+      }
+      if (isPromptTurn) {
+        // A side chat's instruction goes ahead of its question: read last, the
+        // model answers the instruction ("Ready for your side question.")
+        // instead of the question. The request-time call then finds it in
+        // view and only renews it once a compaction has summarized it away.
+        await persistBtwForkReminder();
+
+        const contextRow = contextMessageId
+          ? buildLlmOnlyContextRow(contextMessageId, contextMessageContent)
+          : undefined;
+        if (contextRow) {
+          fileTracker.recordContextRow(contextRow.message.id);
+          batchActions.push(contextRow.action);
+          systemInfoRefreshOwed = true;
+        }
+
+        if (openFileReminder) {
+          batchActions.push(openFileReminder.action);
+        }
+
+        batchActions.push({
+          type: 'ADD_USER_MESSAGE',
+          content: userMessageContent,
+          id: userMessageId,
+          role: (role as MessageRole) ?? MessageRole.User,
+          ...(sender ? { sender } : {}),
+          ...(author ? { author } : {}),
+          ...(mentions ? { mentions } : {}),
+          ...(docCommentThread ? { docCommentThread } : {}),
+          ...(literalText ? { literalText } : {}),
+          ...(replyTo ? { replyTo } : {}),
+          ...(userMessageSource ? { userMessageSource } : {}),
+          ...(visibility && {
+            visibility: visibility as MessageVisibility,
+          }),
+        });
+
+        const userMessageToEmit = {
+          id: userMessageId,
+          role: (role as MessageRole) ?? MessageRole.User,
+          content: userMessageContent,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          interactionMode: sessionService.getInteractionMode(),
+          ...(userMessageSource ? { userMessageSource } : {}),
+          ...(sender ? { sender } : {}),
+          ...(author ? { author } : {}),
+          ...(mentions ? { mentions } : {}),
+          ...(docCommentThread ? { docCommentThread } : {}),
+          ...(literalText ? { literalText } : {}),
+          ...(replyTo ? { replyTo } : {}),
+          ...(visibility && {
+            visibility: visibility as MessageVisibility,
+          }),
+        };
+
+        const parentId = sessionService.getParentMessageId() ?? undefined;
+
+        // The try holds every append of the submission, in view order, so a
+        // failure it records is always a save failure, never a later step's,
+        // and the actions kept are exactly the rows the transcript holds.
+        const rowsAheadOfPrompt = [
+          ...hookContextRows,
+          ...(contextRow ? [contextRow] : []),
+          ...(openFileReminder ? [openFileReminder] : []),
+        ];
+        const keptActions: StateAction[] = [];
+        let persistenceFailure: { error: unknown } | undefined;
+        const leftBoundSession = (): boolean =>
+          boundSessionId !== undefined &&
+          sessionService.getCurrentSessionId() !== boundSessionId;
+        // A prompt bound to a session is written only while that session is
+        // current, checked as each write starts: a load that replaced it
+        // while the turn was prepared leaves the prompt unsaved, a refusal a
+        // resend may get past, so nothing is recorded under its id.
+        const appendSubmitted: typeof sessionService.appendMessage = (
+          row,
+          meta
+        ) => {
+          if (leftBoundSession()) {
+            throw new MetaError(
+              'The session this prompt belongs to is no longer current'
+            );
+          }
+          return sessionService.appendMessage(row, meta);
+        };
+        // The rows ahead of the prompt saved in order, so the hook rows past
+        // the kept ones are the unsaved ones. UserPromptSubmit output comes
+        // with the prompt again; SessionStart context has no other source,
+        // and goes back to the session it was consumed from.
+        const restoreUnsavedSessionStartContext = (): void => {
+          const unsavedSessionStart = hookContextRows
+            .slice(keptActions.length)
+            .find((row) => row.event === HookEventName.SessionStart);
+          if (unsavedSessionStart) {
+            sessionService.restorePendingSessionStartContext(
+              sessionStartContextOwner,
+              unsavedSessionStart.text
+            );
+          }
+        };
+        const unsavedSubmission = (
+          refusal: unknown
+        ): SubmittedMessageNotSavedError =>
+          new SubmittedMessageNotSavedError(
+            getI18n().t('errors:agent.submittedMessageNotSaved'),
+            {
+              // A disk already refused is why the save failed, so the turn
+              // ends as a full disk ends it.
+              refusal: diskRefusal ?? refusal,
+              messageId: userMessageId,
+              requestId,
+            }
+          );
+        try {
+          for (const { message: row, action } of rowsAheadOfPrompt) {
+            await appendSubmitted(row, {
+              compactionSummaryId: this.lastSummaryRef?.id,
+            });
+            keptActions.push(action);
+          }
+          await appendSubmitted(userMessageToEmit, {
+            compactionSummaryId: this.lastSummaryRef?.id,
+            requestId,
+            isUserSubmission: userMessageRun?.userMessageSource !== undefined,
+          });
+        } catch (error) {
+          persistenceFailure = { error };
+        }
+        // Each write above yields, and a load can make another session
+        // current before one returns. The rows the transcript took stay in
+        // the session the prompt is bound to. The one current now ran no
+        // part of this turn: its history and its listeners take nothing of
+        // the submission, it is shown no notice, and none of its state is
+        // settled or restored on the turn's behalf.
+        if (leftBoundSession()) {
+          // What this turn still holds was owed to the session it left.
+          systemInfoRefreshOwed = false;
+          if (!persistenceFailure) {
+            // The prompt is saved and nothing is sent, as when a Stop lands
+            // before the first request.
+            wasCancelled = true;
+            this.turnExit.ending = AgentTurnEnding.Cancelled;
+            return true;
+          }
+          submittedMessageNotSaved = true;
+          restoreUnsavedSessionStartContext();
+          // The host still releases what it holds under the prompt's id.
+          const unsaved = unsavedSubmission(persistenceFailure.error);
+          this.params.onSubmittedMessageRefused?.(unsaved);
+          throw unsaved;
+        }
+        // The prompt's reminders are saved directly after it, so no notice
+        // written while the turn starts lands between them. They are the
+        // CLI's rows, not the submission: a failure leaves the message saved.
+        const messageReminders = persistenceFailure
+          ? []
+          : getMessageReminders(
+              sessionService.getCurrentSessionTags(),
+              userMessageToEmit,
+              { workstreamTasks: () => sessionService.getWorkstreamTasks() }
+            );
+        for (const reminder of messageReminders) {
+          // A session switched in during an append keeps its own transcript.
+          if (sessionService.getCurrentSessionId() !== sessionId) break;
+
+          const reminderRow = buildLlmOnlyReminder(reminder.text, {
+            harnessReminder: reminder.harnessReminder,
+          });
+          try {
+            await sessionService.appendMessage(reminderRow.message, {
+              compactionSummaryId: this.lastSummaryRef?.id,
+            });
+          } catch (error) {
+            logException(error, '[Agent] Failed to persist a message reminder');
+            break;
+          }
+
+          batchActions.push(reminderRow.action);
+          if (reminder.harnessReminder === HarnessReminder.LedgerProgress) {
+            ledgerRemindedThisTurn = true;
+          }
+        }
+        // The open-file reminder is the one row saved after the context
+        // message, so its own failure leaves the context message saved.
+        const contextMessageSaved =
+          keptActions.length >=
+          rowsAheadOfPrompt.length - (openFileReminder ? 1 : 0);
+
+        let skippedFolders: readonly string[] = [];
+        if (contextMessageSaved) {
+          // A refresh that could not be collected is in no row.
+          systemInfoRefreshOwed =
+            needsSystemInfoRefresh && !systemInfoRefreshCollected;
+          if (preparedTurnDynamicDiscoveryReminder) {
+            skippedFolders = acknowledgeDynamicDiscoveryReminder(
+              preparedTurnDynamicDiscoveryReminder
+            );
+          }
+          if (
+            pendingCanonicalArtifactLayoutNotice &&
+            missionFileServiceForContext
+          ) {
+            try {
+              await missionFileServiceForContext.markCanonicalArtifactLayoutNoticeShown();
+            } catch (error) {
+              logWarn(
+                '[Agent] Failed to mark canonical artifact layout notice shown',
+                { cause: error }
+              );
+            }
+          }
+          if (
+            pendingReviewedHandoffCount !== undefined &&
+            missionFileServiceForContext
+          ) {
+            try {
+              await markWorkerHandoffsReviewed(
+                missionFileServiceForContext,
+                pendingReviewedHandoffCount
+              );
+            } catch (error) {
+              logWarn('[Agent] Failed to mark worker handoffs reviewed', {
+                cause: error,
+              });
+            }
+          }
+        }
+
+        // A message the transcript cannot replay is never answered. Before
+        // the save is confirmed only the size admission check may classify
+        // it, and that pick does not outlive a failed save.
+        if (persistenceFailure) {
+          submittedMessageNotSaved = true;
+          // What this submission consumed on the session's behalf outlives
+          // the refused message: the hook context and context rows the
+          // transcript holds join history under the prompt's owned ids, so a
+          // retry finds them, and an unsaved SessionStart row is collected
+          // again next turn (the turn's end sees to an unsaved context
+          // message). As for an oversized message, a pick the size admission
+          // classified on this message is not kept. Each step runs on its
+          // own, and none may replace the save failure the turn reports.
+          const restoreSteps = [
+            () => {
+              if (keptActions.length > 0) this.params.updateAction(keptActions);
+            },
+            restoreUnsavedSessionStartContext,
+            () => {
+              if (routerPickBeforeAdmission === undefined) {
+                sessionService.clearEffectiveFactoryRouterModel();
+              }
+            },
+          ];
+          for (const restore of restoreSteps) {
+            try {
+              restore();
+            } catch (error) {
+              logException(
+                error,
+                '[Agent] Failed to restore session state after an unsaved message'
+              );
+            }
+          }
+          const unsaved = unsavedSubmission(persistenceFailure.error);
+          this.refuseSubmittedMessage(unsaved);
+          throw unsaved;
+        }
+
+        // The live history and listeners take the submitted messages only
+        // once the transcript holds them, so a later request cannot send a
+        // message the transcript refused; the session context kept above is
+        // all a failed append leaves behind.
+        this.params.updateAction(batchActions);
+        agentEventBus.emit(AgentEvent.UserMessage, {
+          message: { ...userMessageToEmit, parentId },
+          sessionId,
+          requestId,
+        });
+        this.noticeSkippedFolders(skippedFolders);
+      }
+
+      if (userMessageRun?.coalesced && userMessageRun.messageId !== undefined) {
+        this.params.onCoalescedUserMessagePersisted?.(userMessageRun.messageId);
+      }
+
+      // The turn's disk refusal, read above, is raised after the message is
+      // handed to the transcript, so a refused turn keeps its input and
+      // settles the request that sent it like any taken message; and before
+      // any model request or tool, so a full disk refuses only the work,
+      // through the catch below like any other turn failure.
+      if (diskRefusal) throw diskRefusal;
+
+      // Titling writes the session's settings and calls a model, so only an
+      // admitted turn names its session. A session no title step has named yet
+      // is still owed its first title, even when an earlier prompt was stored
+      // and refused before it was admitted. Titling is best effort: a failure
+      // here never fails the turn.
+      if (isPromptTurn) {
+        void (async () => {
+          if (
+            !shouldGenerateAutomaticTitleForSubmittedMessage({
+              hasPriorVisibleUserMessage:
+                hasPriorVisibleUserMessage &&
+                !(
+                  sessionService.getSessionTitleAutoStage(sessionId) === null &&
+                  isSessionPlaceholderTitle(
+                    sessionService.getSessionTitle(sessionId) ?? ''
+                  )
+                ),
+              role,
+              visibility,
+              literalText,
+            }) ||
+            sessionService.isSessionTitleManuallySet(sessionId)
+          ) {
+            return;
+          }
+          const titleFormatter = getPullRequestReviewTitleFormatter(
+            sessionService.getCurrentSessionTags()
+          );
+          const formatTitle = titleFormatter?.format;
+          const title = await sessionService.generateSessionTitle(message, {
+            formatTitle,
+          });
+          if (title) {
+            agentEventBus.emit(AgentEvent.SessionTitleUpdated, {
+              sessionId,
+              title,
+              updateType: SessionTitleUpdateType.FirstUserMessage,
+            });
+          }
+          if (sessionService.isCurrentSessionBtwFork) return;
+          const llmTitle = await generateAndUpdateSessionTitle({
+            sessionId,
+            stage: SessionTitleAutoStage.FirstMessage,
+            firstUserText: message,
+            formatTitle,
+            titlePrefix: titleFormatter?.prefix,
+          });
+          if (llmTitle) {
+            agentEventBus.emit(AgentEvent.SessionTitleUpdated, {
+              sessionId,
+              title: llmTitle,
+              updateType: SessionTitleUpdateType.LlmGenerated,
+            });
+          }
+        })().catch((error: unknown) => {
+          logException(
+            error,
+            '[Agent] Failed to generate first-message session title'
+          );
+        });
+      }
+
       const needsStandardRestoreCheck =
         mode.kind !== 'resume' &&
         (await hasPendingStandardRestore({ sessionId, sessionService }));
@@ -4763,16 +6525,16 @@ export class AgentLoop {
       });
 
       let pendingToolExecutionModeReminder: string | undefined;
-      // A mission orchestrator hears which agents a person renamed since its
-      // last turn. Read while the turn starts; persisted before its first
-      // request.
-      let pendingAgentRenameReminder =
-        mode.kind === 'resume'
-          ? undefined
-          : readMissionAgentRenameReminder(
-              sessionId,
-              sessionService.getCurrentSessionTags()
-            );
+      // A mission orchestrator hears which agents a person renamed. Listing
+      // them is slower than the rest of the turn's start, so no request
+      // waits for it: each request boundary tells what was found by then,
+      // this turn or a later one.
+      if (mode.kind !== 'resume') {
+        startMissionAgentRenameCheck(
+          sessionId,
+          sessionService.getCurrentSessionTags()
+        );
+      }
       // Mission limits are already available, so derive their snapshot
       // before priming without another network wait. Other turns do not
       // wait for billing here; later tool rounds can use the settled result.
@@ -4823,9 +6585,11 @@ export class AgentLoop {
         ) {
           await this.stopScriptRunsForDirectTools(sessionId);
         }
-        // Compare against the mode the session last ran with, not a live read
-        // taken before the refresh: a Script worker failure flips the live
-        // read asynchronously, so the notice would depend on when it landed.
+        // Compare against the mode the session last ran with, not the
+        // effective mode read before the refresh. The effective mode also
+        // changes when the service adopts a worker start record, at loop or
+        // request entry; that change is not a mode transition and gets no
+        // notice.
         if (
           toolExecutionModeTransition &&
           toolExecutionModeTransition.previous !== effectiveToolExecutionMode &&
@@ -4849,10 +6613,28 @@ export class AgentLoop {
         missionV2LedgerOn: isMissionV2LedgerOn(
           getMissionV2SessionTagMetadata(sessionService.getCurrentSessionTags())
         ),
+        // These follow live flags, which the refresh started with the turn
+        // can change mid-turn; they select the orchestrator's task and doc
+        // guidance.
+        workstreamTasks: sessionService.getWorkstreamTasks(),
+        docCollab: isWorkstreamDocCollabM2Enabled(),
+        // The orchestrator's first turn may create the local folder, which
+        // drops the brief's machine list.
+        missionV2OneMachine: getSpaceSyncService().isOneMachineOrchestrator(
+          sessionId,
+          sessionService.getCurrentSessionTags()
+        ),
         migrationActivatedAt: getActiveMigrationRecord(sessionId)?.activatedAt,
-        // A Script worker failure flips this mid-turn, and the tool surface
-        // follows it per request.
+        // Adopting a failed Script worker start at a request changes this
+        // mid-turn, and the tool surface follows it per request.
         toolExecutionMode: getEffectiveToolExecutionMode(),
+        // Preview, not resolve: reading inputs must not freeze the session
+        // style; the rebuild's createSystemMessage does that.
+        outputStylePrompt: previewSessionOutputStylePrompt(),
+        // A new compaction summary captures the Machines section again.
+        missionMachinesBaselineSummaryId:
+          sessionService.peekMissionMachinesPromptBaseline()
+            ?.compactionSummaryId,
       });
       type SystemPromptInputs = ReturnType<typeof readSystemPromptInputs>;
       let systemPromptInputs = readSystemPromptInputs();
@@ -4867,16 +6649,22 @@ export class AgentLoop {
         step: AgentInitializationStep.SystemPrompt,
         run: () => this.llmCore.createSystemMessage(sessionId),
       });
+      // Whose pinned prefix `systemMessage` carries: a model id, null for
+      // none, or undefined when built for whatever the session model was.
+      let systemMessagePinModelId: string | null | undefined;
       const rebuildSystemMessage = async (
         inputs = readSystemPromptInputs()
       ): Promise<void> => {
         systemPromptInputs = inputs;
         systemMessage = await this.llmCore.createSystemMessage(sessionId);
+        systemMessagePinModelId = undefined;
       };
 
       const summarizeCore = createSummarizer();
       const summarize: SummarizeFn = async (args) => {
         let compactionModelIsCustom = !!modelConfig.isCustom;
+        let compactionModelId: string | undefined;
+        let refusedModelId: string | undefined;
         this.setState((prev) => ({
           ...prev,
           status: {
@@ -4888,14 +6676,23 @@ export class AgentLoop {
           return await summarizeCore({
             ...args,
             onModelRequest: (modelId) => {
+              compactionModelId = modelId;
               compactionModelIsCustom = !!findCustomModel(
                 modelId,
                 getSettingsService().getCustomModels()
               );
             },
+            onRefusalRethrown: (modelId) => {
+              refusedModelId = modelId;
+            },
           });
         } catch (error) {
-          failedCompaction = { error, isCustom: compactionModelIsCustom };
+          failedCompaction = {
+            error,
+            isCustom: compactionModelIsCustom,
+            modelId: compactionModelId,
+            refusedModelId,
+          };
           throw error;
         } finally {
           this.setState((prev) => ({
@@ -4909,7 +6706,10 @@ export class AgentLoop {
       };
 
       const runCompaction = async (
-        reason: 'context_limit' | 'threshold',
+        // The reasons this loop runs: its own retry after a length rejection,
+        // and the two a boundary triggers. A person's `/compress` runs the
+        // manual flow instead, so it is not representable here.
+        reason: CompressionTrigger | CompactionReason.ContextLimit,
         compactionParams: {
           conversationHistory: FactoryDroidMessage[];
           unfilteredMessages: FactoryDroidMessage[];
@@ -4917,6 +6717,7 @@ export class AgentLoop {
           allTools: Anthropic.Tool[];
           sessionId: string;
           contextLimitFallbackModelId?: string;
+          summarizePromptInput?: boolean;
         }
       ) => {
         getSessionController().setWorkingState(
@@ -4940,6 +6741,7 @@ export class AgentLoop {
           triggerReason: 'compaction',
         });
 
+        beginSessionCompression(compactionParams.sessionId);
         let compactionSystemInfo: SystemInfo | undefined;
         try {
           compactionSystemInfo = await getSystemInfo();
@@ -4951,8 +6753,12 @@ export class AgentLoop {
         }
         const controller = new AbortController();
         this.compactionAbortRef = controller;
+        if (this.turnStopRequested) controller.abort();
         let compactionSucceeded = false;
         try {
+          // A stop that landed during the system-info await ends compaction
+          // before its PreCompact hooks or summarizer run.
+          controller.signal.throwIfAborted();
           const summarizeForCompaction: SummarizeFn =
             compactionParams.contextLimitFallbackModelId
               ? (args) =>
@@ -4981,7 +6787,7 @@ export class AgentLoop {
             signal: controller.signal,
             compactThroughLatestSignedThinking:
               modelConfig.compactThroughLatestSignedThinking,
-            requireProgress: reason === 'context_limit',
+            summarizePromptInput: compactionParams.summarizePromptInput,
           });
 
           logInfo('[Compaction] Result', {
@@ -4989,8 +6795,36 @@ export class AgentLoop {
             tokens: result.newSummaryTokens ?? 0,
           });
 
+          const { newSummaryText, newSummaryAnchorIndex } = result;
+          const commitsSummary =
+            newSummaryText && typeof newSummaryAnchorIndex === 'number';
+          // The screen keeps the segment this compaction just summarized;
+          // only history through the *previous* LLM compaction's anchor is
+          // hidden, so the first compaction hides nothing. The transcript is
+          // the authority a resume reads, so the live path consults the same
+          // records (before this compaction is appended) instead of the
+          // in-memory refs, which a provider switch earlier in the turn
+          // overwrites with its serialization baseline.
+          const previousLlmCompaction = commitsSummary
+            ? await sessionService.loadLatestLlmCompactionSummary(
+                compactionParams.sessionId
+              )
+            : null;
+          const commitSummary = commitsSummary
+            ? await prepareCompactionSummary({
+                sessionService,
+                sessionId: compactionParams.sessionId,
+                workingTokenLimit: skillsWorkingTokenLimit,
+                history: this.params.getRawConversationHistory(),
+                previousSummary: this.lastSummaryRef,
+              })
+            : null;
+          // Last await before the commit: a stop that lands after the
+          // summarizer returns still wins, nothing has been persisted yet,
+          // and no await separates this check from the summary commit.
+          controller.signal.throwIfAborted();
+
           if (result.removedCount > 0) {
-            this.llmCore.resetPromptCacheSnapshot(compactionParams.sessionId);
             // The signal that escalated an Auto Model pick lives in the
             // history just summarized away. Drop the pick so the next prime
             // re-classifies the compacted transcript instead of leaving the
@@ -5010,49 +6844,45 @@ export class AgentLoop {
             this.releaseRefusalPin();
           }
 
-          this.params.addMessage(
-            MessageRole.System,
-            getI18n().t('common:compaction.notice'),
-            {
-              messageType: MessageType.Text,
-              visibility: MessageVisibility.UserOnly,
-            }
-          );
+          if (commitsSummary && commitSummary) {
+            const hiddenThroughMessageId = deriveUiRenderCutoffMessageId(
+              this.params.getRawConversationHistory(),
+              previousLlmCompaction?.anchorMessage?.id
+            );
 
-          if (
-            result.newSummaryText &&
-            typeof result.newSummaryAnchorIndex === 'number'
-          ) {
-            // The screen keeps the segment this compaction just summarized;
-            // only history through the *previous* LLM compaction's anchor is
-            // hidden, so the first compaction hides nothing. The transcript is
-            // the authority a resume reads, so the live path consults the same
-            // records (before this compaction is appended) instead of the
-            // in-memory refs, which a provider switch earlier in the turn
-            // overwrites with its serialization baseline.
-            const previousLlmCompaction =
-              await sessionService.loadLatestLlmCompactionSummary(
-                compactionParams.sessionId
-              );
-            const uiRenderCutoffMessageId =
-              deriveUiRenderCutoffMessageId(
-                this.params.getRawConversationHistory(),
-                { anchorMessageId: previousLlmCompaction?.anchorMessage?.id }
-              ) ?? null;
+            const newSummaryMeta = commitSummary({
+              summaryText: newSummaryText,
+              summaryTokens: result.newSummaryTokens ?? 0,
+              summaryKind: CompactionSummaryKind.LlmSummary,
+              anchorMessage: {
+                id: result.newSummaryAnchorId,
+                index: newSummaryAnchorIndex,
+              },
+              removedCount: result.removedCount,
+              systemInfo: compactionSystemInfo,
+              retainedLists: result.retainedLists,
+            });
+            restartSessionCompressAccrual(compactionParams.sessionId);
+            transcriptMayHoldLlmSummary = true;
+            this.setSummaryRefs({
+              sessionId: compactionParams.sessionId,
+              latest: newSummaryMeta,
+              latestLlm: newSummaryMeta,
+            });
+            const compactionSummaryId = newSummaryMeta.id;
 
-            const { id: compactionSummaryId, systemInfoText } =
-              sessionService.saveCompactionSummary({
-                summaryText: result.newSummaryText,
-                summaryTokens: result.newSummaryTokens ?? 0,
-                summaryKind: CompactionSummaryKind.LlmSummary,
-                anchorMessage: {
-                  id: result.newSummaryAnchorId,
-                  index: result.newSummaryAnchorIndex,
-                },
-                removedCount: result.removedCount,
-                systemInfo: compactionSystemInfo,
-                retainedLists: result.retainedLists,
-              });
+            // Persisted at the boundary, rather than at the summary anchor, so
+            // clients render where this compaction happened, live and on reload.
+            const notice = buildCompactionNotice(
+              compactionSummaryId,
+              result.summaryInputTokens
+            );
+            persistSystemHelper(
+              this.params.updateAction,
+              notice.text,
+              notice.visibility,
+              { messageId: notice.id }
+            );
 
             // The compaction is committed, so the subagents it summarized
             // away are now owed an announcement to the next request. An
@@ -5062,80 +6892,34 @@ export class AgentLoop {
               compactionSummaryId
             );
 
+            const sessionStartContext =
+              await sessionService.executeCompactionSessionStartHooks({
+                sessionId: compactionParams.sessionId,
+                signal: controller.signal,
+              });
+            if (sessionStartContext) {
+              await persistCompactionSessionStartContext(
+                this.params.updateAction,
+                sessionStartContext,
+                { compactionSummaryId, sessionId: compactionParams.sessionId }
+              );
+            }
+
             // Applied even when null: an anchor that no longer resolves in
             // the live history fails open, and a boundary from an earlier
             // compaction must not outlive it.
-            this.params.setUiRenderCutoff?.(uiRenderCutoffMessageId);
+            this.params.setUiRenderCutoff?.(hiddenThroughMessageId);
             logInfo('[Compaction] Applied UI render cutoff after compaction', {
-              cutoffMessageId: uiRenderCutoffMessageId ?? undefined,
+              cutoffMessageId: hiddenThroughMessageId ?? undefined,
               count: compactionParams.conversationHistory.length,
             });
 
             agentEventBus.emit(AgentEvent.SessionCompacted, {
               sessionId: compactionParams.sessionId,
-              visibleBoundaryMessageId: uiRenderCutoffMessageId,
+              hiddenThroughMessageId,
               summaryId: compactionSummaryId,
               removedCount: result.removedCount,
             });
-
-            const newSummaryMeta: LastSummaryMeta = {
-              id: compactionSummaryId,
-              text: result.newSummaryText,
-              anchorId: result.newSummaryAnchorId,
-              anchorIndex: result.newSummaryAnchorIndex,
-              tokens: result.newSummaryTokens ?? 0,
-              removedCount: result.removedCount,
-              systemInfo: compactionSystemInfo,
-              // The frozen bytes just persisted; without them the injected
-              // summary's env block is re-rendered live for the rest of the
-              // turn and can drift (date rollover, tag change) mid-turn.
-              systemInfoText,
-              summaryKind: CompactionSummaryKind.LlmSummary,
-              // Gates the env-block collapse in setSummaryRefs. Omitting it
-              // would not skip the collapse, only delay it a turn: the
-              // mid-turn retry would ship already-dropped blocks.
-              createdAt: new Date().toISOString(),
-              ...result.retainedLists,
-            };
-            this.setSummaryRefs(newSummaryMeta, newSummaryMeta);
-            DynamicContextDiscovery.getInstance().startPostCompactionDiscoveryEpoch(
-              compactionParams.sessionId,
-              compactionSummaryId
-            );
-            try {
-              const compactedSkills = await getAdvertisableSkills({
-                sessionId: compactionParams.sessionId,
-                compactionId: compactionSummaryId,
-              });
-              const compactedSkillsReminder = formatAvailableSkillsReminder(
-                compactedSkills,
-                {
-                  workingTokenLimit: skillsWorkingTokenLimit,
-                  priority: skillReminderPriority,
-                }
-              );
-              reattachSkillsReminderFreezeBySession.set(
-                compactionParams.sessionId,
-                {
-                  summaryId: compactionSummaryId,
-                  text: compactedSkillsReminder,
-                  announcedSkillNames: compactedSkillsReminder
-                    ? extractSkillReminderNames(compactedSkillsReminder)
-                    : null,
-                }
-              );
-            } catch (error) {
-              reattachSkillsReminderFreezeBySession.delete(
-                compactionParams.sessionId
-              );
-              logWarn(
-                '[Compaction] Failed to consolidate skills after compaction',
-                {
-                  error:
-                    error instanceof Error ? error.message : 'Unknown error',
-                }
-              );
-            }
           }
           // A text-only turn can finish immediately after compaction. Keep
           // its manual exit in the retained transcript for the following turn.
@@ -5156,7 +6940,12 @@ export class AgentLoop {
           });
           compactionSucceeded = true;
           return result;
-        } catch (error) {
+        } catch (failure) {
+          // A summarizer whose last attempt a stop aborted can still throw
+          // an ordinary error. A failure after the stop is the stop.
+          const error: unknown = controller.signal.aborted
+            ? controller.signal.reason
+            : failure;
           const compactionDurationMs = performance.now() - compactionStart;
           if (isAbortError(error)) {
             logInfo('[Compaction] End (agent aborted)', {
@@ -5167,6 +6956,14 @@ export class AgentLoop {
               succeeded: false,
               durationMs: compactionDurationMs,
               closedReason: 'user_interrupt',
+              // The failure the stop replaced, when the compaction did not
+              // end as an abort itself.
+              ...(isAbortError(failure)
+                ? {}
+                : {
+                    cause: failure,
+                    ...(extractEmptyResponseTelemetry(failure) ?? {}),
+                  }),
             });
           } else {
             logException(error, '[Compaction] End (agent error)', {
@@ -5179,10 +6976,15 @@ export class AgentLoop {
               ...(extractEmptyResponseTelemetry(error) ?? {}),
             });
           }
+          failedCompaction =
+            failedCompaction && failedCompaction.error === error
+              ? { ...failedCompaction, reason }
+              : { error, isCustom: !!modelConfig.isCustom, reason };
           throw error;
         } finally {
           this.compactionAbortRef = null;
           telemetryClient.clearCompactionReason();
+          endSessionCompression(compactionParams.sessionId);
 
           if (compactionSucceeded) {
             getSessionController().setWorkingState(
@@ -5253,8 +7055,13 @@ export class AgentLoop {
         );
       }
 
-      const drainAndInjectQueuedUserMessages = async (): Promise<boolean> => {
-        const drained = await this.params.drainAllQueuedUserMessages?.();
+      // Folds queued input into the turn: what the queue holds now, or input
+      // the caller already took from it.
+      const drainAndInjectQueuedUserMessages = async (
+        alreadyDrained?: readonly QueuedUserMessageRunParams[]
+      ): Promise<boolean> => {
+        const drained =
+          alreadyDrained ?? (await this.params.drainAllQueuedUserMessages?.());
         if (!drained?.length) {
           return false;
         }
@@ -5276,22 +7083,37 @@ export class AgentLoop {
           userMessageSource,
           compactionSummaryId: this.lastSummaryRef?.id,
           updateAction: this.params.updateAction,
+          getOpenFileReminder: (activeFile) =>
+            this.getOpenFileReminder(
+              activeFile,
+              this.params.getConversationHistory()
+            ),
           onCoalescedUserMessagePersisted:
             this.params.onCoalescedUserMessagePersisted,
-          admitUserMessage: async (queuedMessage, queuedRequestId) => {
-            if (
-              !(await this.refuseOversizedUserMessage(
-                queuedMessage,
-                queuedRequestId
-              ))
-            ) {
-              return true;
-            }
-            this.params.onQueuedUserMessageRejected?.(queuedMessage.id);
-            return false;
+          // Background completions and other loop-generated turns arrive
+          // through this queue too, but only a user request lifts the
+          // step-down and ends a run of repeated tool calls.
+          onUserRequestInjected: () => {
+            setReasoningEffortStepDown(undefined);
+            consecutiveIdenticalToolTurns = 0;
+            lastToolCallSignature = null;
+            lastToolResultSignature = null;
           },
+          onLedgerReminderPersisted: () => {
+            ledgerRemindedThisTurn = true;
+          },
+          admitUserMessage: async (queuedMessage, queuedRequestId) =>
+            !(await this.refuseOversizedUserMessage(
+              queuedMessage,
+              queuedRequestId,
+              { mayRoute: true }
+            )),
+          onMessageNotSaved: (unsaved) => this.refuseSubmittedMessage(unsaved),
+          isTurnStopped: () => this.turnStopRequested,
         });
         userMessageSource = injection.userMessageSource;
+        // Tool calls dispatched from here on may act on what they asked.
+        addTurnContributors(injection.authors);
         return injection.injected;
       };
       injectQueuedUserMessagesAtTurnEnd = drainAndInjectQueuedUserMessages;
@@ -5300,7 +7122,11 @@ export class AgentLoop {
       // Model router candidate, which is already promoted.
       const promoteAutoModelFallback = (error: unknown): boolean => {
         // Stop Auto on a managed gate rejection; custom endpoints may rotate.
-        if (!modelConfig.isCustom && isProxyGateForbiddenError(error)) {
+        if (
+          !modelConfig.isCustom &&
+          (isProxyGateForbiddenError(error) ||
+            getReasoningEffortPolicyRejectionMessage(error) !== undefined)
+        ) {
           return false;
         }
         const reason = getAutoModelFallbackReason(error);
@@ -5312,7 +7138,7 @@ export class AgentLoop {
         refusalRetryModelOverride = null;
         refusalRetryFromModel = null;
         refusalRetryCreditToken = undefined;
-        this.params.discardInFlightAssistantMessage?.();
+        this.retractInFlightAssistantMessage();
         Metrics.addToCounter(Metric.ROUTING_FALLBACK_COUNT, 1, {
           source: loggableModelRef(promoted.previousModelId),
           modelId: loggableModelRef(promoted.modelId),
@@ -5327,9 +7153,6 @@ export class AgentLoop {
         return true;
       };
 
-      // Request-boundary reminders must follow the submitted context/user
-      // messages in the persisted transcript as well as in memory.
-      await submittedMessagesPersistence;
       if (!resumeFromPendingTools) {
         await drainAndInjectQueuedUserMessages();
       }
@@ -5340,9 +7163,19 @@ export class AgentLoop {
       // refusal into the refusal ladder, a context refusal into context-limit
       // recovery. The context case runs once until a send succeeds: recovery
       // re-persists reminders, so compaction always has a message to
-      // summarize and would never end the cycle itself.
-      const retryRefusal: { pending?: unknown; carried: boolean } = {
+      // summarize and would never end the cycle itself. A retry handed to
+      // the loop head to rebuild its request (`handedOff`) counts the same.
+      // `compactions` caps the cycle at two whatever path each refusal took,
+      // since a refusal-ladder resample in between sends from the loop head.
+      const retryRefusal: {
+        pending?: unknown;
+        carried: boolean;
+        handedOff: boolean;
+        compactions: number;
+      } = {
         carried: false,
+        handedOff: false,
+        compactions: 0,
       };
 
       // A nudge the loop could not append ends the turn: as the user's stop
@@ -5356,10 +7189,12 @@ export class AgentLoop {
         if (this.turnStopRequested) {
           wasCancelled = true;
           progressOutcome = AgentPhaseOutcome.Cancelled;
+          this.turnExit.ending = AgentTurnEnding.NudgeRefusedByStop;
           return;
         }
         pendingCatalogSettlements = catalogSettlements;
         progressOutcome = AgentPhaseOutcome.Success;
+        this.turnExit.ending = AgentTurnEnding.NudgeNotSaved;
       };
 
       // Agent loop
@@ -5370,6 +7205,16 @@ export class AgentLoop {
           // the pending tools, persist results, and continue the loop.
           if (resumeFromPendingTools) {
             resumeFromPendingTools = false;
+
+            // The stop settles these calls as cancelled, though its
+            // cancellation may still be running; running them now would ask
+            // again and record a second result.
+            if (this.turnStopRequested) {
+              wasCancelled = true;
+              progressOutcome = AgentPhaseOutcome.Cancelled;
+              this.turnExit.ending = AgentTurnEnding.Cancelled;
+              break;
+            }
 
             const {
               wasCancelled: toolExecCancelled,
@@ -5382,6 +7227,24 @@ export class AgentLoop {
               sessionId
             );
 
+            // Behind the results: a row between a call and its result would
+            // make a reload answer the call twice.
+            await this.settleMcpReadiness(mode.mcpStatusWarning, sessionId);
+
+            // Refreshed instructions go behind the resumed tool results,
+            // without inventing a prompt or replaying hooks, only once the
+            // transcript holds both; until then the refresh stays owed to the
+            // next turn. A row the transcript lacks would be answered here
+            // and missing from every later process's history.
+            if (systemInfoRefreshCollected && contextMessageId) {
+              const contextRowStored = await this.appendLlmOnlyContextMessage(
+                sessionId,
+                contextMessageId,
+                contextMessageContent
+              );
+              if (contextRowStored) systemInfoRefreshOwed = false;
+            }
+
             if (toolExecCancelled) {
               await this.finalizePluginSetupReminder(
                 pluginSetupReminder || pendingPluginSetupReminder,
@@ -5389,6 +7252,7 @@ export class AgentLoop {
               );
               pendingPluginSetupReminder = '';
               progressOutcome = AgentPhaseOutcome.Cancelled;
+              this.turnExit.ending = AgentTurnEnding.ToolCancelled;
               break;
             }
 
@@ -5402,6 +7266,7 @@ export class AgentLoop {
                 this._pendingSpecHandoff = specHandoffPayload;
               }
               progressOutcome = AgentPhaseOutcome.Success;
+              this.turnExit.ending = AgentTurnEnding.StopAfterTools;
               break;
             }
 
@@ -5439,6 +7304,9 @@ export class AgentLoop {
             continue;
           }
 
+          // Worker starts that failed since the last request take effect
+          // here, before anything in this request reads the effective mode.
+          sessionService.adoptReplWorkerFailures(sessionId);
           // Resolve every message, not once per turn: messages added mid-turn
           // can require a different model. The cached classification makes
           // this a cheap no-op unless a change is needed.
@@ -5456,7 +7324,9 @@ export class AgentLoop {
             await rebuildSystemMessage(nextSystemPromptInputs);
           }
 
-          const previousModelSetting = modelSetting;
+          const storedRows = this.params.getRawConversationHistory();
+          const previousModelSetting =
+            findRequestWriter(storedRows, this.lastSummaryRef) ?? modelSetting;
           isSpecMode = getSessionService().isSpecMode();
           // Re-resolve the full model context (not just the id): a mid-turn
           // model change (router re-prime, fallback promotion) must also
@@ -5474,6 +7344,13 @@ export class AgentLoop {
             provider = modelConfig.modelProvider;
           }
           telemetryClient.setModelId(modelSetting);
+          if (
+            reasoningEffortStepDown &&
+            (reasoningEffortStepDown.modelId !== modelSetting ||
+              reasoningEffortStepDown.selectedEffort !== reasoningEffort)
+          ) {
+            setReasoningEffortStepDown(undefined);
+          }
 
           if (
             previousModelSetting &&
@@ -5483,27 +7360,36 @@ export class AgentLoop {
             const previousProvider =
               getTuiModelConfig(previousModelSetting).modelProvider;
             const newProvider = getTuiModelConfig(modelSetting).modelProvider;
+            // Like a manual switch, the wire format decides, not the lock
+            // provider: two Droid Core models can speak different wire
+            // formats, and Droid Core to a custom chat-completions model keeps
+            // the history as-is, with the lock following it the same way.
+            const changesWireFormat = predictModelSwitchEffects(
+              previousModelSetting,
+              modelSetting
+            ).requiresCompaction;
 
-            if (previousProvider !== newProvider) {
-              logInfo(
-                '[Agent] Provider changed during agent loop, serializing conversation',
-                {
-                  previousModelId: previousModelSetting,
-                  modelId: modelSetting,
-                  fromApiProvider: previousProvider,
-                  toApiProvider: newProvider,
-                }
-              );
+            if (changesWireFormat || previousProvider !== newProvider) {
+              logInfo('[Agent] Provider changed during agent loop', {
+                reason: changesWireFormat ? 'serialize' : 'keep-history',
+                previousModelId: loggableModelRef(previousModelSetting),
+                modelId: modelSetting,
+                fromApiProvider: previousProvider,
+                toApiProvider: newProvider,
+              });
 
               const currentHistory = this.params.getConversationHistory();
               const { serializablePrefix } =
                 splitProviderSwitchHistoryForActiveTurn(currentHistory);
+              const toolExecutionMode = getEffectiveToolExecutionMode();
 
               if (
+                changesWireFormat &&
                 serializablePrefix.length > 0 &&
                 !isAnchoredAtLastMessage(
                   this.lastSummaryRef,
-                  serializablePrefix
+                  serializablePrefix,
+                  toolExecutionMode
                 )
               ) {
                 const newSummary = await serializeAndPersistForProviderSwitch(
@@ -5513,7 +7399,7 @@ export class AgentLoop {
                     messages: serializablePrefix,
                     unfilteredMessages: this.params.getRawConversationHistory(),
                     destinationModelId: modelSetting,
-                    toolExecutionMode: getEffectiveToolExecutionMode(),
+                    toolExecutionMode,
                   }
                 );
 
@@ -5521,7 +7407,11 @@ export class AgentLoop {
                   // Treat provider-switch serialization as a valid baseline
                   // for subsequent compaction so it won't select a suffix
                   // that straddles the provider-switch boundary.
-                  this.setSummaryRefs(newSummary, newSummary);
+                  this.setSummaryRefs({
+                    sessionId,
+                    latest: newSummary,
+                    latestLlm: newSummary,
+                  });
                   logInfo(
                     '[Agent] Serialized conversation for provider switch',
                     {
@@ -5532,38 +7422,104 @@ export class AgentLoop {
                 }
               }
 
-              sessionService.updateLockedModelProvider(newProvider);
+              if (changesWireFormat) {
+                sessionService.updateLockedModelProvider(newProvider);
+              } else {
+                sessionService.syncLockedModelProvider({
+                  fromModelId: previousModelSetting,
+                  toModelId: modelSetting,
+                  historySerialized: false,
+                });
+              }
             }
           }
 
+          // Decided once per request for the request's own model: its system
+          // message, tools and kept reminders all follow it, so a mid-turn
+          // model change (refusal retry, fallback) never pairs main's pinned
+          // prefix with a rebuilt half.
+          const requestPinModelId =
+            isSideChatSession() &&
+            !finalStructuredOutputObligation &&
+            sessionService.getRequestPrefixPin(
+              modelSetting,
+              getEffectiveToolExecutionMode()
+            ) !== undefined
+              ? modelSetting
+              : null;
+          // The turn's catalog is built at turn start, before a model switch,
+          // a routed pick or a Script worker failure can change the mode this
+          // request runs in. A build or an append that fails leaves the turn
+          // as it was, so the next request tries again. A request replaying
+          // a pinned prefix appends nothing, as at turn start: an
+          // announcement would describe tools its pinned tool list does not
+          // send.
+          if (
+            requestPinModelId === null &&
+            turnCatalog !== null &&
+            turnCatalog.toolExecutionMode !== getEffectiveToolExecutionMode()
+          ) {
+            const prepared = await this.prepareCatalogForRequestMode(
+              sessionId,
+              catalogTurnId
+            );
+            if (prepared !== null) {
+              turnCatalog = prepared;
+              offeredToolNames = prepared.offeredToolNames;
+            }
+          }
           await this.persistDeferredScriptToolReminder(sessionId);
           await sessionService.reconcileMissionCloudSync();
           await this.persistSharedFolderNotice(sessionId);
+          getMissionMachineRemovalEnforcer().scheduleReconcileIfDue();
+          await this.persistMissionMachinesNotice(sessionId);
+          // At a compaction summary this request is the first to use, the
+          // notice step above captured the Machines section again; the
+          // request carries it in its system prompt.
+          const machinesSystemPromptInputs = readSystemPromptInputs();
+          if (
+            machinesSystemPromptInputs.missionMachinesBaselineSummaryId !==
+            systemPromptInputs.missionMachinesBaselineSummaryId
+          ) {
+            await rebuildSystemMessage(machinesSystemPromptInputs);
+          }
+          await this.persistWorkstreamTitleNotice(sessionId);
           // Read live mode at each request boundary, after any compaction.
           // Persist rather than re-attaching turn-start state into the request.
           await persistCurrentSpecModeReminder();
+          // Turns that insert no context row (a pending-tool resume, a replayed
+          // prompt) send the turn's skills announcement here, behind the rows
+          // the request ends with.
+          const owedSkillsAnnouncement = await planOwedSkillsAnnouncement(
+            this.params.getConversationHistory(),
+            requestPinModelId !== null
+          );
+          if (owedSkillsAnnouncement !== null) {
+            await persistLlmOnlyReminder(
+              this.params.updateAction,
+              owedSkillsAnnouncement,
+              { compactionSummaryId: this.lastSummaryRef?.id }
+            );
+          }
           if (pendingToolExecutionModeReminder) {
             const persisted = await persistLlmOnlyReminder(
               this.params.updateAction,
               pendingToolExecutionModeReminder,
+              // The user role: the instruction outlives the tool mode it
+              // names, and a Script worker failure can change the mode
+              // again without restating it.
               { compactionSummaryId: this.lastSummaryRef?.id }
             );
             if (persisted) pendingToolExecutionModeReminder = undefined;
           }
-          if (pendingAgentRenameReminder) {
-            const renameReminder = await pendingAgentRenameReminder;
-            pendingAgentRenameReminder = undefined;
-            if (
-              renameReminder &&
-              (await persistLlmOnlyReminder(
-                this.params.updateAction,
-                renameReminder.text,
-                { compactionSummaryId: this.lastSummaryRef?.id }
-              ))
-            ) {
-              renameReminder.commit();
-            }
-          }
+          await persistMissionAgentRenameReminder(sessionId, (text) =>
+            persistLlmOnlyReminder(this.params.updateAction, text, {
+              compactionSummaryId: this.lastSummaryRef?.id,
+              // Any request of the turn can carry it, so by then the loop
+              // may have another session's transcript.
+              sessionId,
+            })
+          );
           if (
             !refusalRetryModelOverride &&
             sessionService.getCurrentSessionId() === sessionId
@@ -5592,56 +7548,63 @@ export class AgentLoop {
               plan.record(this.params.getRawConversationHistory());
           }
           let rawHistory = this.params.getConversationHistory();
-          const savedDraftReminder = formatSoftwareFactorySavedDraftReminder(
+          const lowDiskReminder = await getDiskAdmission().getLowReminder(
+            rawHistory.slice(
+              resolveSummarySuffixStart(rawHistory, this.lastSummaryRef)
+            ),
+            () =>
+              canStartAgentsOnFreshComputer(
+                sessionService.getCurrentSessionTags(),
+                (toolName) => canModelCallTool(toolName, sessionId)
+              )
+          );
+          if (lowDiskReminder) {
+            const persisted = await persistLlmOnlyReminder(
+              this.params.updateAction,
+              lowDiskReminder.text,
+              {
+                compactionSummaryId: this.lastSummaryRef?.id,
+                messageId: lowDiskReminder.messageId,
+                sessionId,
+              }
+            );
+            if (persisted) rawHistory = this.params.getConversationHistory();
+          }
+          const timeLimitReminder = getTaskTimeLimitReminder(
             sessionService.getCurrentSessionTags(),
-            sessionId
+            Date.now(),
+            this.lastSummaryRef?.id,
+            { isFusionSidekick: () => isFusionHelperSession(sessionService) }
           );
           if (
-            savedDraftReminder &&
-            !historyContainsReminderAfterSummary(
-              rawHistory,
-              savedDraftReminder,
-              this.lastSummaryRef
-            )
+            timeLimitReminder &&
+            !sessionService.hasPersistedMessage(timeLimitReminder.messageId)
           ) {
             const persisted = await persistLlmOnlyReminder(
               this.params.updateAction,
-              savedDraftReminder,
-              { compactionSummaryId: this.lastSummaryRef?.id }
+              timeLimitReminder.text,
+              {
+                compactionSummaryId: this.lastSummaryRef?.id,
+                messageId: timeLimitReminder.messageId,
+              }
             );
             if (persisted) rawHistory = this.params.getConversationHistory();
           }
           if (await persistBtwForkReminder()) {
             rawHistory = this.params.getConversationHistory();
           }
-          const currentCreationInterview =
-            resolveSoftwareFactoryCreationInterviewScope(
-              sessionService.getCurrentSessionTags(),
-              sessionId
-            );
-          const creationInterviewReminder =
-            formatSoftwareFactoryCreationInterviewReminder(
-              sessionService.getCurrentSessionTags(),
-              sessionId
-            );
-          if (
-            creationInterviewReminder &&
-            currentCreationInterview &&
-            sessionService.hasPersistedMessage(
-              `sf-creation-intro-${currentCreationInterview.requestId}`
-            ) &&
-            !historyContainsReminderAfterSummary(
-              rawHistory,
-              creationInterviewReminder,
-              this.lastSummaryRef
-            )
-          ) {
-            const persisted = await persistLlmOnlyReminder(
-              this.params.updateAction,
-              creationInterviewReminder,
-              { compactionSummaryId: this.lastSummaryRef?.id }
-            );
-            if (persisted) rawHistory = this.params.getConversationHistory();
+          if (await persistWorkstreamTasksReminder()) {
+            rawHistory = this.params.getConversationHistory();
+          }
+
+          if (await persistWorkstreamDocsReminder()) {
+            rawHistory = this.params.getConversationHistory();
+          }
+          if (await renewLedgerReminderAfterCompaction()) {
+            rawHistory = this.params.getConversationHistory();
+          }
+          if (await persistSessionMembersNote()) {
+            rawHistory = this.params.getConversationHistory();
           }
           const mediaHistory = rawHistory.slice(
             resolveSummarySuffixStart(rawHistory, this.lastSummaryRef)
@@ -5658,65 +7621,134 @@ export class AgentLoop {
             const persisted = await persistLlmOnlyReminder(
               this.params.updateAction,
               mediaLimitReminder,
-              { compactionSummaryId: this.lastSummaryRef?.id }
+              {
+                compactionSummaryId: this.lastSummaryRef?.id,
+                harnessReminder: HarnessReminder.MediaLimit,
+              }
             );
             if (persisted) {
               rawHistory = this.params.getConversationHistory();
             }
           }
+          const quietTurnReminder = usesClaudeProgressUpdateCadence(
+            getActiveModelRegistryProvider(modelSetting, modelConfig),
+            provider
+          )
+            ? getQuietTurnReminder(
+                rawHistory.slice(
+                  resolveSummarySuffixStart(rawHistory, this.lastSummaryRef)
+                )
+              )
+            : null;
+          if (
+            quietTurnReminder &&
+            (await persistLlmOnlyReminder(
+              this.params.updateAction,
+              quietTurnReminder,
+              { compactionSummaryId: this.lastSummaryRef?.id }
+            ))
+          ) {
+            rawHistory = this.params.getConversationHistory();
+          }
           if (await this.persistCompactionRosterReminders(sessionId)) {
+            rawHistory = this.params.getConversationHistory();
+          }
+          if (await this.persistUpgradeNudge(sessionId)) {
             rawHistory = this.params.getConversationHistory();
           }
           // Compaction summarizes the transcript as it stood at turn start,
           // before any summary is attached. Snapshot now, transform only
           // if context-limit recovery needs it.
           const compactionHistory = [...rawHistory];
-          const historyWithSummary = assembleRequestHistory({
-            rawHistory,
-            lastSummary: this.lastSummaryRef,
-            reminders: [
+          const turnToolContext = getTurnToolContext();
+          if (turnToolContext) {
+            turnToolContext.requestPrefixPinModelId = requestPinModelId;
+          }
+          if (
+            isSideChatSession() &&
+            systemMessagePinModelId !== requestPinModelId
+          ) {
+            systemMessage = await this.llmCore.createSystemMessage(sessionId, {
+              prefixPinModelId: requestPinModelId,
+            });
+            systemMessagePinModelId = requestPinModelId;
+          }
+          // Main's re-attached reminders are synthesized per request, never
+          // persisted, so a side chat replays the ones captured with its pin.
+          const pinnedReattachedReminders =
+            requestPinModelId === null
+              ? undefined
+              : sessionService.getRequestPrefixPin(
+                  requestPinModelId,
+                  getEffectiveToolExecutionMode()
+                )?.reattachedReminders;
+          const deferredToolsReminder = turnCatalog?.reminder ?? '';
+          const skillsReminder = currentSkillsReminder;
+          const buildReattachedReminders = (): readonly string[] =>
+            pinnedReattachedReminders ?? [
               // Re-attach the stable-text reminders compaction can drop.
               // Live-state reminders (catalog deltas, MCP auth) are instead
               // re-announced append-only by turn start and the auth watcher.
-              // Worded for this request's mode, like the retained copies: a
-              // model switch or a Script worker failure can change the mode
-              // after the turn-start build.
-              rewriteReminderForToolExecutionMode(
-                currentDeferredToolsReminder,
-                getEffectiveToolExecutionMode()
-              ),
-              skillsReminderForReattach,
+              deferredToolsReminder,
+              skillsReminder,
               subagentsReminderForReattach,
-            ],
+            ];
+          const reattachedReminders = buildReattachedReminders();
+          const keepHistoryReminders =
+            requestPinModelId !== null &&
+            pinnedReattachedReminders === undefined;
+          const includeUserMessageIds = isMissionV2ToolMessagingOn(
+            getMissionV2SessionTagMetadata(
+              sessionService.getCurrentSessionTags()
+            )
+          );
+          const readChatThreadOf = async (
+            history: readonly FactoryDroidMessage[]
+          ) => {
+            if (!includeUserMessageIds) return undefined;
+            const threads = await getRequestChatThreads(sessionId, history);
+            return (id: string) => threads.threadOf(id);
+          };
+          const chatThreadOf = await readChatThreadOf(rawHistory);
+          const historyWithSummary = assembleRequestHistory({
+            rawHistory,
+            lastSummary: this.lastSummaryRef,
+            reminders: reattachedReminders,
+            keepHistoryReminders,
+            includeUserMessageIds,
+            chatThreadOf,
+            mentionsMembers,
           });
+          let mentionRoster = readAnnouncedMentionRoster(historyWithSummary);
           const currentModel = modelSetting;
-          let cachedHistory: FactoryDroidMessageWithCaching[] =
-            this.llmCore.prepareMessagesWithCaching(historyWithSummary, {
-              sessionId,
+          const cachingOptions = {
+            sessionId,
+            modelId: currentModel,
+            ...(usesOneHourConversationCache({
+              sessionTags: sessionService.getCurrentSessionTags(),
+              sessionOrigin: sessionService.getCurrentSessionOrigin(),
+              decompSessionType: sessionService.getDecompSessionType(),
               modelId: currentModel,
-            });
+            }) && { oneHourConversationCache: true }),
+          };
+          let cachedHistory: FactoryDroidMessageWithCaching[] =
+            this.llmCore.prepareMessagesWithCaching(
+              historyWithSummary,
+              cachingOptions
+            );
           const providerRouting = {
             apiProviderLock:
               sessionService.getCurrentSessionId() === sessionId
                 ? (sessionService.getLockedApiProvider() ?? undefined)
                 : undefined,
           };
-          // Request-only messages disappear on later sends. Keep them beyond
-          // every cache boundary and retain the same suffix on in-place retries.
-          const requestHistory = await maybeInjectUpgradeNudge(
-            structuredOutputMessages.length > 0
-              ? [...cachedHistory, ...structuredOutputMessages]
-              : cachedHistory
-          );
-          const requestOnlyMessages = requestHistory.slice(
-            cachedHistory.length
-          );
-          const requestOnlyMessageIds = new Set(
-            requestOnlyMessages.map((entry) => entry.id)
-          );
-          let signatureRecoveryRequestHistory:
-            | readonly FactoryDroidMessage[]
-            | undefined;
+          // Request-only messages are never stored. Keep them beyond every
+          // cache boundary and retain the same suffix on in-place retries.
+          const requestOnlyMessages = [...structuredOutputMessages];
+          const requestHistory =
+            requestOnlyMessages.length > 0
+              ? [...cachedHistory, ...requestOnlyMessages]
+              : cachedHistory;
 
           // Snapshot loop-mutable variables so the closure below is safe.
           const currentCreditToken = refusalRetryCreditToken;
@@ -5729,14 +7761,41 @@ export class AgentLoop {
           const currentRouterId = isRouterModel(activeModelForAttribution)
             ? activeModelForAttribution
             : undefined;
-          let currentReasoningEffort = reasoningEffort;
+          // sendMessage sends a changed effort as an in-band effort plan on a
+          // model with `supportsMidConversationEffortChanges`, and in the
+          // top-level effort field on any other model. On Opus 5.5, which
+          // lacks the flag, the request after a top-level change still reads
+          // the cached prefix.
+          const sentStepDownLevels = reasoningEffortStepDown?.levels ?? 0;
+          let currentReasoningEffort = lowerReasoningEffortForModel(
+            currentModel,
+            reasoningEffort,
+            sentStepDownLevels
+          );
+          // A provider's wire translation of this level (Off sent as Low) is
+          // not a level to request: the organization's rule could refuse the
+          // wire level and step it up. Sends and the reuse snapshot keep the
+          // requested level and let the provider translate it again.
+          const requestedReasoningEffort = currentReasoningEffort;
+          // A refusal retry asks its model for the level the refuser ran at;
+          // any other request asks for the slot's saved level.
+          const readPolicyStepDown = refusalRetryModelOverride
+            ? () =>
+                resolveReasoningEffortForTurn(
+                  currentModel,
+                  requestedReasoningEffort
+                )
+            : () => sessionService.getActiveResolvedReasoningEffort();
           const currentOutputFormat =
             finalStructuredOutputObligation?.outputFormat;
           // Same resolver and inputs the send below uses, so the snapshot's
           // tools (deferred catalog included) match the request byte-for-byte.
           const resolvedTools = await this.llmCore.getAllTools(
             sessionId,
-            currentOutputFormat
+            currentOutputFormat,
+            isSideChatSession()
+              ? { prefixPinModelId: requestPinModelId }
+              : undefined
           );
           // What this request shows the model: the reminder's names plus the
           // tools its array exposes. A tool that joined the registry between
@@ -5766,16 +7825,20 @@ export class AgentLoop {
           // fresh classifier transcript. Read-only: LocalSignals runs on its own
           // isolated one-shot client, so consuming this snapshot never mutates
           // the chat's history, tools, or prompt-cache monitor.
-          cancelPromptCachePromotion(sessionId);
-          let chatPrefixSnapshot: ChatPrefixSnapshot = {
+          // An in-place retry (signature or context-limit recovery) re-captures
+          // it, replacing the prefix the provider rejected.
+          releaseIdlePromptCachePrefix(sessionId);
+          let chatPrefixSnapshot: SideChatPrefixSnapshot = {
             sessionId,
             modelId: currentModel,
             isSpecMode: currentSpecMode,
-            reasoningEffort: currentReasoningEffort,
+            reasoningEffort: requestedReasoningEffort,
             sessionOrigin: sessionService.getCurrentSessionOrigin(),
             sessionTags: sessionService.getCurrentSessionTags(),
             decompSessionType: sessionService.getDecompSessionType(),
             systemMessage: currentSystemMessage,
+            hasOutputFormat: currentOutputFormat !== undefined,
+            toolExecutionMode: getEffectiveToolExecutionMode(),
             preparedHistory: cachedHistory,
             providerRouting,
             promptCacheSessionId:
@@ -5786,6 +7849,7 @@ export class AgentLoop {
             // injected reminders/summary in cachedHistory are excluded so the
             // reuse legend never offers a non-session id to cite.
             citableMessageIds: new Set(rawHistory.map((entry) => entry.id)),
+            reattachedReminders,
             capturedAt: Date.now(),
           };
           setChatPrefixSnapshot(chatPrefixSnapshot);
@@ -5793,7 +7857,6 @@ export class AgentLoop {
             chatPrefixSnapshot = {
               ...chatPrefixSnapshot,
               preparedHistory: cachedHistory,
-              reasoningEffort: currentReasoningEffort,
               providerRouting: apiProviderLock
                 ? { apiProviderLock }
                 : chatPrefixSnapshot.providerRouting,
@@ -5802,23 +7865,28 @@ export class AgentLoop {
           };
 
           // Helper to create a doSend with the shared params for this iteration,
-          // varying only the conversation history, S3 logging flag and which
-          // attempt of the iteration the call is.
+          // varying only the conversation history and which attempt of the
+          // iteration the call is.
+          let advertisedMcpTools: AdvertisedMcpTools = new Map();
           const makeDoSend = ({
             history,
-            allowContextLimitS3Logging,
             attempt = 1,
           }: {
             history: FactoryDroidMessageWithCaching[];
-            allowContextLimitS3Logging: boolean;
             attempt?: number;
           }) => {
-            if (attempt > 1) updateChatPrefixSnapshot();
+            if (attempt > 1) {
+              chatPrefixSnapshot = {
+                ...chatPrefixSnapshot,
+                capturedAt: Date.now(),
+              };
+              updateChatPrefixSnapshot();
+            }
             const sendHistory =
               requestOnlyMessages.length > 0
                 ? [...history, ...requestOnlyMessages]
                 : history;
-            return createDoSendFunction({
+            const send = createDoSendFunction({
               fallbackCreditToken: currentCreditToken,
               conversationHistory: sendHistory,
               systemMessage: currentSystemMessage,
@@ -5830,7 +7898,6 @@ export class AgentLoop {
               startAssistantMessage: this.params.startAssistantMessage,
               appendAssistantText: this.params.appendAssistantText,
               updateToolCallInput: this.params.updateToolCallInput,
-              updateThinkingBlock: this.params.updateThinkingBlock,
               appendThinkingDelta: this.params.appendThinkingDelta,
               markThinkingComplete: this.params.markThinkingComplete,
               markTextComplete: this.params.markTextComplete,
@@ -5840,15 +7907,12 @@ export class AgentLoop {
               addReasoningBlock: this.params.addReasoningBlock,
               addChatCompletionReasoning:
                 this.params.addChatCompletionReasoning,
-              allowContextLimitS3Logging,
               clearUnfinishedToolCallInvocations:
                 this.params.clearUnfinishedToolCallInvocations,
               discardInFlightAssistantMessage:
                 this.params.discardInFlightAssistantMessage,
-              onRequestHistoryPrepared: (messages) => {
-                signatureRecoveryRequestHistory = messages.filter(
-                  (entry) => !requestOnlyMessageIds.has(entry.id)
-                );
+              onToolCatalogResolved: (advertised) => {
+                advertisedMcpTools = advertised;
               },
               onPromptCacheSessionIdResolved: (promptCacheSessionId) => {
                 chatPrefixSnapshot = {
@@ -5858,19 +7922,14 @@ export class AgentLoop {
                 setChatPrefixSnapshot(chatPrefixSnapshot);
               },
               onReasoningEffortChange: (_from, to) => {
+                // Only window sizing reads the wire level. A provider
+                // coercion is a per-attempt wire translation, like an
+                // organization step, so the saved level stays the user's.
                 currentReasoningEffort = to;
-                // The provider is sending a different effort than captured;
-                // re-capture so the reuse path pins what actually warmed.
-                updateChatPrefixSnapshot();
-                if (currentSpecMode && sessionService.hasSpecModeModel()) {
-                  sessionService.setSpecModeReasoningEffort(to);
-                } else {
-                  sessionService.setReasoningEffort(to);
-                }
               },
               modelId: currentModel,
               isSpecMode: currentSpecMode,
-              reasoningEffort: currentReasoningEffort,
+              reasoningEffort: requestedReasoningEffort,
               outputFormat: currentOutputFormat,
               llmAttempt: attempt,
               maxTokensOverride: capOutputTokensToModelWindow({
@@ -5878,6 +7937,32 @@ export class AgentLoop {
                 reasoningEffort: currentReasoningEffort,
               }),
             });
+            return {
+              ...send,
+              // Told as the request goes out, so a request that is never sent
+              // tells nothing. The rules are read here, right before the
+              // sender reads them to hold the level it is handed, so the
+              // notice names the level the request runs at. A request sent
+              // below the policy's level for the one it asks for (length
+              // recovery lowered it) is not that step-down and tells nothing.
+              doSend: async (...args: Parameters<typeof send.doSend>) => {
+                const stepDown = readPolicyStepDown();
+                if (
+                  stepDown.modelId === currentModel &&
+                  stepDown.used ===
+                    resolveReasoningEffortForTurn(
+                      currentModel,
+                      requestedReasoningEffort
+                    ).used
+                ) {
+                  await this.postReasoningEffortPolicyNotice(
+                    sessionId,
+                    stepDown
+                  );
+                }
+                return await send.doSend(...args);
+              },
+            };
           };
           const sendRetry = (send: () => Promise<StreamingResult>) =>
             this.sendWithOutputDegenerationRecovery({
@@ -5901,7 +7986,8 @@ export class AgentLoop {
                   isContextLimitError(retryErr) ||
                   isRequestTooLargeError(retryErr)
                 ) ||
-                retryRefusal.carried
+                retryRefusal.carried ||
+                retryRefusal.compactions >= MAX_CONTEXT_LIMIT_COMPACTIONS
               ) {
                 throw retryErr;
               }
@@ -5916,6 +8002,7 @@ export class AgentLoop {
               tools: allTools,
               modelId: currentModel,
               reasoningEffort: currentReasoningEffort,
+              turn: retryRefusal,
             });
 
           // Diagnostic fingerprint of exactly what is about to be sent to the
@@ -5963,7 +8050,6 @@ export class AgentLoop {
 
           const { doSend, assistantMessageId } = makeDoSend({
             history: cachedHistory,
-            allowContextLimitS3Logging: false,
           });
 
           let assistantMessageIdForPersistence = assistantMessageId;
@@ -6015,7 +8101,7 @@ export class AgentLoop {
                 (err.attemptedModels?.length ?? 0) === 0)
             ) {
               hasAttemptedRefusalResample = true;
-              this.params.discardInFlightAssistantMessage?.();
+              this.retractInFlightAssistantMessage();
               recordRefusalOutcome('resampled', modelSetting, err);
               logInfo('[Agent] Resampling refused turn on the same model', {
                 modelId: modelSetting,
@@ -6056,7 +8142,7 @@ export class AgentLoop {
                   !err.hasPrefillClaim
                     ? err.creditToken
                     : undefined;
-                this.params.discardInFlightAssistantMessage?.();
+                this.retractInFlightAssistantMessage();
                 recordRefusalOutcome('retried', modelSetting, err);
                 logInfo('[Agent] Retrying refused turn on another model', {
                   modelId: modelSetting,
@@ -6097,11 +8183,14 @@ export class AgentLoop {
               // policy. Never attempt a swap for those; surface the notice.
               const isEnterpriseCap =
                 factory402Body.reason === FACTORY_402_REASON_USER_OVER_QUOTA;
+              // No plan covers Droid Core either, so a swap only buys a
+              // second 402 behind a misleading "switched" notice.
+              const isNoPlan = isNoActiveSubscription402Body(factory402Body);
               // Factory-displayable 402: try a transparent Droid Core
               // auto-swap. Eligibility (overage preference, recommended
               // core model, eligible slot) is enforced inside the util.
               let swapResult = { didSwap: false };
-              if (!isEnterpriseCap) {
+              if (!isEnterpriseCap && !isNoPlan) {
                 const droidCoreOverageSnapshot =
                   await droidCoreOverageSnapshotPromise;
                 swapResult = await swapEligibleModelsToDroidCore({
@@ -6167,10 +8256,11 @@ export class AgentLoop {
               refusalRetryModelOverride = null;
               refusalRetryFromModel = null;
               refusalRetryCreditToken = undefined;
-              this.params.discardInFlightAssistantMessage?.();
+              this.retractInFlightAssistantMessage();
               if (
                 await this.persistLoopNudge(
-                  wrapInSystemReminder(REFUSAL_CONTINUE_REMINDER)
+                  wrapInSystemReminder(REFUSAL_CONTINUE_REMINDER),
+                  HarnessReminder.ProviderFailure
                 )
               ) {
                 recordRefusalOutcome('continued', modelSetting, err);
@@ -6193,32 +8283,27 @@ export class AgentLoop {
               if (this.turnStopRequested) {
                 wasCancelled = true;
                 progressOutcome = AgentPhaseOutcome.Cancelled;
+                this.turnExit.ending = AgentTurnEnding.NudgeRefusedByStop;
                 break;
               }
+              this.turnExit.ending = AgentTurnEnding.NudgeNotSaved;
               throw err;
             }
 
             if (isThinkingSignatureError(err)) {
-              // Recover from signature errors by stripping problematic
-              // thinking blocks and retrying once.
+              // Recover from signature errors by stripping every signed
+              // payload and retrying once.
               logWarn(
                 '[Agent] Thinking signature error, stripping blocks and retrying',
                 {
                   error: err instanceof Error ? err.message : 'Unknown',
                 }
               );
-              // Signature locations refer to the canonical prefix as sent.
-              // Exclude the temporary suffix from end-relative recovery
-              // indexing.
               const recovery = this.llmCore.prepareMessagesWithCaching(
                 historyWithSummary,
                 {
-                  sessionId,
-                  modelId: currentModel,
-                  signatureRecovery: {
-                    error: err,
-                    requestHistory: signatureRecoveryRequestHistory,
-                  },
+                  ...cachingOptions,
+                  signatureRecovery: true,
                   returnMetadata: true,
                 }
               );
@@ -6230,7 +8315,8 @@ export class AgentLoop {
                       rawHistory,
                       fullHistory: this.params.getRawConversationHistory(),
                       cleanedHistoryWithSummary: stripMessageAttributionHeaders(
-                        recovery.sourceMessages
+                        recovery.sourceMessages,
+                        { includeUserMessageIds, chatThreadOf }
                       ),
                       lastStrippedMessageIndex:
                         recovery.lastStrippedMessageIndex,
@@ -6238,16 +8324,22 @@ export class AgentLoop {
                     })
                   : undefined;
               if (newSummary) {
-                this.setSummaryRefs(newSummary, newSummary);
+                this.setSummaryRefs({
+                  sessionId,
+                  latest: newSummary,
+                  latestLlm: newSummary,
+                });
               }
 
               const { doSend: retryDoSend, assistantMessageId: retryMsgId } =
                 makeDoSend({
                   history: cachedHistory,
-                  allowContextLimitS3Logging: true,
                   attempt: 2,
                 });
               assistantMessageIdForPersistence = retryMsgId;
+              // This retry replaces a rebuilt request, and `sendRetry` counts
+              // its own size refusal.
+              retryRefusal.handedOff = false;
               const retryResult = await sendRetry(retryDoSend);
               if (!retryResult) continue;
               streamingResult = retryResult;
@@ -6257,7 +8349,8 @@ export class AgentLoop {
               });
             } else if (
               !isContextLimitError(err) &&
-              !isRequestTooLargeError(err)
+              !isRequestTooLargeError(err) &&
+              !claimOpaqueContextOverflowRetry(err, retryRefusal)
             ) {
               throw err;
             } else {
@@ -6265,6 +8358,18 @@ export class AgentLoop {
               // each compaction can summarize away large retained content,
               // and `retryRefusal.carried` caps the in-place refusal chain at
               // two compactions.
+              if (retryRefusal.handedOff) {
+                retryRefusal.handedOff = false;
+                if (retryRefusal.carried) throw err;
+                retryRefusal.carried = true;
+              }
+              if (retryRefusal.compactions >= MAX_CONTEXT_LIMIT_COMPACTIONS) {
+                throw err;
+              }
+              retryRefusal.compactions += 1;
+              const lastCompaction =
+                retryRefusal.carried ||
+                retryRefusal.compactions === MAX_CONTEXT_LIMIT_COMPACTIONS;
               const contextLimitFallbackModelId =
                 getContextLimitCompactionFallbackModel(currentModel);
               if (contextLimitFallbackModelId) {
@@ -6275,23 +8380,38 @@ export class AgentLoop {
               }
 
               updateChatPrefixSnapshot();
-              const { newSummaryText } = await runCompaction('context_limit', {
-                conversationHistory: applyOutputTransforms(compactionHistory),
-                unfilteredMessages: this.params.getRawConversationHistory(),
-                systemMessage,
-                allTools,
-                sessionId,
-                ...(contextLimitFallbackModelId
-                  ? { contextLimitFallbackModelId }
-                  : {}),
-              });
+              const { newSummaryText } = await runCompaction(
+                CompactionReason.ContextLimit,
+                {
+                  conversationHistory: applyOutputTransforms(compactionHistory),
+                  unfilteredMessages: this.params.getRawConversationHistory(),
+                  systemMessage,
+                  allTools,
+                  sessionId,
+                  ...(contextLimitFallbackModelId
+                    ? { contextLimitFallbackModelId }
+                    : {}),
+                  // A refusal of this compaction's retry ends the turn.
+                  summarizePromptInput: lastCompaction,
+                }
+              );
               // Without a new summary the retry would resend the same
               // over-window request.
               if (!newSummaryText) {
-                throw isRequestTooLargeError(err)
+                const error = isRequestTooLargeError(err)
                   ? new LLMRequestTooLargeError({ cause: err })
                   : new LLMContextLengthExceededError({ cause: err });
+                failedCompaction = {
+                  error,
+                  isCustom: !!modelConfig.isCustom,
+                  reason: CompactionReason.ContextLimit,
+                };
+                throw error;
               }
+              // Each `continue` below sends the retry from the loop head; an
+              // orchestrator takes it after every compaction, which captures
+              // its Machines section again.
+              retryRefusal.handedOff = true;
 
               // The retry sends before the loop's per-iteration prime, so
               // re-prime here: compaction dropped the routed pick and the
@@ -6306,13 +8426,13 @@ export class AgentLoop {
               // Everything captured for this iteration (`currentModel`, the
               // system prompt, `makeDoSend`) belongs to the pre-compaction
               // state. When compaction changed a system prompt input
-              // (re-classification landed on a different model, or a Script
-              // worker failure flipped the tool surface), hand the retry to
-              // the next iteration: the loop head is the only owner of the
+              // (re-classification landed on a different model), hand the retry
+              // to the next iteration: the loop head is the only owner of the
               // system-prompt refresh, model re-resolution and
               // provider-switch serialization, and the compacted transcript
               // is already on `lastSummaryRef`. A failed re-prime leaves no
               // routed pick and keeps the in-place retry on the current one.
+              this.syncMissionMachinesPromptBaseline(sessionId);
               const postCompactionInputs = readSystemPromptInputs();
               const staleInputs = staleSystemPromptInputs({
                 ...postCompactionInputs,
@@ -6357,26 +8477,34 @@ export class AgentLoop {
               // array: the new summary's collapse lands on the transcript,
               // so the array still holds blocks the next request drops.
               await this.persistDeferredScriptToolReminder(sessionId);
+              getMissionMachineRemovalEnforcer().scheduleReconcileIfDue();
+              await this.persistMissionMachinesNotice(sessionId);
+              await this.persistWorkstreamTitleNotice(sessionId);
               await persistCurrentSpecModeReminder();
               // The retry is the first request that uses the compaction this
               // recovery just committed, and it assembles in place rather
               // than re-entering the per-request reminder block above.
               await this.persistCompactionRosterReminders(sessionId);
               await persistBtwForkReminder();
+              await persistWorkstreamTasksReminder();
+              await persistWorkstreamDocsReminder();
+              await renewLedgerReminderAfterCompaction();
+              await persistSessionMembersNote();
+              await this.persistUpgradeNudge(sessionId);
+              const retryRawHistory = this.params.getConversationHistory();
+              const retryHistory = assembleRequestHistory({
+                rawHistory: retryRawHistory,
+                lastSummary: this.lastSummaryRef,
+                reminders: buildReattachedReminders(),
+                keepHistoryReminders,
+                includeUserMessageIds,
+                chatThreadOf: await readChatThreadOf(retryRawHistory),
+                mentionsMembers,
+              });
+              mentionRoster = readAnnouncedMentionRoster(retryHistory);
               cachedHistory = this.llmCore.prepareMessagesWithCaching(
-                assembleRequestHistory({
-                  rawHistory: this.params.getConversationHistory(),
-                  lastSummary: this.lastSummaryRef,
-                  reminders: [
-                    rewriteReminderForToolExecutionMode(
-                      currentDeferredToolsReminder,
-                      getEffectiveToolExecutionMode()
-                    ),
-                    skillsReminderForReattach,
-                    subagentsReminderForReattach,
-                  ],
-                }),
-                { sessionId, modelId: currentModel }
+                retryHistory,
+                cachingOptions
               );
               // The retry is sent without the check above. One that fits ends
               // this overshoot, so a later request that outgrows the window
@@ -6388,16 +8516,18 @@ export class AgentLoop {
               const { doSend: retryDoSend, assistantMessageId: retryMsgId } =
                 makeDoSend({
                   history: cachedHistory,
-                  allowContextLimitS3Logging: true,
                   attempt: 2,
                 });
               assistantMessageIdForPersistence = retryMsgId;
+              retryRefusal.handedOff = false;
               const retryResult = await sendRetry(retryDoSend);
               if (!retryResult) continue;
               streamingResult = retryResult;
             }
           }
           retryRefusal.carried = false;
+          retryRefusal.handedOff = false;
+          retryRefusal.compactions = 0;
           hasAttemptedRefusalResample = false;
           hasAttemptedRefusalRetry = false;
           hasContinuedPastRefusal = false;
@@ -6440,6 +8570,7 @@ export class AgentLoop {
           if (streamingResult.wasAborted) {
             wasCancelled = true;
             progressOutcome = AgentPhaseOutcome.Cancelled;
+            this.turnExit.ending = AgentTurnEnding.Cancelled;
             break;
           }
 
@@ -6532,13 +8663,36 @@ export class AgentLoop {
                   provider
                 );
 
-          // `modelId` records the model that served the turn, so a server-side
-          // refusal fallback must be attributed to the model that took over
-          // rather than the one the session requested.
-          const servedByFallbackModel = getServedFallbackModelId(
-            streamingResult.contentBlocks
-          );
-
+          // The Factory proxy withholds an enterprise org's managed token
+          // counts, zeroing them and adding credits plus a context percent, so
+          // compaction sizes the context from that percent and a local
+          // estimate instead. The size is never shown to the user as a count.
+          const usageWithheld =
+            streamingResult.usage?.factoryCredits !== undefined;
+          const compactionTokens = usageWithheld
+            ? computeWithheldContextTokens({
+                contextPercent: streamingResult.factoryContextPercent,
+                maxInputTokens: getSettingsService().getModelInputWindow({
+                  modelId: currentModel,
+                  reasoningEffort: currentReasoningEffort,
+                }).maxInputTokens,
+                promptEstimate: estimateRequestInputTokens({
+                  messages: [...cachedHistory, ...requestOnlyMessages],
+                  system: currentSystemMessage,
+                  tools: allTools,
+                }),
+                responseEstimate: estimateRequestInputTokens({
+                  messages: [{ content: assistantContent }],
+                  system: [],
+                  tools: [],
+                }),
+              })
+            : totalTokensForUsage;
+          if (usageWithheld) {
+            getSessionService().setWithheldLastCallContextTokens(
+              compactionTokens
+            );
+          }
           if (assistantContent.length > 0) {
             if (streamingResult.thinkingContent) {
               logInfo(
@@ -6546,18 +8700,34 @@ export class AgentLoop {
               );
             }
 
+            // The accepted send finalized its live row with the model that
+            // served the turn and its effort. The transcript row copies them,
+            // so a resumed session plans its requests as the running one does.
+            const served = this.params
+              .getRawConversationHistory()
+              .findLast(({ id }) => id === assistantMessageIdForPersistence);
+            const servedModelId = served?.modelId;
+
+            // The members this request showed Droid that the reply's text
+            // links to; structured output is data, not prose, and mentions
+            // nobody.
+            const replyMentions =
+              mentionRoster && !structuredOutputResult?.ok
+                ? commitAgentMentions(assistantContent, mentionRoster)
+                : undefined;
             const assistantMessage: FactoryDroidMessage = {
               id: assistantMessageIdForPersistence,
               role: MessageRole.Assistant,
               content: assistantContent,
+              ...(replyMentions && { mentions: replyMentions }),
               createdAt: Date.now(),
               updatedAt: Date.now(),
-              modelId: servedByFallbackModel ?? currentModel,
+              modelId: servedModelId,
               ...(streamingResult.usedApiProvider && {
                 apiProvider: streamingResult.usedApiProvider,
               }),
               ...(currentRouterId ? { routerId: currentRouterId } : {}),
-              reasoningEffort: currentReasoningEffort,
+              reasoningEffort: served?.reasoningEffort,
               ...(streamingResult.geminiNativeContent && {
                 geminiNativeContent: streamingResult.geminiNativeContent,
               }),
@@ -6612,19 +8782,45 @@ export class AgentLoop {
 
             // Completion evidence and tool side effects must never become
             // durable before the assistant message that produced them.
-            await sessionService.appendMessage(assistantMessage, {
-              compactionSummaryId: this.lastSummaryRef?.id,
-            });
+            this.appendingResponseId = assistantMessageIdForPersistence;
+            try {
+              const appended = await this.appendTurnRecord(assistantMessage);
+              // Only a reply the transcript committed mentions anyone, so a
+              // dropped save leaves no chip and no notice for a mention that
+              // was not stored.
+              if (replyMentions && appended.appended) {
+                const { committedMessage } = appended;
+                // A session loaded while it runs serves the live row, so it
+                // takes the committed row's mentions.
+                this.params.updateAction({
+                  type: 'SET_MESSAGE_MENTIONS',
+                  id: committedMessage.id,
+                  mentions: replyMentions,
+                });
+                void notifyAgentMessageMentions({
+                  sessionId: appended.sessionId,
+                  message: { ...committedMessage, mentions: replyMentions },
+                  cloudSyncConsent: appended.cloudSyncConsent,
+                });
+              }
+            } finally {
+              this.appendingResponseId = null;
+            }
+            chatPrefixSnapshot = {
+              ...chatPrefixSnapshot,
+              reply: assistantMessage,
+            };
+            setChatPrefixSnapshot(chatPrefixSnapshot);
 
             // Routed messages alone carry a reason; the persisted message is
             // the other half of the record, so this follows the append.
-            if (currentRouterId) {
+            if (currentRouterId && servedModelId) {
               CustomerMetrics.recordRouterReason({
-                servedModelId: servedByFallbackModel ?? currentModel,
+                servedModelId,
                 pickReason:
                   sessionService.getEffectiveFactoryRouterModel()?.reason,
                 servedByFallbackModel:
-                  servedByFallbackModel !== undefined || servedByRefusalRetry,
+                  servedModelId !== currentModel || servedByRefusalRetry,
               });
             }
 
@@ -6650,6 +8846,36 @@ export class AgentLoop {
             });
           }
 
+          // A completed response is the proof that a request went out at
+          // `sentStepDownLevels`, so a pending step is announced here: after
+          // the message produced at the lowered effort, ahead of its tool
+          // results, and before the decision below can record the next step.
+          if (
+            reasoningEffortStepDown &&
+            sentStepDownLevels > reasoningEffortStepDown.announcedLevels
+          ) {
+            this.persistSystem(
+              getI18n().t('errors:agent.reasoningEffortLowered', {
+                from: lowerReasoningEffortForModel(
+                  currentModel,
+                  reasoningEffort,
+                  reasoningEffortStepDown.announcedLevels
+                ),
+                to: lowerReasoningEffortForModel(
+                  currentModel,
+                  reasoningEffort,
+                  sentStepDownLevels
+                ),
+                selected: reasoningEffort,
+              }),
+              MessageVisibility.UserOnly
+            );
+            setReasoningEffortStepDown({
+              ...reasoningEffortStepDown,
+              announcedLevels: sentStepDownLevels,
+            });
+          }
+
           const hasToolUse = toolUsesForPersistence.length > 0;
 
           // This response ends the follow-up a settled catalog earned, if one
@@ -6666,9 +8892,7 @@ export class AgentLoop {
                     offeredToolNames,
                     catalogFollowUpEnding.offeredBefore
                   ),
-                  loadedBefore: new Set(
-                    getDeferredToolsService().getLoaded(sessionId)
-                  ),
+                  loadedBefore: this.namesOfLoadedDeferredTools(sessionId),
                 };
           const endCatalogFollowUp =
             (): LateToolCatalogFollowUpOutcome | null => {
@@ -6681,7 +8905,7 @@ export class AgentLoop {
               const outcome = lateToolCatalogFollowUpOutcome({
                 ...catalogFollowUpAdded,
                 called: toolUsesForPersistence.map((toolUse) => toolUse.name),
-                loaded: getDeferredToolsService().getLoaded(sessionId),
+                loaded: this.namesOfLoadedDeferredTools(sessionId),
                 hasText: streamingResult.content.trim().length > 0,
               });
               recordLateToolCatalogFollowUp(
@@ -6698,6 +8922,40 @@ export class AgentLoop {
           let toolResultSignature: string | null = null;
 
           if (hasToolUse) {
+            // A stop during the assistant append had nothing in flight to
+            // abort: its sweep settled these calls live only (on either side
+            // of the commit) or has not reached them yet. The owner is durable
+            // now, so the record follows it and the batch never starts.
+            if (this.turnStopRequested) {
+              const stillPending = new Set(this.params.getPendingToolIds());
+              const error = stoppedToolResultText(this.turnStopCause);
+              const settlementId =
+                this.params.getLastToolMessageId() || generateUUID();
+              const toolIds = toolUsesForPersistence.map((t) => t.id);
+              for (const toolId of toolIds) {
+                if (!stillPending.has(toolId)) continue;
+                this.wrappedSetToolError(
+                  toolId,
+                  error,
+                  toolResultErrorMessage(error),
+                  undefined,
+                  settlementId
+                );
+              }
+              persistUnrunToolSettlementsInBackground({
+                toolIds,
+                error,
+                messageId: settlementId,
+              });
+              this.params.updateAction({
+                type: 'APPEND_TO_TOOL_RESULTS',
+                content: requestInterruptedText(this.turnStopCause),
+              });
+              wasCancelled = true;
+              progressOutcome = AgentPhaseOutcome.Cancelled;
+              break;
+            }
+
             const {
               wasCancelled: toolExecCancelled,
               shouldStopAfterTools,
@@ -6707,7 +8965,8 @@ export class AgentLoop {
             } = await this.executeToolsAndPersist(
               toolUsesForPersistence,
               assistantMessageIdForPersistence,
-              sessionId
+              sessionId,
+              { advertisedMcpTools }
             );
             endCatalogFollowUp();
 
@@ -6720,24 +8979,16 @@ export class AgentLoop {
                 false
               );
               pendingPluginSetupReminder = '';
-              if (getDroidRuntimeService().isNonInteractiveCLIMode()) {
+              // Absent a stop, one-shot exec cancels only forbidden tools.
+              if (
+                !this.turnStopRequested &&
+                getDroidRuntimeService().isNonInteractiveCLIMode()
+              ) {
                 this._endedEarlyForInsufficientPermission = true;
-                const autonomyMode =
-                  getSessionService().getCurrentAutonomyMode();
-                const t = getI18n().t;
-                let guidance = t('common:execMode.guidanceDefault');
-                if (autonomyMode === AutonomyMode.AutoLow) {
-                  guidance = t('common:execMode.guidanceLow');
-                } else if (autonomyMode === AutonomyMode.AutoMedium) {
-                  guidance = t('common:execMode.guidanceMedium');
-                } else if (autonomyMode === AutonomyMode.AutoHigh) {
-                  guidance = t('common:execMode.guidanceHigh');
-                } else if (autonomyMode === AutonomyMode.Spec) {
-                  guidance = t('common:execMode.guidanceSpec');
-                }
-                const finalMsg = t('common:execMode.insufficientPermission', {
-                  guidance,
-                });
+                const finalMsg = getI18n().t(
+                  'common:execMode.insufficientPermission',
+                  { guidance: this.toolExecutor.getExecModeGuidance() }
+                );
                 this.params.addMessage(MessageRole.Assistant, finalMsg);
                 const finalMessage: FactoryDroidMessage = {
                   id: generateUUID(),
@@ -6770,18 +9021,10 @@ export class AgentLoop {
                   finalAssistantPayload
                 );
 
-                void sessionService
-                  .appendMessage(finalMessage, {
-                    compactionSummaryId: this.lastSummaryRef?.id,
-                  })
-                  .catch((error) => {
-                    logException(
-                      error,
-                      '[Agent] Failed to persist final assistant message after early exit'
-                    );
-                  });
+                await this.appendTurnRecord(finalMessage);
               }
               progressOutcome = AgentPhaseOutcome.Cancelled;
+              this.turnExit.ending = AgentTurnEnding.ToolCancelled;
               break;
             }
 
@@ -6795,6 +9038,7 @@ export class AgentLoop {
                 this._pendingSpecHandoff = specHandoffPayload;
               }
               progressOutcome = AgentPhaseOutcome.Success;
+              this.turnExit.ending = AgentTurnEnding.StopAfterTools;
               break;
             }
 
@@ -6807,10 +9051,9 @@ export class AgentLoop {
           }
 
           // Compaction threshold check
-          if (
-            !toolWasCancelled &&
-            getSessionService().getCompactionThresholdCheckEnabled()
-          ) {
+          if (!toolWasCancelled) {
+            const autoCompression =
+              getSessionService().getCompactionThresholdCheckEnabled();
             const inferenceRegion = getCachedInferenceRegion();
             const compactionTokenLimit =
               getSettingsService().getCompactionTokenLimitForModel(
@@ -6837,38 +9080,36 @@ export class AgentLoop {
               sessionId,
               modelId: modelSetting,
               tokens: totalTokensForUsage,
+              ...(usageWithheld && { reason: 'usage_withheld' }),
               limit: compactionTokenLimit,
               maxInputTokens: modelMaxInputTokens,
-              state:
-                totalTokensForUsage > compactionTokenLimit ? 'over' : 'under',
+              state: compactionTokens > compactionTokenLimit ? 'over' : 'under',
             });
-            if (totalTokensForUsage <= compactionTokenLimit) {
-              if (
-                this.thresholdCompactionSuppressionRef?.sessionId ===
-                  sessionId &&
-                this.thresholdCompactionSuppressionRef.modelId ===
-                  modelSetting &&
-                this.thresholdCompactionSuppressionRef.limit ===
-                  compactionTokenLimit
-              ) {
-                this.thresholdCompactionSuppressionRef = null;
-              }
-            } else if (
-              this.thresholdCompactionSuppressionRef?.sessionId === sessionId &&
-              this.thresholdCompactionSuppressionRef.modelId === modelSetting &&
-              this.thresholdCompactionSuppressionRef.limit ===
-                compactionTokenLimit
-            ) {
-              logInfo(
-                '[Compaction] Skipping threshold compaction after previous threshold compaction did not lower usage below limit',
-                {
-                  tokens: totalTokensForUsage,
-                  limit: compactionTokenLimit,
-                }
+            const contextUsage = {
+              tokens: compactionTokens,
+              limit: compactionTokenLimit,
+            };
+            if (compressTriggerFromEnv() === CompressTrigger.Model) {
+              recordContextUsage(
+                sessionId,
+                contextUsage,
+                transcriptMayHoldLlmSummary
               );
-            } else {
+            }
+            const boundary = planCompressionBoundary({
+              sessionId,
+              modelId: modelSetting,
+              usage: contextUsage,
+              autoCompression,
+              // The meter states the size as a token count, which a withheld
+              // call must not reveal.
+              meterEnabled: isContextMeterEnabled() && !usageWithheld,
+            });
+            if (boundary.trigger !== undefined) {
+              const trigger = boundary.trigger;
               logInfo('[Compaction] Triggered', {
                 tokens: totalTokensForUsage,
+                reason: trigger,
               });
               const freshTransformedHistory = applyOutputTransforms(
                 this.params.getConversationHistory(),
@@ -6878,42 +9119,133 @@ export class AgentLoop {
                 }
               );
 
-              // Threshold compaction is proactive — it fires at Droid's soft
-              // limit, before the provider's hard context limit. A failure
-              // here must not crash the turn: doing so emits an agent error
-              // that, for an autonomous or Mission Control worker, triggers a
-              // retry that resumes the still-over-threshold session, re-enters
-              // the same failing compaction, and crashes again — an unbounded
-              // loop that resends the full context each cycle and burns
-              // credits (CL-291). On failure we keep the turn alive and fall
-              // through to the suppression bookkeeping below so the next
-              // over-threshold turn skips compaction instead of looping.
+              // A boundary compaction is proactive: the threshold fires at
+              // Droid's soft limit, before the provider's hard context limit.
+              // A failure here must not crash the turn: doing so emits an
+              // agent error that, for an autonomous or Mission Control worker,
+              // triggers a retry that resumes the still-over-threshold
+              // session, re-enters the same failing compaction, and crashes
+              // again — an unbounded loop that resends the full context each
+              // cycle and burns credits (CL-291). On failure the turn stays
+              // alive, and for a due threshold the suppression stored after
+              // the attempt keeps the next over-limit boundary from repeating
+              // it. A compaction that a stop aborted rethrows before that and
+              // stores nothing.
+              const summaryIdBefore = this.summaryRefs.latestLlm?.id;
               try {
-                await runCompaction('threshold', {
+                await runCompaction(trigger, {
                   conversationHistory: freshTransformedHistory,
                   unfilteredMessages: this.params.getRawConversationHistory(),
                   systemMessage,
                   allTools,
                   sessionId,
                 });
+                thresholdCompaction.record(boundary.threshold);
               } catch (compactionError) {
                 if (isAbortError(compactionError)) {
                   throw compactionError;
                 }
+                thresholdCompaction.record(boundary.threshold, compactionError);
                 logException(
                   compactionError,
-                  '[Compaction] Threshold compaction failed; continuing without compaction',
-                  { modelId: modelSetting }
+                  '[Compaction] Boundary compaction failed; continuing without compaction',
+                  { modelId: modelSetting, reason: trigger }
                 );
                 getSessionController().setWorkingState(
                   DroidWorkingState.StreamingAssistantMessage
                 );
               }
-              this.thresholdCompactionSuppressionRef = {
-                sessionId,
+              // What decides the acknowledgement: a compaction that fails
+              // after a stop aborted it rethrows above as that stop, whatever
+              // threw, and no acknowledgement is written; a summary committed
+              // before the failure stays saved. A compaction that returns
+              // after saving its summary served the request. The
+              // acknowledgement follows the compaction because the tail the
+              // compaction keeps can drop the request's own tool result.
+              if (trigger === CompactionReason.Model) {
+                // A summary saved before the compaction threw still compressed.
+                // The saved record's id says so; the request-history
+                // projection of the refs can be a new object for the same
+                // summary.
+                const compacted =
+                  this.summaryRefs.latestLlm?.id !== summaryIdBefore;
+                if (!compacted && !this.turnStopRequested) {
+                  // No summary restarted accrual, so the baseline that
+                  // admitted this request can admit the next, and every one
+                  // that reaches the summarizer is another provider call.
+                  // Restarting here makes the next request wait for the
+                  // minimum accrual. A stopped run keeps its accrual, and the
+                  // stop is read here because a compaction stopped in its
+                  // last await returns instead of throwing.
+                  restartSessionCompressAccrual(sessionId);
+                }
+                await persistLlmOnlyReminder(
+                  this.params.updateAction,
+                  sessionCompressAcknowledgement(contextUsage, compacted),
+                  {
+                    compactionSummaryId: this.lastSummaryRef?.id,
+                    sessionId,
+                    harnessReminder: HarnessReminder.CompressAcknowledgement,
+                  }
+                );
+              }
+            } else if (boundary.meterLevel !== undefined) {
+              const history = this.params.getConversationHistory();
+              const meterReminder = contextMeterReminder(
+                boundary.meterLevel,
+                contextUsage,
+                history.slice(
+                  resolveSummarySuffixStart(history, this.lastSummaryRef)
+                )
+              );
+              if (meterReminder) {
+                await persistLlmOnlyReminder(
+                  this.params.updateAction,
+                  meterReminder,
+                  {
+                    compactionSummaryId: this.lastSummaryRef?.id,
+                    sessionId,
+                    harnessReminder: HarnessReminder.ContextMeter,
+                  }
+                );
+              }
+            }
+          }
+
+          // Only a length stop is caused by how long the model reasoned; a
+          // context-window or pause stop keeps the effort. Decided before the
+          // drain below, so a background completion landing here cannot skip
+          // it, while visible steering drained there still lifts it. A stop
+          // that landed while the response was persisted ends the turn at the
+          // checkpoint below and must not lower the effort first.
+          if (
+            !this.turnStopRequested &&
+            !hasToolUse &&
+            streamingResult.content.trim().length === 0 &&
+            streamingResult.stopReason === LanguageModelFinishReason.Length
+          ) {
+            const levels = reasoningEffortStepDown?.levels ?? 0;
+            const from = lowerReasoningEffortForModel(
+              modelSetting,
+              reasoningEffort,
+              levels
+            );
+            const to = lowerReasoningEffortForModel(
+              modelSetting,
+              reasoningEffort,
+              levels + 1
+            );
+            if (to !== from) {
+              setReasoningEffortStepDown({
                 modelId: modelSetting,
-                limit: compactionTokenLimit,
-              };
+                selectedEffort: reasoningEffort,
+                levels: levels + 1,
+                announcedLevels: reasoningEffortStepDown?.announcedLevels ?? 0,
+              });
+              logInfo(
+                '[Agent] Lowering reasoning effort after a thinking-only stop',
+                { modelId: modelSetting, previousState: from, newState: to }
+              );
             }
           }
 
@@ -6933,19 +9265,30 @@ export class AgentLoop {
           // connector fetch the bounded turn start stopped waiting for, MCP
           // servers that finished connecting, a refresh that landed mid-turn)
           // is delivered at the same boundary.
+          // A request that replayed main's pinned tools cannot offer what
+          // settles.
           const offeredBeforeBoundary = offeredToolNames;
-          const settledCatalog = await this.deliverSettledToolCatalog({
-            sessionId,
-            turnId: catalogTurnId,
-            offered: offeredBeforeBoundary,
-            observed: observedToolNames,
-          });
+          const settledCatalog =
+            requestPinModelId !== null
+              ? {
+                  offered: offeredBeforeBoundary,
+                  observed: observedToolNames,
+                  catalog: null,
+                  earnedBy: [],
+                  pending: [],
+                }
+              : await this.deliverSettledToolCatalog({
+                  sessionId,
+                  turnId: catalogTurnId,
+                  offered: offeredBeforeBoundary,
+                  observed: observedToolNames,
+                });
           offeredToolNames = settledCatalog.offered;
           observedToolNames = settledCatalog.observed;
-          if (settledCatalog.reminder !== null) {
-            // Compaction reattaches this text once no persisted copy is left,
+          if (settledCatalog.catalog !== null) {
+            // Compaction reattaches its text once no persisted copy is left,
             // so it must describe the rebuilt catalog, not the turn-start one.
-            currentDeferredToolsReminder = settledCatalog.reminder;
+            turnCatalog = settledCatalog.catalog;
           }
           const catalogContinuationEarnedBy = settledCatalog.earnedBy;
           const catalogSettlements = settledCatalog.pending;
@@ -6956,6 +9299,7 @@ export class AgentLoop {
           if (this.turnStopRequested) {
             wasCancelled = true;
             progressOutcome = AgentPhaseOutcome.Cancelled;
+            this.turnExit.ending = AgentTurnEnding.Cancelled;
             break;
           }
 
@@ -6965,10 +9309,12 @@ export class AgentLoop {
           // long tool burst is nudged while it is still running instead of
           // after the user sends their next message.
           if (hasToolUse && !todoSuggestionSent) {
-            todoSuggestionSent = await this.maybeAppendTodoSuggestion();
+            todoSuggestionSent =
+              await this.maybeAppendTodoSuggestion(sessionId);
           }
           if (hasToolUse && !todoStaleReminderSent) {
-            todoStaleReminderSent = await this.maybeAppendStaleTodoReminder();
+            todoStaleReminderSent =
+              await this.maybeAppendStaleTodoReminder(sessionId);
           }
 
           if (!hasToolUse) {
@@ -6978,9 +9324,8 @@ export class AgentLoop {
             );
             pendingPluginSetupReminder = '';
             const rawTrimmedLen = streamingResult.content.trim().length;
-            const visibleLen = getVisibleAssistantText(
-              streamingResult.content
-            ).length;
+            const visibleLen =
+              getVisibleAssistantOutput(streamingResult).length;
             if (visibleLen > 0) {
               // Visible output is real progress, so the no-output run is
               // broken — only back-to-back no-output turns should count toward
@@ -7011,7 +9356,8 @@ export class AgentLoop {
               );
               if (
                 await this.persistLoopNudge(
-                  wrapInSystemReminder(TOOL_CATALOG_SETTLED_REMINDER)
+                  wrapInSystemReminder(TOOL_CATALOG_SETTLED_REMINDER),
+                  HarnessReminder.ToolCatalogSettled
                 )
               ) {
                 catalogFollowUp = {
@@ -7052,14 +9398,18 @@ export class AgentLoop {
                     MessageVisibility.UserOnly
                   );
                   progressOutcome = AgentPhaseOutcome.Success;
+                  this.turnExit.ending = AgentTurnEnding.IncompleteNoOutputCap;
                   break;
                 }
               }
-              const incompleteNudge =
-                streamingResult.stopReason ===
-                  LanguageModelFinishReason.Length && rawTrimmedLen === 0
-                  ? wrapInSystemReminder(REASONING_DISCARDED_NUDGE)
-                  : INCOMPLETE_RESPONSE_NUDGE;
+              // Request preparation drops an assistant turn with no text or
+              // tool call whatever stopped it, so there is nothing to continue.
+              // That includes a pause stop: the stream parser keeps no
+              // server-tool blocks, so a paused turn's thinking is dropped too.
+              const reasoningDiscarded = rawTrimmedLen === 0;
+              const incompleteNudge = reasoningDiscarded
+                ? wrapInSystemReminder(REASONING_DISCARDED_NUDGE)
+                : INCOMPLETE_RESPONSE_NUDGE;
               logInfo(
                 '[Agent] Response ended before completion, continuing agent loop',
                 {
@@ -7070,9 +9420,11 @@ export class AgentLoop {
               // out of the history the next request is built from, so after a
               // repeated stop the previous nudge is still its last message.
               if (
-                await this.persistLoopNudge(incompleteNudge, {
-                  skipIfLast: true,
-                })
+                await this.persistLoopNudge(
+                  incompleteNudge,
+                  HarnessReminder.IncompleteResponse,
+                  { skipIfLast: true }
+                )
               ) {
                 continue;
               }
@@ -7096,6 +9448,9 @@ export class AgentLoop {
                 });
                 pendingCatalogSettlements = catalogSettlements;
                 progressOutcome = AgentPhaseOutcome.Success;
+                this.turnExit.ending = AgentTurnEnding.CatalogFollowUpSilent;
+                finishedOnModelStop =
+                  streamingResult.stopReason === LanguageModelFinishReason.Stop;
                 break;
               }
 
@@ -7106,6 +9461,9 @@ export class AgentLoop {
               // post-reminder turn.
               if (todoCompletionReminderSent && rawTrimmedLen === 0) {
                 progressOutcome = AgentPhaseOutcome.Success;
+                this.turnExit.ending = AgentTurnEnding.EmptyAfterTodoReminder;
+                finishedOnModelStop =
+                  streamingResult.stopReason === LanguageModelFinishReason.Stop;
                 break;
               }
 
@@ -7122,6 +9480,9 @@ export class AgentLoop {
                   '[Agent] Provider closed the turn with an empty assistant message, ending run'
                 );
                 progressOutcome = AgentPhaseOutcome.Success;
+                this.turnExit.ending = AgentTurnEnding.ProviderClosedEmpty;
+                finishedOnModelStop =
+                  streamingResult.stopReason === LanguageModelFinishReason.Stop;
                 break;
               }
 
@@ -7136,6 +9497,7 @@ export class AgentLoop {
                   MessageVisibility.UserOnly
                 );
                 progressOutcome = AgentPhaseOutcome.Success;
+                this.turnExit.ending = AgentTurnEnding.NoOutputCap;
                 break;
               }
 
@@ -7146,7 +9508,10 @@ export class AgentLoop {
                 }
               );
               if (
-                await this.persistLoopNudge(wrapInSystemReminder('Continue.'))
+                await this.persistLoopNudge(
+                  wrapInSystemReminder('Continue.'),
+                  HarnessReminder.Continue
+                )
               ) {
                 continue;
               }
@@ -7175,9 +9540,8 @@ export class AgentLoop {
               todoCompletionReminderSent = true;
               if (
                 await this.persistLoopNudge(
-                  wrapInSystemReminder(
-                    TODO_COMPLETION_REMINDER[getEffectiveToolExecutionMode()]
-                  )
+                  buildTodoCompletionReminder(getEffectiveToolExecutionMode()),
+                  HarnessReminder.TodoCompletion
                 )
               ) {
                 continue;
@@ -7188,20 +9552,26 @@ export class AgentLoop {
 
             pendingCatalogSettlements = catalogSettlements;
             progressOutcome = AgentPhaseOutcome.Success;
+            this.turnExit.ending = AgentTurnEnding.Finished;
+            finishedOnModelStop =
+              streamingResult.stopReason === LanguageModelFinishReason.Stop;
 
             break;
           } else {
             // A tool call breaks the no-output run. Repeated calls are only a
             // no-progress loop when both their inputs and observable results
             // stay the same; polling calls with changing output must continue.
+            // Turns of hidden refusals repeat whatever their inputs.
             consecutiveNoOutputTurns = 0;
             const toolCallSignature = computeToolCallSignature(
               toolUsesForPersistence
             );
+            const hiddenRefusals =
+              toolResultSignature === HIDDEN_REFUSALS_SIGNATURE;
             if (
               toolCallSignature !== null &&
               toolResultSignature !== null &&
-              toolCallSignature === lastToolCallSignature &&
+              (hiddenRefusals || toolCallSignature === lastToolCallSignature) &&
               toolResultSignature === lastToolResultSignature
             ) {
               consecutiveIdenticalToolTurns += 1;
@@ -7212,7 +9582,8 @@ export class AgentLoop {
             lastToolResultSignature = toolResultSignature;
 
             const identicalToolCallPolicy = getIdenticalToolCallPolicy(
-              toolUsesForPersistence
+              toolUsesForPersistence,
+              hiddenRefusals
             );
             if (
               consecutiveIdenticalToolTurns >= identicalToolCallPolicy.stopAt
@@ -7225,27 +9596,41 @@ export class AgentLoop {
                   toolNames: toolUsesForPersistence.map((t) => t.name),
                 }
               );
-              this.persistSystem(
-                'The model repeatedly issued the same tool call with identical arguments without making progress, so the agent stopped to avoid consuming the session in a loop. Send a new message to continue.',
-                MessageVisibility.UserOnly
+              const stopNotice = hiddenRefusals
+                ? `The model's Scripts were refused before running ${consecutiveIdenticalToolTurns} times in a row, so the agent stopped to avoid consuming the session in a loop. Send a new message to continue.`
+                : 'The model repeatedly issued the same tool call with identical arguments without making progress, so the agent stopped to avoid consuming the session in a loop. Send a new message to continue.';
+              this.persistSystem(stopNotice, MessageVisibility.UserOnly);
+              // A safety abort, not a completed turn: hosts report a failed
+              // turn whose result is this notice, and telemetry records the
+              // no-progress stop.
+              this.endTurnOnReportedError(
+                new MetaError(stopNotice),
+                AgentTurnCompletionReason.Error,
+                turnSessionId
               );
-              // A safety abort, not a completed turn: mark it as an error so the
-              // no-progress stop is observable in telemetry and the terminal
-              // progress marker reflects the failure.
               errorMessage = 'repeated_identical_tool_calls';
               terminalErrorType = 'repeated_identical_tool_calls';
               progressOutcome = AgentPhaseOutcome.Error;
+              this.turnExit.ending = AgentTurnEnding.RepeatedIdenticalToolCalls;
+              // Input queued for the end of the loop starts its own turn from
+              // the host: answered in this run, it would clear the failure
+              // and complete this request as its own.
+              endsWithoutFollowUp = true;
               break;
             }
 
             if (
               consecutiveIdenticalToolTurns === identicalToolCallPolicy.nudgeAt
             ) {
-              this.persistSystem(
+              await persistLlmOnlyReminder(
+                this.params.updateAction,
                 wrapInSystemReminder(
                   `You repeated identical tool calls ${consecutiveIdenticalToolTurns} times. Review the previous results and adjust the tool arguments or approach before continuing.`
                 ),
-                MessageVisibility.LLMOnly
+                {
+                  sessionId,
+                  harnessReminder: HarnessReminder.IdenticalToolCalls,
+                }
               );
             }
 
@@ -7264,10 +9649,13 @@ export class AgentLoop {
             );
           }
         } catch (error) {
-          if (isAbortError(error)) {
+          // A hook's stop reason can say "aborted"; the stop still ends the
+          // turn as the hook's, below.
+          if (!(error instanceof HookStopError) && isAbortError(error)) {
             wasCancelled = true;
             progressOutcome = AgentPhaseOutcome.Cancelled;
             this.persistSystem(ABORT_NOTICE_TEXT, MessageVisibility.UserOnly);
+            this.turnExit.ending = AgentTurnEnding.Cancelled;
             break;
           }
           throw error;
@@ -7288,279 +9676,338 @@ export class AgentLoop {
       // UX even on BYOK models, instead of BYOK provider guidance.
       const isFactoryQuota402 =
         isPaymentRequired402 && getFactoryDisplayable402Body(error) !== null;
-      const errorName = error instanceof Error ? error.name : undefined;
 
-      if (error instanceof HookStopError || errorName === 'HookStopError') {
-        shouldSkipEndOfLoopQueueDrain = true;
-        this.params.addMessage(
-          MessageRole.System,
-          getI18n().t('common:appMessages.executionStoppedByHook', {
-            message: errorMessage,
-          }),
-          { visibility: MessageVisibility.UserOnly }
-        );
-        ghosttyProgressMarkError();
+      if (error instanceof HookStopError) {
+        endsWithoutFollowUp = true;
+        this._hookStop = error;
+        this.turnExit.ending = AgentTurnEnding.HookStop;
+        progressOutcome = AgentPhaseOutcome.Error;
         this.setAgentIdle();
         telemetryClient.setModelId(null);
+        // A hook that stops the run ends the turn as an error carrying its
+        // stop reason, so exec reports a failure instead of an empty success.
         this.setState((prev) => ({
           ...prev,
           status: {
             ...prev.status,
-            executionStartTime: undefined,
             state: AgentStatusState.Idle,
           },
+          error: errorMessage,
+          errorCompletionReason: AgentTurnCompletionReason.Error,
         }));
+        this.emitTurnError({ error, turnSessionId });
         return true;
       }
 
-      if (error instanceof AgentAbortError || errorName === 'AgentAbortError') {
-        shouldSkipEndOfLoopQueueDrain = true;
-        this.params.addMessage(
-          MessageRole.System,
-          getI18n().t('common:appMessages.agentAbortedByHook', {
-            message: errorMessage,
-          }),
-          { visibility: MessageVisibility.UserOnly }
-        );
-        ghosttyProgressMarkError();
-        this.setAgentIdle();
-        telemetryClient.setModelId(null);
-        this.setState((prev) => ({
-          ...prev,
-          status: {
-            ...prev.status,
-            executionStartTime: undefined,
-            state: AgentStatusState.Idle,
-          },
-        }));
-        return true;
-      }
-
-      const errorCompletionReason = classifyAgentTurnCompletionReason(error);
-      const isManagedAuthError =
-        !modelConfig.isCustom && isAuthenticationError(error);
-      const errorModelIsCustom =
-        failedCompaction && failedCompaction.error === error
-          ? failedCompaction.isCustom
-          : modelConfig.isCustom;
-      const isManagedProxyGateForbidden =
-        !errorModelIsCustom && isProxyGateForbiddenError(error);
-      const gateLocale = isManagedProxyGateForbidden
-        ? resolveLocale({
-            saved: getSettingsService().getSettings().general?.locale,
-            candidates: [getI18n().language],
-          })
-        : undefined;
-      if (gateLocale) await loadLocale(gateLocale);
-      // Computed once for `state.error` and the AgentError notification;
-      // custom (BYOK) endpoints can return any body, so they keep the raw text.
-      const userMessage = isManagedProxyGateForbidden
-        ? getI18n().t('errors:agent.proxyGateForbidden', { lng: gateLocale })
-        : isRequestTooLargeError(error)
-          ? getI18n().t('errors:agent.requestTooLarge')
-          : undefined;
-
-      if (errorMessage.includes('Request was aborted')) {
-        logWarn('[Agent] Request was aborted by user', {
-          cause: error,
-        });
-      } else if (isManagedAuthError) {
-        logWarn('[Agent] Request failed due to authentication error', {
-          cause: error,
-        });
-      } else if (
-        isFactoryUsageLimitFailure({
-          modelId: modelSetting,
-          isPaymentRequired: isPaymentRequired402,
-          isFactoryQuota: isFactoryQuota402,
-        })
-      ) {
-        logWarn('[Agent] Request failed due to payment required', {
-          cause: error,
-        });
+      if (error instanceof SubmittedMessageNotSavedError) {
+        this.endTurnOnUnsavedSubmission(error, turnSessionId);
+        progressOutcome = AgentPhaseOutcome.Error;
+      } else if (error instanceof TurnRecordNotSavedError) {
+        endsWithoutFollowUp = true;
+        this.endTurnOnUnsavedRecord(error, turnSessionId);
+        progressOutcome = AgentPhaseOutcome.Error;
       } else {
-        logAgentException(error, '[Agent] runAgent error', {
-          severity: 'severe',
-          modelId: modelSetting,
-        });
-      }
+        const endedByContextLimitCompaction =
+          failedCompaction?.reason === CompactionReason.ContextLimit &&
+          failedCompaction.error === error;
+        const errorCompletionReason = endedByContextLimitCompaction
+          ? contextLimitCompactionFailureReason(error)
+          : classifyAgentTurnCompletionReason(error);
+        endsWithoutFollowUp ||= endedByContextLimitCompaction;
+        const isManagedAuthError =
+          !modelConfig.isCustom && isAuthenticationError(error);
+        // The sender can replace the model before it dispatches (a removed
+        // custom id, a retired model), so a refused request is read against
+        // the model the sender recorded on the error, not the one asked for.
+        const isProxyInvalidModel = isProxyInvalidModelError(error);
+        const refusedModel =
+          isProxyInvalidModel && error instanceof Error
+            ? LLMError.getSentModel(error)
+            : undefined;
+        const errorModelIsCustom =
+          refusedModel?.isCustomModel ??
+          (failedCompaction && failedCompaction.error === error
+            ? failedCompaction.isCustom
+            : modelConfig.isCustom);
+        const errorModelId =
+          refusedModel?.modelId ??
+          (failedCompaction && failedCompaction.error === error
+            ? (failedCompaction.refusedModelId ??
+              failedCompaction.modelId ??
+              modelSetting)
+            : modelSetting);
+        const isManagedProxyGateForbidden =
+          !errorModelIsCustom && isProxyGateForbiddenError(error);
+        const isManagedProxyInvalidModel =
+          !errorModelIsCustom && isProxyInvalidModel;
+        const proxyNoticeLocale =
+          isManagedProxyGateForbidden || isManagedProxyInvalidModel
+            ? await loadUserLocale(
+                getSettingsService().getSettings().general?.locale
+              )
+            : undefined;
+        // Computed once for `state.error` and the AgentError notification;
+        // custom (BYOK) endpoints can return any body, so they keep the raw text.
+        const reasoningEffortPolicyRejection = errorModelIsCustom
+          ? undefined
+          : getReasoningEffortPolicyRejectionMessage(error);
+        const userMessage =
+          reasoningEffortPolicyRejection ??
+          (isManagedProxyGateForbidden
+            ? getI18n().t('errors:agent.proxyGateForbidden', {
+                lng: proxyNoticeLocale,
+              })
+            : isManagedProxyInvalidModel
+              ? getI18n().t('errors:agent.modelNotAvailable', {
+                  lng: proxyNoticeLocale,
+                  model: getTuiModelDisplayInfo(errorModelId).displayName,
+                })
+              : isRequestTooLargeError(error)
+                ? getI18n().t('errors:agent.requestTooLarge')
+                : undefined);
 
-      this.setState((prev) => ({
-        ...prev,
-        error: isManagedAuthError
-          ? getI18n().t('errors:agent.authError', {
-              message: getAuthErrorMessage(),
-            })
-          : (userMessage ?? errorMessage),
-        // Classified here, at the catch site, because only the live error
-        // object still carries the machine-readable class (`.status`,
-        // `LLMError.getReason()`, the `cause` chain). Re-deriving the class
-        // from the flattened `error` string at the idle boundary collapses
-        // 402/403/network failures into the generic `Error` reason, which is
-        // how daemon-hosted automation runs recorded `agent_error` instead
-        // of their per-class run-failure reasons (AUT-2075).
-        errorCompletionReason,
-      }));
-      ghosttyProgressMarkError();
-      progressOutcome = AgentPhaseOutcome.Error;
-
-      const currentSessionId = getSessionService().getCurrentSessionId();
-      if (currentSessionId) {
-        agentEventBus.emit(AgentEvent.AgentError, {
-          error,
-          sessionId: currentSessionId,
-          userMessage,
-        });
-      }
-
-      // A leased-credential failure keeps the timeout or dropped connection
-      // that caused it as its `cause`; it needs the BYOK credential guidance,
-      // not the generic network or timeout copy.
-      const isLeasedCredentialError = isLeasedCredentialFailure(error);
-      const networkCause = isLeasedCredentialError
-        ? undefined
-        : classifyNetworkFailureCause(error);
-      if (isOverloadedError(error)) {
-        this.persistSystem(
-          getI18n().t('errors:agent.overloaded'),
-          MessageVisibility.UserOnly
-        );
-      } else if (isContentModerationError(error)) {
-        this.params.discardInFlightAssistantMessage?.();
-        const refusal =
-          error instanceof LLMContentModerationError ? error : undefined;
-        recordRefusalOutcome('ended', modelSetting, error);
-        logWarn('[Agent] Refusal surfaced to user', {
-          modelId: modelSetting,
-          refusalCategory: refusal?.refusalCategory,
-          refusalExplanation: refusal?.refusalExplanation,
-          source: 'agent_loop',
-        });
-        this.persistSystem(
-          getI18n().t('errors:agent.contentModeration'),
-          MessageVisibility.UserOnly
-        );
-      } else if (userMessage) {
-        this.persistSystem(userMessage, MessageVisibility.UserOnly);
-      } else if (error instanceof LLMEmptyResponseError) {
-        this.persistSystem(
-          error.getHumanReadableMessage(),
-          MessageVisibility.UserOnly
-        );
-      } else if (error instanceof LLMOutputDegenerationError) {
-        this.persistSystem(
-          error.getHumanReadableMessage(),
-          MessageVisibility.UserOnly
-        );
-      } else if (isManagedAuthError) {
-        this.persistSystem(getAuthErrorMessage(), MessageVisibility.UserOnly);
-      } else if (networkCause !== undefined) {
-        let endpointUrl: string | undefined;
-        if (modelConfig.isCustom) {
-          const byokModel = findCustomModel(
-            modelSetting,
-            getSettingsService().getCustomModels()
-          );
-          endpointUrl = byokModel?.baseUrl ?? undefined;
+        if (errorMessage.includes('Request was aborted')) {
+          logWarn('[Agent] Request was aborted by user', {
+            cause: error,
+          });
+        } else if (isManagedAuthError) {
+          logWarn('[Agent] Request failed due to authentication error', {
+            cause: error,
+          });
+        } else if (error instanceof DiskAdmissionRefusedError) {
+          endsWithoutFollowUp = true;
+          logWarn('[Agent] Turn refused on a full disk', { cause: error });
+        } else if (
+          isFactoryUsageLimitFailure({
+            modelId: modelSetting,
+            isPaymentRequired: isPaymentRequired402,
+            isFactoryQuota: isFactoryQuota402,
+          })
+        ) {
+          logWarn('[Agent] Request failed due to payment required', {
+            cause: error,
+          });
+        } else if (reasoningEffortPolicyRejection !== undefined) {
+          endsWithoutFollowUp = true;
+          // An organization policy decision, not an agent fault.
+          logWarn('[Agent] Request rejected by reasoning effort policy', {
+            modelId: modelSetting,
+          });
         } else {
-          endpointUrl = getProxyBaseURL(
-            modelSetting,
-            modelConfig.modelProvider,
-            getManagedLlmProxyUrls()
-          );
+          logAgentException(error, '[Agent] runAgent error', {
+            severity: 'severe',
+            modelId: isManagedProxyInvalidModel ? errorModelId : modelSetting,
+          });
         }
 
-        let host = getI18n().t('errors:agent.networkEndpointFallback');
-        try {
-          if (endpointUrl) {
-            host = new URL(endpointUrl).origin;
-          }
-        } catch {
-          // Keep the localized fallback when the configured endpoint is
-          // missing or malformed.
+        // A leased-credential failure keeps the timeout or dropped connection
+        // that caused it as its `cause`; it needs the BYOK credential guidance,
+        // not the generic network or timeout copy.
+        const isLeasedCredentialError = isLeasedCredentialFailure(error);
+        const errorCustomModel = findCustomModel(
+          errorModelId,
+          getSettingsService().getCustomModels()
+        );
+        // Read from the live error, beside the reason it is classified from.
+        this.turnExit.failureFacts = classifyLlmFailureFacts(error, {
+          // A summarizer refusal rethrown after its moderation fallback belongs
+          // to the model that refused, not to the fallback the gate flag follows.
+          isCustomModel:
+            failedCompaction &&
+            failedCompaction.error === error &&
+            failedCompaction.refusedModelId !== undefined
+              ? errorCustomModel !== null
+              : errorModelIsCustom === true,
+          modelId: errorModelId,
+          leasedCredentialFailure: isLeasedCredentialError,
+          apiKeyHelperTimeout: ModelInit.isApiKeyHelperTimeout(
+            error,
+            errorCustomModel
+          ),
+        });
+        if (isManagedProxyInvalidModel) {
+          this.turnExit.modelRefusal = userMessage;
         }
+        this.setState((prev) => ({
+          ...prev,
+          error: isManagedAuthError
+            ? getI18n().t('errors:agent.authError', {
+                message: getAuthErrorMessage(),
+              })
+            : (userMessage ?? errorMessage),
+          // Classified here, at the catch site, because only the live error
+          // object still carries the machine-readable class (`.status`,
+          // `LLMError.getReason()`, the `cause` chain). Re-deriving the class
+          // from the flattened `error` string at the idle boundary collapses
+          // 402/403/network failures into the generic `Error` reason, which is
+          // how daemon-hosted automation runs recorded `agent_error` instead
+          // of their per-class run-failure reasons (AUT-2075).
+          errorCompletionReason,
+        }));
+        ghosttyProgressMarkError();
+        progressOutcome = AgentPhaseOutcome.Error;
 
-        const networkMessage = getI18n().t(getNetworkErrorKey(networkCause), {
-          host,
-        });
-        this.persistSystem(networkMessage, MessageVisibility.UserOnly);
-      } else if (
-        ModelInit.isApiKeyHelperTimeout(
-          error,
-          findCustomModel(modelSetting, getSettingsService().getCustomModels())
-        )
-      ) {
-        this.persistSystem(error.message, MessageVisibility.UserOnly);
-      } else if (!isLeasedCredentialError && isTimeoutError(error)) {
-        this.persistSystem(
-          'The AI model timed out. Please retry or switch models with /model.',
-          MessageVisibility.UserOnly
-        );
-      } else if (
-        !isLeasedCredentialError &&
-        (errorMessage.includes('Connection error') ||
-          errorMessage.includes('fetch'))
-      ) {
-        this.persistSystem(
-          getI18n().t('errors:agent.networkError', {
-            message: errorMessage,
-          }),
-          MessageVisibility.UserOnly
-        );
-      } else if (modelConfig.isCustom && !isFactoryQuota402) {
-        const byokModel =
-          findCustomModel(
-            modelSetting,
-            getSettingsService().getCustomModels()
-          ) ?? null;
-        const mcpServerNames = Object.keys(
-          getMcpServiceIfCreated()?.listServers() ?? {}
-        )
-          .sort()
-          .join(', ');
+        this.emitTurnError({ error, turnSessionId, userMessage });
 
-        const { key, params } = selectByokErrorMessage({
-          error,
-          errorMessage,
-          customModel: byokModel,
-          mcpServerNames,
-        });
-        this.persistSystem(
-          getI18n().t(key, params),
-          MessageVisibility.UserOnly
-        );
-      } else if (errorMessage.includes('invalid_request_error')) {
-        const validationMatch = errorMessage.match(
-          /messages\.\d+\.content\.\d+: (.+)/
-        );
-        if (validationMatch) {
+        const networkCause = isLeasedCredentialError
+          ? undefined
+          : classifyNetworkFailureCause(error);
+        if (isOverloadedError(error)) {
           this.persistSystem(
-            getI18n().t('errors:agent.apiValidationErrorSpecific', {
-              detail: validationMatch[1],
-            }),
+            getI18n().t('errors:agent.overloaded'),
             MessageVisibility.UserOnly
           );
-        } else {
+        } else if (isContentModerationError(error)) {
+          this.retractInFlightAssistantMessage();
+          const refusal =
+            error instanceof LLMContentModerationError ? error : undefined;
+          recordRefusalOutcome('ended', modelSetting, error);
+          logWarn('[Agent] Refusal surfaced to user', {
+            modelId: modelSetting,
+            refusalCategory: refusal?.refusalCategory,
+            refusalExplanation: refusal?.refusalExplanation,
+            source: 'agent_loop',
+          });
           this.persistSystem(
-            getI18n().t('errors:agent.apiValidationErrorGeneric', {
+            getI18n().t('errors:agent.contentModeration'),
+            MessageVisibility.UserOnly
+          );
+        } else if (userMessage) {
+          this.persistSystem(userMessage, MessageVisibility.UserOnly);
+        } else if (error instanceof LLMEmptyResponseError) {
+          this.persistSystem(
+            error.getHumanReadableMessage(),
+            MessageVisibility.UserOnly
+          );
+        } else if (error instanceof LLMOutputDegenerationError) {
+          this.persistSystem(
+            error.getHumanReadableMessage(),
+            MessageVisibility.UserOnly
+          );
+        } else if (isManagedAuthError) {
+          this.persistSystem(getAuthErrorMessage(), MessageVisibility.UserOnly);
+        } else if (networkCause !== undefined) {
+          // Managed endpoints (api.factory.ai, a Prem host) are an
+          // implementation detail, so only a BYOK endpoint the user configured
+          // is named.
+          let host = getI18n().t('errors:agent.networkServerFallback');
+          if (modelConfig.isCustom) {
+            host = getI18n().t('errors:agent.networkEndpointFallback');
+            const byokModel = findCustomModel(
+              modelSetting,
+              getSettingsService().getCustomModels()
+            );
+            try {
+              if (byokModel?.baseUrl) {
+                host = new URL(byokModel.baseUrl).origin;
+              }
+            } catch {
+              // Keep the localized fallback when the configured endpoint is
+              // malformed.
+            }
+          }
+
+          const networkMessage = getI18n().t(getNetworkErrorKey(networkCause), {
+            host,
+          });
+          this.persistSystem(networkMessage, MessageVisibility.UserOnly);
+        } else if (
+          ModelInit.isApiKeyHelperTimeout(
+            error,
+            findCustomModel(
+              modelSetting,
+              getSettingsService().getCustomModels()
+            )
+          )
+        ) {
+          this.persistSystem(error.message, MessageVisibility.UserOnly);
+        } else if (!isLeasedCredentialError && isTimeoutError(error)) {
+          this.persistSystem(
+            'The AI model timed out. Please retry or switch models with /model.',
+            MessageVisibility.UserOnly
+          );
+        } else if (
+          !isLeasedCredentialError &&
+          (errorMessage.includes('Connection error') ||
+            errorMessage.includes('fetch'))
+        ) {
+          this.persistSystem(
+            getI18n().t('errors:agent.networkError', {
               message: errorMessage,
             }),
             MessageVisibility.UserOnly
           );
-        }
-      } else if (isPaymentRequired402) {
-        // Render the backend's `detail` verbatim when it set
-        // `displayToUser: true`; otherwise (e.g. BYOK upstream billing)
-        // surface the raw error text.
-        const factoryBody = getFactoryDisplayable402Body(error);
-        if (factoryBody) {
-          sessionService.markDisplayableCreditLimit402();
+        } else if (modelConfig.isCustom && !isFactoryQuota402) {
+          const byokModel =
+            findCustomModel(
+              modelSetting,
+              getSettingsService().getCustomModels()
+            ) ?? null;
+          const mcpServerNames = Object.keys(
+            getMcpServiceIfCreated()?.listServers() ?? {}
+          )
+            .sort()
+            .join(', ');
+
+          const { key, params } = selectByokErrorMessage({
+            error,
+            errorMessage,
+            customModel: byokModel,
+            mcpServerNames,
+          });
           this.persistSystem(
-            getI18n().t('errors:agent.tokenLimitReachedDetail', {
-              detail: factoryBody.detail,
-            }),
+            getI18n().t(key, params),
             MessageVisibility.UserOnly
           );
+        } else if (errorMessage.includes('invalid_request_error')) {
+          const validationMatch = errorMessage.match(
+            /messages\.\d+\.content\.\d+: (.+)/
+          );
+          if (validationMatch) {
+            this.persistSystem(
+              getI18n().t('errors:agent.apiValidationErrorSpecific', {
+                detail: validationMatch[1],
+              }),
+              MessageVisibility.UserOnly
+            );
+          } else {
+            this.persistSystem(
+              getI18n().t('errors:agent.apiValidationErrorGeneric', {
+                message: errorMessage,
+              }),
+              MessageVisibility.UserOnly
+            );
+          }
+        } else if (isPaymentRequired402) {
+          // Render the backend's `detail` verbatim when it set
+          // `displayToUser: true`; otherwise (e.g. BYOK upstream billing)
+          // surface the raw error text.
+          const factoryBody = getFactoryDisplayable402Body(error);
+          if (factoryBody && isNoActiveSubscription402Body(factoryBody)) {
+            // No plan is not a limit that resets, so skip the re-check advice
+            // and the "limit cleared" recovery note it arms.
+            this.persistSystem(
+              getI18n().t('errors:agent.noActiveSubscriptionDetail', {
+                detail: factoryBody.detail,
+              }),
+              MessageVisibility.UserOnly
+            );
+          } else if (factoryBody) {
+            sessionService.markDisplayableCreditLimit402();
+            this.persistSystem(
+              getI18n().t('errors:agent.tokenLimitReachedDetail', {
+                detail: factoryBody.detail,
+              }),
+              MessageVisibility.UserOnly
+            );
+          } else {
+            this.persistSystem(
+              getI18n().t('errors:agent.errorPrefix', {
+                message: errorMessage,
+              }),
+              MessageVisibility.UserOnly
+            );
+          }
         } else {
           this.persistSystem(
             getI18n().t('errors:agent.errorPrefix', {
@@ -7569,21 +10016,27 @@ export class AgentLoop {
             MessageVisibility.UserOnly
           );
         }
-      } else {
-        this.persistSystem(
-          getI18n().t('errors:agent.errorPrefix', {
-            message: errorMessage,
-          }),
-          MessageVisibility.UserOnly
-        );
       }
       telemetryClient.setModelId(null);
     } finally {
+      if (systemInfoRefreshOwed) sessionService.markSystemInfoRefreshNeeded();
+      // A send that fails never reaches onStreamingComplete, so the draft it
+      // opened is still the anchor that notices are spliced ahead of. Close
+      // it as an aborted stream's draft is closed, so notices added from
+      // here on, this turn's wrap-up included, are appended in the order
+      // they arrive. A completed or retracted draft is already closed, and
+      // this is a no-op.
+      this.params.finalizeAssistantMessage({ wasAborted: true });
       sessionService.endProviderRoutingTurn(
         providerRoutingTurnId,
         turnSessionId ?? null
       );
-      await wrapUpTurn();
+      try {
+        await wrapUpTurn();
+      } finally {
+        // After wrap-up, whose end-of-turn hooks still belong to the turn.
+        retireTurnCapture(openedTurnContext);
+      }
     }
 
     if (missionWrapUpFailure) {
@@ -7595,45 +10048,92 @@ export class AgentLoop {
     }
 
     if (queuedEndOfLoopMessage) {
-      this.stopHookActiveRef = false;
       this.runningRef = false;
-      return this.runAgentWithUserMessage(queuedEndOfLoopMessage);
+      const queuedMessage = queuedEndOfLoopMessage;
+      const openQueuedTurn = () =>
+        this.continueTurn({
+          message: queuedMessage.text,
+          content: queuedMessage.content,
+          images: queuedMessage.images,
+          files: queuedMessage.files,
+          outputFormat: queuedMessage.outputFormat,
+          messageId: queuedMessage.messageId,
+          hostTurnId,
+          coalesced: true,
+          role: queuedMessage.role,
+          visibility: queuedMessage.visibility,
+          requestId: queuedMessage.requestId,
+          userMessageSource: queuedMessage.userMessageSource,
+          sender: queuedMessage.sender,
+          author: queuedMessage.author,
+          mentions: queuedMessage.mentions,
+          docCommentThread: queuedMessage.docCommentThread,
+          activeFile: queuedMessage.activeFile,
+          literalText: queuedMessage.literalText,
+          boundSessionId: queuedMessage.boundSessionId,
+          replyTo: queuedMessage.replyTo,
+        });
+      // This call still runs inside the request of the turn that just ended,
+      // which another caller may have sent. The queued message opens a turn
+      // of its own, so that turn runs as the caller that queued it. A message
+      // whose caller is unknown keeps the ending turn's caller.
+      return queuedMessage.requestAttribution
+        ? runWithAttribution(queuedMessage.requestAttribution, openQueuedTurn)
+        : openQueuedTurn();
     }
 
     if (endOfTurnContinuationText) {
-      this.stopHookActiveRef = false;
       this.runningRef = false;
-      return this.runAgentWithUserMessage({
+      return this.continueTurn({
         message: endOfTurnContinuationText,
+        hostTurnId,
         providerRoutingTurnId,
         role: MessageRole.User,
         visibility: MessageVisibility.LLMOnly,
         structuredOutputObligation: this.structuredOutputObligation,
-        catalogContinuationSpent: catalogFollowUpSpent,
+        continuation: {
+          catalogContinuationSpent: catalogFollowUpSpent,
+          stopHookActive: false,
+          usageTurnAttribution,
+        },
       });
     }
 
     // Handle Stop hook continuation
     if (shouldContinueFromStopHook && stopHookReasonToInject) {
       logInfo('[Agent] Continuing with Stop hook reason', {
-        reason: stopHookReasonToInject,
+        length: stopHookReasonToInject.length,
       });
-
-      this.stopHookActiveRef = true;
 
       this.runningRef = false;
 
-      return this.runAgentWithUserMessage({
+      return this.continueTurn({
         message: stopHookReasonToInject,
+        messageId: getStopHookContinuationMessageId(generateUUID()),
+        hostTurnId,
         providerRoutingTurnId,
         structuredOutputObligation: this.structuredOutputObligation,
-        catalogContinuationSpent: catalogFollowUpSpent,
+        continuation: {
+          catalogContinuationSpent: catalogFollowUpSpent,
+          stopHookActive: true,
+          usageTurnAttribution,
+        },
       });
     }
 
-    this.stopHookActiveRef = false;
-
     return true;
+  }
+
+  // A queued-message, continuation or Stop-hook run continues the turn that
+  // dispatched it, so a stop since that run's call entered ends it too,
+  // including one that lands in the yield between wrap-up and this call.
+  private continueTurn(
+    userMessageRun: InternalUserMessageRunParams
+  ): Promise<boolean> {
+    return this.runAgentInternal(
+      { kind: AgentTurnKind.User, userMessageRun },
+      this.runStopGeneration
+    );
   }
 
   // ── MCP auth push reminders ──
@@ -7686,29 +10186,68 @@ export class AgentLoop {
    *
    * Durable first: a message in request-visible history that the transcript
    * never recorded would be answered once and then vanish on reload, while
-   * the in-memory copy kept suppressing its re-announcement. A failed append
-   * rejects with nothing published, so the caller's next chance re-derives
-   * the message from state that still shows it undelivered.
+   * the in-memory copy kept suppressing its re-announcement. Resolves whether
+   * the transcript took the row; one it did not take is published nowhere, so
+   * the caller's next chance re-derives the message from state that still
+   * shows it undelivered. `sessionId` is the session of the turn the row is
+   * for: no transcript takes the row if another session is current at the
+   * call, and an admitted row is written to that session's transcript and
+   * shown only while that session is current.
    */
-  private async appendLlmOnlyContextMessage(
+  private appendLlmOnlyContextMessage(
+    sessionId: string,
     id: string,
-    text: string
-  ): Promise<void> {
-    const content: ContentBlock[] = [
-      { type: MessageContentBlockType.Text, text },
-    ];
-    await getSessionService().appendMessage(
-      {
-        id,
-        role: MessageRole.User,
-        content,
-        visibility: MessageVisibility.LLMOnly,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-      { compactionSummaryId: this.lastSummaryRef?.id }
+    content: ContentBlock[]
+  ): Promise<boolean> {
+    return persistThenPublish(
+      this.params.updateAction,
+      buildLlmOnlyContextRow(id, content),
+      { compactionSummaryId: this.lastSummaryRef?.id, sessionId }
     );
-    this.params.updateAction({ type: 'ADD_CONTEXT_MESSAGE', id, content });
+  }
+
+  /**
+   * Store the warning a gate read in this session unless the rows in view
+   * already say it, then the user's line, so the user is told only what the
+   * transcript holds. Then store the update that MCP has recovered since the
+   * latest warning in view, that one included. Each is a row of its own: a
+   * turn that answers a stored prompt or resumes pending tools stores no
+   * context row to carry one.
+   */
+  private async settleMcpReadiness(
+    warning: McpStatusWarning | undefined,
+    sessionId: string
+  ): Promise<void> {
+    // What both readiness planners read: the session's rows after its summary.
+    const history = {
+      sessionId,
+      getRawHistory: () => this.params.getRawConversationHistory(),
+      getSummaryAnchor: () => this.lastSummaryRef,
+    };
+    const storeForModel = (
+      text: string,
+      harnessReminder?: HarnessReminder
+    ): Promise<boolean> =>
+      persistLlmOnlyReminder(this.params.updateAction, text, {
+        compactionSummaryId: this.lastSummaryRef?.id,
+        sessionId,
+        harnessReminder,
+      });
+    if (
+      warning &&
+      isMcpStatusWarningOwed(warning, history) &&
+      (await storeForModel(warning.llmContext))
+    ) {
+      await persistThenPublish(
+        this.params.updateAction,
+        buildSystemNotice(warning.notice, MessageVisibility.UserOnly),
+        { sessionId }
+      );
+    }
+    const [recovery] = await buildMcpReadinessRecoveryContext(history);
+    if (recovery) {
+      await storeForModel(recovery.text, HarnessReminder.McpReadinessRecovery);
+    }
   }
 
   /**
@@ -7716,7 +10255,7 @@ export class AgentLoop {
    * the reminder was appended so the caller can latch it for the rest of the
    * turn.
    */
-  private async maybeAppendTodoSuggestion(): Promise<boolean> {
+  private async maybeAppendTodoSuggestion(sessionId: string): Promise<boolean> {
     try {
       const sessionService = getSessionService();
       const history = this.params.getConversationHistory();
@@ -7748,13 +10287,16 @@ export class AgentLoop {
       ) {
         return false;
       }
-      await this.appendLlmOnlyContextMessage(
+      return await this.appendLlmOnlyContextMessage(
+        sessionId,
         `todo-suggest-${generateUUID()}`,
-        wrapInSystemReminder(
-          TODO_WRITE_NOT_CALLED_REMINDER[getEffectiveToolExecutionMode()]
-        )
+        [
+          {
+            type: MessageContentBlockType.Text,
+            text: buildTodoWriteSuggestion(getEffectiveToolExecutionMode()),
+          },
+        ]
       );
-      return true;
     } catch (error) {
       logWarn('[Agent] Failed to append mid-turn todo suggestion', {
         errorMessage: error instanceof Error ? error.message : 'Unknown error',
@@ -7768,7 +10310,9 @@ export class AgentLoop {
    * after each tool batch so a long-running turn is nudged as soon as it
    * crosses the threshold.
    */
-  private async maybeAppendStaleTodoReminder(): Promise<boolean> {
+  private async maybeAppendStaleTodoReminder(
+    sessionId: string
+  ): Promise<boolean> {
     try {
       const sessionService = getSessionService();
       const latestTodoState = sessionService.getLatestTodoState();
@@ -7794,11 +10338,16 @@ export class AgentLoop {
         return false;
       }
 
-      await this.appendLlmOnlyContextMessage(
+      return await this.appendLlmOnlyContextMessage(
+        sessionId,
         `todo-stale-${generateUUID()}`,
-        buildStaleTodoReminder(toolCallsSinceLastTodo)
+        [
+          {
+            type: MessageContentBlockType.Text,
+            text: buildStaleTodoReminder(toolCallsSinceLastTodo),
+          },
+        ]
       );
-      return true;
     } catch (error) {
       logWarn('[Agent] Failed to append mid-turn stale todo reminder', {
         errorMessage: error instanceof Error ? error.message : 'Unknown error',
@@ -7814,7 +10363,7 @@ export class AgentLoop {
    */
   private planCatalogAnnouncement(
     retainedHistory: readonly FactoryDroidMessage[],
-    prepared: Awaited<ReturnType<typeof prepareDeferredToolsForTurn>>
+    prepared: PreparedDeferredTools
   ): string | null {
     if (!isUnifiedCatalogReminder(prepared.reminder)) {
       return prepared.reminder !== '' &&
@@ -7827,6 +10376,7 @@ export class AgentLoop {
     const announcement = planUnifiedCatalogAnnouncement(
       retainedHistory,
       prepared.reminder,
+      prepared.toolExecutionMode,
       // A source's removals are only trustworthy when the snapshot saw that
       // source's whole catalog; otherwise absence means "not visible yet"
       // for that source alone.
@@ -7837,13 +10387,65 @@ export class AgentLoop {
     // add/remove/re-add oscillation the re-add delta is deliberately
     // byte-identical to the original add, and substring matching the
     // retained slice would suppress it forever. Guard only against exact
-    // repetition of the ledger's newest block.
+    // repetition of the newest block of the ledger the snapshot was built
+    // for.
     const lastCatalogBlock = lastReminderTextMatching(
       retainedHistory,
       (text) =>
-        isUnifiedToolsReminder(text) || isUnifiedToolsDeltaReminder(text)
+        (isUnifiedToolsReminder(text) || isUnifiedToolsDeltaReminder(text)) &&
+        catalogLedgerOf(text) === prepared.toolExecutionMode
     );
     return announcement.text === lastCatalogBlock ? null : announcement.text;
+  }
+
+  /**
+   * Append the catalog block `prepared` earns against the retained ledger of
+   * its mode. False when it earned one that could not be appended.
+   */
+  private async appendCatalogAnnouncement(
+    sessionId: string,
+    prepared: PreparedDeferredTools
+  ): Promise<boolean> {
+    const history = this.params.getConversationHistory();
+    const announcement = this.planCatalogAnnouncement(
+      history.slice(resolveSummarySuffixStart(history, this.lastSummaryRef)),
+      prepared
+    );
+    return (
+      announcement === null ||
+      (await this.appendLlmOnlyContextMessage(
+        sessionId,
+        `tool-catalog-update-${generateUUID()}`,
+        [{ type: MessageContentBlockType.Text, text: announcement }]
+      ))
+    );
+  }
+
+  /**
+   * Build the catalog for the mode a request runs in, when the turn's was
+   * built for another, and append what that mode's ledger lacks. Null when
+   * the build failed or the transcript refused the row: the catalog and the
+   * tools it offered are taken together or not at all, so a later append is
+   * never compared with a set the model was not shown.
+   */
+  private async prepareCatalogForRequestMode(
+    sessionId: string,
+    turnId: string | undefined
+  ): Promise<PreparedDeferredTools | null> {
+    try {
+      const prepared = await prepareDeferredToolsForTurn(sessionId, turnId);
+      return (await this.appendCatalogAnnouncement(sessionId, prepared))
+        ? prepared
+        : null;
+    } catch (error) {
+      logWarn(
+        '[Agent] Failed to rebuild the tool catalog for a changed tool execution mode',
+        {
+          error: error instanceof Error ? error.message : 'Unknown error',
+        }
+      );
+      return null;
+    }
   }
 
   /**
@@ -7870,7 +10472,7 @@ export class AgentLoop {
   }): Promise<{
     offered: LateToolCatalogToolNames;
     observed: LateToolCatalogToolNames;
-    reminder: string | null;
+    catalog: PreparedDeferredTools | null;
     earnedBy: readonly LateToolCatalogSource[];
     pending: readonly LateToolCatalogSettlement[];
   }> {
@@ -7892,13 +10494,12 @@ export class AgentLoop {
     const unchanged = {
       offered: params.offered,
       observed: params.observed,
-      reminder: null,
+      catalog: null,
       earnedBy: [],
       pending,
     };
     if (!changed) return unchanged;
-    let offered: LateToolCatalogToolNames;
-    let reminder: string;
+    let prepared: PreparedDeferredTools;
     // Resolutions the rebuild itself started (the connector owner revisits a
     // listing that settled unavailable once its cooldown allows) and returned
     // before they landed. Read before the announcement is persisted: a
@@ -7924,38 +10525,31 @@ export class AgentLoop {
         if (settlement !== null) started.push(settlement);
       }
     };
+    const keepSnapshots = () => {
+      collectStarted();
+      return { ...unchanged, pending: [...pending, ...started] };
+    };
     try {
-      const history = this.params.getConversationHistory();
-      const prepared = await prepareDeferredToolsForTurn(
-        this.params.getRawConversationHistory(),
+      prepared = await prepareDeferredToolsForTurn(
         params.sessionId,
         params.turnId
       );
-      offered = prepared.offeredToolNames;
-      reminder = prepared.reminder;
       collectStarted();
-      const announcement = this.planCatalogAnnouncement(
-        history.slice(resolveSummarySuffixStart(history, this.lastSummaryRef)),
-        prepared
-      );
-      if (announcement !== null) {
-        await this.appendLlmOnlyContextMessage(
-          `tool-catalog-update-${generateUUID()}`,
-          announcement
-        );
+      if (!(await this.appendCatalogAnnouncement(params.sessionId, prepared))) {
+        return keepSnapshots();
       }
     } catch (error) {
       logWarn('[Agent] Failed to announce the settled tool catalog', {
         sessionId: params.sessionId,
         cause: error,
       });
-      collectStarted();
-      return { ...unchanged, pending: [...pending, ...started] };
+      return keepSnapshots();
     }
+    const offered = prepared.offeredToolNames;
     return {
       offered,
       observed,
-      reminder,
+      catalog: prepared,
       earnedBy: LATE_TOOL_CATALOG_SOURCES.filter((source) =>
         addsToolNames(offered[source], params.offered[source])
       ),
@@ -7975,8 +10569,8 @@ export class AgentLoop {
     this.mcpAuthStateDirty = false;
     try {
       const owningSessionId = this.mcpAuthReminderSessionId;
+      if (owningSessionId === null) return;
       const isOwningSessionCurrent = () =>
-        owningSessionId !== null &&
         getSessionService().getCurrentSessionId() === owningSessionId;
       if (!isOwningSessionCurrent()) {
         return;
@@ -8010,14 +10604,15 @@ export class AgentLoop {
         this.lastMcpAuthPlanFingerprint = fingerprint;
         return;
       }
-      await this.appendLlmOnlyContextMessage(
+      const stored = await this.appendLlmOnlyContextMessage(
+        owningSessionId,
         `mcp-auth-status-${generateUUID()}`,
-        text
+        [{ type: MessageContentBlockType.Text, text }]
       );
-      // Recorded only after the durable write: a thrown append must not arm
-      // the skip and strand an unannounced state until the next fingerprint
-      // change.
-      this.lastMcpAuthPlanFingerprint = fingerprint;
+      // Recorded only after the durable write: an unstored reminder must not
+      // arm the skip and strand an unannounced state until the next
+      // fingerprint change.
+      if (stored) this.lastMcpAuthPlanFingerprint = fingerprint;
     } catch (error) {
       logWarn('[Agent] Failed to append MCP auth reminder update', {
         errorMessage: error instanceof Error ? error.message : 'Unknown error',
@@ -8041,6 +10636,7 @@ export class AgentLoop {
       });
     }
     this.compactionAbortRef = null;
+    this.machinesNoticeAbortRef?.abort();
 
     // Cancel running tools and resolve pending confirmations
     this.toolExecutor.cancelAllTools().catch((error) => {

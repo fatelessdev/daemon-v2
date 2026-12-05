@@ -1,7 +1,8 @@
-import { evaluationErrorMessage } from '@/tools/executors/client/evaluations/shared';
+import { toError } from '@factory/utils/errors';
+
 import {
   checkTasks,
-  verifyTask,
+  verifyTasks,
 } from '@/tools/executors/client/evaluations/task-verification';
 import { exitWithCode } from '@/utils/exitWithCode';
 
@@ -9,7 +10,7 @@ import { exitWithCode } from '@/utils/exitWithCode';
 async function report(action: () => Promise<{ ok: boolean }>): Promise<void> {
   const result = await action().catch((error: unknown) => ({
     ok: false,
-    error: evaluationErrorMessage(error),
+    error: toError(error).message,
   }));
   process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   await exitWithCode(result.ok ? 0 : 1);
@@ -32,10 +33,19 @@ export async function runCheck(
 }
 
 export async function runVerify(
-  options: Parameters<typeof verifyTask>[0]
+  options: Parameters<typeof verifyTasks>[0]
 ): Promise<void> {
   await report(async () => {
-    const { verified, ...result } = await verifyTask(options);
-    return { ok: verified, ...result };
+    const results = await verifyTasks(options);
+    const { tasks, all, sample } = options.selection;
+    // One named task keeps the single-task shape the dataset skills read.
+    if (tasks.length === 1 && !all && sample === undefined) {
+      const [{ verified, ...result }] = results;
+      return { ok: verified, ...result };
+    }
+    return {
+      ok: results.every((result) => result.verified),
+      tasks: results,
+    };
   });
 }

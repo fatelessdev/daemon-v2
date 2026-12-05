@@ -3,6 +3,7 @@ import * as path from 'node:path';
 
 import {
   CONFIG_SYNC_MAX_BATCH_ITEMS,
+  CONFIG_SYNC_MAX_BATCH_RESPONSE_BYTES,
   CONFIG_SYNC_MAX_REQUEST_BYTES,
   ConfigItemIdSchema,
   ConfigItemCategory,
@@ -10,14 +11,18 @@ import {
 } from '@factory/common/api/config-sync';
 import { HookSettingsSchema } from '@factory/common/settings';
 import { DaemonConfigSyncFailureReason as ConfigSyncFailureReason } from '@factory/droid-sdk-core/protocol/daemon';
-import { logWarn } from '@factory/logging';
+import { logInfo, logWarn } from '@factory/logging';
 import { assertNever } from '@factory/utils/errors';
 import { canonicalJsonStringify } from '@factory/utils/json';
 
+import { getFactoryHomeOperationalPath } from '../../../cli/src/home';
+import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
 import { ConfigItemInstaller } from './ConfigItemInstaller';
 import { ConfigPublication } from './ConfigPublication';
 import { ConfigPublicationBatch } from './ConfigPublicationBatch';
+import { ConfigPullAccess } from './ConfigPullAccess';
 import {
+  assertConfigSyncLifetime,
   isConfigItemSyncAvailable,
   openConfigSyncAccess,
 } from './ConfigSyncAccess';
@@ -32,7 +37,11 @@ import {
   ConfigPreviewPurpose,
   ConfigConflictReason,
 } from './enums';
-import { ConfigSyncApiError, ConfigSyncError } from './errors';
+import {
+  ConfigImportBlockedError,
+  ConfigSyncApiError,
+  ConfigSyncError,
+} from './errors';
 import { createConfigDirectory, parseConfigDocument } from './files';
 import {
   ConfigRuntimeMetadataSchema,
@@ -45,8 +54,7 @@ import {
   readConfigRevision,
   getConfigSyncFailure,
 } from './utils';
-import { getFactoryHomeOperationalPath } from '../../../cli/src/home';
-import { waitForCloudOperation } from '../cloudSync/CloudSyncAccess';
+import { assertValidConfigItem } from './validation';
 
 import type { ConfigCaptureScope } from './capture';
 import type {
@@ -81,11 +89,13 @@ import type {
   ConfigBatchApproval,
   ConfigPublicationPage,
   ConfigBatchOutcome,
+  ConfigSyncFailure,
 } from './types';
 import type {
   ConfigPayloadFile,
   ConfigReadResponse,
   ConfigSnapshotReference,
+  ConfigItemSummary,
 } from '@factory/common/api/config-sync';
 
 type ConfigObservationOptions = {
@@ -93,6 +103,13 @@ type ConfigObservationOptions = {
   discovered?: ConfigDiscoveredSource[];
   purpose?: ConfigPreviewPurpose;
 };
+
+/** A plugin that could not be prepared was never installed, so the files-only preface would mislead. */
+function filesOnlyMessage(failure: ConfigSyncFailure): string {
+  return failure.reason === ConfigSyncFailureReason.PluginUnavailable
+    ? failure.message
+    : `Working files were installed, but activation did not complete. ${failure.message}`;
+}
 
 /** Explicit UI operations and daemon startup Pull share user-level scope and storage. */
 export class ConfigItemManager {
@@ -114,63 +131,60 @@ export class ConfigItemManager {
     intent: ConfigAccessIntent,
     action: (
       access: ConfigAccess,
-      workspace: ConfigSyncWorkspace
+      workspace: ConfigSyncWorkspace,
+      deadline: number
     ) => Promise<T>,
     options: {
       timeoutMs?: number;
+      deadline?: number;
       signal?: AbortSignal;
       drain?: () => Promise<void>;
+      parentAccess?: ConfigPullAccess;
     } = {}
   ): Promise<T> {
     const controller = new AbortController();
     const deadline = Math.min(
-      Date.now() + Math.min(options.timeoutMs ?? 30_000, 30_000),
-      this.deadline
+      Date.now() + (options.timeoutMs ?? 30_000),
+      options.deadline ?? Infinity,
+      this.deadline,
+      options.parentAccess?.deadline ?? Infinity
     );
-    const timer = setTimeout(
-      () => controller.abort(),
-      Math.max(0, deadline - Date.now())
-    );
+    const expire = () =>
+      controller.abort(
+        new ConfigSyncError(
+          'Configuration operation deadline expired',
+          ConfigSyncFailureReason.Expired
+        )
+      );
+    const timer = setTimeout(expire, Math.max(0, deadline - Date.now()));
     const signal = AbortSignal.any([
       controller.signal,
       ...(this.options.signal ? [this.options.signal] : []),
       ...(options.signal ? [options.signal] : []),
+      ...(options.parentAccess ? [options.parentAccess.guard.signal] : []),
     ]);
     let access: ConfigAccess | undefined;
     try {
-      access = await openConfigSyncAccess(
-        {
-          ...this.options,
-          signal,
-          deadline,
-        },
-        intent
-      );
+      const parent = options.parentAccess;
+      access = parent
+        ? await parent.child({ intent, signal, deadline })
+        : await openConfigSyncAccess(
+            { ...this.options, signal, deadline },
+            intent
+          );
       await createConfigDirectory(this.options.root, signal);
-      const workspace = new ConfigSyncWorkspace(
-        this.options.root,
-        access.scope
+      const workspace =
+        parent?.workspace ??
+        new ConfigSyncWorkspace(this.options.root, access.scope);
+      return await waitForCloudOperation(
+        action(access, workspace, deadline),
+        signal
       );
-      return await waitForCloudOperation(action(access, workspace), signal);
     } catch (error) {
-      if (Date.now() >= deadline)
-        throw new ConfigSyncError(
-          'Configuration operation deadline expired',
-          ConfigSyncFailureReason.Expired
-        );
-      // Watcher and cohort cancellation can surface as generic transport errors.
-      // Keep the owner's classified failure without forwarding arbitrary abort data.
-      const cancellation: unknown = signal.aborted
-        ? signal.reason
-        : access?.guard.signal.aborted
-          ? access.guard.signal.reason
-          : undefined;
-      if (cancellation instanceof ConfigSyncError) throw cancellation;
-      if (signal.aborted)
-        throw new ConfigSyncError(
-          'Configuration operation deadline expired',
-          ConfigSyncFailureReason.Expired
-        );
+      assertConfigSyncLifetime(
+        access ? AbortSignal.any([signal, access.guard.signal]) : signal,
+        deadline
+      );
       throw error;
     } finally {
       controller.abort();
@@ -844,13 +858,16 @@ export class ConfigItemManager {
           )
             continue;
           const { item } = entry.local;
-          references.set(`${item.itemId}:head`, { itemId: item.itemId });
+          const reference = { itemId: item.itemId };
+          references.set(ConfigSyncReader.snapshotKey(reference), reference);
         }
         const snapshots = await ConfigSyncReader.snapshots(access.client, [
           ...references.values(),
         ]);
         const read = async (itemId: string, revision?: string) => {
-          const snapshot = snapshots.get(`${itemId}:${revision ?? 'head'}`);
+          const snapshot = snapshots.get(
+            ConfigSyncReader.snapshotKey({ itemId, revision })
+          );
           if (!snapshot) throw new ConfigSyncApiError(404);
           if (snapshot instanceof ConfigSyncApiError) throw snapshot;
           return snapshot;
@@ -1295,18 +1312,28 @@ export class ConfigItemManager {
     });
   }
 
-  private installer(
-    deadline?: number,
-    signal?: AbortSignal
-  ): ConfigItemInstaller {
+  private installer({
+    deadline,
+    signal,
+    parentAccess,
+    refreshSettings,
+  }: {
+    deadline?: number;
+    signal?: AbortSignal;
+    parentAccess?: ConfigPullAccess;
+    refreshSettings?: (itemId: string) => void;
+  } = {}): ConfigItemInstaller {
     const expiresAt = deadline ?? Math.min(this.deadline, Date.now() + 30_000);
     return new ConfigItemInstaller(
       this.options,
-      async (action) =>
+      async (action, operationOptions) =>
         await this.operation(ConfigAccessIntent.Pull, action, {
-          timeoutMs: expiresAt - Date.now(),
+          ...operationOptions,
+          deadline: expiresAt,
           signal,
-        })
+          parentAccess,
+        }),
+      refreshSettings
     );
   }
 
@@ -1314,14 +1341,62 @@ export class ConfigItemManager {
     timeoutMs = CONFIG_SYNC_PULL_TIMEOUT_MS,
     completed = new Map<string, ConfigPullReceipt>(),
   }: ConfigPullOptions = {}): Promise<ConfigPullReport> {
-    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0)
-      throw new ConfigSyncError(
-        'Configuration pull budget must be positive and finite',
-        ConfigSyncFailureReason.InvalidInput
-      );
-    const deadline = Math.min(this.deadline, Date.now() + timeoutMs);
+    const access = await ConfigPullAccess.open({ ...this.options, timeoutMs });
+    return await access.run(async () => {
+      const changedItems = new Set<string>();
+      let refreshFailure: ConfigSyncFailure | undefined;
+      let report: ConfigPullReport;
+      try {
+        report = await this.pullWithAccess(
+          access,
+          access.deadline,
+          completed,
+          (itemId) => {
+            changedItems.add(itemId);
+          }
+        );
+      } finally {
+        // Every installer has drained its writes before refreshing, even on cancellation.
+        if (changedItems.size) {
+          try {
+            this.options.settingsManager.refresh({ scope: 'local' });
+          } catch (error) {
+            completed.clear();
+            refreshFailure = getConfigSyncFailure(error);
+            logWarn('Configuration Pull settings refresh did not complete', {
+              reason: refreshFailure.reason,
+            });
+          }
+        }
+      }
+      if (refreshFailure)
+        report.items = report.items.map((item) =>
+          changedItems.has(item.itemId) &&
+          (item.status === 'updated' ||
+            item.status === 'unpublished' ||
+            item.status === 'unchanged')
+            ? {
+                itemId: item.itemId,
+                status: 'unavailable',
+                message: `Working files were installed, but settings refresh did not complete. ${refreshFailure.message}`,
+              }
+            : item
+        );
+      return report;
+    });
+  }
+
+  /** One admission covers this attempt; child operations retain their own deadlines and write guards. */
+  private async pullWithAccess(
+    parentAccess: ConfigPullAccess,
+    deadline: number,
+    completed: Map<string, ConfigPullReceipt>,
+    refreshSettings: (itemId: string) => void
+  ): Promise<ConfigPullReport> {
     let tracking: Promise<ConfigFollow[]> | undefined;
+    const retry: { failure?: ConfigSyncFailure } = {};
     const report: ConfigPullReport = { items: [] };
+    const heads = new Map<string, ConfigItemSummary>();
     const { items, directory } = await this.operation(
       ConfigAccessIntent.Pull,
       async (access, workspace) => {
@@ -1335,6 +1410,7 @@ export class ConfigItemManager {
         do {
           const page = await access.client.list({ cursor, limit: 100 });
           for (const item of page.items) {
+            heads.set(item.itemId.toLowerCase(), item);
             if (item.isDeleted || known.has(item.itemId)) continue;
             sources ??= await this.sources();
             const source = sources.find(
@@ -1383,19 +1459,31 @@ export class ConfigItemManager {
           if (cursor && cursors.has(cursor)) throw new ConfigSyncApiError(502);
           if (cursor) cursors.add(cursor);
         } while (cursor);
-        access.guard.assertCanCommit();
+        await access.guard.beforeCommit();
         tracking = workspace.followMissing(missing, access.guard);
         return {
           items: await tracking,
           directory: workspace.directory,
         };
       },
-      { timeoutMs: deadline - Date.now() }
+      { parentAccess }
     ).finally(async () => {
       // Discovery can enter a follow write before its admission is cancelled.
       if (tracking) await Promise.allSettled([tracking]);
     });
-    const installer = this.installer(deadline);
+    const totalCount = items.length + report.items.length;
+    const recordResults = (results: ConfigPullReport['items']) => {
+      report.items.push(...results);
+      logInfo('Configuration Pull progress', {
+        processedCount: report.items.length,
+        totalCount,
+      });
+    };
+    const installer = this.installer({
+      deadline,
+      parentAccess,
+      refreshSettings,
+    });
     const assertScope = (workspace: ConfigSyncWorkspace) => {
       if (workspace.directory !== directory)
         throw new ConfigSyncError(
@@ -1403,8 +1491,6 @@ export class ConfigItemManager {
           ConfigSyncFailureReason.ScopeChanged
         );
     };
-    const key = (item: ConfigFollow) =>
-      `${item.itemId.toLowerCase()}:${item.pin ?? 'head'}`;
     let useBatch = true;
     for (
       let offset = 0;
@@ -1438,7 +1524,10 @@ export class ConfigItemManager {
         // Distinct saved spellings can normalize to the same wire reference.
         const requested = [
           ...new Map(
-            remaining.map(({ item, reference }) => [key(item), reference])
+            remaining.map(({ reference }) => [
+              ConfigSyncReader.snapshotKey(reference),
+              reference,
+            ])
           ).values(),
         ];
         const page = useBatch
@@ -1447,40 +1536,106 @@ export class ConfigItemManager {
               async (access, workspace) => {
                 assertScope(workspace);
                 try {
-                  const snapshots = await ConfigSyncReader.snapshotPage(
-                    access.client,
-                    requested
+                  const cached = {
+                    snapshots: new Map<string, ConfigMergeBase>(),
+                    bytes: 0,
+                  };
+                  for (let index = 0; index < currentItems.length; index += 4)
+                    await Promise.all(
+                      currentItems
+                        .slice(index, index + 4)
+                        .map(async ({ item, reference }) => {
+                          access.guard.assertCanCommit();
+                          try {
+                            const record = await workspace.load(item);
+                            if (!record) return;
+                            const retained = ConfigSyncReader.retainedSnapshot({
+                              item,
+                              head: heads.get(item.itemId.toLowerCase()),
+                              record,
+                              remainingBytes:
+                                CONFIG_SYNC_MAX_BATCH_RESPONSE_BYTES -
+                                cached.bytes,
+                            });
+                            if (retained) {
+                              cached.snapshots.set(
+                                ConfigSyncReader.snapshotKey(reference),
+                                retained.snapshot
+                              );
+                              cached.bytes += retained.bytes;
+                            }
+                          } catch (error) {
+                            // The item's normal observation reports unreadable local state.
+                            logWarn(
+                              'Configuration retained snapshot cannot be reused',
+                              {
+                                reason: getConfigSyncFailure(error).reason,
+                              }
+                            );
+                          }
+                        })
+                    );
+                  const unread = requested.filter(
+                    (reference) =>
+                      !cached.snapshots.has(
+                        ConfigSyncReader.snapshotKey(reference)
+                      )
                   );
+                  const snapshots = unread.length
+                    ? await ConfigSyncReader.snapshotPage(access.client, unread)
+                    : {
+                        snapshots: new Map<
+                          string,
+                          ConfigReadResponse | ConfigSyncApiError
+                        >(),
+                        remaining: [],
+                      };
+                  await access.guard.beforeCommit();
                   const parallelDirectories = new Map<string, string>();
                   const configRoot = this.options.settingsManager.getUserPath();
-                  for (const { item } of currentItems) {
-                    access.guard.assertCanCommit();
-                    const snapshot = snapshots.snapshots.get(key(item));
-                    if (!snapshot || snapshot instanceof ConfigSyncApiError)
-                      continue;
-                    try {
-                      const remote = readConfigRevision(
-                        snapshot,
-                        item,
-                        item.pin
-                      );
-                      const target = await workspace.parallelSkillDirectory({
-                        item,
-                        state: remote.state,
-                        configRoot,
-                      });
-                      if (target) parallelDirectories.set(key(item), target);
-                    } catch (error) {
-                      // Eligibility must not turn an item-local failure into a failed page.
-                      logWarn(
-                        'Configuration installation will remain serialized',
-                        {
-                          reason: getConfigSyncFailure(error).reason,
-                        }
-                      );
-                    }
-                  }
-                  return { ...snapshots, parallelDirectories };
+                  for (let index = 0; index < currentItems.length; index += 4)
+                    await Promise.all(
+                      currentItems
+                        .slice(index, index + 4)
+                        .map(async ({ item, reference }) => {
+                          access.guard.assertCanCommit();
+                          const key = ConfigSyncReader.snapshotKey(reference);
+                          try {
+                            let remote = cached.snapshots.get(key);
+                            if (!remote) {
+                              const snapshot = snapshots.snapshots.get(key);
+                              if (
+                                !snapshot ||
+                                snapshot instanceof ConfigSyncApiError
+                              )
+                                return;
+                              remote = readConfigRevision(
+                                snapshot,
+                                item,
+                                item.pin
+                              );
+                            }
+                            const target =
+                              await workspace.parallelSkillDirectory({
+                                item,
+                                state: remote.state,
+                                configRoot,
+                              });
+                            if (target) parallelDirectories.set(key, target);
+                          } catch (error) {
+                            // Eligibility must not turn an item-local failure into a failed page.
+                            logWarn(
+                              'Configuration installation will remain serialized',
+                              { reason: getConfigSyncFailure(error).reason }
+                            );
+                          }
+                        })
+                    );
+                  return {
+                    ...snapshots,
+                    cached: cached.snapshots,
+                    parallelDirectories,
+                  };
                 } catch (error) {
                   access.guard.assertCanCommit();
                   if (
@@ -1498,26 +1653,27 @@ export class ConfigItemManager {
                   return undefined;
                 }
               },
-              { timeoutMs: deadline - Date.now() }
+              { parentAccess }
             )
           : undefined;
         if (!page) useBatch = false;
         const deferred = new Set(
-          page?.remaining.map(
-            ({ itemId, revision }) => `${itemId}:${revision ?? 'head'}`
-          )
+          page?.remaining.map(ConfigSyncReader.snapshotKey)
         );
         const pullItem = async ({
           item,
+          reference,
           itemInstaller,
           parallelDirectory,
           signal,
         }: {
           item: ConfigFollow;
+          reference: ConfigSnapshotReference;
           itemInstaller: ConfigItemInstaller;
           parallelDirectory?: string;
           signal?: AbortSignal;
         }): Promise<ConfigPullReport['items'][number]> => {
+          const key = ConfigSyncReader.snapshotKey(reference);
           const progress: {
             phase: 'local' | 'read' | 'reconcile' | 'activate';
           } = {
@@ -1532,12 +1688,17 @@ export class ConfigItemManager {
               access.guard.assertCanCommit();
               const observed = await this.observedFollow(item, workspace);
               progress.phase = 'read';
-              const snapshot = page
-                ? page.snapshots.get(key(item))
-                : await access.client.read(item.itemId, item.pin);
-              if (!snapshot) throw new ConfigSyncApiError(404);
-              if (snapshot instanceof ConfigSyncApiError) throw snapshot;
-              const remote = readConfigRevision(snapshot, item, item.pin);
+              let remote = page?.cached.get(key);
+              if (!remote) {
+                const snapshot = page
+                  ? page.snapshots.get(key)
+                  : await access.client.read(item.itemId, item.pin);
+                if (!snapshot) throw new ConfigSyncApiError(404);
+                if (snapshot instanceof ConfigSyncApiError) throw snapshot;
+                remote = readConfigRevision(snapshot, item, item.pin);
+              }
+              if (!remote.state.isDeleted)
+                assertValidConfigItem(item.category, remote.state.snapshot);
               const scopeHash = this.approvalScopeHash(access, workspace);
               const followHash = canonicalJsonStringify(item);
               const remoteHash = hashConfigState(remote.state);
@@ -1545,13 +1706,33 @@ export class ConfigItemManager {
                 target: observed.source.target,
                 filePath: observed.source.filePath,
               };
-              const previous = completed.get(key(item));
+              const previous = completed.get(key);
               const guard = this.workingCommitGuard({
                 item,
                 source: observed.source,
                 access,
                 workspace,
               });
+              if (
+                parallelDirectory &&
+                observed.kind === 'installed' &&
+                observed.base.revision === remote.revision &&
+                hashConfigState(observed.base.state) === remoteHash &&
+                hashConfigState(observed.state) === remoteHash
+              ) {
+                await guard.beforeCommit();
+                if (
+                  await workspace.verifyPullReceipt(observed, {
+                    directory: parallelDirectory,
+                  })
+                ) {
+                  guard.assertCanCommit();
+                  return {
+                    kind: 'unchanged',
+                    result: { itemId: item.itemId, status: 'unchanged' },
+                  };
+                }
+              }
               if (
                 previous &&
                 previous.scopeHash === scopeHash &&
@@ -1585,13 +1766,12 @@ export class ConfigItemManager {
                   };
                 }
               }
-              completed.delete(key(item));
+              completed.delete(key);
               progress.phase = 'reconcile';
               const result = observed.state
-                ? await new ConfigSyncReader({
-                    read: async () => snapshot,
-                  }).pull(
+                ? new ConfigSyncReader(access.client).reconcile(
                     { ...item, base: observed.base, local: observed.state },
+                    remote,
                     item.pin
                   )
                 : {
@@ -1646,7 +1826,7 @@ export class ConfigItemManager {
               };
             });
             if (outcome.kind === 'installed' && receipt)
-              completed.set(key(item), receipt);
+              completed.set(key, receipt);
             if (
               outcome.kind === 'files-only' &&
               (outcome.failure.reason === ConfigSyncFailureReason.Expired ||
@@ -1662,27 +1842,50 @@ export class ConfigItemManager {
               : {
                   itemId: item.itemId,
                   status: 'unavailable',
-                  message: `Working files were installed, but activation did not complete. ${outcome.failure.message}`,
+                  message: filesOnlyMessage(outcome.failure),
                 };
           } catch (error) {
-            completed.delete(key(item));
+            completed.delete(key);
             if (
               signal?.aborted ||
               this.options.signal?.aborted ||
               Date.now() >= deadline
             )
               throw error;
+            parentAccess.guard.assertCanCommit();
+            if (error instanceof ConfigImportBlockedError) {
+              logInfo(
+                'Configuration import blocked; existing files preserved',
+                {
+                  reason: error.blockedReason,
+                  processedCount: report.items.length,
+                  totalCount,
+                }
+              );
+              return {
+                itemId: item.itemId,
+                status: 'blocked',
+                reason: error.blockedReason,
+                destinationPath: error.destinationPath,
+                message: error.message,
+              };
+            }
             const failure = getConfigSyncFailure(error);
             if (
               failure.reason === ConfigSyncFailureReason.ScopeChanged ||
-              failure.reason === ConfigSyncFailureReason.SettingsChanged ||
-              failure.reason === ConfigSyncFailureReason.Expired
+              failure.reason === ConfigSyncFailureReason.SettingsChanged
             )
               throw error;
+            // A child's deadline does not revoke the pull. Finish healthy items
+            // before asking the existing retry owner to reopen the attempt.
+            if (failure.reason === ConfigSyncFailureReason.Expired)
+              retry.failure ??= failure;
             logWarn('Configuration pull retained its existing working copy', {
               reason: failure.reason,
               statusCode: failure.statusCode,
               phase: progress.phase,
+              processedCount: report.items.length,
+              totalCount,
             });
             return {
               itemId: item.itemId,
@@ -1694,77 +1897,88 @@ export class ConfigItemManager {
             };
           }
         };
-        let cohort: { item: ConfigFollow; directory: string }[] = [];
+        let cohort: {
+          item: ConfigFollow;
+          reference: ConfigSnapshotReference;
+          directory: string;
+        }[] = [];
         const usedDirectories = new Set<string>();
         const flush = async () => {
           if (!cohort.length) return;
           const selected = cohort;
           cohort = [];
           const controller = new AbortController();
-          const concurrentInstaller = this.installer(
+          const concurrentInstaller = this.installer({
             deadline,
-            controller.signal
-          );
+            signal: controller.signal,
+            parentAccess,
+            refreshSettings,
+          });
           try {
-            const { outcomes, refreshFailure } =
-              await concurrentInstaller.batch(
-                selected.map(
-                  ({ item, directory: parallelDirectory }) =>
-                    async () => {
-                      try {
-                        return await pullItem({
-                          item,
-                          parallelDirectory,
-                          itemInstaller: concurrentInstaller,
-                          signal: controller.signal,
-                        });
-                      } catch (error) {
-                        controller.abort(error);
-                        throw error;
-                      }
-                    }
-                )
-              );
-            if (refreshFailure)
-              for (const { item } of selected) completed.delete(key(item));
+            const outcomes = await Promise.allSettled(
+              selected.map(
+                async ({ item, reference, directory: parallelDirectory }) => {
+                  try {
+                    return await pullItem({
+                      item,
+                      reference,
+                      parallelDirectory,
+                      itemInstaller: concurrentInstaller,
+                      signal: controller.signal,
+                    });
+                  } catch (error) {
+                    controller.abort(error);
+                    throw error;
+                  }
+                }
+              )
+            );
             if (controller.signal.aborted) throw controller.signal.reason;
+            const results: ConfigPullReport['items'] = [];
             for (const outcome of outcomes) {
               if (outcome.status === 'rejected') throw outcome.reason;
-              report.items.push(
-                refreshFailure &&
-                  (outcome.value.status === 'updated' ||
-                    outcome.value.status === 'unpublished')
-                  ? {
-                      itemId: outcome.value.itemId,
-                      status: 'unavailable',
-                      message: `Working files were installed, but settings refresh did not complete. ${refreshFailure.message}`,
-                    }
-                  : outcome.value
-              );
+              results.push(outcome.value);
             }
+            recordResults(results);
           } finally {
             controller.abort();
           }
         };
-        for (const { item } of remaining.filter(
-          (entry) => !deferred.has(key(entry.item))
+        for (const { item, reference } of remaining.filter(
+          (entry) =>
+            !deferred.has(ConfigSyncReader.snapshotKey(entry.reference))
         )) {
-          const target = page?.parallelDirectories.get(key(item));
+          const target = page?.parallelDirectories.get(
+            ConfigSyncReader.snapshotKey(reference)
+          );
           if (!target || usedDirectories.has(target)) {
             await flush();
-            report.items.push(
-              await pullItem({ item, itemInstaller: installer })
-            );
+            recordResults([
+              await pullItem({ item, reference, itemInstaller: installer }),
+            ]);
             continue;
           }
-          // Candidates are absent direct children of the same validated skill root.
+          // Candidates are independent direct children of the same validated skill root.
           usedDirectories.add(target);
-          cohort.push({ item, directory: target });
+          cohort.push({ item, reference, directory: target });
           if (cohort.length === 4) await flush();
         }
         await flush();
-        remaining = remaining.filter((entry) => deferred.has(key(entry.item)));
+        remaining = remaining.filter((entry) =>
+          deferred.has(ConfigSyncReader.snapshotKey(entry.reference))
+        );
       }
+    }
+    parentAccess.guard.assertCanCommit();
+    if (retry.failure) {
+      logWarn('Configuration Pull pass completed with timed-out items', {
+        reason: retry.failure.reason,
+        processedCount: report.items.length,
+        totalCount,
+        errorCount: report.items.filter((item) => item.status === 'unavailable')
+          .length,
+      });
+      throw new ConfigSyncError(retry.failure.message, retry.failure.reason);
     }
     return report;
   }
@@ -2018,7 +2232,7 @@ export class ConfigItemManager {
     );
     if (outcome.kind === 'files-only')
       throw new ConfigSyncError(
-        `Working files were installed, but activation did not complete. ${outcome.failure.message}`,
+        filesOnlyMessage(outcome.failure),
         outcome.failure.reason
       );
   }

@@ -1,3 +1,4 @@
+import { DroidConnectionEndedError } from '@factory/droid-sdk';
 import {
   AddUserMessageRequestParamsSchema,
   AgentTurnCompletionReason,
@@ -13,7 +14,6 @@ import { logInfo, Metrics } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 
-import { getRuntimeSettingsPathFromEnv } from '@/environment';
 import {
   beginAgentHostSession,
   getAgentHostMetricLabels,
@@ -21,13 +21,10 @@ import {
   trackAgentHost,
 } from '@/exec/agentHostTelemetry';
 import { AgentHostActivityCause } from '@/exec/enums';
-import {
-  AgentRuntimeScope,
-  runWithAgentRuntimeScope,
-} from '@/runtime/agent/AgentRuntimeScope';
-import { requiresSubprocessForSandbox } from '@/sandbox/wholeProcessSandboxSettings';
+import type { InProcessDroidAgentHostAcquirer } from '@/exec/types';
 import { ProcessSource } from '@/services/enums';
 import { processTracker } from '@/services/ProcessTracker';
+import { readChildStartToken } from '@/utils/processTable';
 import { recordRuntimeLatency } from '@/utils/startupLatency';
 import { isPrimaryDaemonHostProcess } from '@/utils/startupProcess';
 
@@ -106,17 +103,11 @@ export class RoutingDroidAgentHost implements DroidAgentHost {
 
   private readonly options: DroidAgentHostOptions;
 
-  private readonly acquireInProcessHost: (
-    scope: AgentRuntimeScope,
-    signal: AbortSignal
-  ) => Promise<DroidAgentHost>;
+  private readonly acquireInProcessHost: InProcessDroidAgentHostAcquirer;
 
   constructor(
     options: DroidAgentHostOptions,
-    acquireInProcessHost: (
-      scope: AgentRuntimeScope,
-      signal: AbortSignal
-    ) => Promise<DroidAgentHost>,
+    acquireInProcessHost: InProcessDroidAgentHostAcquirer,
     private readonly forceProcess = false
   ) {
     this.options = options;
@@ -143,70 +134,37 @@ export class RoutingDroidAgentHost implements DroidAgentHost {
       return;
     }
 
-    const cwd = this.options.cwd;
-    if (!cwd) {
+    if (!this.options.cwd) {
       throw new MetaError('In-process Droid agent host requires a cwd');
     }
 
-    const runtimeScope = new AgentRuntimeScope({
-      cwd,
-      // A process host inherits this process's overlay through its env, so
-      // an in-process host must fall back to the same path.
-      runtimeSettingsPath:
-        this.options.runtimeSettingsPath ??
-        getRuntimeSettingsPathFromEnv() ??
-        undefined,
-      runtimeSettingsAuthority: this.options.runtimeSettingsAuthority,
-      useSharedIdeContext: this.options.useSharedIdeContext,
-      daemonConnection: this.options.daemonConnection,
-      environment: this.options.environment,
-    });
-
-    let requiresSubprocess: boolean;
-    try {
-      requiresSubprocess = await runWithAgentRuntimeScope(runtimeScope, () =>
-        requiresSubprocessForSandbox({
-          // The host process's argv belongs to the daemon, not this agent.
-          argv: [],
-          cwd: runtimeScope.cwd,
-          runtimeSettingsPathInput: runtimeScope.runtimeSettingsPath,
-          persistRuntimeSettingsPathToEnvironment: false,
-        })
-      );
-    } catch (error) {
-      await runtimeScope.dispose();
-      throw error;
-    }
-    if (this.closed) {
-      await runtimeScope.dispose();
-      throw new MetaError('Droid agent host closed during startup');
-    }
-    if (requiresSubprocess) {
-      await runtimeScope.dispose();
+    const inProcessHost = await this.acquireInProcessHost(
+      this.options,
+      this.startupAbortController.signal
+    );
+    if (!inProcessHost) {
       await this.connectProcessHost();
       return;
     }
 
-    let inProcessHost: DroidAgentHost;
-    try {
-      inProcessHost = await this.acquireInProcessHost(
-        runtimeScope,
-        this.startupAbortController.signal
-      );
-    } catch (error) {
-      await runtimeScope.dispose();
-      throw error;
-    }
-
     this.candidateHost = inProcessHost;
     try {
-      await inProcessHost.connect();
+      // A claimed spare already idles on its wire; only a fresh host starts.
+      const reused = inProcessHost.isConnected;
+      if (!reused) {
+        await inProcessHost.connect();
+      }
       if (this.closed) {
         await inProcessHost.close();
         throw new MetaError('Droid agent host closed during startup');
       }
+      // Only after connect: an in-process startup failure just rejects connect,
+      // and the caller reports it.
+      inProcessHost.onError(this.dispatchError);
       this.selectHost(inProcessHost, 'in_process');
-      logInfo('[Daemon] Hosting Droid agent in process');
+      logInfo('[Daemon] Hosting Droid agent in process', {
+        state: reused ? 'reused' : 'fresh',
+      });
     } catch (error) {
       try {
         await inProcessHost.close();
@@ -232,6 +190,8 @@ export class RoutingDroidAgentHost implements DroidAgentHost {
     // this path only selects and connects it.
     const processHost = this.options.createProcessHost();
     this.candidateHost = processHost;
+    // A failed spawn reports through onError before connect rejects.
+    processHost.onError(this.dispatchError);
     try {
       await (this.options.connectProcessHost?.(processHost) ??
         processHost.connect());
@@ -272,20 +232,22 @@ export class RoutingDroidAgentHost implements DroidAgentHost {
     // ProcessTransport keeps only its last onMessage handler, so the selected
     // host gets one dispatcher that fans out to every registered handler.
     host.onMessage(this.dispatchMessage);
-    for (const handler of this.errorHandlers) host.onError(handler);
     this.releaseAgentHostTracking = trackAgentHost(this.mode, kind);
     const child =
       kind === 'subprocess'
         ? host.getManagedProcess?.()?.childProcess
         : undefined;
-    if (
-      child?.pid !== undefined &&
-      child.exitCode === null &&
-      child.signalCode === null
-    ) {
+    if (child?.pid !== undefined) {
+      // On POSIX connect() spawns without yielding to the event loop, so this
+      // runs in the spawn's task. On Windows it returns after the Job Object
+      // grace period; the PID stays reserved while libuv holds the child's
+      // handle, which stays open through exit reporting (libuv closes it in
+      // uv__process_endgame), so the read still meets the child or, once the
+      // exit is reported, returns nothing.
       const release = processTracker.recordOwnership(
         ProcessSource.AgentSubprocess,
-        child.pid
+        child.pid,
+        { startToken: readChildStartToken(child) }
       );
       this.releaseOwnership = release;
       child.once('exit', release);
@@ -455,7 +417,7 @@ export class RoutingDroidAgentHost implements DroidAgentHost {
 
   async send(message: JsonRpcMessage): Promise<void> {
     if (!this.selectedHost) {
-      throw new MetaError('Droid agent host is not connected');
+      throw new DroidConnectionEndedError('Droid agent host is not connected');
     }
     if (
       !this.sessionStartRequest &&
@@ -512,8 +474,11 @@ export class RoutingDroidAgentHost implements DroidAgentHost {
 
   onError(handler: (error: Error) => void): void {
     this.errorHandlers.add(handler);
-    this.selectedHost?.onError(handler);
   }
+
+  private readonly dispatchError = (error: Error): void => {
+    for (const handler of this.errorHandlers) handler(error);
+  };
 
   close(): Promise<void> {
     if (this.closePromise) return this.closePromise;

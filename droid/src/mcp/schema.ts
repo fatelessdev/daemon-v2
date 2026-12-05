@@ -4,7 +4,7 @@ import {
   MCP_CATALOG_VERSION,
   MCP_PROTOCOL_ERA_STORE_VERSION,
 } from '@/mcp/constants';
-import { MCPNotificationMethods } from '@/mcp/enums';
+import { MCPNotificationMethods, McpPersistedCacheScope } from '@/mcp/enums';
 
 import type { Tool } from '@modelcontextprotocol/client';
 
@@ -17,6 +17,21 @@ export const PersistedMcpCatalogSchema = z.object({
   digest: z.string(),
   tools: z.array(z.unknown()),
   savedAt: z.number(),
+  // A string, so an era this release does not know is told apart from a
+  // record written before the field existed.
+  protocolEra: z.string().optional(),
+  freshness: z
+    .object({
+      cacheable: z.boolean(),
+      cacheScope: z
+        .nativeEnum(McpPersistedCacheScope)
+        .optional()
+        .catch(undefined),
+      receivedAt: z.number(),
+      ttlMs: z.number(),
+    })
+    .optional()
+    .catch(undefined),
 });
 
 /** One server's persisted legacy verdict: the epoch ms a probe observed it. */
@@ -90,8 +105,5 @@ const MCPServerNotificationSchema = z.discriminatedUnion('method', [
 ]);
 
 export type McpTool = z.infer<typeof McpToolSchema>;
-export type McpResource = z.infer<typeof McpResourceSchema>;
-export type ResourceUpsert = z.infer<typeof ResourceUpsertSchema>;
-export type ResourceDelete = z.infer<typeof ResourceDeleteSchema>;
 export type ResourceChange = z.infer<typeof ResourceChangeSchema>;
 export type MCPServerNotification = z.infer<typeof MCPServerNotificationSchema>;

@@ -1,7 +1,6 @@
-import { execFileSync } from 'child_process';
 import { isDeepStrictEqual } from 'node:util';
-import os from 'os';
 
+import { RelayConnectionError } from '@factory/daemon-sdk';
 import {
   ConnectionFailureError,
   ConnectionFailureReason,
@@ -11,11 +10,7 @@ import { WorktreeLifecycle } from '@factory/droid-sdk-core/protocol/droid';
 import { logWarn } from '@factory/logging';
 import { MetaError, HttpStatusCode } from '@factory/logging/errors';
 import { getAuthedUser } from '@factory/runtime/auth';
-import {
-  getHostIdentityAuthContext,
-  getHostIdentityService,
-} from '@factory/runtime/host';
-import { toError } from '@factory/utils/errors';
+import { getErrorCode, toError } from '@factory/utils/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 import { promisePool } from '@factory/utils/promise';
 
@@ -23,8 +18,10 @@ import {
   getComputerById,
   listAvailableComputerProviders,
   listComputers,
+  recordComputerActivity,
 } from '@/api/computer';
-import { getEnv, getRuntimeAuthConfig } from '@/environment';
+import { getHttpStatus } from '@/api/schemas';
+import { getRuntimeAuthConfig, isAirgapEnabled } from '@/environment';
 import { getI18n } from '@/i18n';
 import { rebootComputer } from '@/services/computer/ensureComputerRunning';
 import {
@@ -48,7 +45,6 @@ import { MachineReadinessError } from '@/services/machines/errors';
 import type {
   ComputerRebootResult,
   ForceRebootResult,
-  LocalMachineIdentity,
   MachineEntry,
   MachineFolderList,
   MachineInventoryDeps,
@@ -58,6 +54,8 @@ import type {
 import {
   classifyComputer,
   computerMachineState,
+  getLocalMachineIdentity,
+  getLocalMachineName,
   getRoutableMachines,
   isComputerAllowed,
   isDiscoverable,
@@ -69,7 +67,6 @@ import {
   isTransientDialFailure,
   listDisconnectedMachineFolders,
   mergeMachineFolders,
-  resolveLocalMachineName,
 } from '@/services/machines/utils';
 import { createChangeSignal } from '@/utils/changeSignal';
 
@@ -135,6 +132,38 @@ function isCoveredBy(
   );
 }
 
+function getSecureRetryDelayMs(error: unknown): number | undefined {
+  if (
+    error instanceof ConnectionFailureError &&
+    (error.reason === ConnectionFailureReason.SecureLocalFailure ||
+      error.reason === ConnectionFailureReason.SecureHandshakeFailed) &&
+    error.originalError instanceof RelayConnectionError
+  ) {
+    return error.originalError.retryDelayMs;
+  }
+  return undefined;
+}
+
+function isPassiveDroppedRedialEligible(error: unknown): boolean {
+  if (!(error instanceof ConnectionFailureError)) {
+    return true;
+  }
+  if (!error.retryable) {
+    return false;
+  }
+  // For secure-channel failures, defer to the SDK secure retry tracker's
+  // remaining automatic retry budget (indicated by a defined retryDelayMs).
+  // Once the cap is exhausted (retryDelayMs === undefined), stop passive
+  // redials while keeping explicit user retry enabled via error.retryable.
+  if (
+    error.reason === ConnectionFailureReason.SecureLocalFailure ||
+    error.reason === ConnectionFailureReason.SecureHandshakeFailed
+  ) {
+    return getSecureRetryDelayMs(error) !== undefined;
+  }
+  return true;
+}
+
 /**
  * The machines the Droids view knows: this machine, plus the caller's
  * computers the organization allows, unlisted ones such as template
@@ -172,6 +201,13 @@ export class MachineInventory {
   /** Computers being looked up after a failed dial; forgetting one drops it. */
   private readonly deletionLookups = new Set<string>();
 
+  /**
+   * Computers this TUI stopped listing because the backend no longer has
+   * them. No id comes back, so a list read before one was deleted does not
+   * take it out.
+   */
+  private readonly forgotten = new Set<string>();
+
   private holdsConnections = false;
 
   retainSessionComputer(computer: Computer): void {
@@ -186,6 +222,7 @@ export class MachineInventory {
 
   /** Stops listing a computer that is gone, such as one this TUI deleted. */
   forgetComputer(computerId: string): void {
+    this.forgotten.add(computerId);
     const retained = this.sessionComputers.delete(computerId);
     this.deletionLookups.delete(computerId);
     this.deleted.delete(computerId);
@@ -358,6 +395,42 @@ export class MachineInventory {
         this.discoverMachines(unlisted, { retry })
       );
     }
+  }
+
+  /**
+   * Records activity on this computer, which keeps the backend from idling
+   * it. Skipped are this machine once a loaded list has named it, a BYOM
+   * computer the list holds, which never pauses, and one the backend no
+   * longer has, whether still listed as deleted or forgotten.
+   * Nothing waits for that list, which a customer deployment does not
+   * serve. The backend decides the rest on every request, so a computer
+   * whose report was refused, whatever the status, is asked about again on
+   * the next call. The activity clock never wakes a paused one, so how this
+   * TUI is connected to the computer doesn't matter.
+   */
+  recordActivity(computerId: string): void {
+    const computer = this.findDialable(computerId);
+    if (
+      computerId === this.thisMachine?.id ||
+      this.deleted.has(computerId) ||
+      this.forgotten.has(computerId) ||
+      (computer !== undefined &&
+        classifyComputer(computer) === MachineKind.Byom)
+    ) {
+      return;
+    }
+    this.deps
+      .recordComputerActivity(computerId, this.deps.now())
+      .catch((error) => {
+        // Not the error itself: a refused request's message carries the
+        // response's text.
+        logWarn('[MachineInventory] Cannot record computer activity', {
+          computerId,
+          statusCode: getHttpStatus(error),
+          errorName: error instanceof Error ? error.name : typeof error,
+          errnoCode: getErrorCode(error),
+        });
+      });
   }
 
   /** A remote computer, or the one this host is registered as. */
@@ -992,27 +1065,36 @@ export class MachineInventory {
   private trackConnections(): void {
     for (const computer of this.dialableComputers()) {
       if (this.deleted.has(computer.id)) continue;
-      const { phase } = this.deps.connections.getComputerConnectionStatus(
+      const status = this.deps.connections.getComputerConnectionStatus(
         computer.id
       );
-      if (phase === ComputerConnectionPhase.Connected) {
+      if (status.phase === ComputerConnectionPhase.Connected) {
         this.connected.add(computer.id);
         this.cancelDroppedRedial(computer.id);
-      } else if (phase === ComputerConnectionPhase.None) {
+      } else if (status.phase === ComputerConnectionPhase.None) {
         this.connected.delete(computer.id);
       } else if (
-        phase === ComputerConnectionPhase.Failed &&
+        status.phase === ComputerConnectionPhase.Failed &&
         this.connected.delete(computer.id) &&
         !this.rebooting.has(computer.id) &&
-        !this.recovering.has(computer.id)
+        !this.recovering.has(computer.id) &&
+        isPassiveDroppedRedialEligible(status.error)
       ) {
         this.droppedRedials.set(computer.id, { timer: undefined });
-        this.scheduleDroppedRedial(computer, 0);
+        this.scheduleDroppedRedial(
+          computer,
+          0,
+          getSecureRetryDelayMs(status.error) ?? 0
+        );
       }
     }
   }
 
-  private scheduleDroppedRedial(computer: Computer, attempt: number): void {
+  private scheduleDroppedRedial(
+    computer: Computer,
+    attempt: number,
+    minDelayMs = 0
+  ): void {
     const redial = this.droppedRedials.get(computer.id);
     if (!redial) return;
     const delay = DROPPED_CONNECTION_REDIAL_DELAYS_MS[attempt];
@@ -1022,9 +1104,12 @@ export class MachineInventory {
       this.emit();
       return;
     }
-    redial.timer = setTimeout(() => {
-      void this.redialDropped(computer, redial, attempt);
-    }, delay);
+    redial.timer = setTimeout(
+      () => {
+        void this.redialDropped(computer, redial, attempt);
+      },
+      Math.max(delay, minDelayMs)
+    );
   }
 
   private async redialDropped(
@@ -1046,10 +1131,12 @@ export class MachineInventory {
       });
     } catch (error) {
       if (!isCurrent()) return;
-      const retryable =
-        !(error instanceof ConnectionFailureError) || error.retryable;
-      if (retryable) {
-        this.scheduleDroppedRedial(computer, attempt + 1);
+      if (isPassiveDroppedRedialEligible(error)) {
+        this.scheduleDroppedRedial(
+          computer,
+          attempt + 1,
+          getSecureRetryDelayMs(error) ?? 0
+        );
       } else {
         this.cancelDroppedRedial(computer.id);
         this.emit();
@@ -1070,6 +1157,15 @@ export class MachineInventory {
   }
 
   private async load(): Promise<void> {
+    // The local machine is already in buildState(); there is no computer
+    // service to query in Airgap.
+    if (isAirgapEnabled()) {
+      if (!this.loaded) {
+        this.loaded = true;
+        this.emit();
+      }
+      return;
+    }
     const deletedBefore = new Set(this.deleted.keys());
     try {
       const [computers, providers, identity, callerPrincipal] =
@@ -1155,6 +1251,7 @@ export class MachineInventory {
       computer,
       this.connectionStatus(computer.id)
     );
+    const daemonVersion = this.deps.connections.getDaemonVersion(computer.id);
     return {
       id: computer.id,
       name: computer.name,
@@ -1163,6 +1260,7 @@ export class MachineInventory {
       ...(this.rebooting.has(computer.id) || this.recovering.has(computer.id)
         ? { state: MachineState.Waking }
         : state),
+      ...(daemonVersion ? { daemonVersion } : {}),
     };
   }
 
@@ -1196,21 +1294,6 @@ export class MachineInventory {
   }
 }
 
-async function getLocalMachineIdentity(): Promise<LocalMachineIdentity> {
-  const hostIdentity = getHostIdentityService();
-  const auth = await getHostIdentityAuthContext(() =>
-    getAuthedUser(getRuntimeAuthConfig())
-  );
-  const identity = await hostIdentity.getHostIdentity(auth);
-  return {
-    hostId: identity.hostId,
-    // A TUI running on a Droid computer is told its computer id.
-    computerId:
-      getEnv().extras.remoteMachineId ??
-      identity.computerRegistration?.computerId,
-  };
-}
-
 async function listAllowedProviders() {
   try {
     return await listAvailableComputerProviders();
@@ -1222,33 +1305,6 @@ async function listAllowedProviders() {
   }
 }
 
-/** The name set in macOS Sharing settings, e.g. `Armans-MacBook-Pro`. */
-function readMacLocalHostName(): string | null {
-  if (process.platform !== 'darwin') return null;
-  try {
-    return execFileSync('/usr/sbin/scutil', ['--get', 'LocalHostName'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-      timeout: 1000,
-    }).trim();
-  } catch (error) {
-    logWarn('[MachineInventory] Cannot read the macOS host name', {
-      cause: error,
-    });
-    return null;
-  }
-}
-
-let localMachineName: string | null = null;
-
-function getLocalMachineName(): string {
-  localMachineName ??= resolveLocalMachineName(
-    os.hostname(),
-    readMacLocalHostName
-  );
-  return localMachineName;
-}
-
 let inventory: MachineInventory | null = null;
 
 export function getMachineInventory(): MachineInventory {
@@ -1257,6 +1313,7 @@ export function getMachineInventory(): MachineInventory {
       (await listComputers({ includeUnlisted: true })).computers,
     getComputer: getComputerById,
     rebootComputer,
+    recordComputerActivity,
     listAvailableProviders: listAllowedProviders,
     getCallerPrincipal: async () => {
       const user = await getAuthedUser(getRuntimeAuthConfig());
@@ -1280,6 +1337,8 @@ export function getMachineInventory(): MachineInventory {
         ),
       subscribeComputerConnections: (listener) =>
         getRemoteComputerDaemonService().subscribeComputerConnections(listener),
+      getDaemonVersion: (computerId) =>
+        getRemoteComputerDaemonService().getDaemonVersion(computerId),
       holdViewConnections: (machineIds) =>
         getRemoteComputerDaemonService().holdViewConnections(machineIds),
       holdOpenViewConnections: () =>

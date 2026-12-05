@@ -3,7 +3,11 @@ import {
   SessionListingTextBlockSchema,
 } from '@factory/common/session';
 import { SessionSearchDocKind } from '@factory/droid-sdk-core/protocol/daemon';
-import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  isSystemNotice,
+  MessageRole,
+  systemNoticeMarker,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import { SPAN_REMINDER_ALLOWLIST } from './constants';
 import { SearchableBlockSchema, SessionStartTextSchema } from './schemas';
@@ -289,9 +293,11 @@ export function searchableStringAt(
   }
   if (lineType !== 'message' || path[0] !== 'message' || path[1] !== 'content')
     return undefined;
-  const role = objects[1]?.role;
+  const message = objects[1];
+  const role = message?.role;
+  const marker = message && isSystemNotice(message) && systemNoticeMarker();
   if (path.length === 2)
-    return { kind: SessionSearchDocKind.MessageText, role };
+    return { kind: SessionSearchDocKind.MessageText, role, ...marker };
   if (typeof path[2] !== 'number') return undefined;
   const block = objects[3];
   const key = path[3];
@@ -300,7 +306,7 @@ export function searchableStringAt(
     case 'thinking':
       // Not `signature`, which is an opaque provider token.
       return path.length === 4 && key === block.type
-        ? { kind: SessionSearchDocKind.MessageText, role }
+        ? { kind: SessionSearchDocKind.MessageText, role, ...marker }
         : undefined;
     case 'tool_use':
       // The name and every argument value, never the call's `id`.
@@ -355,7 +361,8 @@ export function searchableMessageOfEvent(
 ): SearchableMessage | undefined {
   const parsed = SessionListingMessageEventSchema.safeParse(event);
   if (!parsed.success) return undefined;
-  const { role, content } = parsed.data.message;
+  const { message } = parsed.data;
+  const { role, content } = message;
   const blocks: SearchableBlock[] =
     typeof content === 'string'
       ? [{ kind: SessionSearchDocKind.MessageText, text: content }]
@@ -364,6 +371,7 @@ export function searchableMessageOfEvent(
   // user's side carries injected text: a tool result persists as `user`.
   return {
     role,
+    ...(isSystemNotice(message) && systemNoticeMarker()),
     blocks: blocks.map((block) =>
       stripInjectedText && role === MessageRole.User
         ? withoutInjectedText(block)

@@ -1,5 +1,6 @@
 import chalk from 'chalk';
 
+import { MESSAGE_CONTENT_INSET } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
 import {
   calculateChatInputMaxLineWidth,
@@ -87,9 +88,6 @@ export function parseSlashCommandMarkup(
   }
   return runs;
 }
-
-/** Columns the transcript and the startup frame both leave around a message. */
-const MESSAGE_CONTENT_INSET = 6;
 
 /**
  * The terminal-setup tip: a muted bullet, then copy wrapped to the text width

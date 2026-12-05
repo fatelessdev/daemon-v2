@@ -1,7 +1,24 @@
 import z from 'zod';
 
-import { REMOTE_RUN_TARGETS } from './constants';
 import { validateSandboxEnvironmentTargetAliases } from '../../shared/schemas';
+import {
+  REMOTE_RUN_TARGETS,
+  SLACK_CHANNEL_PATTERN_MAX_COUNT,
+  SLACK_TRIGGER_ON_DESCRIPTION,
+} from './constants';
+import {
+  AutomationTemplateTriggerSchema,
+  SlackAutomationEditFieldsSchema,
+  SlackListEntrySchema,
+  SlackMessageSourceSchema,
+  SlackTriggerEventSchema,
+  SLACK_AUTOMATION_EDIT_FIELDS,
+} from './schema';
+
+import type {
+  SlackAutomationEditField,
+  SlackAutomationEditFields,
+} from './types';
 
 // Tool input schemas must serialize to a JSON Schema with a top-level
 // `type: "object"` (the LLM tool-calling APIs reject root-level `anyOf`).
@@ -23,26 +40,13 @@ export const AutomationTriggerSchema = z.enum([
   'automation',
 ]);
 // String twins of `AutomationPrivacyLevel` / `SlackAutomationSessionPrivacy` /
-// `SlackMessageSource` / `AutomationTemplateId` in @factory/common, which this
-// package does not depend on. The CLI maps them back to the enums before the
-// create request.
+// `AutomationTemplateId` in @factory/common, which this package does not
+// depend on. The CLI maps them back to the enums before the create request.
 const AutomationPrivacyLevelSchema = z.enum(['private', 'organization']);
 const AutomationSessionPrivacySchema = z.enum(['private', 'team']);
-const SlackMessageSourceSchema = z.enum(['anyone', 'humans', 'bots']);
-export type SlackMessageSourceInput = z.infer<typeof SlackMessageSourceSchema>;
 const AutomationTemplateSchema = z.enum(['incident-response']);
-/**
- * Triggers these tools can configure. Narrower than the API's
- * `AutomationTriggerType`, which also covers CI automations that are
- * configured from a repository install instead.
- */
-export type AutomationTrigger = z.infer<typeof AutomationTriggerSchema>;
 const AutomationIdSchema = z.string().trim().min(1);
 const PromptSchema = z.string().trim().min(1);
-const SlackListEntrySchema = z.string().trim().min(1);
-// Mirrors the backend's per-automation cap on wildcard channel rules
-// (`SLACK_CHANNEL_PATTERN_MAX_COUNT`), which this package cannot import.
-const SLACK_CHANNEL_PATTERN_MAX_COUNT = 25;
 // Mirror the backend's webhook dispatch budget bounds
 // (`AUTOMATION_WEBHOOK_DEFAULT_MAX_RUNS_PER_HOUR` / `AUTOMATION_WEBHOOK_MAX_RUNS_PER_HOUR_CEILING`).
 const WEBHOOK_DEFAULT_MAX_RUNS_PER_HOUR = 10;
@@ -57,6 +61,8 @@ const WebhookMaxRunsPerHourSchema = z
 const SLACK_ONLY_CREATE_FIELDS = [
   'slackChannels',
   'slackChannelPatterns',
+  'triggerOn',
+  'reactionEmojis',
   'messageSource',
   'keywords',
   'excludedKeywords',
@@ -136,7 +142,7 @@ const TriggeredByAutomationIdsSchema = z
 // Shared-session delivery: every run is a message into one existing session,
 // whose own computer or host runs it.
 const DELIVER_TO_SESSION_DESCRIPTION =
-  'Deliver every run into this existing session instead of a new session per run. Use "current" for the session you are in. The run happens wherever that session lives. The session keeps its own autonomy, model and tools, so runs may wait for permission. Cannot be combined with computerId, computerName, environmentId, environmentName or a Slack trigger.';
+  'Every run does its work in this existing session; it is not a notice. Use "current" only when this session should do the work, not to hear about results or failures. Runs keep the session\'s autonomy, model and tools, so they may wait for permission. Cannot be combined with computerId, computerName, environmentId, environmentName or a Slack trigger.';
 const DELIVER_TO_SESSION_CONFLICTING_FIELDS = [
   'computerId',
   'computerName',
@@ -152,11 +158,13 @@ function requireField(
   ctx.addIssue({ code: z.ZodIssueCode.custom, path: [field], message });
 }
 
-// Mirrors the backend's create/update rejection
-// (`assertCompilablePayloadRegex`) so the CLI's tool-input preflight, which
-// runs this schema before dispatch, answers an uncompilable filter without
-// the round trip. The backend's 400, which also names the field, remains the
-// backstop for callers that skip the preflight.
+// A JavaScript syntax pre-check only: this package cannot import the shared
+// compiler, and `new RegExp` cannot see what RE2 cannot express (lookarounds,
+// backreferences). The CLI's tool-input preflight runs this schema before
+// dispatch, so a pattern that is not a regex at all is answered without the
+// round trip; the automation service compiles the filter with
+// `compileWebhookPayloadFilter` before the request, and the backend's 400,
+// which also names the field, remains the backstop for callers that skip both.
 function isCompilableRegex(pattern: string): boolean {
   try {
     void new RegExp(pattern);
@@ -170,7 +178,7 @@ function isCompilableRegex(pattern: string): boolean {
 export const AutomationCreateToolInputSchema = z
   .object({
     executionLocation: ExecutionLocationSchema.default('local').describe(
-      `Where the automation runs: "local" creates a local filesystem automation on this machine; "remote" creates a cloud automation that targets ${REMOTE_RUN_TARGETS} (ListComputers lists the computers and the environments; an environment provisions a fresh computer for every run). Webhook, Slack, and automation triggers are always "remote"; do not ask the user about execution location for those triggers.`
+      `Where the automation runs: "local" creates a local filesystem automation on this machine; "remote" creates a cloud automation that targets ${REMOTE_RUN_TARGETS} (computer_list lists the computers and the environments; an environment provisions a fresh computer for every run). Webhook, Slack, and automation triggers are always "remote"; do not ask the user about execution location for those triggers.`
     ),
     name: z
       .string()
@@ -198,7 +206,7 @@ export const AutomationCreateToolInputSchema = z
       TriggeredByAutomationIdsSchema.optional().describe(
         // The nested Script reference renders only the first paragraph (cut at
         // 320 characters), and the chain limits must survive that cut.
-        `Ids of up to ${MAX_NEXT_AUTOMATION_IDS} cloud automations whose runs start this one, completed or failed; accepted on any remote create, not only trigger "automation". Each must have the same owner, be a schedule, webhook, or chained automation the user can edit, and start fewer than ${MAX_NEXT_AUTOMATION_IDS} others. No loops, and no chain over ${MAX_CHAIN_DEPTH} automations deep.
+        `Ids of up to ${MAX_NEXT_AUTOMATION_IDS} cloud automations whose runs start this one, completed or failed; accepted on any remote create, not only trigger "automation". Each must have the same owner, be a non-CI automation the user can edit, and start fewer than ${MAX_NEXT_AUTOMATION_IDS} others. No cycles, and no chain over ${MAX_CHAIN_DEPTH} automations deep.
 
 A chained automation runs only after one of its sources; a schedule, webhook, or Slack automation keeps its own trigger and also runs after them. Depth counts the automation that starts the chain.`
       ),
@@ -209,7 +217,12 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
         "Whether runs started by upstream automations receive the source run's outcome and final message, fenced after this automation's instructions as untrusted data. Defaults to true; pass false to opt out, including before any sources are selected. Only for remote automations."
       ),
     payloadRegex: PayloadRegexSchema.optional().describe(
-      'Optional JavaScript regular expression tested against the raw body of each delivery; non-matching deliveries are recorded and dropped without starting a run. Omit to run on every delivery. Webhook automations only.'
+      // The field owns the filter rule for both tools. The nested Script
+      // reference renders only the first paragraph (cut at 320 characters),
+      // so the dialect, the bans, the separator, and the example lead.
+      `Unflagged JavaScript regex, matched with RE2: no lookaheads, lookbehinds, backreferences, or inline modifiers. To require several fields, match them in payload order joined by [\\s\\S]* (which spans line breaks; . does not), e.g. "action":\\s*"created"[\\s\\S]*"type":\\s*"Issue".
+
+Tested against the raw body of each delivery; a delivery that does not match is recorded and dropped without starting a run. RE2-only syntax such as \\A, \\z or [[:alpha:]] is read as literal text. Omit to run on every delivery. Webhook automations only.`
     ),
     maxRunsPerHour: WebhookMaxRunsPerHourSchema.optional().describe(
       `Most runs webhook deliveries may start per clock hour, from 1 to ${WEBHOOK_MAX_RUNS_PER_HOUR_CEILING}; deliveries past it are recorded as capped and do not start a run. Omit for the default of ${WEBHOOK_DEFAULT_MAX_RUNS_PER_HOUR}. Webhook automations only.`
@@ -238,8 +251,22 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .describe(
         'Wildcard channel-name rules such as "incident-*". A rule covers every channel the Factory Slack app can see whose name matches, both channels that already exist (activated when the automation is saved) and channels created later. Tell the user which existing channels a pattern will match before creating. Slack trigger only.'
       ),
+    triggerOn: z
+      .array(SlackTriggerEventSchema)
+      .min(1)
+      .optional()
+      .describe(
+        `${SLACK_TRIGGER_ON_DESCRIPTION} Omit for every message (users and bots). Slack trigger only.`
+      ),
+    reactionEmojis: z
+      .array(SlackListEntrySchema)
+      .max(50)
+      .optional()
+      .describe(
+        'Emoji names (such as "ticket" or ":ticket:"; colons and skin tones are ignored) whose reaction starts a run. Required, with at least one name, when triggerOn includes "emoji_reactions". Slack trigger only.'
+      ),
     messageSource: SlackMessageSourceSchema.optional().describe(
-      'Which senders trigger a run: "anyone" (default), "humans", or "bots". Slack trigger only.'
+      'Older, messages-only form of triggerOn: "anyone", "humans", or "bots". Slack trigger only.'
     ),
     keywords: z
       .array(SlackListEntrySchema)
@@ -283,9 +310,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       ),
     status: AutomationStatusSchema.optional()
       .default('active')
-      .describe(
-        'Initial status. Use "paused" when creating an automation for a draft Software Factory workstream.'
-      ),
+      .describe('Initial status.'),
     description: z
       .string()
       .trim()
@@ -314,7 +339,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .min(1)
       .optional()
       .describe(
-        `ID of the computer the automation runs on, Factory-managed or self-hosted, as listed by ListComputers. Remote scheduled, webhook, and automation-triggered automations require exactly one of computerId, computerName, environmentId, or environmentName. Slack automations follow the same rule: they have no default target, so one without a target never runs. A temporary computer provisioned from a Factory Environment (such as the one an Environment-launched session runs on) is replaced by its Environment, so each run starts on a fresh computer; this replacement does not apply when the automation delivers its runs into an existing session, which always runs on the computer that session is on. An automation-triggered automation may target ${REMOTE_RUN_TARGETS}; only an automation that lives on an unregistered local machine cannot be chained.`
+        `ID of the computer the automation runs on, Factory-managed or self-hosted, as listed by computer_list. Remote scheduled, webhook, and automation-triggered automations require exactly one of computerId, computerName, environmentId, or environmentName. Slack automations follow the same rule: they have no default target, so one without a target never runs. A temporary computer provisioned from a Factory Environment (such as the one an Environment-launched session runs on) is replaced by its Environment, so each run starts on a fresh computer; this replacement does not apply when the automation delivers its runs into an existing session, which always runs on the computer that session is on. An automation-triggered automation may target ${REMOTE_RUN_TARGETS}; only an automation that lives on an unregistered local machine cannot be chained.`
       ),
     computerName: z
       .string()
@@ -322,7 +347,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .min(1)
       .optional()
       .describe(
-        'Name of the computer the automation runs on, Factory-managed or self-hosted, resolved to its ID at creation time (ListComputers lists the names). Same target rules as computerId; if the name matches multiple computers, ask the user which one to use and retry with its computerId.'
+        'Name of the computer the automation runs on, Factory-managed or self-hosted, resolved to its ID at creation time (computer_list lists the names). Same target rules as computerId; if the name matches multiple computers, ask the user which one to use and retry with its computerId.'
       ),
     environmentId: z
       .string()
@@ -330,7 +355,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .min(1)
       .optional()
       .describe(
-        'ID of the Factory Environment used for a fresh computer on every remote run. ListComputers lists environments; unrelated to prompt preset templateId.'
+        'ID of the Factory Environment used for a fresh computer on every remote run. computer_list lists environments; unrelated to prompt preset templateId.'
       ),
     environmentName: z
       .string()
@@ -346,7 +371,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .min(1)
       .optional()
       .describe(
-        'ID of the environment used to provision a fresh Computer for every remote automation run (ListComputers lists the available environments). Schedule, webhook, Slack, and automation triggers only. Unrelated to templateId, which applies a prompt preset.'
+        'ID of the environment used to provision a fresh Computer for every remote automation run (computer_list lists the available environments). Schedule, webhook, Slack, and automation triggers only. Unrelated to templateId, which applies a prompt preset.'
       ),
     executionTemplateName: z
       .string()
@@ -362,7 +387,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .min(1)
       .optional()
       .describe(
-        'Run the automation under this service account (by id) instead of the current user (requires Manager role or higher). Remote automations only, on any trigger (schedule, webhook, Slack, or automation): target one of the service account\'s own computers (see ListComputers with serviceAccountId) or a Factory Environment (environmentId / environmentName), whose fresh computer is provisioned as the service account on every run. Unless overridden, a service-account automation defaults to privacyLevel "organization" and sessionPrivacy "team", because there is no human owner to surface it; tell the user this before confirming.'
+        'Run the automation under this service account (by id) instead of the current user. Any member may pick an account, or the account of an agent profile, that computer_service_accounts_list returns for them. Remote automations only, on any trigger (schedule, webhook, Slack, or automation): target one of the service account\'s own computers (see computer_list with serviceAccountId) or a Factory Environment (environmentId / environmentName), whose fresh computer is provisioned as the service account on every run. Unless overridden, a service-account automation defaults to privacyLevel "organization" and sessionPrivacy "team", because there is no human owner to surface it; tell the user this before confirming.'
       ),
     runAsServiceAccountName: z
       .string()
@@ -370,7 +395,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .min(1)
       .optional()
       .describe(
-        "Same as runAsServiceAccountId, but by the service account's name as the user says it (see ListServiceAccounts); resolved to its id at creation time. Provide one of runAsServiceAccountId or runAsServiceAccountName, not both."
+        "Same as runAsServiceAccountId, but by name as the user says it: a service account's name, or the name of an agent profile, which runs the automation as the profile's service account (see computer_service_accounts_list); resolved to the account's id at creation time. An agent profile lends the runs its account, credentials and connectors, not its model, instructions or computer. Provide one of runAsServiceAccountId or runAsServiceAccountName, not both."
       ),
     privacyLevel: AutomationPrivacyLevelSchema.optional().describe(
       'Who can see and manage the automation: "private" (only the creator) or "organization" (every member). Defaults to "private", or to "organization" when runAsServiceAccountId is set. Remote automations only.'
@@ -398,7 +423,7 @@ A chained automation runs only after one of its sources; a schedule, webhook, or
       .max(16)
       .optional()
       .describe(
-        'Optional tags stored on the remote automation, used for grouping and lifecycle linkage (e.g. "sf-workstream:<id>" ties the automation to a Software Factory workstream so workstream deletion removes it). Remote automations only.'
+        'Optional tags stored on the remote automation, used for grouping (e.g. "team:payments"). Remote automations only.'
       ),
   })
   .superRefine((raw, ctx) => {
@@ -740,17 +765,6 @@ export const AutomationListToolInputSchema = z.object({
 });
 
 // ListAutomationTemplates
-// Template discovery describes triggers independently of what the create
-// tool accepts as input, so the filter is its own enum rather than
-// `AutomationTriggerSchema`.
-const AutomationTemplateTriggerSchema = z.enum([
-  'schedule',
-  'webhook',
-  'slack',
-]);
-export type AutomationTemplateTrigger = z.infer<
-  typeof AutomationTemplateTriggerSchema
->;
 export const AutomationTemplatesListToolInputSchema = z.object({
   trigger: AutomationTemplateTriggerSchema.optional().describe(
     'Only list templates for this trigger type. Omit to list every template.'
@@ -772,6 +786,16 @@ export const AutomationDeleteToolInputSchema = z.object({
   ),
   automationId: AutomationIdSchema.describe('Automation id.'),
 });
+
+// Run outcomes
+/**
+ * The two values a run's recorded verdict, or a user's correction of it, can
+ * take: the one vocabulary the daemon's run records (@factory/daemon-core),
+ * the daemon protocol's run history rows
+ * (`AutomationRunOutcomeOverrideSummarySchema`), and the backend run history
+ * API (`@factory/common/api/v0/automations`) name an outcome in.
+ */
+export const AutomationRunOutcomeStatusSchema = z.enum(['success', 'failure']);
 
 // RunAutomation
 // The target is named by exactly one of id or name; the name is resolved
@@ -809,97 +833,6 @@ export const AutomationRunToolInputSchema = z
       );
     }
   });
-
-// EditAutomation
-/**
- * The edit fields that only mean something on a Slack automation. Owned here
- * so the tool-input schema, its refinements, and the CLI service that decides
- * whether an edit touches the Slack trigger config all read one field set.
- * Slack list edits are add/remove pairs rather than whole-list replacement,
- * so a caller never has to read the current list back to keep the rest.
- */
-export const SlackAutomationEditFieldsSchema = z.object({
-  addSlackChannels: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Slack channels (name or id) to start triggering on; names are resolved against the channels the Factory Slack app can see, ids come straight from chooseSlackChannels. Existing channels are kept. Remote Slack automations only.'
-    ),
-  removeSlackChannels: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Slack channels (name or id) to stop triggering on; each must currently be configured. Remote Slack automations only.'
-    ),
-  addSlackChannelPatterns: z
-    .array(SlackListEntrySchema)
-    .max(SLACK_CHANNEL_PATTERN_MAX_COUNT)
-    .optional()
-    .describe(
-      'Wildcard channel-name rules such as "incident-*" to add. Remote Slack automations only.'
-    ),
-  removeSlackChannelPatterns: z
-    .array(SlackListEntrySchema)
-    .max(SLACK_CHANNEL_PATTERN_MAX_COUNT)
-    .optional()
-    .describe(
-      'Wildcard channel-name rules to drop, as currently configured. Remote Slack automations only.'
-    ),
-  addKeywords: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Phrases to add to the keyword filter; once any keyword is set, only messages containing one of them trigger a run. Remote Slack automations only.'
-    ),
-  removeKeywords: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Phrases to drop from the keyword filter; dropping the last one makes every message eligible. Remote Slack automations only.'
-    ),
-  addExcludedKeywords: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Phrases to add to the exclusion filter; messages containing any of them never trigger a run. Remote Slack automations only.'
-    ),
-  removeExcludedKeywords: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Phrases to drop from the exclusion filter. Remote Slack automations only.'
-    ),
-  addExcludedAuthors: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Senders to stop triggering on: a Slack member id, a bot id, or a bot display name. Remote Slack automations only.'
-    ),
-  removeExcludedAuthors: z
-    .array(SlackListEntrySchema)
-    .max(50)
-    .optional()
-    .describe(
-      'Senders to drop from the exclusion list. Remote Slack automations only.'
-    ),
-  messageSource: SlackMessageSourceSchema.optional().describe(
-    'New sender filter: "anyone", "humans", or "bots". Remote Slack automations only.'
-  ),
-});
-export type SlackAutomationEditFields = z.infer<
-  typeof SlackAutomationEditFieldsSchema
->;
-export type SlackAutomationEditField = keyof SlackAutomationEditFields;
-/** Every key of `SlackAutomationEditFieldsSchema`, for presence checks. */
-export const SLACK_AUTOMATION_EDIT_FIELDS =
-  SlackAutomationEditFieldsSchema.keyof().options;
 
 /**
  * The Slack-only edit fields the caller actually asked for. An empty
@@ -954,7 +887,11 @@ export const AutomationEditToolInputSchema = z
         'New cron expression or natural-language cadence. Schedule-triggered automations only.'
       ),
     payloadRegex: PayloadRegexSchema.optional().describe(
-      'New payload filter for a webhook automation: a JavaScript regular expression tested against the raw delivery body. Pass an empty string to clear the filter and run on every delivery. Remote webhook automations only.'
+      // First paragraph within the nested Script reference's 320-character
+      // cut, like the create field.
+      `New webhook payload filter: unflagged JavaScript regex matched with RE2, as on create (no lookaheads, lookbehinds, backreferences, or inline modifiers; join ordered fields with [\\s\\S]*, which spans line breaks where . does not, e.g. "action":\\s*"created"[\\s\\S]*"type":\\s*"Issue"). An empty string clears the filter.
+
+Tested against the raw delivery body; RE2-only syntax such as \\A or \\z is read as literal text. Remote webhook automations only.`
     ),
     maxRunsPerHour: WebhookMaxRunsPerHourSchema.optional().describe(
       `New limit on how many runs webhook deliveries may start per clock hour, from 1 to ${WEBHOOK_MAX_RUNS_PER_HOUR_CEILING}; deliveries past it are recorded as capped and do not start a run. Remote webhook automations only.`
@@ -1212,5 +1149,268 @@ export const AutomationEditToolInputSchema = z
           'deliverToSessionId edits are only supported when executionLocation is "remote".'
         );
       }
+    }
+  });
+
+// ReadAutomationFiles
+// The file tools address the automation by the uuid ListAutomations prints,
+// or not at all inside one of its runs; the CLI resolves which machine holds
+// its files and reads the ownership mark on the disk copy.
+const AUTOMATION_ID_DESCRIPTION =
+  "Automation id from ListAutomations. Omit inside an automation run to use that run's automation; required otherwise.";
+const FILE_PATH_DESCRIPTION =
+  'Automation-relative path: "memory/notes.md", "memory/sub/config.json", "skills/triage/SKILL.md", "skills/triage/scripts/run.sh".';
+// A colon is refused up front, as the path classifier refuses it: on NTFS,
+// `secrets.json::$DATA` names the default data stream of the protected file
+// itself and `notes.md:stream` an alternate stream.
+const AutomationFilePathSchema = z
+  .string()
+  .trim()
+  .min(1)
+  .refine((value) => !value.includes(':'), {
+    message: 'path cannot contain ":".',
+  });
+
+export const AutomationFilesReadToolInputSchema = z
+  .object({
+    automationId: AutomationIdSchema.optional().describe(
+      AUTOMATION_ID_DESCRIPTION
+    ),
+    path: AutomationFilePathSchema.optional().describe(
+      `${FILE_PATH_DESCRIPTION} Omit it to list memory/ and skills/ together; "memory" or "memory/<dir>" lists memory files, "skills" every skill with its description and sha256, "skills/<name>" one skill's files and sha256.`
+    ),
+    offset: z
+      .number()
+      .int()
+      .min(0)
+      .optional()
+      .describe(
+        "With a file path: the 0-based byte offset into the file's UTF-8 text to start from, for a file larger than one view (60 KiB); the result names the byte range it holds and the offset to continue with. Omit to start at the first byte."
+      ),
+  })
+  .superRefine((value, ctx) => {
+    if (value.offset !== undefined && value.path === undefined) {
+      requireField(
+        ctx,
+        'offset',
+        'offset applies to a file read; pass path with it.'
+      );
+    }
+  });
+
+// EditAutomationFiles
+const AUTOMATION_FILE_EDIT_OPERATIONS = [
+  'replace',
+  'write',
+  'append',
+  'delete',
+  'create',
+  'move',
+] as const;
+type AutomationFileEditOperation =
+  (typeof AUTOMATION_FILE_EDIT_OPERATIONS)[number];
+/** A hex SHA-256 digest in either case; ReadAutomationFiles returns it lowercase. */
+const Sha256Schema = z
+  .string()
+  .trim()
+  .regex(/^[0-9a-f]{64}$/i, 'baseSha256 must be a hex SHA-256 digest.');
+
+/** One file of a new skill directory. */
+const NewFileSchema = z.object({
+  path: AutomationFilePathSchema.describe(
+    'Path relative to the new directory ("SKILL.md", "scripts/run.sh").'
+  ),
+  content: z.string().describe('The complete file content.'),
+});
+
+/**
+ * The edit itself: the path, the operation, and the operation's fields.
+ * Text fields are not trimmed: a replace matches the file byte for byte,
+ * and a write stores what it is given.
+ */
+const FILE_EDIT_FIELD_SHAPE = {
+  path: AutomationFilePathSchema.describe(
+    `${FILE_PATH_DESCRIPTION} For create, move, and a directory delete: the skill directory, "skills/<name>".`
+  ),
+  operation: z
+    .enum(AUTOMATION_FILE_EDIT_OPERATIONS)
+    .describe(
+      '"replace": swap one exact occurrence of oldText for newText (replaceAll for every occurrence). "write": replace the whole file with content, creating it if needed, with the baseSha256 of the read you edited from (omit only for a new file); a file larger than one view (60 KiB) needs rewriteLargeFile. "append": add content at the end of the file (on a new line), creating it if needed. "delete": remove a file, or a whole skill directory when path is "skills/<name>"; needs baseSha256. "create": make a skill directory from files, SKILL.md among them (frontmatter with name equal to the directory name and a description, then the instructions). "move": rename a skill directory to destination, updating its frontmatter name; needs the directory\'s baseSha256.'
+    ),
+  oldText: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      'replace only: the exact text to find, as it appears in the file. It must occur exactly once unless replaceAll is true.'
+    ),
+  newText: z
+    .string()
+    .optional()
+    .describe(
+      'replace only: the text that takes its place; an empty string removes it.'
+    ),
+  replaceAll: z
+    .boolean()
+    .optional()
+    .describe('replace only: replace every occurrence of oldText.'),
+  content: z
+    .string()
+    .optional()
+    .describe(
+      'write: the complete new file content. append: the text to add at the end of the file.'
+    ),
+  baseSha256: Sha256Schema.optional().describe(
+    'write, delete, move: the sha256 ReadAutomationFiles returned for the file (every read, whole or paged, carries it), or the directory sha256 it reported for a skill. Required for delete and move; for write, omit only for a new file (a write without it to an existing file is refused with the current content).'
+  ),
+  rewriteLargeFile: z
+    .boolean()
+    .optional()
+    .describe(
+      'write only: true to replace the whole of a file larger than one view (60 KiB), otherwise refused because such a file is read in pages and a rewrite composed from one page drops the rest. Prefer replace or append for a targeted change.'
+    ),
+  files: z
+    .array(NewFileSchema)
+    .optional()
+    .describe(
+      'create only: the files of the new skill directory, SKILL.md among them, each with its path relative to the directory.'
+    ),
+  destination: AutomationFilePathSchema.optional().describe(
+    'move only: the new directory, "skills/<new-name>" (lowercase letters, digits, and single hyphens); the directory and the frontmatter name both change.'
+  ),
+};
+type FileEditFields = z.infer<z.ZodObject<typeof FILE_EDIT_FIELD_SHAPE>>;
+type FileEditOperationField = Exclude<
+  keyof FileEditFields,
+  'path' | 'operation'
+>;
+
+/**
+ * Which operations read each operation-specific field, and whether they
+ * need it. Keyed by field so the compiler refuses a field added to the shape
+ * without a rule: a field with no rule for an operation is refused when
+ * present, so a caller that mixed two operations learns which one it sent
+ * instead of getting a partial edit.
+ */
+const FILE_EDIT_FIELD_RULES: Record<
+  FileEditOperationField,
+  Partial<Record<AutomationFileEditOperation, 'required' | 'optional'>>
+> = {
+  oldText: { replace: 'required' },
+  newText: { replace: 'required' },
+  replaceAll: { replace: 'optional' },
+  content: { write: 'required', append: 'required' },
+  baseSha256: { write: 'optional', delete: 'required', move: 'required' },
+  rewriteLargeFile: { write: 'optional' },
+  files: { create: 'required' },
+  destination: { move: 'required' },
+};
+function isFileEditOperationField(
+  field: string
+): field is FileEditOperationField {
+  return Object.hasOwn(FILE_EDIT_FIELD_RULES, field);
+}
+/** Every operation-specific field, as the registry above knows them. */
+const FILE_EDIT_OPERATION_FIELDS: readonly FileEditOperationField[] =
+  Object.keys(FILE_EDIT_FIELD_RULES).filter(isFileEditOperationField);
+/** What a caller missing a required field most often meant to do. */
+const FILE_EDIT_REQUIRED_FIELD_HINTS: Partial<
+  Record<FileEditOperationField, string>
+> = {
+  newText: ' (pass an empty string to remove oldText)',
+  baseSha256:
+    ' (the sha256 ReadAutomationFiles returned for the file or the directory; only that version is changed)',
+  files: ' (the files of the new skill directory, SKILL.md among them)',
+};
+
+function refineFileEditFields(
+  data: FileEditFields,
+  ctx: z.RefinementCtx
+): void {
+  for (const field of FILE_EDIT_OPERATION_FIELDS) {
+    const rule = FILE_EDIT_FIELD_RULES[field][data.operation];
+    if (data[field] !== undefined && rule === undefined) {
+      requireField(
+        ctx,
+        field,
+        `${field} does not apply to operation "${data.operation}".`
+      );
+    } else if (data[field] === undefined && rule === 'required') {
+      requireField(
+        ctx,
+        field,
+        `${field} is required for operation "${data.operation}"${FILE_EDIT_REQUIRED_FIELD_HINTS[field] ?? ''}.`
+      );
+    }
+  }
+  // An append of nothing is a no-op the caller did not mean; the other
+  // operations take an empty text (a write empties the file, a replace's
+  // newText removes oldText).
+  if (data.operation === 'append' && data.content === '') {
+    requireField(ctx, 'content', 'content is required for operation "append".');
+  }
+  if (data.operation === 'create' && data.files?.length === 0) {
+    requireField(
+      ctx,
+      'files',
+      'files is required for operation "create" (the files of the new skill directory, SKILL.md among them).'
+    );
+  }
+}
+
+export const AutomationFilesEditToolInputSchema = z
+  .object({
+    automationId: AutomationIdSchema.optional().describe(
+      AUTOMATION_ID_DESCRIPTION
+    ),
+    ...FILE_EDIT_FIELD_SHAPE,
+  })
+  .superRefine(refineFileEditFields);
+
+// SetAutomationRunOutcome
+export const AutomationRunOutcomeSetToolInputSchema = z
+  .object({
+    automationId: AutomationIdSchema.optional().describe(
+      AUTOMATION_ID_DESCRIPTION
+    ),
+    runId: z
+      .string()
+      .trim()
+      .min(1)
+      .describe(
+        "The run's session id (as run history and ReadAutomationFiles show it), or the run id of a run delivered into a shared session."
+      ),
+    status: AutomationRunOutcomeStatusSchema.optional().describe(
+      'The outcome the run should show: "success" or "failure". Required unless clear is true.'
+    ),
+    note: z
+      .string()
+      .trim()
+      .min(1)
+      .max(2000)
+      .optional()
+      .describe("The user's reason for the change, shown next to the outcome."),
+    clear: z
+      .boolean()
+      .optional()
+      .describe(
+        'Set to true to remove a previous change and show the recorded outcome again. Cannot be combined with status or note.'
+      ),
+  })
+  .superRefine((data, ctx) => {
+    if (data.clear) {
+      for (const field of ['status', 'note'] as const) {
+        if (data[field] !== undefined) {
+          requireField(
+            ctx,
+            field,
+            `${field} cannot be combined with clear; clear restores the recorded outcome.`
+          );
+        }
+      }
+      return;
+    }
+    if (data.status === undefined) {
+      requireField(ctx, 'status', 'status is required unless clear is true.');
     }
   });

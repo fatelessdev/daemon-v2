@@ -7,6 +7,17 @@ export const SERVICE_ACCOUNT_ID_PREFIX = 'sa_';
 export const SERVICE_ACCOUNTS_REQUIRE_ENTERPRISE_MESSAGE =
   'Service accounts require an enterprise plan';
 
+export const REMOTE_DELEGATIONS_REQUIRE_PAID_PLAN_MESSAGE =
+  'Delegations requires a paid plan';
+
+/**
+ * Query param that, set to `true`, keeps the accounts custom agent profiles
+ * run as in a service account list. Lists leave them out by default once
+ * custom agent profiles roll out; reads by id always return them.
+ */
+export const SERVICE_ACCOUNTS_INCLUDE_AGENT_PROFILE_OWNED_PARAM =
+  'includeAgentProfileOwned';
+
 /**
  * Domain used for synthetic service-account emails
  * (`${name}@factory`). These are stable, human-readable per-principal
@@ -39,8 +50,26 @@ export const SERVICE_ACCOUNT_NAME_RULE_MESSAGE =
  */
 export const MAX_API_KEYS_PER_SERVICE_ACCOUNT = 10;
 
-/** SCM integrations that support a credential owned by a service account. */
+/** Owners one service account or agent profile can list. */
+export const OWNER_USER_IDS_MAX = 50;
+
+/** Longest user id an owners list can name. */
+export const OWNER_USER_ID_MAX_LENGTH = 128;
+
+/**
+ * Public `code` on the 403 for a write refused because the service account
+ * or agent profile is locked and the caller is neither an owner nor an
+ * Admin, so clients can say so instead of showing a generic error.
+ */
+export const RESOURCE_LOCKED_ERROR_CODE = 'resource_locked';
+
+/**
+ * SCM integrations that support a credential owned by a service account. A
+ * GitHub.com credential replaces the organization's App installation token
+ * for that account, limiting it to the repositories the token can reach.
+ */
 export const SERVICE_ACCOUNT_GIT_CREDENTIAL_INTEGRATIONS = [
+  IntegrationType.GITHUB,
   IntegrationType.GITLAB,
   IntegrationType.GITLAB_SH,
   IntegrationType.BITBUCKET,

@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import { AsyncResource } from 'node:async_hooks';
 import * as path from 'path';
 
 import { writeFileSync as writeFileAtomicSync } from 'atomically';
@@ -22,31 +23,37 @@ import { getFactoryDirName } from '@factory/utils/environment';
 import { getErrorCode, getErrorKind } from '@factory/utils/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
 
+import { getFactoryHome } from '../../cli/src';
+import { withFileLockSync } from '../../file-lock/src';
 import {
   getFeatureFlagConfig,
   _resetFeatureFlagConfigForTesting,
 } from './config';
+import { FEATURE_FLAGS_REMOTE_TIMEOUT_MS } from './constants';
 import { FeatureFlagsRefreshState } from './enums';
 import {
-  holdRoutingScopes,
-  inspectRoutingCache,
+  ingestRoutingConfigs,
   isRoutingNewer,
+  mergeRoutingConfigs,
+  prepareRoutingConfigs,
+  reconcileRoutingConfigs,
   routingCacheAge,
   routingNeedsRefresh,
+  toServedRouting,
 } from './routing-cache-policy';
-import {
-  FeatureFlagsDiskCacheSchema,
-  type FeatureFlagsDiskCache,
-} from './schemas';
-import { getFactoryHome } from '../../cli/src';
+import { FeatureFlagsDiskCacheSchema } from './schemas';
 
+import type {
+  CachedConfigs,
+  CachedFeatureFlags,
+  CachedConfigUpdater,
+} from './types';
 import type { FeatureFlagsApiResponse } from '@factory/common/api/backend';
 import type {
   DynamicConfigKey,
   DynamicConfigTypes,
   FactoryFeatureFlag,
 } from '@factory/common/feature-flags';
-import type { ApiProvider } from '@factory/droid-sdk-core/protocol/llm';
 import type {
   FactoryApiConfig,
   InitialLoad,
@@ -70,16 +77,15 @@ function readFeatureFlagsSnapshotPath(): string | undefined {
  * Flags this build turns on in Airgap Mode whatever the account answered:
  * features that run on this machine alone. Missions 2.0, lead and agents on
  * this machine, with its shared folders served by `droid daemon` itself
- * (`packages/daemon-core/src/context-store`); listeners and Ledger with it.
+ * (`packages/daemon-core/src/context-store`); Ledger with it.
  */
 const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   [FactoryFeatureFlags.MissionsV2.statsigName]: true,
   [FactoryFeatureFlags.MissionsV2Tui.statsigName]: true,
   // On in Factory's production flags. A workstream lead's automation delivers
   // into its session, which is what puts it in the workstream's Automations
-  // tab (`iiu`), and listeners poll this way.
+  // tab (`iiu`).
   [FactoryFeatureFlags.AutomationSharedSessionDelivery.statsigName]: true,
-  [FactoryFeatureFlags.Listeners.statsigName]: true,
   [FactoryFeatureFlags.MissionLedger.statsigName]: true,
 };
 
@@ -91,16 +97,6 @@ function withAirgapPins(
     : flags;
 }
 
-/**
- * Budget for each phase of a `fetchFeatureFlags()` call that can stall:
- * resolving the principal, and the remote answer (request preparation and
- * the network call, whether requested here or claimed from a startup root).
- * A remote answer that overruns it commits the disk or default fallback; a
- * principal resolution that overruns it releases only its caller, with the
- * committed caches when memory is warm and local defaults when it is cold.
- * No caller waits longer than two budgets.
- */
-const FEATURE_FLAGS_REMOTE_TIMEOUT_MS = 10_000;
 /**
  * Bounds an active process to one retry per minute during an outage.
  * A remaining delay beyond this entire interval means the wall clock moved
@@ -127,14 +123,9 @@ export function setPrincipalProvider(provider: PrincipalProvider): void {
 
 // Cache and request management
 let flagsCache: Record<string, boolean> | null = null;
-type CachedConfigs = Record<string, unknown> & {
-  [PROVIDER_ROUTING]?: ReturnType<typeof inspectRoutingCache>['parsedRouting'];
-};
-type CachedFeatureFlags = Omit<FeatureFlagsDiskCache, 'userId' | 'configs'> & {
-  userId: string;
-  configs: CachedConfigs;
-};
 let configsCache: CachedConfigs | null = null;
+// Dynamic-config refreshes must not hot-swap the process's general flags.
+let configFlagsCache: Record<string, boolean> | null = null;
 /**
  * The pin-free flags behind the last commit. `ignoreEnvOverrides` reads see
  * these through the disk tier, so a clean-value flip under a pin is a change
@@ -188,11 +179,17 @@ let flagsGeneration = 0;
  * background refresh landing, snapshot loads, and org-switch refetches.
  * Passive by contract — subscribing never triggers a fetch, so any consumer
  * may use it without violating the designated-entry-point fetch rule.
+ *
+ * The store is process-wide, but a commit lands in the async context of
+ * whichever caller fetched, which can be an in-process agent's turn. Each
+ * listener runs in the context that subscribed it, so what it reads and
+ * schedules never adopts the committer's.
  */
 export function subscribeFeatureFlagChanges(listener: () => void): () => void {
-  flagChangeListeners.add(listener);
+  const scoped = AsyncResource.bind(listener);
+  flagChangeListeners.add(scoped);
   return () => {
-    flagChangeListeners.delete(listener);
+    flagChangeListeners.delete(scoped);
   };
 }
 
@@ -266,19 +263,6 @@ function applyFlagOverrides(flags: Record<string, boolean>): void {
   }
 }
 
-function toServedRouting(
-  routing: CachedConfigs[typeof PROVIDER_ROUTING]
-): DynamicConfigTypes[typeof PROVIDER_ROUTING] | undefined {
-  return routing
-    ? {
-        version: routing.version,
-        defaults: routing.defaults,
-        models: routing.models,
-        blockedProviders: routing.blockedProviders,
-      }
-    : undefined;
-}
-
 /** Advance the generation and tell subscribers to re-read. */
 function publishFlagsChange(): void {
   flagsGeneration += 1;
@@ -291,23 +275,32 @@ function publishFlagsChange(): void {
   }
 }
 
+interface CommitFlagsAndConfigsOptions {
+  cleanFlags: Record<string, boolean>;
+  configs: CachedConfigs;
+  configFlags?: Record<string, boolean>;
+}
+
 /**
  * Single write path for in-memory caches. Takes the pin-free flags and
  * derives the effective (env-pinned) set itself, so the two stay paired.
  * Every non-routing value change publishes through {@link publishFlagsChange}.
+ * Routing is redrawn on every refresh and read at selection time, so a
+ * routing change alone applies without publishing.
  */
-function commitFlagsAndConfigs(
-  cleanFlags: Record<string, boolean>,
-  configs: CachedConfigs,
-  routingOnly = false
-): void {
-  if (routingOnly) {
-    configsCache = {
-      ...configsCache,
-      [PROVIDER_ROUTING]: configs[PROVIDER_ROUTING],
-    };
-    return;
-  }
+function commitFlagsAndConfigs({
+  cleanFlags,
+  configs,
+  configFlags = cleanFlags,
+}: CommitFlagsAndConfigsOptions): void {
+  // A reset's synchronous refresh is owed until an answer or fallback
+  // commits, including through a load that replaced it for another principal.
+  forceRefresh = false;
+  configFlagsCache = configFlags;
+  const comparable = (values: CachedConfigs) => ({
+    ...values,
+    [PROVIDER_ROUTING]: undefined,
+  });
   // A value-identical recommit — the common SWR shape, where the background
   // refresh lands exactly what the disk cache already served — must not bump
   // the generation: every useSyncExternalStore consumer re-renders on the
@@ -318,14 +311,8 @@ function commitFlagsAndConfigs(
     cleanFlagsCache !== null &&
     configsCache !== null &&
     JSON.stringify(cleanFlags) === JSON.stringify(cleanFlagsCache) &&
-    JSON.stringify({
-      ...configs,
-      [PROVIDER_ROUTING]: toServedRouting(configs[PROVIDER_ROUTING]),
-    }) ===
-      JSON.stringify({
-        ...configsCache,
-        [PROVIDER_ROUTING]: toServedRouting(configsCache[PROVIDER_ROUTING]),
-      })
+    JSON.stringify(comparable(configs)) ===
+      JSON.stringify(comparable(configsCache))
   ) {
     configsCache = configs;
     return;
@@ -338,32 +325,6 @@ function commitFlagsAndConfigs(
   publishFlagsChange();
 }
 
-function ingestRoutingConfigs(configs: Record<string, unknown>): CachedConfigs {
-  const raw = configs[PROVIDER_ROUTING];
-  const { parsedRouting, issueCount, skippedProviders } =
-    inspectRoutingCache(raw);
-  if (issueCount > 0) {
-    logWarn('[FeatureFlags] Discarded malformed routing payload', {
-      key: PROVIDER_ROUTING,
-      reason: 'invalid-routing-payload',
-      errorCount: issueCount,
-    });
-  }
-  if (skippedProviders > 0) {
-    logInfo('[FeatureFlags] Skipped unknown routing providers', {
-      key: PROVIDER_ROUTING,
-      reason: 'unknown-provider',
-      count: skippedProviders,
-    });
-  }
-  const normalized: CachedConfigs = { ...configs };
-  delete normalized[PROVIDER_ROUTING];
-  if (parsedRouting) {
-    normalized[PROVIDER_ROUTING] = parsedRouting;
-  }
-  return normalized;
-}
-
 function getDiskCachePath(): string {
   return path.join(
     getFactoryHome(),
@@ -373,7 +334,21 @@ function getDiskCachePath(): string {
   );
 }
 
-function loadDiskCache(): CachedFeatureFlags | null {
+/** Read flags through this release's known names and compiled-in defaults. */
+function mergeWithDefaults(
+  flags: Record<string, boolean>
+): Record<string, boolean> {
+  const mergedFlags: Record<string, boolean> = {};
+  Object.entries(FactoryFeatureFlags).forEach(([_key, flag]) => {
+    const { statsigName, defaultValue } = flag;
+    mergedFlags[statsigName] = flags[statsigName] ?? defaultValue;
+  });
+  return mergedFlags;
+}
+
+function loadDiskCache({
+  normalizeFlags = true,
+}: { normalizeFlags?: boolean } = {}): CachedFeatureFlags | null {
   try {
     const raw = fs.readFileSync(getDiskCachePath(), 'utf-8');
     const { userId, ...cache } = FeatureFlagsDiskCacheSchema.parse(
@@ -381,9 +356,14 @@ function loadDiskCache(): CachedFeatureFlags | null {
     );
     // An org-keyed snapshot from CLI < 0.212 belongs to no principal.
     if (userId === undefined) return null;
-    return { ...cache, userId, configs: ingestRoutingConfigs(cache.configs) };
+    return {
+      ...cache,
+      userId,
+      flags: normalizeFlags ? mergeWithDefaults(cache.flags) : cache.flags,
+      configs: ingestRoutingConfigs(cache.configs),
+    };
   } catch (error) {
-    // An absent snapshot (first use, logout, failed persist) is a cache miss.
+    // An absent snapshot (first use, failed persist) is a cache miss.
     if (getErrorCode(error) !== 'ENOENT') {
       logWarn('Failed to load feature flags disk cache', { error });
     }
@@ -398,18 +378,40 @@ function getDiskCacheSnapshot(): CachedFeatureFlags | null {
   return diskCacheSnapshot;
 }
 
+/**
+ * Cover the read/modify/replace boundary, not just the atomic replacement.
+ * Persistence is best effort: contention must not block a completed turn or
+ * a successful remote answer. All same-version writers use this lock; older
+ * clients that do not take it retain their existing race risk.
+ */
+function withDiskCacheWriteLock<T>(write: () => T): T | undefined {
+  try {
+    return withFileLockSync(`${getDiskCachePath()}.lock`, write, {
+      waitMs: 0,
+    });
+  } catch (error) {
+    logWarn('Failed to update feature flags disk cache under its write lock', {
+      cause: error,
+    });
+    return undefined;
+  }
+}
+
+/** Caller holds the disk-cache write lock, including any preceding read. */
 function persistCacheToDisk(
   principal: InitialLoadPrincipal,
   flags: Record<string, boolean>,
-  configs: CachedConfigs
+  configs: CachedConfigs,
+  snapshot: CachedFeatureFlags | null
 ): void {
   try {
     const cachePath = getDiskCachePath();
     fs.mkdirSync(path.dirname(cachePath), { recursive: true });
     const data: CachedFeatureFlags = {
+      ...(snapshot && isSamePrincipal(snapshot, principal) ? snapshot : {}),
       userId: principal.userId,
       orgId: principal.orgId,
-      ...(principal.origin ? { origin: principal.origin } : {}),
+      origin: principal.origin,
       flags,
       configs,
     };
@@ -423,21 +425,8 @@ function persistCacheToDisk(
   }
 }
 
-export function clearFeatureFlagDiskCache(): void {
-  try {
-    fs.unlinkSync(getDiskCachePath());
-  } catch (err) {
-    logWarn('Failed to clear feature flag disk cache', { cause: err });
-  }
-  // Drop the memoized snapshot so subsequent synchronous getFlag() reads
-  // re-load from disk (which is now gone) and fall through to defaults
-  // instead of returning stale post-deletion values.
-  diskCacheSnapshot = undefined;
-  lastRemoteFetchAt = 0;
-  retryAfter = 0;
-}
-
 function clearInMemoryCache(): void {
+  configFlagsCache = null;
   flagsCache = null;
   cleanFlagsCache = null;
   hasFetchedFlags = false;
@@ -448,6 +437,19 @@ function clearInMemoryCache(): void {
   diskCacheSnapshot = undefined;
   lastRemoteFetchAt = 0;
   retryAfter = 0;
+}
+
+/**
+ * Make `next` the principal the caches belong to, dropping what the previous
+ * one hydrated. The disk cache's own principal decides whether it may serve
+ * the new one, so a principal transition (including the first call of every
+ * authenticated process) must not force the synchronous path reserved for
+ * resets.
+ */
+function adoptPrincipal(next: InitialLoadPrincipal | null): void {
+  if (isSamePrincipal(currentPrincipal, next)) return;
+  clearInMemoryCache();
+  currentPrincipal = next;
 }
 
 /**
@@ -477,6 +479,7 @@ export function retryFailedFeatureFlagsRefresh(): void {
  * @public
  */
 export function _resetAllForTesting(): void {
+  configFlagsCache = null;
   flagsCache = null;
   cleanFlagsCache = null;
   hasFetchedFlags = false;
@@ -618,16 +621,42 @@ export function readDynamicConfig<K extends DynamicConfigKey>(
 }
 
 /**
- * Reads and validates the blocked-provider set for one model.
- *
- * Use once at a provider-selection boundary, then reuse the returned set for
- * every candidate in that selection.
+ * Bind a best-effort metadata updater to the current cache owner. Reads are
+ * memory-only. Patches preserve peer data and never publish general flag changes.
  */
-export function getBlockedProvidersForModel(
-  modelId: string
-): ReadonlySet<ApiProvider> {
-  const config = readDynamicConfig(PROVIDER_ROUTING);
-  return new Set(config?.blockedProviders[modelId] ?? []);
+export function createCachedConfigUpdater(): CachedConfigUpdater {
+  const principal = currentPrincipal;
+  const epoch = refreshEpoch;
+  const isCurrent = () =>
+    principal !== null &&
+    epoch === refreshEpoch &&
+    isSamePrincipal(principal, currentPrincipal);
+  return {
+    read: () =>
+      isCurrent()
+        ? {
+            configs: configsCache ?? {},
+            flags: { ...configFlagsCache, ...getParsedFlagOverrides() },
+          }
+        : undefined,
+    update: (buildPatch) => {
+      if (!principal || !isCurrent()) return;
+      withDiskCacheWriteLock(() => {
+        // Metadata writes preserve the peer's flags, not this release's read projection.
+        const disk = loadDiskCache({ normalizeFlags: false });
+        if (!disk || !isSamePrincipal(disk, principal)) return;
+        const patch = buildPatch(disk);
+        if (!patch) return;
+        configsCache = { ...configsCache, ...patch };
+        persistCacheToDisk(
+          principal,
+          disk.flags,
+          { ...disk.configs, ...patch },
+          disk
+        );
+      });
+    },
+  };
 }
 
 function buildDefaultFlags(): Record<string, boolean> {
@@ -636,23 +665,6 @@ function buildDefaultFlags(): Record<string, boolean> {
     defaultFlags[flag.statsigName] = flag.defaultValue;
   });
   return defaultFlags;
-}
-
-/**
- * Merge remote flags with compiled-in defaults so every known flag has a value.
- */
-function mergeWithDefaults(
-  remoteFlags: Record<string, boolean>
-): Record<string, boolean> {
-  const mergedFlags: Record<string, boolean> = {};
-  Object.entries(FactoryFeatureFlags).forEach(([_key, flag]) => {
-    const { statsigName, defaultValue } = flag;
-    mergedFlags[statsigName] =
-      remoteFlags[statsigName] !== undefined
-        ? remoteFlags[statsigName]
-        : defaultValue;
-  });
-  return mergedFlags;
 }
 
 /** The effective flags a caller sees: overrides applied to `flags`. */
@@ -686,14 +698,17 @@ export async function requestFeatureFlags(
 
 /**
  * The remote answer: the endpoint itself, or the answer a startup root
- * already requested for `principal`. Either is bounded by the same budget
- * from this load's own start.
+ * already requested for `principal`. Either is bounded by what is left of
+ * the refresh's budget at `deadline`.
  */
 function requestRemoteFlags(
   principal: InitialLoadPrincipal | null,
-  initial: InitialLoad<FeatureFlagsApiResponse> | undefined
+  initial: InitialLoad<FeatureFlagsApiResponse> | undefined,
+  deadline: number
 ): Promise<FeatureFlagsApiResponse> {
-  const signal = AbortSignal.timeout(FEATURE_FLAGS_REMOTE_TIMEOUT_MS);
+  const budget = deadline - performance.now();
+  // AbortSignal.timeout rejects a fractional delay.
+  const signal = AbortSignal.timeout(Math.ceil(budget));
   const answer = async (): Promise<FeatureFlagsApiResponse> => {
     if (initial) {
       // An offer withdrawn without a request behind it, or answered for
@@ -720,104 +735,293 @@ function requestRemoteFlags(
   // work (base-URL and auth-header resolution, which can await a token
   // refresh) is not abortable through it, so withTimeout bounds the answer
   // end-to-end.
-  return withTimeout(answer(), FEATURE_FLAGS_REMOTE_TIMEOUT_MS);
+  return withTimeout(answer(), budget);
+}
+
+/**
+ * Why a load's answer is not published: the offered answer's validity ended
+ * while it was in flight, the caches it would commit to were discarded (a
+ * reset), the process holds a different principal than the one it answered
+ * for, or the held principal could not be read within the load's budget.
+ */
+type SupersededLoadReason =
+  | 'validity_ended'
+  | 'caches_discarded'
+  | 'principal_moved'
+  | 'principal_unconfirmed';
+
+/**
+ * The result of a load that must not publish: serve what is committed
+ * without touching it. A load the process has moved past leaves the caches
+ * to whatever comes next; one that still owns them (`epoch`) leaves them
+ * with no fresh answer and nothing in flight, which is a failed refresh.
+ * The retry cooldown throttles only warm callers, which keep the committed
+ * flags meanwhile; a cold caller or one adopting another principal refreshes
+ * at once.
+ */
+function serveSupersededLoad(
+  reason: SupersededLoadReason,
+  cause: unknown,
+  epoch: number
+): Record<string, boolean> {
+  if (epoch === refreshEpoch) {
+    flagsRefreshState = FeatureFlagsRefreshState.Failed;
+    retryAfter = Date.now() + REFRESH_RETRY_AFTER_MS;
+  }
+  logWarn('Serving a superseded feature flags load', { reason, cause });
+  return flagsCache ?? withOverrides(buildDefaultFlags());
+}
+
+/**
+ * The principal the process holds once a refresh's answer is in, read
+ * within what is left of the refresh's budget. The backend evaluates the
+ * answer for the credential's identity, which can be replaced while the
+ * request is in flight without anything resetting these caches: a persisted
+ * seed's reconcile where no principal-change listener is registered, an
+ * active-organization change, a logout. `undefined` when the lookup gives
+ * no answer in time, or fails: the answer may have been evaluated for a
+ * principal the process no longer holds, so nothing vouches for publishing
+ * or persisting it under the one it was issued for.
+ */
+async function readHeldPrincipal(
+  deadline: number
+): Promise<InitialLoadPrincipal | null | undefined> {
+  try {
+    const held = await withTimeout(
+      Promise.resolve(principalProvider?.()),
+      deadline - performance.now()
+    );
+    return held ?? null;
+  } catch (error) {
+    logWarn('Feature flags refresh could not confirm the held principal', {
+      cause: error,
+    });
+    return undefined;
+  }
+}
+
+/**
+ * The refresh in flight for the principal the process holds, when a refresh
+ * the caches have moved past finds them already that principal's: the
+ * overtaken refresh resolves to its answer, so a caller awaiting remote
+ * flags for the held principal gets them instead of an early release with
+ * defaults. Nothing is adopted; the overtaken refresh never owns the caches
+ * again.
+ */
+function joinHeldRefresh(
+  held: InitialLoadPrincipal | null | undefined
+): Promise<Record<string, boolean>> | null {
+  return held !== undefined && isSamePrincipal(currentPrincipal, held)
+    ? flagsInflight
+    : null;
+}
+
+type FetchFeatureFlagsOptions = {
+  initial?: InitialLoad<FeatureFlagsApiResponse>;
+  /** Request a fresh draw; cached reads return immediately, cold reads await it. */
+  refreshRouting?: boolean;
+};
+
+type LoadFeatureFlagsOptions = FetchFeatureFlagsOptions & {
+  /**
+   * The authority the answer is fenced on, `initial.validity` unless given:
+   * a load that runs after its caller's offer was released still answers
+   * for the principal resolved under that offer's authority.
+   */
+  validity?: AbortSignal;
+  /**
+   * When the refresh this load starts must have settled, a full budget from
+   * now unless given: a load replacing a superseded refresh runs on what is
+   * left of that refresh's.
+   */
+  deadline?: number;
+};
+
+/**
+ * One call's answer. `configs` are the committed configs behind `flags`,
+ * or empty for a cold caller released at the principal budget.
+ */
+type FeatureFlagsAnswer = {
+  flags: Record<string, boolean>;
+  configs: CachedConfigs;
+};
+
+/**
+ * The load a superseded refresh hands the held principal to: the load that
+ * started the refresh passes itself, so a replacement load re-enters it.
+ */
+type LoadForPrincipal = (
+  principal: InitialLoadPrincipal | null,
+  options: LoadFeatureFlagsOptions
+) => Promise<FeatureFlagsAnswer>;
+
+/** What one refresh answers for and under, shared by its answer and its failure. */
+interface RefreshContext {
+  principal: InitialLoadPrincipal | null;
+  validity: AbortSignal | undefined;
+  /** The cache epoch the refresh started in. */
+  epoch: number;
+  deadline: number;
+  load: LoadForPrincipal;
+}
+
+/**
+ * Where a refresh whose answer is for a principal the process no longer
+ * holds ends: the caches move to the held principal and its load starts
+ * here, where every load starts, instead of on the next caller's fetch. The
+ * refresh resolves to that load's flags, so a caller that awaited remote
+ * flags for the principal the process holds gets them. The load answers
+ * under the same authority, which the held principal was read under, and on
+ * what is left of the refresh's budget, so a chain of moves ends with it: a
+ * move found with none left is not followed, and the next caller's lookup
+ * adopts the held principal instead.
+ */
+function loadForHeldPrincipal(
+  held: InitialLoadPrincipal | null,
+  { validity, epoch, deadline, load }: RefreshContext,
+  cause?: unknown
+): Promise<Record<string, boolean>> | Record<string, boolean> {
+  if (performance.now() >= deadline) {
+    return serveSupersededLoad('principal_moved', cause, epoch);
+  }
+  logWarn(
+    'Reloading feature flags for the held principal after a superseded refresh',
+    {
+      cause,
+    }
+  );
+  return load(held, { validity, deadline }).then((answer) => answer.flags);
+}
+
+/**
+ * Where a refresh stands after its held-principal read, the last await before
+ * it publishes, during which an epoch can still end. Synchronous, so nothing
+ * moves before the publication; a principal change outranks a reset.
+ */
+function judgeRefresh(
+  { principal, validity, epoch }: RefreshContext,
+  held: InitialLoadPrincipal | null | undefined
+):
+  | { standing: SupersededLoadReason | 'current' }
+  | { standing: 'held_principal_moved'; held: InitialLoadPrincipal | null } {
+  if (validity?.aborted) return { standing: 'validity_ended' };
+  if (!isSamePrincipal(currentPrincipal, principal)) {
+    return { standing: 'principal_moved' };
+  }
+  if (epoch !== refreshEpoch) return { standing: 'caches_discarded' };
+  if (held === undefined) return { standing: 'principal_unconfirmed' };
+  return isSamePrincipal(held, principal)
+    ? { standing: 'current' }
+    : { standing: 'held_principal_moved', held };
 }
 
 /**
  * Fetch flags from the remote API, merge with defaults, and persist to disk.
  * Returns the merged flags record.
  */
-function fetchRemoteFlags(
-  principal: InitialLoadPrincipal | null,
+async function fetchRemoteFlags(
   initial: InitialLoad<FeatureFlagsApiResponse> | undefined,
-  validity: AbortSignal | undefined,
-  routingOnly: boolean,
-  epoch: number
+  context: RefreshContext
 ): Promise<Record<string, boolean>> {
-  return requestRemoteFlags(principal, initial).then((data) => {
-    // An answer whose validity ended while it was in flight is not
-    // persisted, committed, or returned, whatever it says.
-    if (validity?.aborted) throw validity.reason;
-    if (
-      epoch !== refreshEpoch ||
-      !isSamePrincipal(currentPrincipal, principal)
-    ) {
-      return flagsCache ?? withOverrides(buildDefaultFlags());
-    }
-    const remoteFlags = mergeWithDefaults(data.flags);
-    const mergedFlags =
-      routingOnly && cleanFlagsCache ? cleanFlagsCache : remoteFlags;
-    const configs = ingestRoutingConfigs(data.configs);
-    const incoming = configs[PROVIDER_ROUTING];
-    const malformedRouting =
-      !incoming && Object.hasOwn(data.configs, PROVIDER_ROUTING);
-    if (incoming || malformedRouting) {
-      // A newer process may already have refreshed the shared snapshot.
-      const disk = principal && loadDiskCache();
-      const diskRouting =
+  const { principal } = context;
+  const data = await requestRemoteFlags(principal, initial, context.deadline);
+  const held = await readHeldPrincipal(context.deadline);
+  // Only a current answer is persisted, committed, or returned, whatever it
+  // says. One whose validity ended rejects; one the caches moved past serves
+  // what they hold now.
+  const judged = judgeRefresh(context, held);
+  switch (judged.standing) {
+    case 'current':
+      break;
+    case 'validity_ended':
+      throw context.validity?.reason;
+    case 'principal_unconfirmed':
+      return serveSupersededLoad(judged.standing, undefined, context.epoch);
+    case 'held_principal_moved':
+      return loadForHeldPrincipal(judged.held, context);
+    default:
+      return (
+        joinHeldRefresh(held) ??
+        flagsCache ??
+        withOverrides(buildDefaultFlags())
+      );
+  }
+  const remoteFlags = mergeWithDefaults(data.flags);
+  const receivedConfigs = ingestRoutingConfigs(data.configs);
+  const incoming = receivedConfigs[PROVIDER_ROUTING];
+  const malformedRouting =
+    !incoming && Object.hasOwn(data.configs, PROVIDER_ROUTING);
+  const prepareConfigs = (disk: CachedFeatureFlags | null): CachedConfigs =>
+    prepareRoutingConfigs({
+      received: receivedConfigs,
+      memory: configsCache,
+      disk:
         disk && isSamePrincipal(disk, principal)
           ? disk.configs[PROVIDER_ROUTING]
-          : undefined;
-      const memoryRouting = configsCache?.[PROVIDER_ROUTING];
-      const previous = isRoutingNewer(diskRouting, memoryRouting)
-        ? diskRouting
-        : memoryRouting;
-      const routingEnabled =
+          : undefined,
+      enabled:
         data.flags[FactoryFeatureFlags.AutoProviderRouting.statsigName] ??
-        FactoryFeatureFlags.AutoProviderRouting.defaultValue;
-      const nextRouting = incoming
-        ? holdRoutingScopes(routingEnabled ? previous : undefined, incoming)
-        : previous;
-      if (nextRouting) configs[PROVIDER_ROUTING] = nextRouting;
-      else delete configs[PROVIDER_ROUTING];
-    } else {
-      delete configs[PROVIDER_ROUTING];
-    }
-    const routingAge = malformedRouting
-      ? routingCacheAge(configs[PROVIDER_ROUTING])
-      : 0;
-    lastRemoteFetchAt = Number.isFinite(routingAge)
-      ? Date.now() - routingAge
-      : 0;
-    retryAfter = malformedRouting ? Date.now() + REFRESH_RETRY_AFTER_MS : 0;
+        FactoryFeatureFlags.AutoProviderRouting.defaultValue,
+      malformed: malformedRouting,
+    });
+  // Reconcile peer activity and replace its snapshot under the same lock as
+  // completion-time writes. On contention, serve the remote answer without
+  // persisting it; a later normal refresh can populate the shared cache.
+  const configs =
+    (principal
+      ? withDiskCacheWriteLock(() => {
+          const disk =
+            incoming || malformedRouting
+              ? loadDiskCache()
+              : (diskCacheSnapshot ?? null);
+          const prepared = prepareConfigs(disk);
+          persistCacheToDisk(principal, remoteFlags, prepared, disk);
+          return prepared;
+        })
+      : undefined) ??
+    prepareConfigs(
+      principal && (incoming || malformedRouting) ? loadDiskCache() : null
+    );
+  const routingAge = malformedRouting
+    ? routingCacheAge(configs[PROVIDER_ROUTING])
+    : 0;
+  lastRemoteFetchAt = Number.isFinite(routingAge) ? Date.now() - routingAge : 0;
+  retryAfter = malformedRouting ? Date.now() + REFRESH_RETRY_AFTER_MS : 0;
 
-    // Persist clean (non-overridden) flags to disk so env-specific
-    // overrides don't leak into the shared cache for future processes.
-    if (principal) {
-      persistCacheToDisk(principal, remoteFlags, configs);
-    }
-
-    commitFlagsAndConfigs(mergedFlags, configs, routingOnly);
-    hasFetchedFlags = true;
-    flagsRefreshState = FeatureFlagsRefreshState.Settled;
-
-    return withOverrides(mergedFlags);
+  commitFlagsAndConfigs({
+    cleanFlags: remoteFlags,
+    configs,
   });
+  hasFetchedFlags = true;
+  flagsRefreshState = FeatureFlagsRefreshState.Settled;
+
+  return withOverrides(remoteFlags);
 }
 
-function buildRefreshFailureFallback(
+async function buildRefreshFailureFallback(
   error: unknown,
-  principal: InitialLoadPrincipal | null,
-  validity: AbortSignal | undefined,
-  routingOnly: boolean,
-  epoch: number
-): Record<string, boolean> {
-  if (epoch !== refreshEpoch || validity?.aborted) {
-    // The caches were discarded mid-flight, or the answer's validity ended:
-    // this failure says nothing about what is committed now. Serve it
-    // without touching it.
-    logWarn('Failed to fetch feature flags for a superseded principal', {
-      error,
-    });
-    // Discarded caches get their refresh state from the refresh that follows.
-    // A refresh that still owns them and lost its offered answer leaves them
-    // with no fresh answer and nothing in flight, which is a failed refresh,
-    // not one still pending.
-    if (epoch === refreshEpoch) {
-      flagsRefreshState = FeatureFlagsRefreshState.Failed;
-      retryAfter = Date.now() + REFRESH_RETRY_AFTER_MS;
-    }
-    return flagsCache ?? withOverrides(buildDefaultFlags());
+  warm: boolean,
+  context: RefreshContext
+): Promise<Record<string, boolean>> {
+  const { principal } = context;
+  const held = await readHeldPrincipal(context.deadline);
+  // A failure that is not current says nothing about what is committed now,
+  // and a disk fallback would recommit the old principal's values for the
+  // one held now.
+  const judged = judgeRefresh(context, held);
+  switch (judged.standing) {
+    case 'current':
+      break;
+    case 'held_principal_moved':
+      return loadForHeldPrincipal(judged.held, context, error);
+    case 'principal_moved':
+    case 'caches_discarded':
+      return (
+        joinHeldRefresh(held) ??
+        serveSupersededLoad(judged.standing, error, context.epoch)
+      );
+    default:
+      return serveSupersededLoad(judged.standing, error, context.epoch);
   }
   retryAfter = Date.now() + REFRESH_RETRY_AFTER_MS;
   // Re-read disk cache at catch time (not the snapshot from before the fetch)
@@ -825,24 +1029,22 @@ function buildRefreshFailureFallback(
   const freshDiskCached = principal && loadDiskCache();
   let fallbackFlags: Record<string, boolean>;
   let fallbackConfigs: CachedConfigs;
-  if (routingOnly && cleanFlagsCache && configsCache) {
-    logWarn('Failed to fetch routing, keeping in-memory values', {
+  if (warm && cleanFlagsCache && configsCache) {
+    logWarn('Failed to refresh feature flags, keeping in-memory values', {
       errorName: getErrorKind(error),
     });
     fallbackFlags = cleanFlagsCache;
     fallbackConfigs = configsCache;
-    if (
-      freshDiskCached &&
-      isSamePrincipal(freshDiskCached, principal) &&
-      isRoutingNewer(
-        freshDiskCached.configs[PROVIDER_ROUTING],
-        configsCache[PROVIDER_ROUTING]
-      )
-    ) {
-      fallbackConfigs = {
-        ...configsCache,
-        [PROVIDER_ROUTING]: freshDiskCached.configs[PROVIDER_ROUTING],
-      };
+    if (freshDiskCached && isSamePrincipal(freshDiskCached, principal)) {
+      const diskRouting = freshDiskCached.configs[PROVIDER_ROUTING];
+      const memoryRouting = configsCache[PROVIDER_ROUTING];
+      fallbackConfigs = reconcileRoutingConfigs(
+        configsCache,
+        freshDiskCached.configs
+      );
+      if (isRoutingNewer(diskRouting, memoryRouting)) {
+        configFlagsCache = freshDiskCached.flags;
+      }
     }
   } else if (freshDiskCached && isSamePrincipal(freshDiskCached, principal)) {
     logWarn('Failed to fetch feature flags, using locally cached values', {
@@ -863,15 +1065,13 @@ function buildRefreshFailureFallback(
     fallbackFlags = buildDefaultFlags();
     fallbackConfigs = {};
   }
-  const memoryRouting = configsCache?.[PROVIDER_ROUTING];
-  const fallbackRouting = fallbackConfigs[PROVIDER_ROUTING];
-  if (isRoutingNewer(memoryRouting, fallbackRouting)) {
-    fallbackConfigs = {
-      ...fallbackConfigs,
-      [PROVIDER_ROUTING]: memoryRouting,
-    };
-  }
-  commitFlagsAndConfigs(fallbackFlags, fallbackConfigs, routingOnly);
+  if (!warm)
+    fallbackConfigs = reconcileRoutingConfigs(fallbackConfigs, configsCache);
+  commitFlagsAndConfigs({
+    cleanFlags: fallbackFlags,
+    configs: fallbackConfigs,
+    configFlags: warm ? (configFlagsCache ?? {}) : undefined,
+  });
   flagsRefreshState = FeatureFlagsRefreshState.Failed;
   return flagsCache!;
 }
@@ -883,9 +1083,9 @@ function buildRefreshFailureFallback(
  * stale-while-revalidate refresh is still in flight (so a `fetchFeatureFlags()`
  * that just resolved can still read `Pending`), and `Failed` means a fallback
  * is in force: the last refresh's disk cache or defaults, or the local
- * defaults a cold caller was released with at the principal budget. Read it
- * right after the awaited `fetchFeatureFlags()` whose flags the caller is
- * about to use.
+ * defaults a cold caller was released with at either budget. Read it right
+ * after the awaited `fetchFeatureFlags()` whose flags the caller is about to
+ * use.
  */
 export function getFeatureFlagsRefreshState(): FeatureFlagsRefreshState {
   return flagsRefreshState;
@@ -909,26 +1109,20 @@ function getOrStartRemoteRefresh(
   principal: InitialLoadPrincipal | null,
   initial: InitialLoad<FeatureFlagsApiResponse> | undefined,
   validity: AbortSignal | undefined,
-  routingOnly = false
+  deadline: number,
+  load: LoadForPrincipal,
+  warm = false
 ): Promise<Record<string, boolean>> {
   if (!flagsInflight) {
-    const epoch = refreshEpoch;
-    const refreshPromise = fetchRemoteFlags(
+    const context: RefreshContext = {
       principal,
-      initial,
       validity,
-      routingOnly,
-      epoch
-    )
-      .catch((error) =>
-        buildRefreshFailureFallback(
-          error,
-          principal,
-          validity,
-          routingOnly,
-          epoch
-        )
-      )
+      epoch: refreshEpoch,
+      deadline,
+      load,
+    };
+    const refreshPromise = fetchRemoteFlags(initial, context)
+      .catch((error) => buildRefreshFailureFallback(error, warm, context))
       .finally(() => {
         if (flagsInflight === refreshPromise) {
           flagsInflight = null;
@@ -939,30 +1133,6 @@ function getOrStartRemoteRefresh(
 
   return flagsInflight;
 }
-
-type FetchFeatureFlagsOptions = {
-  initial?: InitialLoad<FeatureFlagsApiResponse>;
-  /** Request a fresh draw; cached reads return immediately, cold reads await it. */
-  refreshRouting?: boolean;
-};
-
-type LoadFeatureFlagsOptions = FetchFeatureFlagsOptions & {
-  /**
-   * The authority the answer is fenced on, `initial.validity` unless given:
-   * a load that runs after its caller's offer was released still answers
-   * for the principal resolved under that offer's authority.
-   */
-  validity?: AbortSignal;
-};
-
-/**
- * One call's answer. `configs` are the committed configs behind `flags`,
- * or empty for a cold caller released at the principal budget.
- */
-type FeatureFlagsAnswer = {
-  flags: Record<string, boolean>;
-  configs: CachedConfigs;
-};
 
 function committedAnswer(): FeatureFlagsAnswer {
   return { flags: flagsCache!, configs: configsCache ?? {} };
@@ -975,16 +1145,10 @@ async function loadFeatureFlagsForPrincipal(
     initial,
     refreshRouting = false,
     validity = initial?.validity,
+    deadline = performance.now() + FEATURE_FLAGS_REMOTE_TIMEOUT_MS,
   }: LoadFeatureFlagsOptions
 ): Promise<FeatureFlagsAnswer> {
-  if (!isSamePrincipal(currentPrincipal, nextPrincipal)) {
-    // The disk cache's own principal decides whether it may serve the new
-    // one, so a principal transition (including the first call of every
-    // authenticated process) must not force the synchronous path reserved
-    // for resets.
-    clearInMemoryCache();
-    currentPrincipal = nextPrincipal;
-  }
+  adoptPrincipal(nextPrincipal);
   confirmedEpoch = refreshEpoch;
 
   // Return in-memory cached flags if available
@@ -1002,7 +1166,10 @@ async function loadFeatureFlagsForPrincipal(
         isRoutingNewer(diskRouting, configsCache?.[PROVIDER_ROUTING]) &&
         Date.now() - age > lastRemoteFetchAt
       ) {
-        commitFlagsAndConfigs(disk.flags, disk.configs, true);
+        commitFlagsAndConfigs({
+          cleanFlags: disk.flags,
+          configs: mergeRoutingConfigs(disk.configs, configsCache),
+        });
         diskCacheSnapshot = {
           ...disk,
           flags: cleanFlagsCache ?? disk.flags,
@@ -1022,6 +1189,8 @@ async function loadFeatureFlagsForPrincipal(
         nextPrincipal,
         initial,
         validity,
+        deadline,
+        loadFeatureFlagsForPrincipal,
         hasFetchedFlags
       );
     }
@@ -1041,7 +1210,10 @@ async function loadFeatureFlagsForPrincipal(
     isSamePrincipal(diskCached, nextPrincipal)
   ) {
     // Populate in-memory caches from disk
-    commitFlagsAndConfigs(diskCached.flags, diskCached.configs);
+    commitFlagsAndConfigs({
+      cleanFlags: diskCached.flags,
+      configs: diskCached.configs,
+    });
     const routing = diskCached.configs[PROVIDER_ROUTING];
     const age = routingCacheAge(routing);
     lastRemoteFetchAt = Number.isFinite(age) ? Date.now() - age : 0;
@@ -1049,16 +1221,41 @@ async function loadFeatureFlagsForPrincipal(
 
     // Fire-and-forget background refresh; its failure fallback is on the
     // shared promise, so the value it resolves to is not needed here.
-    void getOrStartRemoteRefresh(nextPrincipal, initial, validity);
+    void getOrStartRemoteRefresh(
+      nextPrincipal,
+      initial,
+      validity,
+      deadline,
+      loadFeatureFlagsForPrincipal
+    );
 
     return committedAnswer();
   }
 
   // --- No valid cache: synchronous fetch (first-ever startup, principal mismatch, or forced) ---
-  forceRefresh = false;
 
-  // Handle concurrent requests - reuse in-flight promise
-  const flags = await getOrStartRemoteRefresh(nextPrincipal, initial, validity);
+  // Handle concurrent requests - reuse in-flight promise. A refresh settles
+  // within its budget unless it resolved to another refresh for the
+  // principal the process holds; this caller waits on that one for what is
+  // left of its own budget and is otherwise released the way a cold caller
+  // is at the principal budget.
+  const flags = await withTimeout(
+    getOrStartRemoteRefresh(
+      nextPrincipal,
+      initial,
+      validity,
+      deadline,
+      loadFeatureFlagsForPrincipal
+    ),
+    deadline - performance.now()
+  ).catch((error: unknown) => {
+    if (!isTimeoutError(error)) throw error;
+    logWarn('Feature flags refresh exceeded its caller budget', {
+      timeout: FEATURE_FLAGS_REMOTE_TIMEOUT_MS,
+    });
+    if (!flagsCache) flagsRefreshState = FeatureFlagsRefreshState.Failed;
+    return flagsCache ?? withOverrides(buildDefaultFlags());
+  });
   return { flags, configs: configsCache ?? {} };
 }
 
@@ -1067,8 +1264,9 @@ async function loadFeatureFlagsForPrincipal(
  * `fetchFeatureFlags()` and `fetchDynamicConfigs()`.
  *
  * Behavior:
- * 1. If in-memory flags are cached, return immediately. Refresh routing in the
- *    background when requested or after its freshness window, subject to cooldown.
+ * 1. If in-memory flags are cached, return immediately. Refresh flags, configs
+ *    and routing in the background when requested or after routing's freshness
+ *    window, subject to cooldown; a peer's newer disk snapshot is adopted first.
  * 2. If a valid disk cache exists for the current principal, load it into
  *    memory and return immediately. Always revalidate general flags/configs in
  *    the background, independently of the routing draw's freshness.
@@ -1108,7 +1306,10 @@ async function loadFeatureFlags({
         snapshotFlags = withAirgapPins(buildDefaultFlags());
         snapshotConfigs = {};
       }
-      commitFlagsAndConfigs(snapshotFlags, snapshotConfigs);
+      commitFlagsAndConfigs({
+        cleanFlags: snapshotFlags,
+        configs: snapshotConfigs,
+      });
     }
     return committedAnswer();
   }
@@ -1124,7 +1325,10 @@ async function loadFeatureFlags({
       logInfo(
         '[FeatureFlags] Airgap Mode is enabled; using default flag values'
       );
-      commitFlagsAndConfigs(withAirgapPins(buildDefaultFlags()), {});
+      commitFlagsAndConfigs({
+        cleanFlags: withAirgapPins(buildDefaultFlags()),
+        configs: {},
+      });
     }
     return committedAnswer();
   }

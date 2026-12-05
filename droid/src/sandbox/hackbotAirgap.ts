@@ -64,6 +64,24 @@ export function isHackbotAirgapSession(
 }
 
 /**
+ * The settings every session an airgapped run starts takes over, so that no
+ * child (Task subagent, workstream agent, a started session or workstream)
+ * leaves the airgap; `{}` for any other session.
+ */
+export function airgapChildSettings(
+  sessionService = getSessionService()
+) {
+  if (!isHackbotAirgapSession(sessionService)) return {};
+  const hbPreCompactHook = sessionService.getHbPreCompactHook();
+  return {
+    sandboxProfile: HACKBOT_AIRGAP_PROFILE,
+    hbCapToken: sessionService.getHbCapToken(),
+    hbSandbox: sessionService.getHbSandbox(),
+    ...(hbPreCompactHook !== undefined && { hbPreCompactHook }),
+  };
+}
+
+/**
  * The hooks Hackbot set on this session alone (its Stop coverage hook and
  * PreCompact state-brief hook). They come from the run, not from any settings
  * file, so neither the hooks-off setting nor folder trust holds them back;

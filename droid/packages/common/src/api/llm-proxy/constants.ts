@@ -40,6 +40,34 @@ export const PROXY_FORBIDDEN_MESSAGE = 'Forbidden';
 /** Stable code on the content-gate 403; the proxies never say which check fired. */
 export const PROXY_CONTENT_POLICY_CODE = 'content_policy_rejected';
 
+/**
+ * Stable code on the 403 for a reasoning level the organization disabled for
+ * the requested model. The `detail` names the level and the model.
+ */
+export const PROXY_REASONING_EFFORT_POLICY_CODE =
+  'reasoning_effort_policy_rejected';
+
+/** Stable code on the 402 for an organization with no active plan. */
+export const PROXY_NO_ACTIVE_SUBSCRIPTION_CODE = 'no_active_subscription';
+
+/**
+ * Stable code on the 400 for a model the proxy will not serve the caller. An
+ * id the proxy does not know and one the caller's organization is not offered
+ * carry the same code and `detail`, so the response never says which.
+ */
+export const PROXY_INVALID_MODEL_CODE = 'invalid_model_id';
+
+/**
+ * First line of every no-plan 402 `detail`. Clients that predate
+ * {@link PROXY_NO_ACTIVE_SUBSCRIPTION_CODE}, and web transcripts of the CLI's
+ * persisted notice, recognize the error by this exact English line.
+ */
+export const PROXY_NO_ACTIVE_SUBSCRIPTION_FIRST_LINE =
+  'No active subscription found.';
+
+/** Public `detail` of the no-plan 402. */
+export const PROXY_NO_ACTIVE_SUBSCRIPTION_MESSAGE = `${PROXY_NO_ACTIVE_SUBSCRIPTION_FIRST_LINE}\nAdd your own model key or start a plan to keep using Droid.`;
+
 /** Public gate `detail`; older clients print it, so avoid their firewall/network phrases. */
 export const PROXY_CONTENT_POLICY_MESSAGE =
   "This request was blocked by Factory's usage policy check.";
@@ -79,9 +107,17 @@ export const RESPONSES_WS_CONNECTION_SCOPED_CLOSE_REASONS: ReadonlySet<string> =
 
 /**
  * Stream deadline in milliseconds from when the proxy began handling the
- * request; the proxy ends the stream with a clean EOF there.
+ * request; the proxy ends the stream there, with
+ * {@link LLM_PROXY_STREAM_DEADLINE_MARKER} when the terminal event had not come.
  */
 export const LLM_PROXY_STREAM_DEADLINE_HEADER = 'x-factory-stream-deadline-ms';
+
+/**
+ * Last line of an SSE stream the proxy ended at its deadline before the
+ * terminal event, in place of any unfinished line. SSE parsers skip comment
+ * lines, so a client that does not look for it reads the stream as before.
+ */
+export const LLM_PROXY_STREAM_DEADLINE_MARKER = ': factory-stream-deadline\n';
 
 /**
  * Deadline outside the extended rollout, and the one clients assume when a

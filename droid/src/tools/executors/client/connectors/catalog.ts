@@ -1,9 +1,7 @@
+import { CONNECTOR_TOOL_NAME_SEPARATOR } from '@factory/common/api/connectors';
+
 import { connectorOf } from '@/tools/executors/client/connectors/connector-name';
 import { isConnectorRegistryToolId } from '@/tools/executors/client/connectors/connector-tool-registry';
-import {
-  CONNECTOR_TOOL_NAME_SEPARATOR,
-  MCP_TOOL_NAME_SEPARATOR,
-} from '@/tools/executors/client/connectors/constants';
 import {
   connectorDedupAliases,
   normalizeConnectorKey,
@@ -31,17 +29,16 @@ function connectorCanonicalKeys(toolName: string): string[] {
   );
 }
 
-/** Canonical key for an MCP tool name (`server___capability`), or null if not MCP-shaped. */
-function mcpCanonicalKey(toolName: string): string | null {
-  const separatorIndex = toolName.indexOf(MCP_TOOL_NAME_SEPARATOR);
-  if (separatorIndex <= 0) {
-    return null;
-  }
-  const server = toolName.slice(0, separatorIndex);
-  const capability = toolName.slice(
-    separatorIndex + MCP_TOOL_NAME_SEPARATOR.length
-  );
-  return `${normalizeConnectorKey(server)}:${normalizeConnectorKey(capability)}`;
+/**
+ * Canonical key for an MCP server tool, from the pair it was listed as. Its
+ * provider id is no source for the pair: the allocator suffixes one of two
+ * pairs that sanitize alike.
+ */
+function mcpCanonicalKey({
+  serverName,
+  toolName,
+}: NonNullable<FactoryTool['mcpIdentity']>): string {
+  return `${normalizeConnectorKey(serverName)}:${normalizeConnectorKey(toolName)}`;
 }
 
 function toolNameOf(tool: FactoryTool): string {
@@ -73,11 +70,8 @@ export function filterMcpToolsCoveredByConnectors(
     return tools;
   }
 
-  return tools.filter((tool) => {
-    if (!tool.isMcpTool) {
-      return true;
-    }
-    const key = mcpCanonicalKey(toolNameOf(tool));
-    return key === null || !connectorKeys.has(key);
-  });
+  return tools.filter(
+    ({ mcpIdentity }) =>
+      !mcpIdentity || !connectorKeys.has(mcpCanonicalKey(mcpIdentity))
+  );
 }

@@ -1,5 +1,4 @@
 import * as fs from 'fs';
-import * as os from 'os';
 import * as path from 'path';
 
 import { type Skill } from '@factory/common/settings';
@@ -8,15 +7,25 @@ import {
   SYSTEM_REMINDER_END,
   SYSTEM_REMINDER_START,
 } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  type FactoryDroidMessage,
+  MessageVisibility,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SkillLocation } from '@factory/droid-sdk-core/protocol/settings';
 import { logWarn } from '@factory/logging';
+import { getFactoryHome } from '@factory/runtime/cli';
 import { getProcessEnvironment } from '@factory/runtime/environment';
 import { loadSkillFile } from '@factory/runtime/frontmatter';
 import { hasPluginDeclarationsInSettingsFolder } from '@factory/runtime/settings';
-import { findGitRoot } from '@factory/runtime/shell';
-import { isPathEqualOrDescendant } from '@factory/runtime/shell/path-comparison';
+import { findGitRoot, resolveWriteTarget } from '@factory/runtime/shell';
+import {
+  arePathsEqual,
+  isPathEqualOrDescendant,
+} from '@factory/runtime/shell/path-comparison';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { isStandaloneSystemReminderText } from '@factory/utils/session';
 
+import { getI18n } from '@/i18n';
 import {
   getAgentScopedService,
   getAgentWorkingDirectory,
@@ -30,11 +39,14 @@ import {
   formatSkippedGuidelineNote,
   getGuidelineDirectoryScope,
   getGuidelineProjectBoundary,
+  getHomeDirSpellings,
   getSkippedGuidelineIdentity,
   normalizeGuidelinePath,
   readGuidelineFile,
   resolveGuidelineFile,
   getProjectAgentContextDirNames,
+  escapeGuidelineTags,
+  wrapGuidelineContent,
 } from '@/utils/agentsMdGuidelines';
 import {
   AGENT_CONFIG_DIR_ENV_VARS,
@@ -42,9 +54,18 @@ import {
   DYNAMIC_GUIDELINES_HEADER,
   DYNAMIC_SKILLS_HEADER,
   PLUGIN_SETUP_REMINDER,
+  UNTRUSTED_DISCOVERY_HEADER,
 } from '@/utils/constants';
-import { GuidelineReadStatus, GuidelineSkipReason } from '@/utils/enums';
+import {
+  GuidelineReadStatus,
+  GuidelineSkipReason,
+  GuidelineTag,
+} from '@/utils/enums';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
+import {
+  isReminderScopedMessage,
+  isReminderWithSentinel,
+} from '@/utils/systemReminderUtils';
 
 const MAX_DYNAMIC_GUIDELINES_SIZE = 40_000;
 const SKILL_PROMPT_FILE = 'SKILL.md';
@@ -52,14 +73,77 @@ const SKILL_PROMPT_FILE = 'SKILL.md';
 // Bound the intermediate-parent walk each tool call seeds for discovery.
 const MAX_DISCOVERY_DIRS_PER_CALL = 24;
 
+// Under home each folder is its own trust root, so one deep listing can skip
+// hundreds; folders past this budget are counted, then named on a later touch.
+const MAX_UNTRUSTED_NOTICE_CHARS = 4_000;
+const MAX_UNTRUSTED_NOTICE_FOLDER_NAMES = 3;
+
 // Cap memoized git-root lookups.
 const MAX_BOUNDARY_CACHE_ENTRIES = 1024;
 const MAX_PLUGIN_ROOT_CACHE_ENTRIES = 1024;
 const NEGATIVE_CACHE_TTL_MS = 30_000;
 
+interface TimedCacheEntry<V> {
+  value: V;
+  cachedAt: number;
+}
+
 /** True when `child` equals `parent` or lives inside it. */
 function isPathWithin(parent: string, child: string): boolean {
   return isPathEqualOrDescendant(child, parent);
+}
+
+/**
+ * Folder names come from untrusted directories; a newline in one could
+ * otherwise forge a separate section of the reminder. Backslashes are escaped
+ * too, so a literal `\u000a` in a name stays distinct from a newline; text
+ * only a person reads keeps them literal so Windows paths read as typed.
+ */
+function escapeControlCharacters(
+  value: string,
+  { escapeBackslashes = true }: { escapeBackslashes?: boolean } = {}
+): string {
+  let escaped = '';
+  for (const char of value) {
+    const code = char.charCodeAt(0);
+    const isControl =
+      code < 0x20 ||
+      (code >= 0x7f && code <= 0x9f) ||
+      code === 0x2028 ||
+      code === 0x2029;
+    if (isControl) {
+      escaped += `\\u${code.toString(16).padStart(4, '0')}`;
+    } else {
+      escaped += escapeBackslashes && char === '\\' ? '\\\\' : char;
+    }
+  }
+  return escaped;
+}
+
+function formatUntrustedFolderLine(folder: string): string {
+  return `- ${escapeControlCharacters(folder)}`;
+}
+
+/**
+ * A folder needs no new notice while one the model can still see names it.
+ * The line is matched as persisted, after reminder escaping and scrubbing.
+ * Only a whole reminder block counts, and the matcher must scan only
+ * CLI-authored rows: input outside the TUI is not escaped, so a user message
+ * can quote a notice verbatim.
+ */
+function isUntrustedFolderNoticeVisible(
+  folder: string,
+  visibleHistoryTextMatches: (predicate: (text: string) => boolean) => boolean
+): boolean {
+  const line = scrubSecrets(
+    escapeUserMessageSystemTags(formatUntrustedFolderLine(folder))
+  );
+  return visibleHistoryTextMatches(
+    (text) =>
+      isStandaloneSystemReminderText(text) &&
+      text.includes(UNTRUSTED_DISCOVERY_HEADER) &&
+      text.split('\n').includes(line)
+  );
 }
 
 /** Check sandbox read policy without recording an access. */
@@ -97,19 +181,27 @@ type DiscoveredGuideline =
   | { filePath: string; content: string }
   | { filePath: string; skipReason: GuidelineSkipReason };
 
-function formatSkippedDiscoveredGuideline(
-  filePath: string,
-  skipReason: GuidelineSkipReason
-): string {
-  return `## ${filePath}\n${formatSkippedGuidelineNote(skipReason, path.basename(filePath))}`;
+/** A guideline's section of the discovery reminder. */
+function formatDiscoveredGuideline(guideline: DiscoveredGuideline): string {
+  const body =
+    'content' in guideline
+      ? wrapGuidelineContent(GuidelineTag.Coding, guideline.content.trimEnd())
+      : formatSkippedGuidelineNote(
+          guideline.skipReason,
+          path.basename(guideline.filePath)
+        );
+  return `## ${guideline.filePath}\n${body}`;
 }
 
-/** Characters a guideline adds to the reminder, for the discovery budget. */
+/**
+ * Characters a guideline counts against the discovery budget: a loaded file's
+ * content as read, untrimmed, with its guideline tags escaped, or a refusal's
+ * whole section.
+ */
 function getDiscoveredGuidelineSize(guideline: DiscoveredGuideline): number {
   return 'content' in guideline
-    ? guideline.content.length
-    : formatSkippedDiscoveredGuideline(guideline.filePath, guideline.skipReason)
-        .length;
+    ? escapeGuidelineTags(guideline.content).length
+    : formatDiscoveredGuideline(guideline).length;
 }
 
 /** Distinct for a refusal and a later load of the same path. */
@@ -122,6 +214,14 @@ function getDiscoveredGuidelineKey(guideline: DiscoveredGuideline): string {
 interface DynamicDiscoveryResult {
   guidelines: DiscoveredGuideline[];
   skills: Skill[];
+  /** Trust roots whose project context was skipped because they are untrusted. */
+  untrustedFolders: string[];
+}
+
+/** Per-run inputs and findings for trust checks during one discovery pass. */
+interface DiscoveryTrustScope {
+  realSessionBoundary: string | undefined;
+  untrustedFolders: Set<string>;
 }
 
 interface DynamicContextDiscoveryOptions {
@@ -134,6 +234,7 @@ interface PreparedDynamicDiscoveryReminder {
   text: string;
   guidelines: DiscoveredGuideline[];
   skills: Skill[];
+  untrustedFolders: string[];
   generation: number;
 }
 
@@ -257,17 +358,31 @@ export class DynamicContextDiscovery {
     { boundary: string; includeBoundary: boolean } | null
   >();
 
+  // Path facts used only to choose folders to scan. Each discovered file is
+  // still resolved and trust-checked fresh when it is read. Entries expire
+  // like the negative caches, so a retargeted symlink or a new nested
+  // repository is seen again without a cwd change.
+  private realFolderCache = new Map<
+    string,
+    TimedCacheEntry<string | undefined>
+  >();
+
+  private nestedGitRootCache = new Map<
+    string,
+    TimedCacheEntry<string | null>
+  >();
+
+  private contextFolderHits = new Map<string, TimedCacheEntry<string>>();
+
   private dynamicSkills: Skill[] = [];
 
   private pendingGuidelines: DiscoveredGuideline[] = [];
 
   private pendingSkills: Skill[] = [];
 
+  private pendingUntrustedFolders: string[] = [];
+
   private pendingPluginSetupReminder = false;
-
-  private advertisedSkillsBySession = new Map<string, Map<string, Skill>>();
-
-  private graduatedSkillPathsBySession = new Map<string, Set<string>>();
 
   private checkedPluginRoots = new Set<string>();
 
@@ -283,6 +398,8 @@ export class DynamicContextDiscovery {
 
   private homeDir: string;
 
+  private homeDirs: string[];
+
   /** Absolute config dirs of other agents (see `AGENT_HOME_CONFIG_DIRS`). */
   private agentConfigDirs: string[];
 
@@ -291,19 +408,37 @@ export class DynamicContextDiscovery {
 
   constructor({
     cwd = getAgentWorkingDirectory(),
-    homeDir = os.homedir(),
+    homeDir = getFactoryHome(),
     env = getProcessEnvironment(),
   }: DynamicContextDiscoveryOptions = {}) {
     this.cwd = cwd;
-    this.gitRoot = findGitRoot(this.cwd);
     this.homeDir = path.resolve(homeDir);
+    this.homeDirs = getHomeDirSpellings(this.homeDir);
     this.agentConfigDirs = [
-      ...AGENT_HOME_CONFIG_DIRS.map((dir) => path.join(this.homeDir, dir)),
+      ...this.homeDirs.flatMap((home) =>
+        AGENT_HOME_CONFIG_DIRS.map((dir) => path.join(home, dir))
+      ),
       ...AGENT_CONFIG_DIR_ENV_VARS.flatMap((name) => {
         const dir = env[name];
         return dir && path.isAbsolute(dir) ? [path.resolve(dir)] : [];
       }),
     ];
+    this.gitRoot = this.findSessionGitRoot();
+  }
+
+  /**
+   * A git root at home is a dotfiles repository, not the session's project.
+   * The startup cwd is physical while home may pass through a symlink, so
+   * the git root is compared at its real location.
+   */
+  private findSessionGitRoot(): string | null {
+    const gitRoot = findGitRoot(this.cwd);
+    if (gitRoot === null) return null;
+    const realGitRoot = resolveWriteTarget(gitRoot);
+    const isHome = this.homeDirs.some((home) =>
+      arePathsEqual(realGitRoot, home)
+    );
+    return isHome ? null : gitRoot;
   }
 
   static getInstance(): DynamicContextDiscovery {
@@ -329,8 +464,9 @@ export class DynamicContextDiscovery {
     if (resolved === this.cwd) return;
     this.cwdGeneration += 1;
     this.cwd = resolved;
-    this.gitRoot = findGitRoot(this.cwd);
+    this.gitRoot = this.findSessionGitRoot();
     this.boundaryCache.clear();
+    this.clearPathFacts();
     this.guidelineScannedDirs.clear();
     this.checkedAbsentSkillDirs.clear();
     this.dynamicSkills = [];
@@ -341,11 +477,10 @@ export class DynamicContextDiscovery {
     this.seededSkippedGuidelinePaths.clear();
     this.pendingGuidelines = [];
     this.pendingSkills = [];
+    this.pendingUntrustedFolders = [];
     this.pendingPluginSetupReminder = false;
     this.checkedPluginRoots.clear();
     this.failedPluginRoots.clear();
-    this.advertisedSkillsBySession.clear();
-    this.graduatedSkillPathsBySession.clear();
     this.lastSkillScanCompactionIdBySession.clear();
   }
 
@@ -405,13 +540,39 @@ export class DynamicContextDiscovery {
     this.pendingSkills.push(...skills);
   }
 
+  /**
+   * Registers skills first read in this epoch, each replacing the read of
+   * its file an earlier epoch registered.
+   */
   private addDynamicSkills(skills: Skill[]): Skill[] {
-    const loadedPaths = new Set(
+    const read = new Map(skills.map((skill) => [skill.filePath, skill]));
+    const registered = new Set(
       this.dynamicSkills.map((skill) => skill.filePath)
     );
-    const added = skills.filter((skill) => !loadedPaths.has(skill.filePath));
-    this.dynamicSkills.push(...added);
-    return added;
+    this.dynamicSkills = [
+      ...this.dynamicSkills.map((skill) => read.get(skill.filePath) ?? skill),
+      ...skills.filter((skill) => !registered.has(skill.filePath)),
+    ];
+    return skills;
+  }
+
+  enqueuePendingUntrustedFolders(folders: string[]): void {
+    for (const folder of folders) {
+      if (!this.pendingUntrustedFolders.includes(folder)) {
+        this.pendingUntrustedFolders.push(folder);
+      }
+    }
+  }
+
+  peekPendingUntrustedFolders(): string[] {
+    return [...this.pendingUntrustedFolders];
+  }
+
+  removePendingUntrustedFolders(folders: string[]): void {
+    const removed = new Set(folders);
+    this.pendingUntrustedFolders = this.pendingUntrustedFolders.filter(
+      (folder) => !removed.has(folder)
+    );
   }
 
   peekPendingSkills(): Skill[] {
@@ -425,26 +586,14 @@ export class DynamicContextDiscovery {
     );
   }
 
-  registerAdvertisedSkills(sessionId: string, skills: Skill[]): void {
-    const advertised =
-      this.advertisedSkillsBySession.get(sessionId) ?? new Map<string, Skill>();
-    for (const skill of skills) {
-      advertised.set(skill.filePath, skill);
-    }
-    this.advertisedSkillsBySession.set(sessionId, advertised);
-  }
-
-  getGraduatedDynamicSkills(sessionId: string): Skill[] {
-    const graduatedPaths = this.graduatedSkillPathsBySession.get(sessionId);
-    if (!graduatedPaths) return [];
-    const advertised = this.advertisedSkillsBySession.get(sessionId);
-    if (!advertised) return [];
-    return [...advertised.values()].filter((skill) =>
-      graduatedPaths.has(skill.filePath)
-    );
-  }
-
-  /** Start a fresh guideline and dynamic-skill discovery epoch. */
+  /**
+   * Start a fresh guideline and dynamic-skill discovery epoch. The summary
+   * replaces the history that announced what discovery found, and its
+   * listing names no discovered skill, so the next touch of a folder or
+   * repository announces its guidelines and skills again, as it does in a
+   * restarted process. Discovered skills stay registered, so one a retained
+   * message still shows keeps resolving.
+   */
   startPostCompactionDiscoveryEpoch(
     sessionId: string,
     compactionId: string
@@ -455,17 +604,17 @@ export class DynamicContextDiscovery {
       return;
     }
     this.lastSkillScanCompactionIdBySession.set(sessionId, compactionId);
-    this.graduatedSkillPathsBySession.set(
-      sessionId,
-      new Set(this.advertisedSkillsBySession.get(sessionId)?.keys() ?? [])
-    );
     this.skillScanEpoch += 1;
+    this.loadedDynamicSkillPaths.clear();
+    this.checkedPluginRoots.clear();
+    this.pendingSkills = [];
     this.checkedAbsentSkillDirs.clear();
     this.loadedGuidelinePaths = new Set(this.seededGuidelinePaths);
     this.reportedSkippedGuidelinePaths = new Set(
       this.seededSkippedGuidelinePaths
     );
     this.guidelineScannedDirs.clear();
+    this.clearPathFacts();
     this.pendingGuidelines = [];
     this.pendingPluginSetupReminder = false;
   }
@@ -494,7 +643,7 @@ export class DynamicContextDiscovery {
     const discover = () =>
       generation === this.generation
         ? this.doDiscoverForDirectories(dirs, options, generation)
-        : { guidelines: [], skills: [] };
+        : { guidelines: [], skills: [], untrustedFolders: [] };
     const run = this.discoveryChain.then(discover, discover);
     this.discoveryChain = run.catch(() => {});
     return run;
@@ -506,14 +655,32 @@ export class DynamicContextDiscovery {
     generation: number
   ): Promise<DynamicDiscoveryResult> {
     const dirsToCheck: string[] = [];
+    const skippedDirs: string[] = [];
     const seen = new Set<string>();
     const pluginDiscoveryStarts: Promise<void>[] = [];
+    const scope: DiscoveryTrustScope = {
+      realSessionBoundary: this.resolveFolderCached(this.gitRoot ?? this.cwd),
+      untrustedFolders: new Set(),
+    };
     for (const targetDir of targetDirs.slice(0, MAX_DISCOVERY_DIRS_PER_CALL)) {
       const resolvedTarget = path.resolve(this.cwd, targetDir);
       for (const dir of this.getIntermediateDirectories(resolvedTarget)) {
-        if (!seen.has(dir)) {
-          seen.add(dir);
+        if (seen.has(dir)) continue;
+        seen.add(dir);
+        // Each folder is checked on its own and where it really is: trusting
+        // a folder under home does not trust its parents, and a symlink can
+        // lead out of the session tree and another can lead back into it.
+        // The verdict is not cached, so trusting a folder later enables it.
+        if (
+          this.isRealLocationAllowed(
+            this.resolveFolderCached(dir),
+            scope,
+            (p) => this.findGitRootCached(p)
+          )
+        ) {
           dirsToCheck.push(dir);
+        } else {
+          skippedDirs.push(dir);
         }
       }
       pluginDiscoveryStarts.push(
@@ -524,21 +691,71 @@ export class DynamicContextDiscovery {
       );
     }
 
-    if (dirsToCheck.length === 0) {
-      await Promise.all(pluginDiscoveryStarts);
-      return { guidelines: [], skills: [] };
-    }
-
     const scopedAllowReadPaths = options.scopedAllowReadPaths ?? [];
     const [guidelines, skills] = await Promise.all([
-      this.discoverGuidelines(dirsToCheck, scopedAllowReadPaths, generation),
-      this.discoverSkills(dirsToCheck, scopedAllowReadPaths, generation),
+      this.discoverGuidelines(
+        dirsToCheck,
+        scopedAllowReadPaths,
+        scope,
+        generation
+      ),
+      this.discoverSkills(dirsToCheck, scopedAllowReadPaths, scope, generation),
+      this.recordSkippedContextFolders(
+        skippedDirs,
+        scopedAllowReadPaths,
+        scope,
+        generation
+      ),
       Promise.all(pluginDiscoveryStarts),
     ]);
 
     return generation === this.generation
-      ? { guidelines, skills }
-      : { guidelines: [], skills: [] };
+      ? { guidelines, skills, untrustedFolders: [...scope.untrustedFolders] }
+      : { guidelines: [], skills: [], untrustedFolders: [] };
+  }
+
+  /**
+   * Name the trust root of each skipped folder that holds project context.
+   * Only file existence is checked; nothing in the folder is read. Paths the
+   * sandbox denies are never probed, so the notice reveals nothing it hides.
+   */
+  private async recordSkippedContextFolders(
+    dirs: string[],
+    scopedAllowReadPaths: string[],
+    scope: DiscoveryTrustScope,
+    generation: number
+  ): Promise<void> {
+    const folderTrust = getFolderTrustService();
+    for (const dir of dirs) {
+      const knownHit = this.readFresh(this.contextFolderHits, dir);
+      if (
+        knownHit !== undefined &&
+        isSandboxReadAllowed(knownHit.value, scopedAllowReadPaths)
+      ) {
+        scope.untrustedFolders.add(folderTrust.getTrustRootForPath(dir));
+        continue;
+      }
+      const contextDirs = getProjectAgentContextDirNames().map((name) =>
+        path.join(dir, name)
+      );
+      const candidates = [dir, ...contextDirs].flatMap((candidateDir) =>
+        AGENTS_MD_FILE_NAMES.map((name) => path.join(candidateDir, name))
+      );
+      candidates.push(
+        ...contextDirs.map((contextDir) => path.join(contextDir, 'skills'))
+      );
+      for (const candidate of candidates) {
+        if (
+          isSandboxReadAllowed(candidate, scopedAllowReadPaths) &&
+          (await fileExistsAsync(candidate))
+        ) {
+          if (generation !== this.generation) return;
+          this.rememberBounded(this.contextFolderHits, dir, candidate);
+          scope.untrustedFolders.add(folderTrust.getTrustRootForPath(dir));
+          break;
+        }
+      }
+    }
   }
 
   /**
@@ -549,8 +766,10 @@ export class DynamicContextDiscovery {
     // Droid's personal context dirs (~/.factory, ~/.agents, ~/.agent) are
     // loaded at session start and never rescanned.
     if (
-      getProjectAgentContextDirNames().some((name) =>
-        isPathWithin(path.join(this.homeDir, name), targetDir)
+      this.homeDirs.some((home) =>
+        getProjectAgentContextDirNames().some((name) =>
+          isPathWithin(path.join(home, name), targetDir)
+        )
       )
     ) {
       return true;
@@ -598,6 +817,95 @@ export class DynamicContextDiscovery {
     return dirs;
   }
 
+  /**
+   * Whether context at `realPath` may load: it must be in the session tree or
+   * in a trusted folder. A path whose symlinks could not be resolved is
+   * refused. A repository nested below the session root is judged by its own
+   * trust, since the session root may be a home folder or dotfiles repository.
+   */
+  private isRealLocationAllowed(
+    realPath: string | undefined,
+    scope: DiscoveryTrustScope,
+    lookupGitRoot: (location: string) => string | null
+  ): boolean {
+    if (realPath === undefined) return false;
+    if (
+      scope.realSessionBoundary !== undefined &&
+      isPathWithin(scope.realSessionBoundary, realPath)
+    ) {
+      const nestedGitRoot = lookupGitRoot(realPath);
+      if (
+        nestedGitRoot === null ||
+        isPathWithin(nestedGitRoot, scope.realSessionBoundary)
+      ) {
+        return true;
+      }
+    }
+    return !getFolderTrustService().needsTrustDecisionForPath(realPath);
+  }
+
+  private resolveFolderCached(dir: string): string | undefined {
+    const cached = this.readFresh(this.realFolderCache, dir);
+    if (cached !== undefined) return cached.value;
+    const realPath = resolveWriteTarget(dir);
+    this.rememberBounded(this.realFolderCache, dir, realPath);
+    return realPath;
+  }
+
+  private findGitRootCached(realPath: string): string | null {
+    const cached = this.readFresh(this.nestedGitRootCache, realPath);
+    if (cached !== undefined) return cached.value;
+    const gitRoot = findGitRoot(realPath);
+    this.rememberBounded(this.nestedGitRootCache, realPath, gitRoot);
+    return gitRoot;
+  }
+
+  private readFresh<V>(
+    cache: Map<string, TimedCacheEntry<V>>,
+    key: string
+  ): TimedCacheEntry<V> | undefined {
+    const entry = cache.get(key);
+    if (entry === undefined) return undefined;
+    if (Date.now() - entry.cachedAt < NEGATIVE_CACHE_TTL_MS) return entry;
+    cache.delete(key);
+    return undefined;
+  }
+
+  private rememberBounded<V>(
+    cache: Map<string, TimedCacheEntry<V>>,
+    key: string,
+    value: V
+  ) {
+    if (cache.size >= MAX_BOUNDARY_CACHE_ENTRIES) cache.clear();
+    cache.set(key, { value, cachedAt: Date.now() });
+  }
+
+  private clearPathFacts(): void {
+    this.realFolderCache.clear();
+    this.nestedGitRootCache.clear();
+    this.contextFolderHits.clear();
+  }
+
+  /** Check a discovered file's real location and record a refusal. */
+  private isContextFileAllowed(
+    canonicalFile: string,
+    scope: DiscoveryTrustScope
+  ): boolean {
+    if (
+      this.isRealLocationAllowed(
+        resolveWriteTarget(canonicalFile),
+        scope,
+        findGitRoot
+      )
+    ) {
+      return true;
+    }
+    scope.untrustedFolders.add(
+      getFolderTrustService().getTrustRootForPath(path.dirname(canonicalFile))
+    );
+    return false;
+  }
+
   /** Resolve a sibling git root or a non-project home-directory ceiling. */
   private resolveTargetBoundary(
     targetDir: string
@@ -607,10 +915,14 @@ export class DynamicContextDiscovery {
 
     let result: { boundary: string; includeBoundary: boolean } | null = null;
     const targetGitRoot = findGitRoot(targetDir);
-    if (targetGitRoot && !isPathWithin(targetGitRoot, this.homeDir)) {
+    const home = this.homeDirs.find((dir) => isPathWithin(dir, targetDir));
+    if (
+      targetGitRoot &&
+      !this.homeDirs.some((dir) => isPathWithin(targetGitRoot, dir))
+    ) {
       result = { boundary: targetGitRoot, includeBoundary: true };
-    } else if (isPathWithin(this.homeDir, targetDir)) {
-      result = { boundary: this.homeDir, includeBoundary: false };
+    } else if (home) {
+      result = { boundary: home, includeBoundary: false };
     }
 
     if (this.boundaryCache.size >= MAX_BOUNDARY_CACHE_ENTRIES) {
@@ -623,6 +935,7 @@ export class DynamicContextDiscovery {
   private async discoverGuidelines(
     dirs: string[],
     scopedAllowReadPaths: string[],
+    scope: DiscoveryTrustScope,
     generation: number
   ): Promise<DiscoveredGuideline[]> {
     const results: DiscoveredGuideline[] = [];
@@ -653,7 +966,8 @@ export class DynamicContextDiscovery {
           dir,
           projectRoot,
           realpaths,
-          scopedAllowReadPaths
+          scopedAllowReadPaths,
+          scope
         );
         if (generation !== this.generation) return [];
         permissionDenied ||= scan.permissionDenied;
@@ -690,25 +1004,26 @@ export class DynamicContextDiscovery {
     levelDir: string,
     projectRoot: string,
     realpaths: Map<string, string>,
-    scopedAllowReadPaths: string[]
+    scopedAllowReadPaths: string[],
+    scope: DiscoveryTrustScope
   ): Promise<GuidelineDirectoryScan> {
     const found: DiscoveredGuideline[] = [];
     const seenPaths = new Set<string>();
     let permissionDenied = false;
     // Dynamic discovery never scans personal dirs, so the project symlink
     // policy always applies.
-    const scope = getGuidelineDirectoryScope(
+    const guidelineScope = getGuidelineDirectoryScope(
       { dir, isPersonal: false, levelDir, projectRoot },
       realpaths
     );
-    if (!scope) return { guidelines: found, permissionDenied };
+    if (!guidelineScope) return { guidelines: found, permissionDenied };
 
     for (const fileName of AGENTS_MD_FILE_NAMES) {
       const candidate = path.join(dir, fileName);
       // Resolve once under the symlink policy, then check and read that same
       // real path: a link out of the project is refused before its target is
       // touched, and the sandbox checks exactly the file that is read.
-      const resolution = resolveGuidelineFile(candidate, scope);
+      const resolution = resolveGuidelineFile(candidate, guidelineScope);
       if (resolution.status === GuidelineReadStatus.Missing) continue;
       if (resolution.status === GuidelineReadStatus.Skipped) {
         // Named in the reminder, like at session start, so a refused nested
@@ -726,12 +1041,21 @@ export class DynamicContextDiscovery {
       if (seenPaths.has(canonicalCandidate)) continue;
       seenPaths.add(canonicalCandidate);
       if (this.loadedGuidelinePaths.has(canonicalCandidate)) continue;
-      if (!isSandboxReadAllowed(canonicalCandidate, scopedAllowReadPaths)) {
+      // Both refusals leave the folder uncached, so granting access or
+      // trust later loads the file.
+      if (
+        !isSandboxReadAllowed(canonicalCandidate, scopedAllowReadPaths) ||
+        !this.isContextFileAllowed(canonicalCandidate, scope)
+      ) {
         permissionDenied = true;
         continue;
       }
 
-      const read = await readGuidelineFile(candidate, scope, resolution);
+      const read = await readGuidelineFile(
+        candidate,
+        guidelineScope,
+        resolution
+      );
       if (read.status !== GuidelineReadStatus.Loaded) continue;
 
       found.push({ filePath: candidate, content: read.content });
@@ -743,6 +1067,7 @@ export class DynamicContextDiscovery {
   private async discoverSkills(
     dirs: string[],
     scopedAllowReadPaths: string[],
+    scope: DiscoveryTrustScope,
     generation: number
   ): Promise<Skill[]> {
     const newSkills: Skill[] = [];
@@ -795,7 +1120,11 @@ export class DynamicContextDiscovery {
             if (generation !== this.generation) return [];
             if (this.loadedDynamicSkillPaths.has(canonicalPromptFile)) continue;
             if (
-              !isSandboxReadAllowed(canonicalPromptFile, scopedAllowReadPaths)
+              !isSandboxReadAllowed(
+                canonicalPromptFile,
+                scopedAllowReadPaths
+              ) ||
+              !this.isContextFileAllowed(canonicalPromptFile, scope)
             ) {
               permissionDenied = true;
               continue;
@@ -919,7 +1248,7 @@ export class DynamicContextDiscovery {
         const allowedFiles = ['settings.json', 'settings.local.json']
           .map((file) => path.join(folder, file))
           .filter((file) => isSandboxReadAllowed(file, scopedAllowReadPaths));
-        if (await hasPluginDeclarationsInSettingsFolder(folder, allowedFiles)) {
+        if (hasPluginDeclarationsInSettingsFolder(folder, allowedFiles)) {
           return true;
         }
       } catch {
@@ -968,8 +1297,13 @@ export class DynamicContextDiscovery {
   }
 
   registerPluginSkills(skills: Skill[]): void {
-    const added = this.addDynamicSkills(skills);
+    const added = this.addDynamicSkills(
+      skills.filter(
+        (skill) => !this.loadedDynamicSkillPaths.has(skill.filePath)
+      )
+    );
     if (added.length === 0) return;
+    for (const skill of added) this.loadedDynamicSkillPaths.add(skill.filePath);
     this.enqueuePendingSkills(added);
   }
 
@@ -993,13 +1327,7 @@ export function formatDynamicDiscoveryReminder(
 
   if (result.guidelines.length > 0) {
     parts.push(DYNAMIC_GUIDELINES_HEADER);
-    for (const g of result.guidelines) {
-      parts.push(
-        'content' in g
-          ? `## ${g.filePath}\n<coding_guidelines>\n${g.content.trimEnd()}\n</coding_guidelines>`
-          : formatSkippedDiscoveredGuideline(g.filePath, g.skipReason)
-      );
-    }
+    parts.push(...result.guidelines.map(formatDiscoveredGuideline));
   }
 
   if (result.skills.length > 0) {
@@ -1009,12 +1337,48 @@ export function formatDynamicDiscoveryReminder(
     );
   }
 
+  const { untrustedFolders } = result;
+  if (untrustedFolders.length > 0) {
+    const lines = [UNTRUSTED_DISCOVERY_HEADER];
+    let size = 0;
+    for (const folder of untrustedFolders) {
+      const line = formatUntrustedFolderLine(folder);
+      // The first folder is named at any length, so a notice names at least one.
+      if (lines.length > 1 && size + line.length > MAX_UNTRUSTED_NOTICE_CHARS) {
+        break;
+      }
+      lines.push(line);
+      size += line.length + 1;
+    }
+    const unnamed = untrustedFolders.length - (lines.length - 1);
+    if (unnamed > 0) lines.push(`- and ${unnamed} more`);
+    parts.push(lines.join('\n'));
+  }
+
   if (parts.length === 0) return '';
 
   // Guideline paths and file contents are repository-supplied bytes; a
   // literal delimiter in them would close this reminder early.
   return scrubSecrets(
     `${SYSTEM_REMINDER_START}\n${escapeUserMessageSystemTags(parts.join('\n\n'))}\n${SYSTEM_REMINDER_END}`
+  );
+}
+
+/**
+ * Whether a text block of `message` is a reminder
+ * {@link formatDynamicDiscoveryReminder} wrote: a block of an LLM-only row
+ * that opens with one of the three headers such a reminder opens with.
+ */
+export function isDynamicDiscoveryReminder(
+  message: Pick<FactoryDroidMessage, 'role' | 'visibility'>,
+  text: string
+): boolean {
+  return (
+    isReminderScopedMessage(message) &&
+    message.visibility === MessageVisibility.LLMOnly &&
+    (isReminderWithSentinel(text, DYNAMIC_GUIDELINES_HEADER) ||
+      isReminderWithSentinel(text, DYNAMIC_SKILLS_HEADER) ||
+      isReminderWithSentinel(text, UNTRUSTED_DISCOVERY_HEADER))
   );
 }
 
@@ -1058,18 +1422,39 @@ export async function queueDynamicContext({
     if (discovered.skills.length > 0) {
       discovery.enqueuePendingSkills(discovered.skills);
     }
+    if (discovered.untrustedFolders.length > 0) {
+      discovery.enqueuePendingUntrustedFolders(discovered.untrustedFolders);
+    }
   } catch {
     // Discovery must never block or fail a tool call.
   }
 }
 
 /** Prepare queued context without acknowledging it before persistence. */
-export async function prepareDynamicDiscoveryReminder(): Promise<PreparedDynamicDiscoveryReminder | null> {
+export async function prepareDynamicDiscoveryReminder(
+  visibleHistoryTextMatches: (predicate: (text: string) => boolean) => boolean
+): Promise<PreparedDynamicDiscoveryReminder | null> {
   const discovery = DynamicContextDiscovery.getInstance();
   const generation = discovery.generation;
   const guidelines = discovery.peekPendingGuidelines();
   const pending = discovery.peekPendingSkills();
-  if (guidelines.length === 0 && pending.length === 0) return null;
+  const alreadyVisible: string[] = [];
+  const untrustedFolders: string[] = [];
+  for (const folder of discovery.peekPendingUntrustedFolders()) {
+    if (isUntrustedFolderNoticeVisible(folder, visibleHistoryTextMatches)) {
+      alreadyVisible.push(folder);
+    } else {
+      untrustedFolders.push(folder);
+    }
+  }
+  discovery.removePendingUntrustedFolders(alreadyVisible);
+  if (
+    guidelines.length === 0 &&
+    pending.length === 0 &&
+    untrustedFolders.length === 0
+  ) {
+    return null;
+  }
 
   let skills: Skill[] = [];
   try {
@@ -1079,20 +1464,56 @@ export async function prepareDynamicDiscoveryReminder(): Promise<PreparedDynamic
   }
 
   if (generation !== discovery.generation) return null;
-  const text = formatDynamicDiscoveryReminder({ guidelines, skills });
-  return text ? { text, guidelines, skills, generation } : null;
+  const text = formatDynamicDiscoveryReminder({
+    guidelines,
+    skills,
+    untrustedFolders,
+  });
+  return text
+    ? { text, guidelines, skills, untrustedFolders, generation }
+    : null;
 }
 
-/** Acknowledge only context whose standalone reminder persisted. */
+/**
+ * Acknowledge only context whose standalone reminder persisted. Returns the
+ * skipped folders the reminder named, or none when the cwd moved since.
+ */
 export function acknowledgeDynamicDiscoveryReminder(
-  sessionId: string,
   prepared: PreparedDynamicDiscoveryReminder
-): void {
+): readonly string[] {
   const discovery = DynamicContextDiscovery.getInstance();
-  if (prepared.generation !== discovery.generation) return;
+  if (prepared.generation !== discovery.generation) return [];
   discovery.removePendingGuidelines(prepared.guidelines);
   discovery.removePendingSkills(prepared.skills);
-  discovery.registerAdvertisedSkills(sessionId, prepared.skills);
+  discovery.removePendingUntrustedFolders(prepared.untrustedFolders);
+  return prepared.untrustedFolders;
+}
+
+/** The user-facing notice naming skipped `folders`, if there are any. */
+export function formatUntrustedFolderNotice(
+  folders: readonly string[]
+): string | undefined {
+  if (folders.length === 0) return undefined;
+  const shown = folders
+    .slice(0, MAX_UNTRUSTED_NOTICE_FOLDER_NAMES)
+    .map((folder) =>
+      scrubSecrets(
+        escapeControlCharacters(folder, { escapeBackslashes: false })
+      )
+    )
+    .join(', ');
+  const unnamed = folders.length - MAX_UNTRUSTED_NOTICE_FOLDER_NAMES;
+  const i18n = getI18n();
+  return i18n.t('common:appMessages.untrustedContextSkipped', {
+    count: folders.length,
+    folders:
+      unnamed > 0
+        ? i18n.t('common:appMessages.untrustedContextSkippedMore', {
+            folders: shown,
+            count: unnamed,
+          })
+        : shown,
+  });
 }
 
 /** Prepare transient setup status after the triggering tool batch. */

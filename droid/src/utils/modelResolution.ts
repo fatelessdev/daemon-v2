@@ -1,17 +1,36 @@
 import { ModelID } from '@factory/droid-sdk-core/protocol/llm';
+import { logWarn } from '@factory/logging';
+import { withTimeout } from '@factory/utils/function';
 import {
+  isCustomModelID,
   isLatestModelAlias,
   isRouterModel,
   resolveModelId as resolveModelAlias,
 } from '@factory/utils/llm';
-import { findCustomModel } from '@factory/utils/models';
+import {
+  AIRGAP_MODEL_BLOCKED_ERROR,
+  findCustomModel,
+  getCustomModelRequestId,
+} from '@factory/utils/models';
 
 import { getI18n } from '@/i18n';
 import { getAvailableModelsForExec } from '@/models/availability';
 import { isFactoryRouterSelectable } from '@/models/factoryRouterAvailability';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
-import type { ResolveModelResult } from '@/utils/modelResolution/types';
+import type {
+  ExplicitModelSlotRequest,
+  ExplicitModelSlotsResult,
+  ModelResolutionSettingsView,
+  ResolveModelResult,
+} from '@/utils/modelResolution/types';
+
+import type { CustomModel } from '@factory/common/settings';
+import type { AppliedModelFallback } from '@factory/droid-core/llms/client/types';
+
+// A switch request must not hang on a slow or black-holed managed-settings
+// endpoint before it can reject the model.
+const UNKNOWN_CUSTOM_MODEL_ORG_REFRESH_WAIT_MS = 2_000;
 
 /**
  * Resolves a model identifier to its canonical form.
@@ -21,7 +40,8 @@ import type { ResolveModelResult } from '@/utils/modelResolution/types';
  * @returns Resolution result with canonical modelId
  */
 export async function resolveModelId(
-  input: string
+  input: string,
+  settingsView?: ModelResolutionSettingsView
 ): Promise<ResolveModelResult> {
   // Handle empty input
   if (!input || !input.trim()) {
@@ -50,12 +70,13 @@ export async function resolveModelId(
   // successors). A latest-model alias pins to the model it names that this
   // caller may run now; when it names none, its lead candidate is kept so the
   // caller reports the policy block rather than an unknown model.
+  const settings = settingsView ?? getSettingsService();
   const aliasResolved =
-    getSettingsService().pinLatestModelAlias(trimmedInput, builtInModels) ??
+    settings.pinLatestModelAlias(trimmedInput, builtInModels) ??
     resolveModelAlias(trimmedInput);
-  const models = getSettingsService().getCustomModels();
+  const models = settings.getCustomModels();
   const customModels = Array.isArray(models) ? models : [];
-  let aliasCustomMatch: ReturnType<typeof findCustomModel> = null;
+  let aliasCustomMatch: CustomModel | null = null;
   if (aliasResolved && aliasResolved !== trimmedInput) {
     if (isRouterModel(aliasResolved)) {
       return {
@@ -85,7 +106,10 @@ export async function resolveModelId(
       : null);
   if (customMatch) {
     return {
-      modelId: customMatch.id,
+      // A legacy row can keep an unprefixed id; emit the canonical custom:
+      // upstream-name id so downstream custom-model detection and BYOK-only
+      // policy validation treat it as a custom model.
+      modelId: getCustomModelRequestId(customMatch),
       customModel: customMatch,
       exists: true,
     };
@@ -99,6 +123,24 @@ export async function resolveModelId(
   };
 }
 
+// The re-pull keeps running past the wait, so a later request sees its result.
+async function refreshOrgSettingsForUnknownCustomModel(
+  settingsView: ModelResolutionSettingsView = getSettingsService()
+): Promise<boolean> {
+  try {
+    return await withTimeout(
+      settingsView.refreshOrgSettings(),
+      UNKNOWN_CUSTOM_MODEL_ORG_REFRESH_WAIT_MS
+    );
+  } catch (error) {
+    logWarn(
+      '[ModelResolution] Org settings re-pull for an unknown custom model did not finish',
+      { cause: error, timeout: UNKNOWN_CUSTOM_MODEL_ORG_REFRESH_WAIT_MS }
+    );
+    return false;
+  }
+}
+
 /**
  * Resolves a model a client asked a session to switch to. A tier alias
  * (`openai-latest-balanced`) or version wildcard (`claude-opus-*`) is pinned
@@ -106,6 +148,12 @@ export async function resolveModelId(
  * a real model id. Other known ids pass through unchanged. Undefined when an
  * alias resolves to no model this caller can see, or when the id names no
  * built-in, compatibility-alias, or custom model at all.
+ *
+ * Org-managed custom models are cached for the process lifetime, so a
+ * `custom:` id an admin added after this droid started is unknown here while
+ * clients that fetch org settings themselves already offer it. Such a miss
+ * re-pulls org settings once (rate-limited, single-flight, bounded wait)
+ * before rejecting.
  */
 export async function resolveRequestedModelId(
   input: string
@@ -121,8 +169,135 @@ export async function resolveRequestedModelId(
   // models; org policy and availability checks downstream decide whether
   // they run.
   if (resolveModelAlias(trimmedInput) !== undefined) return input;
-  const resolved = await resolveModelId(input);
-  return resolved.exists ? input : undefined;
+  if ((await resolveModelId(input)).exists) return input;
+  if (
+    !isCustomModelID(trimmedInput) ||
+    !(await refreshOrgSettingsForUnknownCustomModel())
+  ) {
+    return undefined;
+  }
+  return (await resolveModelId(input)).exists ? input : undefined;
+}
+
+export function getModelPolicyRejectionMessage(
+  slot: 'model' | 'specModeModel'
+): string {
+  return slot === 'specModeModel'
+    ? 'Spec mode model not allowed by organization policy'
+    : 'Model not allowed by organization policy';
+}
+
+/**
+ * Resolves all explicitly requested model slots for `droid exec` model flags
+ * and strict SDK session starts against one settled org settings/policy
+ * snapshot: classifies every slot read-only, refreshes org settings at most
+ * once when a stale-explainable refusal occurs, re-resolves every raw request
+ * against the settled snapshot, and resolves gated `custom:` fallbacks once.
+ */
+export async function resolveExplicitModelSlots<Slot extends string>(
+  requests: ReadonlyArray<ExplicitModelSlotRequest<Slot>>,
+  options?: {
+    settingsView?: ModelResolutionSettingsView;
+    deferAppliedFallbackLog?: boolean;
+  }
+): Promise<ExplicitModelSlotsResult<Slot>> {
+  if (requests.length === 0) {
+    return { kind: 'allowed', models: {} };
+  }
+  const sessionService = getSessionService();
+  const settingsView = options?.settingsView ?? getSettingsService();
+  await sessionService.ensureFeatureFlagsSettled();
+
+  type SlotAssessment =
+    | { kind: 'allowed'; modelId: string }
+    | { kind: 'unknown'; trimmed: string }
+    | { kind: 'policy_blocked'; modelId: string; airgap: boolean };
+
+  const assessAll = async (): Promise<SlotAssessment[]> =>
+    Promise.all(
+      requests.map(async ({ requested }): Promise<SlotAssessment> => {
+        const trimmed = requested.trim();
+        const resolved = await resolveModelId(requested, settingsView);
+        if (!resolved.exists) {
+          return { kind: 'unknown', trimmed };
+        }
+        const validation = settingsView.validateModelAccess(resolved.modelId);
+        if (!validation.allowed) {
+          return {
+            kind: 'policy_blocked',
+            modelId: resolved.modelId,
+            airgap: validation.reason === AIRGAP_MODEL_BLOCKED_ERROR,
+          };
+        }
+        return { kind: 'allowed', modelId: resolved.modelId };
+      })
+    );
+
+  let assessments = await assessAll();
+  const needsPolicyRefresh = assessments.some(
+    (assessment) => assessment.kind === 'policy_blocked' && !assessment.airgap
+  );
+  const needsUnknownCustomRefresh = assessments.some(
+    (assessment) =>
+      assessment.kind === 'unknown' && isCustomModelID(assessment.trimmed)
+  );
+  if (needsPolicyRefresh || needsUnknownCustomRefresh) {
+    const refreshed = needsPolicyRefresh
+      ? await settingsView.refreshOrgSettings()
+      : await refreshOrgSettingsForUnknownCustomModel(settingsView);
+    if (refreshed) {
+      assessments = await assessAll();
+    }
+  }
+
+  const models: Partial<Record<Slot, string>> = {};
+  const fallbacks: Partial<Record<Slot, AppliedModelFallback>> = {};
+  const pendingAppliedLogs: Array<() => void> = [];
+  let hasFallback = false;
+  for (let i = 0; i < requests.length; i += 1) {
+    const request = requests[i]!;
+    const assessment = assessments[i]!;
+    if (assessment.kind === 'allowed') {
+      models[request.slot] = assessment.modelId;
+      continue;
+    }
+    const candidateId =
+      assessment.kind === 'unknown' ? assessment.trimmed : assessment.modelId;
+    const fallback = isCustomModelID(candidateId)
+      ? sessionService.resolveGatedCustomModelFallback(
+          candidateId,
+          request.slot,
+          {
+            surface: request.surface,
+            deferAppliedLog: options?.deferAppliedFallbackLog,
+            onAppliedLog: (logApplied) => {
+              pendingAppliedLogs.push(logApplied);
+            },
+            settingsView: options?.settingsView,
+          }
+        )
+      : undefined;
+    if (!fallback) {
+      return {
+        kind: assessment.kind,
+        slot: request.slot,
+        requested: request.requested,
+      };
+    }
+    fallbacks[request.slot] = fallback;
+    hasFallback = true;
+    models[request.slot] = options?.deferAppliedFallbackLog
+      ? candidateId
+      : fallback.fallbackModelId;
+  }
+
+  for (const logApplied of pendingAppliedLogs) {
+    logApplied();
+  }
+
+  return hasFallback
+    ? { kind: 'allowed', models, fallbacks }
+    : { kind: 'allowed', models };
 }
 
 /**
@@ -145,7 +320,10 @@ export async function getInvalidModelErrorMessage(
   const availableCustom =
     customModels.length > 0
       ? customModels
-          .map((m) => `${m.id} (${m.displayName ?? m.model ?? '(custom)'})`)
+          .map((m) => {
+            const id = isCustomModelID(m.id) ? m.id : `custom:${m.model}`;
+            return `${id} (${m.displayName ?? m.model ?? '(custom)'})`;
+          })
           .join(', ')
       : noneLabel;
 
@@ -167,10 +345,9 @@ export async function getInvalidModelErrorMessage(
  *
  * Honors spec mode: if the session is in spec mode AND a spec-mode model is
  * explicitly set, returns it; otherwise falls back to the regular session
- * model. This matches the resolution `useLLMStreaming` performs on every
- * render before initializing the SDK clients, and the same shape that the
- * compaction `Summarizer` and `SessionTitleGenerator` need to decide whether
- * to honor BYOK or fall back to a default model.
+ * model. This is the shape that the compaction `Summarizer` and
+ * `SessionTitleGenerator` need to decide whether to honor BYOK or fall back to
+ * a default model.
  *
  * Reads through {@link getSessionService}, which itself falls back to
  * {@link getSettingsService} when session settings haven't been populated
@@ -188,37 +365,4 @@ export function resolveActiveSessionModel(): ResolveModelResult {
   const customModels = getSettingsService().getCustomModels();
   const customModel = findCustomModel(modelId, customModels);
   return { modelId, customModel, exists: true };
-}
-
-/**
- * Resolve a model id with BYOK precedence and a caller-supplied fallback.
- *
- * If the active session model is a configured BYOK custom model, return
- * it as-is. Otherwise fall back to `fallback` — a static model id or a
- * callback that can read the (non-BYOK) active session resolution to
- * make a context-dependent choice (e.g. compaction following the current
- * session model).
- *
- * Returns the resolved model id along with the matched custom model so
- * callers can apply per-model caps (e.g. `customModel.maxOutputTokens`)
- * without repeating the lookup.
- */
-export function resolveModelWithByokFallback(opts: {
-  fallback: string | ((active: ResolveModelResult) => string);
-}): ResolveModelResult {
-  const active = resolveActiveSessionModel();
-  if (active.customModel) {
-    return active;
-  }
-  const fallbackId =
-    typeof opts.fallback === 'string' ? opts.fallback : opts.fallback(active);
-  // Re-run the custom-model lookup against the fallback id so a
-  // user-configured `compactionModel === CURRENT_COMPACTION_MODEL` that happens to
-  // resolve to a `custom:*` id still threads BYOK config through.
-  const customModels = getSettingsService().getCustomModels();
-  return {
-    modelId: fallbackId,
-    customModel: findCustomModel(fallbackId, customModels),
-    exists: true,
-  };
 }

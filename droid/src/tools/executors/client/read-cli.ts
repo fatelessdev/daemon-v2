@@ -1,3 +1,4 @@
+import { constants as bufferConstants } from 'buffer';
 import fs from 'fs/promises';
 import path from 'path';
 
@@ -12,6 +13,10 @@ import {
   SUPPORTED_IMAGE_TYPES,
   SUPPORTED_PDF_TYPES,
 } from '@factory/droid-core/tools/definitions/cli/constants';
+import {
+  formatBytes,
+  REPL_RESULT_MAX_BYTES,
+} from '@factory/droid-core/tools/definitions/cli/script';
 import { DraftToolFeedbackType } from '@factory/droid-core/tools/enums';
 import {
   ClientToolExecutor,
@@ -46,15 +51,18 @@ import {
   readFileWithMetadata,
 } from '@/agent/file-edit/utils';
 import { ToolResultContent } from '@/hooks/types';
-import { REPL_INNER_RESULT_MAX_BYTES } from '@/repl/protocol/constants';
 import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import {
   CliClientToolDependencies,
   CliClientSpecificToolDependencies,
 } from '@/tools/types';
 import { queueDynamicContext } from '@/utils/dynamicContextDiscovery';
-import { compressImageForLLM } from '@/utils/images/compressForLLM';
+import {
+  compressImageForLLM,
+  isDecodableImageMediaType,
+} from '@/utils/images/compressForLLM';
 import { HIGH_QUALITY_IMAGE_COMPRESSION } from '@/utils/images/constants';
+import { DecodableImageMediaType } from '@/utils/images/enums';
 import { formatSecretRedactionReminder } from '@/utils/systemReminderUtils';
 import { outlineFileLines, truncateFileLines } from '@/utils/truncate';
 
@@ -69,6 +77,12 @@ const SCRUB_CONTEXT_LINES = 100;
  */
 const LARGE_TEXT_FILE_BYTES = 8 * MIB;
 const SCAN_CHUNK_BYTES = MIB;
+/**
+ * Bytes of requested lines a direct Read of a large file may load. The
+ * model's budget cuts whatever loads, so a larger window costs only memory
+ * and scrub time; a program's Read is held to the Script result cap instead.
+ */
+const DIRECT_READ_WINDOW_MAX_BYTES = 5 * MIB;
 /**
  * Bytes of a large file read on each side of the requested lines for scrub
  * context; only the requested lines count against the read limit. Real
@@ -235,6 +249,9 @@ async function readLineWindow(
     // past the window still ends the selection at `startLine + limit`, so it
     // need not scan the rest of the file; nor need a Read whose negative
     // offset already counted the lines.
+    const maxWindowBytes = programmaticExecution
+      ? REPL_RESULT_MAX_BYTES
+      : DIRECT_READ_WINDOW_MAX_BYTES;
     const scan = await scanLines(
       handle,
       size,
@@ -242,13 +259,13 @@ async function readLineWindow(
       startLine + limit,
       abortSignal,
       programmaticExecution || fileTotalLines !== undefined,
-      REPL_INNER_RESULT_MAX_BYTES
+      maxWindowBytes
     );
     const { startByte, endByte } = scan;
     const totalLines = fileTotalLines ?? scan.totalLines;
-    if (endByte - startByte > REPL_INNER_RESULT_MAX_BYTES) {
+    if (endByte - startByte > maxWindowBytes) {
       return {
-        error: `Read of ${filePath} (${sizeMiB} MiB) would load over ${REPL_INNER_RESULT_MAX_BYTES / MIB} MiB for the requested lines, the limit for a file this large; request fewer lines with offset and limit, or inspect very long lines with Execute (for example head -c or cut -c)`,
+        error: `Read of ${filePath} (${sizeMiB} MiB) would load over ${maxWindowBytes / MIB} MiB for the requested lines, the limit for a file this large; request fewer lines with offset and limit, or inspect very long lines with Execute (for example head -c or cut -c)`,
       };
     }
     if (startLine >= totalLines) {
@@ -345,10 +362,9 @@ function scrubContextEdge(
 }
 
 /**
- * A program's Read returns the file whole and the bridge rejects any result
- * past its cap after the file has been read, scrubbed and serialized; this
- * names the file and the way around it instead. Both sizes are over the cap,
- * so MiB is always the unit.
+ * A program's Read returns the file whole and the per-call cap refuses any
+ * result past it after the file has been read and scrubbed; this names the
+ * file and the way around it instead.
  */
 function oversizedScriptRead(
   filePath: string,
@@ -358,7 +374,7 @@ function oversizedScriptRead(
     type: DraftToolFeedbackType.Result,
     isError: true,
     errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-    llmError: `Read of ${filePath} is ${(bytes / MIB).toFixed(1)} MiB, over the ${REPL_INNER_RESULT_MAX_BYTES / MIB} MiB Script result limit; read it in slices with offset and limit`,
+    llmError: `Read of ${filePath} is ${formatBytes(bytes)}, over the ${REPL_RESULT_MAX_BYTES / MIB} MiB Script result limit; read it in slices with offset and limit`,
     userError: 'File too large for one Script Read',
   };
 }
@@ -429,6 +445,25 @@ async function extractPdfText(buffer: Buffer): Promise<PdfTextResult> {
       cause: error,
     });
     return { status: 'unreadable' };
+  }
+}
+
+/**
+ * Throws what `fs.readFile(filePath)` would throw, without buffering the
+ * file: open and first-read errors, and, for a file at or past the buffer
+ * limit, the ENOMEM Bun raises before allocating. The read takes no position,
+ * as readFile's does not, so a pipe reads instead of failing with ESPIPE.
+ */
+async function failLikeReadFile(filePath: string, size: number): Promise<void> {
+  if (size >= bufferConstants.MAX_LENGTH) {
+    await fs.readFile(filePath);
+    return;
+  }
+  const handle = await fs.open(filePath, 'r');
+  try {
+    await handle.read(Buffer.alloc(1), 0, 1);
+  } finally {
+    await handle.close();
   }
 }
 
@@ -677,27 +712,24 @@ export class ReadCliExecutor implements ClientToolExecutor<
           }
         }
       } else if (shouldProcessAsImage && mimeType) {
-        // Validate supported image types
-        if (
-          !SUPPORTED_IMAGE_TYPES.includes(
-            mimeType as (typeof SUPPORTED_IMAGE_TYPES)[number]
-          )
-        ) {
+        // A GIF reaches the model as its first frame in PNG: providers accept
+        // still GIFs at best.
+        if (!isDecodableImageMediaType(mimeType)) {
           yield {
             type: DraftToolFeedbackType.Result,
             isError: true,
             errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-            llmError: `Unsupported image type: ${mimeType}. Supported types: ${SUPPORTED_IMAGE_TYPES.join(', ')}`,
+            llmError: `Unsupported image type: ${mimeType}. Supported types: ${Object.values(DecodableImageMediaType).join(', ')}`,
             userError: 'Unsupported image format',
           };
           return;
         }
 
-        // Read image as buffer
-        const buffer = await observeFile<Buffer>(resolvedFilePath, fs.readFile);
-
         // Validate size (5MB limit for Claude)
         if (stats.size > MAX_IMAGE_SIZE_BYTES) {
+          await observeFile(resolvedFilePath, (target) =>
+            failLikeReadFile(target, stats.size)
+          );
           yield {
             type: DraftToolFeedbackType.Result,
             isError: true,
@@ -707,6 +739,9 @@ export class ReadCliExecutor implements ClientToolExecutor<
           };
           return;
         }
+
+        // Read image as buffer
+        const buffer = await observeFile<Buffer>(resolvedFilePath, fs.readFile);
 
         // Track that this file has been read
         await trackReadFile(resolvedFilePath, dependencies.toolCallId, stats);
@@ -756,7 +791,7 @@ export class ReadCliExecutor implements ClientToolExecutor<
         if (
           dependencies.programmaticExecution &&
           !requestedRange &&
-          size > REPL_INNER_RESULT_MAX_BYTES
+          size > REPL_RESULT_MAX_BYTES
         ) {
           yield oversizedScriptRead(resolvedFilePath, size);
           return;
@@ -877,11 +912,12 @@ export class ReadCliExecutor implements ClientToolExecutor<
           note,
           scrubbed !== unscrubbed
         );
-        // Sized as the bridge sizes a result, serialized, so a program that
-        // asked for too much meets this guidance and not the bridge's cap.
+        // Sized as the per-call cap sizes a result, by the text the program
+        // receives, so a program that asked for too much meets this guidance
+        // and not the cap's refusal.
         if (dependencies.programmaticExecution) {
-          const bytes = Buffer.byteLength(JSON.stringify(value));
-          if (bytes > REPL_INNER_RESULT_MAX_BYTES) {
+          const bytes = Buffer.byteLength(value);
+          if (bytes > REPL_RESULT_MAX_BYTES) {
             yield oversizedScriptRead(resolvedFilePath, bytes);
             return;
           }

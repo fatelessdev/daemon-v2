@@ -1,6 +1,11 @@
 import { Fzf, type FzfResultItem } from 'fzf';
 
 import {
+  LEADING_ONLY_SKILL_NAMES,
+  startsWithNonSkillCommand,
+} from '@factory/utils/skills';
+
+import {
   compareSlashCommandMenuGroups,
   getSlashCommandMenuGroup,
   matchSlashCommandMenuGroupKeyword,
@@ -174,33 +179,27 @@ export function matchCommands(
   return buildMenuGroupBlockResult(commands, matchedCommands, query);
 }
 
-/** A `/skill` invocation inside a prompt; `end` is exclusive. */
-interface SkillToken {
-  start: number;
-  end: number;
-  name: string;
-}
-
-const SLASH_TOKEN_PATTERN = /(^|\s)\/([^\s/]+)(?=$|\s)/g;
-const LEADING_COMMAND_PATTERN = /^\s*\/([^\s/]+)(?=$|\s)/;
+let whitespaceCodeUnits: Uint8Array | undefined;
 
 /**
- * Skills that pin state for the whole session, so a prose mention must not
- * invoke them; only a leading `/name` does.
+ * Flags the UTF-16 code units JavaScript's `\s` matches, derived from the
+ * regex itself so the backward scan agrees with the `\s` patterns in this
+ * module. Built on the first lookup so importing the module does no work at
+ * startup. Each 4,096-unit chunk is scanned separately so the regex engine's
+ * last-input static holds at most one chunk.
  */
-const LEADING_ONLY_SKILL_NAMES: ReadonlySet<string> = new Set(['migrate']);
-
-/**
- * Whether the prompt starts with a command other than a skill; that command
- * owns the rest of the prompt as its arguments. Path-like text such as
- * `/Users/me/a.ts` is not a command.
- */
-function startsWithNonSkillCommand(
-  text: string,
-  skillNamesLowercase: ReadonlySet<string>
-): boolean {
-  const name = LEADING_COMMAND_PATTERN.exec(text)?.[1];
-  return name !== undefined && !skillNamesLowercase.has(name.toLowerCase());
+function getWhitespaceCodeUnits(): Uint8Array {
+  if (whitespaceCodeUnits) return whitespaceCodeUnits;
+  const table = new Uint8Array(0x10000);
+  const codes: number[] = new Array(0x1000);
+  for (let base = 0; base < 0x10000; base += 0x1000) {
+    for (let i = 0; i < 0x1000; i++) codes[i] = base + i;
+    for (const match of String.fromCharCode(...codes).matchAll(/\s/g)) {
+      table[base + match.index] = 1;
+    }
+  }
+  whitespaceCodeUnits = table;
+  return table;
 }
 
 /**
@@ -213,7 +212,14 @@ export function extractSlashCommandToken(
   cursorPosition: number
 ): SlashCommandToken | null {
   const beforeCursor = input.slice(0, cursorPosition);
-  const start = beforeCursor.search(/\S*$/);
+  const whitespace = getWhitespaceCodeUnits();
+  // A backward scan, not search(/\S*$/): that unanchored search retries from
+  // every offset of a whitespace-free run, so a long run followed by
+  // whitespace before the cursor costs time quadratic in its length.
+  let start = beforeCursor.length;
+  while (start > 0 && whitespace[beforeCursor.charCodeAt(start - 1)] === 0) {
+    start--;
+  }
   if (start >= cursorPosition || input[start] !== '/') return null;
   const query = beforeCursor.slice(start + 1);
   if (input.slice(0, start).trim() === '') {
@@ -228,34 +234,6 @@ export function getSkillNames(
   return new Set(
     commands.filter(isSkillSlashCommand).map((c) => c.name.toLowerCase())
   );
-}
-
-/**
- * Finds the skill invocations the prompt resolver activates. Every
- * whitespace-bounded `/name` naming a skill counts (a leading-only skill just
- * at the start), unless the prompt starts with a non-skill command, which owns
- * the whole prompt.
- */
-export function findSkillTokens(
-  text: string,
-  skillNamesLowercase: ReadonlySet<string>
-): SkillToken[] {
-  if (startsWithNonSkillCommand(text, skillNamesLowercase)) return [];
-  const tokens: SkillToken[] = [];
-  for (const match of text.matchAll(SLASH_TOKEN_PATTERN)) {
-    const name = match[2];
-    const nameLowercase = name.toLowerCase();
-    if (!skillNamesLowercase.has(nameLowercase)) continue;
-    const start = match.index + match[1].length;
-    if (
-      LEADING_ONLY_SKILL_NAMES.has(nameLowercase) &&
-      text.slice(0, start).trim() !== ''
-    ) {
-      continue;
-    }
-    tokens.push({ start, end: start + name.length + 1, name });
-  }
-  return tokens;
 }
 
 /**

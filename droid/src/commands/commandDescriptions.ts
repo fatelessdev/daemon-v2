@@ -11,6 +11,7 @@ import { getI18n } from '@/i18n/index';
 /** Maps command names to their i18n key in the commands namespace */
 const COMMAND_DESCRIPTION_KEYS: Record<string, string> = {
   account: 'commands:descriptions.account',
+  answer: 'commands:descriptions.answer',
   archive: 'commands:descriptions.archive',
   automations: 'commands:descriptions.automations',
   billing: 'commands:descriptions.billing',
@@ -18,7 +19,8 @@ const COMMAND_DESCRIPTION_KEYS: Record<string, string> = {
   cd: 'commands:descriptions.cwd',
   clear: 'commands:descriptions.clear',
   commands: 'commands:descriptions.commandsManager',
-  compress: 'commands:descriptions.compact',
+  compact: 'commands:descriptions.compact',
+  compress: 'commands:descriptions.compress',
   connectors: 'commands:descriptions.connectors',
   context: 'commands:descriptions.context',
   copy: 'commands:descriptions.copy',
@@ -63,6 +65,7 @@ const COMMAND_DESCRIPTION_KEYS: Record<string, string> = {
   statusline: 'commands:descriptions.statusline',
   'terminal-setup': 'commands:descriptions.terminalSetup',
   tree: 'commands:descriptions.tree',
+  tui: 'commands:descriptions.tui',
   update: 'commands:descriptions.update',
   vim: 'commands:descriptions.vim',
   workstreams: 'commands:descriptions.workstreams',

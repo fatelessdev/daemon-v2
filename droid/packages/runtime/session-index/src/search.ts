@@ -11,6 +11,10 @@ import {
 } from '@factory/common/session';
 import { SessionSummaryEventSchema } from '@factory/common/session/summary';
 import { SessionSearchDocKind } from '@factory/droid-sdk-core/protocol/daemon';
+import {
+  isSystemNotice,
+  systemNoticeMarker,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import { escapeJsonLineSeparators } from '@factory/droid-sdk-core/protocol/shared';
 import { logWarn, logWarnOnce } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
@@ -40,6 +44,12 @@ import {
   wholeWordAt,
 } from '@factory/utils/session-search';
 
+import { getFlag } from '../../feature-flags/src';
+import {
+  sessionFilePathsForProjectKey,
+  sessionProjectKey,
+  visitTranscriptRecordBuffers,
+} from '../../session-paths/src';
 import { SESSION_TRANSCRIPT_MAX_LINE_BYTES } from './constants';
 import {
   listTranscriptPaths,
@@ -56,12 +66,6 @@ import {
   queryPrefixHash,
   queryTermHashes,
 } from './term';
-import { getFlag } from '../../feature-flags/src';
-import {
-  sessionFilePathsForProjectKey,
-  sessionProjectKey,
-  visitTranscriptRecordBuffers,
-} from '../../session-paths/src';
 
 import type {
   SessionSearchHit,
@@ -1221,6 +1225,7 @@ interface Frame {
   readonly fields: {
     type?: string;
     role?: string;
+    systemNotice?: true;
     name?: string;
     tool_use_id?: string;
   };
@@ -1286,12 +1291,13 @@ function isScalarByte(byte: number): boolean {
 
 /**
  * Where each match sits in one raw JSON line, by a walk over its bytes that
- * tracks only containers, keys and the short `type`/`role`/`name` fields,
- * and stops after the last match. A match that does not start on a character
- * boundary inside a string value (a key, structure, or the middle of an
- * escape) or lie wholly within a number or boolean has no location. Fields
- * written after a match are not seen; Factory writes `type`, `role` and
- * `name` before the content they describe.
+ * tracks only containers, keys, the short `type`/`role`/`name` fields and a
+ * message's `systemNotice` marker, and stops after the last match. A match
+ * that does not start on a character boundary inside a string value (a key,
+ * structure, or the middle of an escape) or lie wholly within a number or
+ * boolean has no location. Fields written after a match are not seen;
+ * Factory writes `type`, `role`, `systemNotice` and `name` before the
+ * content they describe.
  */
 function locateMatches(
   line: Buffer,
@@ -1320,6 +1326,13 @@ function locateMatches(
         if (scalarByte === undefined || !isScalarByte(scalarByte)) break;
         end += 1;
       }
+      // Mirrors isSystemNotice on the raw token, which is not yet a value.
+      if (
+        !container.array &&
+        container.key === 'systemNotice' &&
+        line.toString('latin1', i, end) === 'true'
+      )
+        container.fields.systemNotice = true;
       while (next < matches.length) {
         const match = matches[next];
         if (match === undefined || match.start >= end) break;
@@ -2016,7 +2029,11 @@ async function decodedMessageHits(
             .map((block) => ({
               text: block.text,
               line: lineNumber,
-              source: { ...block, role: message.role },
+              source: {
+                ...block,
+                role: message.role,
+                ...(isSystemNotice(message) && systemNoticeMarker()),
+              },
               summary: false,
             }))
         : summary.success && !pattern.kinds

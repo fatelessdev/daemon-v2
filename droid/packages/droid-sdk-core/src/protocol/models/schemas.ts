@@ -22,9 +22,20 @@ export const ModelMetadataSchema = z.object({
   ),
   defaultReasoningEffort: z.nativeEnum(ReasoningEffort),
   isCustom: z.boolean().default(false),
+  /**
+   * For a custom model, the built-in model whose behavior it inherits: its
+   * `baseModelId`, else the closest built-in to its upstream model ID.
+   * Absent when nothing matches, and from older hosts.
+   */
+  behavesLikeModelId: z.string().optional(),
   /** The connected account a custom model leases its credential from. */
   credentialSource:
     CustomModelCredentialSourceSchema.optional().catch(undefined),
+  /**
+   * For a custom model, the model ID it sends upstream. Older hosts report it
+   * only for connected-account models.
+   */
+  upstreamModelId: z.string().optional(),
   noImageSupport: z.boolean().optional(),
   supportsImageGeneration: z.boolean().optional(),
   tier: z.nativeEnum(LLMModelTier).optional().catch(undefined),
@@ -34,6 +45,15 @@ export const ModelMetadataSchema = z.object({
   variantBadge: z.string().optional(),
   /** Recently launched; computed from the registry's `newUntil`, so it expires on its own. */
   isNew: z.boolean().optional(),
+  /**
+   * Levels in `supportedReasoningEfforts` that an organization admin turned
+   * off for this model: shown, but not selectable. Absent when there is no
+   * restriction. `defaultReasoningEffort` stays the model's own default and
+   * can be one of them; a client shows and sends the allowed level instead.
+   */
+  disabledReasoningEfforts: filterInvalidArrayEntries(
+    z.nativeEnum(ReasoningEffort)
+  ).optional(),
 });
 
 /**

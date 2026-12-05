@@ -1,5 +1,8 @@
 import { FACTORY_ROUTER_MODEL_ID } from '@factory/droid-sdk-core/protocol/llm';
-import { MessageRole } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  MessageContentBlockType,
+  MessageRole,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logInfo, logWarn, Metric, Metrics } from '@factory/logging';
 import {
   getModelConfig,
@@ -9,18 +12,17 @@ import {
   parseBuiltInModelID,
 } from '@factory/utils/llm';
 
-import { ModelTransitionSource } from './enums';
-import { countImagesInMessage } from './image-limits';
 import {
   FactoryRouterUnavailableError,
   RoutingReason,
   buildClassifierSignalsFromHistory,
+  buildFallbackDecision,
   withBaseModelFallbacks,
 } from '../../model-router';
 import { QUALITY_THRESHOLD } from '../../model-router/constants';
+import { ModelTransitionSource } from './enums';
+import { countImagesInMessage } from './image-limits';
 
-import type { ModelTransitionDetail, ModelTransitionSlot } from './enums';
-import type { ModelRoutingDeps, ResolvedFactoryRouterModel } from './types';
 import type {
   ClassifierSignals,
   CandidateModel,
@@ -28,6 +30,8 @@ import type {
   ModelOption,
   ModelRouter,
 } from '../../model-router';
+import type { ModelTransitionDetail, ModelTransitionSlot } from './enums';
+import type { ModelRoutingDeps, ResolvedFactoryRouterModel } from './types';
 import type { EffectiveFactoryRouterModel } from '@factory/common/session/settings';
 import type {
   ConcreteModelID,
@@ -57,12 +61,23 @@ function toConversationContentBlock(
 }
 
 function toConversationMessages(
-  history: readonly FactoryDroidMessage[]
+  history: readonly FactoryDroidMessage[],
+  routing: ModelRoutingDeps
 ): ConversationMessage[] {
   return history.map((m) => ({
+    id: m.id,
     role: toConversationRole(m.role),
+    visibility: m.visibility,
+    // A hook's context keeps its place in the history without its text, so
+    // that no signal reads what the hook wrote as the person's message or as
+    // system info. Its other blocks reach the acting model like any row's.
     content: Array.isArray(m.content)
-      ? m.content.map(toConversationContentBlock)
+      ? (routing.isHookContext(m)
+          ? m.content.filter(
+              (block) => block.type !== MessageContentBlockType.Text
+            )
+          : m.content
+        ).map(toConversationContentBlock)
       : [],
   }));
 }
@@ -244,6 +259,7 @@ function resolveRouterFallback({
 }): {
   candidate: CandidateModel | undefined;
   candidates: readonly CandidateModel[];
+  tierCandidates: readonly CandidateModel[];
 } {
   const pool = routing.getCandidates(routerModelId);
   // The pool is already tier-resolved by the host (each slot serves its
@@ -262,6 +278,7 @@ function resolveRouterFallback({
     candidate: candidates.find(({ modelId }) =>
       routing.isModelAllowed(modelId)
     ),
+    tierCandidates,
   };
 }
 
@@ -293,8 +310,9 @@ function isImageBlind({
  * reasoning effort the router would have produced — turns "router failed,
  * falling back" into a one-time event instead of a per-turn warn.
  *
- * Only when no candidate meets the capability and policy requirements does
- * this throw FactoryRouterUnavailableError.
+ * Only when policy allows no candidate does this throw
+ * FactoryRouterUnavailableError. An image turn that no allowed candidate can
+ * read falls back to the first allowed one, as buildFallbackDecision does.
  */
 function buildRouterFallback(args: {
   routing: ModelRoutingDeps;
@@ -303,11 +321,18 @@ function buildRouterFallback(args: {
   requiresVision: boolean;
 }): ResolvedFactoryRouterModel {
   const { routing, reason, routerModelId, requiresVision } = args;
-  const { candidate, candidates } = resolveRouterFallback({
+  let { candidate, candidates } = resolveRouterFallback({
     routing,
     routerModelId,
     requiresVision,
   });
+  if (candidate === undefined && requiresVision) {
+    ({ candidate, candidates } = resolveRouterFallback({
+      routing,
+      routerModelId,
+      requiresVision: false,
+    }));
+  }
   if (candidate === undefined) {
     throw new FactoryRouterUnavailableError(
       'No Auto Model fallback candidate is available for this message',
@@ -329,6 +354,16 @@ function buildRouterFallback(args: {
     routing.setEffectiveFactoryRouterModel({
       ...fallback,
       reason: RoutingReason.Default,
+      // `candidates` already honors vision; keep the allowed ones after the
+      // pick so a failure of the safety net can still rotate.
+      fallbacks: buildFallbackDecision({
+        rationale: reason,
+        candidates: candidates.filter(({ modelId }) =>
+          routing.isModelAllowed(modelId)
+        ),
+      })
+        .options.slice(1)
+        .map(toEffectiveModelOption),
     });
   }
   return fallback;
@@ -401,12 +436,22 @@ export async function resolveFactoryRouterModelForMessage({
 
       // Prefer the deterministic vision fallback. If rollout or policy blocks
       // every eligible tier, re-run the image-aware classifier instead of
-      // dropping image input.
-      const { candidate, candidates } = resolveRouterFallback({
+      // dropping image input. While the pick is still in a pool where no
+      // allowed candidate reads images, a re-route can only land on another
+      // image-blind pick, so keep it instead of reclassifying every request;
+      // a pick the pool no longer holds re-routes, so an emptied pool can
+      // report Auto Model unavailable.
+      const { candidate, candidates, tierCandidates } = resolveRouterFallback({
         routing,
         routerModelId,
         requiresVision: true,
       });
+      if (
+        candidate === undefined &&
+        tierCandidates.some(({ modelId }) => modelId === cached.modelId)
+      ) {
+        return toResolvedOption(cached);
+      }
       if (candidate !== undefined) {
         const upgraded = toResolvedOption(candidate);
         routing.setEffectiveFactoryRouterModel({
@@ -436,8 +481,8 @@ export async function resolveFactoryRouterModelForMessage({
     routing.clearEffectiveFactoryRouterModel();
   }
 
-  const signals = buildClassifierSignalsFromHistory({
-    conversationHistory: toConversationMessages(conversationHistory),
+  const built = buildClassifierSignalsFromHistory({
+    conversationHistory: toConversationMessages(conversationHistory, routing),
     surface: routing.getSurface(),
     isSubAgent: routing.isSubAgentSession(),
     turnNumber: countAssistantTurns(conversationHistory),
@@ -446,6 +491,9 @@ export async function resolveFactoryRouterModelForMessage({
     conversationSummary,
     summarySuffixStart,
   });
+  // The converted messages drop tool-result content, but an image a tool
+  // returned reaches the model too; read images the way cached upgrades do.
+  const signals: ClassifierSignals = { ...built, hasImages: hasImages() };
 
   const buildClassifierFallback = (): ResolvedFactoryRouterModel =>
     buildRouterFallback({

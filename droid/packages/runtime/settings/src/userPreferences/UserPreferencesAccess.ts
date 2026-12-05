@@ -12,17 +12,18 @@ import { getFlag } from '../../../feature-flags/src';
 import {
   bindCloudTransport,
   getCloudPrincipal,
+  pinLocalConsentInputs,
   waitForCloudOperation,
 } from '../cloudSync/CloudSyncAccess';
 import { RawSettingsMutationRejection } from '../enums';
 import { shouldSyncCloudConfig } from '../SettingsResolver';
 
+import type { RuntimeAuthConfig } from '../../../auth/src';
 import type { RawSettingsMutationCommitCheck } from '../types';
 import type {
   UserPreferencesAccess,
   UserPreferencesAccessOptions,
 } from './types';
-import type { RuntimeAuthConfig } from '../../../auth/src';
 import type { GetUserPreferencesResponse } from '@factory/common/api/prem';
 
 /** API keys are org-bound; JWT sessions use the daemon's selected organization. */
@@ -103,6 +104,7 @@ export async function openUserPreferencesAccess(
       'Computer preference identity does not match the principal'
     );
   }
+  const consent = pinLocalConsentInputs(manager);
   let currentRaw: Record<string, unknown> = {};
   const transport = bindCloudTransport({
     apiConfig,
@@ -116,16 +118,9 @@ export async function openUserPreferencesAccess(
         ? await waitForCloudOperation(params.getComputerIdentity(), deadline)
         : undefined;
       assertCanCommit();
-      const raw = await waitForCloudOperation(
-        manager.readUserSettingsJsonRaw(),
-        deadline
-      );
-      manager.invalidateResolvedCache();
-      const resolved = await waitForCloudOperation(
-        manager.getResolvedSettings(),
-        deadline
-      );
+      const { inputs, raw, resolved } = await consent.observe(deadline);
       if (
+        consent.fingerprint() !== inputs ||
         currentComputer?.hostId !== computer?.hostId ||
         currentComputer?.computerRegistration.computerId !==
           computer?.computerRegistration.computerId ||

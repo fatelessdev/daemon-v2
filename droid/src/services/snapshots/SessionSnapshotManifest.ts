@@ -1,22 +1,18 @@
 import fs from 'fs/promises';
 import path from 'path';
 
-import { z } from 'zod';
-
 import { logInfo, logWarn } from '@factory/logging';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
 
-import {
-  PERSISTED_COUNT,
-  PERSISTED_NUMBER,
-} from '@/services/snapshots/constants';
+import { PendingCommitWithheld } from '@/services/snapshots/enums';
 import { createFileReplacer } from '@/services/snapshots/FileSnapshotStore';
+import { manifestSchema } from '@/services/snapshots/schemas';
 import type {
-  FileCreation,
   FileDeletion,
   FileReplacer,
   FileSnapshot,
   MessageBoundarySnapshot,
+  PendingCommitOutcome,
   SessionSnapshotManifestData as ManifestData,
 } from '@/services/snapshots/types';
 
@@ -24,47 +20,10 @@ interface ManifestOptions {
   autoSave?: boolean;
 }
 
-const trackedFileSchema = {
-  filePath: z.string(),
-  toolCallId: z.string().optional(),
-};
-const manifestSchema = z.object({
-  sessionId: z.string(),
-  version: z.literal(1),
-  createdAt: PERSISTED_NUMBER,
-  lastAccessedAt: PERSISTED_NUMBER,
-  boundaries: z.array(
-    z.object({
-      messageId: z.string(),
-      messageIndex: PERSISTED_COUNT,
-      timestamp: PERSISTED_NUMBER,
-      files: z.array(
-        z.object({
-          ...trackedFileSchema,
-          contentHash: z.string(),
-          size: PERSISTED_NUMBER.nonnegative(),
-          capturedAt: PERSISTED_NUMBER,
-          mode: PERSISTED_COUNT.optional(),
-        })
-      ),
-      deletions: z
-        .array(z.object({ ...trackedFileSchema, deletedAt: PERSISTED_NUMBER }))
-        .default([]),
-      creations: z
-        .array(z.object({ ...trackedFileSchema, createdAt: PERSISTED_NUMBER }))
-        .default([]),
-      totalSize: PERSISTED_NUMBER.nonnegative(),
-    })
-  ),
-  oldestAvailableBoundaryIndex: PERSISTED_COUNT,
-  evictedBoundaryCount: PERSISTED_COUNT,
-});
-
 /**
  * Manages the snapshot manifest for a single session.
  *
- * Tracks which files were modified at each message boundary (rewind point)
- * and maintains eviction state for storage management.
+ * Tracks which files were modified at each message boundary (rewind point).
  */
 export class SessionSnapshotManifest {
   private baseDir: string;
@@ -199,37 +158,81 @@ export class SessionSnapshotManifest {
   }
 
   /**
-   * Mark a boundary as evicted. Only updates if this is the next boundary to
-   * evict (maintains contiguous eviction) and `timestamp` identifies the
-   * boundary at that index, so a stale index entry cannot mark a boundary
-   * this manifest recorded since.
+   * Commits the pending captures of the boundary `timestamp` identifies at
+   * `boundaryIndex` into its eligible lists, resolving to whether rewind now
+   * offers them and, when it does not, why; a failed write rejects. Eviction
+   * deletes content without touching the manifest, so `retained` is asked
+   * whether each pending file's content survives, inside the serialized write
+   * and again after it, since eviction can delete it while the write is in
+   * flight.
    */
-  markBoundaryEvicted(boundaryIndex: number, timestamp: number): void {
+  commitPending(
+    boundaryIndex: number,
+    timestamp: number,
+    retained: (contentHash: string) => Promise<boolean>
+  ): Promise<PendingCommitOutcome> {
     this.ensureInitialized();
-
-    if (
-      boundaryIndex === this.data.oldestAvailableBoundaryIndex &&
-      this.data.boundaries[boundaryIndex]?.timestamp === timestamp
-    ) {
-      this.data.oldestAvailableBoundaryIndex = boundaryIndex + 1;
-      this.data.evictedBoundaryCount++;
-    }
+    const withheld = (reason: PendingCommitWithheld): PendingCommitOutcome => ({
+      offered: false,
+      withheld: reason,
+    });
+    return this.writeManifest(async (replace) => {
+      const boundary = this.data.boundaries[boundaryIndex];
+      if (boundary?.timestamp !== timestamp) {
+        return withheld(PendingCommitWithheld.Unidentified);
+      }
+      const { pending, ...committed } = boundary;
+      if (!pending) {
+        return withheld(PendingCommitWithheld.Dropped);
+      }
+      const survives = async () =>
+        (
+          await Promise.all(pending.files.map((f) => retained(f.contentHash)))
+        ).every(Boolean);
+      if (!(await survives())) {
+        return withheld(PendingCommitWithheld.Evicted);
+      }
+      committed.files = [...boundary.files, ...pending.files];
+      committed.creations = [...boundary.creations, ...pending.creations];
+      const boundaries = this.data.boundaries.map((b) =>
+        b === boundary ? committed : b
+      );
+      await replace(JSON.stringify({ ...this.data, boundaries }, null, 2));
+      this.data.boundaries = boundaries;
+      return (await survives())
+        ? { offered: true }
+        : withheld(PendingCommitWithheld.Evicted);
+    });
   }
 
   /**
-   * Check if a boundary is still available (not evicted).
+   * Settles the pending captures of the boundary `timestamp` identifies at
+   * `boundaryIndex` as a change that did not land: the files they would
+   * have created no longer withhold later actions there. The source records
+   * stay pending, never offered, so the boundary still reads as a capture,
+   * not one an older writer emptied. A boundary that no longer holds them
+   * has nothing to cancel; a failed write rejects.
    */
-  isBoundaryAvailable(boundaryIndex: number): boolean {
+  cancelPending(boundaryIndex: number, timestamp: number): Promise<void> {
     this.ensureInitialized();
-    return boundaryIndex >= this.data.oldestAvailableBoundaryIndex;
-  }
-
-  /**
-   * Get all boundaries that haven't been evicted.
-   */
-  getAvailableBoundaries(): MessageBoundarySnapshot[] {
-    this.ensureInitialized();
-    return this.data.boundaries.slice(this.data.oldestAvailableBoundaryIndex);
+    return this.writeManifest(async (replace) => {
+      const boundary = this.data.boundaries[boundaryIndex];
+      if (
+        boundary?.timestamp !== timestamp ||
+        !boundary.pending?.creations.length
+      ) {
+        return;
+      }
+      const cancelled = {
+        ...boundary,
+        pending: { files: boundary.pending.files, creations: [] },
+      };
+      const boundaries = this.data.boundaries.map((b) =>
+        b === boundary ? cancelled : b
+      );
+      await replace(JSON.stringify({ ...this.data, boundaries }, null, 2));
+      this.data.boundaries = boundaries;
+    });
   }
 
   /**
@@ -252,14 +255,6 @@ export class SessionSnapshotManifest {
   }
 
   /**
-   * Get number of available (non-evicted) boundaries.
-   */
-  getAvailableBoundaryCount(): number {
-    this.ensureInitialized();
-    return this.data.boundaries.length - this.data.oldestAvailableBoundaryIndex;
-  }
-
-  /**
    * Get all content hashes referenced by this manifest.
    */
   getAllContentHashes(): Set<string> {
@@ -267,7 +262,10 @@ export class SessionSnapshotManifest {
     const hashes = new Set<string>();
 
     for (const boundary of this.data.boundaries) {
-      for (const file of boundary.files) {
+      for (const file of [
+        ...boundary.files,
+        ...(boundary.pending?.files ?? []),
+      ]) {
         hashes.add(file.contentHash);
       }
     }
@@ -283,13 +281,14 @@ export class SessionSnapshotManifest {
     const boundary = this.data.boundaries[boundaryIndex];
     if (!boundary) return [];
 
-    return boundary.files.map((f: FileSnapshot) => f.contentHash);
+    return [...boundary.files, ...(boundary.pending?.files ?? [])].map(
+      (f: FileSnapshot) => f.contentHash
+    );
   }
 
   /**
    * Get the file state at a specific boundary.
    * Returns the latest version of each file up to and including that boundary.
-   * Excludes files from evicted boundaries.
    */
   getFileStateAtBoundary(messageId: string): FileSnapshot[] {
     this.ensureInitialized();
@@ -307,10 +306,7 @@ export class SessionSnapshotManifest {
     // Build map of latest file versions (path -> snapshot)
     const fileMap = new Map<string, FileSnapshot>();
 
-    // Start from oldest available boundary
-    const startIndex = this.data.oldestAvailableBoundaryIndex;
-
-    for (let i = startIndex; i <= targetIndex; i++) {
+    for (let i = 0; i <= targetIndex; i++) {
       const boundary = this.data.boundaries[i];
       for (const file of boundary.files) {
         fileMap.set(file.filePath, file);
@@ -336,11 +332,8 @@ export class SessionSnapshotManifest {
     }
     if (targetIndex === -1) return [];
 
-    // Collect deletions from oldest available to target
     const deletions: FileDeletion[] = [];
-    const startIndex = this.data.oldestAvailableBoundaryIndex;
-
-    for (let i = startIndex; i <= targetIndex; i++) {
+    for (let i = 0; i <= targetIndex; i++) {
       const boundary = this.data.boundaries[i];
       if (boundary.deletions) {
         deletions.push(...boundary.deletions);
@@ -351,77 +344,16 @@ export class SessionSnapshotManifest {
   }
 
   /**
-   * Get files that were changed AT or AFTER a specific message boundary.
-   * Used for rewind to show what files would be undone.
-   * Returns the FIRST snapshot for each file starting from the target message.
-   * This gives us the state BEFORE the changes were made (since we capture old content).
+   * The boundaries recorded from the first one for `messageId` on, in
+   * recording order and evicted ones included: every event a rewind to that
+   * message undoes. Empty for an unknown message.
    */
-  getFilesChangedAfterBoundary(messageId: string): FileSnapshot[] {
+  getBoundariesFromMessage(messageId: string): MessageBoundarySnapshot[] {
     this.ensureInitialized();
-
-    // Find the FIRST boundary with this messageId (start of the message's changes)
-    let targetIndex = -1;
-    for (let i = 0; i < this.data.boundaries.length; i++) {
-      if (this.data.boundaries[i].messageId === messageId) {
-        targetIndex = i;
-        break;
-      }
-    }
-    // If not found, return empty (no files to undo)
-    if (targetIndex === -1) return [];
-
-    // Build map of files changed AT or AFTER the target boundary
-    // We want the FIRST snapshot for each file (the state before any changes)
-    const fileMap = new Map<string, FileSnapshot>();
-
-    // Iterate from targetIndex to the end (include the target message itself)
-    for (let i = targetIndex; i < this.data.boundaries.length; i++) {
-      const boundary = this.data.boundaries[i];
-      for (const file of boundary.files) {
-        // Only keep the first occurrence (earliest snapshot = state before changes)
-        if (!fileMap.has(file.filePath)) {
-          fileMap.set(file.filePath, file);
-        }
-      }
-    }
-
-    return Array.from(fileMap.values());
-  }
-
-  /**
-   * Get files that were created AT or AFTER a specific message boundary.
-   * Used for rewind to show what files would be deleted.
-   */
-  getFilesCreatedAfterBoundary(messageId: string): FileCreation[] {
-    this.ensureInitialized();
-
-    // Find the FIRST boundary with this messageId
-    let targetIndex = -1;
-    for (let i = 0; i < this.data.boundaries.length; i++) {
-      if (this.data.boundaries[i].messageId === messageId) {
-        targetIndex = i;
-        break;
-      }
-    }
-    // If not found, return empty
-    if (targetIndex === -1) return [];
-
-    // Collect all creations from target to end, keeping only unique file paths
-    const creationMap = new Map<string, FileCreation>();
-
-    for (let i = targetIndex; i < this.data.boundaries.length; i++) {
-      const boundary = this.data.boundaries[i];
-      if (boundary.creations) {
-        for (const creation of boundary.creations) {
-          // Only keep the first creation for each path
-          if (!creationMap.has(creation.filePath)) {
-            creationMap.set(creation.filePath, creation);
-          }
-        }
-      }
-    }
-
-    return Array.from(creationMap.values());
+    const start = this.data.boundaries.findIndex(
+      (b) => b.messageId === messageId
+    );
+    return start === -1 ? [] : this.data.boundaries.slice(start);
   }
 
   /**

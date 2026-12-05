@@ -1,6 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 
+import { AUTOMATION_SCAFFOLD_BUILD_DIR_PREFIX } from '@factory/common/automations';
 import { logWarn } from '@factory/logging';
 
 import { getAutomationsPath } from './getAutomationsPath';
@@ -67,7 +68,14 @@ export async function discoverAutomationsFromDir(
     return emptyDiscoveryResult(basePath, { degraded: true });
   }
 
-  const automationDirs = entries.filter((entry) => entry.isDirectory());
+  // A scaffold is built inside this directory and renamed into place once
+  // whole; until then (or for good, when its process died) it is a build
+  // directory, not an automation.
+  const automationDirs = entries.filter(
+    (entry) =>
+      entry.isDirectory() &&
+      !entry.name.startsWith(AUTOMATION_SCAFFOLD_BUILD_DIR_PREFIX)
+  );
 
   const automations = await Promise.all(
     automationDirs.map((dir) =>

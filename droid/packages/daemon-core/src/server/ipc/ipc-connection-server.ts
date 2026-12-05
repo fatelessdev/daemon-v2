@@ -5,15 +5,16 @@ import { logException, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { ClientUiSurface } from '@factory/logging/tracing';
 
+import { isActivityNeutralClientMessage } from '../envelope-helpers';
 import { UnauthedIpcConnection } from './unauthed-ipc-connection';
 
+import type { DaemonConnectionHandler } from '../daemon-connection-handler';
+import type { DaemonTransportServer, IAuthedDaemonConnection } from '../types';
 import type {
   AttachChildProcessParams,
   ChildIpcConnection,
   DaemonIpcConnectionServerParams,
 } from './types';
-import type { DaemonConnectionHandler } from '../daemon-connection-handler';
-import type { DaemonTransportServer, IAuthedDaemonConnection } from '../types';
 import type {
   IpcDisconnectListener,
   IpcMessageListener,
@@ -143,7 +144,6 @@ export class DaemonIpcConnectionServer implements DaemonTransportServer {
       connectionId: `droid-ipc-${randomUUID()}`,
       caller: context.caller,
       tracingMetadata: context.tracingMetadata,
-      requestAttribution: context.requestAttribution,
       sourceSessionId,
       interactive: shouldUseInteractiveChildIpc(context),
     });
@@ -153,7 +153,7 @@ export class DaemonIpcConnectionServer implements DaemonTransportServer {
         return;
       }
 
-      this.onActivity();
+      if (!isActivityNeutralClientMessage(message)) this.onActivity();
       void this.connectionHandler
         .handleMessage(connection, message)
         .catch((error) => {
@@ -198,7 +198,7 @@ export class DaemonIpcConnectionServer implements DaemonTransportServer {
         return;
       }
 
-      this.onActivity();
+      if (!isActivityNeutralClientMessage(message)) this.onActivity();
       void this.connectionHandler
         .handleMessage(connection, message)
         .catch((error) => {

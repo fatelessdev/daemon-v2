@@ -86,6 +86,7 @@ export class CustomModelsManager {
         : {}),
       preservedSecrets: original?.redactedSecrets ?? [],
       isEditing: !!original,
+      azureFoundry: this.dependencies.azureFoundry(),
     });
     this.update({
       draft: { editor, original, revision },

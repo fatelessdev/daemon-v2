@@ -9,6 +9,7 @@ import {
 import { logWarnOnce } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
+import { sessionFilePathsForProjectKey } from '../../session-paths/src';
 import {
   LAST_FULL_REFRESH_KEY,
   LAST_FULL_REFRESH_SCHEMA_VERSION_KEY,
@@ -51,7 +52,6 @@ import {
 import { createSemanticVectorCache, searchSessionsSemantic } from './semantic';
 import { clearSpanVectorsOnRetitle } from './spans';
 import { decodeSessionTags, encodeSessionTags, missionRoleOf } from './tags';
-import { sessionFilePathsForProjectKey } from '../../session-paths/src';
 
 import type {
   DecodedSessionTags,
@@ -244,6 +244,8 @@ SELECT
   title,
   org_id,
   owner,
+  parent,
+  calling_session_id,
   mission,
   -- \`json(tags)\` rather than the column, because a JSONB blob is SQLite's binary
   -- encoding and \`JSON.parse\` cannot read it. See \`decodeSessionTags\`.
@@ -276,8 +278,6 @@ const READ_SQL = `${READ_COLUMNS}${READ_FROM}
 /** The listing's columns and the daemon's; see `IndexedSessionEntry`. */
 const ENTRY_READ_SQL = `${READ_COLUMNS},
   host_id,
-  parent,
-  calling_session_id,
   calling_tool_use_id,
   worktree,
   artifacts${READ_FROM}`;
@@ -328,6 +328,8 @@ function toIndexedSession(
     title: readOptionalText(row, 'title'),
     orgId: readOptionalText(row, 'org_id'),
     owner: readOptionalText(row, 'owner'),
+    parent: readOptionalText(row, 'parent'),
+    callingSessionId: readOptionalText(row, 'calling_session_id'),
     mission: readOptionalText(row, 'mission'),
     missionRole: missionRoleOf(tags.missionRole),
     // The picker's rule: a role was resolved, or a settings file was read. Both
@@ -374,8 +376,6 @@ function toIndexedSessionEntry(
   return {
     ...toIndexedSession(sessionsDir, row, tags),
     hostId: readOptionalText(row, 'host_id'),
-    parent: readOptionalText(row, 'parent'),
-    callingSessionId: readOptionalText(row, 'calling_session_id'),
     callingToolUseId: readOptionalText(row, 'calling_tool_use_id'),
     sessionTags: tags.entries,
     worktree: readJsonColumn(row, 'worktree', SessionWorktreeMetadataSchema),

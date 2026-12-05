@@ -9,7 +9,7 @@
 import { useState, useCallback, useRef, useEffect } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 
-import { DroidEvent } from '@factory/daemon-sdk';
+import { DroidEvent, getMissingSessionCwd } from '@factory/daemon-sdk';
 import { SessionStateEvent } from '@factory/daemon-sdk/session';
 import {
   DaemonSpecificNotificationType,
@@ -19,9 +19,8 @@ import {
   DroidWorkingState,
   QueuePlacement,
   SessionNotificationType,
-  ToolConfirmationOutcome,
+  type DiscardedQueuedMessage,
   type PickOptionsResult,
-  type ToolConfirmationInfo,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { SessionOrigin } from '@factory/droid-sdk-core/protocol/session';
@@ -38,26 +37,24 @@ import {
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { clearMcpAuthPendingForServer } from '@factory/utils/mcp';
 import { buildUserMessageContentBlocks } from '@factory/utils/messages';
-import {
-  buildSubagentSessionTitle,
-  getPermissionToolInputForDisplay,
-  hasSubagentSessionTag,
-  resolveSubagentSessionTitle as resolveSubagentSessionTitleShared,
-} from '@factory/utils/session';
+import { hasSubagentSessionTag } from '@factory/utils/session';
 
 import type {
   PendingToolExecutionSource,
   TokenLimitChoice,
 } from '@/core/types';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
-import { convertAttachmentsToPlaceholderBase64Images } from '@/exec/imageAttachments';
+import { convertAttachmentsToBase64Images } from '@/exec/imageAttachments';
 import { MessageSubmissionOutcome, MessageType } from '@/hooks/enums';
 import { usePermissionQueue } from '@/hooks/permissionQueue';
 import { useMountEffect } from '@/hooks/useMountEffect';
 import { getI18n } from '@/i18n';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import type { QueuedAskUserPrompt } from '@/services/askUser/types';
 import {
+  clearAskUserAnswersByRequestId,
   clearDaemonAskUserRequests,
+  forgetQueuedAskUserAnswers,
   registerDaemonAskUserRequest,
   registerDaemonPickerRequest,
   getPendingAskUserRequests,
@@ -67,12 +64,16 @@ import { getResumablePendingToolItems } from '@/services/ConversationStateManage
 import {
   getMessageSendErrorMessage,
   getSessionCreationErrorMessage,
+  getSettingsUpdateErrorMessage,
+  isDaemonRefusal,
 } from '@/services/daemon/daemonErrorMessages';
-import { FailedSendState } from '@/services/daemon/enums';
 import {
-  getCurrentSessionSettingsSnapshot,
-  getSettingsSnapshotFromStore,
-} from '@/services/daemon/session-settings/store';
+  answerDaemonAskUser,
+  cancelDaemonAskUser,
+  toDaemonPermissionConfirmation,
+} from '@/services/daemon/daemonPrompts';
+import { FailedSendState } from '@/services/daemon/enums';
+import { getCurrentSessionSettingsSnapshot } from '@/services/daemon/session-settings/store';
 import {
   getTuiDaemonAdapter,
   type TuiDaemonAdapter,
@@ -81,23 +82,17 @@ import { TokenLimitAction } from '@/services/enums';
 import type { McpAuthRequiredInfo } from '@/services/mcp/types';
 import { getSessionService } from '@/services/SessionService';
 import {
-  getTaskInvocationByChildSessionId,
-  getUnfinishedTaskInvocationsForParent,
-} from '@/services/task-invocations/taskInvocationStore';
-import {
   fetchTokenLimits,
   handleTokenLimitAction,
 } from '@/services/TokenLimitService';
 import type { DroidSession } from '@/services/types';
-import type {
-  ImageAttachment,
-  BatchToolConfirmationDetails,
-  SubmittedDraft,
-} from '@/types/types';
+import type { ImageAttachment, SubmittedDraft } from '@/types/types';
 import { resolveQueuePlacement } from '@/utils/messageUtils';
+import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
 
 import type { MissionModelSettings } from '@factory/common/settings';
 import type {
+  AggregatedControllerEvents,
   PendingAskUserRequest as DaemonPendingAskUserRequest,
   PendingPermission,
   PendingPickOptionsRequest as DaemonPendingPickOptionsRequest,
@@ -106,43 +101,34 @@ import type { DaemonSessionNotificationParams } from '@factory/droid-sdk-core/pr
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 /**
- * Resolves the relayed subagent permission title from live session state,
- * falling back to durable Task invocation metadata.
+ * Send the session's answered non-blocking (async) AskUser sets, each through
+ * the response to its own request, in order; a set with no answers is
+ * dismissed. A set answered while a blocking (sync) AskUser is open is sent at
+ * once too: the session holds its record until that tool call has its result.
+ * A set leaves the form once its response is sent; one whose response cannot
+ * be sent comes back unanswered for the user to answer or dismiss again, and
+ * one the session cannot record comes back asked again.
  */
-function resolveSubagentSessionTitle(
-  permission: PendingPermission,
-  mainSessionId: string | null
-): string | undefined {
-  const titleForSession = (sessionId: string): string | undefined => {
-    const liveTitle = getTuiDaemonAdapter()
-      .getSessionStateManager()
-      .getSessionManager(sessionId)
-      ?.getStore()
-      .getTitle();
-    if (liveTitle) return liveTitle;
-
-    const invocation = getTaskInvocationByChildSessionId(sessionId);
-    if (!invocation?.subagentType) return undefined;
-    return buildSubagentSessionTitle({
-      subagentType: invocation.subagentType,
-      taskTitle: invocation.description,
-    });
-  };
-
-  return resolveSubagentSessionTitleShared({
-    permissionSessionId: permission.sessionId,
-    associatedSessionIds: permission.associatedSessionIds,
-    mainSessionId,
-    getTitleForSession: titleForSession,
-    getActiveForegroundChildSessionId: (parentSessionId) => {
-      const activeForeground = getUnfinishedTaskInvocationsForParent(
-        parentSessionId
-      )
-        .filter((invocation) => !invocation.runInBackground)
-        .sort((a, b) => a.updatedAt - b.updatedAt);
-      return activeForeground[activeForeground.length - 1]?.childSessionId;
-    },
-  });
+async function submitAnsweredQueuedAskUserSets(
+  sessionId: string,
+  prompts: readonly QueuedAskUserPrompt[]
+): Promise<void> {
+  for (const { requestId, answers } of prompts) {
+    try {
+      await (answers?.length
+        ? answerDaemonAskUser({ requestId, sessionId }, answers)
+        : cancelDaemonAskUser({ requestId, sessionId }));
+    } catch (error) {
+      logWarn('[Daemon] Failed to send a queued AskUser response', {
+        cause: error,
+        sessionId,
+        requestId,
+      });
+      forgetQueuedAskUserAnswers(requestId);
+      continue;
+    }
+    clearAskUserAnswersByRequestId(requestId);
+  }
 }
 
 interface UseDaemonAgentProps {
@@ -168,17 +154,28 @@ interface UseDaemonAgentProps {
     messages: FactoryDroidMessage[]
   ) => void;
   onInteractivePromptPending: () => void;
+  /**
+   * Does for a saved session's folder what opening the session does: asks
+   * about the folder, then moves this TUI into it when it can be entered.
+   * Resolves false when the user declines the folder.
+   */
+  askAndEnterSessionFolder: (sessionId: string) => Promise<boolean>;
   activeSessionId: string | null;
-  /** Called after a failed send removes its already-rendered user message. */
-  onUnsentMessageRemoved: () => void;
-  setChatInputText?: (
-    text: string,
-    options?: {
-      fromQueuedDiscard?: boolean;
-      requestId?: string;
-      sessionId?: string;
-    }
-  ) => void;
+  /**
+   * Called when the current session withdraws an optimistic user message,
+   * which the transcript has usually printed already.
+   */
+  onOptimisticMessageWithdrawn: () => void;
+  /**
+   * Restores the prompts a discard notice hands back into the composer. A
+   * notice for a session other than the chat's restores only what a
+   * Workstream tab's draft routed (`inChat` false).
+   */
+  restoreDiscardedQueuedMessages?: (params: {
+    messages: DiscardedQueuedMessage[];
+    sessionId?: string;
+    inChat?: boolean;
+  }) => void;
 }
 
 type SessionSettingsUpdate = {
@@ -192,6 +189,7 @@ type SessionSettingsUpdate = {
   tags?: SessionTag[];
   enabledToolIds?: string[];
   compactionThresholdCheckEnabled?: boolean;
+  fusion?: boolean;
 };
 
 type SettingsStore = {
@@ -211,6 +209,7 @@ type SettingsStore = {
   setMissionSettings: (missionSettings: MissionModelSettings | null) => void;
   getCompactionThresholdCheckEnabled: () => boolean | null;
   setCompactionThresholdCheckEnabled: (enabled: boolean) => void;
+  setFusion: (fusion: boolean | undefined) => void;
   notify: (event: SessionStateEvent) => void;
 };
 
@@ -247,6 +246,7 @@ function createSettingsPatch(
             settings.compactionThresholdCheckEnabled,
         }
       : {}),
+    ...(settings.fusion !== undefined ? { fusion: settings.fusion } : {}),
   };
 }
 
@@ -290,10 +290,26 @@ function applySettingsPatchToStore(
     );
     mutated = true;
   }
+  if (settings.fusion !== undefined) {
+    store.setFusion(settings.fusion);
+    mutated = true;
+  }
 
   if (mutated) {
     store.notify(SessionStateEvent.SettingsUpdated);
   }
+}
+
+/**
+ * A Fusion choice made before the daemon session existed is sent when the
+ * session goes live, after which the daemon reports it; a stale pending value
+ * would otherwise show for the next session that has no daemon session yet.
+ */
+function clearPendingFusion(): void {
+  getTuiDaemonAdapter()
+    .getSessionStateManager()
+    .getPendingStore()
+    .setFusion(undefined);
 }
 
 function hasSettingsPatch(settings: SessionSettingsUpdate): boolean {
@@ -316,32 +332,33 @@ export function useDaemonAgent({
   loadConversationHistory,
   onSessionLoaded,
   onInteractivePromptPending,
+  askAndEnterSessionFolder,
   activeSessionId,
-  onUnsentMessageRemoved,
-  setChatInputText,
+  onOptimisticMessageWithdrawn,
+  restoreDiscardedQueuedMessages,
 }: UseDaemonAgentProps) {
   // ── React state ──
   const [isCancelling, setIsCancelling] = useState(false);
   const [isSubmissionPending, setIsSubmissionPending] = useState(false);
-  /** Each cancel returns whether it took back a message already on screen. */
-  const pendingSubmissionsRef = useRef(new Set<() => boolean>());
+  const pendingSubmissionsRef = useRef(new Set<() => void>());
   const cancelPendingSubmissions = useCallback(() => {
     const hadPendingSubmissions = pendingSubmissionsRef.current.size > 0;
-    let withdrewShownMessage = false;
     for (const cancel of pendingSubmissionsRef.current) {
-      withdrewShownMessage = cancel() || withdrewShownMessage;
+      cancel();
     }
     // Replace the owner as well as cancelling its sends. Shared loads can
     // finish, but their old owner must not post a notice into the next chat.
     pendingSubmissionsRef.current = new Set();
     if (hadPendingSubmissions) setIsSubmissionPending(false);
-    return { hadPendingSubmissions, withdrewShownMessage };
+    return hadPendingSubmissions;
   }, []);
   const {
     pendingConfirmation,
+    pendingConfirmationRequestId,
+    pendingConfirmationDraft,
     pendingPermissionCount,
     pendingPermissionTotal,
-    removePermissionFromQueue,
+    answerPermission,
     clearPermissionQueue,
     clearResolvedPermission,
     enqueuePermission,
@@ -362,6 +379,10 @@ export function useDaemonAgent({
   // ensureDaemonSession can load it lazily (on first interaction) instead of
   // eagerly spawning a child process during the initial render.
   const pendingDaemonLoadSessionIdRef = useRef<string | null>(null);
+  // The session whose deferred load the daemon refused because its folder no
+  // longer exists. This TUI never entered that folder, so the load's next
+  // attempt enters it first, as opening the session would.
+  const missingFolderSessionIdRef = useRef<string | null>(null);
   // Track the previous daemon session ID that should be closed *after* the
   // next session is successfully loaded/initialized. This avoids tearing down
   // the prior session eagerly if the subsequent load fails, and keeps the
@@ -374,14 +395,107 @@ export function useDaemonAgent({
   const unsubscribeRef = useRef<(() => void) | null>(null);
   const adapterRef = useRef<TuiDaemonAdapter | null>(null);
   const cancellationPromiseRef = useRef<Promise<void> | null>(null);
-  const pendingSettingsPatchesRef = useRef(
-    new Map<string | null, SessionSettingsUpdate>()
+  // Settings the user changed before the daemon had a session to receive
+  // them: one intent, owned by the conversation this hook is driving. A
+  // change made before SessionService assigned an id belongs to the first id
+  // the conversation receives; moving to another conversation ends it.
+  const pendingSettingsIntentRef = useRef<{
+    sessionId: string | null;
+    patch: SessionSettingsUpdate;
+  } | null>(null);
+  const getConversationId = useCallback(
+    () =>
+      pendingDaemonLoadSessionIdRef.current ??
+      getSessionService().getCurrentSessionId(),
+    []
   );
-  const takePendingSettingsPatch = useCallback((sessionId: string | null) => {
-    const patch = pendingSettingsPatchesRef.current.get(sessionId) ?? {};
-    pendingSettingsPatchesRef.current.delete(sessionId);
-    return patch;
+  // Nothing owned the foreground when a creation began; a droid attached or
+  // a session resumed since claimed it for another session.
+  const isForegroundClaimedByAnother = useCallback((sessionId: string) => {
+    const claimant =
+      daemonSessionIdRef.current ?? pendingDaemonLoadSessionIdRef.current;
+    return claimant !== null && claimant !== sessionId;
   }, []);
+  // The conversation is now `sessionId`: a pre-id intent becomes its own and
+  // another conversation's intent ends unapplied.
+  const bindPendingSettings = useCallback((sessionId: string | null) => {
+    const intent = pendingSettingsIntentRef.current;
+    if (!sessionId || !intent || intent.sessionId === sessionId) return;
+    pendingSettingsIntentRef.current =
+      intent.sessionId === null ? { ...intent, sessionId } : null;
+  }, []);
+  // A pre-id intent stays pre-id: the id read here may be a resumed
+  // session's, published before its history, so only creation binds it.
+  const recordPendingSettings = useCallback(
+    (sessionId: string | null, patch: SessionSettingsUpdate) => {
+      const intent = pendingSettingsIntentRef.current;
+      const owner = intent?.sessionId === null ? null : sessionId;
+      pendingSettingsIntentRef.current = {
+        sessionId: owner,
+        patch:
+          intent?.sessionId === owner ? { ...intent.patch, ...patch } : patch,
+      };
+    },
+    []
+  );
+  const takePendingSettings = useCallback(
+    (sessionId: string | null): SessionSettingsUpdate | null => {
+      const intent = pendingSettingsIntentRef.current;
+      if (!intent || intent.sessionId !== sessionId) return null;
+      pendingSettingsIntentRef.current = null;
+      return intent.patch;
+    },
+    []
+  );
+  // A failed initialize or load keeps its own intent for the retry, beneath
+  // any change made since, unless the conversation has moved on.
+  const restorePendingSettings = useCallback(
+    (sessionId: string | null, patch: SessionSettingsUpdate) => {
+      if (getConversationId() !== sessionId) return;
+      const intent = pendingSettingsIntentRef.current;
+      pendingSettingsIntentRef.current = {
+        sessionId,
+        patch: {
+          ...patch,
+          ...(intent?.sessionId === sessionId ? intent.patch : {}),
+        },
+      };
+    },
+    [getConversationId]
+  );
+  // The session's store keeps the daemon's value; the user hears why theirs
+  // did not land.
+  const reportSettingsUpdateFailure = useCallback(
+    (error: unknown) => {
+      logWarn('[Daemon] Failed to update session settings', { cause: error });
+      addMessage(getSettingsUpdateErrorMessage(error), {
+        messageType: MessageType.Text,
+        visibility: MessageVisibility.UserOnly,
+      });
+    },
+    [addMessage]
+  );
+  // A session's load hydrates the daemon's settings as of the load; an intent
+  // recorded for it since is newer and goes to the daemon on top of `patch`.
+  // Resolves false when the daemon refused it, after telling the user why.
+  const syncPendingSettings = useCallback(
+    async (
+      adapter: TuiDaemonAdapter,
+      sessionId: string,
+      patch: SessionSettingsUpdate | null = null
+    ): Promise<boolean> => {
+      const settingsPatch = { ...patch, ...takePendingSettings(sessionId) };
+      if (!hasSettingsPatch(settingsPatch)) return true;
+      try {
+        await adapter.updateSessionSettings({ sessionId, ...settingsPatch });
+        return true;
+      } catch (settingsErr) {
+        reportSettingsUpdateFailure(settingsErr);
+        return false;
+      }
+    },
+    [reportSettingsUpdateFailure, takePendingSettings]
+  );
 
   // Reset daemon session ID when activeSessionId changes (e.g., /new, /sessions).
   // This ensures the next message creates a fresh daemon session instead of
@@ -399,6 +513,17 @@ export function useDaemonAgent({
       activeSessionId !== null &&
       activeSessionId !== previousActiveSessionId &&
       daemonSessionIdRef.current !== activeSessionId;
+    // A published id ends another session's intent. It never claims a pre-id
+    // intent: creation binds that to the conversation's own id, and a resume's
+    // history handler ends it, even when React publishes the resumed id first.
+    const intent = pendingSettingsIntentRef.current;
+    if (
+      activeSessionId !== null &&
+      intent?.sessionId != null &&
+      intent.sessionId !== activeSessionId
+    ) {
+      pendingSettingsIntentRef.current = null;
+    }
 
     if (isNewActiveSession) {
       // The history handler already cancelled the old owner before it
@@ -435,14 +560,18 @@ export function useDaemonAgent({
     loadConversationHistory,
     onSessionLoaded,
     onInteractivePromptPending,
-    setChatInputText,
+    askAndEnterSessionFolder,
+    onOptimisticMessageWithdrawn,
+    restoreDiscardedQueuedMessages,
   });
   callbacksRef.current = {
     addMessage,
     loadConversationHistory,
     onSessionLoaded,
     onInteractivePromptPending,
-    setChatInputText,
+    askAndEnterSessionFolder,
+    onOptimisticMessageWithdrawn,
+    restoreDiscardedQueuedMessages,
   };
 
   /**
@@ -451,25 +580,28 @@ export function useDaemonAgent({
    * has been successfully loaded/initialized so its child droid process
    * (and SSM state) is torn down only once its replacement is ready.
    */
+  // Droids and mission participants keep running in the background after
+  // the user switches away. A session on another machine is never closed
+  // from here.
+  const closeLeftSession = useCallback((sessionId: string): void => {
+    const adapter = getTuiDaemonAdapter();
+    if (adapter.keepsSessionOpen(sessionId)) return;
+    void adapter.closeSession(sessionId).catch((err) => {
+      logWarn('[Daemon] Failed to close previous daemon session after load', {
+        cause: err,
+        sessionId,
+      });
+    });
+  }, []);
   const closePendingPreviousSession = useCallback(
     (newSessionId: string | null): void => {
       const prev = pendingCloseDaemonSessionIdRef.current;
       if (!prev) return;
       pendingCloseDaemonSessionIdRef.current = null;
       if (prev === newSessionId) return;
-      const adapter = getTuiDaemonAdapter();
-      // Droids and mission participants keep running in the background after
-      // the user switches away. A session on another machine is never closed
-      // from here.
-      if (adapter.keepsSessionOpen(prev)) return;
-      void adapter.closeSession(prev).catch((err) => {
-        logWarn('[Daemon] Failed to close previous daemon session after load', {
-          cause: err,
-          sessionId: prev,
-        });
-      });
+      closeLeftSession(prev);
     },
-    [clearResolvedPermission]
+    [closeLeftSession]
   );
 
   // ── Notification handler ──
@@ -479,8 +611,6 @@ export function useDaemonAgent({
   // ERROR (system message display) and PERMISSION_RESOLVED (clear UI state).
   const handleNotification = useCallback(
     (notification: DaemonSessionNotificationParams['notification']) => {
-      const cb = callbacksRef.current;
-
       switch (notification.type) {
         // ── SSM handles these — no React state mutation needed ──
         case SessionNotificationType.ASSISTANT_TEXT_DELTA:
@@ -526,11 +656,13 @@ export function useDaemonAgent({
 
         case DaemonSpecificNotificationType.SESSION_INACTIVITY:
         case DaemonSpecificNotificationType.SESSION_PROCESS_EXITED: {
+          // The subscription outlives the session's foreground until its
+          // replacement publishes, and a reload already claimed by an earlier
+          // notice owns recovery: only the current daemon session's exit
+          // routes the next send to a reload.
           const sessionId = subscribedSessionIdRef.current;
-          if (sessionId) {
-            if (daemonSessionIdRef.current === sessionId) {
-              daemonSessionIdRef.current = null;
-            }
+          if (sessionId && daemonSessionIdRef.current === sessionId) {
+            daemonSessionIdRef.current = null;
             pendingDaemonLoadSessionIdRef.current = sessionId;
             ensureDaemonSessionPromiseRef.current = null;
             resumedSessionIdsRef.current.add(sessionId);
@@ -538,47 +670,15 @@ export function useDaemonAgent({
           break;
         }
 
-        case SessionNotificationType.SETTINGS_UPDATED:
-          try {
-            getSessionService().syncSettingsFromDaemon(notification.settings);
-          } catch (err) {
-            logWarn(
-              '[Daemon] Failed to sync daemon settings into SessionService',
-              { cause: err }
-            );
-          }
-          break;
-
         // ── Informational — handled by other hooks ──
+        // Settings reach SessionService through the controller's
+        // SessionSettingsUpdated event (see subscribeToSession).
+        case SessionNotificationType.SETTINGS_UPDATED:
         case SessionNotificationType.SESSION_TITLE_UPDATED:
         case SessionNotificationType.MCP_STATUS_CHANGED:
         case SessionNotificationType.SESSION_TOKEN_USAGE_CHANGED:
           // Handled by useAgentSession, useMcp, etc.
           break;
-
-        case SessionNotificationType.QUEUED_MESSAGES_DISCARDED: {
-          const setText = cb.setChatInputText;
-          const discardedSessionId = subscribedSessionIdRef.current;
-          // Stopping a droid from the Droids view discards its queue on
-          // purpose; the text must not land in the conversation's input.
-          if (
-            discardedSessionId &&
-            (getTuiDaemonAdapter().isDroidStopping(discardedSessionId) ||
-              !getTuiDaemonAdapter().shouldRestoreDiscardedQueue(
-                discardedSessionId
-              ))
-          ) {
-            break;
-          }
-          if (setText && (notification.text || notification.requestId)) {
-            setText(notification.text, {
-              fromQueuedDiscard: true,
-              requestId: notification.requestId,
-              sessionId: subscribedSessionIdRef.current ?? undefined,
-            });
-          }
-          break;
-        }
 
         default:
           // Mission notifications and others handled elsewhere
@@ -595,77 +695,23 @@ export function useDaemonAgent({
         requestId: permission.requestId,
         count: permission.toolUses.length,
       });
-      // Convert PendingPermission to BatchToolConfirmationDetails
-      const tools: ToolConfirmationInfo[] = permission.toolUses.map((tu) => {
-        const toolInfo: ToolConfirmationInfo = {
-          toolUseId: tu.toolUse.id,
-          toolName: tu.toolUse.name,
-          toolInput: tu.toolUse.input,
-          confirmationType: tu.confirmationType,
-          details: tu.details,
-        };
-
-        return {
-          ...toolInfo,
-          toolInput: getPermissionToolInputForDisplay(toolInfo),
-        };
-      });
-
-      // A relayed subagent permission carries the subagent's own session id,
-      // which differs from the session this TUI is attached to. Surface the
-      // subagent session's title so the user knows which agent is asking; the
-      // main session renders no such label.
-      const mainSessionId = subscribedSessionIdRef.current;
-      const subagentSessionTitle = resolveSubagentSessionTitle(
+      const details = toDaemonPermissionConfirmation(
         permission,
-        mainSessionId
+        subscribedSessionIdRef.current,
+        (respond) =>
+          answerPermission(permission.requestId, respond).catch(
+            (permErr: unknown) => {
+              logWarn('[Daemon] Failed to respond to permission', {
+                cause: permErr,
+              });
+            }
+          )
       );
 
-      const confirmationDetails: BatchToolConfirmationDetails = {
-        tools,
-        // Render the options the daemon emitted with the request: the daemon
-        // already applied org policy and validates the response against this
-        // list, so re-deriving locally could offer choices it would reject.
-        options: permission.options,
-        ...(subagentSessionTitle !== undefined && { subagentSessionTitle }),
-        onConfirm: async (
-          outcome: ToolConfirmationOutcome,
-          _approvedToolIds?: string[],
-          comment?: string,
-          editedSpecContent?: string
-        ) => {
-          try {
-            const adapter = getTuiDaemonAdapter();
-            await adapter.respondToPermission({
-              permissionId: permission.requestId,
-              selectedOption: outcome,
-              sessionId: permission.sessionId,
-              ...(comment !== undefined && { comment }),
-              ...(editedSpecContent !== undefined && { editedSpecContent }),
-            });
-            removePermissionFromQueue(permission.requestId);
-          } catch (permErr) {
-            // Responding to an already-deleted permission needs no handling
-            // here: the owning controller emits PermissionResolved before
-            // throwing PermissionNotFoundError, and that event reaches
-            // clearResolvedPermission via the adapter's resolution dispatch.
-            logWarn('[Daemon] Failed to respond to permission', {
-              cause: permErr,
-            });
-          }
-        },
-      };
-
-      const entry = {
-        requestId: permission.requestId,
-        sessionId: permission.sessionId,
-        details: confirmationDetails,
-      };
-
       callbacksRef.current.onInteractivePromptPending();
-      enqueuePermission(entry);
+      enqueuePermission({ requestId: permission.requestId, details });
     },
-    [enqueuePermission, removePermissionFromQueue]
+    [answerPermission, enqueuePermission]
   );
 
   // ── AskUser request handler ──
@@ -677,11 +723,29 @@ export function useDaemonAgent({
         count: request.questions.length,
       });
 
-      const adapter = getTuiDaemonAdapter();
       const sessionId = request.sessionId;
 
       // Consume the one-shot duplicate-sound suppression flag.
       const isResumeReplay = resumedSessionIdsRef.current.delete(sessionId);
+
+      if (request.blocking === false) {
+        // A queued set does not close Mission Control, and the store never
+        // resolves or rejects it: the TUI sends each set's answer or
+        // dismissal itself (submitAnsweredQueuedAskUserSets).
+        registerDaemonAskUserRequest(
+          request.toolCallId,
+          request.questions,
+          () => {},
+          () => {},
+          request.requestId,
+          {
+            suppressSound: isResumeReplay,
+            sessionId,
+            blocking: false,
+          }
+        );
+        return;
+      }
 
       // Register the request in AskUserAnswerStore so usePendingAskUser picks it up.
       // The resolve/reject callbacks route through the daemon adapter.
@@ -690,30 +754,18 @@ export function useDaemonAgent({
         request.toolCallId,
         request.questions,
         (answers) => {
-          void adapter
-            .respondToAskUser({
-              requestId: request.requestId,
-              sessionId,
-              result: { answers },
-            })
-            .catch((askErr) => {
-              logWarn('[Daemon] Failed to respond to AskUser', {
-                cause: askErr,
-              });
+          void answerDaemonAskUser(request, answers).catch((askErr) => {
+            logWarn('[Daemon] Failed to respond to AskUser', {
+              cause: askErr,
             });
+          });
         },
         () => {
-          void adapter
-            .respondToAskUser({
-              requestId: request.requestId,
-              sessionId,
-              result: { cancelled: true, answers: [] },
-            })
-            .catch((cancelErr) => {
-              logWarn('[Daemon] Failed to cancel AskUser', {
-                cause: cancelErr,
-              });
+          void cancelDaemonAskUser(request).catch((cancelErr) => {
+            logWarn('[Daemon] Failed to cancel AskUser', {
+              cause: cancelErr,
             });
+          });
         },
         request.requestId,
         { suppressSound: isResumeReplay, sessionId }
@@ -843,10 +895,74 @@ export function useDaemonAgent({
         DroidEvent.PermissionResolved,
         handlePermissionResolved
       );
-      const unsubPermissionResolved = (): void => {
+      // Emitted once the controller has applied the notice to the session
+      // queue, so the restore finds the entries it left paused.
+      const handleQueuedMessagesDiscarded = (
+        _machineId: string,
+        discarded: {
+          sessionId: string;
+          messages: DiscardedQueuedMessage[];
+          interrupted: boolean;
+        }
+      ): void => {
+        // Stopping a droid from the Droids view discards its queue on
+        // purpose; the text must not land in the conversation's input. Only
+        // a Stop can be another client's; a single hand-back always returns.
+        // Another session's notice still reaches the Workstream tabs that
+        // sent to it.
+        if (
+          adapter.stopDiscardsQueue(discarded.sessionId) ||
+          (discarded.interrupted &&
+            !adapter.shouldRestoreDiscardedQueue(discarded.sessionId))
+        ) {
+          return;
+        }
+        callbacksRef.current.restoreDiscardedQueuedMessages?.({
+          ...discarded,
+          inChat: discarded.sessionId === sessionId,
+        });
+      };
+      controllerEvents.on(
+        DroidEvent.QueuedMessagesDiscarded,
+        handleQueuedMessagesDiscarded
+      );
+      // The controller publishes the settings its session state shows, on
+      // the daemon's notifications and on the settlement of this client's
+      // own commands; SessionService mirrors that one projection while the
+      // session is its current one, which can end before this subscription.
+      const handleSessionSettingsUpdated: AggregatedControllerEvents[DroidEvent.SessionSettingsUpdated] =
+        (_machineId, update) => {
+          if (
+            update.sessionId !== sessionId ||
+            getSessionService().getCurrentSessionId() !== sessionId
+          ) {
+            return;
+          }
+          try {
+            getSessionService().syncSettingsFromDaemon(update.settings);
+          } catch (err) {
+            logWarn(
+              '[Daemon] Failed to sync daemon settings into SessionService',
+              { cause: err }
+            );
+          }
+        };
+      controllerEvents.on(
+        DroidEvent.SessionSettingsUpdated,
+        handleSessionSettingsUpdated
+      );
+      const unsubControllerEvents = (): void => {
         controllerEvents.off(
           DroidEvent.PermissionResolved,
           handlePermissionResolved
+        );
+        controllerEvents.off(
+          DroidEvent.QueuedMessagesDiscarded,
+          handleQueuedMessagesDiscarded
+        );
+        controllerEvents.off(
+          DroidEvent.SessionSettingsUpdated,
+          handleSessionSettingsUpdated
         );
       };
       const unsubAskUser = adapter.subscribeToAskUserRequests(
@@ -863,7 +979,7 @@ export function useDaemonAgent({
       unsubscribeRef.current = () => {
         unsubNotifications();
         unsubPermissions();
-        unsubPermissionResolved();
+        unsubControllerEvents();
         unsubAskUser();
         unsubPickOptions();
         unsubDisconnect();
@@ -883,13 +999,30 @@ export function useDaemonAgent({
     ]
   );
 
-  // Cleanup on unmount
-  useMountEffect(() => () => {
-    cancelPendingSubmissions();
-    if (unsubscribeRef.current) {
-      unsubscribeRef.current();
-      unsubscribeRef.current = null;
-    }
+  // Ink's <Static> has usually printed an optimistic message by the time the
+  // session withdraws it, and removing it from the session does not unprint
+  // it. Only the session on screen repaints: one the user has left is replaced
+  // by whatever they moved to.
+  useMountEffect(() => {
+    const stopRepaintingWithdrawals = getTuiDaemonAdapter()
+      .getSessionStateManager()
+      .subscribeToSessionEvent(
+        SessionStateEvent.OptimisticMessageWithdrawn,
+        ({ sessionId }) => {
+          if (sessionId === getSessionService().getCurrentSessionId()) {
+            callbacksRef.current.onOptimisticMessageWithdrawn();
+          }
+        }
+      );
+    return () => {
+      // First, so the sends cancelled below do not repaint a closing screen.
+      stopRepaintingWithdrawals();
+      cancelPendingSubmissions();
+      if (unsubscribeRef.current) {
+        unsubscribeRef.current();
+        unsubscribeRef.current = null;
+      }
+    };
   });
 
   /**
@@ -912,6 +1045,10 @@ export function useDaemonAgent({
       const promise = (async (): Promise<string | null> => {
         const adapter = getTuiDaemonAdapter();
         pendingDaemonLoadSessionIdRef.current = null;
+        bindPendingSettings(sessionId);
+        // The loaded session's daemon settings supersede a change queued for
+        // it before the load; a load that fails supplies none.
+        const supersededPatch = takePendingSettings(sessionId);
         try {
           // Defer closing the previous daemon session until the new one is
           // successfully initialized below. This prevents tearing down the
@@ -922,9 +1059,15 @@ export function useDaemonAgent({
           }
 
           await adapter.loadSession({ sessionId });
+          // The user left this conversation during the load (attached a
+          // droid, resumed another session): its foreground is theirs, and
+          // the session loaded here is treated like any session they left.
+          if (getConversationId() !== sessionId) {
+            closeLeftSession(sessionId);
+            return null;
+          }
           daemonSessionIdRef.current = sessionId;
-
-          pendingSettingsPatchesRef.current.delete(sessionId);
+          clearPendingFusion();
 
           agentEventBus.emit(AgentEvent.SessionCreated, {
             sessionId,
@@ -935,8 +1078,13 @@ export function useDaemonAgent({
           // Session was successfully initialized — tear down the previous
           // session's daemon process and clean up its SSM state.
           closePendingPreviousSession(sessionId);
+          // Last, so a droid attached meanwhile is not published over.
+          await syncPendingSettings(adapter, sessionId);
           return sessionId;
         } catch (err) {
+          if (supersededPatch) {
+            restorePendingSettings(sessionId, supersededPatch);
+          }
           logException(err, '[Daemon] Failed to initialize daemon session');
           return null;
         }
@@ -950,32 +1098,30 @@ export function useDaemonAgent({
         }
       }
     },
-    [subscribeToSession, closePendingPreviousSession]
+    [
+      subscribeToSession,
+      closePendingPreviousSession,
+      closeLeftSession,
+      getConversationId,
+      bindPendingSettings,
+      takePendingSettings,
+      restorePendingSettings,
+      syncPendingSettings,
+    ]
   );
 
-  /**
-   * Ensure a daemon session exists, creating one if needed.
-   * Returns the session ID or null if creation failed.
-   */
-  const ensureDaemonSession = useCallback(async (): Promise<string | null> => {
-    // A resume can arrive while eager creation is in flight. Creation alone
-    // does not restore history, even when it returns the same session ID.
-    while (ensureDaemonSessionPromiseRef.current) {
-      const initializedSessionId = await ensureDaemonSessionPromiseRef.current;
-      if (
-        !pendingDaemonLoadSessionIdRef.current &&
-        !ensureDaemonSessionPromiseRef.current
-      ) {
-        return initializedSessionId;
-      }
-    }
-
-    // If a session was resumed but the daemon load was deferred, do it now.
-    const pendingLoadId = pendingDaemonLoadSessionIdRef.current;
-    if (pendingLoadId) {
+  // Loads a resumed session the daemon has not loaded yet. The load's
+  // settings sync is the only request that carries the pending intent, so it
+  // alone can refuse it; a load that fails or never dispatches keeps the
+  // intent for the retry and refuses nothing.
+  const loadDeferredSession = useCallback(
+    async (
+      pendingLoadId: string
+    ): Promise<{ sessionId: string | null; settingsRefused: boolean }> => {
       const noticeOwner = pendingSubmissionsRef.current;
       const remoteMachineId =
         getTuiDaemonAdapter().getRemoteDroidMachineId(pendingLoadId);
+      let settingsRefused = false;
       const loadPromise = (async (): Promise<string | null> => {
         let explicitPendingPatch: SessionSettingsUpdate | null = null;
         try {
@@ -986,7 +1132,17 @@ export function useDaemonAgent({
             pendingSubmissionsRef.current === noticeOwner &&
             pendingDaemonLoadSessionIdRef.current === pendingLoadId;
           if (!beforeDispatch()) return null;
-          explicitPendingPatch = takePendingSettingsPatch(pendingLoadId);
+          if (
+            !remoteMachineId &&
+            missingFolderSessionIdRef.current === pendingLoadId
+          ) {
+            const entered =
+              await callbacksRef.current.askAndEnterSessionFolder(
+                pendingLoadId
+              );
+            if (!entered || !beforeDispatch()) return null;
+          }
+          explicitPendingPatch = takePendingSettings(pendingLoadId);
           await adapter.loadSession({
             sessionId: pendingLoadId,
             beforeDispatch,
@@ -995,26 +1151,9 @@ export function useDaemonAgent({
           if (pendingDaemonLoadSessionIdRef.current !== pendingLoadId)
             return null;
           pendingDaemonLoadSessionIdRef.current = null;
+          missingFolderSessionIdRef.current = null;
           daemonSessionIdRef.current = pendingLoadId;
-
-          const pendingSettingsPatchAfterLoad =
-            takePendingSettingsPatch(pendingLoadId);
-          const settingsPatch = {
-            ...explicitPendingPatch,
-            ...pendingSettingsPatchAfterLoad,
-          };
-          if (hasSettingsPatch(settingsPatch)) {
-            try {
-              await adapter.updateSessionSettings({
-                sessionId: pendingLoadId,
-                ...settingsPatch,
-              });
-            } catch (settingsErr) {
-              logWarn('[Daemon] Failed to sync pending session settings', {
-                cause: settingsErr,
-              });
-            }
-          }
+          clearPendingFusion();
 
           // An earlier initialization may have replaced the resumed session's
           // React state and subscriptions while this load was waiting.
@@ -1026,27 +1165,39 @@ export function useDaemonAgent({
           // Session was successfully loaded — tear down the previous
           // session's daemon process and clean up its SSM state.
           closePendingPreviousSession(pendingLoadId);
+          // Last, so a droid attached meanwhile is not published over.
+          settingsRefused = !(await syncPendingSettings(
+            adapter,
+            pendingLoadId,
+            explicitPendingPatch
+          ));
 
           return pendingLoadId;
         } catch (e) {
-          if (
-            explicitPendingPatch &&
-            pendingDaemonLoadSessionIdRef.current === pendingLoadId
-          ) {
-            pendingSettingsPatchesRef.current.set(pendingLoadId, {
-              ...explicitPendingPatch,
-              ...pendingSettingsPatchesRef.current.get(pendingLoadId),
-            });
+          if (explicitPendingPatch) {
+            restorePendingSettings(pendingLoadId, explicitPendingPatch);
           }
           logWarn(
             '[Daemon] Failed to load session in daemon on deferred resume',
             { cause: e }
           );
+          const missingFolder = remoteMachineId
+            ? undefined
+            : getMissingSessionCwd(e);
           if (pendingDaemonLoadSessionIdRef.current === pendingLoadId) {
-            // Remote history must never fall back to a local daemon. Local
-            // sessions retain their existing continuation path after a notice.
-            if (
+            const refused = isDaemonRefusal(e);
+            // Remote history must never fall back to a local daemon, and a
+            // create for a stored session whose folder is missing can only
+            // be refused: both stay pending, so the next attempt is this
+            // load again. A refused local load stays pending too, so the
+            // next send asks again, since the refusal lasts only as long as
+            // its cause. Other local failures retain their existing
+            // continuation path after a notice.
+            if (missingFolder !== undefined) {
+              missingFolderSessionIdRef.current = pendingLoadId;
+            } else if (
               !remoteMachineId &&
+              !refused &&
               pendingSubmissionsRef.current === noticeOwner
             ) {
               pendingDaemonLoadSessionIdRef.current = null;
@@ -1054,11 +1205,17 @@ export function useDaemonAgent({
             }
             if (pendingSubmissionsRef.current === noticeOwner) {
               addMessage(
-                remoteMachineId
+                remoteMachineId || refused
                   ? getSessionCreationErrorMessage(e)
-                  : getI18n().t(
-                      'common:appMessages.localSessionHistoryRestoreFailed'
-                    ),
+                  : missingFolder !== undefined
+                    ? getI18n().t('common:appMessages.sessionFolderMissing', {
+                        path: sanitizeTerminalDisplayText(missingFolder, {
+                          stripSgr: true,
+                        }),
+                      })
+                    : getI18n().t(
+                        'common:appMessages.localSessionHistoryRestoreFailed'
+                      ),
                 {
                   messageType: MessageType.Text,
                   visibility: MessageVisibility.UserOnly,
@@ -1071,11 +1228,58 @@ export function useDaemonAgent({
       })();
       ensureDaemonSessionPromiseRef.current = loadPromise;
       try {
-        return await loadPromise;
+        return { sessionId: await loadPromise, settingsRefused };
       } finally {
         if (ensureDaemonSessionPromiseRef.current === loadPromise) {
           ensureDaemonSessionPromiseRef.current = null;
         }
+      }
+    },
+    [
+      subscribeToSession,
+      addMessage,
+      closePendingPreviousSession,
+      takePendingSettings,
+      restorePendingSettings,
+      syncPendingSettings,
+    ]
+  );
+
+  /**
+   * Ensure a daemon session exists, creating one if needed.
+   * Returns the session ID or null if creation failed.
+   */
+  const ensureDaemonSession = useCallback(async (): Promise<string | null> => {
+    // A resume can arrive while eager creation is in flight. Creation alone
+    // does not restore history, even when it returns the same session ID.
+    while (ensureDaemonSessionPromiseRef.current) {
+      await ensureDaemonSessionPromiseRef.current;
+      if (
+        !pendingDaemonLoadSessionIdRef.current &&
+        !ensureDaemonSessionPromiseRef.current
+      ) {
+        // The foreground may have moved to an attached droid while the
+        // operation ran; its own result is not this caller's session.
+        return daemonSessionIdRef.current;
+      }
+    }
+
+    const pendingLoadId = pendingDaemonLoadSessionIdRef.current;
+    if (pendingLoadId) {
+      // The caller that starts the load waits where its joiners wait, so a
+      // session that loads resumes every caller in the order it called. A
+      // load that fails resumes the starter through its own call, after its
+      // joiners. When that leaves no session pending, their drafts are handed
+      // back first, so the input shows the starter's, the one sent first.
+      const started = loadDeferredSession(pendingLoadId);
+      try {
+        return (
+          (await ensureDaemonSessionPromiseRef.current) ??
+          (await started).sessionId
+        );
+      } catch {
+        // `started` rejects with this error too.
+        return (await started).sessionId;
       }
     }
 
@@ -1088,23 +1292,22 @@ export function useDaemonAgent({
         null;
       try {
         const svc = getSessionService();
-        // Reuse the pre-created session ID from SessionService so the daemon
-        // doesn't create a second session file on disk.
-        const preCreatedSessionId = svc.getCurrentSessionId() ?? undefined;
-        settingsSessionId = preCreatedSessionId ?? null;
-        const initialSettings =
-          preCreatedSessionId !== undefined
-            ? getCurrentSessionSettingsSnapshot()
-            : undefined;
+        // The conversation's one id is SessionService's. Joining its
+        // precreation, instead of reading an id that may not exist yet,
+        // keeps the daemon from minting a second session file and keeps a
+        // setting changed meanwhile owned by the session created here.
+        const preCreatedSessionId = await svc.ensureCurrentSession();
+        // Superseded while waiting: the newer owner's intent is not ours to
+        // bind or consume, and there is nothing of this creation to close.
+        if (isForegroundClaimedByAnother(preCreatedSessionId)) return null;
+        settingsSessionId = preCreatedSessionId;
+        bindPendingSettings(settingsSessionId);
+        const currentSettings = getCurrentSessionSettingsSnapshot();
         const initialTags = svc.getCurrentSessionTags();
         const initialCwd = getAgentWorkingDirectory();
         await adapter.ensureConnectedAndGetController();
         settingsPatchConsumedForInitialize =
-          takePendingSettingsPatch(settingsSessionId);
-        const defaultSettings = getSettingsSnapshotFromStore(
-          adapter.getSessionStateManager().getDefaultSettingsStore()
-        );
-        const currentSettings = initialSettings ?? defaultSettings;
+          takePendingSettings(settingsSessionId);
         const settingsPatch = {
           ...(currentSettings.modelId !== undefined
             ? { modelId: currentSettings.modelId }
@@ -1153,41 +1356,25 @@ export function useDaemonAgent({
           missionSettings: settingsPatch.missionSettings,
           compactionThresholdCheckEnabled:
             settingsPatch.compactionThresholdCheckEnabled,
+          fusion: settingsPatch.fusion,
         });
         const sessionId = result.sessionId;
+        // The session created here is treated like any session the user left.
+        if (isForegroundClaimedByAnother(sessionId)) {
+          closeLeftSession(sessionId);
+          return null;
+        }
         daemonSessionIdRef.current = sessionId;
+        clearPendingFusion();
 
+        // The precreated session file already exists, so the daemon loads it
+        // and ignores the initialize settings; the user's explicit changes
+        // reach it through the settings RPC, beneath any made since.
         const pendingSettingsPatchAfterInitialize = {
-          ...(settingsPatch.enabledToolIds !== undefined
-            ? { enabledToolIds: settingsPatch.enabledToolIds }
-            : {}),
-          ...takePendingSettingsPatch(settingsSessionId),
+          ...settingsPatchConsumedForInitialize,
+          ...takePendingSettings(settingsSessionId),
         };
         settingsPatchConsumedForInitialize = null;
-
-        if (hasSettingsPatch(pendingSettingsPatchAfterInitialize)) {
-          const sessionStore = adapter
-            .getSessionStateManager()
-            .getSessionManager(sessionId)
-            ?.getStore();
-          if (sessionStore) {
-            applySettingsPatchToStore(
-              sessionStore,
-              pendingSettingsPatchAfterInitialize
-            );
-          }
-          try {
-            await adapter.updateSessionSettings({
-              sessionId,
-              ...pendingSettingsPatchAfterInitialize,
-            });
-          } catch (settingsErr) {
-            logWarn(
-              '[Daemon] Failed to apply pending settings after session initialization',
-              { cause: settingsErr }
-            );
-          }
-        }
 
         // Bridge the daemon session to React state by emitting SessionCreated.
         // This updates useAgentSession.activeSessionId which triggers the
@@ -1202,14 +1389,20 @@ export function useDaemonAgent({
         // Session was successfully initialized — tear down the previous
         // session's daemon process and clean up its SSM state.
         closePendingPreviousSession(sessionId);
+        // Last, so a droid attached meanwhile is not published over.
+        await syncPendingSettings(
+          adapter,
+          sessionId,
+          pendingSettingsPatchAfterInitialize
+        );
 
         return sessionId;
       } catch (createErr) {
         if (settingsPatchConsumedForInitialize) {
-          pendingSettingsPatchesRef.current.set(settingsSessionId, {
-            ...settingsPatchConsumedForInitialize,
-            ...pendingSettingsPatchesRef.current.get(settingsSessionId),
-          });
+          restorePendingSettings(
+            settingsSessionId,
+            settingsPatchConsumedForInitialize
+          );
         }
         logException(createErr, '[Daemon] Failed to create session');
 
@@ -1231,7 +1424,12 @@ export function useDaemonAgent({
     subscribeToSession,
     addMessage,
     closePendingPreviousSession,
-    takePendingSettingsPatch,
+    closeLeftSession,
+    isForegroundClaimedByAnother,
+    bindPendingSettings,
+    takePendingSettings,
+    restorePendingSettings,
+    syncPendingSettings,
   ]);
 
   /**
@@ -1276,7 +1474,7 @@ export function useDaemonAgent({
     }): Promise<MessageSubmissionOutcome> => {
       const adapter = getTuiDaemonAdapter();
       let cancelled = false;
-      const submittedSessionId = getSessionService().getCurrentSessionId();
+      let submittedSessionId = getSessionService().getCurrentSessionId();
       // Generate a requestId that flows through the entire chain:
       // useDaemonAgent → TuiDaemonAdapter → DaemonSessionController → daemon
       // This lets us add an optimistic user message to the SSM immediately
@@ -1300,16 +1498,11 @@ export function useDaemonAgent({
       // A transcript reloaded after the drop can already hold the first send.
       // The daemon would ignore the resend, leaving nothing to confirm its row.
       let skippedDelivered = false;
-      const withdrawOptimisticRow = () => {
-        const withdrew = optimisticRow?.isConfirmed() === false;
-        optimisticRow?.remove();
-        return withdrew;
-      };
       const cancellation = Promise.withResolvers<null>();
       const cancel = () => {
         cancelled = true;
         cancellation.resolve(null);
-        return withdrawOptimisticRow();
+        optimisticRow?.remove();
       };
       const finishPendingSubmission = () => {
         if (pendingSubmissionsRef.current.delete(cancel)) {
@@ -1322,13 +1515,12 @@ export function useDaemonAgent({
         if (daemonConfirmedMessage || optimisticRow?.isConfirmed()) {
           return FailedSendState.Delivered;
         }
-        const withdrew = withdrawOptimisticRow();
+        optimisticRow?.remove();
         // Escape replaces the submission owner without leaving the session,
         // so compare the session itself.
         if (getSessionService().getCurrentSessionId() !== submittedSessionId) {
           return FailedSendState.Unconfirmed;
         }
-        if (withdrew) onUnsentMessageRemoved();
         return params.draft?.restore({
           sessionId: submittedSessionId,
           messageId,
@@ -1344,6 +1536,29 @@ export function useDaemonAgent({
         // submission, not the machine's discovery/wake or deferred load.
         return Promise.race([operation, cancellation.promise]);
       };
+      // An archived session is restored by its next message, before the
+      // session is loaded or sent to: the daemon refuses to load an archived
+      // session, and its restore waits for the worker its archive asked to
+      // unload. The session's machine is reached first, because the adapter
+      // sends a restore only over a connection that is already up, and a
+      // submission cancelled during that wait restores nothing. A restore
+      // that fails fails the send.
+      const restoreArchivedSession = () => {
+        const sessionId = submittedSessionId;
+        if (
+          !sessionId ||
+          getSessionService().getCurrentSessionArchivedAt() === undefined
+        ) {
+          return undefined;
+        }
+        return (async () => {
+          const machineReady = adapter.ensureRemoteSessionReady(sessionId);
+          if (machineReady) await waitForReadiness(machineReady);
+          if (cancelled) return;
+          await waitForReadiness(adapter.unarchiveSession(sessionId));
+        })();
+      };
+      let currentSessionId: string | null = null;
       try {
         // Use the known session ID synchronously when available so the
         // optimistic message is added in the same tick as the caller.
@@ -1358,10 +1573,29 @@ export function useDaemonAgent({
             : daemonSessionIdRef.current;
         const optimisticSessionId =
           readySessionId ?? pendingDaemonLoadSessionIdRef.current;
-        let currentSessionId =
-          optimisticSessionId ??
-          (await waitForReadiness(ensureDaemonSession()));
+        currentSessionId = optimisticSessionId;
+        if (!currentSessionId) {
+          // A first message belongs to the session its own setup creates.
+          // Adopt it before daemon setup, which can fail after creation and
+          // must still hand the draft back to this session.
+          submittedSessionId ??= await waitForReadiness(
+            getSessionService().ensureCurrentSession()
+          );
+          if (cancelled) return MessageSubmissionOutcome.RejectedWithNotice;
+          // Setup can already be loading this session, so it is restored
+          // before that load is joined or another is started.
+          const restoreBeforeSetup = restoreArchivedSession();
+          if (restoreBeforeSetup) {
+            await restoreBeforeSetup;
+            if (cancelled) return MessageSubmissionOutcome.RejectedWithNotice;
+          }
+          currentSessionId = await waitForReadiness(ensureDaemonSession());
+        }
         if (cancelled) return MessageSubmissionOutcome.RejectedWithNotice;
+        // A submission made before the conversation had an id belongs to the
+        // first id it received, which creation may have minted just now,
+        // whether or not that creation then finished.
+        submittedSessionId ??= getSessionService().getCurrentSessionId();
         // Session setup already showed why it failed.
         if (!currentSessionId) {
           settleFailedSend();
@@ -1393,9 +1627,15 @@ export function useDaemonAgent({
           isDroidIdle && queuePlacement === QueuePlacement.EndOfTurn;
 
         if (shouldOptimisticallySubmit) {
+          // Real image bytes, not a placeholder: this row is what the user
+          // sees until the daemon's copy replaces it (useSessionMessages
+          // keeps it in the live region until then), and a hook veto hands
+          // it back through the session manager, which restores only what
+          // it holds.
           const optimisticContent = buildUserMessageContentBlocks({
             text: fullMessage,
-            images: convertAttachmentsToPlaceholderBase64Images(params.images),
+            images: convertAttachmentsToBase64Images(params.images),
+            files: params.files,
           });
 
           // Stamp the send-time interaction mode so the optimistic render
@@ -1423,6 +1663,16 @@ export function useDaemonAgent({
                 mgr.getOptimisticMessage(requestId) === undefined,
             };
           }
+        }
+
+        // A submission whose `optimisticSessionId` is set has its message
+        // shown above first; one without was restored before its setup.
+        const restoreBeforeSend = optimisticSessionId
+          ? restoreArchivedSession()
+          : undefined;
+        if (restoreBeforeSend) {
+          await restoreBeforeSend;
+          if (cancelled) return MessageSubmissionOutcome.RejectedWithNotice;
         }
 
         // Wait only for remote recovery. Tool/plugin readiness remains owned
@@ -1481,37 +1731,38 @@ export function useDaemonAgent({
         );
 
         if (cancelled) return MessageSubmissionOutcome.RejectedWithNotice;
-        if (skippedDelivered && withdrawOptimisticRow()) {
-          onUnsentMessageRemoved();
-        }
         return MessageSubmissionOutcome.Accepted;
       } catch (sendError) {
         if (cancelled) return MessageSubmissionOutcome.RejectedWithNotice;
-        // A skip at the session-load gate surfaces as a cancelled load.
+        // A skipped dispatch rejects the send, at whichever gate asked.
         if (skippedDelivered) {
-          if (withdrawOptimisticRow()) onUnsentMessageRemoved();
+          optimisticRow?.remove();
           return MessageSubmissionOutcome.Accepted;
         }
         logException(sendError, '[Daemon] Failed to send message');
-        addMessage(getMessageSendErrorMessage(sendError, settleFailedSend()), {
-          messageType: MessageType.Text,
-          visibility: MessageVisibility.UserOnly,
-        });
+        const settledState = settleFailedSend();
+        // Daemon setup reports its own failures and resolves null, so a
+        // rejection with no conversation id yet is the local session creation.
+        addMessage(
+          (currentSessionId ?? submittedSessionId)
+            ? getMessageSendErrorMessage(sendError, settledState)
+            : getSessionCreationErrorMessage(sendError),
+          {
+            messageType: MessageType.Text,
+            visibility: MessageVisibility.UserOnly,
+          }
+        );
         return MessageSubmissionOutcome.RejectedWithNotice;
       } finally {
         stopWatchingConfirmation?.();
         finishPendingSubmission();
       }
     },
-    [addMessage, ensureDaemonSession, onUnsentMessageRemoved]
+    [addMessage, ensureDaemonSession]
   );
 
   const stopAgent = useCallback((): Promise<void> => {
-    const { hadPendingSubmissions, withdrewShownMessage } =
-      cancelPendingSubmissions();
-    // Ink's <Static> has usually printed a withdrawn message already, and
-    // removing it from the session does not unprint it.
-    if (withdrewShownMessage) onUnsentMessageRemoved();
+    const hadPendingSubmissions = cancelPendingSubmissions();
     if (cancellationPromiseRef.current) {
       return cancellationPromiseRef.current;
     }
@@ -1567,7 +1818,7 @@ export function useDaemonAgent({
     });
 
     return cancellationPromise;
-  }, [addMessage, cancelPendingSubmissions, onUnsentMessageRemoved]);
+  }, [addMessage, cancelPendingSubmissions]);
 
   const stopAgentWithTimeout = useCallback(
     async (timeoutMs = 5000): Promise<void> => {
@@ -1675,6 +1926,12 @@ export function useDaemonAgent({
         // avoids spawning a child process during the initial resume render,
         // which can cause race conditions and CI flakiness.
         pendingDaemonLoadSessionIdRef.current = session.id;
+        // The resumed session keeps its saved settings: a change queued for
+        // the conversation the user is leaving, with or without an id yet,
+        // ends unapplied.
+        if (pendingSettingsIntentRef.current?.sessionId !== session.id) {
+          pendingSettingsIntentRef.current = null;
+        }
       }
     },
     [subscribeToSession, cancelPendingSubmissions]
@@ -1691,7 +1948,10 @@ export function useDaemonAgent({
       const previousSessionId = daemonSessionIdRef.current;
       daemonSessionIdRef.current = sessionId;
       pendingDaemonLoadSessionIdRef.current = null;
-      pendingSettingsPatchesRef.current.delete(sessionId);
+      // The running droid's settings are current; any queued change was for
+      // the conversation the user is leaving.
+      pendingSettingsIntentRef.current = null;
+      clearPendingFusion();
       if (previousSessionId && previousSessionId !== sessionId) {
         pendingCloseDaemonSessionIdRef.current = previousSessionId;
         closePendingPreviousSession(sessionId);
@@ -1711,23 +1971,26 @@ export function useDaemonAgent({
     ]
   );
 
-  const isAgentRunning = useCallback((): boolean => {
-    if (pendingSubmissionsRef.current.size > 0) return true;
+  const getDroidWorkingState = useCallback((): DroidWorkingState => {
     // Check if the focused session's working state is non-idle via SSM.
     // This is a best-effort check; callers in app.tsx should prefer
     // sessionStatus from useSessionWorkingState for rendering decisions.
     const currentSessionId = daemonSessionIdRef.current;
-    if (!currentSessionId) return false;
+    if (!currentSessionId) return DroidWorkingState.Idle;
     try {
       const adapter = getTuiDaemonAdapter();
       const ssm = adapter.getSessionStateManager();
       const mgr = ssm.getSessionManager(currentSessionId);
-      if (!mgr) return false;
-      return mgr.getDroidWorkingState() !== DroidWorkingState.Idle;
+      return mgr?.getDroidWorkingState() ?? DroidWorkingState.Idle;
     } catch {
-      return false;
+      return DroidWorkingState.Idle;
     }
   }, []);
+
+  const isAgentRunning = useCallback((): boolean => {
+    if (pendingSubmissionsRef.current.size > 0) return true;
+    return getDroidWorkingState() !== DroidWorkingState.Idle;
+  }, [getDroidWorkingState]);
 
   const dismissTokenLimitChoice = useCallback(() => {
     setTokenLimitChoice(null);
@@ -1745,30 +2008,24 @@ export function useDaemonAgent({
   // ── Settings propagation ──
   // The daemon/daemon-client SSM is the canonical source for CLI-visible
   // settings. Before a daemon session exists, keep a session-level patch in
-  // SSM so the next initialize/load call can send it to the daemon.
+  // SSM so the next initialize/load call can send it to the daemon. On a
+  // resumed session the daemon has not loaded, every change only records
+  // intent, and the deferred load sends the newest intent once: a change sent
+  // after it would land a value older than one already applied. The change
+  // that starts the load resolves with that merged request's outcome; a
+  // change recorded while a load is in flight, or with no load to start,
+  // resolves true at once. Resolves false only when the daemon refused the
+  // change, after telling the user why.
   const updateSettings = useCallback(
-    async (settings: SessionSettingsUpdate): Promise<void> => {
+    async (settings: SessionSettingsUpdate): Promise<boolean> => {
       const adapter = getTuiDaemonAdapter();
-      let currentSessionId = daemonSessionIdRef.current;
-
-      if (
-        !currentSessionId &&
-        pendingDaemonLoadSessionIdRef.current &&
-        !ensureDaemonSessionPromiseRef.current
-      ) {
-        currentSessionId = await ensureDaemonSession();
-      }
+      const currentSessionId = daemonSessionIdRef.current;
 
       if (!currentSessionId) {
         const ssm = adapter.getSessionStateManager();
         const patch = createSettingsPatch(settings);
-        const pendingSessionId =
-          pendingDaemonLoadSessionIdRef.current ??
-          getSessionService().getCurrentSessionId();
-        pendingSettingsPatchesRef.current.set(pendingSessionId, {
-          ...pendingSettingsPatchesRef.current.get(pendingSessionId),
-          ...patch,
-        });
+        const pendingSessionId = getConversationId();
+        recordPendingSettings(pendingSessionId, patch);
 
         applySettingsPatchToStore(ssm.getPendingStore(), patch);
         const pendingSessionStore = pendingSessionId
@@ -1777,18 +2034,11 @@ export function useDaemonAgent({
         if (pendingSessionStore) {
           applySettingsPatchToStore(pendingSessionStore, patch);
         }
-        return;
-      }
-
-      const patch = createSettingsPatch(settings);
-      if (hasSettingsPatch(patch)) {
-        const sessionStore = adapter
-          .getSessionStateManager()
-          .getSessionManager(currentSessionId)
-          ?.getStore();
-        if (sessionStore) {
-          applySettingsPatchToStore(sessionStore, patch);
+        const pendingLoadId = pendingDaemonLoadSessionIdRef.current;
+        if (!pendingLoadId || ensureDaemonSessionPromiseRef.current) {
+          return true;
         }
+        return !(await loadDeferredSession(pendingLoadId)).settingsRefused;
       }
 
       try {
@@ -1796,13 +2046,23 @@ export function useDaemonAgent({
           sessionId: currentSessionId,
           ...settings,
         });
+        return true;
       } catch (settingsErr) {
-        logWarn('[Daemon] Failed to update session settings', {
-          cause: settingsErr,
-        });
+        reportSettingsUpdateFailure(settingsErr);
+        return false;
       }
     },
-    [ensureDaemonSession]
+    [
+      getConversationId,
+      loadDeferredSession,
+      recordPendingSettings,
+      reportSettingsUpdateFailure,
+    ]
+  );
+
+  const hasLiveDaemonSession = useCallback(
+    () => daemonSessionIdRef.current !== null,
+    []
   );
 
   const handleTokenLimitChoice = useCallback(
@@ -1832,17 +2092,21 @@ export function useDaemonAgent({
   return {
     runAgent,
     addUserMessage,
+    submitAnsweredQueuedAskUserSets,
     stopAgent,
     stopAgentWithTimeout,
     isCancelling,
     isSubmissionPending,
     loadConversationHistory: loadConversationHistoryFromSession,
     pendingConfirmation,
+    pendingConfirmationRequestId,
+    pendingConfirmationDraft,
     pendingPermissionCount,
     pendingPermissionTotal,
     mcpAuthPending,
     prepareMessagesWithCaching,
     isAgentRunning,
+    getDroidWorkingState,
     tokenLimitChoice,
     handleTokenLimitChoice,
     dismissTokenLimitChoice,
@@ -1852,6 +2116,7 @@ export function useDaemonAgent({
     attachDroidSession,
     // Expose settings propagation for UI handlers
     updateSettings,
+    hasLiveDaemonSession,
     // Eagerly initialize a daemon session (e.g., after compaction)
     initializeDaemonSession,
     // Eagerly ensure a daemon session exists (creates one if needed)

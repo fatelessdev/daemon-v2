@@ -1,8 +1,8 @@
 # droid
 
-Factory's Droid CLI 1.0.0, rebuilt from the source recovered from its release
-binary, with daemon's changes on top. It builds a `droid.exe` that sends the
-same model requests as Factory's own 1.0.0 release (see [Parity](#parity)).
+Factory's Droid CLI 1.27.0, rebuilt from the source recovered from its release
+binary, with daemon's changes on top. It builds a `droid` that sends the same
+model requests as Factory's own 1.27.0 release (see [Parity](#parity)).
 
 The recovered source comes from `Documents/Reverse Engineer/droid-re`: the
 release binary in `runtime/bin/<version>/` and what droid-re extracted from it
@@ -18,6 +18,13 @@ in `extracted/<version>/`. Several scripts here read from those two folders.
 A new Droid release is imported on `droid/upstream` and merged into
 `daemon/droid`, the same way zeron upstream is merged. Git then shows Factory's
 changes and ours apart.
+
+Imports so far: 1.0.0, then 1.27.0 directly. The releases between were
+skipped: an import replaces Factory's whole tree (`import-upstream.ts`), so
+importing each one would end on the same files. 1.27.0 was imported from the
+Windows extract with the Linux release binary's module graph, which supplies
+the two Linux-only sources and the assets; the Windows binary gives the same
+tree apart from asset line endings.
 
 `.gitattributes` stores Factory's files byte for byte (`* -text`), so
 imports diff exactly. The files this repo adds (`scripts/`, the manifests,

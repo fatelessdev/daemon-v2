@@ -1,6 +1,8 @@
 import { AutonomyMode } from '@factory/droid-sdk-core/protocol/shared';
 import { MetaError } from '@factory/logging/errors';
+import { sanitizeTerminalText } from '@factory/utils/text';
 
+import { isDebugStackOutputEnabled } from '@/environment';
 import { getI18n } from '@/i18n/index';
 
 // Helper function to format the autonomy level display name
@@ -44,6 +46,34 @@ export function formatDurationCompact(durationMs: number): string {
   }
 
   return t('commands:format.durationSeconds', { seconds });
+}
+
+/**
+ * Writes a fatal error on stderr: `headline` as one line, after `prefix`,
+ * and under `DEBUG=1` the error's stack. Both are for a terminal to print,
+ * never to act on: an error's text can hold a line feed, or sequences that
+ * set terminal modes. `prefix` is written as given. An error whose stack
+ * cannot be read has none: the line is written before the stack is read.
+ */
+export function writeFatalError(
+  headline: string,
+  error: unknown,
+  prefix = ''
+): void {
+  const line = sanitizeTerminalText(headline, { stripSgr: true }).replaceAll(
+    '\n',
+    ' '
+  );
+  process.stderr.write(`${prefix}${line}\n`);
+  if (!isDebugStackOutputEnabled() || !(error instanceof Error)) return;
+  let stack: unknown;
+  try {
+    ({ stack } = error);
+  } catch {
+    return;
+  }
+  if (typeof stack !== 'string' || stack === '') return;
+  process.stderr.write(`${sanitizeTerminalText(stack, { stripSgr: true })}\n`);
 }
 
 export function formatStartupError(error: unknown): string {

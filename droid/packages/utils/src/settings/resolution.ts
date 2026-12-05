@@ -1,10 +1,5 @@
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 
-import {
-  SettingsProvenanceIntent,
-  SettingsProvenanceReason,
-  SettingsProvenanceSource,
-} from './enums';
 import { isRouterModel, loggableModelRef } from '../llm';
 import {
   RESOLUTION_REGISTRY,
@@ -15,6 +10,11 @@ import {
   SUBAGENT_SETTING_KEYS,
   MISSION_SETTING_KEYS,
 } from './constants';
+import {
+  SettingsProvenanceIntent,
+  SettingsProvenanceReason,
+  SettingsProvenanceSource,
+} from './enums';
 
 import type {
   ResolutionEventId,

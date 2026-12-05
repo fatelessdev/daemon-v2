@@ -1,64 +1,45 @@
 import { z } from 'zod';
 import zodToJsonSchema from 'zod-to-json-schema';
 
+import { READINESS_CRITERIA } from '@factory/common/agentReadiness';
 import {
-  DatasetTaskFileSchema,
-  DatasetTaskMetadataSchema,
-  DatasetTaskRefSchema,
-  DatasetVersionParamsSchema,
-  DatasetVisibility,
-} from '@factory/common/api/datasets';
+  AgentEffectivenessCodingUsageRowSchema,
+  AgentEffectivenessDateRangeSchema,
+  AgentEffectivenessIsoDateSchema,
+  AgentEffectivenessOrganizationTotalSchema,
+  AgentEffectivenessUsageRequestSchema,
+  AgentEffectivenessUsageResponseSchema,
+} from '@factory/common/api/agent-effectiveness';
 import {
-  EvalRunStatusSchema,
-  EvaluationSkillSchema,
-} from '@factory/common/api/evaluations';
-import { SoftwareFactoryWorkstreamProposalSchema } from '@factory/common/api/software-factory';
-import {
-  CreateEvaluationRequestSchema,
-  EvaluationArtifactParamsSchema,
-  EvaluationArtifactSchema,
-  EvaluationDatasetScope,
-  EvaluationListQuerySchema,
-  EvaluationListResponseSchema,
-  EvaluationPresetIdSchema,
-  EvaluationPresetInputSchema,
-  EvaluationPresetSchema,
-  EvaluationRunSortField,
-  EvaluationSchema,
-  EvaluationSortDirection,
-  EvaluationStatusResponseSchema,
-  EvaluationTrialSchema,
-  PublicEvaluationDatasetSource,
-  PublicEvaluationDatasetVersionSchema,
-} from '@factory/common/api/v0/evaluations';
-import {
-  ConcludeExperimentRequestSchema,
-  CreateExperimentRequestSchema,
-  EXPERIMENT_SEARCH_CREATORS_MAX,
-  ExperimentCreatorInputsSchema,
-  ExperimentIdSchema,
-  ExperimentSearchQuerySchema,
-} from '@factory/common/api/v0/experiments';
-import {
-  PaginationMetaSchema,
-  PaginationQuerySchema,
-} from '@factory/common/api/v0/pagination';
+  INBOX_MESSAGE_RECIPIENTS_MAX,
+  INBOX_MESSAGE_SELF_RECIPIENT,
+  InboxSendMessageRequestSchema,
+} from '@factory/common/api/inbox';
+import { askUserQuestionsInputSchema } from '@factory/common/askUser';
 import {
   DEFAULT_SESSION_SEARCH_SESSIONS,
   MAX_SESSION_SEARCH_QUERY_LENGTH,
   MIN_SESSION_SEARCH_QUERY_LENGTH,
 } from '@factory/common/session';
 import {
+  CronRecordSchema,
+  DaemonCreateSessionGoalRequestParamsSchema,
+  SESSION_GOAL_MAX_CONTINUATIONS,
+  SessionGoalSchema,
+} from '@factory/droid-sdk-core/protocol/daemon';
+import {
   AutomationCreateToolInputSchema,
   AutomationDeleteToolInputSchema,
   AutomationEditToolInputSchema,
   AutomationListToolInputSchema,
+  AutomationFilesEditToolInputSchema,
+  AutomationFilesReadToolInputSchema,
   AutomationReadToolInputSchema,
+  AutomationRunOutcomeSetToolInputSchema,
   AutomationRunToolInputSchema,
   AutomationTemplatesListToolInputSchema,
-  LoopToolInputSchema,
+  LOOP_INTERVAL_POLICY,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
   DocumentBlockSchema,
   ImageBlockSchema,
@@ -66,15 +47,35 @@ import {
   ToolResultContentSchema,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { RiskLevel } from '@factory/droid-sdk-core/protocol/tools';
+import {
+  cronExpressionToIntervalMs,
+  isRelativeCronStepExpression,
+} from '@factory/utils/crons';
 import { TOOL_CALL_SUMMARY_PATTERN } from '@factory/utils/toolCallSummary';
+import { parseWorkItemUrl } from '@factory/utils/workItem';
 
-import { ExecuteRiskAudience, SearchSessionsScope } from './enums';
+import { InputJSONSchema } from '../../types';
+import { readinessReportSchema } from '../schema';
+import {
+  EXECUTE_TIMEOUT_LONGER_JOBS,
+  EXECUTE_TIMEOUT_MAX_SECONDS,
+  SESSION_COMPRESS_GUARDS,
+  TOOL_NAME_LISTING_WORDING,
+} from './constants';
+import {
+  ExecuteRiskAudience,
+  ReadinessReportNotUploadedReason,
+  SearchSessionsScope,
+  SessionCompressRejectionReason,
+  SessionCompressStatus,
+} from './enums';
 import {
   getExecuteRiskCriteria,
   getExecuteRiskGuidance,
   renderExecuteRiskLevels,
 } from './executeRiskCriteria';
-import { InputJSONSchema } from '../../types';
+
+import type { ToolListingWording } from './types';
 
 export const readCliSchema = z.object({
   file_path: z
@@ -120,8 +121,7 @@ export const readCliResultSchema = z
     'The contents of the file. For text files: the text content (might be truncated for large files with system notification). For images: the image as a base64 content block. For PDFs: an array containing text description and base64-encoded document data.'
   );
 
-export const executeCliResultSchema = z.object({
-  output: z.string().describe('The captured output of the command.'),
+const executeCliExitShape = {
   exitCode: z
     .number()
     .int()
@@ -139,760 +139,87 @@ export const executeCliResultSchema = z.object({
       'How many processes the command left running were stopped as it returned, when any were.'
     ),
   pid: z.number().optional().describe('The managed background job PID.'),
-  outputFile: z.string().optional().describe('The background job log path.'),
-});
+};
+
+/**
+ * A program's Execute result: the output itself, or, past the Script result
+ * cap, its size and the file that keeps it.
+ */
+export const executeCliResultSchema = z.union([
+  z.object({
+    output: z.string().describe('The captured output of the command.'),
+    ...executeCliExitShape,
+    outputFile: z.string().optional().describe('The background job log path.'),
+  }),
+  z.object({
+    ...executeCliExitShape,
+    outputBytes: z
+      .number()
+      .int()
+      .describe('Bytes of output, over the Script result cap.'),
+    outputFile: z
+      .string()
+      .describe('The file holding the whole output; Read it in slices.'),
+  }),
+]);
 
 export type ExecuteCliResult = z.infer<typeof executeCliResultSchema>;
 
-export const listComputersSchema = z
-  .object({
-    serviceAccountId: z
-      .string()
-      .trim()
-      .min(1)
-      .optional()
-      .describe(
-        "List the computers owned by this service account (by id) instead of the current user's (requires Manager role or higher). Use this to find the run target for a CreateAutomation call with runAsServiceAccountId."
-      ),
-    serviceAccountName: z
-      .string()
-      .trim()
-      .min(1)
-      .optional()
-      .describe(
-        "Same as serviceAccountId, but by the service account's name as the user says it (see ListServiceAccounts). Provide one of serviceAccountId or serviceAccountName, not both."
-      ),
-  })
-  .superRefine((data, ctx) => {
-    if (data.serviceAccountId && data.serviceAccountName) {
-      ctx.addIssue({
-        code: z.ZodIssueCode.custom,
-        path: ['serviceAccountName'],
-        message:
-          'Provide either serviceAccountId or serviceAccountName, not both.',
-      });
-    }
-  });
-
-export const listEvalRunsSchema = PaginationQuerySchema.extend({
-  limit: z
-    .number()
-    .int()
-    .min(1)
-    .max(100)
-    .default(20)
-    .describe('Maximum runs to return (1-100; default 20).'),
-  dataset: z
-    .array(z.string().min(1))
-    .min(1)
-    .optional()
-    .describe(
-      "Only runs of these datasets, matched exactly against a run's dataset field: the name without 'factory:' or '@version', e.g. 'terminal-bench/terminal-bench-2-1' or 'my-org-dataset'."
-    ),
-  model: z
-    .array(z.string().min(1))
-    .min(1)
-    .optional()
-    .describe(
-      "Only runs that requested these models, matched exactly against a run's model field."
-    ),
-  status: z
-    .array(EvalRunStatusSchema)
-    .min(1)
-    .optional()
-    .describe('Only runs in these reported statuses.'),
-  search: EvaluationListQuerySchema.shape.search,
-  sortBy: z
-    .nativeEnum(EvaluationRunSortField)
-    .optional()
-    .describe(
-      'Field to order runs by (default startedAt); runs that did not record it come last.'
-    ),
-  sortDirection: z
-    .nativeEnum(EvaluationSortDirection)
-    .optional()
-    .describe('Order direction (default desc).'),
-});
-
-export const listEvalRunsResultSchema = EvaluationListResponseSchema;
-
-export type ListEvalRunsParams = z.input<typeof listEvalRunsSchema>;
-export type ListEvalRunsResult = z.infer<typeof listEvalRunsResultSchema>;
-
-const offsetCursorSchema = z
-  .string()
-  .regex(/^[0-9]+$/)
-  .optional()
-  .describe('Pass pagination.nextCursor from the previous page.');
-
-export const listDatasetsSchema = z
-  .object({
-    scope: z
-      .nativeEnum(EvaluationDatasetScope)
-      .optional()
-      .describe(
-        'organization for datasets published by this organization, public for Harbor datasets imported by this organization; omit for both.'
-      ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(100)
-      .default(50)
-      .describe('Maximum datasets to return (1-100; default 50).'),
-    cursor: offsetCursorSchema,
-  })
-  .strict();
-
-const DatasetCatalogStatusSchema = z.enum(['available', 'forbidden', 'failed']);
-
-export const listDatasetsResultSchema = z.object({
-  datasets: z.array(
-    z.object({
-      scope: z.nativeEnum(EvaluationDatasetScope),
-      source: z.nativeEnum(PublicEvaluationDatasetSource).optional(),
-      name: z.string(),
-      description: z.string().optional(),
-      versionCount: z.number().int(),
-      versions: z.array(
-        z.object({
-          version: z.string(),
-          reference: z.string(),
-          digest: z.string().nullable(),
-          taskCount: z.number().int().nullable(),
-          withdrawn: z.boolean().optional(),
-        })
-      ),
-    })
-  ),
-  catalogs: z.object({
-    organization: DatasetCatalogStatusSchema.optional(),
-    public: DatasetCatalogStatusSchema.optional(),
-  }),
-  pagination: PaginationMetaSchema,
-});
-
-export type ListDatasetsParams = z.input<typeof listDatasetsSchema>;
-export type ListDatasetsResult = z.infer<typeof listDatasetsResultSchema>;
-
-export const readDatasetSchema = z
-  .object({
-    reference: z
-      .string()
-      .min(1)
-      .max(512)
-      .describe(
-        "Dataset version reference from ListDatasets: 'factory:<name>@<version>' for organization datasets, '<name>@<version>' or '<org>/<name>@<version>' for public datasets."
-      ),
-    tasks: z
-      .array(DatasetTaskRefSchema)
-      .min(1)
-      .max(20)
-      .optional()
-      .describe(
-        'Task names to inspect (1-20), returned in taskDetails instead of the task list. Previews share one output budget, in order.'
-      ),
-    files: z
-      .array(z.string().min(1))
-      .min(1)
-      .max(20)
-      .optional()
-      .describe(
-        "With tasks: only these paths from each task, as files or directories relative to the task (for example 'instruction.md' or 'tests'). Each task lists the paths it lacks in missingFiles."
-      ),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(200)
-      .default(100)
-      .describe('Maximum tasks to list (1-200; default 100).'),
-    cursor: offsetCursorSchema,
-    checkout: z
-      .string()
-      .min(1)
-      .optional()
-      .describe(
-        "Organization datasets only: absolute path of a new or empty directory to clone the version's source into, with main at the published commit and no remote."
-      ),
-  })
-  .strict();
-
-export const readDatasetResultSchema = z.object({
-  reference: z.string(),
-  scope: z.nativeEnum(EvaluationDatasetScope),
-  source: z.nativeEnum(PublicEvaluationDatasetSource).optional(),
-  name: z.string(),
-  version: z.string(),
-  digest: z.string().nullable(),
-  taskCount: z.number().int(),
-  description: z.string().optional(),
-  sourceUrl: z.string().optional(),
-  publishedAt: z.number().int().optional(),
-  visibility: z.nativeEnum(DatasetVisibility).optional(),
-  hub: PublicEvaluationDatasetVersionSchema.shape.hub,
-  tasks: z
-    .array(
-      z.object({
-        name: z.string(),
-        path: z.string(),
-        metadata: DatasetTaskMetadataSchema.nullable(),
-      })
-    )
-    .optional(),
-  pagination: PaginationMetaSchema.optional(),
-  taskDetails: z
-    .array(
-      z.object({
-        name: z.string(),
-        path: z.string(),
-        metadata: DatasetTaskMetadataSchema.nullable(),
-        taskToml: z.string().nullable(),
-        files: z.array(
-          DatasetTaskFileSchema.extend({
-            reason: z
-              .enum([
-                ...DatasetTaskFileSchema.shape.reason.unwrap().options,
-                'omitted',
-              ])
-              .optional(),
-          })
-        ),
-        filesTruncated: z.boolean(),
-        missingFiles: z.array(z.string()).optional(),
-      })
-    )
-    .optional(),
-  checkout: z
-    .object({
-      directory: z.string(),
-      commit: z.string(),
-    })
-    .optional(),
-});
-
-export type ReadDatasetParams = z.input<typeof readDatasetSchema>;
-export type ReadDatasetResult = z.infer<typeof readDatasetResultSchema>;
-
-export const readEvalRunSchema = z
-  .object({
-    evalRunId: z
-      .string()
-      .min(1)
-      .max(256)
-      .describe('Evaluation run ID from ListEvalRuns or CreateEvalRun.'),
-    trials: z
-      .array(z.string().min(1))
-      .min(1)
-      .max(20)
-      .optional()
-      .describe(
-        'Trial names, task names, or task IDs to return in full with their artifact list: take them from passingTrials or nonPassingTrials, or use task names as ReadDataset lists them.'
-      ),
-    artifactIds: z
-      .array(EvaluationArtifactParamsSchema.shape.artifactId)
-      .min(1)
-      .max(20)
-      .optional()
-      .describe(
-        'Artifact IDs from trial artifact lists or runArtifacts (1-20). Returns one excerpt of up to 16,000 characters per artifact instead of the run summary. Excerpts share the 64 KB output limit, in the order given.'
-      ),
-    offset: z
-      .number()
-      .int()
-      .min(0)
-      .optional()
-      .describe(
-        'With one artifact in artifactIds: character offset to continue from (its nextOffset), or just under previewLength to read the end.'
-      ),
-  })
-  .strict();
-
-const TrialOutcomeSchema = z.enum([
-  'passed',
-  'failed',
-  'errored',
-  'unscored',
-  'pending',
-]);
-
-const ArtifactRefSchema = EvaluationArtifactSchema.pick({
-  artifactId: true,
-  relativePath: true,
-  contentType: true,
-  sizeBytes: true,
-  sessionId: true,
-});
-
-const UsageTotalSchema = z.object({
-  total: z.number().nullable(),
-  reportingTrials: z.number().int(),
-});
-
-export const readEvalRunResultSchema = z.object({
-  run: EvaluationStatusResponseSchema.optional(),
-  outcomes: z
-    .object({
-      selectedTasks: z.number().int().nullable(),
-      reportedTrials: z.number().int(),
-      passed: z.number().int(),
-      failed: z.number().int(),
-      errored: z.number().int(),
-      unscored: z.number().int(),
-      pending: z.number().int(),
-    })
-    .optional(),
-  usage: z
-    .object({
-      inputTokens: UsageTotalSchema,
-      cacheReadTokens: UsageTotalSchema,
-      cacheWriteTokens: UsageTotalSchema,
-      outputTokens: UsageTotalSchema,
-      thinkingTokens: UsageTotalSchema,
-      factoryCredits: UsageTotalSchema,
-      agentDurationMs: UsageTotalSchema,
-    })
-    .optional(),
-  runArtifacts: z.array(ArtifactRefSchema).optional(),
-  passingTrials: z
-    .array(EvaluationTrialSchema.pick({ taskName: true, trialName: true }))
-    .optional(),
-  nonPassingTrials: z
-    .array(
-      EvaluationTrialSchema.pick({
-        taskId: true,
-        taskName: true,
-        trialName: true,
-        reward: true,
-        failureMode: true,
-        exceptionType: true,
-        exceptionMessage: true,
-        testsPassed: true,
-        testsTotal: true,
-      }).extend({ outcome: TrialOutcomeSchema })
-    )
-    .optional(),
-  trials: z
-    .array(
-      EvaluationTrialSchema.extend({
-        outcome: TrialOutcomeSchema,
-        artifacts: z.array(ArtifactRefSchema),
-      })
-    )
-    .optional(),
-  unmatchedTrials: z.array(z.string()).optional(),
-  artifacts: z
-    .array(
-      z.object({
-        artifactId: z.string(),
-        text: z.string(),
-        nextOffset: z.number().int().nullable(),
-        previewLength: z.number().int(),
-        previewTruncated: z.boolean(),
-      })
-    )
-    .optional(),
-});
-
-export type ReadEvalRunParams = z.input<typeof readEvalRunSchema>;
-export type ReadEvalRunResult = z.infer<typeof readEvalRunResultSchema>;
-
-export const createEvalRunSchema = z
-  .object({
-    dataset: CreateEvaluationRequestSchema.shape.dataset.describe(
-      'Dataset version reference from ListDatasets or ReadDataset, passed unchanged.'
-    ),
-    model: z
-      .string()
-      .min(1)
-      .describe('Factory model ID the agent runs with, e.g. from /model.'),
-    reasoningEffort: z
-      .nativeEnum(ReasoningEffort)
-      .optional()
-      .describe(
-        "Reasoning effort; must be supported by the model. Defaults to the model's default."
-      ),
-    agent: CreateEvaluationRequestSchema.shape.agent
-      .default('droid')
-      .describe(
-        'droid for the latest CLI, or droid@<version> to pin one this environment installs.'
-      ),
-    tasks: CreateEvaluationRequestSchema.shape.tasks.describe(
-      'Task names to run; omit to run every task in the dataset version.'
-    ),
-    taskConcurrency:
-      CreateEvaluationRequestSchema.shape.taskConcurrency.describe(
-        'Tasks run in parallel (1-10). The API defaults to 1.'
-      ),
-    env: CreateEvaluationRequestSchema.shape.env.describe(
-      'Environment variables set in every task sandbox, like Harbor --env, e.g. a dataset README asks for DB_TYPE=duckdb.'
-    ),
-    droidCliFlags: EvaluationPresetInputSchema.shape.droidCliFlags.describe(
-      "Extra droid exec flags appended after the model flags, such as a preset's droidCliFlags."
-    ),
-    recordRequests: CreateEvaluationRequestSchema.shape.recordRequests.describe(
-      "Records the agent's model API traffic, credentials redacted; on by default. Pass false only when the user asks."
-    ),
-    skills: z
-      .array(z.string().min(1))
-      .min(1)
-      .max(16)
-      .optional()
-      .describe(
-        'Organization skill names or 64-character skill IDs to activate in every task.'
-      ),
-  })
-  .strict();
-
-export const createEvalRunResultSchema = EvaluationSchema.extend({
-  request: CreateEvaluationRequestSchema,
-});
-
-export type CreateEvalRunParams = z.input<typeof createEvalRunSchema>;
-export type CreateEvalRunResult = z.infer<typeof createEvalRunResultSchema>;
-
-/**
- * A preset as the preset tools report it. Skills keep only the identity
- * CreateEvalRun accepts, and taskCount is absent when every task runs.
- */
-const evalPresetResultSchema = EvaluationPresetSchema.omit({
-  skills: true,
-}).extend({
-  taskCount: z.number().int().positive().optional(),
-  skills: z.array(EvaluationSkillSchema.pick({ id: true, name: true })),
-});
-
-export const listEvalPresetsSchema = z
-  .object({
-    presetId: EvaluationPresetIdSchema.optional().describe(
-      'Read only this preset, including its task names and notes. Omit to list every preset without task names or notes.'
-    ),
-  })
-  .strict();
-
-export const listEvalPresetsResultSchema = z.object({
-  presets: z.array(evalPresetResultSchema),
-});
-
-export type ListEvalPresetsParams = z.input<typeof listEvalPresetsSchema>;
-export type ListEvalPresetsResult = z.infer<typeof listEvalPresetsResultSchema>;
-
-const presetInputFields = EvaluationPresetInputSchema.shape;
-
-export const saveEvalPresetSchema = z
-  .object({
-    presetId: EvaluationPresetIdSchema.optional().describe(
-      'ID from ListEvalPresets of the preset to replace. Omit to create a new preset.'
-    ),
-    name: presetInputFields.name.describe(
-      'Preset name, unique in the organization ignoring case.'
-    ),
-    dataset: presetInputFields.dataset.describe(
-      'Dataset version reference from ListDatasets or ReadDataset, passed unchanged.'
-    ),
-    taskConcurrency: presetInputFields.taskConcurrency.describe(
-      'Tasks run in parallel (1-10).'
-    ),
-    taskNames: presetInputFields.taskNames.describe(
-      'Task names to run; omit to run every task in the dataset version.'
-    ),
-    // No `.min(1)`: a preset may have no skills, and a full ListEvalPresets
-    // read returns `skills: []` that a replace must be able to resend.
-    skills: z
-      .array(z.string().min(1))
-      .max(16)
-      .optional()
-      .describe(
-        'Organization skill names or 64-character skill IDs to activate in every task, pinned to their current revision when saved. When replacing, IDs from the preset keep their pinned revision, while names select the current one.'
-      ),
-    droidCliFlags: presetInputFields.droidCliFlags.describe(
-      'Extra Droid CLI flags appended after the model flags at launch. Model and reasoning effort are chosen per run and cannot be stored.'
-    ),
-    notes: presetInputFields.notes.describe(
-      'Markdown for whoever runs the preset: task overview, known quirks, what to watch in traces (1 to 10,000 characters). When replacing, pass the notes from `ListEvalPresets({ presetId })` to keep them; omitting clears them.'
-    ),
-  })
-  .strict();
-
-export const saveEvalPresetResultSchema = evalPresetResultSchema;
-
-export type SaveEvalPresetParams = z.input<typeof saveEvalPresetSchema>;
-export type SaveEvalPresetResult = z.infer<typeof saveEvalPresetResultSchema>;
-
-const datasetReviewFields = {
-  repo: z
-    .string()
-    .min(1)
-    .describe('Absolute path of the Git repository holding the tasks.'),
-  commit: z
-    .string()
-    .min(1)
-    .describe(
-      'Commit to publish. Only committed files are published, and refs/heads/main must point at this commit.'
-    ),
-  name: DatasetVersionParamsSchema.shape.name.describe(
-    'Dataset name, e.g. "support-triage".'
-  ),
-  version: DatasetVersionParamsSchema.shape.version.describe(
-    'Version to publish, e.g. "0.1.0". Published versions are immutable, so any change needs a new version.'
-  ),
-  description: z
-    .string()
-    .min(1)
-    .max(4096)
-    .describe('What the dataset measures, for people choosing it later.'),
-  visibility: z
-    .nativeEnum(DatasetVisibility)
-    .describe(
-      'private: only the publisher can see, run, and publish versions. organization: every organization member can. The user must choose; never pick for them. Every version of a dataset keeps the visibility of its first version.'
-    ),
-  tasksDir: z
-    .string()
-    .min(1)
-    .default('tasks')
-    .describe(
-      'Directory, relative to the repository root, whose subdirectories with a task.toml are the tasks.'
-    ),
-};
-
-const datasetReviewIdField = z
-  .string()
-  .uuid()
-  .describe('reviewId returned by the review phase.');
-
-export const createDatasetSchema = z.discriminatedUnion('phase', [
-  z.object({ phase: z.literal('review'), ...datasetReviewFields }).strict(),
-  z
-    .object({ phase: z.literal('publish'), reviewId: datasetReviewIdField })
-    .strict(),
-]);
-
-export const createDatasetLlmSchema = z
-  .object({ ...datasetReviewFields, reviewId: datasetReviewIdField })
-  .partial()
-  .extend({
-    phase: z
-      .enum(['review', 'publish'])
-      .describe(
-        'review: validates a committed task repository and freezes it for approval (repo, commit, name, version, description, visibility, optional tasksDir). publish: uploads a frozen review after the user approves it (reviewId).'
-      ),
-  })
-  .strict();
-
-const datasetTaskSummarySchema = z.object({
-  name: z.string(),
-  path: z.string(),
-  metadata: DatasetTaskMetadataSchema.nullable(),
-});
-
-const datasetArtifactSummarySchema = z.object({
-  digest: z.string(),
-  size: z.number().int(),
-});
-
-export const createDatasetResultSchema = z.union([
-  z.object({
-    phase: z.literal('review'),
-    reviewId: z.string(),
-    reference: z.string(),
-    visibility: z.nativeEnum(DatasetVisibility),
-    commit: z.string(),
-    taskCount: z.number().int(),
-    tasks: z.array(datasetTaskSummarySchema),
-    bundle: datasetArtifactSummarySchema,
-    taskArchive: datasetArtifactSummarySchema,
-    history: z.object({
-      commitCount: z.number().int(),
-      firstCommitDate: z.string(),
-    }),
-    warnings: z.array(z.string()),
-    notice: z.string(),
-  }),
-  z.object({
-    phase: z.literal('publish'),
-    reference: z.string(),
-    visibility: z.nativeEnum(DatasetVisibility),
-    apiHost: z.string(),
-    digest: z.string(),
-    taskCount: z.number().int(),
-    sourceCommit: z.string(),
-    bundleDigest: z.string(),
-    uploadId: z.string(),
-    publishedAt: z.number().int(),
-    notice: z.string(),
-  }),
-]);
-
-export type CreateDatasetParams = z.input<typeof createDatasetSchema>;
-export type CreateDatasetResult = z.infer<typeof createDatasetResultSchema>;
-
-export type ListComputersParams = z.infer<typeof listComputersSchema>;
-
-export const listServiceAccountsSchema = z.object({});
-
-export type ListServiceAccountsParams = z.infer<
-  typeof listServiceAccountsSchema
->;
-
-export const pickSlackChannelsSchema = z.object({
-  preselectedChannelIds: z
-    .array(z.string().trim().min(1))
-    .optional()
-    .describe(
-      "Channel ids to show already selected, e.g. an automation's current channels when editing it (see ReadAutomation). The result reports which channels the user added and removed relative to this list."
-    ),
-  nameFilter: z
-    .string()
-    .trim()
-    .min(1)
-    .optional()
-    .describe(
-      'Case-insensitive substring pre-filled into the picker\'s search box (e.g. "incident"); the user can change it. Not a glob: wildcard channel rules are typed inputs (slackChannelPatterns), not picked here.'
-    ),
-});
-
-export type PickSlackChannelsParams = z.infer<typeof pickSlackChannelsSchema>;
 /** The model's raw arguments: defaults are applied by the executor, not a parser. */
 export type ReadCliParams = z.input<typeof readCliSchema>;
-/** Validated input for the unified Loop tool executor. */
-export type LoopParams = z.infer<typeof LoopToolInputSchema>;
 
-export const linkWorkItemCliSchema = z.object({
-  workItemUrl: z
-    .string()
-    .describe(
-      'The Linear URL identifying the work item this session is contributing to, e.g. https://linear.app/acme/issue/PLT-524.'
-    ),
-});
-export type LinkWorkItemParams = z.infer<typeof linkWorkItemCliSchema>;
-
-const createExperimentFields = CreateExperimentRequestSchema.innerType().shape;
-const concludeExperimentFields =
-  ConcludeExperimentRequestSchema.innerType().shape;
-const searchExperimentFields = ExperimentSearchQuerySchema.shape;
-
-const EXPERIMENT_ACTION_FIELDS = {
-  create: [
-    'title',
-    'hypothesis',
-    'buildsOn',
-    'baseline',
-    'evalRunIds',
-    'targetDatasets',
-    'targetPreset',
-  ],
-  conclude: [
-    'experimentId',
-    'resultsText',
-    'resultsUri',
-    'analysis',
-    'metrics',
-    'evalRunIds',
-    'targetDatasets',
-    'targetPreset',
-  ],
-  search: ['query', 'cursor', 'scope', 'creators'],
-} as const;
-
-// Only the Experiment tool caps titles here, so the API still accepts longer
-// titles from other clients.
-const EXPERIMENT_TOOL_TITLE_MAX_LENGTH = 60;
-
-const EXPERIMENT_REQUIRED_FIELDS = {
-  create: ['title', 'hypothesis'],
-  conclude: ['experimentId', 'resultsText'],
-  search: [],
-} as const;
-
-// Per-action requirements live in superRefine rather than a discriminated
-// union so the wire JSON schema stays a flat object (see LoopToolInputSchema).
-export const experimentCliSchema = z
-  .object({
-    action: z
-      .enum(['create', 'conclude', 'search'])
-      .describe('Operation to perform: create, conclude, or search.'),
-    title: createExperimentFields.title
-      .max(
-        EXPERIMENT_TOOL_TITLE_MAX_LENGTH,
-        `Title must be at most ${EXPERIMENT_TOOL_TITLE_MAX_LENGTH} characters so it fits on one line in the experiment list; use a short name in plain words, for example "Keep Opus prompt cache warm during sidekick waits".`
-      )
-      .optional()
-      .describe(
-        `Short experiment name: the name the user gave, or otherwise 3 to 8 plain words naming what is tested, for example "Keep Opus prompt cache warm during sidekick waits". A name, not a description: at most ${EXPERIMENT_TOOL_TITLE_MAX_LENGTH} characters. Name a model or dataset only when the experiment compares them. Leave ticket keys, variant codes, hashes, and run numbers out; put setup details in the hypothesis. If the user's name is longer, ask for a shorter one, or with no user to ask, shorten it and say so. Required when action is "create".`
-      ),
-    hypothesis: createExperimentFields.hypothesis
-      .optional()
-      .describe(
-        'Expected result recorded before testing. Required when action is "create".'
-      ),
-    buildsOn: createExperimentFields.buildsOn.describe(
-      'IDs of earlier experiments this one builds on, for example one whose pattern is being reapplied. Only valid for action "create".'
-    ),
-    experimentId: ExperimentIdSchema.optional().describe(
-      'ID returned by the "create" action. Required when action is "conclude".'
-    ),
-    resultsText: concludeExperimentFields.resultsText
-      .optional()
-      .describe(
-        'Observed results recorded after testing. Required when action is "conclude".'
-      ),
-    resultsUri: concludeExperimentFields.resultsUri.describe(
-      'Optional durable URI for result artifacts. Only valid for action "conclude".'
-    ),
-    analysis: concludeExperimentFields.analysis.describe(
-      'Optional interpretation of the observed result. Only valid for action "conclude".'
-    ),
-    baseline: createExperimentFields.baseline.describe(
-      'Reference result to beat: optional experimentId it came from, its metric values by name, lowerIsBetter for metrics where lower wins (higher wins otherwise), and primaryMetric naming the metric that ranks results (required with more than one metric). Only valid for action "create".'
-    ),
-    metrics: concludeExperimentFields.metrics.describe(
-      'Observed metric values keyed by the baseline metric names (requires a baseline set at create; without one, put the values in resultsText). Only valid for action "conclude".'
-    ),
-    evalRunIds: createExperimentFields.evalRunIds.describe(
-      'IDs of eval runs that test this experiment (for example from CreateEvalRun). Link them as soon as the runs exist; the runs are the source of truth for what was actually measured. Valid for actions "create" and "conclude"; on conclude it replaces the recorded list.'
-    ),
-    targetDatasets: createExperimentFields.targetDatasets.describe(
-      "The datasets the hypothesis is measured on, as the dataset selectors CreateEvalRun takes (from ListDatasets): 'factory:<name>@<version>' for organization datasets, '<name>@<version>' or '<org>/<name>@<version>' for public datasets. List several when the hypothesis is judged on more than one dataset, for example multiple baselines, but only datasets the hypothesis is actually judged on. Record them at create time when known. Valid for actions \"create\" and \"conclude\"; on conclude it replaces the recorded target, including any preset."
-    ),
-    targetPreset: EvaluationPresetIdSchema.optional().describe(
-      'ID of the evaluation preset (from ListEvalPresets) the hypothesis is measured with. The preset is looked up and its dataset added to targetDatasets when not already listed. Record it at create time when known. Valid for actions "create" and "conclude".'
-    ),
-    query: searchExperimentFields.query.describe(
-      'Text to match against titles, hypotheses, results, and analysis, or an exact experiment ID (for example a buildsOn ID). Omit to list the most recent experiments. Only valid for action "search".'
-    ),
-    cursor: searchExperimentFields.cursor.describe(
-      'nextCursor from a previous "search" result, to fetch the next page. Only valid for action "search".'
-    ),
-    scope: searchExperimentFields.scope.describe(
-      '"mine" (default without creators) searches your own experiments; "org" searches everyone\'s in the organization, for shared experiments or teammates\' prior work. Keep the same scope when paging. Only valid for action "search".'
-    ),
-    creators: ExperimentCreatorInputsSchema.optional().describe(
-      `Who created the experiments to return, for example when the user asks what a teammate tried. Each entry is a creator ID (user_... or sa_..., as shown in "Created by" of earlier results), a member email, or a member name of at least 3 characters. A name that is not exactly one member's full name fails with the candidates listed, even when only one member partly matches: ask the user which one they mean instead of guessing, then retry with that email or ID. At most ${EXPERIMENT_SEARCH_CREATORS_MAX}. Scope defaults to "org" when creators are given; with "mine" it only narrows your own experiments. Keep the same creators when paging. Only valid for action "search".`
-    ),
-  })
-  .strict()
-  .superRefine((data, ctx) => {
-    const allowed: readonly string[] = EXPERIMENT_ACTION_FIELDS[data.action];
-    for (const field of EXPERIMENT_REQUIRED_FIELDS[data.action]) {
-      if (data[field] === undefined) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: [field],
-          message: `"${field}" is required when action is "${data.action}".`,
-        });
-      }
-    }
-    for (const [field, value] of Object.entries(data)) {
-      if (field === 'action' || value === undefined || allowed.includes(field))
-        continue;
+/** Inputs of the `droid work-item` commands, each a CLI flag and a tool field. */
+export const workItemCommandInputs = {
+  link: z
+    .object({
+      workItemUrl: z
+        .string()
+        .describe(
+          'The Linear URL identifying the work item this session is contributing to, e.g. https://linear.app/acme/issue/PLT-524.'
+        ),
+    })
+    .strict()
+    .superRefine(({ workItemUrl }, ctx) => {
+      if (parseWorkItemUrl(workItemUrl)) return;
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        path: [field],
-        message: `"${field}" is not valid when action is "${data.action}".`,
+        path: ['workItemUrl'],
+        message:
+          'Only Linear work items are supported. Provide a valid Linear URL.',
       });
-    }
-  });
-export type ExperimentParams = z.infer<typeof experimentCliSchema>;
+    }),
+};
+
+/** The `data` of a successful run of each `droid work-item` command. */
+export const workItemCommandResults = {
+  link: z.object({
+    workItemUrl: z
+      .string()
+      .describe('The URL as stored: without credentials, query, or fragment.'),
+    platform: z.literal('linear'),
+    ticketId: z
+      .string()
+      .nullable()
+      .describe('The ticket key in the URL, e.g. PLT-524; null when none.'),
+  }),
+};
+
+const inboxMessageFields = InboxSendMessageRequestSchema.shape;
+
+/** The model's share of the request; the executor adds the tool call and the sender. */
+export const sendInboxMessageCliSchema = z.object({
+  recipients: inboxMessageFields.recipients.describe(
+    `Who receives the message: "${INBOX_MESSAGE_SELF_RECIPIENT}" for the user you are working for, or the email address of a member of their organization. At most ${INBOX_MESSAGE_RECIPIENTS_MAX}.`
+  ),
+  title: inboxMessageFields.title.describe(
+    'Subject line shown in the inbox list and the email: plain text, specific to this message (e.g. "Nightly build fixed: flaky auth test quarantined").'
+  ),
+  body: inboxMessageFields.body.describe(
+    'The message in Markdown, complete on its own: what happened, the key facts or numbers, links, and any next step for the reader. The reader may not open this session.'
+  ),
+});
+export type SendInboxMessageParams = z.infer<typeof sendInboxMessageCliSchema>;
+
 export type AutomationCreateParams = z.input<
   typeof AutomationCreateToolInputSchema
 >;
@@ -912,29 +239,384 @@ export type AutomationDeleteParams = z.infer<
   typeof AutomationDeleteToolInputSchema
 >;
 export type AutomationRunParams = z.infer<typeof AutomationRunToolInputSchema>;
+export type AutomationFilesReadParams = z.infer<
+  typeof AutomationFilesReadToolInputSchema
+>;
+export type AutomationFilesEditParams = z.infer<
+  typeof AutomationFilesEditToolInputSchema
+>;
+export type AutomationRunOutcomeSetParams = z.infer<
+  typeof AutomationRunOutcomeSetToolInputSchema
+>;
 
-const editChangeSchema = z.object({
-  old_str: z.string().describe('The exact text to find and replace'),
-  new_str: z.string().describe('The text to replace the old_str with'),
-  change_all: z
-    .boolean()
+const loopTargetInput = z
+  .object({
+    loopId: z.string().trim().min(1).describe('Loop ID from loop list.'),
+  })
+  .strict();
+
+const loopPromptInput = z.string().trim().min(1);
+
+const loopCronInput = z
+  .string()
+  .trim()
+  .regex(/^(\S+\s+){4}\S+$/, 'Expected a standard 5-field cron expression');
+
+const LOOP_CRON_DESCRIPTION =
+  '5-field cron expression in UTC. Pure step cadences are anchored to loop creation.';
+
+const loopWaitForScheduleInput = z
+  .boolean()
+  .optional()
+  .describe(
+    'Wait for the first scheduled run instead of also running once now.'
+  );
+
+/** A step cadence is admitted only as an exact interval the loop policy allows. */
+function refineLoopCadence(cron: string, ctx: z.RefinementCtx): void {
+  if (!isRelativeCronStepExpression(cron)) return;
+  const intervalMs = cronExpressionToIntervalMs(cron);
+  if (
+    intervalMs !== null &&
+    intervalMs >= LOOP_INTERVAL_POLICY.minMs &&
+    intervalMs <= LOOP_INTERVAL_POLICY.maxMs
+  ) {
+    return;
+  }
+  ctx.addIssue({
+    code: z.ZodIssueCode.custom,
+    path: ['cron'],
+    message: `A step cadence must be an exact ${LOOP_INTERVAL_POLICY.displayRange} interval; use one of: */5 * * * *, */30 * * * *, 0 */2 * * *`,
+  });
+}
+
+/**
+ * Inputs of the `droid loop` commands. Each field is both a CLI flag
+ * (`waitForSchedule` is `--wait-for-schedule`) and a field of the command's
+ * tool.
+ */
+export const loopCommandInputs = {
+  create: z
+    .object({
+      prompt: loopPromptInput.describe(
+        'The work, sent to this session on each run.'
+      ),
+      cron: loopCronInput
+        .optional()
+        .describe(
+          `${LOOP_CRON_DESCRIPTION} Required unless maxContinuations is set.`
+        ),
+      waitForSchedule: loopWaitForScheduleInput,
+      maxContinuations:
+        DaemonCreateSessionGoalRequestParamsSchema.shape.maxContinuations
+          .optional()
+          .describe(
+            `Instead of cron: make the prompt this session's goal. It is sent again each time you stop on your own, at most this many times (1-${SESSION_GOAL_MAX_CONTINUATIONS}) in all, until you cancel it or the user stops you.`
+          ),
+    })
+    .strict()
+    .superRefine(({ cron, waitForSchedule, maxContinuations }, ctx) => {
+      if ((cron === undefined) === (maxContinuations === undefined)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [cron === undefined ? 'cron' : 'maxContinuations'],
+          message:
+            'Give exactly one of cron (run on a schedule) and maxContinuations (continue each time you stop)',
+        });
+        return;
+      }
+      if (cron === undefined) {
+        if (waitForSchedule !== undefined) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ['waitForSchedule'],
+            message: 'A goal has no schedule to wait for',
+          });
+        }
+        return;
+      }
+      refineLoopCadence(cron, ctx);
+    }),
+  list: z.object({}),
+  pause: loopTargetInput,
+  resume: loopTargetInput,
+  cancel: loopTargetInput,
+};
+
+/** The `data` of a successful run of each `droid loop` command. */
+export const loopCommandResults = {
+  // A create returns a loop or a goal, and each result refuses the other's
+  // key: a value that carries both is neither.
+  create: z.union([
+    z.object({ loop: CronRecordSchema, goal: z.never().optional() }),
+    z.object({ goal: SessionGoalSchema, loop: z.never().optional() }),
+  ]),
+  // A list always names the session's goal alongside its loops (null when it
+  // has none or the host has no goals).
+  list: z.object({
+    loops: z.array(CronRecordSchema),
+    goal: SessionGoalSchema.nullable(),
+  }),
+  pause: z.object({ loop: CronRecordSchema }),
+  resume: z.object({ loop: CronRecordSchema }),
+  cancel: z.object({ loopId: z.string() }),
+};
+
+/** Inputs of the `droid session` commands, as {@link loopCommandInputs}. */
+export const sessionCommandInputs = {
+  // No inputs. A key the model sends anyway (`reason`, say) is stripped
+  // rather than rejected, on purpose: the request still runs.
+  compress: z.object({}),
+};
+
+const contextUsageSchema = z
+  .object({
+    tokens: z
+      .number()
+      .describe('Context tokens the compaction threshold counted.'),
+    limit: z
+      .number()
+      .describe(
+        'The resolved compaction limit, never rounded, so not necessarily an integer.'
+      ),
+  })
+  .describe("This session's context usage as last recorded, at a boundary.");
+
+/** The `data` of a successful run of each `droid session` command. */
+export const sessionCommandResults = {
+  compress: z.discriminatedUnion('status', [
+    z.object({
+      status: z
+        .literal(SessionCompressStatus.Scheduled)
+        .describe(
+          'The request is pending. It can go unserved: when the run is stopped or ends first, or when no run is in progress.'
+        ),
+      usage: contextUsageSchema,
+    }),
+    z.object({
+      status: z.literal(SessionCompressStatus.Rejected),
+      reason: z
+        .nativeEnum(SessionCompressRejectionReason)
+        .describe(
+          `below_floor: the recorded usage is under ${SESSION_COMPRESS_GUARDS.floorPercent}% of the limit. compressing: a compression is already running. usage_unknown: no usage is recorded for this session.`
+        ),
+      usage: contextUsageSchema.nullable(),
+    }),
+  ]),
+};
+
+const appDescriptionSchema = z.object({
+  description: z
+    .string()
+    .describe('Description of what the app does and its purpose'),
+});
+
+const appsSchema = z
+  .record(z.string().min(1), appDescriptionSchema)
+  .describe('Map of app paths to their descriptions for monorepo repositories');
+
+const modelUsedSchema = z.object({
+  id: z.string().describe('Model identifier'),
+  reasoningEffort: z
+    .enum(['low', 'medium', 'high', 'off'])
+    .describe('Reasoning effort level used'),
+});
+
+const agentEffectivenessWorkItemSchema = z.object({
+  id: z.string(),
+  title: z.string().optional(),
+  assigneeEmail: z.string().optional(),
+  assigneeName: z.string().optional(),
+  storyPoints: z.number().optional(),
+  status: z.string().optional(),
+  startedAt: z.string().optional(),
+  completedAt: z.string().optional(),
+  linkedPrIds: z.array(z.string()).default([]),
+});
+
+const agentEffectivenessPullRequestSchema = z.object({
+  id: z.string(),
+  url: z.string().optional(),
+  repo: z.string().optional(),
+  authorEmail: z.string().optional(),
+  authorEmails: z.array(z.string()).optional(),
+  authorLogin: z.string().optional(),
+  authorName: z.string().optional(),
+  mergedAt: z.string().optional(),
+  additions: z.number(),
+  deletions: z.number(),
+  testFileChanges: z.number(),
+  linkedWorkItemIds: z.array(z.string()).default([]),
+  factorySessionIds: z.array(z.string()).default([]),
+  aiAssisted: z.boolean().optional(),
+  majorRework: z.boolean().optional(),
+  defectLinked: z.boolean().optional(),
+});
+
+const resolvedAgentEffectivenessReportRequestSchema = z.object({
+  orgId: z.string(),
+  orgName: z.string().optional(),
+  sourceType: z.enum(['upload', 'integration']),
+  dateRange: AgentEffectivenessDateRangeSchema,
+  startDate: AgentEffectivenessIsoDateSchema,
+  endDate: AgentEffectivenessIsoDateSchema,
+  workItems: z.array(agentEffectivenessWorkItemSchema),
+  pullRequests: z.array(agentEffectivenessPullRequestSchema),
+  checkedRepositories: z.array(z.string()),
+  identityAliases: z
+    .record(z.string())
     .optional()
-    .default(false)
     .describe(
-      'Whether to replace all occurrences (true) or just the first one (false). Defaults to false.'
+      'Optional aliasEmail -> canonicalEmail lookup. When provided, the renderer canonicalizes every email on usage rows, work items, and pull requests before joining so aliases collapse onto a single row instead of appearing as separate users.'
     ),
+  options: z.object({
+    includeHtml: z.boolean().default(true),
+    currency: z.string().default('USD'),
+    fscUnitCostUsd: z.number().optional(),
+  }),
 });
 
-const _multiEditCliSchema = z.object({
-  file_path: z.string().describe('The path to the file to edit'),
-  changes: z
-    .array(editChangeSchema)
-    .min(1)
-    .describe('Array of changes to apply to the file'),
+const agentEffectivenessDailyUsageRowsSchema = z.object({
+  date: AgentEffectivenessIsoDateSchema,
+  usageRows: z.array(AgentEffectivenessCodingUsageRowSchema),
 });
 
-export type MultiEditCliParams = z.infer<typeof _multiEditCliSchema>;
-export type EditChange = z.infer<typeof editChangeSchema>;
+const MS_PER_DAY = 86_400_000;
+
+/**
+ * Inputs of the `droid analytics` commands. Each field is both a CLI flag
+ * (`dailyUsageRows` is `--daily-usage-rows`, which takes JSON or @file) and
+ * a field of the command's tool.
+ */
+export const analyticsCommandInputs = {
+  effectivenessUsage: AgentEffectivenessUsageRequestSchema,
+  effectivenessRender: z
+    .object({
+      request: resolvedAgentEffectivenessReportRequestSchema.describe(
+        'The report request: orgId and orgName, sourceType, the resolved dateRange with startDate and endDate, the locally collected workItems, pullRequests, and checkedRepositories, an optional identityAliases lookup, and render options.'
+      ),
+      codingUsage: z
+        .array(AgentEffectivenessCodingUsageRowSchema)
+        .describe(
+          'The codingUsage rows analytics effectiveness usage returned for the same period, one per user, passed on verbatim.'
+        ),
+      totalUsage: AgentEffectivenessOrganizationTotalSchema.optional().describe(
+        'Unfiltered org-wide token/session totals returned alongside `codingUsage` by analytics effectiveness usage. When provided, the renderer uses this for the headline "Factory credits" card while every chart, scatter plot, ratio, and per-user table cell continues to use the filtered `codingUsage` rows.'
+      ),
+      dailyUsageRows: z
+        .array(agentEffectivenessDailyUsageRowsSchema)
+        .describe(
+          'One entry per calendar day from startDate through endDate: its date and the codingUsage rows of an analytics effectiveness usage call with that day as both startDate and endDate.'
+        ),
+    })
+    .strict()
+    .describe(
+      'Render and save the local Agent Effectiveness HTML report from already-collected Factory usage, pull request, work-item, repository, and daily usage data.'
+    )
+    .superRefine(({ request: { startDate, endDate }, dailyUsageRows }, ctx) => {
+      const dayCount =
+        Math.floor(
+          (Date.parse(`${endDate}T00:00:00Z`) -
+            Date.parse(`${startDate}T00:00:00Z`)) /
+            MS_PER_DAY
+        ) + 1;
+      if (dayCount < 1) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['request', 'endDate'],
+          message: 'endDate must not be before startDate',
+        });
+      } else if (dailyUsageRows.length !== dayCount) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['dailyUsageRows'],
+          message: `Expected one row per day of ${startDate} to ${endDate} (${dayCount}), got ${dailyUsageRows.length}`,
+        });
+      }
+    }),
+  readinessStore: z
+    .object({
+      repoUrl: z
+        .string()
+        .min(1)
+        .describe(
+          'Repository URL (e.g., "https://github.com/owner/repo", "https://gitlab.com/owner/repo")'
+        ),
+      report: readinessReportSchema.describe(
+        `Evaluation results for each criterion - must include all ${READINESS_CRITERIA.length} required keys: ${READINESS_CRITERIA.map((c) => c.id).join(', ')}`
+      ),
+      apps: appsSchema.optional(),
+      commitHash: z
+        .string()
+        .optional()
+        .describe(
+          'Git commit hash at the time of report generation (from git rev-parse HEAD)'
+        ),
+      branch: z
+        .string()
+        .optional()
+        .describe(
+          'Git branch name at the time of report generation (from git rev-parse --abbrev-ref HEAD)'
+        ),
+      hasLocalChanges: z
+        .boolean()
+        .optional()
+        .describe(
+          'Whether there were uncommitted local changes (from git status --porcelain)'
+        ),
+      hasNonRemoteCommits: z
+        .boolean()
+        .optional()
+        .describe(
+          'Whether there were commits not pushed to remote (from git rev-list @{u}..HEAD --count)'
+        ),
+      modelUsed: modelUsedSchema
+        .optional()
+        .describe('Model and reasoning level used to generate the report'),
+    })
+    .strict(),
+};
+
+/** The `data` of a successful run of each `droid analytics` command. */
+export const analyticsCommandResults = {
+  effectivenessUsage: AgentEffectivenessUsageResponseSchema,
+  effectivenessRender: z.object({
+    filename: z.string(),
+    path: z.string().describe('Absolute path of the saved HTML report.'),
+    fileUrl: z
+      .string()
+      .describe('file:// URL of the report, to link with filename as text.'),
+    trendPointCount: z
+      .number()
+      .int()
+      .describe('Daily trend points rendered: one per day of the range.'),
+  }),
+  readinessStore: z.discriminatedUnion('uploaded', [
+    z.object({
+      uploaded: z.literal(true),
+      reportId: z.string().describe('ID of the report stored in Factory.'),
+    }),
+    z.object({
+      uploaded: z.literal(false),
+      reason: z
+        .nativeEnum(ReadinessReportNotUploadedReason)
+        .describe(
+          'Why the report stayed off Factory: the readinessReportUpload setting is never, the user declined, nobody could be asked, Airgap Mode, or the upload request failed.'
+        ),
+      localPath: z
+        .string()
+        .nullable()
+        .describe(
+          "Where the report was saved in the repository's .factory directory; null when saving it failed too."
+        ),
+      localError: z
+        .string()
+        .optional()
+        .describe('Why saving locally failed, when localPath is null.'),
+    }),
+  ]),
+};
+
 export const lsCliSchema = z.object({
   directory_path: z
     .string()
@@ -1017,10 +699,10 @@ export const grepSearchCliToolSchema = z.object({
       'Absolute path to a file or directory to search in. If not specified, searches in the current working directory.'
     ),
   glob_pattern: z
-    .string()
+    .union([z.string(), z.array(z.string())])
     .optional()
     .describe(
-      'Glob pattern to filter files. Example: "*.js" for JavaScript files, "**/*.tsx" for React components. Maps to ripgrep --glob parameter.'
+      'Glob pattern or array of glob patterns to filter files. Examples: "*.js" for JavaScript files, ["*.ts", "*.tsx"] for TypeScript files. Each maps to a ripgrep --glob parameter.'
     ),
   output_mode: z
     .enum(['file_paths', 'content'])
@@ -1133,13 +815,44 @@ export const searchSessionsCliToolSchema = z
 /** Sanitized compact text returned by SearchSessions. */
 export const searchSessionsResultSchema = z.string();
 
+export const readSessionCliToolSchema = z
+  .object({
+    session: z
+      .string()
+      .min(1)
+      .describe(
+        'Session ID or Factory session link, such as https://app.factory.ai/sessions/<id>.'
+      ),
+    cursor: z
+      .string()
+      .min(1)
+      .optional()
+      .describe(
+        'Cursor from the previous ReadSession result, to read older messages.'
+      ),
+  })
+  .strict();
+
+/** Sanitized transcript text returned by ReadSession. */
+export const readSessionResultSchema = z.string();
+
 const AGENT_RISK_GUIDANCE = getExecuteRiskGuidance(ExecuteRiskAudience.Agent);
-const RISK_LEVEL_DESCRIPTION = [
-  `REQUIRED: Choose the appropriate risk level for this command. ${AGENT_RISK_GUIDANCE.consequences}`,
-  AGENT_RISK_GUIDANCE.judgment.join(' '),
-  AGENT_RISK_GUIDANCE.shellSyntax.join(' '),
-  renderExecuteRiskLevels(getExecuteRiskCriteria(ExecuteRiskAudience.Agent)),
-].join('\n\n');
+
+/** The Execute `riskLevel` description; the schema below carries the default. */
+export function getExecuteRiskLevelDescription({
+  pushIsMedium = false,
+}: { pushIsMedium?: boolean } = {}): string {
+  return [
+    `REQUIRED: Choose the appropriate risk level for this command. ${AGENT_RISK_GUIDANCE.consequences}`,
+    AGENT_RISK_GUIDANCE.judgment.join(' '),
+    AGENT_RISK_GUIDANCE.shellSyntax.join(' '),
+    renderExecuteRiskLevels(
+      getExecuteRiskCriteria(ExecuteRiskAudience.Agent, { pushIsMedium })
+    ),
+  ].join('\n\n');
+}
+
+const RISK_LEVEL_DESCRIPTION = getExecuteRiskLevelDescription();
 
 const executeCliSchema = z.object({
   summary: z
@@ -1161,9 +874,15 @@ Examples:
   command: z.string().describe('The command to execute'),
   timeout: z
     .number()
+    .max(
+      EXECUTE_TIMEOUT_MAX_SECONDS,
+      `must be at most ${EXECUTE_TIMEOUT_MAX_SECONDS} seconds; ${EXECUTE_TIMEOUT_LONGER_JOBS}`
+    )
     .optional()
     .default(60)
-    .describe('Timeout in seconds (default: 60)'),
+    .describe(
+      `Timeout in seconds (default: 60, max: ${EXECUTE_TIMEOUT_MAX_SECONDS}; ${EXECUTE_TIMEOUT_LONGER_JOBS})`
+    ),
   riskLevelReason: z.string().default('High risk command'),
   riskLevel: z
     .nativeEnum(RiskLevel)
@@ -1171,7 +890,7 @@ Examples:
     .describe(RISK_LEVEL_DESCRIPTION),
 });
 
-export type ExecuteCliParams = z.infer<typeof executeCliSchema>;
+type ExecuteCliParams = z.infer<typeof executeCliSchema>;
 
 export const executeCliWithBackgroundSchema = executeCliSchema.extend({
   fireAndForget: z
@@ -1179,7 +898,7 @@ export const executeCliWithBackgroundSchema = executeCliSchema.extend({
     .optional()
     .default(false)
     .describe(
-      'Run command in background without waiting for completion. After start, note the printed PID and temp log path, run `sleep <seconds>` and Read that file to inspect output, and stop the process later with `kill <pid>`.'
+      'Run command in background without waiting for completion. The PID and temp log path are returned. Read that file to inspect output, and stop the process later with `kill <pid>`.'
     ),
 });
 
@@ -1276,55 +995,53 @@ export type ApplyPatchCliParams = z.infer<typeof applyPatchCliSchema>;
 // AskUser schema
 // ---------------------------------------------------------------------------
 
-export const askUserSchema = z
-  .object({
-    questionnaire: z
-      .string()
-      .describe(
-        `A plain-text questionnaire to ask the user. Use this format (no headers or code fences):\n\n` +
-          `1. [question] Which features do you want to enable? (multi)\n` +
-          `[topic] Features\n` +
-          `[option] Auth handling\n` +
-          `[option] Login Page\n\n` +
-          `2. [question] Which library should we use for date formatting?\n` +
-          `[topic] Library\n` +
-          `[option] Library ABC\n` +
-          `[option] Library BlaBla\n\n` +
-          `Notes:\n` +
-          `- 1-4 questions\n` +
-          `- 2-4 options per question\n` +
-          `- [topic] is a short label for the UI navigation bar; multi-word topics will be normalized (e.g., "My Topic" → "My-Topic")\n` +
-          `- Decide per question whether the user may select multiple options; end the [question] line with (multi) to allow it ("select all that apply" style). Omit (multi) for single-choice questions. Single and multi questions can be mixed in one call.\n` +
-          `- Do NOT include an 'Own answer' option; the UI provides it automatically\n` +
-          `- Keep option labels short; for single-choice questions they must be mutually exclusive, for (multi) questions they may be combinable\n`
-      ),
-  })
-  .strict();
+/**
+ * The plain-text `questionnaire` shape AskUser took before every model was
+ * offered `questions`. It is accepted, never offered, so a call already saved
+ * in a session still runs when it is resumed.
+ */
+const askUserQuestionnaireSchema = z.object({ questionnaire: z.string() });
 
-export type AskUserToolInput = z.infer<typeof askUserSchema>;
+/**
+ * Fields older calls carried, which a model resuming a saved session may
+ * copy: `blocking`, from when the model chose whether the call blocks, and a
+ * top-level `context`, from before per-question context. The strict
+ * questionnaire schema accepts both so it does not fail the call (the
+ * questions schema strips unknown keys), and they are ignored: the session
+ * decides whether the call blocks, and the protocol has no top-level context.
+ */
+const askUserLegacyFields = {
+  blocking: z.unknown().optional(),
+  context: z.unknown().optional(),
+};
 
-// ---------------------------------------------------------------------------
-// ProposeWorkstream schema
-// ---------------------------------------------------------------------------
+/**
+ * The thread a question waits in. Advertised only to an orchestrator that
+ * posts in threads, so the offered schema does not list it. One schema
+ * validates every session's calls, so it passes validation everywhere; the
+ * executor drops it for a session that was not offered it.
+ */
+const askUserThreadIdFields = {
+  threadId: z.string().optional(),
+};
 
-export const proposeWorkstreamSchema = z
-  .object({
-    proposal: SoftwareFactoryWorkstreamProposalSchema.describe(
-      'The researched, editable Software Factory workstream proposal. Keep requestId from the creation kickoff and sessionId from this session.'
-    ),
-  })
-  .strict();
+/** What the executor accepts: the offered questions shape or a saved call's questionnaire. */
+export const askUserInputSchema = z.union([
+  askUserQuestionnaireSchema
+    .extend({ ...askUserLegacyFields, ...askUserThreadIdFields })
+    .strict(),
+  askUserQuestionsInputSchema.extend(askUserThreadIdFields),
+]);
 
-export type ProposeWorkstreamToolInput = z.infer<
-  typeof proposeWorkstreamSchema
->;
+export type AskUserToolInput = z.infer<typeof askUserInputSchema>;
+
+/** ToolSearch's `query` parameter doc, in the words of the listing the model reads. */
+export function toolSearchQueryDoc({ one, many }: ToolListingWording): string {
+  return `Query to load deferred tool schemas. Either "select:<${one}>[,<${one}>...]" with exact ${many} from the "Deferred tools:" system reminder, or keywords (e.g. "linear issue"; prefix a term with "+" to require it in the tool ${one}, e.g. "+slack send") that match words in tool ${many} and auto-load the best matches.`;
+}
 
 export const toolSearchSchema = z.object({
-  query: z
-    .string()
-    .describe(
-      'Query to load deferred tool schemas. Either "select:<name>[,<name>...]" with exact names from the "Deferred tools:" system reminder, or keywords (e.g. "linear issue"; prefix a term with "+" to require it in the tool name, e.g. "+slack send") that match words in tool names and auto-load the best matches.'
-    ),
+  query: z.string().describe(toolSearchQueryDoc(TOOL_NAME_LISTING_WORDING)),
   max_results: z
     .number()
     .int()
@@ -1340,10 +1057,6 @@ export type ToolSearchParams = z.infer<typeof toolSearchSchema>;
 export const sessionModelUpgradeCliSchema = z
   .object({})
   .describe('No input parameters.');
-
-export type SessionModelUpgradeCliParams = z.infer<
-  typeof sessionModelUpgradeCliSchema
->;
 
 export const sessionModelUpgradeOutputSchema = z
   .string()

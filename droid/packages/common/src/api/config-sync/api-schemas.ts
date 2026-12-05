@@ -78,10 +78,13 @@ const payloadFile = ConfigRevisionFileReadSchema.extend({
 /** Exact bytes use canonical padded base64; the server verifies length and SHA-256. */
 export const ConfigPayloadFileSchema = payloadFile.extend({
   ...ConfigRevisionFileSchema.shape,
+  // One character class plus a length check: a repeated four-character group
+  // backtracks far longer in JavaScriptCore than in V8 on megabyte inputs.
   contentBase64: z
     .string()
     .max(4 * Math.ceil(CONFIG_SYNC_MAX_FILE_BYTES / 3))
-    .regex(/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/),
+    .regex(/^[A-Za-z0-9+/]*={0,2}$/)
+    .refine((value) => value.length % 4 === 0),
 });
 
 /** A publication always replaces the complete live item, never a file subset. */

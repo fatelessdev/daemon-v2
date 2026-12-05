@@ -265,7 +265,11 @@ export function applyExitSpoolRequest(request: ExitSpoolRequest): void {
       // Telemetry waits for the next session's courier; a process still
       // running or a write the backend never acknowledged does not.
       if (
-        request.envelopes.some(({ kind }) => kind !== ExitEnvelopeKind.Http)
+        request.envelopes.some(
+          ({ kind }) =>
+            kind !== ExitEnvelopeKind.Http &&
+            kind !== ExitEnvelopeKind.CustomerHttp
+        )
       ) {
         spawnExitCourier();
       }
@@ -278,10 +282,13 @@ export function applyExitSpoolRequest(request: ExitSpoolRequest): void {
   }
 }
 
-let exitSpoolHost = (request: ExitSpoolRequest): Promise<void> => {
+const defaultExitSpoolHost = async (
+  request: ExitSpoolRequest
+): Promise<void> => {
   applyExitSpoolRequest(request);
-  return Promise.resolve();
 };
+
+let exitSpoolHost = defaultExitSpoolHost;
 
 /**
  * Routes this process's spool requests to `host`: a sealed whole-process
@@ -293,11 +300,14 @@ export function setExitSpoolHost(
   exitSpoolHost = host;
 }
 
-/** Carries out `request` wherever this process's spool host is. */
-export function submitExitSpoolRequest(
+/**
+ * Carries out `request` wherever this process's spool host is. Every
+ * failure, a host's synchronous throw included, rejects the returned promise.
+ */
+export async function submitExitSpoolRequest(
   request: ExitSpoolRequest
 ): Promise<void> {
-  return exitSpoolHost(request);
+  await exitSpoolHost(request);
 }
 
 /**
@@ -430,16 +440,28 @@ async function sealExitEnvelopes(
   }
   const sealed: ExitEnvelope[] = [];
   let unbindable = 0;
+  let unnamed = 0;
   for (const envelope of inOrganization) {
     const bound = bindUnboundAccount(envelope, userId);
     const dropped = requestCount(envelope) - requestCount(bound);
     unbindable += dropped;
     if (dropped > 0 && requestCount(bound) === 0) continue;
-    sealed.push({
-      ...bound,
-      createdAtMs: envelope.createdAtMs,
-      organizationId,
-    });
+    const { createdAtMs } = envelope;
+    if (bound.kind !== ExitEnvelopeKind.CustomerHttp) {
+      sealed.push({ ...bound, createdAtMs, organizationId });
+    } else if (bound.source) {
+      const { source } = bound;
+      sealed.push({ ...bound, source, createdAtMs, organizationId });
+    } else {
+      unnamed += 1;
+    }
+  }
+  if (unnamed > 0) {
+    logWarnOnce(
+      'exit-spool-source-unnamed',
+      'Dropped customer telemetry whose collector came from managed settings with no named source',
+      { source: 'exit-courier', count: unnamed }
+    );
   }
   if (unbindable > 0) {
     logWarnOnce(
@@ -518,6 +540,12 @@ export async function dispatchExitEnvelopes(
 
 let openSpool: ExitSpool | undefined;
 
+/** Resets the open spool and host; source owners unregister their own sources. */
+export function _resetExitSpoolForTests(): void {
+  openSpool = undefined;
+  exitSpoolHost = defaultExitSpoolHost;
+}
+
 /** Starts the handoff: from here on, owners spool instead of awaiting. */
 export function openExitSpool(): ExitSpool {
   openSpool ??= new ExitSpool();
@@ -534,8 +562,8 @@ export function getExitSpool(): ExitSpool | undefined {
  * process that crashed after sealing, a courier killed mid-delivery, or a
  * courier that failed to spawn.
  */
-export function dispatchOrphanedExitSpools(): Promise<void> {
-  return submitExitSpoolRequest({
+export async function dispatchOrphanedExitSpools(): Promise<void> {
+  await submitExitSpoolRequest({
     operation: ExitSpoolOperation.DispatchOrphans,
   });
 }

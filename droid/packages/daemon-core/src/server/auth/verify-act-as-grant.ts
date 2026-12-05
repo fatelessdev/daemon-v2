@@ -39,8 +39,9 @@ export async function verifyActAsGrantViaBackend({
   runtimeAuthConfig: RuntimeAuthConfig;
   /**
    * Declares that this daemon enforces the shared-session scope of a grant
-   * presented as `sharedSessionGrant`. Sent only when true, so backends that
-   * predate the field never see it.
+   * presented as `sharedSessionGrant`, the member role in that scope
+   * included. Sent only when true, so backends that predate the field never
+   * see it.
    */
   sharedSessionScope?: boolean;
   /**
@@ -62,7 +63,14 @@ export async function verifyActAsGrantViaBackend({
           body: {
             grant,
             reverify,
-            ...(sharedSessionScope && { sharedSessionScope }),
+            ...(sharedSessionScope &&
+              ({
+                sharedSessionScope,
+                enforcesMemberRoles: true,
+              } satisfies Pick<
+                VerifyActAsGrantRequest,
+                'sharedSessionScope' | 'enforcesMemberRoles'
+              >)),
           },
         }
       ),

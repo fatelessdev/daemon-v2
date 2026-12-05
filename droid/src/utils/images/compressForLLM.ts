@@ -1,25 +1,91 @@
 import jpeg from 'jpeg-js';
+import { GifReader } from 'omggif';
 import { PNG } from 'pngjs';
 
 import { MetaError } from '@factory/logging/errors';
 
 import {
+  MAX_INLINE_GIF_DECODED_BYTES,
+  MAX_INLINE_GIF_FRAMES,
   MAX_LLM_IMAGE_DIMENSION_PX,
   MAX_LLM_IMAGE_SIZE_BYTES,
 } from '@/utils/images/constants';
+import { DecodableImageMediaType } from '@/utils/images/enums';
 import type {
   CompressedImageResult,
+  GifFrame,
   ImageCompressionOptions,
+  RgbaImage,
 } from '@/utils/images/types';
 
-interface RgbaImage {
-  data: Uint8Array;
-  width: number;
-  height: number;
+export function isDecodableImageMediaType(
+  mediaType: string
+): mediaType is DecodableImageMediaType {
+  return Object.values<string>(DecodableImageMediaType).includes(mediaType);
 }
 
-function decodeImage(buffer: Buffer, mimeType: string): RgbaImage {
+/**
+ * Yields fully composited GIF canvases, reusing the pixel buffer between yields.
+ * Consume each frame before advancing. Over-budget animations yield only frame 0.
+ */
+export function* decodeGifFrames(
+  buffer: Buffer,
+  maxFrames = MAX_INLINE_GIF_FRAMES
+): Generator<GifFrame> {
+  const reader = new GifReader(buffer);
+  const { width, height } = reader;
+  const frameBytes = width * height * 4;
+  if (!width || !height || reader.numFrames() === 0) {
+    throw new MetaError('GIF has no image canvas or frames');
+  }
+  if (frameBytes > MAX_INLINE_GIF_DECODED_BYTES) {
+    throw new MetaError('GIF canvas exceeds the decoded-byte budget');
+  }
+  const frameCount =
+    reader.numFrames() > maxFrames ||
+    frameBytes * reader.numFrames() > MAX_INLINE_GIF_DECODED_BYTES
+      ? 1
+      : reader.numFrames();
+  // Starts, and disposal 2 restores, transparent: browsers ignore the
+  // logical-screen background color, so GIFs are authored against that.
+  const data = new Uint8Array(frameBytes);
+
+  for (let index = 0; index < frameCount; index += 1) {
+    const frame = reader.frameInfo(index);
+    if (frame.x + frame.width > width || frame.y + frame.height > height) {
+      throw new MetaError('GIF frame extends outside its canvas');
+    }
+    const previous =
+      frame.disposal === 3 && index + 1 < frameCount ? data.slice() : undefined;
+    // omggif writes opaque pixels only; transparent indices keep the canvas.
+    reader.decodeAndBlitFrameRGBA(index, data);
+    yield {
+      data,
+      width,
+      height,
+      // A zero GIF delay is unspecified; avoid Kitty's gapless/root-skip state.
+      delayMs: frame.delay === 0 ? 100 : frame.delay * 10,
+    };
+    if (index + 1 === frameCount) return;
+    if (previous) {
+      data.set(previous);
+    } else if (frame.disposal === 2) {
+      for (let y = frame.y; y < frame.y + frame.height; y += 1) {
+        const row = (y * width + frame.x) * 4;
+        data.fill(0, row, row + frame.width * 4);
+      }
+    }
+  }
+}
+
+export function decodeImage(buffer: Buffer, mimeType: string): RgbaImage {
   const normalizedMime = mimeType.toLowerCase();
+
+  if (normalizedMime === 'image/gif') {
+    const frame = decodeGifFrames(buffer, 1).next().value;
+    if (!frame) throw new MetaError('GIF has no frames');
+    return frame;
+  }
 
   if (normalizedMime === 'image/jpeg' || normalizedMime === 'image/jpg') {
     const decoded = jpeg.decode(buffer, { useTArray: true });
@@ -46,26 +112,28 @@ function decodeImage(buffer: Buffer, mimeType: string): RgbaImage {
   }
 
   throw new MetaError(
-    'Unsupported image type for compression. Only PNG and JPEG images are supported.',
+    'Unsupported image type for compression. Only PNG, JPEG and GIF images are supported.',
     { type: mimeType }
   );
 }
 
 /**
- * Averages every source pixel that falls inside a destination pixel's
- * footprint. Point sampling would discard whole source rows/columns, which
- * erases the 1px glyph stems in screenshots of terminals, diagrams and tables
- * — exactly the images the Read tool is asked to transcribe.
+ * Scales the image down by `scale` (at most 1), averaging every source pixel
+ * that falls inside a destination pixel's footprint. Point sampling would
+ * discard whole source rows/columns, which erases the 1px glyph stems in
+ * screenshots of terminals, diagrams and tables — exactly the images the Read
+ * tool is asked to transcribe.
  */
-function resizeImageBoxFilter(src: RgbaImage, maxDimension: number): RgbaImage {
+export function downscaleImageBoxFilter(
+  src: RgbaImage,
+  scale: number
+): RgbaImage {
   const { width, height, data } = src;
-  const maxSide = Math.max(width, height);
 
-  if (maxSide <= maxDimension) {
+  if (scale >= 1) {
     return src;
   }
 
-  const scale = maxDimension / maxSide;
   const newWidth = Math.max(1, Math.round(width * scale));
   const newHeight = Math.max(1, Math.round(height * scale));
 
@@ -154,7 +222,7 @@ function encodeJpeg(image: RgbaImage, quality: number): Buffer {
   return Buffer.from(encoded.data);
 }
 
-function encodePng(image: RgbaImage): Buffer {
+export function encodePng(image: RgbaImage): Buffer {
   const png = new PNG({ width: image.width, height: image.height });
   png.data = Buffer.from(image.data);
   return PNG.sync.write(png);
@@ -177,8 +245,10 @@ export async function compressImageForLLM(
   const decoded = decodeImage(buffer, canonicalMimeType);
   const needsResize = Math.max(decoded.width, decoded.height) > maxDimensionPx;
 
+  // Providers take still GIFs at best, so a GIF always leaves as a still PNG.
   if (
     options?.keepOriginalWithinLimits &&
+    canonicalMimeType !== 'image/gif' &&
     !needsResize &&
     originalSize <= maxSizeBytes
   ) {
@@ -192,7 +262,10 @@ export async function compressImageForLLM(
 
   // Resize only if necessary
   const imageToEncode = needsResize
-    ? resizeImageBoxFilter(decoded, maxDimensionPx)
+    ? downscaleImageBoxFilter(
+        decoded,
+        maxDimensionPx / Math.max(decoded.width, decoded.height)
+      )
     : decoded;
 
   // Try to keep original format first
@@ -200,7 +273,7 @@ export async function compressImageForLLM(
   let currentBuffer: Buffer;
   let currentContentType: string;
 
-  if (canonicalMimeType === 'image/png') {
+  if (canonicalMimeType === 'image/png' || canonicalMimeType === 'image/gif') {
     currentBuffer = encodePng(imageToEncode);
     currentContentType = 'image/png';
   } else {

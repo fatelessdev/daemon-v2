@@ -7,24 +7,24 @@
  * the payload is a `ConfigOption[]` (top-level array). Each option declares
  * `type: "select"`, a `category` (we use the spec's reserved
  * `"mode"` / `"model"` / `"thought_level"`), and an `options` list of
- * `{ value, name, description? }` entries.
+ * `{ value, name, description? }` entries. Model entries also carry the
+ * catalog's reasoning metadata in `_meta.factory`.
  *
- * `reasoning_effort.options` is model-dependent: the active model decides
- * which efforts are advertised, so a `model` change is expected to fire a
- * subsequent `config_option_update` carrying the refreshed reasoning options.
+ * `reasoning_effort.options` is model-dependent: the active model's catalog
+ * entry decides which efforts are advertised, so a `model` change is
+ * expected to fire a subsequent `config_option_update` carrying the
+ * refreshed reasoning options.
  */
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import { AutonomyMode } from '@factory/droid-sdk-core/protocol/shared';
-import { logWarn } from '@factory/logging';
-import { getModelConfig, isAvailableInCLI } from '@factory/utils/llm';
+import { REASONING_EFFORT_LABELS } from '@factory/utils/llm';
+import { resolveAllowedReasoningEffort } from '@factory/utils/models/policy';
 
 import {
   AUTONOMY_LEVEL_LABELS,
   CONFIG_OPTION_AUTONOMY_LEVEL,
   CONFIG_OPTION_MODEL,
   CONFIG_OPTION_REASONING_EFFORT,
-  DEFAULT_REASONING_EFFORTS,
-  REASONING_EFFORT_LABELS,
 } from '@/acp/session/constants';
 import {
   getAllowedAcpAutonomyModes,
@@ -32,45 +32,40 @@ import {
 } from '@/acp/session/modes';
 import type {
   ConfigOption,
+  ConfigOptionValue,
   ConfigOptionsModelEntry,
   ConfigOptionsState,
 } from '@/acp/session/types';
 
-/**
- * Get the reasoning effort values advertised for the given model.
- *
- * Built-in models route through the shared `getModelConfig()` registry,
- * which is the same source `droid exec --help` prints. Custom/BYOK models
- * fall back to a sensible default set.
- */
-export function getSupportedReasoningEfforts(
-  modelId: string
-): ReasoningEffort[] {
-  if (!isAvailableInCLI(modelId)) {
-    return DEFAULT_REASONING_EFFORTS;
-  }
-  try {
-    return getModelConfig(modelId).supportedReasoningEfforts;
-  } catch (error) {
-    logWarn(
-      '[Daemon] ACP failed to read supported reasoning efforts for model',
-      {
-        cause: error,
-        modelId,
-      }
-    );
-    return DEFAULT_REASONING_EFFORTS;
-  }
-}
-
 function buildReasoningEffortOption(
   modelId: string,
-  currentValue: ReasoningEffort
+  savedValue: ReasoningEffort,
+  availableModels: ConfigOptionsModelEntry[]
 ): ConfigOption {
-  const supported = getSupportedReasoningEfforts(modelId);
-  const effortSet = supported.includes(currentValue)
+  // A model missing from the catalog advertises only its current effort,
+  // matching the model option, which then lists only the current model.
+  const entry = availableModels.find((model) => model.modelId === modelId);
+  const supported = entry?._meta.factory.supportedReasoningEfforts ?? [];
+  // The saved level stays current, so a client that writes it back keeps it.
+  // When the organization disabled it, its own option names the level the
+  // turn runs; the other disabled levels are not offered.
+  const disabled = entry?._meta.factory.disabledReasoningEfforts ?? [];
+  const runsAs =
+    entry && disabled.includes(savedValue)
+      ? resolveAllowedReasoningEffort(
+          {
+            supported: [...supported, ...disabled],
+            default: entry._meta.factory.defaultReasoningEffort,
+          },
+          savedValue,
+          disabled
+        )
+      : savedValue;
+  const effortSet = supported.includes(savedValue)
     ? supported
-    : [...supported, currentValue];
+    : [...supported, savedValue];
+  const label = (effort: ReasoningEffort) =>
+    REASONING_EFFORT_LABELS[effort] ?? effort;
 
   return {
     id: CONFIG_OPTION_REASONING_EFFORT,
@@ -79,10 +74,13 @@ function buildReasoningEffortOption(
       'Controls how much thinking the model performs before responding. The available options depend on the selected model.',
     category: 'thought_level',
     type: 'select',
-    currentValue,
+    currentValue: savedValue,
     options: effortSet.map((effort) => ({
       value: effort,
-      name: REASONING_EFFORT_LABELS[effort] ?? effort,
+      name:
+        effort === savedValue && runsAs !== savedValue
+          ? `${label(effort)}, runs as ${label(runsAs)}: disabled by your organization`
+          : label(effort),
     })),
   };
 }
@@ -121,10 +119,11 @@ function buildModelOption(
   currentValue: string,
   availableModels: ConfigOptionsModelEntry[]
 ): ConfigOption {
-  const options = availableModels.map((m) => ({
+  const options: ConfigOptionValue[] = availableModels.map((m) => ({
     value: m.modelId,
     name: m.name,
     ...(m.description ? { description: m.description } : {}),
+    _meta: m._meta,
   }));
 
   // Per spec the `currentValue` MUST appear in `options`. If the caller
@@ -166,7 +165,11 @@ export function buildConfigOptions(params: {
       params.availableAutonomyModes
     ),
     buildModelOption(params.modelId, params.availableModels),
-    buildReasoningEffortOption(params.modelId, params.reasoningEffort),
+    buildReasoningEffortOption(
+      params.modelId,
+      params.reasoningEffort,
+      params.availableModels
+    ),
   ];
 }
 

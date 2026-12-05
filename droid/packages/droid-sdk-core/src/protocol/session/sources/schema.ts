@@ -53,6 +53,18 @@ const JiraSourceSchema = z.object({
   taskId: z.string().nullish(),
 });
 
+export const MicrosoftTeamsConversationTypeSchema = z.enum([
+  'personal',
+  'groupChat',
+  'channel',
+]);
+
+export const GoogleChatSpaceTypeSchema = z.enum([
+  'SPACE',
+  'GROUP_CHAT',
+  'DIRECT_MESSAGE',
+]);
+
 const MicrosoftTeamsSourceSchema = z.object({
   platform: z.literal(SessionPlatform.MicrosoftTeams),
   tenantId: z.string(),
@@ -70,7 +82,7 @@ const MicrosoftTeamsSourceSchema = z.object({
    */
   serviceUrl: z.string(),
   /** Bot Framework conversation type from the inbound activity. */
-  conversationType: z.enum(['personal', 'groupChat', 'channel']).nullish(),
+  conversationType: MicrosoftTeamsConversationTypeSchema.nullish(),
   /**
    * Root message id of the channel thread the session is anchored to
    * (`threadTs` analogue). Null in personal and group chats, which have
@@ -96,11 +108,15 @@ const GoogleChatSourceSchema = z.object({
   customerId: z.string(),
   /** Chat space resource name (`spaces/{space}`). */
   spaceName: z.string(),
-  spaceType: z.enum(['SPACE', 'GROUP_CHAT', 'DIRECT_MESSAGE']).nullish(),
+  spaceType: GoogleChatSpaceTypeSchema.nullish(),
   /** Thread resource name (`spaces/{space}/threads/{thread}`). */
   threadName: z.string().nullish(),
   /** Chat user resource name (`users/{user}`) of the initiating user. */
   userId: z.string().nullish(),
+});
+
+const IMessageSourceSchema = z.object({
+  platform: z.literal(SessionPlatform.IMessage),
 });
 
 const ReadinessRemediationSourceSchema = z.object({
@@ -199,6 +215,16 @@ const GoogleChatSessionSourceSchema = GoogleChatSourceSchema.extend({
   delegationSessionId: z.string(),
 });
 
+const IMessageSessionSourceSchema = IMessageSourceSchema.extend({
+  /**
+   * The Factory user id of the person texting, never the provider's chat
+   * id. One iMessage delegation per user in an organization: the provider
+   * can move a recipient to another line, which changes the chat id, and
+   * the texts must still land in the same session.
+   */
+  delegationSessionId: z.string(),
+});
+
 export const SessionSourceSchema = z.discriminatedUnion('platform', [
   SlackSessionSourceSchema,
   WebSessionSourceSchema,
@@ -208,6 +234,7 @@ export const SessionSourceSchema = z.discriminatedUnion('platform', [
   LinearSessionSourceSchema,
   MicrosoftTeamsSessionSourceSchema,
   GoogleChatSessionSourceSchema,
+  IMessageSessionSourceSchema,
   ReadinessRemediationSourceSchema, // No delegationSessionId needed
   ReadinessEvaluationSourceSchema, // No delegationSessionId needed
   AutomationSourceSchema, // No delegationSessionId needed
@@ -231,6 +258,7 @@ export type LinearSource = z.infer<typeof LinearSourceSchema>;
 export type JiraSource = z.infer<typeof JiraSourceSchema>;
 export type MicrosoftTeamsSource = z.infer<typeof MicrosoftTeamsSourceSchema>;
 export type GoogleChatSource = z.infer<typeof GoogleChatSourceSchema>;
+export type IMessageSource = z.infer<typeof IMessageSourceSchema>;
 export type ReadinessRemediationSource = z.infer<
   typeof ReadinessRemediationSourceSchema
 >;
@@ -253,6 +281,7 @@ export type PlatformSource =
   | LinearSource
   | MicrosoftTeamsSource
   | GoogleChatSource
+  | IMessageSource
   | ReadinessRemediationSource
   | ReadinessEvaluationSource
   | AutomationSource

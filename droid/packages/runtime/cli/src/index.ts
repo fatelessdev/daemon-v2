@@ -1,13 +1,27 @@
-import { existsSync } from 'fs';
+import fs, { existsSync } from 'fs';
 import path from 'path';
 
+import shellquote from 'shell-quote';
+
 import { getFactoryDirName } from '@factory/utils/environment';
+import { getErrorCode } from '@factory/utils/errors/errorCode';
 
 import { DroidCommandSource } from './enums';
 import { getFactoryHome } from './home';
 
-import type { DroidCommand, ResolvedDroidCommand } from './types';
+import type {
+  DroidCommand,
+  ResolvedDroidCommand,
+  ScriptLogDirectory,
+} from './types';
 
+export {
+  combineTrustedCertificates,
+  parseCertificates,
+  parseExtraCaCertsValue,
+  readExtraCaCertificates,
+} from './certificates';
+export { EXTRA_CA_ENV_VARS } from './constants';
 export { getFactoryHomeOverride } from './environment';
 export { getFactoryHome } from './home';
 
@@ -176,4 +190,157 @@ export function resolveDroidCommandWithSource(
  */
 export function resolveDroidCommand(isDevelopment: boolean): DroidCommand {
   return resolveDroidCommandWithSource(isDevelopment).command;
+}
+
+// PowerShell reads the typographic single quotes as `'` too, so those are
+// doubled as well.
+function quotePowerShellLiteral(value: string): string {
+  return `'${value.replace(/['\u2018\u2019\u201A\u201B]/g, '$&$&')}'`;
+}
+
+/**
+ * `command` as text for an agent to run in its Execute tool, which uses
+ * PowerShell on Windows and a POSIX shell elsewhere. PowerShell reads a line
+ * that starts with a quoted path as a string, so it needs the call operator.
+ */
+export function formatDroidCommandForShell(command: DroidCommand): string {
+  const argv = [command.execPath, ...command.prefixArgs];
+  if (process.platform !== 'win32') return shellquote.quote(argv);
+  return `& ${argv.map(quotePowerShellLiteral).join(' ')}`;
+}
+
+interface ScriptLogFile {
+  filePath: string;
+  size: number;
+  mtimeMs: number;
+}
+
+/** Stat one log; a log another prune removed since the readdir is absent, not an error. */
+async function statScriptLog(
+  filePath: string,
+  readStat: (target: string) => Promise<fs.Stats>
+): Promise<fs.Stats | undefined> {
+  try {
+    return await readStat(filePath);
+  } catch (error) {
+    if (getErrorCode(error) === 'ENOENT') return undefined;
+    throw error;
+  }
+}
+
+async function listScriptLogs(
+  directory: string,
+  keep?: string,
+  readStat: (filePath: string) => Promise<fs.Stats> = fs.promises.stat
+): Promise<ScriptLogFile[]> {
+  const names = await fs.promises.readdir(directory);
+  const files = await Promise.all(
+    names.map(async (name) => {
+      const filePath = path.join(directory, name);
+      if (filePath === keep) return [];
+      const stat = await statScriptLog(filePath, readStat);
+      return stat?.isFile()
+        ? [{ filePath, size: stat.size, mtimeMs: stat.mtimeMs }]
+        : [];
+    })
+  );
+  return files.flat();
+}
+
+/** Whether this unlink removed the log or another prune had already removed it. */
+type ScriptLogUnlink = 'removed' | 'already-absent';
+
+async function unlinkScriptLog(filePath: string): Promise<ScriptLogUnlink> {
+  try {
+    await fs.promises.unlink(filePath);
+    return 'removed';
+  } catch (error) {
+    if (getErrorCode(error) === 'ENOENT') return 'already-absent';
+    throw error;
+  }
+}
+
+/**
+ * Keep newest logs within the writer's budget; return unprotected bytes retained.
+ * Protection is read once per run of decisions and again after each awaited
+ * removal, the only point where another Script can come to name a log.
+ */
+export async function pruneScriptLogs({
+  directory,
+  protection,
+  keep,
+  maxBytes,
+}: ScriptLogDirectory & { keep: string; maxBytes: number }): Promise<number> {
+  const files = await listScriptLogs(directory, keep);
+  files.sort((left, right) => right.mtimeMs - left.mtimeMs);
+  let snapshot: ReturnType<typeof protection> | undefined;
+  const isProtected = (filePath: string) => {
+    snapshot ??= protection();
+    return snapshot(filePath);
+  };
+  const protectedBytes = files.reduce(
+    (total, file) => (isProtected(file.filePath) ? total + file.size : total),
+    0
+  );
+  let removableBytes = 0;
+  for (const file of files) {
+    if (isProtected(file.filePath)) continue;
+    if (protectedBytes + removableBytes + file.size <= maxBytes) {
+      removableBytes += file.size;
+    } else {
+      await unlinkScriptLog(file.filePath);
+      snapshot = undefined;
+    }
+  }
+  return removableBytes;
+}
+
+/** Re-stat and re-read protection right before unlinking: both may have changed since the scan. */
+async function expireScriptLog(
+  filePath: string,
+  before: number,
+  protection: ScriptLogDirectory['protection']
+): Promise<number> {
+  const stat = await statScriptLog(filePath, fs.promises.lstat);
+  if (!stat?.isFile() || stat.mtimeMs >= before || protection()(filePath)) {
+    return 0;
+  }
+  // Bytes another prune freed are not this pass's to report.
+  return (await unlinkScriptLog(filePath)) === 'removed' ? stat.size : 0;
+}
+
+/**
+ * Expire old inactive logs without creating files; return estimated bytes unlinked.
+ * Protection is read once per run of decisions and dropped after each awaited
+ * expiry, which re-reads it itself between its stat and its unlink.
+ */
+export async function expireScriptLogs({
+  directory,
+  protection,
+  before,
+}: ScriptLogDirectory & { before: number }): Promise<number> {
+  if (!(await fs.promises.lstat(directory)).isDirectory()) return 0;
+  const files = await listScriptLogs(directory, undefined, fs.promises.lstat);
+  files.sort(
+    (left, right) =>
+      left.mtimeMs - right.mtimeMs ||
+      left.filePath.localeCompare(right.filePath)
+  );
+  let snapshot: ReturnType<typeof protection> | undefined;
+  const isProtected = (filePath: string) => {
+    snapshot ??= protection();
+    return snapshot(filePath);
+  };
+  let reclaimedBytes = 0;
+  for (const file of files) {
+    if (
+      !file.filePath.endsWith('.log') ||
+      file.mtimeMs >= before ||
+      isProtected(file.filePath)
+    )
+      continue;
+    reclaimedBytes += await expireScriptLog(file.filePath, before, protection);
+    snapshot = undefined;
+  }
+  return reclaimedBytes;
 }

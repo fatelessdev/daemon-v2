@@ -17,6 +17,7 @@ import {
   configureSessionIndexHost,
   flushSessionIndex,
 } from '@factory/runtime/session-index';
+import { waitForFeatureFlagsRefresh } from '@factory/runtime/feature-flags';
 import { startCatalogPreparation } from '@/entrypoints/bootstrap/startupBootstrap';
 import { embeddedSqliteLibraryPath } from '@/utils/sqliteEmbedded';
 
@@ -30,16 +31,22 @@ import {
 
 import chalk from 'chalk';
 
+import {
+  ExecInputFormat as InputFormat,
+  ExecOutputFormat as OutputFormat,
+} from '@factory/droid-sdk-core/protocol/shared';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { Metric } from '@factory/logging/metrics/enums';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 import {
   ExecProviderDiscoveryStatus,
   isRequiredRuntimeSettingsOverlayError,
+  startPeriodicConnectedModelProvidersRefresh,
+  syncConnectedModelProviderAvailableModelsForExec,
   syncConnectedModelProvidersForExec,
 } from '@factory/runtime/settings';
+import { isDiskFullErrno } from '@factory/utils/errors/errorCode';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
-import { InputFormat, OutputFormat } from '@/commands/enums';
 import { startExecMcpInitialization } from '@/entrypoints/exec/mcpStartup';
 import {
   resolveRipgrepPath,
@@ -61,6 +68,7 @@ import { initChangelog } from '@/services/ChangelogService';
 import { abortActiveModelInit, initModel } from '@/services/modelInit';
 import { initSentry } from '@/sentry.config';
 import { getSessionService } from '@/services/SessionService';
+import { dispatchOrphanedExitSpools } from '@/services/exitCourier/ExitSpool';
 import { clearRuntimeSettingsStartupFailure } from '@/services/diagnostics/RuntimeSettingsFailureStore';
 import { settingsService } from '@/services/SettingsService';
 import { disableColorsForNonTtyOutput } from '@/utils/command-wrapper';
@@ -74,7 +82,6 @@ import {
   getShutdownCoordinator,
   initShutdownCoordinator,
 } from '@/utils/shutdownCoordinator';
-import { writeCriticalErrorBreadcrumb } from '@/utils/criticalErrorBreadcrumb';
 import {
   isBrokenPipeWriteError,
   isBrokenTerminalWriteError,
@@ -85,7 +92,6 @@ import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { createSandboxAskCallback } from '@/sandbox/SandboxPermissionPrompt';
 import { getSandboxService } from '@/services/SandboxService';
 import {
-  getPendingWindowsUpdateLabels,
   initializeStartupTelemetry,
   markStartupFailed,
   recordStartupMilestone,
@@ -153,8 +159,10 @@ setMissionV2IdentityProvider(() =>
 
 void initSentry().catch(() => {});
 
-const { initCliTracing, classifyCliClientSurface } =
-  await import('@/telemetry/system/initCliTracing');
+const [{ initCliTracing }, { classifyCliClientSurface }] = await Promise.all([
+  import('@/telemetry/system/initCliTracing'),
+  import('@/telemetry/system/cliClientSurface'),
+]);
 await runBlockingStartupPhase(StartupPhase.TracingInit, () =>
   initCliTracing({ clientSurface: classifyCliClientSurface() })
 );
@@ -170,6 +178,11 @@ shutdownCoordinator.registerHook(
   () => flushSessionIndex(),
   { priority: SHUTDOWN_HOOK_PRIORITY.SessionIndex }
 );
+// Spools whose courier never ran or that a courier requeued wait for the next
+// session, and a host that only runs exec may never start another kind.
+void dispatchOrphanedExitSpools().catch((error: unknown) => {
+  logException(error, '[exec] Could not dispatch orphaned exit spools');
+});
 
 let isHandlingCriticalError = false;
 
@@ -198,12 +211,6 @@ async function handleCriticalError(
   isHandlingCriticalError = true;
 
   const errorObj = error instanceof Error ? error : new Error(String(error));
-  writeCriticalErrorBreadcrumb({
-    context,
-    message: formatStartupError(error),
-    stack: errorObj.stack,
-  });
-
   writeStderr(`Critical error: ${formatStartupError(error)}`);
   logException(errorObj, context);
   // Close the startup root as failed before the exit request: a crash before
@@ -246,6 +253,9 @@ process.stdout.on('error', (err: NodeJS.ErrnoException) => {
   void handleCriticalError(err, 'process.stdout error');
 });
 process.stderr.on('error', (err: NodeJS.ErrnoException) => {
+  // A full disk under a redirected stderr costs only the lost line; stdout
+  // carries the result, so it gets no such pass.
+  if (isDiskFullErrno(err)) return;
   if (isBrokenTerminalWriteError(err)) {
     void shutdownCoordinator.requestExit({
       reason: ShutdownReason.Other,
@@ -264,6 +274,13 @@ export async function run(
   servesSessionList =
     execOptions.outputFormat === OutputFormat.Acp ||
     execOptions.outputFormat === OutputFormat.AcpDaemon;
+  // A run with no input format that does not serve ACP takes one prompt and
+  // exits, so its caller can only tell an interrupted run from a finished one
+  // by the exit code. Chosen before the first await: the signal handlers are
+  // installed when this module loads.
+  if (execOptions.inputFormat === undefined && !servesSessionList) {
+    shutdownCoordinator.useSignalExitCodes();
+  }
   const servesProtocol =
     execOptions.outputFormat === OutputFormat.StreamJsonrpc ||
     execOptions.outputFormat === OutputFormat.Acp ||
@@ -329,46 +346,22 @@ export async function run(
       }
     })();
 
-    // Windows/POSIX pending update cleanup
-    if (process.platform === 'win32') {
-      const { Updater } = await import('@factory/updater');
-      const pendingResult = await withStartupLatency(
-        Metric.CLI_STARTUP_PENDING_UPDATE_APPLY_LATENCY,
-        () => Updater.applyPendingWindowsUpdate(),
-        getPendingWindowsUpdateLabels
-      );
-      if (pendingResult.applied) {
-        logInfo('[exec-startup] Applied pending Windows update', {
-          version: pendingResult.version,
-        });
-      } else if (pendingResult.error) {
-        logWarn('[exec-startup] Failed to apply pending Windows update', {
-          cause: pendingResult.error,
-        });
-      }
-    } else {
-      void import('@factory/updater')
-        .then(({ cleanupStalePreservedBinaries }) =>
-          cleanupStalePreservedBinaries()
-        )
-        .catch((error) => {
-          logException(
-            error,
-            '[exec-startup] cleanupStalePreservedBinaries failed'
-          );
-        });
-    }
+    // Delete binaries that earlier updates left behind
+    void import('@factory/updater')
+      .then(({ cleanupStalePreservedBinaries }) =>
+        cleanupStalePreservedBinaries()
+      )
+      .catch((error) => {
+        logException(
+          error,
+          '[exec-startup] cleanupStalePreservedBinaries failed'
+        );
+      });
 
-    try {
-      CliTelemetryClient.getInstance().setAuthTokenGetter(async () => {
-        const { getRuntimeAuthConfig } = await import('@/environment');
-        return getAuthToken(getRuntimeAuthConfig());
-      });
-    } catch (error) {
-      logWarn('[exec-startup] Failed to register telemetry auth getter', {
-        cause: error instanceof Error ? error.message : String(error),
-      });
-    }
+    CliTelemetryClient.getInstance().setAuthTokenGetter(async () => {
+      const { getRuntimeAuthConfig } = await import('@/environment');
+      return getAuthToken(getRuntimeAuthConfig());
+    });
 
     // The bootstrap request the command action opened verifies this
     // process's own credential and streams the flags, org policy, and
@@ -454,6 +447,32 @@ export async function run(
     // Settings init (no auto-update for exec)
     await (async () => {
       await settingsInitialized;
+      const availableModelsSource = async (signal: AbortSignal) =>
+        await requestConnectedModelProviders({
+          signal,
+          useCachedFlags: true,
+          includeAvailableModels: true,
+        });
+      const refreshAvailableModels = async (bypassCache: boolean) => {
+        if (
+          await syncConnectedModelProviderAvailableModelsForExec({
+            source: availableModelsSource,
+            bypassCache,
+            requestedModel: execOptions.model,
+          })
+        ) {
+          await settingsService.refreshFromSettingsManager({ scope: 'local' });
+        }
+      };
+      // Starts beside discovery and is not bounded by its budget: an answer
+      // that lands after startup still narrows the models of the run.
+      const availableModelsStartup = refreshAvailableModels(false).catch(
+        (error: unknown) => {
+          logInfo('[exec-startup] Connected-provider models sync skipped', {
+            cause: error,
+          });
+        }
+      );
       try {
         // Read the flags/account already loaded by startup. Discovery and
         // local propagation share one budget; never hold a protocol client
@@ -463,21 +482,28 @@ export async function run(
           async () =>
             await withTimeout(
               (async () => {
-                const discovery = await syncConnectedModelProvidersForExec({
-                  requestedModel: execOptions.model,
-                  source: async (signal) =>
-                    await requestConnectedModelProviders({
-                      signal,
-                      useCachedFlags: true,
-                    }),
-                });
-                if (
-                  discovery.status === ExecProviderDiscoveryStatus.Connected
-                ) {
-                  await settingsService.refreshFromSettingsManager({
-                    scope: 'local',
-                  });
-                }
+                await Promise.all([
+                  (async () => {
+                    const discovery = await syncConnectedModelProvidersForExec({
+                      requestedModel: execOptions.model,
+                      source: async (signal) =>
+                        (
+                          await requestConnectedModelProviders({
+                            signal,
+                            useCachedFlags: true,
+                          })
+                        )?.map(({ provider }) => provider),
+                    });
+                    if (
+                      discovery.status === ExecProviderDiscoveryStatus.Connected
+                    ) {
+                      await settingsService.refreshFromSettingsManager({
+                        scope: 'local',
+                      });
+                    }
+                  })(),
+                  availableModelsStartup,
+                ]);
               })(),
               CONNECTED_PROVIDERS_STARTUP_WAIT_MS
             )
@@ -486,6 +512,13 @@ export async function run(
         logInfo('[exec-startup] Connected-provider startup sync skipped', {
           cause: error,
         });
+      }
+      // A protocol client keeps the process up for as long as it is
+      // connected, so its models are rechecked like a daemon's.
+      if (servesProtocol) {
+        startPeriodicConnectedModelProvidersRefresh(
+          async () => await refreshAvailableModels(true)
+        );
       }
       getSessionService().initializeAutonomyFromGlobalDefaults();
       // Warmup and foreground hooks must capture the same environment and
@@ -501,9 +534,6 @@ export async function run(
       if (bootstrapOwnsWarmup) {
         initModel(execOptions.model ?? resolveActiveSessionModel().modelId);
       }
-      const { ensureBuiltInDroids } =
-        await import('@/services/droids/builtInDroids');
-      await ensureBuiltInDroids();
     })().catch((error) => {
       // A sandboxed child with a required runtime-settings overlay that failed
       // to load must fail closed (exit non-zero) rather than boot on defaults.
@@ -585,6 +615,12 @@ export async function run(
         []
       ),
     });
+    // `--workstream` is admitted by a gate, read once flags have committed
+    // rather than from a disk snapshot still being refreshed.
+    if (options.workstream) {
+      await bootstrap.featureFlags;
+      await waitForFeatureFlagsRefresh();
+    }
     try {
       await assertValidOptions(options);
       assertNoPromptInStreamingInput(execPrompt, options);
@@ -600,6 +636,15 @@ export async function run(
       markStartupFailed(error);
       await exitWithCode(1);
       return;
+    }
+
+    // A run that stays put holds its directory for its whole life from
+    // here, before anything of it starts there: a server spawned first would
+    // run in a checkout a removal can still take. A `--worktree` run holds
+    // the checkout it moves into.
+    if (finalCwdKnownAtBootstrap) {
+      const { holdAgentWorkingDirectory } = await import('@/utils/sessionCwd');
+      await holdAgentWorkingDirectory();
     }
 
     // Every configured server is one connect or spawn away; start them now
@@ -645,7 +690,7 @@ export async function run(
         await runBlockingStartupPhase(StartupPhase.CatalogReady, () =>
           withTimeout(
             Promise.all([catalog.prepared, bootstrap.featureFlags]),
-            !servesProtocol && settingsService.getBlockOnMcpLoad()
+            !servesProtocol && settingsService.getBlockOnStartupLoad()
               ? getMcpBlockingLoadTimeoutMs()
               : CONNECTOR_CATALOG_STARTUP_WAIT_MS
           )

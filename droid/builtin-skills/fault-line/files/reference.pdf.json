@@ -1,0 +1,1198 @@
+{
+  "pageSize": "A4",
+  "pageOrientation": "landscape",
+  "pageMargins": [44, 52, 44, 40],
+  "info": {
+    "title": "Fault Line risk report: Calder Global Bank",
+    "author": "Factory Fault Line",
+    "subject": "Engineering risk board pack"
+  },
+  "defaultStyle": { "font": "Roboto", "fontSize": 9, "color": "#111318" },
+  "styles": {
+    "label": { "fontSize": 6.5, "color": "#8B919B", "characterSpacing": 0.8 },
+    "labelGap": { "margin": [0, 0, 0, 4] },
+    "labelTop": { "margin": [0, 12, 0, 4] },
+    "headline": { "fontSize": 20, "lineHeight": 1.1, "margin": [0, 0, 120, 6] },
+    "lead": { "fontSize": 11, "bold": true },
+    "sub": { "fontSize": 8.5, "color": "#4A505C", "margin": [0, 2, 0, 0] },
+    "chip": {
+      "fontSize": 7,
+      "bold": true,
+      "color": "#FFFFFF",
+      "characterSpacing": 0.8,
+      "background": "#B42318"
+    },
+    "cell": { "fontSize": 8 },
+    "muted": { "fontSize": 8, "color": "#4A505C" },
+    "small": { "fontSize": 8, "lineHeight": 1.2 },
+    "note": { "fontSize": 7, "color": "#8B919B" },
+    "loc": { "fontSize": 7, "color": "#4A505C", "margin": [0, 2, 0, 0] },
+    "body": { "fontSize": 8.5, "lineHeight": 1.2 },
+    "rank": {
+      "fontSize": 8,
+      "bold": true,
+      "color": "#FFFFFF",
+      "alignment": "center"
+    },
+    "critical": { "fillColor": "#B42318" },
+    "high": { "fillColor": "#E0701A" },
+    "zoneHot": { "fillColor": "#FBEAE8" },
+    "zoneWarm": { "fillColor": "#FDF1E7" },
+    "zoneCool": { "fillColor": "#F3F4F6" },
+    "riskTitle": { "fontSize": 13, "bold": true },
+    "tag": {
+      "fontSize": 7,
+      "color": "#4A505C",
+      "characterSpacing": 0.6,
+      "alignment": "right",
+      "margin": [0, 0, 0, 2]
+    },
+    "figure": { "fontSize": 26, "bold": true },
+    "mapCell": {
+      "fontSize": 10,
+      "bold": true,
+      "color": "#8B919B",
+      "alignment": "center",
+      "margin": [0, 7, 0, 7]
+    },
+    "axis": { "fontSize": 7, "color": "#8B919B", "margin": [0, 7, 0, 0] }
+  },
+  "header": {
+    "text": [
+      { "text": "FAULT LINE   ", "bold": true, "characterSpacing": 1.5 },
+      "Calder Global Bank · November 13, 2026"
+    ],
+    "fontSize": 7,
+    "color": "#8B919B",
+    "margin": [44, 22, 44, 0]
+  },
+  "footer": {
+    "text": "Confidential · Calder Global Bank · Fictional example report",
+    "fontSize": 7,
+    "color": "#8B919B",
+    "margin": [44, 14, 44, 0]
+  },
+  "content": [
+    {
+      "columns": [
+        { "text": "EXECUTIVE BRIEF", "style": ["label"] },
+        {
+          "text": [
+            { "text": "OVERALL RISK   ", "style": "label" },
+            { "text": " CRITICAL ", "style": "chip" }
+          ],
+          "alignment": "right"
+        }
+      ],
+      "margin": [0, 0, 0, 10]
+    },
+    {
+      "text": "2 confirmed risks need board attention. 1 can be exploited today; the next is expected between 10 and 24 January.",
+      "style": "headline"
+    },
+    {
+      "text": "High confidence in 2 of 2   ·   2 of 5 risk areas not fully visible   ·   66 possible issues not checked yet",
+      "style": "sub",
+      "margin": [0, 0, 0, 10]
+    },
+    {
+      "columns": [
+        {
+          "text": "HIGHEST RISK",
+          "width": 70,
+          "margin": [0, 2, 0, 0],
+          "style": ["label"]
+        },
+        {
+          "stack": [
+            {
+              "text": "Card payments stop between 10 and 24 January. The payment ledger runs out of transaction numbers.",
+              "style": "lead"
+            },
+            { "text": "Expected: January 17, 2027", "style": "sub" }
+          ]
+        }
+      ],
+      "margin": [0, 0, 0, 14]
+    },
+    {
+      "columns": [
+        {
+          "width": "*",
+          "stack": [
+            {
+              "text": "TOP RISKS · 2 CRITICAL · ALL CONFIRMED BY A SECOND CHECK",
+              "style": ["label", "labelGap"]
+            },
+            {
+              "table": {
+                "headerRows": 1,
+                "dontBreakRows": true,
+                "widths": [14, "*", 70, 64, 30],
+                "body": [
+                  [
+                    { "text": "", "style": ["label"] },
+                    { "text": "RISK", "style": ["label"] },
+                    { "text": "EXPECTED", "style": ["label"] },
+                    { "text": "CONFIDENCE", "style": ["label"] },
+                    { "text": "PAGE", "style": ["label"] }
+                  ],
+                  [
+                    { "text": "1", "style": ["rank", "critical"] },
+                    "Card payments stop worldwide around 17 January as ledger numbers run out",
+                    { "text": "Jan 10–24", "style": "muted" },
+                    { "text": "High", "style": "muted" },
+                    { "pageReference": "risk-FL-001", "style": "muted" }
+                  ],
+                  [
+                    { "text": "2", "style": ["rank", "critical"] },
+                    "Anyone can redirect merchant payouts without logging in",
+                    { "text": "Open today", "style": "muted" },
+                    { "text": "High", "style": "muted" },
+                    { "pageReference": "risk-FL-002", "style": "muted" }
+                  ]
+                ]
+              },
+              "layout": "lightHorizontalLines",
+              "style": "cell"
+            }
+          ]
+        },
+        {
+          "width": 220,
+          "stack": [
+            { "text": "WHAT WE COULD NOT SEE", "style": ["label", "labelGap"] },
+            {
+              "ul": [
+                "2 risk areas not fully visible: Who has access, Single points of failure. Expect more risk there.",
+                "66 of 77 possible issues not checked yet, so not ranked. 8 disproved.",
+                "Partly granted: AWS production accounts. Not provided: identity provider."
+              ],
+              "style": "small"
+            },
+            { "text": "SECOND CHECKS", "style": ["label", "labelTop"] },
+            {
+              "text": "2 confirmed · 1 partly confirmed · 8 disproved · 66 not checked yet",
+              "style": "muted"
+            }
+          ]
+        }
+      ],
+      "columnGap": 20
+    },
+    {
+      "columns": [
+        { "text": "RISK MAP AND TIMELINE", "style": ["label"] },
+        {
+          "text": "WHAT HAPPENS WHEN, AND WHAT TO DECIDE",
+          "alignment": "right",
+          "style": ["label"]
+        }
+      ],
+      "margin": [0, 0, 0, 10],
+      "pageBreak": "before"
+    },
+    {
+      "columns": [
+        {
+          "width": 250,
+          "stack": [
+            {
+              "text": "RISK MAP · IMPACT AGAINST LIKELIHOOD",
+              "style": ["label", "labelGap"]
+            },
+            {
+              "table": {
+                "widths": [14, "*", "*", "*", "*", "*"],
+                "body": [
+                  [
+                    { "text": "5", "style": "axis" },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneWarm"] },
+                    { "text": "", "style": ["mapCell", "zoneWarm"] },
+                    { "text": "", "style": ["mapCell", "zoneHot"] },
+                    {
+                      "text": "1",
+                      "style": ["mapCell", "zoneHot"],
+                      "color": "#B42318"
+                    }
+                  ],
+                  [
+                    { "text": "4", "style": "axis" },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneWarm"] },
+                    {
+                      "text": "2",
+                      "style": ["mapCell", "zoneHot"],
+                      "color": "#B42318"
+                    },
+                    { "text": "", "style": ["mapCell", "zoneHot"] }
+                  ],
+                  [
+                    { "text": "3", "style": "axis" },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneWarm"] },
+                    { "text": "", "style": ["mapCell", "zoneWarm"] },
+                    { "text": "", "style": ["mapCell", "zoneWarm"] }
+                  ],
+                  [
+                    { "text": "2", "style": "axis" },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneWarm"] }
+                  ],
+                  [
+                    { "text": "1", "style": "axis" },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] },
+                    { "text": "", "style": ["mapCell", "zoneCool"] }
+                  ],
+                  [
+                    "",
+                    { "text": "1", "style": "axis", "alignment": "center" },
+                    { "text": "2", "style": "axis", "alignment": "center" },
+                    { "text": "3", "style": "axis", "alignment": "center" },
+                    { "text": "4", "style": "axis", "alignment": "center" },
+                    { "text": "5", "style": "axis", "alignment": "center" }
+                  ]
+                ]
+              },
+              "layout": "noBorders"
+            },
+            {
+              "text": "Rows: likelihood 1–5. Columns: impact 1–5. Numbers are top risk ranks.",
+              "style": "note",
+              "margin": [0, 4, 0, 0]
+            }
+          ]
+        },
+        {
+          "width": "*",
+          "stack": [
+            {
+              "text": "WHEN EACH TOP RISK IS EXPECTED",
+              "style": ["label", "labelGap"]
+            },
+            {
+              "table": {
+                "headerRows": 1,
+                "dontBreakRows": true,
+                "widths": [80, 14, "*"],
+                "body": [
+                  [
+                    { "text": "EXPECTED", "style": ["label"] },
+                    { "text": "", "style": ["label"] },
+                    { "text": "RISK", "style": ["label"] }
+                  ],
+                  [
+                    { "text": "Open today", "bold": true },
+                    { "text": "2", "style": ["rank", "critical"] },
+                    "Anyone can redirect merchant payouts without logging in"
+                  ],
+                  [
+                    { "text": "Jan 10–24", "bold": false },
+                    { "text": "1", "style": ["rank", "critical"] },
+                    "Card payments stop worldwide around 17 January as ledger numbers run out"
+                  ]
+                ]
+              },
+              "layout": "lightHorizontalLines",
+              "style": "cell"
+            }
+          ]
+        }
+      ],
+      "columnGap": 24,
+      "margin": [0, 0, 0, 16]
+    },
+    { "text": "DECISIONS NEEDED", "style": ["label", "labelGap"] },
+    {
+      "table": {
+        "headerRows": 1,
+        "dontBreakRows": true,
+        "widths": [80, 14, "*", 90, 90],
+        "body": [
+          [
+            { "text": "BY", "style": ["label"] },
+            { "text": "", "style": ["label"] },
+            { "text": "DECISION", "style": ["label"] },
+            { "text": "EFFORT", "style": ["label"] },
+            { "text": "WHO", "style": ["label"] }
+          ],
+          [
+            "Open today",
+            { "text": "2", "style": ["rank", "critical"] },
+            "Upgrade the merchant portal’s web framework to a fixed version.",
+            { "text": "Days of work", "style": "muted" },
+            { "text": "Droid can fix this", "style": "muted" }
+          ],
+          [
+            "Jan 10–24",
+            { "text": "1", "style": ["rank", "critical"] },
+            "Make the transaction counter larger in the two payment services that use it.",
+            { "text": "Weeks of work", "style": "muted" },
+            { "text": "Droid can fix this", "style": "muted" }
+          ]
+        ]
+      },
+      "layout": "lightHorizontalLines",
+      "style": "cell"
+    },
+    {
+      "unbreakable": true,
+      "pageBreak": "before",
+      "margin": [0, 0, 0, 0],
+      "stack": [
+        {
+          "text": "TOP RISKS · HIGHEST FIRST",
+          "margin": [0, 0, 0, 8],
+          "style": ["label"]
+        },
+        {
+          "columns": [
+            {
+              "width": 18,
+              "table": {
+                "widths": [14],
+                "body": [[{ "text": "1", "style": ["rank", "critical"] }]]
+              },
+              "layout": "noBorders"
+            },
+            {
+              "id": "risk-FL-001",
+              "text": "Card payments stop worldwide around 17 January as ledger numbers run out",
+              "style": "riskTitle",
+              "width": "*"
+            },
+            {
+              "width": "auto",
+              "stack": [
+                {
+                  "text": [
+                    { "text": "CRITICAL", "color": "#B42318", "bold": true },
+                    "  ·  SCORE 80"
+                  ],
+                  "style": "tag"
+                },
+                { "text": "EXPECTED  JAN 10–24", "style": "tag" }
+              ]
+            }
+          ],
+          "columnGap": 8
+        },
+        {
+          "canvas": [
+            {
+              "type": "line",
+              "x1": 0,
+              "y1": 4,
+              "x2": 754,
+              "y2": 4,
+              "lineWidth": 0.5,
+              "lineColor": "#E3E5E9"
+            }
+          ],
+          "margin": [0, 0, 0, 6]
+        },
+        {
+          "columns": [
+            {
+              "width": 110,
+              "stack": [
+                { "text": "31", "style": "figure", "color": "#B42318" },
+                { "text": "markets lose card payments", "style": "muted" },
+                {
+                  "text": "HARD LIMITS",
+                  "margin": [0, 10, 0, 0],
+                  "style": ["label"]
+                }
+              ]
+            },
+            {
+              "width": "*",
+              "style": "body",
+              "stack": [
+                { "text": "WHAT HAPPENS", "style": ["label"] },
+                {
+                  "text": "Card payments are declined in all 31 markets. The ledger numbers each transaction with a counter that stops at about 2.15 billion. It is 87% used. When it is full, no payment can be recorded for hours at best.",
+                  "margin": [0, 2, 0, 8]
+                },
+                { "text": "WHY WE BELIEVE IT", "style": ["label"] },
+                {
+                  "text": "Confirmed by a second check. The checker read the code path and the change calendar. It found no pending change, wider column or plan to split the table. The date holds within two days.",
+                  "margin": [0, 2, 0, 8]
+                },
+                { "text": "WHAT IT AFFECTS", "style": ["label"] },
+                "Transaction ledger, Card switch, Payments service, Settlement"
+              ]
+            },
+            {
+              "width": 290,
+              "stack": [
+                { "text": "HOW TO FIX", "style": ["label"] },
+                {
+                  "ol": [
+                    "Make the transaction counter larger in the two payment services that use it.",
+                    "Add a larger ID column to the payment ledger table.",
+                    "Copy the existing IDs into the new column.",
+                    "Switch to the new column with a short lock."
+                  ],
+                  "style": "body",
+                  "margin": [0, 2, 0, 8]
+                },
+                {
+                  "text": "Weeks of work · Droid can fix this",
+                  "style": "note",
+                  "margin": [0, 0, 0, 8]
+                },
+                { "text": "WHERE WE FOUND IT", "style": ["label"] },
+                {
+                  "text": "txn-ledger  db/migrations/0001_init.sql:12-18  @ 9c41e7a",
+                  "style": "loc"
+                },
+                {
+                  "text": "card-switch  internal/ledger/model.go:22  @ b03d5f1",
+                  "style": "loc"
+                }
+              ]
+            }
+          ],
+          "columnGap": 16
+        }
+      ]
+    },
+    {
+      "unbreakable": true,
+      "margin": [0, 14, 0, 0],
+      "stack": [
+        {
+          "columns": [
+            {
+              "width": 18,
+              "table": {
+                "widths": [14],
+                "body": [[{ "text": "2", "style": ["rank", "critical"] }]]
+              },
+              "layout": "noBorders"
+            },
+            {
+              "id": "risk-FL-002",
+              "text": "Anyone can redirect merchant payouts without logging in",
+              "style": "riskTitle",
+              "width": "*"
+            },
+            {
+              "width": "auto",
+              "stack": [
+                {
+                  "text": [
+                    { "text": "CRITICAL", "color": "#B42318", "bold": true },
+                    "  ·  SCORE 64"
+                  ],
+                  "style": "tag"
+                },
+                { "text": "EXPECTED  OPEN TODAY", "style": "tag" }
+              ]
+            }
+          ],
+          "columnGap": 8
+        },
+        {
+          "canvas": [
+            {
+              "type": "line",
+              "x1": 0,
+              "y1": 4,
+              "x2": 754,
+              "y2": 4,
+              "lineWidth": 0.5,
+              "lineColor": "#E3E5E9"
+            }
+          ],
+          "margin": [0, 0, 0, 6]
+        },
+        {
+          "columns": [
+            {
+              "width": 110,
+              "stack": [
+                { "text": "41,000", "style": "figure", "color": "#B42318" },
+                {
+                  "text": "merchants could have payouts redirected",
+                  "style": "muted"
+                },
+                {
+                  "text": "KNOWN VULNERABILITIES",
+                  "margin": [0, 10, 0, 0],
+                  "style": ["label"]
+                }
+              ]
+            },
+            {
+              "width": "*",
+              "style": "body",
+              "stack": [
+                { "text": "WHAT HAPPENS", "style": ["label"] },
+                {
+                  "text": "An attacker could send merchant payouts to their own bank account without logging in.",
+                  "margin": [0, 2, 0, 8]
+                },
+                { "text": "WHY WE BELIEVE IT", "style": ["label"] },
+                {
+                  "text": "Confirmed by a second check. Reproduced on a local copy only. No request was sent to production.",
+                  "margin": [0, 2, 0, 8]
+                },
+                { "text": "WHAT IT AFFECTS", "style": ["label"] },
+                "Merchant portal"
+              ]
+            },
+            {
+              "width": 290,
+              "stack": [
+                { "text": "HOW TO FIX", "style": ["label"] },
+                {
+                  "ol": [
+                    "Upgrade the merchant portal’s web framework to a fixed version.",
+                    "Redeploy the merchant portal.",
+                    "Check the user’s login and role inside the payout change on the server.",
+                    "Review every payout change since the flawed version was installed."
+                  ],
+                  "style": "body",
+                  "margin": [0, 2, 0, 8]
+                },
+                {
+                  "text": "Days of work · Droid can fix this",
+                  "style": "note",
+                  "margin": [0, 0, 0, 8]
+                },
+                { "text": "WHERE WE FOUND IT", "style": ["label"] },
+                {
+                  "text": "merchant-portal  package-lock.json  @ 51fe2a8",
+                  "style": "loc"
+                },
+                {
+                  "text": "merchant-portal  src/middleware.ts:8-19  @ 51fe2a8",
+                  "style": "loc"
+                }
+              ]
+            }
+          ],
+          "columnGap": 16
+        }
+      ]
+    },
+    {
+      "columns": [
+        { "text": "SYSTEM MAP", "style": ["label"] },
+        {
+          "text": "20 SYSTEMS IN 2 BUSINESS AREAS",
+          "alignment": "right",
+          "style": ["label"]
+        }
+      ],
+      "margin": [0, 0, 0, 10],
+      "pageBreak": "before"
+    },
+    {
+      "table": {
+        "headerRows": 1,
+        "dontBreakRows": true,
+        "widths": [110, "*", 60, 60],
+        "body": [
+          [
+            { "text": "BUSINESS AREA", "style": ["label"] },
+            {
+              "text": "SYSTEMS (BOLD: MOST IMPORTANT; GREY ITALIC: NOT FULLY VISIBLE)",
+              "style": ["label"]
+            },
+            { "text": "TOP RISKS", "style": ["label"] },
+            { "text": "NOT FULLY VISIBLE", "style": ["label"] }
+          ],
+          [
+            { "text": "Cards", "bold": true },
+            {
+              "text": [
+                "",
+                {
+                  "text": "ATM and card terminal gateway",
+                  "bold": true,
+                  "italics": false
+                },
+                ", ",
+                { "text": "Card switch", "bold": true, "italics": false },
+                ", ",
+                { "text": "Fraud scoring", "bold": true, "italics": false },
+                ", ",
+                "Card issuing",
+                ", ",
+                "Card disputes",
+                ", ",
+                { "text": "Card vault", "bold": true, "italics": false },
+                ", ",
+                {
+                  "text": "Card scheme networks",
+                  "bold": true,
+                  "italics": true,
+                  "color": "#4A505C"
+                },
+                ", ",
+                {
+                  "text": "Fraud-check vendor",
+                  "bold": true,
+                  "italics": true,
+                  "color": "#4A505C"
+                }
+              ]
+            },
+            "1",
+            { "text": "2", "alignment": "right" }
+          ],
+          [
+            { "text": "Payments", "bold": true },
+            {
+              "text": [
+                "",
+                { "text": "Online checkout", "bold": true, "italics": false },
+                ", ",
+                "Merchant portal",
+                ", ",
+                { "text": "Payments service", "bold": true, "italics": false },
+                ", ",
+                "Settlement",
+                ", ",
+                "Currency exchange pricing",
+                ", ",
+                { "text": "Transfers", "bold": true, "italics": false },
+                ", ",
+                "International payments",
+                ", ",
+                {
+                  "text": "Transaction ledger",
+                  "bold": true,
+                  "italics": false
+                },
+                ", ",
+                "Merchant records",
+                ", ",
+                {
+                  "text": "Online card check provider",
+                  "bold": false,
+                  "italics": true,
+                  "color": "#4A505C"
+                },
+                ", ",
+                {
+                  "text": "Exchange-rate provider",
+                  "bold": false,
+                  "italics": true,
+                  "color": "#4A505C"
+                },
+                ", ",
+                {
+                  "text": "SWIFT network",
+                  "bold": false,
+                  "italics": true,
+                  "color": "#4A505C"
+                }
+              ]
+            },
+            "1, 2",
+            { "text": "3", "alignment": "right" }
+          ]
+        ]
+      },
+      "layout": "lightHorizontalLines",
+      "style": "cell",
+      "margin": [0, 0, 0, 14]
+    },
+    { "text": "WHAT THE MAP SHOWS", "style": ["label", "labelGap"] },
+    {
+      "ul": [
+        {
+          "text": [
+            "Every card payment is written to the transaction ledger. The card switch, payments service and settlement write to it directly.",
+            { "text": "  risk 1", "color": "#8B919B" }
+          ]
+        }
+      ],
+      "style": "body"
+    },
+    {
+      "columns": [
+        { "text": "APPENDIX A · EVERY FINDING", "style": ["label"] },
+        {
+          "text": "4 FINDINGS, HIGHEST SCORE FIRST",
+          "alignment": "right",
+          "style": ["label"]
+        }
+      ],
+      "margin": [0, 0, 0, 10],
+      "pageBreak": "before"
+    },
+    {
+      "table": {
+        "headerRows": 1,
+        "dontBreakRows": true,
+        "widths": [36, 46, 26, "*", 120, 80, 80],
+        "body": [
+          [
+            { "text": "ID", "style": ["label"] },
+            { "text": "SEVERITY", "style": ["label"] },
+            { "text": "SCORE", "style": ["label"] },
+            { "text": "FINDING", "style": ["label"] },
+            { "text": "RISK AREA", "style": ["label"] },
+            { "text": "EXPECTED", "style": ["label"] },
+            { "text": "SECOND CHECK", "style": ["label"] }
+          ],
+          [
+            { "text": "FL-001", "style": "muted" },
+            { "text": "Critical", "color": "#B42318", "bold": true },
+            "80",
+            "Card payments stop worldwide around 17 January as ledger numbers run out",
+            { "text": "Hard limits", "style": "muted" },
+            { "text": "Jan 10–24", "style": "muted" },
+            { "text": "Confirmed", "style": "muted" }
+          ],
+          [
+            { "text": "FL-002", "style": "muted" },
+            { "text": "Critical", "color": "#B42318", "bold": true },
+            "64",
+            "Anyone can redirect merchant payouts without logging in",
+            { "text": "Known vulnerabilities", "style": "muted" },
+            { "text": "Open today", "style": "muted" },
+            { "text": "Confirmed", "style": "muted" }
+          ],
+          [
+            { "text": "FL-003", "style": "muted" },
+            { "text": "Medium", "color": "#C99A16", "bold": true },
+            "26",
+            "Online card payments stop when an old security check retires in 2027",
+            { "text": "Forced upgrades with a deadline", "style": "muted" },
+            { "text": "Sep 30, 2027", "style": "muted" },
+            { "text": "Partly confirmed", "style": "muted" }
+          ],
+          [
+            { "text": "FL-004", "style": "muted" },
+            { "text": "Low", "color": "#8B919B", "bold": true },
+            "10",
+            "Two unowned cloud admin roles have gone unused for 180 days",
+            { "text": "Who has access", "style": "muted" },
+            { "text": "Within 6 months", "style": "muted" },
+            { "text": "Not checked yet", "style": "muted" }
+          ]
+        ]
+      },
+      "layout": "lightHorizontalLines",
+      "style": "cell",
+      "margin": [0, 0, 0, 20]
+    },
+    {
+      "columns": [
+        {
+          "text": "APPENDIX B · SUMMARIES AND WHERE EACH FINDING WAS FOUND",
+          "style": ["label"]
+        },
+        {
+          "text": "NO CODE OR SECRET VALUES ARE PRINTED",
+          "alignment": "right",
+          "style": ["label"]
+        }
+      ],
+      "margin": [0, 0, 0, 10]
+    },
+    {
+      "table": {
+        "headerRows": 1,
+        "dontBreakRows": true,
+        "widths": [36, "*", 240],
+        "body": [
+          [
+            { "text": "ID", "style": ["label"] },
+            { "text": "SUMMARY", "style": ["label"] },
+            { "text": "LOCATIONS", "style": ["label"] }
+          ],
+          [
+            { "text": "FL-001", "style": "muted" },
+            {
+              "text": [
+                {
+                  "text": "Card payments stop worldwide around 17 January as ledger numbers run out. ",
+                  "bold": true
+                },
+                "Card payments are declined in all 31 markets."
+              ]
+            },
+            {
+              "stack": [
+                {
+                  "text": "txn-ledger  db/migrations/0001_init.sql:12-18  @ 9c41e7a",
+                  "style": "loc"
+                },
+                {
+                  "text": "card-switch  internal/ledger/model.go:22  @ b03d5f1",
+                  "style": "loc"
+                }
+              ]
+            }
+          ],
+          [
+            { "text": "FL-002", "style": "muted" },
+            {
+              "text": [
+                {
+                  "text": "Anyone can redirect merchant payouts without logging in. ",
+                  "bold": true
+                },
+                "An attacker could send merchant payouts to their own bank account without logging in."
+              ]
+            },
+            {
+              "stack": [
+                {
+                  "text": "merchant-portal  package-lock.json  @ 51fe2a8",
+                  "style": "loc"
+                },
+                {
+                  "text": "merchant-portal  src/middleware.ts:8-19  @ 51fe2a8",
+                  "style": "loc"
+                }
+              ]
+            }
+          ],
+          [
+            { "text": "FL-003", "style": "muted" },
+            {
+              "text": [
+                {
+                  "text": "Online card payments stop when an old security check retires in 2027. ",
+                  "bold": true
+                },
+                "Online card payments would fail the identity check after the cut-off."
+              ]
+            },
+            {
+              "stack": [
+                {
+                  "text": "checkout  acs-client/src/config.ts:5",
+                  "style": "loc"
+                }
+              ]
+            }
+          ],
+          [
+            { "text": "FL-004", "style": "muted" },
+            {
+              "text": [
+                {
+                  "text": "Two unowned cloud admin roles have gone unused for 180 days. ",
+                  "bold": true
+                },
+                "Admin access that nobody owns or reviews."
+              ]
+            },
+            {
+              "stack": [
+                { "text": "Found in settings, not in a file", "style": "loc" }
+              ]
+            }
+          ]
+        ]
+      },
+      "layout": "lightHorizontalLines",
+      "style": "cell"
+    },
+    {
+      "columns": [
+        { "text": "APPENDIX C · WHAT THE SCAN COULD SEE", "style": ["label"] },
+        {
+          "text": "FULLY VISIBLE = EVERY REPOSITORY IN SCOPE WAS READ",
+          "alignment": "right",
+          "style": ["label"]
+        }
+      ],
+      "margin": [0, 0, 0, 10],
+      "pageBreak": "before"
+    },
+    {
+      "columns": [
+        {
+          "width": "*",
+          "stack": [
+            {
+              "table": {
+                "headerRows": 1,
+                "dontBreakRows": true,
+                "widths": [110, 70, 70, 44, 30, "*"],
+                "body": [
+                  [
+                    { "text": "RISK AREA", "style": ["label"] },
+                    { "text": "VISIBILITY", "style": ["label"] },
+                    { "text": "REPOSITORIES", "style": ["label"] },
+                    { "text": "POSSIBLE ISSUES", "style": ["label"] },
+                    { "text": "FOUND", "style": ["label"] },
+                    { "text": "NOTE", "style": ["label"] }
+                  ],
+                  [
+                    "Hard limits",
+                    "Fully visible",
+                    { "text": "2,240 / 2,240", "style": "muted" },
+                    { "text": "6", "style": "muted" },
+                    { "text": "1", "style": "muted" },
+                    { "text": "", "style": "note" }
+                  ],
+                  [
+                    "Known vulnerabilities",
+                    "Fully visible",
+                    { "text": "2,240 / 2,240", "style": "muted" },
+                    { "text": "38", "style": "muted" },
+                    { "text": "1", "style": "muted" },
+                    { "text": "", "style": "note" }
+                  ],
+                  [
+                    "Who has access",
+                    { "text": "Partly visible", "color": "#E0701A" },
+                    { "text": "2,240 / 2,240", "style": "muted" },
+                    { "text": "14", "style": "muted" },
+                    { "text": "1", "style": "muted" },
+                    {
+                      "text": "No access to the company login system. Departures come from the HR export in the brief.",
+                      "style": "note"
+                    }
+                  ],
+                  [
+                    "Forced upgrades with a deadline",
+                    "Fully visible",
+                    { "text": "2,240 / 2,240", "style": "muted" },
+                    { "text": "8", "style": "muted" },
+                    { "text": "1", "style": "muted" },
+                    { "text": "", "style": "note" }
+                  ],
+                  [
+                    "Single points of failure",
+                    { "text": "Partly visible", "color": "#E0701A" },
+                    { "text": "1,460 / 2,240", "style": "muted" },
+                    { "text": "11", "style": "muted" },
+                    { "text": "0", "style": "muted" },
+                    {
+                      "text": "Two production AWS accounts were not shared with us.",
+                      "style": "note"
+                    }
+                  ]
+                ]
+              },
+              "layout": "lightHorizontalLines",
+              "style": "cell"
+            }
+          ]
+        },
+        {
+          "width": 230,
+          "stack": [
+            {
+              "table": {
+                "headerRows": 1,
+                "widths": ["*", 64],
+                "body": [
+                  [
+                    { "text": "ACCESS", "style": ["label"] },
+                    { "text": "", "style": ["label"] }
+                  ],
+                  [
+                    {
+                      "stack": [
+                        "github.com/calder-bank",
+                        {
+                          "text": "Read access to 2,240 of 2,318 repositories; 78 archived repositories were excluded.",
+                          "style": "note"
+                        }
+                      ]
+                    },
+                    { "text": "Granted", "alignment": "right" }
+                  ],
+                  [
+                    {
+                      "stack": [
+                        "AWS production accounts",
+                        {
+                          "text": "Read-only configuration for 3 of 5 accounts.",
+                          "style": "note"
+                        }
+                      ]
+                    },
+                    { "text": "Partly granted", "alignment": "right" }
+                  ],
+                  [
+                    { "stack": ["Identity provider"] },
+                    { "text": "Not provided", "alignment": "right" }
+                  ]
+                ]
+              },
+              "layout": "lightHorizontalLines",
+              "style": "cell"
+            },
+            { "text": "LIMITATIONS", "style": ["label", "labelTop"] },
+            {
+              "ul": [
+                "Two of five production AWS accounts were not shared. Findings on single points of failure, backup and cloud cost cover the other three.",
+                "No access to the company login system or PagerDuty. Departures come from the HR export. On-call load was not measured."
+              ],
+              "style": "small"
+            }
+          ]
+        }
+      ],
+      "columnGap": 16,
+      "margin": [0, 0, 0, 20]
+    },
+    {
+      "columns": [
+        { "text": "APPENDIX D · METHOD, SPEND AND MODELS", "style": ["label"] },
+        {
+          "text": "HOW FAULT LINE REACHED THESE RESULTS",
+          "alignment": "right",
+          "style": ["label"]
+        }
+      ],
+      "margin": [0, 0, 0, 10],
+      "unbreakable": true
+    },
+    {
+      "columns": [
+        {
+          "width": "*",
+          "style": "body",
+          "stack": [
+            {
+              "text": "HOW FINDINGS WERE CHECKED · 77 POSSIBLE ISSUES FOUND",
+              "style": ["label", "labelGap"]
+            },
+            {
+              "text": "2 confirmed · 1 partly confirmed · 8 disproved · 66 not checked yet",
+              "style": "muted",
+              "margin": [0, 0, 0, 8]
+            },
+            {
+              "text": "Fault Line maps the systems it was given access to and searches every chosen risk area within the run's budget. A separate agent then tries to disprove the possible issues, highest first. Only findings confirmed this way can be critical or high. Possible issues not checked yet are counted apart.",
+              "margin": [0, 0, 0, 10]
+            },
+            {
+              "text": "SEVERITY IS COMPUTED, NEVER CHOSEN",
+              "style": ["label", "labelGap"]
+            },
+            "Risk score = impact × likelihood × urgency ÷ 125 × 100\nCritical ≥ 60 · high ≥ 36 · medium ≥ 16 · low ≥ 6"
+          ]
+        },
+        {
+          "width": 300,
+          "stack": [
+            {
+              "table": {
+                "headerRows": 1,
+                "dontBreakRows": true,
+                "widths": ["*", "auto"],
+                "body": [
+                  [
+                    {
+                      "text": "SPEND · $7,412 OF THE $10,000 BUDGET",
+                      "style": ["label"]
+                    },
+                    { "text": "", "style": ["label"] }
+                  ],
+                  [
+                    { "text": "Access check", "style": "muted" },
+                    { "text": "$96", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "Map of systems", "style": "muted" },
+                    { "text": "$813", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "Risk area search", "style": "muted" },
+                    { "text": "$4,109", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "Second checks", "style": "muted" },
+                    { "text": "$1,902", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "Scoring and report", "style": "muted" },
+                    { "text": "$492", "alignment": "right" }
+                  ]
+                ]
+              },
+              "layout": "lightHorizontalLines",
+              "style": "cell",
+              "margin": [0, 0, 0, 12]
+            },
+            {
+              "table": {
+                "headerRows": 1,
+                "dontBreakRows": true,
+                "widths": ["*", "auto"],
+                "body": [
+                  [
+                    { "text": "MODELS", "style": ["label"] },
+                    { "text": "", "style": ["label"] }
+                  ],
+                  [
+                    {
+                      "text": "claude-opus-4-5 · Coordinator",
+                      "style": "muted"
+                    },
+                    { "text": "$1,005", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "claude-haiku-4-5 · Mapper", "style": "muted" },
+                    { "text": "$286", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "claude-sonnet-4-5 · Finder", "style": "muted" },
+                    { "text": "$4,219", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "gpt-5.1-codex · Checker", "style": "muted" },
+                    { "text": "$1,902", "alignment": "right" }
+                  ]
+                ]
+              },
+              "layout": "lightHorizontalLines",
+              "style": "cell",
+              "margin": [0, 0, 0, 12]
+            },
+            {
+              "table": {
+                "headerRows": 1,
+                "dontBreakRows": true,
+                "widths": ["*", "auto"],
+                "body": [
+                  [
+                    { "text": "RUN", "style": ["label"] },
+                    { "text": "", "style": ["label"] }
+                  ],
+                  [
+                    { "text": "Run time", "style": "muted" },
+                    { "text": "9h 26m", "alignment": "right" }
+                  ],
+                  [
+                    { "text": "Run status", "style": "muted" },
+                    { "text": "Finished", "alignment": "right" }
+                  ]
+                ]
+              },
+              "layout": "lightHorizontalLines",
+              "style": "cell"
+            }
+          ]
+        }
+      ],
+      "columnGap": 24,
+      "unbreakable": true
+    }
+  ]
+}

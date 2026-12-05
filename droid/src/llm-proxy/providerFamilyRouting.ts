@@ -6,7 +6,10 @@ import { ApiProvider } from '@factory/droid-sdk-core/protocol/llm';
 import { logInfo, MetaError } from '@factory/logging';
 import { getCachedInferenceRegion } from '@factory/runtime/auth';
 import { getFlag, readDynamicConfig } from '@factory/runtime/feature-flags';
-import { getProxyModelProvidersForRegion } from '@factory/utils/models';
+import {
+  MODEL_UNAVAILABLE_IN_REGION_MESSAGE,
+  getProxyModelProvidersForRegion,
+} from '@factory/utils/models';
 
 import { getModelProviderInfo } from '@/llm-proxy/getModelProviderInfo';
 import type {
@@ -218,18 +221,22 @@ export function getNextProvider(
     );
   }
   const modelInfo = getModelProviderInfo(model);
+  const eligible = eligibleProviders(modelInfo);
+  const refusal =
+    eligible.size === 0
+      ? `${MODEL_UNAVAILABLE_IN_REGION_MESSAGE}. Select a different model.`
+      : 'No providers available for this turn';
   if (isModelRouteDisabled(modelInfo.id)) {
     throw new LLMError({
       reason: ChatFailureReason.InvalidRequest,
       isRetryable: false,
-      humanReadableMessage: 'No providers available for this turn',
+      humanReadableMessage: refusal,
       metadata: {
         modelId: model,
         providerType: modelInfo.modelProvider,
       },
     });
   }
-  const eligible = eligibleProviders(modelInfo);
   const retainedAtEntry = sessionService.getProviderRoutingFailover(
     modelInfo.id
   );
@@ -281,7 +288,7 @@ export function getNextProvider(
     .slice(index)
     .find((provider) => providers.includes(provider));
   if (!next) {
-    throw new MetaError('No providers available for this turn', {
+    throw new MetaError(refusal, {
       modelId: model,
       providerType: modelInfo.modelProvider,
     });

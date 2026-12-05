@@ -549,6 +549,24 @@ export async function getDiscoverableSessionBackedTaskIds(
 }
 
 /**
+ * The session whose Task runs `sessionId` as this client's session state
+ * lists it, which holds what a remote parent's ledger records: a loaded
+ * child's calling session, else the parent its launch or a remote parent's
+ * load named. Undefined for a mission participant.
+ */
+export function getSessionStateTaskParentId(
+  sessionStateManager: MultiSessionStateManager,
+  sessionId: string
+): string | undefined {
+  const store = sessionStateManager.getSessionManager(sessionId)?.getStore();
+  if (store && isMissionParticipant(store)) return undefined;
+  return (
+    store?.getCallingSessionId() ??
+    sessionStateManager.getSubagentInvocationParentId(sessionId)
+  );
+}
+
+/**
  * The session whose Task subagents show alongside `sessionId`: its parent
  * when it is a Task subagent, else itself.
  */
@@ -608,7 +626,7 @@ export function listSessionTaskAgents(
       waitingOn: null,
       createdAt: invocation.createdAt,
       updatedAt: invocation.updatedAt,
-      computerId: invocation.machineId ?? null,
+      computerId: null,
       pullRequestArtifacts: [],
       cwd: invocation.cwd ?? null,
     });
@@ -693,14 +711,6 @@ export function isLoadedTaskStateCurrent(
     !terminalInvocation ||
     (store.getLastMessage()?.updatedAt ?? 0) > terminalInvocation.updatedAt
   );
-}
-
-/**
- * A remote Task child's last reply as its ledger record keeps it: the
- * transcript lives on the owning machine.
- */
-export function getRemoteTaskFinalOutput(taskId: string): string {
-  return getTaskInvocationByChildSessionId(taskId)?.finalOutput ?? '';
 }
 
 /** Read the latest assistant response from a session-backed Task. */ export function readSessionBackedTaskFinalOutput({

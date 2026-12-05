@@ -18,9 +18,10 @@ import {
   type SpanProcessor,
 } from '@opentelemetry/sdk-trace-node';
 
-import { ServiceName } from '@factory/common/shared';
+import { FactoryTelemetryConsent, ServiceName } from '@factory/common/shared';
 import { logInfo } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
+import { withConsentCheckedHeaders } from '@factory/logging/node';
 import {
   SpanAttribute,
   SpanName,
@@ -34,12 +35,16 @@ import { getFactoryTelemetryIngestBaseUrl } from '@factory/utils/environment';
 import packageJson from '../../../package.json';
 import { getAuthHeaders } from '@/api/config';
 import { getEnv } from '@/environment';
-import { ExitDestination } from '@/services/exitCourier/enums';
+import {
+  ExitDestination,
+  ExitEnvelopeKind,
+} from '@/services/exitCourier/enums';
 import { AGENT_TRACER_NAME } from '@/telemetry/agent/constants';
 import {
-  ConsentGatedSpanExporter,
-  withConsentCheckedHeaders,
-} from '@/telemetry/ConsentGatedSpanExporter';
+  getFactoryTelemetryConsent,
+  onFactoryTelemetryConsentChange,
+} from '@/telemetry/consent';
+import { ConsentGatedSpanExporter } from '@/telemetry/ConsentGatedSpanExporter';
 import { createSpoolableTraceExporter } from '@/telemetry/spoolableOtlpExporters';
 import { getAmbientMissionV2Identity } from '@/utils/cliTelemetryClient';
 import { initializeCliOtelContextManager } from '@/utils/startupProcess';
@@ -80,6 +85,8 @@ export class CliOtelTracingClient extends BaseOtelTracingClient {
 
   private tracer: Tracer | null = null;
 
+  private unsubscribeConsent: (() => void) | null = null;
+
   constructor(config: CliOtelConfig) {
     super({
       enabled: config.enabled,
@@ -91,6 +98,14 @@ export class CliOtelTracingClient extends BaseOtelTracingClient {
 
     if (this.enabled) {
       this.initializeProvider();
+      // A denial is final for the process. A span started after it is dropped
+      // at export, yet its id would still leave as the parent of requests.
+      // The tracker replays nothing, so the answer is also read once here.
+      const followConsent = (consent: FactoryTelemetryConsent) => {
+        if (consent === FactoryTelemetryConsent.Denied) this.enabled = false;
+      };
+      this.unsubscribeConsent = onFactoryTelemetryConsentChange(followConsent);
+      followConsent(getFactoryTelemetryConsent());
     }
   }
 
@@ -104,9 +119,15 @@ export class CliOtelTracingClient extends BaseOtelTracingClient {
       {
         url: getFactoryTracesUrl(),
         timeoutMillis: 10000,
-        headers: withConsentCheckedHeaders(() => getAuthHeaders()),
+        headers: withConsentCheckedHeaders(
+          () => getAuthHeaders(),
+          getFactoryTelemetryConsent
+        ),
       },
-      ExitDestination.FactoryTraces
+      {
+        kind: ExitEnvelopeKind.Http,
+        destination: ExitDestination.FactoryTraces,
+      }
     );
 
     // Create Node Tracer Provider
@@ -165,6 +186,7 @@ export class CliOtelTracingClient extends BaseOtelTracingClient {
         ...(options?.startTime !== undefined
           ? { startTime: options.startTime }
           : {}),
+        ...(options?.links !== undefined ? { links: options.links } : {}),
       },
       ctx
     );
@@ -190,6 +212,7 @@ export class CliOtelTracingClient extends BaseOtelTracingClient {
    * Shutdown the tracer provider gracefully
    */
   public async shutdown(): Promise<void> {
+    this.unsubscribeConsent?.();
     if (this.provider) {
       await this.provider.shutdown();
     }

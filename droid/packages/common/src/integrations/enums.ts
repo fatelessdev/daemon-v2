@@ -23,6 +23,11 @@ export enum IntegrationType {
    * orphans that data.
    */
   GOOGLE_CHAT = 'google-chat',
+  /**
+   * A phone linked to one person in Prem Postgres, shared by every texting
+   * delegation (iMessage today). No OAuth flow or session-list entry.
+   */
+  PHONE = 'phone',
   LINEAR = 'linear',
   JIRA = 'jira',
   CONFLUENCE = 'confluence',
@@ -56,14 +61,16 @@ export enum IntegrationType {
    * persisted as the integration doc id; renaming it orphans that data.
    */
   OPENROUTER = 'openrouter',
-}
-
-export enum IntegrationCategory {
-  SCM = 'scm',
-  PROJECT_MANAGER = 'teamBoard',
-  COMMUNICATION = 'communication',
-  INFO_MANAGEMENT = 'infoManagement',
-  ALERT_MANAGEMENT = 'alertManagement',
+  /**
+   * A GitHub account whose Copilot plan backs custom models. The literal is
+   * persisted as the integration doc id; renaming it orphans that data.
+   */
+  GITHUB_COPILOT = 'github-copilot',
+  /**
+   * A Vercel account whose AI Gateway credits back custom models. The literal
+   * is persisted as the integration doc id; renaming it orphans that data.
+   */
+  VERCEL_AI_GATEWAY = 'vercel-ai-gateway',
 }
 
 export enum IntegrationMode {
@@ -82,6 +89,14 @@ export enum GitHubAccountType {
   USER = 'User',
 }
 
+/** Why an organization's GitHub account policy refuses an installation. */
+export enum GithubAccountPolicyViolation {
+  /** The installation's account is not on the allowed list. */
+  AccountNotAllowed = 'account_not_allowed',
+  /** The installation is on a personal account and only organizations are allowed. */
+  PersonalAccount = 'personal_account',
+}
+
 /**
  * Result of the one-popup GitHub connect flow, carried from the OAuth callback
  * back to the initiating UI. The personal (user-to-server) authorization has
@@ -92,8 +107,6 @@ export enum GitHubConnectOutcome {
   Connected = 'connected',
   /** GitHub sent the installation to a GitHub organization owner for approval. */
   InstallRequested = 'install-requested',
-  /** The user left the installation step without installing. */
-  InstallCancelled = 'install-cancelled',
   /** No installation exists and the user cannot install for the organization. */
   OrgInstallRequired = 'org-install-required',
 }
@@ -109,7 +122,6 @@ export enum IntegrationFlowLoadingStage {
   Returning = 'returning',
   GitHubConnected = 'githubConnected',
   GitHubInstallRequested = 'githubInstallRequested',
-  GitHubInstallCancelled = 'githubInstallCancelled',
   GitHubOrgInstallRequired = 'githubOrgInstallRequired',
   GitHubRepositoriesUpdated = 'githubRepositoriesUpdated',
   OpeningDesktop = 'openingDesktop',

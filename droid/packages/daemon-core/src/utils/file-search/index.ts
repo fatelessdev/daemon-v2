@@ -31,9 +31,15 @@ import {
   FILE_LISTING_EXCLUDED_DIRS,
   FILE_LISTING_EXCLUDED_FILE,
 } from '../constants';
-import { compileExcludedDirectoryMatcher } from '../file-listing-utils';
-
-import type { FuseSearch } from '@factory/utils/fuzzy';
+import {
+  compileExcludedDirectoryMatcher,
+  toPosixPath,
+} from '../file-listing-utils';
+import {
+  _resetRipgrepListingsForTesting,
+  invalidateRipgrepListings,
+  loadRipgrepListing,
+} from './ripgrep-listing';
 
 interface FileSearchParams {
   cwd: string;
@@ -121,12 +127,15 @@ interface FffFinderCtor {
 
 interface FinderEntry {
   finder: FffFinder;
+  /** Canonical git workspace root the finder is anchored at. */
+  root: string;
   /** Resolves true once the initial scan has completed. */
   ready: Promise<boolean>;
   createdAt: number;
   lastUsedAt: number;
   /**
-   * Whether the change subscription that clears `eligibleCounts` exists.
+   * Whether the change subscription that clears `eligibleCounts` (and any
+   * cached ripgrep listing inside this workspace) exists.
    * The native watcher comes up a second or two after the scan finishes, and
    * results are served in that window, so the subscription is established
    * lazily on the first request that finds the watcher ready.
@@ -211,7 +220,10 @@ function hasHiddenSegment(posixPath: string): boolean {
     .some((segment) => segment.length > 1 && segment.startsWith('.'));
 }
 
-/** Keyed by git workspace root, not session cwd: nested cwds share one index. */
+/**
+ * Keyed by git workspace root, not session cwd: nested cwds share one index.
+ * Ordered least-recently-used first (head = oldest, tail = newest).
+ */
 const instances = new Map<string, FinderEntry>();
 /**
  * In-flight creations, registered synchronously before the first await so
@@ -305,24 +317,12 @@ function sweepInstances(): void {
       destroyEntry(workspaceRoot, entry);
     }
   }
-  while (instances.size > MAX_INSTANCES) {
-    let oldestRoot: string | null = null;
-    let oldest = Infinity;
-    for (const [workspaceRoot, entry] of instances) {
-      if (entry.lastUsedAt < oldest) {
-        oldest = entry.lastUsedAt;
-        oldestRoot = workspaceRoot;
-      }
+  for (const [workspaceRoot, entry] of instances) {
+    if (instances.size <= MAX_INSTANCES) {
+      break;
     }
-    if (oldestRoot === null) break;
-    destroyEntry(oldestRoot, instances.get(oldestRoot)!);
+    destroyEntry(workspaceRoot, entry);
   }
-}
-
-// Only the host's own separator converts: on POSIX a backslash is a byte of
-// a file name.
-function toPosixPath(relativePath: string): string {
-  return relativePath.split(path.sep).join('/');
 }
 
 interface FffWorkspace {
@@ -403,10 +403,12 @@ async function createFinderEntry(
   }
 
   const finder = created.value;
+  const now = Date.now();
   const entry: FinderEntry = {
     finder,
-    createdAt: Date.now(),
-    lastUsedAt: Date.now(),
+    root: workspaceRoot,
+    createdAt: now,
+    lastUsedAt: now,
     ready: finder
       .waitForScan(SCAN_GIVE_UP_MS)
       .then((result) => (result.ok ? result.value : false))
@@ -429,6 +431,11 @@ async function getOrCreateFinder(
 
   const existing = instances.get(workspaceRoot);
   if (existing) {
+    existing.lastUsedAt = Date.now();
+    // Move to the Map tail so LRU eviction follows access order even when
+    // multiple accesses share the same millisecond.
+    instances.delete(workspaceRoot);
+    instances.set(workspaceRoot, existing);
     return existing;
   }
 
@@ -579,6 +586,7 @@ function ensureWatching(entry: FinderEntry): FffResult<undefined> {
   }
   const subscribed = entry.finder.watch(() => {
     entry.eligibleCounts.clear();
+    invalidateRipgrepListings(entry.root);
   });
   if (!subscribed.ok) {
     return subscribed;
@@ -667,7 +675,6 @@ export async function searchFilesWithFff(
     if (!entry) {
       return undefined;
     }
-    entry.lastUsedAt = Date.now();
 
     const ready = await Promise.race([
       entry.ready,
@@ -803,69 +810,34 @@ export async function searchFilesWithFff(
   }
 }
 
-interface RipgrepFileSearchIndex {
-  cwd: string;
-  showHidden: boolean;
-  fetchedAt: number;
-  fileSuggestions: string[];
-  fuseByMaxResults: Map<number, FuseSearch>;
-}
-
-const RIPGREP_INDEX_TTL_MS = 15_000;
-let ripgrepIndex: RipgrepFileSearchIndex | null = null;
-
 async function searchFilesWithRipgrep(
   params: FileSearchParams
 ): Promise<FileSearchResult> {
   const { cwd, query, maxResults, showHidden, resolveRipgrepPath } = params;
 
-  let index = ripgrepIndex;
-  if (
-    !index ||
-    index.cwd !== cwd ||
-    index.showHidden !== showHidden ||
-    Date.now() - index.fetchedAt > RIPGREP_INDEX_TTL_MS
-  ) {
-    const { listFiles } = await import('../file-listing.js');
-    // Resolve outside the scan catch so an unavailable executable fails the
-    // request instead of being cached as an empty search index.
-    const ripgrepPath = await resolveRipgrepPath();
-
-    let files: string[];
-    try {
-      files = await listFiles(cwd, { showHidden, ripgrepPath });
-    } catch (error) {
-      if (isErrnoException(error) && error.code === 'ENOENT') {
-        throw error;
-      }
-      logWarn('[Daemon] File search ripgrep fallback failed to list files', {
-        cwd,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return { files: [], totalFiles: 0 };
-    }
-
-    index = {
-      cwd,
-      showHidden,
-      fetchedAt: Date.now(),
-      fileSuggestions: getFileSuggestionCandidates(files),
-      fuseByMaxResults: new Map(),
-    };
-    ripgrepIndex = index;
+  const load = await loadRipgrepListing({
+    cwd,
+    showHidden,
+    resolveRipgrepPath,
+  });
+  if (!load.ok) {
+    return { files: [], totalFiles: 0 };
   }
+  const index = load.listing;
+  index.fileSuggestions ??= getFileSuggestionCandidates(index.files);
+  const { fileSuggestions } = index;
 
   if (!query) {
     return {
-      files: index.fileSuggestions.slice(0, maxResults),
-      totalFiles: index.fileSuggestions.length,
+      files: fileSuggestions.slice(0, maxResults),
+      totalFiles: fileSuggestions.length,
     };
   }
 
   const { FuseSearch: FuseSearchImpl } = await import('@factory/utils/fuzzy');
   let fuseSearch = index.fuseByMaxResults.get(maxResults);
   if (!fuseSearch) {
-    fuseSearch = new FuseSearchImpl(index.fileSuggestions, {
+    fuseSearch = new FuseSearchImpl(fileSuggestions, {
       maxResults,
       threshold: 0.5,
     });
@@ -878,7 +850,7 @@ async function searchFilesWithRipgrep(
     length: query.length,
     count: files.length,
   });
-  return { files, totalFiles: index.fileSuggestions.length };
+  return { files, totalFiles: fileSuggestions.length };
 }
 
 /**
@@ -911,5 +883,5 @@ export function _resetFileSearchForTesting(): void {
   pendingCreations.clear();
   negativeCache.clear();
   fileFinderCtor = null;
-  ripgrepIndex = null;
+  _resetRipgrepListingsForTesting();
 }

@@ -1,22 +1,36 @@
-import { Box } from 'ink';
+import { Box, Text } from 'ink';
 
 import { TOOL_RESULT_PENDING_MARKER } from '@factory/common/sessionV2';
 import {
   ToolExecutionLifecyclePhase,
   type ToolStreamingUpdate,
 } from '@factory/droid-sdk-core/protocol/droid';
-import { TOOL_LLM_ID_EXECUTE } from '@factory/droid-sdk-core/protocol/tools';
-import { couldBecomeShellSearchCommand } from '@factory/utils/shell';
+import {
+  MCP_TOOL_NAME_SEPARATOR,
+  TOOL_LLM_ID_EXECUTE,
+} from '@factory/droid-sdk-core/protocol/tools';
+import { toolResultDisplayText } from '@factory/utils/messages';
 
+import { COLORS } from '@/components/chat/themedColors';
 import { CollapsedToolGroupComponent } from '@/components/CollapsedToolGroup';
+import { NeverRunRowKind } from '@/components/enums';
+import { InlineImages } from '@/components/InlineImages';
+import {
+  getNeverRunReason,
+  isProposalToolName,
+} from '@/components/toolHeaderState';
 import { FileChangeToolDisplay } from '@/components/tools/file-change/FileChangeToolDisplay';
 import type { FileChangeDisplayInput } from '@/components/tools/file-change/types';
 import { getFileChangePresentation } from '@/components/tools/file-change/utils';
-import { renderToolResultText } from '@/components/tools/implementations/DefaultTool';
-import { getToolComponent, DefaultTool } from '@/components/tools/registry';
+import {
+  describeToolCall,
+  getToolComponent,
+} from '@/components/tools/registry';
 import { ToolHeaderRenderMode } from '@/components/tools/registry/enums';
 import { ProposalDisplay } from '@/components/tools/special/ProposalDisplay';
 import {
+  getToolDisplayHeaderWidth,
+  getToolDisplayResultWidth,
   ToolDisplayGroup,
   ToolDisplayShell,
 } from '@/components/tools/ToolDisplayShell';
@@ -24,16 +38,34 @@ import { ToolCallStatus } from '@/hooks/enums';
 import { ProfiledRegion } from '@/profiling/ProfiledRegion';
 import {
   areSearchToolsRolledIntoExecute,
-  getExecuteShellSearchDialect,
+  isExecuteStreamingPossibleSearch,
 } from '@/services/ExecRuntimeConfigService';
 import { parseConnectorToolName } from '@/tools/executors/client/connectors/connector-name';
 import type {
   AssociatedHooksByPlacement,
   CollapsedToolGroup,
+  ImageAttachment,
   ToolExecution,
 } from '@/types/types';
+import { getInnerPolicyRejectionReason } from '@/utils/error-messages';
 import { sanitizeTerminalDisplayText } from '@/utils/sanitizeTerminalDisplayText';
-import { formatJsonResultAsMarkdown } from '@/utils/tool-result-helpers';
+import {
+  useTranscriptShellSearchDialect,
+  useTranscriptViewLevel,
+} from '@/utils/transcriptView';
+
+/**
+ * What a call's body draws of its answer. A Script policy's refusal shows
+ * only its reason, as the call's one-line row does, under every tool.
+ */
+function bodyAnswer<Result>(
+  result: Result,
+  isError: boolean | undefined
+): Result | string {
+  return isError && typeof result === 'string'
+    ? (getInnerPolicyRejectionReason(result) ?? result)
+    : result;
+}
 
 interface UnifiedToolDisplayProps {
   toolUseId?: string;
@@ -41,12 +73,13 @@ interface UnifiedToolDisplayProps {
   toolInput: Record<string, unknown>;
   status: ToolCallStatus;
   result?: string;
+  images?: ImageAttachment[];
   isError?: boolean;
   executionPhase?: ToolExecutionLifecyclePhase;
   _startTime?: number;
   _endTime?: number;
-  // Optional width (columns) available for rendering tool content
-  contentWidth?: number;
+  // Width (columns) available for rendering tool content
+  contentWidth: number;
   progressUpdates?: ToolStreamingUpdate[];
   isDetailedView?: boolean;
   suppressProposalBody?: boolean;
@@ -54,9 +87,19 @@ interface UnifiedToolDisplayProps {
   isAwaitingPermission?: boolean;
   hideHeader?: boolean;
   renderRegion?: 'static' | 'dynamic';
+  /** Draws a proposal's body in the dynamic region too, for a display that clips it to its viewport. */
+  drawProposalBody?: boolean;
   /** Pre-approval preview: tool components render proposal-tense status copy */
   isApprovalPreview?: boolean;
   approvalFiles?: FileChangeDisplayInput['approvalFiles'];
+  /** A detailed view that draws only the call's input draws its result too. */
+  showInputOnlyResult?: boolean;
+  /** A Script made the call, so its result is the JSON of the value its tool returned. */
+  isScriptOwned?: boolean;
+  /** Lists every result a search's value holds, not the first ones and how many more. */
+  listAllResults?: boolean;
+  /** Under `hideHeader`, still draws the header's input, muted. */
+  showHeaderInput?: boolean;
 }
 
 export function UnifiedToolDisplay({
@@ -65,6 +108,7 @@ export function UnifiedToolDisplay({
   toolInput,
   status,
   result,
+  images,
   isError = false,
   executionPhase,
   _startTime,
@@ -77,22 +121,23 @@ export function UnifiedToolDisplay({
   isAwaitingPermission = false,
   hideHeader = false,
   renderRegion,
+  drawProposalBody = false,
   isApprovalPreview = false,
   approvalFiles,
+  showInputOnlyResult,
+  isScriptOwned,
+  listAllResults,
+  showHeaderInput,
 }: UnifiedToolDisplayProps) {
+  const viewLevel = useTranscriptViewLevel();
+  const shellSearchDialect = useTranscriptShellSearchDialect();
   const searchDisplayEnabled =
     toolName === TOOL_LLM_ID_EXECUTE && areSearchToolsRolledIntoExecute();
-  const couldBecomeShellSearch =
-    searchDisplayEnabled &&
-    toolName === TOOL_LLM_ID_EXECUTE &&
-    couldBecomeShellSearchCommand(
-      toolInput.command,
-      getExecuteShellSearchDialect()
-    );
   if (
-    toolName === TOOL_LLM_ID_EXECUTE &&
-    executionPhase === ToolExecutionLifecyclePhase.StreamingInput &&
-    couldBecomeShellSearch
+    isExecuteStreamingPossibleSearch(
+      { toolName, toolInput, executionPhase },
+      shellSearchDialect
+    )
   ) {
     return null;
   }
@@ -102,7 +147,7 @@ export function UnifiedToolDisplay({
   const fileChanges = getFileChangePresentation({
     toolName,
     input: toolInput,
-    result: fileChangeResult,
+    result: bodyAnswer(fileChangeResult, isError),
     isError,
     approvalFiles,
   });
@@ -110,7 +155,6 @@ export function UnifiedToolDisplay({
     return (
       <FileChangeToolDisplay
         changes={fileChanges}
-        toolName={toolName}
         status={status}
         result={fileChangeResult}
         executionPhase={executionPhase}
@@ -119,6 +163,7 @@ export function UnifiedToolDisplay({
         isApprovalPreview={isApprovalPreview}
         isAwaitingPermission={isAwaitingPermission}
         hideHeader={hideHeader}
+        showHeaderInput={showHeaderInput}
         renderRegion={renderRegion}
         associatedHooks={associatedHooks}
       />
@@ -218,6 +263,7 @@ export function UnifiedToolDisplay({
     contentWidth,
     progressUpdates: sanitizedProgressUpdates,
     hideHeader,
+    shellSearchDialect,
   };
   const displayOverrides =
     canResolveDisplayOverride &&
@@ -261,9 +307,15 @@ export function UnifiedToolDisplay({
   // single-op remaps keep their result preview via sanitizedDisplayOverride.
   // Rows render in both regions so a live chain does not switch from Execute
   // to exploration rows when it moves into Static. A chain awaiting approval
-  // keeps the raw command so the user sees exactly what they are approving.
+  // keeps the raw command so the user sees exactly what they are approving,
+  // and a settled chain that never ran keeps it so its rows claim no run.
+  const neverRan =
+    effectiveBaseResult === undefined &&
+    getNeverRunReason({ status, executionPhase, isError }) !== undefined;
   const searchRowOverrides =
-    hideHeader || isAwaitingPermission ? undefined : displayOverrides;
+    hideHeader || isAwaitingPermission || neverRan
+      ? undefined
+      : displayOverrides;
   if (searchRowOverrides && searchRowOverrides.length > 1 && !isError) {
     const searchTools: ToolExecution[] = searchRowOverrides.map(
       (op, index) => ({
@@ -332,12 +384,6 @@ export function UnifiedToolDisplay({
     );
   }
   const displayToolName = sanitizedDisplayOverride?.toolName ?? toolName;
-  // MCP ("server___tool") and by-name connector ("app__capability") calls
-  // share the external-tool render treatments: JSON results as markdown and
-  // deferred empty pending results.
-  const isExternalCatalogTool =
-    displayToolName.includes('___') ||
-    parseConnectorToolName(displayToolName) !== null;
   const toolComponent = sanitizedDisplayOverride
     ? getToolComponent(displayToolName)
     : baseToolComponent;
@@ -349,90 +395,60 @@ export function UnifiedToolDisplay({
     displayResult !== undefined && displayResult !== TOOL_RESULT_PENDING_MARKER
       ? displayResult
       : undefined;
-  const usesDefaultTextRenderer =
-    isDetailedView && toolComponent.renderDetailedView
-      ? toolComponent.renderDetailedView === DefaultTool.renderDetailedView
-      : toolComponent.renderResult === DefaultTool.renderResult;
-  // Formatted JSON is final display text for the default text renderer, which
-  // would otherwise show the raw payload as prose. A component with its own
-  // renderer (the collapsed connector row) sees the result as written.
-  const formattedExternalJson =
-    usesDefaultTextRenderer &&
-    !isError &&
-    isExternalCatalogTool &&
-    typeof effectiveResult === 'string'
-      ? formatJsonResultAsMarkdown(effectiveResult)
-      : undefined;
-
-  // Get the header label for this tool
-  const headerLabel = toolComponent.getHeaderLabel(displayToolInput);
-
-  // If we have toolInput but no headerLabel from specific tool, try default.
-  // Execute streams `summary` before `command`, and ExitSpecMode streams
-  // `plan` before `title`; don't show that transient input as the label.
-  const shouldUseDefaultHeaderLabel =
-    toolComponent.suppressDefaultHeaderLabel !== true &&
-    displayToolName !== TOOL_LLM_ID_EXECUTE &&
-    displayToolName !== 'AskUser' &&
-    displayToolName !== 'ProposeWorkstream' &&
-    displayToolName !== 'ExitSpecMode';
-  const finalLabel =
-    headerLabel ||
-    (shouldUseDefaultHeaderLabel
-      ? DefaultTool.getHeaderLabel(displayToolInput)
-      : '');
-  const sanitizedLabel = sanitizeTerminalDisplayText(finalLabel);
-
   const hasProgressUpdates = Boolean(
     sanitizedProgressUpdates && sanitizedProgressUpdates.length > 0
   );
   // Render the result section when there's actual content, progress updates,
   // or the tool is still executing (so the component can show "Pending...").
-  // MCP/connector tools and ConnectorSearch render their own empty-result
-  // text, so skip the empty result row during pending/executing to avoid
-  // flashing "No output returned" before the call finishes.
+  // MCP ("server___tool"), by-name connector ("app__capability"), and
+  // ConnectorSearch calls render their own empty-result text, so skip the
+  // empty result row during pending/executing to avoid flashing "No output
+  // returned" before the call finishes.
   const defersEmptyPendingResult =
-    isExternalCatalogTool || displayToolName === 'ConnectorSearch';
-  const shouldRenderResult =
-    effectiveResult !== undefined ||
-    hasProgressUpdates ||
-    (!defersEmptyPendingResult &&
-      (status === ToolCallStatus.Pending ||
-        status === ToolCallStatus.Executing));
-
+    displayToolName.includes(MCP_TOOL_NAME_SEPARATOR) ||
+    parseConnectorToolName(displayToolName) !== null ||
+    displayToolName === 'ConnectorSearch';
   const headerRenderMode = isDetailedView
     ? ToolHeaderRenderMode.Detailed
     : isAwaitingPermission
       ? ToolHeaderRenderMode.Confirmation
       : ToolHeaderRenderMode.Standard;
 
-  // Get header parts if available (for mixed styling support)
-  const headerParts = toolComponent.getHeaderParts?.(
-    displayToolInput,
-    contentWidth,
-    headerRenderMode
+  const presentation = describeToolCall(
+    {
+      toolName: displayToolName,
+      input: displayToolInput,
+      status,
+      executionPhase,
+      result,
+      displayResult: effectiveResult,
+      isError: effectiveIsError,
+    },
+    {
+      headerWidth: getToolDisplayHeaderWidth(contentWidth),
+      renderMode: headerRenderMode,
+      isAwaitingPermission,
+      renderRegion,
+      viewLevel,
+      inputOnly: hideHeader && showHeaderInput,
+    }
   );
-  const sanitizedHeaderParts = headerParts?.map((part) => ({
-    ...part,
-    text: sanitizeTerminalDisplayText(part.text),
-  }));
-
-  // Compute overflow text for the header line (e.g. "...47 more, Ctrl+O to view")
-  // Compute overflow text for compact view
-  const overflowText =
-    !isDetailedView && effectiveResult
-      ? toolComponent.getHeaderSuffix?.(effectiveResult, effectiveIsError)
+  // The shell draws the interruption notice itself; the tool's own row for a
+  // call that never ran, or the host's answer, goes in its body. A hook's
+  // reason can echo the call's own input, so it keeps no styling or links.
+  const { neverRunRow } = presentation;
+  const ownRowReason =
+    neverRunRow?.kind === NeverRunRowKind.OwnRow
+      ? sanitizeTerminalDisplayText(neverRunRow.reason, { stripSgr: true })
       : undefined;
-  const sanitizedOverflowText = sanitizeOptional(overflowText);
-
-  // Get custom badge if available (e.g. Task tool uses subagent type as badge)
-  const badge = toolComponent.getHeaderBadge?.(displayToolInput);
-  const sanitizedBadge = badge
-    ? {
-        ...badge,
-        text: sanitizeTerminalDisplayText(badge.text),
-      }
-    : undefined;
+  const bodyResult = bodyAnswer(effectiveResult, effectiveIsError);
+  const shouldRenderResult =
+    effectiveResult !== undefined ||
+    hasProgressUpdates ||
+    ownRowReason !== undefined ||
+    (!defersEmptyPendingResult &&
+      (status === ToolCallStatus.Pending ||
+        status === ToolCallStatus.Executing));
 
   // Approval proposal bodies (spec plans, mission proposals) render only
   // outside the dynamic region. The Static pin owns the body (CLI-1441);
@@ -440,16 +456,16 @@ export function UnifiedToolDisplay({
   // legitimately waits in Dynamic (CLI-1433 contiguous-prefix) and a tall body
   // there would trip Ink's full clear-and-repaint path, while rendering
   // nothing (#12179's full-unit suppression) hid the proposal entirely.
-  const proposalVariant =
-    displayToolName === 'ExitSpecMode'
+  const proposalVariant = isProposalToolName(displayToolName)
+    ? displayToolName === 'ExitSpecMode'
       ? ('spec' as const)
-      : displayToolName === 'ProposeMission'
-        ? ('mission' as const)
-        : undefined;
+      : ('mission' as const)
+    : undefined;
   const shouldRenderProposalDisplay =
     proposalVariant !== undefined &&
     !suppressProposalBody &&
-    renderRegion !== 'dynamic';
+    (renderRegion !== 'dynamic' || drawProposalBody);
+  const resultWidth = getToolDisplayResultWidth(contentWidth);
 
   return (
     <ToolDisplayGroup
@@ -458,19 +474,10 @@ export function UnifiedToolDisplay({
       contentWidth={contentWidth}
     >
       <ToolDisplayShell
-        toolName={displayToolName}
-        toolInput={displayToolInput}
-        status={status}
-        result={result}
-        isError={effectiveIsError}
-        executionPhase={executionPhase}
-        isAwaitingPermission={isAwaitingPermission}
-        renderRegion={renderRegion}
+        presentation={presentation}
+        isApprovalPreview={isApprovalPreview}
         hideHeader={hideHeader}
-        headerLabel={sanitizedLabel}
-        headerParts={sanitizedHeaderParts}
-        overflowText={sanitizedOverflowText}
-        badge={sanitizedBadge}
+        showHeaderInput={showHeaderInput}
         contentWidth={contentWidth}
         preview={
           <>
@@ -478,7 +485,14 @@ export function UnifiedToolDisplay({
               <ProposalDisplay
                 variant={proposalVariant}
                 toolInput={displayToolInput}
-                contentWidth={contentWidth}
+                // The approval details hand a tool the terminal's whole
+                // width, so there a proposal fits inside the shell's margin.
+                // The transcript's width already leaves the margin room.
+                contentWidth={
+                  isApprovalPreview
+                    ? getToolDisplayHeaderWidth(contentWidth)
+                    : contentWidth
+                }
               />
             )}
 
@@ -495,35 +509,40 @@ export function UnifiedToolDisplay({
           </>
         }
       >
-        {shouldRenderResult &&
-          (formattedExternalJson !== undefined
-            ? renderToolResultText({
-                text: formattedExternalJson,
+        {neverRunRow?.kind === NeverRunRowKind.HostAnswer ? (
+          <Text color={COLORS.error}>
+            ↳ {toolResultDisplayText(bodyResult)}
+          </Text>
+        ) : (
+          shouldRenderResult &&
+          (isDetailedView && toolComponent.renderDetailedView
+            ? toolComponent.renderDetailedView({
+                toolUseId,
+                input: displayToolInput,
+                result: bodyResult,
                 isError: effectiveIsError,
-                contentWidth,
-                mode: isDetailedView ? 'detailed' : 'preview',
+                contentWidth: resultWidth,
+                progressUpdates: sanitizedProgressUpdates,
+                hideHeader,
+                isApprovalPreview,
+                showInputOnlyResult,
+                isScriptOwned,
+                listAllResults,
+                neverRunReason: ownRowReason,
               })
-            : isDetailedView && toolComponent.renderDetailedView
-              ? toolComponent.renderDetailedView({
-                  toolUseId,
-                  input: displayToolInput,
-                  result: effectiveResult,
-                  isError: effectiveIsError,
-                  contentWidth,
-                  progressUpdates: sanitizedProgressUpdates,
-                  hideHeader,
-                  isApprovalPreview,
-                })
-              : toolComponent.renderResult({
-                  toolUseId,
-                  input: displayToolInput,
-                  result: effectiveResult,
-                  isError: effectiveIsError,
-                  contentWidth,
-                  progressUpdates: sanitizedProgressUpdates,
-                  hideHeader,
-                  isApprovalPreview,
-                }))}
+            : toolComponent.renderResult({
+                toolUseId,
+                input: displayToolInput,
+                result: bodyResult,
+                isError: effectiveIsError,
+                contentWidth: resultWidth,
+                progressUpdates: sanitizedProgressUpdates,
+                hideHeader,
+                isApprovalPreview,
+                neverRunReason: ownRowReason,
+              }))
+        )}
+        {images && <InlineImages images={images} maxCols={resultWidth} />}
       </ToolDisplayShell>
     </ToolDisplayGroup>
   );

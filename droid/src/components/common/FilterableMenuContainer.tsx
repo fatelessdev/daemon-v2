@@ -1,10 +1,14 @@
 import { Box, Text } from 'ink';
 
 import { COLORS } from '@/components/chat/themedColors';
-import { MenuContainer } from '@/components/common/MenuContainer';
+import {
+  getMenuContentWidth,
+  MenuContainer,
+} from '@/components/common/MenuContainer';
 import { TabHeader } from '@/components/common/TabHeader';
 import { TextInput } from '@/components/common/TextInput';
 import type { CharacterKeyEvent } from '@/keyboard/types';
+import { getWrappedTextRowCount } from '@/utils/displayWidth';
 
 import type { ReactNode } from 'react';
 
@@ -17,13 +21,14 @@ interface FilterableMenuTab<T extends string> {
 interface FilterableMenuContainerProps<T extends string> {
   title: string;
   children: ReactNode;
-  helpText: string;
+  helpText?: string;
   searchValue: string;
   onSearchChange: (value: string) => void;
   searchPlaceholder: string;
   /** Optional muted description rendered between the title and the search input. */
   description?: string;
   width?: number;
+  marginTop?: number;
   titleBold?: boolean;
   tabs?: FilterableMenuTab<T>[];
   activeTab?: T;
@@ -31,7 +36,38 @@ interface FilterableMenuContainerProps<T extends string> {
   hideHeaderWhenSearching?: boolean;
   minContentHeight?: number;
   searchFocused?: boolean;
+  /** Rows the search input may wrap to; needs `width` to take effect. */
+  searchMaxVisibleRows?: number;
   shouldIgnoreSearchInput?: (event: CharacterKeyEvent) => boolean;
+}
+
+/**
+ * The rows the menu lays out around its children, with the default top
+ * margin, no tabs or header and a one-row search: the margin and border, the
+ * title and description each with a row under it, the search with one, and
+ * the help line.
+ */
+export function getFilterableMenuFrameRows({
+  title,
+  description,
+  helpText,
+  width,
+}: Pick<
+  FilterableMenuContainerProps<string>,
+  'title' | 'description' | 'helpText' | 'width'
+>): number {
+  const textRows = (text: string) =>
+    width === undefined
+      ? 1
+      : getWrappedTextRowCount(text, getMenuContentWidth(width));
+  return (
+    1 +
+    2 +
+    (title ? textRows(title) + 1 : 0) +
+    (description ? textRows(description) + 1 : 0) +
+    2 +
+    (helpText ? 1 : 0)
+  );
 }
 
 export function FilterableMenuContainer<T extends string>({
@@ -43,6 +79,7 @@ export function FilterableMenuContainer<T extends string>({
   searchPlaceholder,
   description,
   width,
+  marginTop,
   titleBold = false,
   tabs,
   activeTab,
@@ -50,6 +87,7 @@ export function FilterableMenuContainer<T extends string>({
   hideHeaderWhenSearching = false,
   minContentHeight,
   searchFocused = true,
+  searchMaxVisibleRows,
   shouldIgnoreSearchInput,
 }: FilterableMenuContainerProps<T>) {
   const isSearching = searchValue.trim().length > 0;
@@ -64,6 +102,7 @@ export function FilterableMenuContainer<T extends string>({
       title={title}
       titleBold={titleBold}
       width={width}
+      marginTop={marginTop}
       headerRight={resolvedHeaderRight}
       headerTabs={resolvedHeaderTabs}
       helpText={helpText}
@@ -82,6 +121,12 @@ export function FilterableMenuContainer<T extends string>({
           onChange={onSearchChange}
           placeholder={searchPlaceholder}
           focus={searchFocused}
+          width={
+            searchMaxVisibleRows === undefined || width === undefined
+              ? undefined
+              : getMenuContentWidth(width)
+          }
+          maxVisibleRows={searchMaxVisibleRows}
           shouldIgnoreInput={shouldIgnoreSearchInput}
         />
       </Box>

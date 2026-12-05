@@ -1,7 +1,10 @@
+import path from 'node:path';
+
 import { COMPUTER_ID_REGEX } from '@factory/common/api/v0/computers';
 import {
   convertMessageEventToFactoryDroidMessage,
   MachineConnectionType,
+  ROOT_MESSAGE_ID,
   SESSION_PLACEHOLDER_TITLE,
   SessionPrivacyLevel,
 } from '@factory/common/session';
@@ -21,9 +24,11 @@ import {
   DecompSessionType,
   DroidWorkingState,
   MissionState,
+  type InitializeSessionParams,
   type LoadSessionResult,
   type MissionSnapshot,
   type SandboxStatus,
+  type SessionStartCause,
   SessionTitleUpdateType,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
@@ -35,9 +40,14 @@ import {
   type SessionArtifact,
   SessionSource,
   SessionTag,
+  type SessionTagPatch,
   type SystemPromptConfig,
 } from '@factory/droid-sdk-core/protocol/session';
-import { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
+import {
+  FactoryDroidMessage,
+  MessageRole,
+  MessageVisibility,
+} from '@factory/droid-sdk-core/protocol/sessionV2';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import {
   AutonomyLevel,
@@ -46,6 +56,7 @@ import {
   ToolExecutionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
 import { logException, logInfo, logWarn, Metrics } from '@factory/logging';
+import { MetaError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import {
   deriveSessionAttributionFromPlatform,
@@ -53,9 +64,15 @@ import {
   getFactorySessionAttributionAttributes,
   isMeaningfulSessionSource,
   OtelTracing,
+  SessionLoadPhase,
   SessionOrigin,
   SpanName,
 } from '@factory/logging/tracing';
+import {
+  CheckoutRemovalInProgressError,
+  claimCheckout,
+  type CheckoutHold,
+} from '@factory/runtime/git';
 import { expandTilde } from '@factory/runtime/shell';
 import {
   deriveAutonomyMode,
@@ -64,22 +81,47 @@ import {
 } from '@factory/utils/autonomy';
 import { withTimeout } from '@factory/utils/function/timeout';
 import {
+  FUSION_PRESET,
   getBaseVariant,
-  predictSelectionSwitchEffects,
-  resolveProviderForSelection,
+  isCustomModelID,
+  isRouterModel,
 } from '@factory/utils/llm';
+import {
+  deriveSessionListingFallbackTitle,
+  getSettingChangeNoticeMessageId,
+} from '@factory/utils/messages';
+import {
+  getPullRequestReviewTitleFormatter,
+  hasExecSessionTag,
+} from '@factory/utils/session';
 
 import { getConnectorBackendScope } from '@/api/config';
+import { findBackendSession } from '@/api/sessions';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
+import { resolveSummarySuffixStart } from '@/hooks/compaction/CompactionManager';
 import {
+  findHistoryWriter,
   getLatestSummaryMetaFromSession,
+  hasUnreadableRetainedImages,
   isAnchoredAtLastMessage,
+  resolveDestinationToolExecutionMode,
   serializeAndPersistForProviderSwitch,
 } from '@/hooks/compaction/providerSwitchUtils';
 import { loadLastSummaryMetas } from '@/hooks/compaction/summaryMeta';
-import { getI18n } from '@/i18n';
+import type { LastSummaryMeta } from '@/hooks/compaction/types';
+import { getI18n, loadUserLocale } from '@/i18n';
 import { isModelFeatureFlagEnabled } from '@/models/availability';
-import { getTuiModelConfig } from '@/models/config';
+import {
+  getTuiModelConfig,
+  getTuiModelDisplayInfo,
+  predictModelSwitchEffects,
+} from '@/models/config';
+import { resolveIfFactoryRouterOrFallback } from '@/models/factoryRouterAvailability';
+import {
+  assertFusionSessionEligible,
+  isFusionActive,
+  isFusionEligible,
+} from '@/models/fusion';
 import {
   prepareScriptSessionRecovery,
   startDeadScriptRunReap,
@@ -87,12 +129,17 @@ import {
 import {
   getAgentScopedService,
   getAgentWorkingDirectory,
-  setAgentWorkingDirectory,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { getConversationStateManager } from '@/services/ConversationStateManager';
+import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
+import {
+  getLocalMachineIdentity,
+  isRowOnAnotherMachine,
+} from '@/services/machines/utils';
 import { getMcpService } from '@/services/mcp/McpService';
+import { convertFactoryDroidMessageToLocallyPersistedMessage } from '@/services/message-converters';
 import {
   getActiveMigrationRecord,
   getMigrationPaths,
@@ -107,38 +154,88 @@ import {
   getDecompSessionTypeFromTags,
   upsertMissionSessionTag,
 } from '@/services/mission/sessionTags';
+import { isSentInRequest } from '@/services/requestHistory';
 import { getSessionService } from '@/services/SessionService';
 import { generateAndUpdateSessionTitle } from '@/services/SessionTitleGenerator';
-import { getSettingsService } from '@/services/SettingsService';
+import {
+  getSettingsService,
+  withModelResolutionSettingsView,
+} from '@/services/SettingsService';
+import type {
+  DroidSession,
+  SessionAutonomy,
+  SessionStartHookParams,
+} from '@/services/types';
 import { classifySessionKind } from '@/telemetry/system/initCliTracing';
 import {
   invalidateConnectorToolsReminderCache,
   refreshConnectorToolsCache,
-} from '@/tools/executors/client/connectors/reminder';
+} from '@/tools/executors/client/connectors/connector-tools-selection';
 import { computeLastCallCompactionTokens } from '@/utils/contextUsage';
-import { loadMissionStateWithDetails } from '@/utils/loadMissionState';
+import { ModelRefusalReason } from '@/utils/enums';
 import {
+  ModelRefusedError,
+  SessionNotFoundError,
+  SessionOnAnotherMachineError,
+} from '@/utils/errors';
+import { loadMissionStateWithDetails } from '@/utils/loadMissionState';
+import { persistSystem } from '@/utils/messages/persistSystem';
+import {
+  getModelPolicyRejectionMessage,
+  resolveExplicitModelSlots,
+} from '@/utils/modelResolution';
+import {
+  enterWorkingDirectory,
   prepareSettingsForSession,
   resolveWorkingDirectoryPath,
   startPluginInstallPass,
 } from '@/utils/sessionCwd';
 import { formatForkSessionTitle } from '@/utils/sessionFork';
-import { getFirstVisibleUserText } from '@/utils/sessionTitleSource';
+import { getFirstVisibleUserTurn } from '@/utils/sessionTitleSource';
 import { recordRuntimeLatency } from '@/utils/startupLatency';
+import { generateUUID } from '@/utils/uuid';
+
+/**
+ * Refuses a session the backend places on another machine, which holds its
+ * transcript: a same-id session here would take over its record and strand
+ * it. A failed lookup other than one finding nothing fails the load.
+ */
+async function refuseSessionOnAnotherMachine(sessionId: string): Promise<void> {
+  const row = await findBackendSession(sessionId);
+  if (!row || !isRowOnAnotherMachine(row, await getLocalMachineIdentity())) {
+    return;
+  }
+  throw new SessionOnAnotherMachineError(
+    getI18n().t('errors:agent.sessionOnAnotherMachine', { sessionId }),
+    { sessionId }
+  );
+}
 
 import type { HbSandbox } from '@/sandbox/hackbotAirgapPolicy';
 
-function cloneSessionMessages(
+/**
+ * Copies live conversation messages for a load response. Messages a turn
+ * added in this process carry no seq in memory, so each takes its transcript
+ * record's seq: a client merging this snapshot with cached or paged history
+ * orders by seq alone.
+ */
+export function cloneLiveSessionMessages(
   messages: FactoryDroidMessage[]
 ): FactoryDroidMessage[] {
-  return messages.map((message) => ({
-    ...message,
-    content: Array.isArray(message.content)
-      ? message.content.map((block) =>
-          block && typeof block === 'object' ? { ...block } : block
-        )
-      : message.content,
-  }));
+  const sessionService = getSessionService();
+  return messages.map((message) => {
+    const seq =
+      message.seq ?? sessionService.getPersistedMessageSeq(message.id);
+    return {
+      ...message,
+      ...(seq !== undefined ? { seq } : {}),
+      content: Array.isArray(message.content)
+        ? message.content.map((block) =>
+            block && typeof block === 'object' ? { ...block } : block
+          )
+        : message.content,
+    };
+  });
 }
 
 /**
@@ -150,6 +247,50 @@ function installPluginsAndReconcileMcp(workingDirectory: string): void {
   void getMcpService().reconcileAfterPluginInstall(
     startPluginInstallPass(workingDirectory)
   );
+}
+
+/**
+ * Moves into the folder a session runs in. A folder that cannot be entered
+ * is logged and leaves the working directory where it was.
+ */
+async function enterSessionCwd(
+  sessionId: string,
+  cwdToEnter: string | undefined
+): Promise<{ cwdChanged: boolean; enteredCwd: string | undefined }> {
+  if (!cwdToEnter) return { cwdChanged: false, enteredCwd: undefined };
+  const expandedCwd = expandTilde(cwdToEnter);
+  try {
+    const cwdChanged = await enterWorkingDirectory(expandedCwd);
+    if (cwdChanged) {
+      logInfo('[SessionController] Changed directory on session load', {
+        sessionId,
+        after: expandedCwd,
+      });
+    }
+    return { cwdChanged, enteredCwd: expandedCwd };
+  } catch (error) {
+    logException(
+      error,
+      '[SessionController] Failed to change directory on session load'
+    );
+    return { cwdChanged: false, enteredCwd: undefined };
+  }
+}
+
+/**
+ * Moves into the folder of a session that was loaded while the folder could
+ * not be entered, and prepares the folder's settings and plugins as that
+ * load would have. A folder that still cannot be entered, or that this
+ * process is already in, changes nothing.
+ */
+export async function moveIntoSessionFolder(
+  sessionId: string,
+  folder: string
+): Promise<void> {
+  const { cwdChanged, enteredCwd } = await enterSessionCwd(sessionId, folder);
+  if (!cwdChanged || !enteredCwd) return;
+  await prepareSettingsForSession(true);
+  installPluginsAndReconcileMcp(enteredCwd);
 }
 
 function shouldRecordJsonRpcInitMetrics(): boolean {
@@ -190,10 +331,17 @@ export interface SessionSettings {
   migrationActive?: boolean;
   /** The active migration's records directory on the session's machine. */
   migrationDirectory?: string;
+  /** An orchestrator's local shared folder, sent when it is created. */
+  sharedFolderPath?: string;
   /** Derived from the local restore record so clients never see the previous models. */
   hasPendingStandardRestore?: boolean;
   /** Artifacts the session created through integrations (PRs, issues, pages). */
   artifacts?: SessionArtifact[];
+  /**
+   * Read: present only while the session may use Fusion, true while active.
+   * As an initial setting: true stores the Fusion selection.
+   */
+  fusion?: boolean;
 }
 
 /**
@@ -241,6 +389,8 @@ export interface CreateSessionParams {
   parentSessionId?: string;
   /** Parent tool use ID that spawned this subagent session */
   callingToolUseId?: string;
+  /** What the new session's first SessionStart run reports. */
+  startCause?: SessionStartCause;
   /** Session title override (e.g., for Task tool subagents) */
   title?: string;
   /** Additional tool IDs to enable for this session */
@@ -249,6 +399,10 @@ export interface CreateSessionParams {
   disabledToolIds?: string[];
   /** Restrictive allowlist: agent may only use these tools for this session */
   restrictToolIds?: string[];
+  /** Autonomy this run applies to the session without saving it. */
+  runAutonomy?: SessionAutonomy;
+  /** Whether this run bypasses confirmations, applied once the session exists. */
+  skipPermissionsUnsafe?: boolean;
   /**
    * When true, permission requests in this session are auto-rejected instead of
    * being forwarded to a user/approver. Defaults to false (forwarded); headless
@@ -276,6 +430,30 @@ export interface CreateSessionParams {
   orchestratorCompactionTokenLimit?: number;
   /** Daemon (Hackbot HQ): persisted per-session workstream profile. */
   workstreamProfile?: 'hackbot-hq';
+  /**
+   * Another session's transcript events the new session starts with, as the
+   * agent's conversation and on disk. Requires `sessionId`.
+   */
+  importedHistory?: InitializeSessionParams['importedHistory'];
+  /**
+   * As {@link LoadSessionParams.hasActiveLiveTurn}, for a create that adopts
+   * the current session, and for one that starts a new transcript without
+   * imported history while a turn is queued or in flight: that turn keeps
+   * the conversation it runs on.
+   */
+  hasActiveLiveTurn?: () => boolean;
+  /**
+   * Called when the create replaced the previous session: it started a new
+   * transcript and no turn was queued or in flight.
+   */
+  onFreshStart?: () => void;
+  /**
+   * Called with each row the create writes to the transcript for the user,
+   * as it is written: its model fallback notice, then its SessionStart hook
+   * row and notices. A SessionStart run that outlives the create still
+   * reports its rows.
+   */
+  onStartRow?: (row: FactoryDroidMessage) => void;
 }
 
 /**
@@ -304,10 +482,17 @@ export interface LoadSessionParams {
   autoRejectPermissionRequests?: boolean;
   /** When true, Factory-provided builtin skills are unavailable. */
   disableBuiltinSkills?: boolean;
+  /**
+   * Directory to enter for the session in place of the one it persisted,
+   * such as a resume's `--cwd`.
+   */
+  cwd?: string;
   /** Session source metadata re-indicated by the resuming client (in-memory). */
   sessionSource?: SessionSource;
   /** Session location re-indicated by the resuming client (in-memory). */
   sessionLocation?: SessionLocation;
+  /** Autonomy the run applies to the session without saving it. */
+  runAutonomy?: SessionAutonomy;
   /**
    * Additional runtime signal that the current session has a turn queued or
    * in flight, ORed with the controller's own working state (which AgentLoop
@@ -328,10 +513,20 @@ export interface LoadSessionParams {
 // eslint-disable-next-line factory/types-file-organization -- PLT-76: migrated from file-level disable
 export interface LoadedSessionResult {
   sessionId: string;
+  /**
+   * The folder the session runs in: the one a local load entered, or a
+   * remote droid's own. Unset when a local load stays in the current folder
+   * because the transcript names no folder or its folder cannot be entered.
+   */
   cwd?: string;
   hostId?: string;
   updatedAt?: number;
   settings: SessionSettings;
+  /**
+   * The live conversation where the load answered from it or kept it; else
+   * the transcript as this load read it, before its SessionStart hooks ran,
+   * so without the rows they wrote.
+   */
   messages: FactoryDroidMessage[];
   title?: string;
   callingSessionId?: string;
@@ -346,14 +541,86 @@ export interface LoadedSessionResult {
     TokenUsage,
     'inputTokens' | 'outputTokens' | 'cacheReadTokens'
   >;
+  /** Share of the context window the last call filled (0-1). */
+  contextUsageRatio?: number;
   uiRenderCutoffMessageId?: string | null;
-  wasTruncatedAtCompaction?: boolean;
+}
+
+/**
+ * The last call's usage for a load result: absent before any call. Counts the
+ * proxy withheld arrive as zeros beside the ratio, so the client still learns
+ * a call happened.
+ */
+function toLoadedLastCallUsage(
+  sessionService: ReturnType<typeof getSessionService>
+): Pick<LoadedSessionResult, 'lastCallTokenUsage' | 'contextUsageRatio'> {
+  const lastCallTokenUsage = sessionService.getLastCallTokenUsage();
+  const contextUsageRatio = sessionService.getContextUsageRatio();
+  const hasUsage =
+    contextUsageRatio !== undefined ||
+    computeLastCallCompactionTokens(lastCallTokenUsage) > 0;
+  return {
+    lastCallTokenUsage: hasUsage ? lastCallTokenUsage : undefined,
+    contextUsageRatio,
+  };
+}
+
+/** The usage figures a load reports beside the session's own total. */
+function reportedTokenUsage(tokenUsage: TokenUsage | undefined) {
+  const sessionService = getSessionService();
+  return {
+    // CLI-1143: carry the restored last-call usage so a resumed session shows
+    // context usage before its first turn (mirrors cumulative tokenUsage).
+    ...toLoadedLastCallUsage(sessionService),
+    // Subagent spend is billed to this session, so the client-facing cost
+    // readout needs the rolled-up figure. Loading a session deliberately does
+    // not emit a token-usage notification, making this response the only
+    // carrier for the resumed value (APP-1583).
+    inclusiveTokenUsage: tokenUsage
+      ? sessionService.getInclusiveTokenUsage(tokenUsage)
+      : undefined,
+  };
+}
+
+/** A session's tags name its mission type before its saved record does. */
+function currentDecompSessionType() {
+  const sessionService = getSessionService();
+  return (
+    getDecompSessionTypeFromTags(sessionService.getCurrentSessionTags()) ??
+    sessionService.getDecompSessionType()
+  );
+}
+
+/**
+ * The loaded session as the reply to its load reports it, read in the step
+ * that writes the reply. A turn keeps running while the load awaits, so while
+ * the session is still current, what that turn can change is read again: the
+ * reply then holds what every notification written before it describes. The
+ * title is a bounded read of the transcript's first record; when that yields
+ * none the load's title answers, since the loader also accepts a summary
+ * behind other records. A superseded load has no coherent worker snapshot.
+ */
+export function readSessionForReply(
+  loaded: LoadedSessionResult
+): LoadedSessionResult | undefined {
+  const sessionService = getSessionService();
+  if (sessionService.getCurrentSessionId() !== loaded.sessionId)
+    return undefined;
+  const tokenUsage = sessionService.getTokenUsage();
+  return {
+    ...loaded,
+    title: sessionService.getSessionTitle(loaded.sessionId) ?? loaded.title,
+    decompSessionType: currentDecompSessionType(),
+    tokenUsage,
+    ...reportedTokenUsage(tokenUsage),
+  };
 }
 
 enum HistoricalSessionTitleRetryMode {
   None = 'none',
   Standard = 'standard',
   Fork = 'fork',
+  FirstMessageFallback = 'first_message_fallback',
 }
 
 /**
@@ -388,18 +655,14 @@ export interface McpOperationResult {
  * ModeService, SettingsService, and SessionService for settings.
  */
 
-// Router/unknown ids can't be statically narrowed, so the switch is treated
-// as compaction-requiring.
-function computeSwitchRequiresCompaction({
-  currentModelId,
-  newModelId,
-}: {
-  currentModelId: string;
-  newModelId: string;
-}): boolean {
-  const { requiresCompaction, losingImageSupport } =
-    predictSelectionSwitchEffects(currentModelId, newModelId);
-  return requiresCompaction || losingImageSupport;
+// Applying it anyway would put the switch's model and lock on the session
+// that became current, or over the newer switch, while it read the summary.
+function supersededSwitch(): ModelSwitchResult {
+  return {
+    success: false,
+    compactionPerformed: false,
+    error: getI18n().t('common:appMessages.modelSwitchFailed'),
+  };
 }
 
 /**
@@ -412,11 +675,15 @@ function computeSwitchRequiresCompaction({
 export function toSessionServiceInitialSettings(
   settings: Partial<SessionSettings>
 ) {
-  const resolved = resolveInteractionSettingsWithLegacyFallback({
-    interactionMode: settings.interactionMode,
-    autonomyLevel: settings.autonomyLevel,
-    autonomyMode: settings.autonomyMode,
-  });
+  // An explicit pick; creation caps it to the org maximum.
+  const resolved = resolveInteractionSettingsWithLegacyFallback(
+    {
+      interactionMode: settings.interactionMode,
+      autonomyLevel: settings.autonomyLevel,
+      autonomyMode: settings.autonomyMode,
+    },
+    undefined
+  );
   return {
     model: settings.modelId,
     reasoningEffort: settings.reasoningEffort,
@@ -434,6 +701,7 @@ export function toSessionServiceInitialSettings(
     ...(settings.systemPrompt !== undefined && {
       systemPrompt: settings.systemPrompt,
     }),
+    ...(settings.fusion === true && { fusion: true }),
   };
 }
 
@@ -447,6 +715,9 @@ export class SessionController {
   private connectorToolCatalogRefreshGeneration = 0;
 
   private completedConnectorToolCatalogRefreshGeneration = 0;
+
+  /** Bumped per slot by each model switch, so an older one waiting on a read cannot commit over it. */
+  private readonly modelSwitchGenerations = { main: 0, spec: 0 };
 
   /**
    * Coalesce concurrent requests, but repeat connector discovery if a newer
@@ -505,9 +776,11 @@ export class SessionController {
     interactionMode: DroidInteractionMode;
     autonomyLevel: AutonomyLevel;
   } {
+    // Clients edit and write these back, and /clear seeds the next session
+    // from them: project the saved autonomy, never a run's or the bypass's.
     const sessionSvc = getSessionService();
-    const interactionMode = sessionSvc.getInteractionMode();
-    const autonomyLevel = sessionSvc.getAutonomyLevel();
+    const interactionMode = sessionSvc.getSavedInteractionMode();
+    const autonomyLevel = sessionSvc.getSavedAutonomyLevel();
     const autonomyMode = deriveAutonomyMode(interactionMode, autonomyLevel);
 
     return {
@@ -610,6 +883,9 @@ export class SessionController {
       ...(sessionService.getSessionArtifacts().length > 0 && {
         artifacts: [...sessionService.getSessionArtifacts()],
       }),
+      ...(isFusionEligible(sessionService) && {
+        fusion: isFusionActive(sessionService),
+      }),
     };
   }
 
@@ -618,6 +894,116 @@ export class SessionController {
    */
   getWorkingState(): DroidWorkingState {
     return this.workingState;
+  }
+
+  /**
+   * Whether the current session has a turn queued or in flight: the
+   * controller's own working state (flipped by AgentLoop on every runtime),
+   * or `runtimeTurnSignal` as {@link LoadSessionParams.hasActiveLiveTurn}
+   * describes it.
+   */
+  private hasActiveLiveTurn(
+    runtimeTurnSignal: (() => boolean) | undefined
+  ): boolean {
+    return (
+      this.workingState !== DroidWorkingState.Idle ||
+      (runtimeTurnSignal?.() ?? false)
+    );
+  }
+
+  /**
+   * Validates explicit model slots for a strict SDK start before any runner
+   * or controller mutations (clearing notices, MCP callbacks, session origin,
+   * working directory, or settings). Returns canonicalized overrides for a
+   * fresh start, or `undefined` when adopting an existing transcript or when
+   * no string model slots were requested.
+   */
+  async preflightStrictModelSelection(params: {
+    sessionId?: string;
+    cwd?: string;
+    importedHistory?: CreateSessionParams['importedHistory'];
+    initialSettings?: Partial<SessionSettings>;
+    skipAdoptCheck?: boolean;
+  }): Promise<
+    Partial<Pick<SessionSettings, 'modelId' | 'specModeModelId'>> | undefined
+  > {
+    const requests: Array<{
+      slot: 'model' | 'specModeModel';
+      requested: string;
+    }> = [];
+    if (typeof params.initialSettings?.modelId === 'string') {
+      requests.push({
+        slot: 'model',
+        requested: params.initialSettings.modelId,
+      });
+    }
+    if (typeof params.initialSettings?.specModeModelId === 'string') {
+      requests.push({
+        slot: 'specModeModel',
+        requested: params.initialSettings.specModeModelId,
+      });
+    }
+    if (requests.length === 0) return undefined;
+
+    const targetCwd = params.cwd
+      ? this.resolveRequestedSessionCwd(params.cwd)
+      : getAgentWorkingDirectory();
+
+    if (params.sessionId && !params.skipAdoptCheck) {
+      const existingSessionPath =
+        await getSessionService().findTranscriptToAdopt({
+          sessionId: params.sessionId,
+          cwd: targetCwd,
+          searchFrom: targetCwd,
+          importsHistory: Boolean(params.importedHistory),
+        });
+      if (existingSessionPath) return undefined;
+    }
+
+    if (targetCwd === getAgentWorkingDirectory()) {
+      await getSettingsService().initialize();
+    }
+
+    const result = await withModelResolutionSettingsView(
+      targetCwd,
+      (settingsView) =>
+        resolveExplicitModelSlots(requests, {
+          settingsView,
+          deferAppliedFallbackLog: true,
+        })
+    );
+    if (result.kind === 'unknown') {
+      throw new ModelRefusedError(
+        ModelRefusalReason.Unknown,
+        `Unknown model: ${result.requested}`
+      );
+    }
+    if (result.kind === 'policy_blocked') {
+      throw new ModelRefusedError(
+        ModelRefusalReason.PolicyBlocked,
+        getModelPolicyRejectionMessage(result.slot)
+      );
+    }
+
+    const overrides: Partial<
+      Pick<SessionSettings, 'modelId' | 'specModeModelId'>
+    > = {};
+    for (const { slot, requested } of requests) {
+      const modelId = result.models[slot];
+      if (modelId === undefined) continue;
+      // Keep caller-supplied custom: IDs verbatim (matching
+      // resolveRequestedModelId) so downstream matching on legacy positional
+      // IDs (e.g. script_tool_models) and #26998 create-time notices stay intact.
+      const value = isCustomModelID(requested.trim())
+        ? requested.trim()
+        : modelId;
+      if (slot === 'model') {
+        overrides.modelId = value;
+      } else {
+        overrides.specModeModelId = value;
+      }
+    }
+    return overrides;
   }
 
   /** Create a new session. Emits a `cli.create_session` span. */
@@ -730,6 +1116,20 @@ export class SessionController {
     return null;
   }
 
+  private resolveRequestedSessionCwd(requestedCwd: string): string {
+    try {
+      return resolveWorkingDirectoryPath(requestedCwd);
+    } catch (resolveError) {
+      throw new InvalidSessionCwdError(
+        requestedCwd,
+        resolveError instanceof Error
+          ? resolveError.message
+          : String(resolveError),
+        { cause: resolveError }
+      );
+    }
+  }
+
   private async _createSessionImpl(
     params: CreateSessionParams = {}
   ): Promise<string> {
@@ -744,37 +1144,26 @@ export class SessionController {
       let cwdSettingsRefreshOutcome = 'success';
       const requestedCwd = params.cwd;
       try {
-        let resolvedCwd: string;
+        const resolvedCwd = this.resolveRequestedSessionCwd(requestedCwd);
+        sessionCwd = resolvedCwd;
+        let cwdChanged: boolean;
         try {
-          resolvedCwd = resolveWorkingDirectoryPath(requestedCwd);
-        } catch (resolveError) {
+          cwdChanged = await enterWorkingDirectory(resolvedCwd);
+        } catch (chdirError) {
+          if (chdirError instanceof CheckoutRemovalInProgressError) {
+            throw chdirError;
+          }
           throw new InvalidSessionCwdError(
             requestedCwd,
-            resolveError instanceof Error
-              ? resolveError.message
-              : String(resolveError),
-            { cause: resolveError }
+            `Failed to change working directory: ${
+              chdirError instanceof Error
+                ? chdirError.message
+                : String(chdirError)
+            }`,
+            { cause: chdirError }
           );
         }
-        sessionCwd = resolvedCwd;
-        const cwdChanged = resolvedCwd !== getAgentWorkingDirectory();
-        if (cwdChanged) {
-          try {
-            await setAgentWorkingDirectory(resolvedCwd);
-          } catch (chdirError) {
-            throw new InvalidSessionCwdError(
-              requestedCwd,
-              `Failed to change working directory: ${
-                chdirError instanceof Error
-                  ? chdirError.message
-                  : String(chdirError)
-              }`,
-              { cause: chdirError }
-            );
-          }
-        }
         await prepareSettingsForSession(cwdChanged);
-        installPluginsAndReconcileMcp(resolvedCwd);
       } catch (error) {
         cwdSettingsRefreshOutcome = 'error';
         throw error;
@@ -859,6 +1248,24 @@ export class SessionController {
           }
         : baseInitialSettings;
 
+    if (params.importedHistory && !params.sessionId) {
+      throw new MetaError('Imported history needs a session id');
+    }
+    const sessionIdBeforeCreate = sessionService.getCurrentSessionId();
+    const adoption: { session?: DroidSession } = {};
+    const startRows = SessionController.startRowJoiner(params.onStartRow);
+    // Until this runs the agent holds the previous session's conversation. A
+    // turn queued or in flight keeps the conversation it is running on.
+    const onCurrent = (): void => {
+      if (this.hasActiveLiveTurn(params.hasActiveLiveTurn)) return;
+      SessionController.installConversationHistory({
+        messages: [],
+        uiRenderCutoffMessageId: null,
+        summaryAnchorIds: [],
+      });
+      startRows.installed(sessionService.getCurrentSessionId());
+      params.onFreshStart?.();
+    };
     const sessionPersistStart = performance.now();
     let sessionPersistOutcome = 'success';
     let sessionId: string;
@@ -881,6 +1288,7 @@ export class SessionController {
               ? { privacyLevel: params.privacyLevel }
               : {}),
             parentSessionId: params.parentSessionId,
+            startCause: params.startCause,
             callingSessionId: params.callingSessionId,
             callingToolUseId: params.callingToolUseId,
             title: params.title,
@@ -889,15 +1297,24 @@ export class SessionController {
             disabledToolIds: params.disabledToolIds,
             restrictToolIds: params.restrictToolIds,
             initialSettings: serviceInitialSettings,
+            runAutonomy: params.runAutonomy,
+            skipPermissionsUnsafe: params.skipPermissionsUnsafe,
             autoRejectPermissionRequests:
               params.autoRejectPermissionRequests ?? false,
             ...(params.disableBuiltinSkills !== undefined
               ? { disableBuiltinSkills: params.disableBuiltinSkills }
               : {}),
+            importedHistory: params.importedHistory,
+            onAdopt: (session) => {
+              adoption.session = session;
+            },
+            onStartRow: startRows.report,
+            onCurrent,
           })
         : await sessionService.createNewSession({
             firstUserMessage: params.firstUserMessage,
             parentSessionId: params.parentSessionId,
+            startCause: params.startCause,
             callingSessionId: params.callingSessionId,
             callingToolUseId: params.callingToolUseId,
             cwd: sessionCwd,
@@ -908,11 +1325,15 @@ export class SessionController {
             disabledToolIds: params.disabledToolIds,
             restrictToolIds: params.restrictToolIds,
             initialSettings: serviceInitialSettings,
+            runAutonomy: params.runAutonomy,
+            skipPermissionsUnsafe: params.skipPermissionsUnsafe,
             autoRejectPermissionRequests:
               params.autoRejectPermissionRequests ?? false,
             ...(params.disableBuiltinSkills !== undefined
               ? { disableBuiltinSkills: params.disableBuiltinSkills }
               : {}),
+            onStartRow: startRows.report,
+            onCurrent,
           });
     } catch (error) {
       sessionPersistOutcome = 'error';
@@ -926,6 +1347,8 @@ export class SessionController {
         );
       }
     }
+
+    if (sessionCwd) installPluginsAndReconcileMcp(sessionCwd);
 
     // Every initialSettings field is already baked into the synchronous write
     // above, and createSessionWithId has migrated any model the org policy
@@ -943,11 +1366,306 @@ export class SessionController {
       missionSettingsSessionId
     );
 
+    if (adoption.session || params.importedHistory) {
+      await this.loadCreatedConversation({
+        sessionId,
+        sessionIdBeforeCreate,
+        adopted: adoption.session,
+        runtimeTurnSignal: params.hasActiveLiveTurn,
+        onInstalled: () => startRows.installed(sessionId),
+      });
+    }
+
     startDeadScriptRunReap();
     logInfo('[SessionController] Session created', { sessionId });
     agentEventBus.emit(AgentEvent.SessionCreated, { sessionId });
 
     return sessionId;
+  }
+
+  /**
+   * Gives a created session's agent the conversation its transcript holds:
+   * an adopted session's, as the load that adopted it read it, or imported
+   * history, read back the way a load reads a transcript.
+   */
+  private async loadCreatedConversation({
+    sessionId,
+    sessionIdBeforeCreate,
+    adopted,
+    runtimeTurnSignal,
+    onInstalled,
+  }: {
+    sessionId: string;
+    sessionIdBeforeCreate: string | null;
+    adopted: DroidSession | undefined;
+    runtimeTurnSignal: (() => boolean) | undefined;
+    onInstalled: () => void;
+  }): Promise<void> {
+    const sessionService = getSessionService();
+    const saved = adopted
+      ? {
+          messages: adopted.messages,
+          uiRenderCutoffMessageId: adopted.uiRenderCutoffMessageId ?? null,
+        }
+      : await sessionService.readCurrentSessionConversation();
+    const summaryAnchorIds =
+      await SessionController.loadSummaryAnchorIds(sessionId);
+    const installedSaved = SessionController.restoreSavedConversation({
+      sessionId,
+      sessionIdBeforeRead: sessionIdBeforeCreate,
+      saved,
+      summaryAnchorIds,
+      hasActiveLiveTurn: () => this.hasActiveLiveTurn(runtimeTurnSignal),
+    });
+    onInstalled();
+    if (!installedSaved) return;
+    await SessionController.serializeOnProviderMismatch({
+      sessionId,
+      messages: saved.messages,
+      // An adopted session's saved lock names its provider, as on a load.
+      // Imported history arrives without its source session's settings.
+      sourceProvider: adopted
+        ? sessionService.getLockedModelProvider()
+        : SessionController.importedHistoryProvider(saved.messages),
+    });
+  }
+
+  /**
+   * The provider of imported history's last writer. An unknown id resolves
+   * to the default model's config, whose provider says nothing about who
+   * wrote the history.
+   */
+  private static importedHistoryProvider(
+    messages: FactoryDroidMessage[]
+  ): ModelProvider | 'unknown' | null {
+    const sourceModelId = findHistoryWriter(messages, undefined);
+    if (sourceModelId === undefined) return null;
+    const sourceConfig = getTuiModelConfig(sourceModelId);
+    return sourceConfig.isUnknownFallback
+      ? 'unknown'
+      : sourceConfig.modelProvider;
+  }
+
+  /**
+   * Makes a conversation read from `sessionId`'s transcript the agent's,
+   * unless the live conversation must win. The read and the awaits around it
+   * can race a turn that starts on this session (e.g. a child-session
+   * hydration load arriving while the worker's first user message is still
+   * queued). When this process already ran `sessionId` before the read and
+   * its live conversation now has content or a turn, replacing it would wipe
+   * an in-flight turn's context (AC-597), so the live state is kept.
+   * `hasActiveLiveTurn` is the controller's whole check, its working state
+   * included. Synchronous, so nothing awaits between that check and the
+   * install, or between it and a caller's read of the live state it kept.
+   *
+   * `sessionIdBeforeRead` is the session current before the read: the read
+   * flips the current session to `sessionId`, so without it a genuine switch
+   * A -> B would keep A's live conversation as B's.
+   *
+   * @returns Whether the saved conversation was installed.
+   */
+  private static restoreSavedConversation({
+    sessionId,
+    sessionIdBeforeRead,
+    saved,
+    summaryAnchorIds,
+    hasActiveLiveTurn,
+  }: {
+    sessionId: string;
+    sessionIdBeforeRead: string | null;
+    saved: {
+      messages: FactoryDroidMessage[];
+      uiRenderCutoffMessageId: string | null;
+    };
+    summaryAnchorIds: string[];
+    hasActiveLiveTurn: () => boolean;
+  }): boolean {
+    const liveMessages = getConversationStateManager().getAllMessages();
+    if (
+      sessionIdBeforeRead === sessionId &&
+      getSessionService().getCurrentSessionId() === sessionId &&
+      (liveMessages.length > 0 || hasActiveLiveTurn())
+    ) {
+      logWarn(
+        '[SessionController] Live conversation appeared during session load; keeping live state',
+        {
+          sessionId,
+          count: liveMessages.length,
+          totalMessages: saved.messages.length,
+        }
+      );
+      return false;
+    }
+    // Anchor protection applies only when the saved conversation replaces
+    // the live one; for a live session AgentLoop's turn-start refresh owns
+    // the protection set, and a stale disk read could revert it mid-turn.
+    // Empty snapshots (including handoff successors) replace history too.
+    SessionController.installConversationHistory({
+      messages: saved.messages,
+      uiRenderCutoffMessageId: saved.uiRenderCutoffMessageId,
+      summaryAnchorIds,
+    });
+    return true;
+  }
+
+  /**
+   * The ids of the latest summary anchors, which the load-time env-block
+   * collapse must never drop. Best-effort: without metas the shared
+   * resolver's fail-open covers the collapse.
+   */
+  private static async loadSummaryAnchorIds(
+    sessionId: string
+  ): Promise<string[]> {
+    try {
+      const { latest, latestLlm } = await loadLastSummaryMetas(
+        getSessionService(),
+        sessionId
+      );
+      return [...new Set([latest?.anchorId, latestLlm?.anchorId])].filter(
+        (id): id is string => id !== undefined
+      );
+    } catch (error) {
+      logWarn(
+        '[SessionController] Failed to load summary anchors for collapse protection',
+        { sessionId, cause: error }
+      );
+      return [];
+    }
+  }
+
+  /**
+   * Keeps the rows a session's start writes to its transcript, in the shape
+   * the transcript stores them, for the conversation the session's entry
+   * installs: they join it at the install, and a row reported later joins
+   * as it is reported while that session is current.
+   */
+  private static startRowJoiner(forward?: (row: FactoryDroidMessage) => void) {
+    const rows: FactoryDroidMessage[] = [];
+    let installedFor: string | null = null;
+    const join = () => getConversationStateManager().mergeTranscriptRows(rows);
+    return {
+      report: (row: FactoryDroidMessage) => {
+        forward?.(row);
+        rows.push(SessionController.asStoredRow(row));
+        if (
+          installedFor !== null &&
+          getSessionService().getCurrentSessionId() === installedFor
+        ) {
+          join();
+        }
+      },
+      // Whatever session is current: the conversation just installed is
+      // this session's.
+      installed: (sessionId: string | null) => {
+        installedFor = sessionId;
+        join();
+      },
+    };
+  }
+
+  /**
+   * A reported row in the shape its transcript line stores and a read
+   * returns: a notice is reported as `role: system` and stored as
+   * `role: user`. The time fields stay the reported row's; a read returns
+   * the line's stamp, which can trail a notice's `createdAt`.
+   */
+  private static asStoredRow(row: FactoryDroidMessage): FactoryDroidMessage {
+    return convertMessageEventToFactoryDroidMessage({
+      type: 'message',
+      id: row.id,
+      timestamp: new Date(row.createdAt).toISOString(),
+      ...(row.parentId !== ROOT_MESSAGE_ID && { parentId: row.parentId }),
+      ...(row.seq !== undefined && { seq: row.seq }),
+      message: convertFactoryDroidMessageToLocallyPersistedMessage(row),
+    });
+  }
+
+  /**
+   * Replaces the agent's conversation with a restored transcript, keeping
+   * its summary anchors and display boundary.
+   */
+  private static installConversationHistory({
+    messages,
+    uiRenderCutoffMessageId,
+    summaryAnchorIds,
+  }: {
+    messages: FactoryDroidMessage[];
+    uiRenderCutoffMessageId: string | null;
+    summaryAnchorIds: string[];
+  }): void {
+    const conversationStateManager = getConversationStateManager();
+    conversationStateManager.loadConversationHistory(messages, {
+      protectedMessageIds: summaryAnchorIds,
+    });
+    conversationStateManager.setUiRenderCutoff(uiRenderCutoffMessageId);
+  }
+
+  /**
+   * Serializes a conversation another provider wrote, unless it already ends
+   * at a summary, so the current model never receives that provider's
+   * thinking signatures, then locks the session to the current provider.
+   */
+  private static async serializeOnProviderMismatch({
+    sessionId,
+    messages,
+    sourceProvider,
+  }: {
+    sessionId: string;
+    messages: FactoryDroidMessage[];
+    sourceProvider: ModelProvider | 'unknown' | null;
+  }): Promise<void> {
+    const sessionService = getSessionService();
+    try {
+      const currentModelId = sessionService.getActiveModel();
+      // Use getTuiModelConfig().modelProvider to match the provider source
+      // used when the lock was set (ensureProviderLocks uses config.provider,
+      // not apiModelProvider). getModelProvider() returns apiModelProvider
+      // which differs for Factory models routed via other wire formats
+      // (e.g. MiniMax M2.5 locks as FACTORY but getModelProvider returns ANTHROPIC).
+      const currentProvider = getTuiModelConfig(currentModelId).modelProvider;
+      if (
+        messages.length === 0 ||
+        !sourceProvider ||
+        currentProvider === sourceProvider
+      ) {
+        return;
+      }
+      const toolExecutionMode =
+        resolveDestinationToolExecutionMode(currentModelId);
+      if (
+        isAnchoredAtLastMessage(
+          await getLatestSummaryMetaFromSession(sessionService, sessionId),
+          messages,
+          toolExecutionMode
+        )
+      ) {
+        return;
+      }
+      logInfo(
+        '[SessionController] Provider mismatch on session load, serializing',
+        {
+          modelProvider: currentProvider,
+          source: sourceProvider,
+          count: messages.length,
+        }
+      );
+      await serializeAndPersistForProviderSwitch(sessionService, {
+        sessionId,
+        messages,
+        destinationModelId: currentModelId,
+        toolExecutionMode,
+      });
+      // The lock is the current session's setting, and a load of another
+      // session may have made that one current while this serialized.
+      if (sessionService.getCurrentSessionId() === sessionId) {
+        sessionService.updateLockedModelProvider(currentProvider);
+      }
+    } catch (error) {
+      logException(
+        error,
+        '[SessionController] Failed to serialize on session load provider mismatch'
+      );
+    }
   }
 
   /**
@@ -957,12 +1675,62 @@ export class SessionController {
     if (params.remoteSnapshot) {
       return this.loadRemoteSession(params.sessionId, params.remoteSnapshot);
     }
+    const folder =
+      params.cwd === undefined &&
+      getSessionService().getCurrentSessionId() === params.sessionId
+        ? undefined
+        : await SessionController.holdSessionFolder(
+            params.sessionId,
+            params.cwd
+          );
+    try {
+      return await this.loadLocalSession(params, folder?.directory);
+    } finally {
+      // Entering the folder took the agent's own claim on it.
+      folder?.hold.release();
+    }
+  }
+
+  /**
+   * Holds the folder a load of `sessionId` will enter, the requested `cwd`
+   * or else the saved one, before anything about the session changes, so a
+   * checkout being removed refuses the load while the current session is
+   * still the one in use. A folder that cannot be held for any other reason
+   * leaves the session in the current folder.
+   */
+  private static async holdSessionFolder(
+    sessionId: string,
+    cwd: string | undefined
+  ): Promise<{ directory: string; hold: CheckoutHold } | undefined> {
+    try {
+      const folder =
+        cwd ??
+        (await getSessionService().getSessionWorkingDirectory(sessionId));
+      if (!folder) return undefined;
+      const directory = path.resolve(expandTilde(folder));
+      return { directory, hold: await claimCheckout(directory) };
+    } catch (error) {
+      if (!(error instanceof CheckoutRemovalInProgressError)) {
+        logException(
+          error,
+          '[SessionController] Failed to hold the session folder on load'
+        );
+        return undefined;
+      }
+      throw error;
+    }
+  }
+
+  private async loadLocalSession(
+    params: LoadSessionParams,
+    folder: string | undefined
+  ): Promise<LoadedSessionResult> {
     const sessionService = getSessionService();
-    sessionService.setCurrentSessionOrigin(
+    const origin =
       SessionController.deriveSessionOriginFromRuntime(
         params.sessionOriginHint
-      ) ?? undefined
-    );
+      ) ?? undefined;
+    sessionService.setCurrentSessionOrigin(origin);
     let scriptRecovery: Awaited<
       ReturnType<typeof prepareScriptSessionRecovery>
     > = { repairedMessages: [], sessionLoaded: () => {} };
@@ -981,13 +1749,8 @@ export class SessionController {
     const conversationStateManager = getConversationStateManager();
     const previouslyLoadedSessionId = sessionService.getCurrentSessionId();
     let liveMessages = conversationStateManager.getAllMessages();
-    // The controller's own working state (flipped by AgentLoop on every
-    // runtime) guards all callers by default; the optional callback adds
-    // signals only the hosting runtime can see before the loop starts, e.g.
-    // the exec runner's message queue (AC-597).
     const hasActiveLiveTurn = (): boolean =>
-      this.workingState !== DroidWorkingState.Idle ||
-      (params.hasActiveLiveTurn?.() ?? false);
+      this.hasActiveLiveTurn(params.hasActiveLiveTurn);
     const isActiveSessionSnapshot =
       sessionService.getCurrentSessionId() === params.sessionId &&
       (liveMessages.length > 0 || hasActiveLiveTurn());
@@ -999,7 +1762,6 @@ export class SessionController {
       liveMessages = conversationStateManager.getAllMessages();
     }
 
-    let cwd: string | undefined;
     let messages: FactoryDroidMessage[];
     let title: string | undefined;
     let hostId: string | undefined;
@@ -1010,7 +1772,8 @@ export class SessionController {
     let tokenUsage: TokenUsage | undefined;
     let updatedAt: number | undefined;
     let uiRenderCutoffMessageId: string | null | undefined;
-    let wasTruncatedAtCompaction: boolean | undefined;
+    let sessionStart: SessionStartHookParams | undefined;
+    const startRows = SessionController.startRowJoiner();
 
     if (isActiveSessionSnapshot) {
       // Reloading the already-active session: never stop auto-rejecting a
@@ -1024,15 +1787,12 @@ export class SessionController {
         sessionService.areBuiltinSkillsDisabled() ||
           (params.disableBuiltinSkills ?? false)
       );
-      cwd = getAgentWorkingDirectory();
-      messages = cloneSessionMessages(liveMessages);
+      messages = cloneLiveSessionMessages(liveMessages);
       title = sessionService.getSessionTitle(params.sessionId) ?? undefined;
       hostId = sessionService.getCurrentSessionHostId();
       callingSessionId = sessionService.getCallingSessionId(params.sessionId);
       callingToolUseId = sessionService.getCallingToolUseId(params.sessionId);
-      decompSessionType =
-        getDecompSessionTypeFromTags(sessionService.getCurrentSessionTags()) ??
-        sessionService.getDecompSessionType();
+      decompSessionType = currentDecompSessionType();
       decompMissionId = sessionService.getDecompMissionId();
       tokenUsage = sessionService.getTokenUsage();
       uiRenderCutoffMessageId = conversationStateManager.getUiRenderCutoff();
@@ -1071,10 +1831,16 @@ export class SessionController {
           ? { sessionLocation: params.sessionLocation }
           : {}),
       };
-      const session = await sessionService.loadSession(
-        params.sessionId,
-        loadOptions
+      const session = await OtelTracing.traceSessionLoadPhase(
+        SessionLoadPhase.Transcript,
+        () => sessionService.loadSession(params.sessionId, loadOptions)
       );
+      if (params.runAutonomy) {
+        sessionService.setRunAutonomy(params.runAutonomy);
+      }
+      // A droid opened from the Droids view already ran its SessionStart
+      // hooks in its daemon worker.
+      sessionStart = params.displayOnly ? undefined : session.sessionStart;
 
       // Test-only fault injection: hold the already-read snapshot for a fixed
       // window so e2e tests can deterministically interleave a full turn
@@ -1089,7 +1855,6 @@ export class SessionController {
         });
       }
 
-      cwd = session.cwd;
       messages = session.messages;
       title = session.title;
       hostId = session.hostId;
@@ -1100,7 +1865,6 @@ export class SessionController {
       tokenUsage = session.tokenUsage;
       updatedAt = session.updatedAt;
       uiRenderCutoffMessageId = session.uiRenderCutoffMessageId;
-      wasTruncatedAtCompaction = session.wasTruncatedAtCompaction;
 
       // If the session was using a fast variant whose feature flag is now
       // disabled, downgrade to the base model so the user doesn't resume
@@ -1128,29 +1892,47 @@ export class SessionController {
     // A different cwd still needs fresh policy and project discovery. A
     // persisted cwd that can no longer be entered leaves the session in the
     // current directory, whose settings are prepared all the same.
-    let cwdChanged = false;
-    let enteredCwd: string | undefined;
-    if (cwd) {
-      const expandedCwd = expandTilde(cwd);
-      try {
-        if (expandedCwd !== getAgentWorkingDirectory()) {
-          await setAgentWorkingDirectory(expandedCwd);
-          cwdChanged = true;
-          logInfo('[SessionController] Changed directory on session load', {
-            sessionId: params.sessionId,
-            after: expandedCwd,
-          });
-        }
-        enteredCwd = expandedCwd;
-      } catch (error) {
-        logException(
-          error,
-          '[SessionController] Failed to change directory on session load'
+    const { cwdChanged, enteredCwd: enteredFolder } =
+      await OtelTracing.traceSessionLoadPhase(SessionLoadPhase.Settings, () =>
+        enterSessionCwd(params.sessionId, folder)
+      );
+    // This process already runs a session it reloads without a folder, so its
+    // live folder is the session's folder. The transcript can lag a move that
+    // finished during the read above, because the move records its cwd last.
+    const enteredCwd =
+      folder === undefined && previouslyLoadedSessionId === params.sessionId
+        ? getAgentWorkingDirectory()
+        : enteredFolder;
+    let settingsPrepared = false;
+    try {
+      await OtelTracing.traceSessionLoadPhase(SessionLoadPhase.Settings, () =>
+        prepareSettingsForSession(cwdChanged)
+      );
+      settingsPrepared = true;
+      if (enteredCwd && params.cwd !== undefined) {
+        sessionService.updateSessionLastCwd(enteredCwd);
+      }
+    } finally {
+      // Also when the preparation failed: a later load answered from the
+      // live conversation starts nothing. Except in a directory this load
+      // entered: a failed preparation there does not establish that the
+      // hooks the settings service holds belong to it, and a start the
+      // session's creation left pending stays in its settings file.
+      if (sessionStart && (settingsPrepared || !cwdChanged)) {
+        await OtelTracing.traceSessionLoadPhase(
+          SessionLoadPhase.SessionStartHooks,
+          () =>
+            sessionService.executeSessionStartHooks(
+              sessionStart,
+              startRows.report
+            )
         );
       }
     }
-    await prepareSettingsForSession(cwdChanged);
-    if (enteredCwd) {
+    // After SessionStart, so a server this pass adds sees the variables
+    // those hooks export. The directory's configured servers are started by
+    // the settings prepared above, which do not wait for the hooks.
+    if (enteredCwd && !params.displayOnly) {
       installPluginsAndReconcileMcp(enteredCwd);
     }
 
@@ -1158,7 +1940,11 @@ export class SessionController {
       decompSessionType === DecompSessionType.Orchestrator
         ? (decompMissionId ?? params.sessionId)
         : decompMissionId;
-    if (missionSessionId) {
+    // A side chat loads main's mission to read it; main owns its upkeep.
+    const isSideChat = isSideChatSession(
+      sessionService.getCurrentSessionTags()
+    );
+    if (missionSessionId && !isSideChat) {
       try {
         await getMissionFileService(
           missionSessionId
@@ -1178,9 +1964,9 @@ export class SessionController {
       const missionFileService = getMissionFileService(
         orchestratorMissionSessionId
       );
-      let missionResult = await loadMissionStateWithDetails(
-        orchestratorMissionSessionId,
-        cwd
+      let missionResult = await OtelTracing.traceSessionLoadPhase(
+        SessionLoadPhase.MissionState,
+        () => loadMissionStateWithDetails(orchestratorMissionSessionId)
       );
       missionSnapshot = missionResult.success ? missionResult.data : null;
 
@@ -1189,6 +1975,7 @@ export class SessionController {
         missionSnapshot?.state === MissionState.Initializing ||
         missionSnapshot?.state === MissionState.OrchestratorTurn;
       const shouldReconcileStaleMissionState =
+        !isSideChat &&
         previouslyLoadedSessionId !== params.sessionId &&
         missionStateLooksActive &&
         !isMissionRunnerActive(orchestratorMissionSessionId);
@@ -1199,14 +1986,14 @@ export class SessionController {
         );
 
         if (reconciled) {
-          missionResult = await loadMissionStateWithDetails(
-            orchestratorMissionSessionId,
-            cwd
+          missionResult = await OtelTracing.traceSessionLoadPhase(
+            SessionLoadPhase.MissionState,
+            () => loadMissionStateWithDetails(orchestratorMissionSessionId)
           );
           missionSnapshot = missionResult.success ? missionResult.data : null;
         }
       }
-      if (missionResult.success) {
+      if (missionResult.success && !isSideChat) {
         missionFileService.syncMissionMetadataToCloud();
       }
     }
@@ -1221,75 +2008,38 @@ export class SessionController {
       missionSettingsSessionId
     );
 
-    // Read the summary anchor ids while awaits are still allowed: the
-    // load-time env-block collapse must never drop an anchor message, and
-    // nothing may await between the write-time recheck below and the write
-    // itself or its live-turn guarantee (AC-597) is void. Best-effort:
-    // without metas the shared resolver's fail-open covers the collapse.
-    let summaryAnchorIds: string[] = [];
-    try {
-      const { latest, latestLlm } = await loadLastSummaryMetas(
-        sessionService,
-        params.sessionId
-      );
-      summaryAnchorIds = [
-        ...new Set([latest?.anchorId, latestLlm?.anchorId]),
-      ].filter((id): id is string => id !== undefined);
-    } catch {
-      logWarn(
-        '[SessionController] Failed to load summary anchors for collapse protection'
-      );
-    }
+    // Read the summary anchor ids while awaits are still allowed: nothing may
+    // await between the write-time recheck below and the write itself or its
+    // live-turn guarantee (AC-597) is void.
+    const summaryAnchorIds = await SessionController.loadSummaryAnchorIds(
+      params.sessionId
+    );
 
-    // Write-time recheck of the entry-time snapshot decision. The disk read
-    // and the awaits above can race a turn that starts on this session after
-    // entry (e.g. a child-session hydration load arriving while the worker's
-    // first user message is still queued). By the time the stale snapshot is
-    // ready the live conversation may have content or a turn may have been
-    // queued; replacing live state would wipe an in-flight turn's context
-    // (AC-597). Prefer live state and serve it.
-    //
-    // Gated on the entry-time current session: sessionService.loadSession()
-    // flips getCurrentSessionId() to params.sessionId mid-await, so without
-    // the previouslyLoadedSessionId conjunct a genuine switch A -> B would
-    // return A's live conversation as B's (cross-session contamination).
-    const liveMessagesAtWrite = conversationStateManager.getAllMessages();
-    const liveStateSupersedesSnapshot =
-      !isActiveSessionSnapshot &&
-      previouslyLoadedSessionId === params.sessionId &&
-      sessionService.getCurrentSessionId() === params.sessionId &&
-      (liveMessagesAtWrite.length > 0 || hasActiveLiveTurn());
-    if (liveStateSupersedesSnapshot) {
-      logWarn(
-        '[SessionController] Live conversation appeared during session load; keeping live state',
-        {
-          sessionId: params.sessionId,
-          count: liveMessagesAtWrite.length,
-          totalMessages: messages.length,
-        }
-      );
-      messages = cloneSessionMessages(liveMessagesAtWrite);
-      uiRenderCutoffMessageId = conversationStateManager.getUiRenderCutoff();
+    // Write-time recheck of the entry-time snapshot decision.
+    let installedSaved = false;
+    if (!isActiveSessionSnapshot) {
+      installedSaved = SessionController.restoreSavedConversation({
+        sessionId: params.sessionId,
+        sessionIdBeforeRead: previouslyLoadedSessionId,
+        saved: {
+          messages,
+          uiRenderCutoffMessageId: uiRenderCutoffMessageId ?? null,
+        },
+        summaryAnchorIds,
+        hasActiveLiveTurn,
+      });
+      startRows.installed(params.sessionId);
+      if (!installedSaved) {
+        messages = cloneLiveSessionMessages(
+          conversationStateManager.getAllMessages()
+        );
+        uiRenderCutoffMessageId = conversationStateManager.getUiRenderCutoff();
+      }
     }
-
-    // CLI-1143: carry the restored last-call usage so a resumed session shows
-    // context usage before its first turn (mirrors cumulative tokenUsage).
-    const lastCallSnapshot = sessionService.getLastCallTokenUsage();
-    const lastCallTokenUsage =
-      computeLastCallCompactionTokens(lastCallSnapshot) > 0
-        ? lastCallSnapshot
-        : undefined;
-    // Subagent spend is billed to this session, so the client-facing cost
-    // readout needs the rolled-up figure. Loading a session deliberately does
-    // not emit a token-usage notification, making this response the only
-    // carrier for the resumed value (APP-1583).
-    const inclusiveTokenUsage = tokenUsage
-      ? sessionService.getInclusiveTokenUsage(tokenUsage)
-      : undefined;
 
     const result: LoadedSessionResult = {
       sessionId: params.sessionId,
-      cwd,
+      cwd: enteredCwd,
       hostId,
       settings: this.getSettings(),
       messages,
@@ -1300,81 +2050,22 @@ export class SessionController {
       decompMissionId,
       missionSnapshot,
       tokenUsage,
-      inclusiveTokenUsage,
-      lastCallTokenUsage,
+      ...reportedTokenUsage(tokenUsage),
       ...(updatedAt !== undefined ? { updatedAt } : {}),
       uiRenderCutoffMessageId,
-      wasTruncatedAtCompaction,
     };
-
-    // Load conversation history into ConversationStateManager
-    // This ensures context is available when resuming sessions (e.g., in ACP mode)
-    if (!isActiveSessionSnapshot && !liveStateSupersedesSnapshot) {
-      // Anchor protection applies only when this branch replaces the
-      // transcript; for a live session AgentLoop's turn-start refresh owns
-      // the protection set, and a stale disk read could revert it mid-turn.
-      // Empty snapshots (including handoff successors) replace history too.
-      conversationStateManager.loadConversationHistory(result.messages, {
-        protectedMessageIds: summaryAnchorIds,
-      });
-      conversationStateManager.setUiRenderCutoff(
-        uiRenderCutoffMessageId ?? null
-      );
-    }
 
     // Check if the current model's provider differs from the session's provider lock.
     // If so, serialize the conversation to avoid cross-provider thinking signature errors.
     // This handles the case where a user resumes a session after switching their default model.
     // Skipped when live state superseded the snapshot: the session is mid-turn
     // on the current provider and the in-loop provider-switch path owns that case.
-    if (
-      !params.displayOnly &&
-      !isActiveSessionSnapshot &&
-      !liveStateSupersedesSnapshot &&
-      result.messages.length > 0
-    ) {
-      try {
-        const sessionProviderLock = sessionService.getLockedModelProvider();
-        const currentModelId = sessionService.getActiveModel();
-        // Use getTuiModelConfig().modelProvider to match the provider source
-        // used when the lock was set (ensureProviderLocks uses config.provider,
-        // not apiModelProvider). getModelProvider() returns apiModelProvider
-        // which differs for Factory models routed via other wire formats
-        // (e.g. MiniMax M2.5 locks as FACTORY but getModelProvider returns ANTHROPIC).
-        const currentProvider = getTuiModelConfig(currentModelId).modelProvider;
-
-        if (
-          sessionProviderLock &&
-          currentProvider !== sessionProviderLock &&
-          !isAnchoredAtLastMessage(
-            await getLatestSummaryMetaFromSession(
-              sessionService,
-              params.sessionId
-            ),
-            result.messages
-          )
-        ) {
-          logInfo(
-            '[SessionController] Provider mismatch on session resume, serializing',
-            {
-              modelProvider: currentProvider,
-              source: sessionProviderLock,
-              count: result.messages.length,
-            }
-          );
-          await serializeAndPersistForProviderSwitch(sessionService, {
-            sessionId: params.sessionId,
-            messages: result.messages,
-            destinationModelId: currentModelId,
-          });
-          sessionService.updateLockedModelProvider(currentProvider);
-        }
-      } catch (error) {
-        logException(
-          error,
-          '[SessionController] Failed to serialize on session resume provider mismatch'
-        );
-      }
+    if (!params.displayOnly && installedSaved) {
+      await SessionController.serializeOnProviderMismatch({
+        sessionId: params.sessionId,
+        messages: result.messages,
+        sourceProvider: sessionService.getLockedModelProvider(),
+      });
     }
 
     if (!params.displayOnly) {
@@ -1424,7 +2115,7 @@ export class SessionController {
   ): LoadedSessionResult {
     const sessionService = getSessionService();
     const view = sessionService.adoptRemoteSession(sessionId, snapshot);
-    const lastCallSnapshot = sessionService.getLastCallTokenUsage();
+    const lastCall = toLoadedLastCallUsage(sessionService);
     const conversationStateManager = getConversationStateManager();
     conversationStateManager.loadConversationHistory(view.messages);
     conversationStateManager.setUiRenderCutoff(null);
@@ -1441,12 +2132,12 @@ export class SessionController {
       decompMissionId: view.decompMissionId,
       tokenUsage: view.tokenUsage,
       inclusiveTokenUsage: snapshot.inclusiveTokenUsage,
-      lastCallTokenUsage:
-        computeLastCallCompactionTokens(lastCallSnapshot) > 0
-          ? lastCallSnapshot
-          : undefined,
+      lastCallTokenUsage: lastCall.lastCallTokenUsage,
+      // The remote daemon already hid counts this viewer may not see, which
+      // leaves nothing here to size its ratio from.
+      contextUsageRatio:
+        lastCall.contextUsageRatio ?? snapshot.contextUsageRatio,
       ...(view.updatedAt !== undefined ? { updatedAt: view.updatedAt } : {}),
-      wasTruncatedAtCompaction: view.wasTruncatedAtCompaction,
     };
     logInfo('[SessionController] Remote session loaded', {
       sessionId,
@@ -1506,8 +2197,52 @@ export class SessionController {
   /**
    * Set autonomy level (Off/Low/Medium/High) while preserving interaction mode.
    */
-  setAutonomyLevel(level: AutonomyLevel): void {
-    getSessionService().setAutonomyLevel(level);
+  setAutonomyLevel(
+    level: AutonomyLevel,
+    {
+      changeNotice,
+    }: {
+      /**
+       * Persists a notice that the level changed. Only the authoritative
+       * settings path passes this, and only for a shared-session member's
+       * change: the level decides what the agent does without asking, for
+       * every member of the session. The caller loads `lng`, the saved
+       * locale, so nothing awaits between the change and its notice.
+       */
+      changeNotice?: { changedBy?: string; lng: string };
+    } = {}
+  ): void {
+    const sessionService = getSessionService();
+    const previousLevel = sessionService.getAutonomyLevel();
+    sessionService.setAutonomyLevel(level);
+    // The organization's maximum can lower the level that was asked for.
+    const appliedLevel = sessionService.getAutonomyLevel();
+    const conversationStateManager = getConversationStateManager();
+    if (
+      !changeNotice ||
+      appliedLevel === previousLevel ||
+      conversationStateManager.isConversationEmpty()
+    ) {
+      return;
+    }
+    const { changedBy, lng } = changeNotice;
+    const t = getI18n().t;
+    const values = {
+      from: t(`common:autonomyLevels.${previousLevel}`, { lng }),
+      to: t(`common:autonomyLevels.${appliedLevel}`, { lng }),
+    };
+    persistSystem(
+      (action) => conversationStateManager.updateAction(action),
+      changedBy
+        ? t('common:autonomyChange.noticeBy', {
+            ...values,
+            name: changedBy,
+            lng,
+          })
+        : t('common:autonomyChange.notice', { ...values, lng }),
+      MessageVisibility.UserOnly,
+      { messageId: getSettingChangeNoticeMessageId(generateUUID()) }
+    );
   }
 
   /**
@@ -1515,6 +2250,10 @@ export class SessionController {
    */
   setTags(tags: SessionTag[] | undefined): void {
     getSessionService().setTags(tags);
+  }
+
+  patchTags(patch: SessionTagPatch): void {
+    getSessionService().patchTags(patch);
   }
 
   /**
@@ -1537,16 +2276,6 @@ export class SessionController {
         restrictToolIds: params.restrictToolIds,
       }),
     });
-  }
-
-  /**
-   * Cycle through autonomy modes: Normal -> Spec -> Auto(Low) -> Auto(Medium) -> Auto(High) -> Normal
-   * Used by TUI for keyboard shortcuts.
-   */
-  cycleAutonomyMode(): AutonomyMode {
-    const newMode = getSessionService().getNextAutonomyMode();
-    this.setAutonomyMode(newMode);
-    return newMode;
   }
 
   /**
@@ -1673,6 +2402,15 @@ export class SessionController {
    * Apply multiple settings at once
    */
   applySettings(settings: Partial<SessionSettings>): void {
+    const changesActiveModel =
+      settings.modelId !== undefined ||
+      settings.interactionMode !== undefined ||
+      settings.autonomyMode !== undefined ||
+      settings.specModeModelId !== undefined;
+    const previousActiveModel = changesActiveModel
+      ? getSessionService().getDisplayActiveModel()
+      : undefined;
+
     if (settings.modelId !== undefined) {
       if (settings.reasoningEffort !== undefined) {
         this.setModel(settings.modelId, settings.reasoningEffort);
@@ -1710,6 +2448,15 @@ export class SessionController {
       );
     }
 
+    if (previousActiveModel !== undefined) {
+      const sessionService = getSessionService();
+      sessionService.syncLockedModelProvider({
+        fromModelId: previousActiveModel,
+        toModelId: sessionService.getDisplayActiveModel(),
+        historySerialized: false,
+      });
+    }
+
     if (settings.compactionThresholdCheckEnabled !== undefined) {
       getSessionService().setCompactionThresholdCheckEnabled(
         settings.compactionThresholdCheckEnabled
@@ -1722,52 +2469,163 @@ export class SessionController {
   // ============================================================================
 
   /**
+   * Enter Fusion: switch to the preset lead model, at the requested effort or
+   * the preset's, the way a user model switch does, then store the
+   * selection. Throws when the session cannot use Fusion.
+   */
+  async applyFusionSelection(
+    requestedEffort?: ReasoningEffort
+  ): Promise<ModelSwitchResult> {
+    const sessionService = getSessionService();
+    assertFusionSessionEligible(sessionService);
+    const lead = FUSION_PRESET.lead;
+    const { modelId } = lead;
+    const reasoningEffort = requestedEffort ?? lead.reasoningEffort;
+    const current = this.getSettings();
+    let compactionPerformed = false;
+    if (current.modelId !== modelId) {
+      const result = await this.switchModel(modelId, reasoningEffort);
+      if (!result.success) return result;
+      compactionPerformed = result.compactionPerformed;
+    } else if (current.reasoningEffort !== reasoningEffort) {
+      this.setReasoningEffort(reasoningEffort);
+    }
+    sessionService.setFusion(true);
+    return { success: true, compactionPerformed };
+  }
+
+  /** Leave Fusion and keep the current model. */
+  leaveFusion(): void {
+    getSessionService().setFusion(false);
+  }
+
+  /**
    * Switch model with automatic compaction if needed.
    * This handles provider switches that require conversation serialization.
    */
   async switchModel(
-    modelId: string,
-    reasoningEffort?: ReasoningEffort
+    requestedModelId: string,
+    reasoningEffort?: ReasoningEffort,
+    {
+      changeNotice,
+    }: {
+      /**
+       * Persists a notice that the model changed. Only the authoritative
+       * settings path passes this, and only for a shared-session member's
+       * change: the TUI switches locally before the daemon accepts, and a
+       * refusal there must leave no notice behind.
+       */
+      changeNotice?: { changedBy?: string };
+    } = {}
   ): Promise<ModelSwitchResult> {
-    const currentSettings = this.getSettings();
-    const requiresCompaction = computeSwitchRequiresCompaction({
-      currentModelId: currentSettings.modelId,
-      newModelId: modelId,
+    // The worker's i18n starts in English and the transcript stores rendered
+    // text, so the notice renders in the saved locale. It loads before the
+    // current model and session are read: an await between that read and the
+    // commit would let a concurrent switch or session load slip in, and an
+    // await after the commit would let a prompt land ahead of the notice.
+    const noticeLocale = changeNotice
+      ? await loadUserLocale(getSettingsService().getLanguagePreference())
+      : undefined;
+    // Serialize for the model setModel will commit, not an unselectable router id.
+    const modelId = resolveIfFactoryRouterOrFallback(requestedModelId, {
+      slotLabel: 'model',
+      sessionId: this.getSessionId() ?? undefined,
     });
-
+    const currentSettings = this.getSettings();
+    let history: Awaited<ReturnType<typeof this.judgeSwitchHistory>>;
     let compactionPerformed = false;
 
-    if (requiresCompaction) {
-      try {
+    try {
+      history = await this.judgeSwitchHistory(
+        'main',
+        currentSettings.modelId,
+        modelId
+      );
+      if (history?.requiresCompaction) {
         compactionPerformed = await this.performCompactionForModelSwitch(
-          resolveProviderForSelection(modelId),
-          modelId
+          modelId,
+          history.latestSummary
         );
-      } catch (error) {
-        return {
-          success: false,
-          compactionPerformed: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to serialize conversation for model switch',
-        };
       }
+    } catch (error) {
+      // The result carries only the text, so the fault is reported here.
+      logException(
+        error,
+        '[SessionController] Model switch serialization failed'
+      );
+      return {
+        success: false,
+        compactionPerformed: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to serialize conversation for model switch',
+      };
     }
+    if (history === undefined) return supersededSwitch();
 
     if (reasoningEffort !== undefined) {
       this.setModel(modelId, reasoningEffort);
     } else {
       this.setModel(modelId);
     }
+    // Follows the main model even while a spec model is active: a lock left
+    // on the spec model would make the next load, once spec mode ends,
+    // migrate the main model to the spec model's provider.
+    getSessionService().syncLockedModelProvider({
+      fromModelId: history.lockSource ?? currentSettings.modelId,
+      toModelId: modelId,
+      historySerialized: history.historySerialized,
+    });
 
     logInfo('[SessionController] Model switched', {
       modelId,
       compactionWasPerformed: compactionPerformed,
     });
     Metrics.addToCounter(Metric.SESSION_MODEL_SWITCH_COUNT, 1, { modelId });
+    // Before the first message no request has been sent, so there is no
+    // prompt cache to reset and nothing for the notice to warn about.
+    if (
+      changeNotice &&
+      noticeLocale !== undefined &&
+      modelId !== currentSettings.modelId &&
+      !getConversationStateManager().isConversationEmpty()
+    ) {
+      this.persistModelChangeNotice(
+        modelId,
+        changeNotice.changedBy,
+        noticeLocale
+      );
+    }
 
     return { success: true, compactionPerformed };
+  }
+
+  /**
+   * Tells everyone in the transcript that the model changed, and by whom when
+   * a person changed it: a new model starts without the prompt cache, so the
+   * next turn costs more and runs slower for every member of the session.
+   */
+  private persistModelChangeNotice(
+    toModelId: string,
+    changedBy: string | undefined,
+    lng: string
+  ): void {
+    const t = getI18n().t;
+    const values = { to: getTuiModelDisplayInfo(toModelId).displayName };
+    const conversationStateManager = getConversationStateManager();
+    persistSystem(
+      (action) => conversationStateManager.updateAction(action),
+      changedBy
+        ? t('common:modelSwitch.changedNoticeBy', {
+            ...values,
+            name: changedBy,
+            lng,
+          })
+        : t('common:modelSwitch.changedNotice', { ...values, lng }),
+      MessageVisibility.UserOnly,
+      { messageId: getSettingChangeNoticeMessageId(generateUUID()) }
+    );
   }
 
   /**
@@ -1775,41 +2633,58 @@ export class SessionController {
    * Same as switchModel but operates on the spec mode model slot.
    */
   async switchSpecModeModel(
-    modelId: string,
+    requestedModelId: string,
     reasoningEffort?: ReasoningEffort
   ): Promise<ModelSwitchResult> {
-    const sessionService = getSessionService();
-    const currentSpecModel = sessionService.getSpecModeModel();
-    const requiresCompaction = computeSwitchRequiresCompaction({
-      currentModelId: currentSpecModel,
-      newModelId: modelId,
+    const modelId = resolveIfFactoryRouterOrFallback(requestedModelId, {
+      slotLabel: 'specModeModel',
+      sessionId: this.getSessionId() ?? undefined,
     });
-
+    const sessionService = getSessionService();
+    const currentSpecModel = sessionService.getDisplaySpecModeModel();
+    const previousActiveModel = sessionService.getDisplayActiveModel();
+    let history: Awaited<ReturnType<typeof this.judgeSwitchHistory>>;
     let compactionPerformed = false;
 
-    if (requiresCompaction) {
-      try {
+    try {
+      history = await this.judgeSwitchHistory(
+        'spec',
+        currentSpecModel,
+        modelId
+      );
+      if (history?.requiresCompaction) {
         compactionPerformed = await this.performCompactionForModelSwitch(
-          resolveProviderForSelection(modelId),
-          modelId
+          modelId,
+          history.latestSummary
         );
-      } catch (error) {
-        return {
-          success: false,
-          compactionPerformed: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Failed to serialize conversation for spec mode model switch',
-        };
       }
+    } catch (error) {
+      logException(
+        error,
+        '[SessionController] Spec mode model switch serialization failed'
+      );
+      return {
+        success: false,
+        compactionPerformed: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Failed to serialize conversation for spec mode model switch',
+      };
     }
+    if (history === undefined) return supersededSwitch();
 
     if (reasoningEffort !== undefined) {
       this.setSpecModeModel(modelId, reasoningEffort);
     } else {
       this.setSpecModeModel(modelId);
     }
+    // Outside spec mode the next turn still uses the main model.
+    sessionService.syncLockedModelProvider({
+      fromModelId: history.lockSource ?? previousActiveModel,
+      toModelId: sessionService.getDisplayActiveModel(),
+      historySerialized: history.historySerialized,
+    });
 
     logInfo('[SessionController] Spec mode model switched', {
       modelId,
@@ -1820,12 +2695,90 @@ export class SessionController {
   }
 
   /**
-   * Perform compaction/serialization for provider switch if needed.
-   * Returns true if compaction was performed.
+   * Reads the latest summary once for a switch of `slot` from
+   * `currentModelId` to `newModelId` and judges the history after it by the
+   * model that wrote it: the newest model-visible reply's model, else the
+   * configured one (none for Auto Model, whose id says nothing about the
+   * history). A writer on another API, or one that no longer resolves,
+   * requires compaction, and so does history that would send a text-only
+   * target an image. `undefined` when another session became current, or a
+   * newer switch of the slot started, while the summary loaded.
+   */
+  private async judgeSwitchHistory(
+    slot: 'main' | 'spec',
+    currentModelId: string,
+    newModelId: string
+  ): Promise<
+    | {
+        lockSource: string | undefined;
+        latestSummary: LastSummaryMeta | undefined;
+        requiresCompaction: boolean;
+        historySerialized: boolean;
+      }
+    | undefined
+  > {
+    const generation = ++this.modelSwitchGenerations[slot];
+    const sessionId = this.getSessionId();
+    const latestSummary = await getLatestSummaryMetaFromSession(
+      getSessionService(),
+      sessionId ?? undefined
+    );
+    if (
+      this.getSessionId() !== sessionId ||
+      generation !== this.modelSwitchGenerations[slot]
+    ) {
+      return undefined;
+    }
+    // Read after the summary, so a prompt that landed meanwhile counts.
+    const messages = getConversationStateManager().getAllMessages();
+    const replyWriter = findHistoryWriter(messages, latestSummary);
+    const writer =
+      replyWriter ??
+      (isRouterModel(currentModelId) ? undefined : currentModelId);
+    // An idle Spec slot leaves the active history alone, and so does a pick
+    // of Auto Model: the agent loop judges the history against the Spec model
+    // once Spec mode starts, or against the routed model on its next request.
+    const requiresCompaction =
+      (slot === 'main' || getSessionService().isSpecMode()) &&
+      !isRouterModel(newModelId) &&
+      ((writer !== undefined &&
+        predictModelSwitchEffects(writer, newModelId).requiresCompaction) ||
+        hasUnreadableRetainedImages(
+          messages,
+          latestSummary,
+          writer,
+          newModelId
+        ));
+    const lock = getSessionService().getLockedModelProvider();
+    return {
+      // The lock names the writer's provider until a compatible pick moves
+      // it on; after that, the configured model's.
+      lockSource:
+        writer !== undefined && getTuiModelConfig(writer).modelProvider === lock
+          ? writer
+          : undefined,
+      latestSummary,
+      requiresCompaction,
+      // No reply after the summary leaves nothing model-specific in view.
+      historySerialized:
+        requiresCompaction ||
+        !messages
+          .slice(resolveSummarySuffixStart(messages, latestSummary))
+          .some(
+            (message) =>
+              message.role === MessageRole.Assistant && isSentInRequest(message)
+          ),
+    };
+  }
+
+  /**
+   * Serializes the history for a switch to `newModelId` unless a summary
+   * already covers it. Returns true if it serialized. The caller re-points the
+   * provider lock once the new model is set.
    */
   private async performCompactionForModelSwitch(
-    newProvider: ModelProvider,
-    newModelId: string
+    newModelId: string,
+    latestSummary: LastSummaryMeta | undefined
   ): Promise<boolean> {
     const sessionId = this.getSessionId();
     if (!sessionId) return false;
@@ -1835,26 +2788,32 @@ export class SessionController {
     // serializes for the new provider when update_session_settings switches
     // the model.
     if (sessionService.isViewingRemoteSession()) return false;
-    const events = await sessionService.getAllMessageEvents();
-    if (events.length === 0) return false;
+    const lastMessage = await sessionService.getLastMessageEvent();
+    if (!lastMessage) return false;
 
-    const latestSummary = await getLatestSummaryMetaFromSession(
-      sessionService,
-      sessionId
-    );
-
-    if (isAnchoredAtLastMessage(latestSummary, events)) {
-      sessionService.updateLockedModelProvider(newProvider);
+    // A summary anchored by id at the last message already covers the
+    // history; any other anchor is checked against the request anchor of the
+    // whole transcript, which serialization reads too.
+    const messages =
+      latestSummary?.anchorId && latestSummary.anchorId === lastMessage.id
+        ? undefined
+        : (await sessionService.getAllMessageEvents()).map(
+            convertMessageEventToFactoryDroidMessage
+          );
+    const toolExecutionMode = resolveDestinationToolExecutionMode(newModelId);
+    if (
+      !messages ||
+      isAnchoredAtLastMessage(latestSummary, messages, toolExecutionMode)
+    ) {
       return false;
     }
 
     await serializeAndPersistForProviderSwitch(sessionService, {
       sessionId,
-      messages: events.map(convertMessageEventToFactoryDroidMessage),
+      messages,
       destinationModelId: newModelId,
+      toolExecutionMode,
     });
-
-    sessionService.updateLockedModelProvider(newProvider);
     return true;
   }
 
@@ -2006,35 +2965,47 @@ export class SessionController {
   }
 
   /**
-   * Ensure session is loaded (creates if needed) - for defensive loading.
+   * Ensure session is loaded, creating it when no machine has it.
+   * `cwd` is the directory the session runs in either way: entered in place
+   * of a loaded session's persisted directory, or given to a new one.
    */
   async ensureSessionLoaded(
     sessionId: string,
-    cwd?: string,
-    options: { disableBuiltinSkills?: boolean } = {}
+    options: {
+      /** The run's directory; a created session is saved with it. */
+      cwd?: string;
+      /** The run's autonomy; a created session also saves it. */
+      autonomy?: SessionAutonomy;
+      disableBuiltinSkills?: boolean;
+    } = {}
   ): Promise<void> {
+    const { cwd, autonomy, disableBuiltinSkills } = options;
     const sessionService = getSessionService();
     try {
       await this.loadSession({
         sessionId,
         autoRejectPermissionRequests: true,
-        ...(options.disableBuiltinSkills !== undefined
-          ? { disableBuiltinSkills: options.disableBuiltinSkills }
-          : {}),
+        ...(cwd !== undefined ? { cwd } : {}),
+        ...(autonomy !== undefined ? { runAutonomy: autonomy } : {}),
+        ...(disableBuiltinSkills !== undefined ? { disableBuiltinSkills } : {}),
       });
     } catch (error) {
+      // Any other failure is about a session this machine has, which a new
+      // session with its id must not replace.
+      if (!(error instanceof SessionNotFoundError)) throw error;
+      await refuseSessionOnAnotherMachine(sessionId);
       logWarn('[SessionController] Session not found, creating new session', {
         sessionId,
-        cause: error,
       });
       await sessionService.createSessionWithId({
         sessionId,
         cwd,
         skipRemoteCreation: true,
         autoRejectPermissionRequests: true,
-        ...(options.disableBuiltinSkills !== undefined
-          ? { disableBuiltinSkills: options.disableBuiltinSkills }
+        ...(autonomy !== undefined
+          ? { initialSettings: autonomy, runAutonomy: autonomy }
           : {}),
+        ...(disableBuiltinSkills !== undefined ? { disableBuiltinSkills } : {}),
       });
     }
   }
@@ -2056,28 +3027,59 @@ export class SessionController {
       return;
     }
 
-    const retryMode = SessionController.getHistoricalSessionTitleRetryMode({
-      title,
-    });
+    const retryMode =
+      SessionController.getHistoricalSessionTitleRetryMode(title);
     if (retryMode === HistoricalSessionTitleRetryMode.None) {
       return;
     }
 
     if (
-      retryMode === HistoricalSessionTitleRetryMode.Fork &&
+      retryMode !== HistoricalSessionTitleRetryMode.Standard &&
       sessionService.getSessionTitleAutoStage(sessionId)
     ) {
       return;
     }
-
-    const firstUserText = getFirstVisibleUserText(messages);
-    if (!firstUserText) {
+    // Exec sessions keep their prompt title, and forks their source's title.
+    // Exec sessions written before exec runs recorded the disabled retry are
+    // known only by their exec tag.
+    if (
+      retryMode === HistoricalSessionTitleRetryMode.FirstMessageFallback &&
+      (sessionService.isSessionTitleLoadRetryDisabled(sessionId) ||
+        hasExecSessionTag(sessionService.getCurrentSessionTags()))
+    ) {
       return;
+    }
+
+    // Read after the summary checks: the first message can be a
+    // multi-megabyte paste, and most loads stop above.
+    const firstUserTurn = getFirstVisibleUserTurn(messages);
+    if (!firstUserTurn) {
+      return;
+    }
+    const firstUserText = firstUserTurn.visibleText;
+    const pullRequestTitleFormatter = getPullRequestReviewTitleFormatter(
+      sessionService.getCurrentSessionTags()
+    );
+    if (retryMode === HistoricalSessionTitleRetryMode.FirstMessageFallback) {
+      // A Code Review chat's fallback title leads with its request reference,
+      // except in sessions titled before the reference was added.
+      const fallbackTitle = deriveSessionListingFallbackTitle(firstUserText);
+      const loadedTitle = title?.trim();
+      if (
+        !fallbackTitle ||
+        (loadedTitle !== fallbackTitle &&
+          loadedTitle !== pullRequestTitleFormatter?.format(fallbackTitle))
+      ) {
+        return;
+      }
     }
     const formatTitle =
       retryMode === HistoricalSessionTitleRetryMode.Fork
-        ? formatForkSessionTitle
-        : undefined;
+        ? (generatedTitle: string) => {
+            const forkTitle = formatForkSessionTitle(generatedTitle);
+            return pullRequestTitleFormatter?.format(forkTitle) ?? forkTitle;
+          }
+        : pullRequestTitleFormatter?.format;
     const shouldAbortRetry = (): boolean =>
       sessionService.getCurrentSessionId() !== sessionId ||
       sessionService.isSessionTitleManuallySet(sessionId);
@@ -2092,34 +3094,40 @@ export class SessionController {
           return;
         }
 
-        const fallbackTitle = formatTitle
-          ? await sessionService.generateSessionTitle(firstUserText, {
+        if (
+          retryMode !== HistoricalSessionTitleRetryMode.FirstMessageFallback
+        ) {
+          const fallbackTitle = formatTitle
+            ? await sessionService.generateSessionTitle(firstUserText, {
+                formatTitle,
+              })
+            : await sessionService.generateSessionTitle(firstUserText);
+
+          if (shouldAbortRetry()) {
+            return;
+          }
+
+          if (fallbackTitle) {
+            agentEventBus.emit(AgentEvent.SessionTitleUpdated, {
+              sessionId,
+              title: fallbackTitle,
+              updateType: SessionTitleUpdateType.FirstUserMessage,
+            });
+          }
+        }
+
+        const llmTitle =
+          await SessionController.generateHistoricalLlmSessionTitleFromFirstMessage(
+            {
+              sessionId,
+              firstUserText: firstUserTurn.rawText,
               formatTitle,
-            })
-          : await sessionService.generateSessionTitle(firstUserText);
-
-        if (shouldAbortRetry()) {
-          return;
-        }
-
-        if (fallbackTitle) {
-          agentEventBus.emit(AgentEvent.SessionTitleUpdated, {
-            sessionId,
-            title: fallbackTitle,
-            updateType: SessionTitleUpdateType.FirstUserMessage,
-          });
-        }
-
-        const llmTitle = formatTitle
-          ? await SessionController.generateHistoricalLlmSessionTitleFromFirstMessage(
-              sessionId,
-              firstUserText,
-              formatTitle
-            )
-          : await SessionController.generateHistoricalLlmSessionTitleFromFirstMessage(
-              sessionId,
-              firstUserText
-            );
+              titlePrefix: pullRequestTitleFormatter?.prefix,
+              claimLoadRetry:
+                retryMode ===
+                HistoricalSessionTitleRetryMode.FirstMessageFallback,
+            }
+          );
 
         if (shouldAbortRetry()) {
           return;
@@ -2138,15 +3146,19 @@ export class SessionController {
     })();
   }
 
-  private static getHistoricalSessionTitleRetryMode(params: {
-    title?: string;
-  }): HistoricalSessionTitleRetryMode {
-    const effectiveTitle = params.title;
-    if (effectiveTitle == null) {
+  /**
+   * Classifies a loaded title by its text alone. FirstMessageFallback only
+   * marks a candidate: the caller retries it only when it equals the fallback
+   * derived from the first message.
+   */
+  private static getHistoricalSessionTitleRetryMode(
+    title?: string
+  ): HistoricalSessionTitleRetryMode {
+    if (title == null) {
       return HistoricalSessionTitleRetryMode.None;
     }
 
-    const normalizedTitle = effectiveTitle.trim();
+    const normalizedTitle = title.trim();
     if (
       normalizedTitle.length === 0 ||
       normalizedTitle === SESSION_PLACEHOLDER_TITLE
@@ -2156,19 +3168,19 @@ export class SessionController {
     if (/^\[Fork\]\s*/i.test(normalizedTitle)) {
       return HistoricalSessionTitleRetryMode.Fork;
     }
-    return HistoricalSessionTitleRetryMode.None;
+    return HistoricalSessionTitleRetryMode.FirstMessageFallback;
   }
 
-  private static async generateHistoricalLlmSessionTitleFromFirstMessage(
-    sessionId: string,
-    firstUserText: string,
-    formatTitle?: (title: string) => string
-  ): Promise<string | null> {
+  private static async generateHistoricalLlmSessionTitleFromFirstMessage(params: {
+    sessionId: string;
+    firstUserText: string;
+    formatTitle: ((title: string) => string) | undefined;
+    titlePrefix: string | undefined;
+    claimLoadRetry: boolean;
+  }): Promise<string | null> {
     return generateAndUpdateSessionTitle({
-      sessionId,
+      ...params,
       stage: SessionTitleAutoStage.FirstMessage,
-      firstUserText,
-      formatTitle,
     });
   }
 

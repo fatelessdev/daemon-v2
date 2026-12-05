@@ -1,6 +1,9 @@
 import { logException } from '@factory/logging';
 
-import { extractMessageTextFromStringContent } from './extractors/messageTextExtractor';
+import {
+  extractMessageTextFromStringContent,
+  getSearchMessageRole,
+} from './extractors/messageTextExtractor';
 import { getExtractorRegistry } from './extractors/registry';
 
 import type { SessionSearchDoc } from './types';
@@ -24,7 +27,7 @@ export function extractDocsFromMessageEvent(
       sessionId,
       eventId,
       content,
-      messageRole: msg.role === 'user' ? 'user' : 'assistant',
+      messageRole: getSearchMessageRole(msg),
     });
   }
 

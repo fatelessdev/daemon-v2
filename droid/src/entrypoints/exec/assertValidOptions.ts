@@ -1,39 +1,87 @@
 import chalk from 'chalk';
 import { z } from 'zod';
 
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
-import { AutonomyLevel } from '@factory/droid-sdk-core/protocol/shared';
+import {
+  AutonomyLevel,
+  ExecInputFormat as InputFormat,
+  ExecOutputFormat as OutputFormat,
+  ExecOutputFormatSchema,
+} from '@factory/droid-sdk-core/protocol/shared';
+import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
-import { getProcessEnvironment } from '@factory/runtime/environment';
-import { findCustomModel } from '@factory/utils/models';
+import { fetchFeatureFlags, getFlag } from '@factory/runtime/feature-flags';
 
-import { InputFormat, OutputFormat } from '@/commands/enums';
 import { ExecCommandOptions } from '@/commands/types';
 import { getI18n } from '@/i18n';
-import { getSettingsService } from '@/services/SettingsService';
 import {
-  resolveModelId,
+  assertFusionContextEligible,
+  assertFusionLeadModel,
+} from '@/models/fusion';
+import {
   getInvalidModelErrorMessage,
+  resolveExplicitModelSlots,
 } from '@/utils/modelResolution';
-import { validateModelAccess } from '@/utils/modelValidation';
 
 function writeStderr(message: string): void {
   process.stderr.write(`${message}\n`);
 }
 
+/**
+ * Fusion starts a fresh top-level session on the preset lead, so every flag
+ * that would attach the run to another session, change its mode, or pick a
+ * different model is rejected with a message naming it.
+ */
+async function assertValidFusionOptions(
+  options: ExecCommandOptions
+): Promise<void> {
+  if (
+    options.outputFormat === OutputFormat.Acp ||
+    options.outputFormat === OutputFormat.AcpDaemon ||
+    options.inputFormat === InputFormat.StreamJson
+  ) {
+    throw new MetaError(
+      'Invalid flags: --fusion is not supported with --output-format acp, --output-format acp-daemon, or --input-format stream-json.'
+    );
+  }
+  if (options.mission) {
+    throw new MetaError(
+      'Invalid flags: --fusion cannot be used with --mission. Fusion is not available in mission sessions.'
+    );
+  }
+  if (options.useSpec || options.specModel || options.specReasoningEffort) {
+    throw new MetaError(
+      'Invalid flags: --fusion cannot be used with --use-spec, --spec-model, or --spec-reasoning-effort. Fusion does not run in spec mode.'
+    );
+  }
+  if (options.sessionId) {
+    throw new MetaError(
+      'Invalid flags: --fusion cannot be used with --session-id. Fusion is selected when a session is created.'
+    );
+  }
+  if (options.fork) {
+    throw new MetaError(
+      'Invalid flags: --fusion cannot be used with --fork. A forked session never starts in Fusion.'
+    );
+  }
+  try {
+    // Exec warms flags in the background; judging eligibility before they
+    // arrive would reject on the default value.
+    await fetchFeatureFlags();
+  } catch (error) {
+    logWarn('[exec] Feature flag fetch failed before the Fusion check', {
+      cause: error,
+    });
+  }
+  assertFusionContextEligible({
+    callingSessionId: options.callingSessionId,
+    tags: options.tag,
+  });
+}
+
 const execModeSchema = z.object({
-  outputFormat: z
-    .enum([
-      'text',
-      'json',
-      'stream-json',
-      'stream-jsonrpc',
-      'acp',
-      'acp-daemon',
-      'debug',
-    ]) // 'debug' is deprecated alias for 'stream-json'
-    .optional()
-    .default('text'),
+  outputFormat: ExecOutputFormatSchema.optional().default(OutputFormat.Text),
   auto: z.nativeEnum(AutonomyLevel).optional(),
   skipPermissionsUnsafe: z.boolean().optional(),
   disableBuiltinSkills: z.boolean().optional(),
@@ -78,21 +126,19 @@ const BLANK_IS_ABSENT_FLAGS = [
 export async function assertValidOptions(
   options: ExecCommandOptions
 ): Promise<void> {
+  // Ahead of every check that names it, so an organization outside the gate
+  // sees nothing Commander would not show for an unknown option.
+  if (options.workstream && !getFlag(FactoryFeatureFlags.ExecWorkstream)) {
+    throw new MetaError("Error: unknown option '--workstream'");
+  }
+
   for (const field of BLANK_IS_ABSENT_FLAGS) {
     const raw = options[field];
     if (typeof raw === 'string') options[field] = raw.trim() || undefined;
   }
 
   // Custom mutual-exclusivity and friendly validations first
-  const allowedOutputFormats = new Set<OutputFormat>([
-    OutputFormat.Text,
-    OutputFormat.Json,
-    OutputFormat.StreamJson,
-    OutputFormat.StreamJsonrpc,
-    OutputFormat.Acp,
-    OutputFormat.AcpDaemon,
-    OutputFormat.Debug, // deprecated alias for 'stream-json'
-  ]);
+  const allowedOutputFormats = new Set(Object.values(OutputFormat));
   const allowedAuto = new Set(['low', 'medium', 'high']);
   const allowedInputFormats: readonly string[] = Object.values(InputFormat);
 
@@ -132,6 +178,7 @@ export async function assertValidOptions(
     const unsupported = (
       [
         ['--mission', options.mission],
+        ['--workstream', options.workstream],
         ['--session-id', options.sessionId],
         ['--fork', options.fork],
         ['--calling-session-id', options.callingSessionId],
@@ -149,6 +196,12 @@ export async function assertValidOptions(
         )
       );
     }
+  }
+
+  // Before the other flag checks so a --fusion conflict gets its own message;
+  // resolveModelOptions compares the model once it is resolved.
+  if (options.fusion) {
+    await assertValidFusionOptions(options);
   }
 
   const t = getI18n().t;
@@ -250,6 +303,54 @@ export async function assertValidOptions(
     }
   }
 
+  if (options.workstream) {
+    if (!options.skipPermissionsUnsafe && options.auto !== AutonomyLevel.High) {
+      throw new MetaError(
+        t('commands:assertValidOptions.workstreamRequiresHighAutonomy')
+      );
+    }
+    // The orchestrator is a daemon session of its own, which these flags
+    // would not reach.
+    const conflict = (
+      [
+        ['--mission', options.mission],
+        ['--session-id', options.sessionId],
+        ['--fork', options.fork],
+        ['--use-spec', options.useSpec],
+        ['--spec-model', options.specModel],
+        ['--input-format', options.inputFormat],
+        ['--tool-execution-mode', options.toolExecutionMode],
+        [
+          '--only-tools/--add-tools/--remove-tools',
+          [
+            options.onlyTools,
+            options.addTools,
+            options.removeTools,
+            options.enabledTools,
+            options.additionalTools,
+            options.disabledTools,
+            options.restrictTools,
+          ].some((ids) => (ids?.length ?? 0) > 0),
+        ],
+        ['--append-system-prompt', options.appendSystemPrompt],
+        ['--append-system-prompt-file', options.appendSystemPromptFile],
+        [
+          `--output-format ${options.outputFormat}`,
+          options.outputFormat === OutputFormat.Acp ||
+            options.outputFormat === OutputFormat.AcpDaemon,
+        ],
+      ] as const
+    ).find(([, value]) => Boolean(value))?.[0];
+    if (conflict) {
+      throw new MetaError(
+        t('commands:assertValidOptions.workstreamUnsupportedFlag', {
+          flag: conflict,
+          defaultValue: `Invalid flags: --workstream cannot be used with ${conflict}.`,
+        })
+      );
+    }
+  }
+
   if (options.sessionId && (options.useSpec || options.specModel)) {
     throw new MetaError(t('commands:assertValidOptions.sessionIdWithSpec'));
   }
@@ -340,28 +441,37 @@ export async function assertValidOptions(
 export async function resolveModelOptions(
   options: ExecCommandOptions
 ): Promise<void> {
-  for (const [field, blockedByPolicyKey] of MODEL_FLAGS) {
+  const requests = MODEL_FLAGS.flatMap(([field]) => {
     const requested = options[field];
-    if (requested === undefined) continue;
-    const resolved = await resolveModelId(requested);
-    if (!resolved.exists) {
-      throw new MetaError(await getInvalidModelErrorMessage(requested));
-    }
-    // Org policy judges the concrete model, never the alias or wildcard text.
-    const settingsService = getSettingsService();
-    const validation = validateModelAccess(
-      resolved.modelId,
-      settingsService.getModelPolicy(),
-      resolved.modelId.startsWith('custom:')
-        ? findCustomModel(resolved.modelId, settingsService.getCustomModels())
-        : null,
-      getProcessEnvironment()
-    );
-    if (!validation.allowed) {
-      throw new MetaError(getI18n().t(blockedByPolicyKey));
-    }
-    options[field] = resolved.modelId;
+    return requested !== undefined
+      ? [{ slot: field, requested, surface: 'exec' }]
+      : [];
+  });
+  if (requests.length === 0) return;
+
+  const result = await resolveExplicitModelSlots(requests);
+  if (result.kind === 'unknown') {
+    throw new MetaError(await getInvalidModelErrorMessage(result.requested));
   }
+  if (result.kind === 'policy_blocked') {
+    const blockedByPolicyKey = MODEL_FLAGS.find(
+      ([field]) => field === result.slot
+    )![1];
+    throw new MetaError(getI18n().t(blockedByPolicyKey));
+  }
+
+  for (const [field] of MODEL_FLAGS) {
+    const fallback = result.fallbacks?.[field];
+    if (fallback) {
+      writeStderr(fallback.message);
+    }
+    const modelId = result.models[field];
+    if (modelId !== undefined) {
+      options[field] = modelId;
+    }
+  }
+  // Compared once resolved, so a model alias counts as the model it names.
+  if (options.fusion) assertFusionLeadModel(options.model, '--model');
 }
 
 // Streaming input modes read every message from stdin and never consult the

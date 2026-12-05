@@ -1,7 +1,7 @@
 import { FactoryFeatureFlags } from '@factory/common/feature-flags';
-import { DecompSessionType } from '@factory/droid-sdk-core/protocol/droid';
 import { fetchFeatureFlags } from '@factory/runtime/feature-flags';
 
+import { getCommandSession } from '@/commands/_helpers/commandSession';
 import { getAgentEffectivenessReportVisibility } from '@/commands/agentEffectivenessReportVisibility';
 import { getLocalizedCommandDescription } from '@/commands/commandDescriptions';
 import { commandRegistry } from '@/commands/registry';
@@ -10,7 +10,7 @@ import { filterVisibleSlashCommands } from '@/commands/visibility';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getI18n } from '@/i18n/index';
 import { PaneKind } from '@/panes/enums';
-import { getSessionService } from '@/services/SessionService';
+import { getQueuedAskUserPromptsForSession } from '@/services/AskUserAnswerStore';
 import { canViewTokenUsage } from '@/utils/tokenUsageVisibility';
 
 /** A single command row for the Help info pane. */
@@ -53,15 +53,14 @@ export const helpCommand: SlashCommand = {
       featureFlags[FactoryFeatureFlags.LinkWork.statsigName] ??
       FactoryFeatureFlags.LinkWork.defaultValue;
     const isAgentEffectivenessReportFeatureEnabled =
-      featureFlags[FactoryFeatureFlags.AgentEffectivenessReport.statsigName] ??
-      FactoryFeatureFlags.AgentEffectivenessReport.defaultValue;
+      featureFlags[FactoryFeatureFlags.AdvancedAnalytics.statsigName] ??
+      FactoryFeatureFlags.AdvancedAnalytics.defaultValue;
     const isAgentEffectivenessReportVisible =
       isAgentEffectivenessReportFeatureEnabled
         ? await getAgentEffectivenessReportVisibility()
         : false;
-    const isMissionActive =
-      getSessionService().getDecompSessionType() ===
-      DecompSessionType.Orchestrator;
+    const session = getCommandSession(context);
+    const isMissionActive = session.getOrchestratedMissionId() !== null;
 
     const { deployment, airgapEnabled } = getRuntimeAuthConfig();
     // Get all registered commands, filter by deployment and feature flags, and sort alphabetically
@@ -75,8 +74,10 @@ export const helpCommand: SlashCommand = {
         isAgentEffectivenessReportVisible,
         isMissionActive,
         isTokenUsageVisible: canViewTokenUsage(),
+        hasPendingQueuedQuestions: getQueuedAskUserPromptsForSession(
+          session.sessionId ?? undefined
+        ).some(({ answers }) => !answers),
         isRemoteDroid: context.remoteDroid !== undefined,
-        remoteDroidMachineKind: context.remoteDroid?.machineKind,
       }
     ).sort((a, b) => a.name.localeCompare(b.name));
 

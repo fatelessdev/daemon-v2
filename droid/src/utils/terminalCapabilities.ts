@@ -11,7 +11,11 @@ import { promisify } from 'util';
 import { logInfo } from '@factory/logging';
 
 import { getRuntimeShell } from '@/utils/runtimeShell';
-import { isKittyProtocolEnabled } from '@/utils/terminalCapabilityProbe';
+import {
+  getGraphicsCapability,
+  getTerminalProbeReplies,
+  isKittyProtocolEnabled,
+} from '@/utils/terminalCapabilityProbe';
 import { getTerminalInfo } from '@/utils/terminalInfo';
 import type { TerminalCapabilities } from '@/utils/types';
 
@@ -140,6 +144,8 @@ async function detectTerminalCapabilities(): Promise<TerminalCapabilities> {
     wsl,
     runtimeShell: (await getRuntimeShell()).kind,
     kittyProtocol: kittyProtocolEnabled,
+    graphics: getGraphicsCapability(),
+    probe: getTerminalProbeReplies(),
     isTTY,
     TERM: process.env.TERM ?? null,
     TERM_PROGRAM: process.env.TERM_PROGRAM ?? null,

@@ -33,6 +33,7 @@ export {
   ApiProvider,
   LLMModelTier,
   BillingPool,
+  ThinkingDisplay,
 } from './enums';
 
 export type {

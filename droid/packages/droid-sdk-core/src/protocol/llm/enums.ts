@@ -30,6 +30,7 @@ export enum ModelID {
   CLAUDE_HAIKU_5_5 = 'claude-haiku-5-5',
   CLAUDE_FABLE_5 = 'claude-fable-5',
   CLAUDE_FABLE_5_1 = 'claude-fable-5.1',
+  CLAUDE_FABLE_5_2 = 'claude-fable-5.2',
   ATLAS_0721 = 'atlas-07-21',
   ASTER_0715 = 'aster-07-15',
 
@@ -58,6 +59,12 @@ export enum ModelID {
   GPT_5_6_TERRA_FLEX = 'gpt-5.6-terra-flex',
   GPT_5_6_LUNA = 'gpt-5.6-luna',
   GPT_5_6_LUNA_FLEX = 'gpt-5.6-luna-flex',
+  GPT_6_2_ASTRA = 'gpt-6.2-astra',
+  GPT_6_2_ASTRA_FAST = 'gpt-6.2-astra-fast',
+  GPT_6_2_ASTRA_ULTRAFAST = 'gpt-6.2-astra-ultrafast',
+  GPT_6_2_SOL = 'gpt-6.2-sol',
+  GPT_6_2_SOL_FAST = 'gpt-6.2-sol-fast',
+  GPT_6_2_SOL_ULTRAFAST = 'gpt-6.2-sol-ultrafast',
   GPT_6_ASTRA = 'gpt-6-astra',
   GPT_6_ASTRA_ULTRAFAST = 'gpt-6-astra-ultrafast',
   GPT_6_ASTRA_FLEX = 'gpt-6-astra-flex',
@@ -81,6 +88,9 @@ export enum ModelID {
   GEMINI_3_6_FLASH = 'gemini-3.6-flash',
   GEMINI_3_7_FLASH = 'gemini-3.7-flash',
   GEMINI_3_8_FLASH = 'gemini-3.8-flash',
+  GEMINI_4_HYDROGEN = 'gemini-4-hydrogen',
+  GEMINI_4_NEON = 'gemini-4-neon',
+  GEMINI_4_CARBON = 'gemini-4-carbon',
   GEMINI_4_ARGON = 'gemini-4-argon',
   GARNET_0715 = 'garnet-07-15',
 
@@ -96,6 +106,7 @@ export enum ModelID {
   KIMI_K2_6 = 'kimi-k2.6',
   KIMI_K2_7_CODE = 'kimi-k2.7-code',
   KIMI_K3 = 'kimi-k3',
+  KIMI_K3_1_PRO = 'kimi-k3.1-pro',
   QWEN_3_8_MAX = 'qwen3.8-max',
   DEEPSEEK_V4_1_FLASH_1017 = 'deepseek-v4.1-flash-1017',
   DEEPSEEK_V4_1_FLASH = 'deepseek-v4.1-flash',
@@ -120,6 +131,9 @@ export enum ModelID {
   MUSE_SPARK_1_3 = 'muse-spark-1.3',
   MUSE_SPARK_OPEN = 'muse-spark-open',
   BEAM_1_0 = 'beam-1.0',
+
+  // Amazon models
+  ERGO_1_0 = 'ergo-1.0',
 
   // Routers
   FACTORY_ROUTER = 'auto',
@@ -189,6 +203,16 @@ export enum ModelProvider {
    * never used for first-party / proxy-routed models.
    */
   BEDROCK_CONVERSE = 'bedrock-converse',
+}
+
+/**
+ * How a session asks Claude to return thinking. `Updates` (beta) returns
+ * ordinary thinking empty and the model's short notes to the user as
+ * separate thinking blocks with text.
+ */
+export enum ThinkingDisplay {
+  Summarized = 'summarized',
+  Updates = 'updates',
 }
 
 export enum ApiProvider {
