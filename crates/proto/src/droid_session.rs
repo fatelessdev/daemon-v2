@@ -64,6 +64,48 @@ pub struct DroidSessionState {
     /// a window takes what it came to ([`DroidSessionAction::TakeAppCommand`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_command: Option<AppCommand>,
+    /// The docs the agent asked the person to look at (`RequestAttention`),
+    /// until one is opened or dismissed: the load's `pendingAttentionRequests`,
+    /// then each `attention_requests_changed`, which sends the whole list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attention_requests: Vec<AttentionRequest>,
+}
+
+/// A doc in the workstream's shared folder the agent asked the person to
+/// look at (`AttentionRequestSchema`, `protocol/droid/schemas/cli.ts:726`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionRequest {
+    /// The `RequestAttention` call's id; what clearing it names.
+    pub request_id: String,
+    /// The file, relative to the shared folder.
+    pub path: String,
+    /// The section it points at, when it names one.
+    #[serde(default)]
+    pub heading: Option<AttentionHeading>,
+    pub note: String,
+    /// Unix epoch milliseconds.
+    pub requested_at: i64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionHeading {
+    pub slug: String,
+    pub text: String,
+}
+
+impl AttentionRequest {
+    /// A snapshot list as Droid sends it, skipping any entry this reader can't
+    /// read (`readableListSchema`), and any without its required fields.
+    pub fn list(value: &Value) -> Vec<Self> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| serde_json::from_value::<Self>(item.clone()).ok())
+            .filter(|r| !r.request_id.is_empty() && !r.path.is_empty() && r.requested_at >= 0)
+            .collect()
+    }
 }
 
 /// One of Factory's app commands a Droid run took (the desktop app runs them
@@ -517,6 +559,10 @@ pub enum DroidSessionAction {
     /// Stop a loop for good (`delete_cron`).
     #[serde(rename_all = "camelCase")]
     StopLoop { cron_id: String },
+    /// The person opened or dismissed the doc the agent asked them to look
+    /// at (`clear_attention_request`).
+    #[serde(rename_all = "camelCase")]
+    ClearAttention { request_id: String },
     /// The messages the session can rewind to (`[RewindPoint]`).
     RewindPoints,
     /// "Copy as Markdown": the session as the desktop app writes it

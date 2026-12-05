@@ -939,7 +939,9 @@ async fn workstream_agent_questions_reach_the_person(backend: Backend) {
         view.pieces
     );
     assert!(record.is_some_and(|p| !p.user), "the record is Droid's, not the person's");
-    s.assert_file("colour.txt", |c| c.is_some_and(|c| c.contains("Blue")));
+    // (The prompt asks for "the answer", not its label's capitals: an agent
+    // writing "blue" did as asked; "red" or nothing still fails.)
+    s.assert_file("colour.txt", |c| c.is_some_and(|c| c.to_lowercase().contains("blue")));
     ends(stream, controls).await;
 }
 
@@ -1800,6 +1802,61 @@ async fn pinned_features_reach_a_workstream_lead(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// A lead that asks the person to look at a doc in its shared folder
+/// (`RequestAttention`, WorkstreamDocCollabM2): the session's state holds the
+/// request as Droid keeps it (`setAttentionRequest`: path, the heading the
+/// target named, the note), and clearing it empties the list. Live only.
+async fn a_lead_asks_the_person_to_look_at_a_doc(backend: Backend) {
+    let s = setup(backend, "attention");
+    let port = daemon_port(&s);
+    let (run, controls) = answering(PROCEED);
+    let mut request = s.request("Reply with exactly: READY. Use no tools.", AccessMode::FullAccess);
+    request.model_options.insert(
+        zeron_proto::mission::MISSION_MODE_OPTION.into(),
+        zeron_proto::mission::MISSION_V2.into(),
+    );
+    let mut stream = s.harness.run(request, run).await.unwrap();
+    let events = turn(&mut stream).await;
+    let (status, error, lead) = done(&events);
+    assert_eq!(status, DoneStatus::Completed, "{error:?}");
+    let lead = lead.expect("the turn names the lead's session");
+    ends(stream, controls).await;
+    let mut state = zeron_harness::droid::store::watch(port, &lead).await.unwrap();
+    let space = zeron_harness::droid::workstreams_on(port)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|w| w.session_id == lead)
+        .and_then(|w| w.space_id)
+        .expect("the lead has a shared folder");
+    zeron_harness::droid::SharedFolder::on(port)
+        .add_text(&space, "plan.md", "# Plan\n\n## Steps\n\nShip the parser first.\n", None)
+        .await
+        .unwrap();
+    say(
+        &s,
+        Some(&lead),
+        "Call the RequestAttention tool exactly once, with target document:plan.md#steps and note \
+         Please check the steps. Use no other tools, then reply with exactly: DONE.",
+        false,
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let request = loop {
+        if let Some(request) = state.borrow().attention_requests.first().cloned() {
+            break request;
+        }
+        tokio::time::timeout_at(deadline, state.changed()).await.expect("no doc request reached the session").unwrap();
+    };
+    assert_eq!(request.path, "plan.md", "{request:?}");
+    assert_eq!(request.heading.as_ref().map(|h| h.slug.as_str()), Some("steps"), "{request:?}");
+    assert!(request.note.contains("steps"), "{request:?}");
+    zeron_harness::droid::store::clear_attention_request(port, &lead, &request.request_id).await.unwrap();
+    while !state.borrow().attention_requests.is_empty() {
+        tokio::time::timeout_at(deadline, state.changed()).await.expect("the request stayed after clearing").unwrap();
+    }
+}
+
 macro_rules! both {
     ($($scenario:ident => $live:ident),+ $(,)?) => {$(
         #[tokio::test]
@@ -1837,6 +1894,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_pinned_features_reach_a_workstream_lead() {
         super::pinned_features_reach_a_workstream_lead(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_a_lead_asks_the_person_to_look_at_a_doc() {
+        super::a_lead_asks_the_person_to_look_at_a_doc(super::Backend::Live).await;
     }
 
     #[tokio::test]

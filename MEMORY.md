@@ -63,6 +63,7 @@ Rules for this file (the user, 2026-11-10):
 - [small-tasks-in-main-session](#small-tasks-in-main-session): Small to medium tasks the planning session already has context for are done in the main session, not a subagent
 - [zgx-window-errors](#zgx-window-errors): The installed zgx Daemon logs nothing; launch Daemon.exe with stderr redirected to see Luau and plugin errors. Text from data containing `{name}` throws
 - [build-env-linux](#build-env-linux): This machine is Linux now (2026-12): mbx 1.32 shim on PATH, both Daemon targets mbx-managed, bun 1.4.5 builds Droid natively (from Factory's Linux binary), the Linux install routine
+- [answer-before-acting](#answer-before-acting): When the user's message holds questions, answer them in text first, then run commands or edit files (2026-12-05)
 
 ## pwsh7-audit-gate
 
@@ -799,3 +800,13 @@ Known zgx test failures on Linux that aren't merge damage: `a_beta_build_manages
 
 **Why:** the user's builds and installs now happen here, and mbx changes where build output lives.
 **How to apply:** build through the shim; check `mbx doctor` if a build looks cold; follow the routine above for installs.
+
+## answer-before-acting
+
+*feedback*
+
+On 2026-12-05, during the Droid 1.27.0 update, the user replied to five open questions with three new questions of their own and an approval. The agent went straight to grepping, editing a test and starting a live run; the user stopped it twice and said "answer my question … before running commands and editing files".
+
+**Why:** the user reads the reply, not the tool calls; a turn that opens with commands leaves their questions unanswered while things change under them.
+
+**How to apply:** when a message asks something, the turn's first output is the answer. Reads needed to answer it are fine; edits, runs and commits wait until the answer is written, unless the message is only a go-ahead. Questions go in plain text (the user can't see AskUserQuestion dialogs). Related: [[decide-from-code-dont-ask]].

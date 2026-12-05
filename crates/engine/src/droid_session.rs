@@ -175,6 +175,9 @@ async fn run(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
         DroidSessionAction::StopLoop { cron_id } => {
             loop_done(zeron_harness::droid::update_session_loop(&session_id, &cron_id, None).await)
         }
+        DroidSessionAction::ClearAttention { request_id } => {
+            loop_done(zeron_harness::droid::clear_attention_request(&session_id, &request_id).await)
+        }
         DroidSessionAction::Markdown => zeron_harness::droid::session_markdown(&session_id)
             .await
             .map(|markdown| serde_json::json!({ "markdown": markdown })),

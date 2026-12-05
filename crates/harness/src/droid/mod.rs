@@ -557,6 +557,13 @@ pub async fn sessions_moved_since(since: i64) -> Result<std::collections::HashMa
     }
 }
 
+/// Drop a session's doc request, opened or dismissed
+/// (`daemon.clear_attention_request`); the session's state hears the list
+/// that's left (`attention_requests_changed`).
+pub async fn clear_attention_request(session: &str, request: &str) -> Result<(), HarnessError> {
+    store::clear_attention_request(daemon_client::port(&Default::default()), session, request).await
+}
+
 /// Pause, resume (`update_cron` with the new `status`) or stop
 /// (`delete_cron`) one of a session's scheduled loops, as the desktop app's
 /// loop indicator does, then read its loops again.

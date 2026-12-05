@@ -132,6 +132,10 @@ const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   // (Daemon's driver declares `nonBlockingAskUser`; its records show as
   // question cards, crates/harness/src/droid/queued_ask.rs).
   [FactoryFeatureFlags.QueuedAskUser.statsigName]: true,
+  // RequestAttention: the session state holds its doc requests
+  // (DroidSessionState.attention_requests); the zgx look lands before this
+  // branch merges.
+  [FactoryFeatureFlags.WorkstreamDocCollabM2.statsigName]: true,
 };
 
 function withAirgapPins(

@@ -87,6 +87,10 @@ require("./session_commands")(zeron, droid)
 -- (loops.luau; findings 5.16, 5.32 A).
 require("./loops")(zeron, droid)
 
+-- The doc a workstream's agent asked the person to look at (RequestAttention),
+-- a notice over the message box (attention.luau).
+require("./attention")(zeron, droid)
+
 -- Droid's sessions found by what they say, in the command palette
 -- (session_search.luau; B15c).
 require("./session_search")(zeron, droid)

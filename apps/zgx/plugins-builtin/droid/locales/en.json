@@ -539,6 +539,10 @@
     "view_agents": "View agents",
     "as_of_last_check": "As of the last check of the agent list."
   },
+  "attention": {
+    "title": "Droid asked you to look at {target}",
+    "open": "Open"
+  },
   "agents": {
     "tab": "Agents",
     "waiting_badge": "{count, plural, one {# agent waiting on you} other {# agents waiting on you}}",

@@ -93,6 +93,7 @@ struct LoadWindow {
     work_moved: bool,
     processes_moved: bool,
     went_inactive: bool,
+    attention_moved: bool,
 }
 
 /// A request Droid waits on, held until it's answered or settled.
@@ -255,6 +256,9 @@ impl Store {
         if !window.processes_moved {
             state.background_processes = processes(&result["backgroundProcesses"]);
         }
+        if !window.attention_moved {
+            state.attention_requests = zeron_proto::droid_session::AttentionRequest::list(&result["pendingAttentionRequests"]);
+        }
         // What a stop paused is the app's own, so a load doesn't touch it.
         let paused = self.paused();
         let state = &mut self.state;
@@ -343,6 +347,7 @@ impl Store {
             match kind {
                 "droid_working_state_changed" => window.work_moved = true,
                 "background_processes_changed" => window.processes_moved = true,
+                "attention_requests_changed" => window.attention_moved = true,
                 "session_inactivity" | "session_process_exited" => window.went_inactive = true,
                 "ask_user_resolved" | "permission_resolved" => window.settled.extend(
                     n["requestIds"].as_array().into_iter().flatten().chain([&n["requestId"]]).filter_map(Value::as_str).map(str::to_owned),
@@ -371,6 +376,10 @@ impl Store {
             }
             "session_compacted" => {
                 state.render_cutoff = n["visibleBoundaryMessageId"].as_str().map(str::to_owned);
+            }
+            // The whole list, after every change (`emitAttentionRequestsChanged`).
+            "attention_requests_changed" => {
+                state.attention_requests = zeron_proto::droid_session::AttentionRequest::list(&n["requests"]);
             }
             // Answered elsewhere, or withdrawn (`ask_user_resolved`).
             // A subagent started (or a finished one was resumed).
@@ -1170,6 +1179,16 @@ pub async fn call(port: u16, method: &str, params: Value) -> Result<Value, Harne
         .call(method, params)
         .await?
         .map_err(|f| HarnessError::Protocol(format!("Factory daemon: {}", f.message)))
+}
+
+/// Drop the session's doc request once the person opened the doc or
+/// dismissed it (`daemon.clear_attention_request`). Droid answers every
+/// window with the session's list (`clearAttentionRequest`), which the store
+/// takes from `attention_requests_changed`.
+pub async fn clear_attention_request(port: u16, session: &str, request: &str) -> Result<(), HarnessError> {
+    call(port, "daemon.clear_attention_request", serde_json::json!({"sessionId": session, "requestId": request}))
+        .await
+        .map(drop)
 }
 
 /// [`call`] with its own time limit.

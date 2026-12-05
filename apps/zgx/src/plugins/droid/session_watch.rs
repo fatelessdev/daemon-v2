@@ -404,6 +404,11 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     if let Some(loops) = super::loops::published(&state.loops, state.loops_stale, &w.busy) {
         e.insert("loops".into(), loops);
     }
+    // Daemon: the doc the agent asked the person to look at
+    // (`RequestAttention`), while it waits (attention.luau draws it).
+    if !state.attention_requests.is_empty() {
+        e.insert("attention".into(), json!(state.attention_requests));
+    }
     if !w.events.is_empty() {
         e.insert("events".into(), json!(w.events));
     }

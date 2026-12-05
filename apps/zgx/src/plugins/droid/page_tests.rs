@@ -637,6 +637,39 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     assert_eq!(asked(&window)[1]["action"], json!({ "kind": "stopLoop", "cronId": "cron-b" }));
     let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
     assert!(app.wait_until(|_| toasts(&told).contains(&"Failed to update loop: Cron not found".to_string())), "{:?}", told.borrow());
+
+    // The doc the agent asked the person to look at (RequestAttention,
+    // attention.luau): its notice over the message box names the file and
+    // its section with the note; Open clears it (Droid keeps it "until it is
+    // opened or dismissed"), and the notice goes when the list is empty.
+    // (The loops list opened above is closed first, by its pill as it
+    // opened: it lies over the composer's end, where the notice's Open is.)
+    app.click("droid-loops");
+    assert!(app.wait_until(|a| line(a, "droid-loops-list").contains("hidden")), "{}", app.tree());
+    assert!(app.find("droid-doc-request").is_none(), "{}", app.tree());
+    state.attention_requests = vec![zeron_proto::droid_session::AttentionRequest {
+        request_id: "call-7".into(),
+        path: "plan.md".into(),
+        heading: Some(zeron_proto::droid_session::AttentionHeading { slug: "steps".into(), text: "Steps".into() }),
+        note: "Please check the steps".into(),
+        requested_at: 1,
+    }];
+    assert!(sessions.heard("chat-a", ticket, &serde_json::to_value(&state).unwrap()));
+    publish(&app, json!({ "sessions": sessions.published() }));
+    assert!(app.wait_until(|a| a.find("droid-doc-request").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("\"Droid asked you to look at plan.md \u{203a} Steps\"") && tree.contains("\"Please check the steps\""), "{tree}");
+    app.click("role:button \"Open\"");
+    let cleared = app.wait_until(|_| asked(&window).iter().any(|c| c["action"]["kind"] == "clearAttention"));
+    assert!(cleared, "Open clears the request: {:?}", asked(&window));
+    let clear = asked(&window).into_iter().find(|c| c["action"]["kind"] == "clearAttention").unwrap();
+    assert_eq!((&clear["chat"], &clear["action"]), (&json!("chat-a"), &json!({ "kind": "clearAttention", "requestId": "call-7" })));
+    assert!(matches!(super::call(&clear, |p| p == "droid"), Ok(super::Asked::SessionOp(_))), "a session action a plugin may ask");
+    state.attention_requests.clear();
+    assert!(sessions.heard("chat-a", ticket, &serde_json::to_value(&state).unwrap()));
+    publish(&app, json!({ "sessions": sessions.published() }));
+    assert!(app.wait_until(|a| a.find("droid-doc-request").is_none()), "{}", app.tree());
+
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
     let lint: Vec<String> = app.host.warnings().into_iter().filter(|w| w.contains("design lint")).collect();

@@ -127,7 +127,8 @@ impl SharedFolder {
         Self::on(daemon_client::port(&Default::default()))
     }
 
-    pub(super) fn on(port: u16) -> Self {
+    /// The daemon on `port`.
+    pub fn on(port: u16) -> Self {
         // A daemon that stops answering ends the call, as the desktop app's
         // HTTP client gives up after 30 s.
         let http = reqwest::Client::builder()
