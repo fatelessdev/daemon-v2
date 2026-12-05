@@ -140,6 +140,11 @@ const AIRGAP_PINNED_FLAGS: Readonly<Record<string, boolean>> = {
   // are recorded as its artifacts (`detectors.ts`), drawn in a chat's
   // Artifacts tab as the desktop app 1.28.0 draws them (artifacts.rs).
   [FactoryFeatureFlags.OutputsPanel.statsigName]: true,
+  // MessageUser threads: a new workstream's lead reaches the person only
+  // through its posts (`userMessaging: "tool"` on its tag), threaded as the
+  // desktop app 1.28.0 threads them (crates/harness chat_threads.rs, zgx
+  // plugins-builtin/droid/threads.luau).
+  [FactoryFeatureFlags.MissionsV2MessageUser.statsigName]: true,
 };
 
 function withAirgapPins(

@@ -1613,3 +1613,81 @@ fn a_sent_back_reviews_card_reads_changes_requested_from_its_journal() {
     let tree = app.tree();
     assert!(["\"Download\"", "\"Default App\"", "\"File Explorer\""].iter().all(|b| tree.contains(b)), "{tree}");
 }
+
+/// A MessageUser lead's threads (threads.luau, Factory 1.28.0's `NCc`,
+/// `U2o`, `xCc`): nothing until the proxy publishes the chat's threads;
+/// then each root's row under its post and under the person's message (the
+/// mirror's prefix off its id): "{n} replies", a waiting question counted
+/// as a question, not a reply. What came after the chat was first seen
+/// counts as new only past 1.5 s (`AAd`). The post's "Reply in thread"
+/// opens the thread's tab; the tab draws the thread with its "New" line,
+/// marks it read (the row's "new" gone) and sends a reply with `replyTo`.
+#[test]
+fn message_user_threads_show_their_rows_tab_and_replies() {
+    let window: Told = Told::default();
+    let heard = window.clone();
+    let (mut app, told) = page_in("droid_threads_fixture.luau", move |host| {
+        // (Storage as the host keeps it: written, then published.)
+        let store = host.shared("plugin.droid.store", json_value(&json!({})));
+        host.action("plugin.droid.store_set", move |v: Value| {
+            let asked = value_json(&v);
+            let mut now = value_json(&store.signal().with_untracked(Value::clone));
+            if !now.is_object() {
+                now = json!({});
+            }
+            now[asked["key"].as_str().unwrap()] = asked["value"].clone();
+            store.set(json_value(&now));
+        });
+        let asks = heard.clone();
+        host.async_action("plugin.droid.droid_call", move |asked: Value| {
+            asks.borrow_mut().push(("droid_call".into(), value_json(&asked).to_string()));
+            async move { Ok(Value::Nil) }
+        });
+    });
+    let entry = |id: &str, from_user: bool, text: &str, at: i64| json!({ "id": id, "fromUser": from_user, "text": text, "createdAt": at, "kind": "reply" });
+    let post = json!({ "rootId": "call-post", "root": entry("call-post", false, "Started the audit.", 1000), "entries": [entry("r1", true, "Thanks", 2000)] });
+    let question = json!({ "id": "q1", "fromUser": false, "text": "Which browser?", "createdAt": 4100, "kind": "question", "waiting": true });
+    let mine = |more: Vec<serde_json::Value>| {
+        let mut entries = vec![entry("p2", false, "On it.", 4000), question.clone()];
+        entries.extend(more);
+        json!({ "rootId": "u1", "root": entry("u1", true, "Check the login page too", 3000), "entries": entries })
+    };
+
+    // Not a MessageUser lead's chat: no rows.
+    publish(&app, json!({ "sessions": { "chat-a": {} } }));
+    assert!(!app.tree().contains("Open thread"), "{}", app.tree());
+
+    // Its threads: a row under each root; the first view reads what's there.
+    publish(&app, json!({ "sessions": { "chat-a": { "threads": [post.clone(), mine(vec![])] } } }));
+    assert!(app.wait_until(|a| a.find("role:button \"1 reply. Open thread.\"").is_some()), "{}", app.tree());
+    assert!(app.find("role:button \"1 reply, 1 question. Open the question.\"").is_some(), "{}\n{:?}", app.tree(), told.borrow());
+
+    // Later replies: new only past 1.5 s after that view (4100 + 1500).
+    let later = vec![entry("p3", false, "Looking at it.", 5000), entry("p4", false, "Found a bug.", 7000)];
+    publish(&app, json!({ "sessions": { "chat-a": { "threads": [post.clone(), mine(later.clone())] } } }));
+    assert!(app.wait_until(|a| a.find("role:button \"3 replies, 1 new, 1 question. Open the question.\"").is_some()), "{}", app.tree());
+
+    // The post's "Reply in thread", while it's hovered, opens its thread.
+    app.hover("\"Started the audit.\"");
+    assert!(app.wait_until(|a| a.find("role:button \"Reply in thread\"").is_some()), "{}", app.tree());
+    app.click("role:button \"Reply in thread\"");
+    let opened: Vec<serde_json::Value> = said(&told, "open_tab").iter().map(|t| serde_json::from_str(t).unwrap()).collect();
+    assert_eq!((&opened[0]["kind"], &opened[0]["data"]["root"], &opened[0]["data"]["chat"]), (&json!("droid-thread"), &json!("call-post"), &json!("chat-a")), "{opened:?}");
+
+    // The person's thread in its tab: its header, the "New" line, read.
+    app.host.set_state("droid_threads_fixture.root", Value::from("u1")).unwrap();
+    assert!(app.wait_until(|a| a.find("droid-thread").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("4 Replies") && tree.contains("Started by You") && tree.contains("Which browser?"), "{tree}");
+    assert!(tree.contains("New replies"), "{tree}");
+    assert!(app.wait_until(|a| a.find("role:button \"3 replies, 1 question. Open the question.\"").is_some()), "read: {}", app.tree());
+
+    // A reply, sent in the thread.
+    app.fill("role:textbox \"Reply to You\"", "Chrome");
+    app.click("role:button \"Reply\"");
+    assert!(app.wait_until(|_| !said(&window, "droid_call").is_empty()), "{:?}", window.borrow());
+    let call: serde_json::Value = serde_json::from_str(&said(&window, "droid_call")[0]).unwrap();
+    assert_eq!((&call["op"], &call["chat"], &call["action"]), (&json!("session_act"), &json!("chat-a"), &json!({ "kind": "replyInThread", "text": "Chrome", "replyTo": "u1" })));
+    assert_eq!(app.error(), None);
+    assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
+}

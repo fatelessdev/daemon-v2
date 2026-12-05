@@ -421,6 +421,11 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     if let Some(groups) = super::artifacts::published(&state.artifacts) {
         e.insert("artifacts".into(), groups);
     }
+    // Daemon: a MessageUser lead's threads (crates/harness chat_threads.rs),
+    // by root, in the order their roots came (threads.luau draws them).
+    if let Some(threads) = &state.chat_threads {
+        e.insert("threads".into(), json!(threads));
+    }
     if !w.events.is_empty() {
         e.insert("events".into(), json!(w.events));
     }

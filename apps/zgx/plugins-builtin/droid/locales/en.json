@@ -1193,5 +1193,27 @@
         "description": "Abandoned tasks show here."
       }
     }
+  },
+  "threads": {
+    "you": "You",
+    "droid": "Droid",
+    "automation": "Automation",
+    "thread": "Thread",
+    "reply_in_thread": "Reply in thread",
+    "reply_count": "{count, plural, one {# reply} other {# replies}}",
+    "new_count": "{count} new",
+    "question_count": "{count, plural, one {# question} other {# questions}}",
+    "replies_title": "{count, plural, one {# Reply} other {# Replies}}",
+    "no_replies": "No replies yet",
+    "started_by": "Started by {name}",
+    "thread_started_by": "Thread started by {name}",
+    "last_reply": "Last reply",
+    "row_open": "{summary}. Open thread.",
+    "row_open_question": "{summary}. Open the question.",
+    "new_line": "New",
+    "new_line_label": "New replies",
+    "first_message_not_available": "This thread's first message is not available",
+    "reply_placeholder": "Reply to {name}",
+    "reply": "Reply"
   }
 }

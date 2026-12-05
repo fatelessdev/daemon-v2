@@ -835,7 +835,7 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
     );
     let mut stream = s.harness.run(request, run).await.unwrap();
     let deadline = tokio::time::Instant::now() + MISSION_TURN;
-    let mut said = String::new();
+    let (mut said, mut words) = (String::new(), String::new());
     loop {
         let event = tokio::time::timeout_at(deadline, stream.next())
             .await
@@ -843,7 +843,13 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
             .expect("stream ended early")
             .unwrap();
         match event {
-            AgentEvent::TextDelta { text } => said.push_str(&text),
+            // A new lead reaches the person only through MessageUser
+            // (`MissionsV2MessageUser`, pinned): its own words never reach
+            // the run (session.rs `shows`), its posts do.
+            AgentEvent::TextDelta { text } => words.push_str(&text),
+            AgentEvent::ToolCall { call: zeron_proto::ToolCall::Unknown { name, input }, .. } if name == "MessageUser" => {
+                said.push_str(input.as_ref().and_then(|i| i["text"].as_str()).unwrap_or_default());
+            }
             AgentEvent::Done { .. } => {
                 if s.work.join("result.txt").exists() && said.contains("ELKNIWIREP") {
                     break;
@@ -888,6 +894,44 @@ async fn missions_v2_lead_relays_between_agents(backend: Backend) {
         .collect();
     for agent in &lead.agents {
         assert!(sent_to.contains(&agent.session_id.to_lowercase()), "the lead messaged {agent:?}: it sent to {sent_to:?}");
+    }
+    // A MessageUser lead: told the person with a post, never in its own
+    // words (Factory's `bye`), and a reply in the post's thread reaches it
+    // with `replyTo` (`SN`).
+    let messages = loaded["session"]["messages"].as_array().cloned().unwrap_or_default();
+    let post = messages
+        .iter()
+        .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+        .find(|b| b["type"] == "tool_use" && b["name"] == "MessageUser")
+        .unwrap_or_else(|| panic!("the lead posted: {messages:?}"));
+    assert!(said.contains("ELKNIWIREP"), "the post reached the run: {said:?}");
+    assert!(words.is_empty(), "the lead's own words reached the run: {words:?}");
+    let post_id = post["id"].as_str().unwrap().to_owned();
+    // (Daemon's driver finds its daemon from the process's environment, as
+    // `models_include_the_configured_model` lends it.)
+    unsafe {
+        std::env::set_var("ZERON_DROID_DAEMON_PORT", port.to_string());
+    }
+    zeron_harness::droid::reply_in_thread(&lead.session_id, "Thanks", &post_id).await.unwrap();
+    // (Kept once the lead takes it in: at once when idle, else when its turn
+    // drains its queue, `userMessageInjection.ts`.)
+    let deadline = tokio::time::Instant::now() + MISSION_TURN;
+    loop {
+        let reloaded = zeron_harness::droid::store::call(
+            port,
+            "daemon.load_session",
+            serde_json::json!({ "sessionId": lead.session_id, "token": "airgapped-token" }),
+        )
+        .await
+        .unwrap();
+        let replied = reloaded["session"]["messages"].as_array().into_iter().flatten().any(|m| {
+            m["role"] == "user" && m["replyTo"].as_array().is_some_and(|r| r.iter().any(|id| id == post_id.as_str()))
+        });
+        if replied {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "the reply in the thread: {}", reloaded["session"]["messages"]);
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
     ends(stream, controls).await;
 }

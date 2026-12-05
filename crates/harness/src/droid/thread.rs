@@ -18,6 +18,7 @@ use zeron_proto::{
     droid_session::{DroidSessionState, HookExecution, ToolActivity},
 };
 
+use super::chat_threads;
 use super::normalize::{card, result_event, string};
 use super::queued_ask;
 use super::system_blocks;
@@ -50,6 +51,23 @@ struct Message {
     updated_at: i64,
     /// What it shows; empty for a hidden message or a tool result.
     parts: Vec<MessagePart>,
+    /// What a MessageUser chat places it by ([`chat_threads::place`]).
+    source: Source,
+}
+
+/// A message as [`chat_threads::place`] reads it, kept from the saved
+/// message. A reply still streaming has none ([`Source::Live`]): its calls
+/// are read from its parts.
+#[derive(Debug, Clone, Default)]
+enum Source {
+    /// One a person sent (Droid's `isChatThreadHumanMessage`).
+    Person { reply_to: Vec<String>, text: String, automation: bool },
+    /// A saved reply's blocks, each `{type}`, a call's with its `id` and
+    /// `name`, and the `input` of the calls a thread reads.
+    Assistant(Vec<Value>),
+    #[default]
+    Live,
+    Other,
 }
 
 /// One message of the conversation as the transcript draws it.
@@ -97,6 +115,13 @@ pub struct Thread {
     /// The part each streamed thinking block went to, by (message, Droid's
     /// block index), until the message is saved.
     thinking_blocks: HashMap<(String, u64), String>,
+    /// A workstream lead that reaches the person only through MessageUser
+    /// (its tag's `userMessaging: "tool"`, `O0t`): its transcript shows its
+    /// posts, placed in threads ([`chat_threads`]).
+    message_user: bool,
+    /// The session's earlier messages aren't all here
+    /// (`hasOlderMessages`, until they're read): `unloadedThreads`.
+    unloaded: bool,
 }
 
 impl Thread {
@@ -118,6 +143,8 @@ impl Thread {
             asks,
             images,
             cutoff: self.cutoff.take(),
+            message_user: self.message_user,
+            unloaded: self.unloaded,
             ..Self::default()
         };
         for message in messages {
@@ -219,8 +246,9 @@ impl Thread {
             self.messages.remove(&pending);
         }
         self.order_if_new(id);
+        let source = source_of(id, role, message, blocks, &parts, hidden || record);
         let role = if record { Role::Assistant } else { role };
-        self.messages.insert(id.to_owned(), Message { role, created_at, updated_at, parts });
+        self.messages.insert(id.to_owned(), Message { role, created_at, updated_at, parts, source });
     }
 
     fn parts_of(&self, id: &str, role: Role, message: &Value, blocks: &[Value]) -> Vec<MessagePart> {
@@ -320,6 +348,7 @@ impl Thread {
             created_at: now,
             updated_at: now,
             parts: Vec::new(),
+            source: if role == Role::Assistant { Source::Live } else { Source::Other },
         })
     }
 
@@ -563,7 +592,105 @@ impl Thread {
         for hook in &state.hooks {
             place_hook(&mut pieces, hook);
         }
+        if let Some(placed) = self.placed() {
+            self.show_threaded(&mut pieces, &placed);
+        }
         pieces
+    }
+
+    /// The session is a MessageUser lead (its tag says so, [`Thread`]'s
+    /// `message_user`), as the store reads it from its tags.
+    pub fn set_message_user(&mut self, on: bool) {
+        self.message_user = on;
+    }
+
+    /// Whether the session's earlier messages are still to be read.
+    pub fn set_unloaded(&mut self, unloaded: bool) {
+        self.unloaded = unloaded;
+    }
+
+    /// A MessageUser chat's threads; None for any other chat.
+    pub fn chat_threads(&self) -> Option<Vec<zeron_proto::droid_session::ChatThread>> {
+        self.placed().map(|placed| placed.threads)
+    }
+
+    /// `bye` over the whole session (Droid places from its full log; a
+    /// compaction only hides what's before its boundary). A reply still
+    /// streaming is read from its calls.
+    fn placed(&self) -> Option<chat_threads::Placed> {
+        if !self.message_user {
+            return None;
+        }
+        let live: HashMap<&str, Vec<Value>> = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let message = self.messages.get(id)?;
+                matches!(message.source, Source::Live).then(|| {
+                    let blocks = message
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            MessagePart::Tool { id, .. } => {
+                                let (name, input) = self.calls.get(id)?;
+                                Some(serde_json::json!({"type": "tool_use", "id": id, "name": name, "input": input}))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    (id.as_str(), blocks)
+                })
+            })
+            .collect();
+        let messages: Vec<chat_threads::Message> = self
+            .order
+            .iter()
+            .filter_map(|id| {
+                let message = self.messages.get(id)?;
+                let kind = match &message.source {
+                    Source::Person { reply_to, text, automation } => chat_threads::Kind::Person {
+                        reply_to: reply_to.clone(),
+                        text: text.clone(),
+                        automation: *automation,
+                    },
+                    Source::Assistant(blocks) => chat_threads::Kind::Assistant { blocks },
+                    Source::Live => chat_threads::Kind::Assistant { blocks: live.get(id.as_str())? },
+                    Source::Other => chat_threads::Kind::Other,
+                };
+                Some(chat_threads::Message { id, created_at: message.created_at, kind })
+            })
+            .collect();
+        let result = |call: &str| match self.results.get(call) {
+            Some(AgentEvent::ToolResult { is_error, output, .. }) => Some((*is_error, output.clone().unwrap_or_default())),
+            _ => None,
+        };
+        Some(chat_threads::place(&messages, &result, self.unloaded))
+    }
+
+    /// What a MessageUser chat's transcript draws (`bye`, then `r5l`): the
+    /// lead's text never; a person's reply, and a post, question or request
+    /// placed in a thread, in that thread only; a failed post nowhere; each
+    /// post that stays, with its text.
+    fn show_threaded(&self, pieces: &mut Vec<Piece>, placed: &chat_threads::Placed) {
+        pieces.retain(|piece| !(piece.user && placed.moved.contains(&piece.id)));
+        for piece in pieces.iter_mut() {
+            let lead = self.messages.get(&piece.id).is_none_or(|m| m.role == Role::Assistant);
+            piece.parts.retain(|part| match part {
+                MessagePart::Text { .. } => !lead,
+                MessagePart::Tool { id, .. } => !placed.moved.contains(id) && !placed.dropped.contains(id),
+                MessagePart::Input { id, .. } => id.strip_prefix("ask@").is_none_or(|call| !placed.moved.contains(call)),
+                _ => true,
+            });
+            for part in &mut piece.parts {
+                if let MessagePart::Tool { id, call: zeron_proto::ToolCall::Unknown { name, input }, .. } = part
+                    && name == chat_threads::MESSAGE_USER
+                {
+                    let text = placed.posts.get(id.as_str()).cloned().unwrap_or_default();
+                    *input = Some(serde_json::json!({ "text": text }));
+                }
+            }
+        }
+        pieces.retain(|piece| !piece.parts.is_empty());
     }
 }
 
@@ -727,6 +854,61 @@ fn hook_of(id: &str, message: &Value) -> Option<HookExecution> {
         prevented_action: message["hookPreventedAction"] == true,
         results: message["hookResults"].as_array().cloned().unwrap_or_default(),
     })
+}
+
+/// What a MessageUser chat places a saved message by. A person's message is
+/// one Droid's `isChatThreadHumanMessage` counts: not a mission peer's
+/// (`sender`), a literal or hidden notice, a tool result, a hook's run, or a
+/// queued AskUser answer or receipt. `parts` are what it shows: a person's
+/// text is theirs, joined as the desktop app's `$Ys` joins it.
+fn source_of(id: &str, role: Role, message: &Value, blocks: &[Value], parts: &[MessagePart], hidden: bool) -> Source {
+    match role {
+        Role::User => {
+            let visibility = string(message, "visibility");
+            let person = !hidden
+                && message["sender"].is_null()
+                && message["literalText"] != true
+                && (visibility.is_empty() || visibility == "both")
+                && !blocks.iter().any(|b| string(b, "type") == "tool_result")
+                && hook_of(id, message).is_none()
+                && !queued_ask::is_answer_record(id)
+                && !queued_ask::is_receipt(id);
+            if !person {
+                return Source::Other;
+            }
+            let text = parts
+                .iter()
+                .filter_map(|p| match p {
+                    MessagePart::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            Source::Person {
+                reply_to: message["replyTo"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r.as_str().map(str::to_owned))
+                    .collect(),
+                text,
+                automation: string(message, "userMessageSource") == "automation" || id.starts_with("pr-autofix:"),
+            }
+        }
+        Role::Assistant => Source::Assistant(
+            blocks
+                .iter()
+                .map(|b| match string(b, "type") {
+                    "tool_use" if chat_threads::READS.contains(&string(b, "name")) => {
+                        serde_json::json!({"type": "tool_use", "id": b["id"], "name": b["name"], "input": b["input"]})
+                    }
+                    "tool_use" => serde_json::json!({"type": "tool_use", "id": b["id"], "name": b["name"]}),
+                    kind => serde_json::json!({"type": kind}),
+                })
+                .collect(),
+        ),
+        Role::Tool | Role::System => Source::Other,
+    }
 }
 
 /// A hook's configured commands.
@@ -915,6 +1097,67 @@ mod tests {
 
     fn state() -> DroidSessionState {
         DroidSessionState::new("s")
+    }
+
+    /// A MessageUser lead (desktop 1.28.0's `bye`, R28:103771): its text is
+    /// never shown; a post that starts a thread stays with its text; a
+    /// post, a person's message, or a question placed in a thread shows
+    /// only there; a failed post shows nowhere. Any other chat is left as it
+    /// is.
+    #[test]
+    fn a_message_user_leads_chat_shows_its_posts_and_keeps_replies_in_their_threads() {
+        let call = |id: &str, name: &str, input: Value| json!({"type": "tool_use", "id": id, "name": name, "input": input});
+        let result = |id: &str, content: &str, error: bool| {
+            json!({"type": "tool_result", "toolUseId": id, "content": content, "isError": error})
+        };
+        let session = vec![
+            json!({"id": "u1", "role": "user", "createdAt": 1, "content": [{"type": "text", "text": "Status?"}]}),
+            json!({"id": "a1", "role": "assistant", "createdAt": 2, "content": [
+                {"type": "thinking", "thinking": "plan"},
+                {"type": "text", "text": "hidden from the person"},
+                call("p1", "MessageUser", json!({"text": "Started the audit."})),
+                call("p2", "MessageUser", json!({"text": "Two agents on it.", "threadId": "u1"})),
+                call("p3", "MessageUser", json!({"text": "never posted"})),
+                call("q1", "AskUser", json!({"questions": [{"question": "Which repo?"}], "threadId": "p1"})),
+            ]}),
+            json!({"id": "r1", "role": "tool", "createdAt": 3, "content": [
+                result("p1", r#"{"messageId":"p1"}"#, false),
+                result("p2", r#"{"messageId":"p2","threadId":"u1"}"#, false),
+                result("p3", "MessageUser failed", true),
+            ]}),
+            json!({"id": "u2", "role": "user", "createdAt": 4, "replyTo": ["p1"], "content": [{"type": "text", "text": "Thanks"}]}),
+        ];
+        let mut thread = Thread::default();
+        thread.set_message_user(true);
+        thread.load(&session);
+        let pieces = thread.pieces(&state());
+        let shown: Vec<(String, Vec<String>)> = pieces
+            .iter()
+            .map(|p| (p.id.clone(), p.parts.iter().map(|part| part.id().to_owned()).collect()))
+            .collect();
+        assert_eq!(shown, vec![("u1".to_owned(), vec!["t0@u1".to_owned()]), ("a1".to_owned(), vec!["r0@a1".to_owned(), "p1".to_owned()])]);
+        assert!(matches!(
+            &pieces[1].parts[1],
+            MessagePart::Tool { call: zeron_proto::ToolCall::Unknown { input: Some(input), .. }, .. } if input["text"] == "Started the audit."
+        ));
+        let threads = thread.chat_threads().unwrap();
+        let summary: Vec<(String, Vec<(String, String, bool)>)> = threads
+            .iter()
+            .map(|t| (t.root_id.clone(), t.entries.iter().map(|e| (e.id.clone(), e.kind.clone(), e.waiting)).collect()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("u1".into(), vec![("p2".into(), "reply".into(), false)]),
+                ("p1".into(), vec![("q1".into(), "question".into(), true), ("u2".into(), "reply".into(), false)]),
+            ]
+        );
+        assert_eq!(threads[0].root.as_ref().map(|r| (r.text.as_str(), r.from_user)), Some(("Status?", true)));
+
+        let mut plain = Thread::default();
+        plain.load(&session);
+        assert!(plain.chat_threads().is_none());
+        assert!(plain.pieces(&state()).iter().any(|p| p.parts.iter().any(|part| part.id() == "t0@a1")));
     }
 
     fn ids(thread: &Thread) -> Vec<String> {

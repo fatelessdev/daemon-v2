@@ -24,6 +24,7 @@ mod activity;
 mod app_commands;
 mod catalog;
 mod chat_commands;
+mod chat_threads;
 mod commands;
 mod daemon;
 mod daemon_client;
@@ -345,6 +346,22 @@ pub async fn prepare_skill_creation(session: &str) -> Result<Vec<String>, Harnes
 pub async fn start_skill_creation(session: &str, text: &str) -> Result<(), HarnessError> {
     let port = daemon_client::port(&Default::default());
     let message = json!({"sessionId": session, "messageId": uuid::Uuid::new_v4().to_string(), "text": text});
+    store::call(port, "daemon.add_user_message", message).await.map(drop)
+}
+
+/// The person's reply in a MessageUser lead's thread: `add_user_message`
+/// with `replyTo: [reply_to]` (the desktop app's `SN`, R28:393963). Factory
+/// offers replying only where the daemon says it keeps `replyTo`
+/// (`supportsThreadReplies`); the Droid Daemon ships always does
+/// (`daemon-connection-handler.ts:1390`).
+pub async fn reply_in_thread(session: &str, text: &str, reply_to: &str) -> Result<(), HarnessError> {
+    let port = daemon_client::port(&Default::default());
+    let message = json!({
+        "sessionId": session,
+        "messageId": uuid::Uuid::new_v4().to_string(),
+        "text": text,
+        "replyTo": [reply_to],
+    });
     store::call(port, "daemon.add_user_message", message).await.map(drop)
 }
 

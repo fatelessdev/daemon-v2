@@ -256,6 +256,13 @@ impl Runner {
         }
     }
 
+    /// Whether the run tells of `event`: not a MessageUser lead's own words,
+    /// which the desktop app never shows (`bye` drops its text blocks,
+    /// R28:103771); the person hears from it only through its posts.
+    fn shows(&self, event: &AgentEvent) -> bool {
+        !(matches!(event, AgentEvent::TextDelta { .. }) && mission_v2::message_user(&self.tags))
+    }
+
     async fn emit(&self, event: AgentEvent) -> Result<(), HarnessError> {
         self.tx
             .send(Ok(event))
@@ -1454,7 +1461,9 @@ impl Runner {
                     }
                     "assistant" if self.active => {
                         for event in self.norm.message(message) {
-                            self.emit(event).await?;
+                            if self.shows(&event) {
+                                self.emit(event).await?;
+                            }
                         }
                     }
                     _ => {}
@@ -1462,7 +1471,9 @@ impl Runner {
             }
             kind @ ("assistant_text_delta" | "thinking_text_delta") if self.active => {
                 for event in self.norm.delta(n, kind == "thinking_text_delta") {
-                    self.emit(event).await?;
+                    if self.shows(&event) {
+                        self.emit(event).await?;
+                    }
                 }
             }
             "tool_call" => self.norm.tool_streaming(n),

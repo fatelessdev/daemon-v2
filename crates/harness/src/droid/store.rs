@@ -324,14 +324,21 @@ impl Store {
         if result["settings"]["tags"].is_array() {
             self.tags = result["settings"]["tags"].clone();
         }
+        self.thread.set_message_user(super::mission_v2::message_user(&self.tags));
+        // Until the rest is read (`load_older`), a reply's root may be
+        // missing (the desktop app's `historyUnknown`).
+        self.thread.set_unloaded(result["hasOlderMessages"] == true);
         let messages = result["session"]["messages"].as_array().map(Vec::as_slice).unwrap_or_default();
         self.thread.load(messages);
+        self.state.chat_threads = self.thread.chat_threads();
         self.revision += 1;
     }
 
     /// Messages older than the ones `load_session` gave, oldest first.
     pub fn older(&mut self, messages: &[Value]) {
         self.thread.prepend(messages);
+        self.thread.set_unloaded(false);
+        self.state.chat_threads = self.thread.chat_threads();
         self.revision += 1;
     }
 
@@ -433,6 +440,8 @@ impl Store {
                 }
                 if n["settings"]["tags"].is_array() {
                     self.tags = n["settings"]["tags"].clone();
+                    self.thread.set_message_user(super::mission_v2::message_user(&self.tags));
+                    state.chat_threads = self.thread.chat_threads();
                 }
             }
             "tool_call" => {
@@ -564,6 +573,10 @@ impl Store {
             "session_compacted" => self.thread.set_cutoff(optional(n, "visibleBoundaryMessageId")),
             "agent_turn_completed" => self.thread.turn_completed(string(n, "reason")),
             _ => return,
+        }
+        // Streamed text moves no thread (a MessageUser chat shows none).
+        if !matches!(kind, "assistant_text_delta" | "thinking_text_delta") {
+            self.state.chat_threads = self.thread.chat_threads();
         }
         self.revision += 1;
     }
@@ -1082,6 +1095,7 @@ async fn load_older(port: u16, session: &str) {
     let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entry) = watched.get_mut(&(port, session.to_owned())) {
         entry.store.older(&messages);
+        entry.tx.send_replace(entry.store.state().clone());
         entry.publish_revision();
     }
 }

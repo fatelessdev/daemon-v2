@@ -30,8 +30,20 @@ use zeron_proto::droid_session::AppCommand;
 /// The actions a plugin may ask through `session_act` (5.24's list; a
 /// folder change needs its chat and waits in the backlog, user Q11; a
 /// rewind is `rewind`'s, which makes its chat).
-const ACTIONS: &[&str] =
-    &["rewindPoints", "markdown", "contextBreakdown", "fork", "skills", "pauseLoop", "resumeLoop", "stopLoop", "clearAttention"];
+/// Daemon: and a MessageUser lead's thread reply (`replyInThread`,
+/// threads.luau).
+const ACTIONS: &[&str] = &[
+    "rewindPoints",
+    "markdown",
+    "contextBreakdown",
+    "fork",
+    "skills",
+    "pauseLoop",
+    "resumeLoop",
+    "stopLoop",
+    "clearAttention",
+    "replyInThread",
+];
 
 /// A session op a plugin asked.
 #[derive(Debug, PartialEq)]

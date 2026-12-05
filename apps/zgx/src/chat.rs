@@ -4781,6 +4781,9 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
             ]))
         }
         "assistant" => {
+            // Daemon: a MessageUser lead's posts are its words (droid_post.rs).
+            let posted = crate::droid_post::as_text(entry);
+            let entry: &Json = &posted;
             let streaming = entry["status"].as_str() == Some("streaming");
             let created = entry["createdAt"].as_f64().unwrap_or(0.) / 1000.;
             let tools: Vec<Value> = entry["parts"]
@@ -5042,6 +5045,8 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
                     ("id", Value::from(part["id"].as_str().unwrap_or_default())),
                     ("kind", Value::from("text")),
                     ("text", Value::from(words.as_str())),
+                    // Daemon: a post's thread (droid_post.rs).
+                    ("post", crate::droid_post::post_of(part).map_or(Value::Nil, Value::from)),
                 ]));
             }
         }
@@ -5185,6 +5190,8 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
             ("id", Value::from(part["id"].as_str().unwrap_or_default())),
             ("kind", Value::from("text")),
             ("text", Value::from(words.as_str())),
+            // Daemon: a post's thread (droid_post.rs).
+            ("post", crate::droid_post::post_of(part).map_or(Value::Nil, Value::from)),
         ]));
     }
     out.extend(images_block(&mut pictures));

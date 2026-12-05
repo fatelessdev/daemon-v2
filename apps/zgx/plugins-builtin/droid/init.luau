@@ -183,6 +183,14 @@ local Sessions = require("./mission_sessions")(zeron, droid, Mission)
 zeron.tab(Sessions.KIND, function(tab: any): Node
 	return Sessions.View { chat = if type(tab.data) == "table" then tab.data.chat else nil }
 end)
+-- A MessageUser lead's threads, Factory 1.28.0's: each post's and each of
+-- your messages' row, "Reply in thread", and the thread in the chat's panel
+-- (threads.luau).
+local Threads = require("./threads")(zeron, droid)
+zeron.tab(Threads.KIND, function(tab: any): Node
+	local data = if type(tab.data) == "table" then tab.data else {}
+	return Threads.View { chat = data.chat, root = data.root, panel = zeron.context("panel") }
+end)
 -- What a Droid chat's session touched (pull requests, issues, pages, links),
 -- Factory's Artifacts tool, in its panel (artifacts_tab.luau).
 local Artifacts = require("./artifacts_tab")(zeron, droid)

@@ -75,6 +75,48 @@ pub struct DroidSessionState {
     /// `a.artifacts !== void 0 && setArtifacts`, R:100239).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub artifacts: Vec<SessionArtifact>,
+    /// A workstream lead that reaches the person only through MessageUser
+    /// (its tag's `userMessaging: "tool"`, the desktop app's `O0t`,
+    /// R28:99171): its chat's threads. None for every other session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat_threads: Option<Vec<ChatThread>>,
+}
+
+/// One thread of a MessageUser chat, as the desktop app's `bye` keeps it
+/// (`threadsByRootId`, R28:103771-103883): its root and what was placed in
+/// it, in the order the thread's messages came (`QUt`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatThread {
+    pub root_id: String,
+    /// The message that started it; None when it isn't loaded
+    /// (`unloadedThreadRootIds`: "This thread's first message is not
+    /// available").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<ThreadEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<ThreadEntry>,
+}
+
+/// A message in a thread: the person's, a MessageUser post, or a question
+/// or doc request the lead placed in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadEntry {
+    pub id: String,
+    pub from_user: bool,
+    pub text: String,
+    pub created_at: i64,
+    /// An automation's run prompt: the automation's name (`A6n`), empty when
+    /// Droid gave none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<String>,
+    /// `reply`, `question` (an AskUser call) or `request` (RequestAttention).
+    pub kind: String,
+    /// A question still waiting on its answer: the thread's row counts it
+    /// as a question, an answered one as a reply (`NCc`, R28:158859).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
 }
 
 /// An artifact the session acted on (`SessionArtifactSchema`,
@@ -566,6 +608,11 @@ pub enum DroidSessionAction {
     /// (`HZd` step 6, `add_user_message`). Answers `{}`.
     #[serde(rename_all = "camelCase")]
     StartSkillCreation { text: String },
+    /// A MessageUser lead: the person's reply in the thread of `reply_to`
+    /// (a root's id), sent as the desktop app's `SN` sends it
+    /// (`add_user_message` with `replyTo: [id]`, R28:393963). Answers `{}`.
+    #[serde(rename_all = "camelCase")]
+    ReplyInThread { text: String, reply_to: String },
     /// The new session a spec's approval made for this client to start, once
     /// (`spec_handoff_session_created`). Answers `SpecHandoff` or null.
     TakeSpecHandoff,

@@ -131,6 +131,9 @@ async fn run(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
         DroidSessionAction::StartSkillCreation { text } => zeron_harness::droid::start_skill_creation(&session_id, &text)
             .await
             .map(|()| serde_json::json!({})),
+        DroidSessionAction::ReplyInThread { text, reply_to } => zeron_harness::droid::reply_in_thread(&session_id, &text, &reply_to)
+            .await
+            .map(|()| serde_json::json!({})),
         DroidSessionAction::ChangeDirectory { .. } => {
             return Err(RpcError::BadParams("changing a session's folder needs its chat".into()));
         }

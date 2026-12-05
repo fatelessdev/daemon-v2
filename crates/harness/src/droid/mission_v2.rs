@@ -238,6 +238,22 @@ fn ledger(session: &Value) -> bool {
     })
 }
 
+/// A lead that reaches the person only through MessageUser
+/// (`isMissionV2ToolMessagingOn`, packages/utils/src/session/index.ts; the
+/// desktop app's `O0t`, R28:99171): an orchestrator's tag, its kind absent
+/// read as one (`getMissionV2SessionTagMetadata`'s fallback), with
+/// `userMessaging: "tool"`.
+pub(super) fn message_user(tags: &Value) -> bool {
+    tags.as_array().is_some_and(|tags| {
+        tags.iter().any(|tag| {
+            let meta = &tag["metadata"];
+            tag["name"] == TAG
+                && matches!(meta["kind"].as_str(), None | Some("orchestrator"))
+                && meta["userMessaging"] == "tool"
+        })
+    })
+}
+
 /// A text field of the session's mission tag's metadata, when not empty.
 fn tag_text(session: &Value, key: &str) -> Option<String> {
     session["tags"].as_array()?.iter().find(|tag| tag["name"] == TAG).and_then(|tag| {

@@ -296,5 +296,27 @@
       "toast_not_removed": "无法删除工作树。请使用 git worktree remove 手动删除。",
       "failed": "无法删除工作树：{err}"
     }
+  },
+  "threads": {
+    "you": "你",
+    "droid": "Droid",
+    "automation": "自动化",
+    "thread": "话题",
+    "reply_in_thread": "在话题中回复",
+    "reply_count": "{count, plural, other {# 条回复}}",
+    "new_count": "{count} 条新消息",
+    "question_count": "{count, plural, other {# 个问题}}",
+    "replies_title": "{count, plural, other {# 条回复}}",
+    "no_replies": "还没有回复",
+    "started_by": "由 {name} 发起",
+    "thread_started_by": "由 {name} 发起的话题",
+    "last_reply": "最后回复",
+    "row_open": "{summary}。打开话题。",
+    "row_open_question": "{summary}。打开问题。",
+    "new_line": "新",
+    "new_line_label": "新回复",
+    "first_message_not_available": "此话题的第一条消息不可用",
+    "reply_placeholder": "回复 {name}",
+    "reply": "回复"
   }
 }

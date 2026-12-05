@@ -43,7 +43,12 @@
 --                         session works (session_commands.luau); `rewind`
 --                         `{ idle }` where Rewind is offered, `idle` whether
 --                         Droid is idle (rewind.luau); `missionAgent` true
---                         on a mission's agent (no "Copy as Markdown")
+--                         on a mission's agent (no "Copy as Markdown");
+--                         `threads` a MessageUser lead's threads, each `{
+--                         rootId, root?, entries }`, an entry `{ id,
+--                         fromUser, text, createdAt (ms), automation?, kind
+--                         ("reply" | "question" | "request"), waiting? }`
+--                         (threads.luau)
 --
 --   droid.droid_chats()   the chats `session(chat)` reads with something
 --                         heard (Droid chats with a session), in a build

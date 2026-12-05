@@ -116,6 +116,8 @@ export type Block = {
 	blocks: { Block }?,
 	what: ("subagents" | "chats" | "message")?,
 	tasks: { Handed }?,
+	-- Daemon: a MessageUser post's call (src/droid_post.rs).
+	post: string?,
 }
 export type Handed = { title: string?, chat: string?, agent: Mark.Name?, pending: boolean?, failed: boolean? }
 
@@ -790,7 +792,7 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			return brow:get().text or ""
 		end
 		local streaming = now().streaming == true
-		return Markdown {
+		local words_node = Markdown {
 			text = words,
 			key = if streaming then `reply:{m.id}:{b.id}` else nil,
 			veil = streaming,
@@ -815,6 +817,23 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 			find = if view and view.find then view.find(`{m.id}:{b.id}`) else nil,
 			group = `reply:{m.id}`,
 		}
+		-- Daemon: a MessageUser lead's post (src/droid_post.rs) opens a hook
+		-- the Droid plugin fills with its thread: the reply action shown
+		-- while the post is hovered (`hovered`), and the thread's row.
+		if b.post then
+			local over = ui.state(`droid_post_over:{m.id}:{b.id}`, false)
+			return ui.column {
+				hook = "chat.droid_post",
+				provide = { post = b.post, post_hovered = over },
+				w_full = true,
+				gap = "$space.2",
+				on_hover = function(inside: boolean)
+					over:set(inside)
+				end,
+				words_node,
+			}
+		end
+		return words_node
 	end
 	local function key(b: Block): string
 		return b.id
