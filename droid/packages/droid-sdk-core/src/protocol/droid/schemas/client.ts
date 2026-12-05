@@ -51,7 +51,9 @@ import {
   AutonomyLevel,
   AutonomyMode,
   BugReportSourceSchema,
+  CommandAckSchema,
   DroidInteractionModeSchema,
+  JsonRpcBaseNotificationSchema,
   JsonRpcBaseResponseFailureSchema,
   JsonRpcBaseRequestSchema,
   JsonRpcBaseResponseSuccessSchema,
@@ -67,11 +69,13 @@ import {
 import { ChatSettingsCatalogSchema } from '../../tools/schemas';
 import {
   AgentTurnCompletionReason,
+  AgentTurnUsageLimit,
   ContextCategoryColorKey,
   ContextMapBlockKind,
   ContextMapItemCompaction,
   ContextStatsAccuracy,
   DecompSessionType,
+  DroidClientMethod,
   DroidServerMethod,
   DroidWorkingState,
   InterruptReason,
@@ -84,6 +88,8 @@ import {
 } from '../enums';
 import {
   AskUserRequestParamsSchema,
+  HookExecutionStartedNotificationSchema,
+  McpStatusChangedNotificationSchema,
   MessageReactionsSnapshotSchema,
   PickOptionsRequestParamsSchema,
   QueuedMessagesSnapshotSchema,
@@ -129,6 +135,8 @@ const AgentTurnOutcomeBaseSchema = z.object({
   // completion reason. Treat an unfamiliar reason as a terminal error rather
   // than dropping the whole outcome and making the turn look cancelled.
   reason: AgentTurnCompletionReasonSchema,
+  /** Set only beside ModelUsageExhausted when the limit was identified. */
+  usageLimit: z.nativeEnum(AgentTurnUsageLimit).optional().catch(undefined),
 });
 
 /**
@@ -207,7 +215,8 @@ const SessionSchema = z.object({
 // Session type for mission decomposition (orchestrator manages workers)
 const DecompSessionTypeSchema = z.nativeEnum(DecompSessionType);
 
-const ToolOverrideParamsSchema = z.object({
+/** The tool-list fields a session request may carry. */
+export const ToolOverrideParamsSchema = z.object({
   additionalToolIds: z.array(z.string()).optional(),
   enabledToolIds: z.array(z.string()).optional(),
   disabledToolIds: z.array(z.string()).optional(),
@@ -249,6 +258,16 @@ export const SessionStartCauseSchema = z.discriminatedUnion('source', [
 ]);
 
 /**
+ * Says that the sender hosts the session on this machine and started the
+ * receiver as its worker: the sender holds the session, with the process it
+ * started named in that hold, so the receiver takes no hold of its own. The
+ * receiver believes it only where the session's hold names the process that
+ * started the receiver; from any other sender it changes nothing. The
+ * daemon's own initialize and load requests do not accept it.
+ */
+const HeldBySenderSchema = z.literal(true).optional();
+
+/**
  * What the client that sends an initialize or load request can do. Absence
  * of a member says nothing; there is no `false`.
  */
@@ -285,6 +304,13 @@ export const InitializeSessionRequestParamsSchema = z
      */
     systemPromptOverride: z.string().optional(),
     systemPrompt: SystemPromptConfigSchema.optional(),
+    /**
+     * When true, a replacement `systemPrompt` string also reaches Task
+     * subagents (appended after each subagent's role prompt and contract,
+     * matching preset `append`). Defaults to false, keeping replacement
+     * strings parent-only. Preset `append` always reaches subagents.
+     */
+    subagentsInheritSystemPrompt: z.boolean().optional(),
     specModeModelId: z.string().optional(),
     specModeReasoningEffort: z.nativeEnum(ReasoningEffort).optional(),
     missionSettings: MissionModelSettingsSchema.optional(),
@@ -411,6 +437,22 @@ export const InitializeSessionRequestParamsSchema = z
     /** Initial Task-in-Script policy, captured for the new session. */
     allowSubagentsInScripts: z.boolean().optional(),
     /**
+     * MCP tools, as `mcp:<server>/<tool>` selectors, that the new session
+     * starts with loaded: their schemas are offered from its first request,
+     * without a ToolSearch call. The response waits for the named servers to
+     * list their tools, for half of `SESSION_INIT_TIMEOUT` at most, and the
+     * request is refused with INVALID_PARAMS when an entry is not such a
+     * selector, its server has not listed its tools by then (still
+     * connecting, failed, or not configured), its server lists no such tool,
+     * or the session does not offer the tool to its model (its
+     * `restrictToolIds` or `disabledToolIds` removes it, or a connected
+     * connector covers it). The refusal's `data` is `{ refused }`, the
+     * entries keyed by `malformed`, `unlisted`, `unknown` or `removed`.
+     * The server name matches as in `restrictToolIds`. The session records
+     * the tools as loaded, so resuming keeps them.
+     */
+    preloadToolIds: z.array(z.string()).optional(),
+    /**
      * When true, start the session in Fusion with the preset lead model, at
      * the requested effort or the preset's. The daemon rejects the request
      * with INVALID_PARAMS when the session is not eligible or an explicit
@@ -480,6 +522,7 @@ export const InitializeSessionRequestParamsSchema = z
     importedHistory: z
       .object({ sourceSessionId: z.string().min(1), events: z.string() })
       .optional(),
+    heldBySender: HeldBySenderSchema,
     /**
      * Why the session is created; absent means `startup`. An initialization
      * that loads an existing transcript instead ignores it.
@@ -526,6 +569,7 @@ export const LoadSessionRequestParamsSchema = z
      * session. Omission preserves the daemon's current value.
      */
     structuredOutputFormat: OutputFormatSchema.nullable().optional(),
+    heldBySender: HeldBySenderSchema,
     clientCapabilities: ClientCapabilitiesSchema.optional(),
   })
   .merge(ToolOverrideParamsSchema.omit({ restrictToolIds: true }));
@@ -676,7 +720,12 @@ export const UpdateSessionSettingsFieldsSchema = z
     tagPatch: SessionTagPatchSchema.optional(),
     /** Sent only on its own; see {@link UpdateMissionMachinesSettingsSchema}. */
     missionMachines: z.never().optional(),
-    compactionTokenLimit: z.number().optional(),
+    compactionTokenLimit: z
+      .number()
+      .optional()
+      .describe(
+        'Greater than 0: for zero or a negative number the CLI answers `INVALID_PARAMS`.'
+      ),
     compactionThresholdCheckEnabled: z.boolean().optional(),
     /**
      * Explicit tool surface for any model; null returns to the model's
@@ -783,6 +832,7 @@ export const SessionSettingsSchema = z
     toolExecutionMode: ToolExecutionModeSchema.optional(),
     allowSubagentsInScripts: z.boolean().optional(),
     systemPrompt: SystemPromptConfigSchema.optional(),
+    subagentsInheritSystemPrompt: z.boolean().optional(),
     /**
      * Present only when the session may use Fusion: `true` while active,
      * `false` while available but off. Absent (ineligible session or older
@@ -900,6 +950,10 @@ export const LoadSessionResultSchema = z.object({
   scriptOracles: z.record(ScriptOracleStateSchema).optional(),
   /** Exact durable outcome requested by agentTurnOutcomeTurnId, if requested. */
   agentTurnOutcome: AgentTurnOutcomeSchema.nullable()
+    .optional()
+    .catch(undefined),
+  /** The last appended turn receipt for an idle session, or null if none. */
+  latestAgentTurnOutcome: AgentTurnOutcomeSchema.nullable()
     .optional()
     .catch(undefined),
   hasOlderMessages: z.boolean().optional(),
@@ -1024,6 +1078,53 @@ export const LoadSessionResultSchema = z.object({
     .catch(undefined),
 });
 
+/**
+ * A load's result as the agent publishes it in the session's notification
+ * stream. `streaming` is present while an assistant message is in progress:
+ * `blockIndices[i]` is the block index the deltas of that message's
+ * `content[i]` carry. Null marks a block no delta continues, such as a tool
+ * call. Whether a block is still open is its own `isStreaming`.
+ *
+ * A page also holds what the stream told its listeners before it and no
+ * other field restates, each as its own notification carries it:
+ * `mcpStatus` is the `mcp_status_changed` the agent published last, absent
+ * when it has published none, and `hiddenThroughMessageId` is the display
+ * boundary of the last `session_compacted`, null when the session has none.
+ * `runningHooks` is each `hook_execution_started` published during the load
+ * with no `hook_execution_completed` after it, in the order published. A
+ * reader treats an omitted boundary as null and omitted hooks as none.
+ */
+export const SessionPageSchema = LoadSessionResultSchema.extend({
+  // The reply's schema bounds this from above; a reader must not.
+  updatedAt: z
+    .number()
+    .int()
+    .nonnegative()
+    .describe('Unix epoch seconds')
+    .optional(),
+  streaming: z
+    .object({
+      messageId: z.string(),
+      blockIndices: z.array(z.number().nullable()),
+    })
+    .optional(),
+  mcpStatus: McpStatusChangedNotificationSchema.optional().catch(undefined),
+  hiddenThroughMessageId: z.string().nullable().default(null),
+  runningHooks: readableListSchema(
+    HookExecutionStartedNotificationSchema
+  ).default([]),
+});
+
+export const SessionPageNotificationSchema =
+  JsonRpcBaseNotificationSchema.extend({
+    method: z.literal(DroidClientMethod.SESSION_PAGE),
+    params: z.object({
+      /** The `droid.load_session_page` request this page answers. */
+      requestId: z.string(),
+      page: SessionPageSchema,
+    }),
+  });
+
 export const AddUserMessageResultSchema = z.object({});
 
 export const AppendMessagesResultSchema = z.object({});
@@ -1069,6 +1170,11 @@ export const InitializeSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
 
 export const LoadSessionRequestSchema = JsonRpcBaseRequestSchema.extend({
   method: z.literal(DroidServerMethod.LOAD_SESSION),
+  params: LoadSessionRequestParamsSchema,
+});
+
+export const LoadSessionPageRequestSchema = JsonRpcBaseRequestSchema.extend({
+  method: z.literal(DroidServerMethod.LOAD_SESSION_PAGE),
   params: LoadSessionRequestParamsSchema,
 });
 
@@ -1173,7 +1279,11 @@ export const UpdateSessionSettingsRequestSchema =
   });
 
 export const ChangeWorkingDirectoryRequestParamsSchema = z.object({
-  workingDirectory: z.string(),
+  workingDirectory: z
+    .string()
+    .describe(
+      'Not blank: for an empty or whitespace-only string the CLI answers `INVALID_PARAMS`.'
+    ),
 });
 
 export const ChangeWorkingDirectoryResultSchema = z.object({
@@ -1195,11 +1305,17 @@ const McpServerNameParamsSchema = z.object({
 const McpSettingsLevelSchema = z.literal(SettingsLevel.User);
 
 const McpHttpServerAddFieldsSchema = McpHttpServerConfigFieldsSchema.extend({
+  url: McpHttpServerConfigFieldsSchema.shape.url.describe(
+    'A nonempty string is required when `type` is `"http"` or `"sse"`: without it the CLI answers `INVALID_PARAMS`.'
+  ),
   headers: z.record(z.string()).optional(),
   oauth: McpOAuthConfigSchema.optional(),
 });
 
 const McpStdioServerAddFieldsSchema = McpStdioServerConfigFieldsSchema.extend({
+  command: McpStdioServerConfigFieldsSchema.shape.command.describe(
+    'A nonempty string is required when `type` is `"stdio"`: without it the CLI answers `INVALID_PARAMS`.'
+  ),
   env: z.record(z.string()).optional(),
 });
 
@@ -1987,7 +2103,11 @@ export const ForkSessionResponseSchema = z.union([
 
 // Rename Session
 export const RenameSessionRequestParamsSchema = z.object({
-  title: z.string(),
+  title: z
+    .string()
+    .describe(
+      'Not blank: for an empty or whitespace-only title the CLI answers `INVALID_PARAMS`.'
+    ),
 });
 
 export const RenameSessionResultSchema = z.object({
@@ -2022,6 +2142,7 @@ export const WarmupCacheResponseSchema = z.union([
 export const ClientRequestSchema = z.discriminatedUnion('method', [
   InitializeSessionRequestSchema,
   LoadSessionRequestSchema,
+  LoadSessionPageRequestSchema,
   InterruptSessionRequestSchema,
   CloseSessionRequestSchema,
   KillWorkerSessionRequestSchema,
@@ -2079,6 +2200,14 @@ export const InitializeSessionResponseSchema = z.union([
 export const LoadSessionResponseSchema = z.union([
   JsonRpcBaseResponseSuccessSchema.extend({
     result: LoadSessionResultSchema,
+  }),
+  JsonRpcBaseResponseFailureSchema,
+]);
+
+/** The page itself precedes this reply as a `droid.session_page`. */
+export const LoadSessionPageResponseSchema = z.union([
+  JsonRpcBaseResponseSuccessSchema.extend({
+    result: CommandAckSchema,
   }),
   JsonRpcBaseResponseFailureSchema,
 ]);

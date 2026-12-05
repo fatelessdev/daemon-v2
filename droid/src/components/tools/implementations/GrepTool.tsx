@@ -16,7 +16,7 @@ import {
 import { ToolResultContent } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import type { TranscriptViewLevel } from '@/utils/enums';
-import { describeStoredSearchBody } from '@/utils/explorationResults';
+import { describeSearchResultBody } from '@/utils/explorationResults';
 import { generateStableKey } from '@/utils/generateStableKey';
 import { getOverflowHintKey } from '@/utils/transcriptView';
 import { truncateFilePath } from '@/utils/truncate';
@@ -78,12 +78,11 @@ export const GrepTool: ToolComponent = {
       result,
       isError,
       showResult: showInputOnlyResult,
-      describeResult: isScriptOwned
-        ? (text) =>
-            describeStoredSearchBody(TOOL_LLM_ID_GREP, input, text, {
-              all: listAllResults,
-            })
-        : undefined,
+      describeResult: () =>
+        describeSearchResultBody(TOOL_LLM_ID_GREP, input, result, {
+          isScriptOwned,
+          all: listAllResults,
+        }),
       contentWidth,
     });
   },

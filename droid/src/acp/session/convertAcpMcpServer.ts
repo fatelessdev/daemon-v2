@@ -1,7 +1,6 @@
-import {
-  RequestError,
-  type McpServer,
-} from '@agentclientprotocol/sdk/unstable';
+import { RequestError } from '@agentclientprotocol/sdk/unstable';
+
+import type { AcpMcpServerInput } from '@/acp/types';
 
 import type { InitializeSessionParams } from '@factory/droid-sdk-core/protocol/droid';
 
@@ -10,10 +9,12 @@ type SessionMcpServer = NonNullable<
 >[number];
 
 /**
- * Convert an ACP MCP server to the daemon session's MCP server shape. The
- * daemon merges these with the filesystem MCP config of the session.
+ * Convert an ACP v1 or v2 MCP server to the daemon session's MCP server shape.
+ * The daemon merges these with the filesystem MCP config of the session.
  */
-export function convertAcpMcpServer(server: McpServer): SessionMcpServer {
+export function convertAcpMcpServer(
+  server: AcpMcpServerInput
+): SessionMcpServer {
   if ('command' in server) {
     return {
       name: server.name,

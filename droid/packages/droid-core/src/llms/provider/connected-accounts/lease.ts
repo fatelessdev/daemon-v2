@@ -7,13 +7,20 @@ import {
 } from '@factory/common/integrations';
 import { logWarn } from '@factory/logging';
 import { FetchError, MetaError } from '@factory/logging/errors';
+import { parseStrictRetryAfterMs } from '@factory/utils/connectors';
 import { isAbortError } from '@factory/utils/function';
 
 import {
   startAbortableInFlight,
   waitForAbortableInFlight,
 } from '../../client/abortableInFlight';
-import { LEASED_CREDENTIAL_EXPIRY_SKEW_MS } from './constants';
+import {
+  LEASED_CREDENTIAL_EXPIRY_SKEW_MS,
+  LEASED_CREDENTIAL_RATE_LIMIT_DEFAULT_COOLDOWN_MS,
+  LEASED_CREDENTIAL_RATE_LIMIT_MAX_COOLDOWN_MS,
+  LEASED_CREDENTIAL_RATE_LIMIT_MIN_COOLDOWN_MS,
+  LEASED_CREDENTIAL_STALE_FALLBACK_MARGIN_MS,
+} from './constants';
 import { LeasedCredentialFailureReason } from './enums';
 import { LeasedCredentialError } from './errors';
 import { getCredentialSourceLabel } from './utils';
@@ -59,8 +66,11 @@ function getErrorType(
   return ErrorTypeBodySchema.safeParse(parsed).data?.metadata.errorType;
 }
 
-/** The backend's refusal of this person, as opposed to a transient failure. */
-function getLeaseRefusal(
+/**
+ * The backend's permanent account refusal of this person (403/404/409 dead
+ * grant), as opposed to transient failures and 429 rate limits.
+ */
+function getAccountRefusal(
   error: unknown,
   credentialSource: CustomModelCredentialSource
 ): LeaseRefusal | undefined {
@@ -89,14 +99,44 @@ function getLeaseRefusal(
             message: `Your ${label} connection has expired. Reconnect ${label} in Settings > General.`,
           }
         : undefined;
-    case 429:
-      return {
-        reason: LeasedCredentialFailureReason.LeaseFailed,
-        message: `Too many ${label} credential requests. Try again later.`,
-      };
     default:
       return undefined;
   }
+}
+
+function isLeaseAuthDenialError(error: unknown): error is FetchError {
+  return error instanceof FetchError && error.response.status === 401;
+}
+
+function isLeaseRateLimitError(error: unknown): error is FetchError {
+  return error instanceof FetchError && error.response.status === 429;
+}
+
+function parseRateLimitCooldownMs(error: FetchError, nowMs: number): number {
+  const parsedMs = parseStrictRetryAfterMs(
+    error.response.headers.get('retry-after'),
+    nowMs
+  );
+  if (parsedMs === undefined) {
+    return LEASED_CREDENTIAL_RATE_LIMIT_DEFAULT_COOLDOWN_MS;
+  }
+  return Math.min(
+    LEASED_CREDENTIAL_RATE_LIMIT_MAX_COOLDOWN_MS,
+    Math.max(LEASED_CREDENTIAL_RATE_LIMIT_MIN_COOLDOWN_MS, parsedMs)
+  );
+}
+
+function createRateLimitError(
+  credentialSource: CustomModelCredentialSource,
+  cause?: unknown
+): LeasedCredentialError {
+  const label = getCredentialSourceLabel(credentialSource);
+  return new LeasedCredentialError(
+    credentialSource,
+    LeasedCredentialFailureReason.LeaseFailed,
+    `Too many ${label} credential requests. Try again later.`,
+    { ...(cause === undefined ? {} : { cause }), statusCode: 429 }
+  );
 }
 
 function toLeaseError(
@@ -106,9 +146,12 @@ function toLeaseError(
   if (isAbortError(error) || error instanceof LeasedCredentialError) {
     return error;
   }
+  if (isLeaseRateLimitError(error)) {
+    return createRateLimitError(credentialSource, error);
+  }
   const statusCode =
     error instanceof FetchError ? error.response.status : undefined;
-  const mapped = getLeaseRefusal(error, credentialSource);
+  const mapped = getAccountRefusal(error, credentialSource);
   if (mapped) {
     return new LeasedCredentialError(
       credentialSource,
@@ -184,6 +227,16 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
 
   private inFlight: LeaseFlight | undefined;
 
+  private rateLimited: { scope: string; until: number } | undefined;
+
+  private activeScope: string | undefined;
+
+  /**
+   * Monotonic counter bumped on explicit token invalidation so detached
+   * pre-invalidation flights cannot repopulate cached tokens or cooldowns.
+   */
+  private invalidationEpoch = 0;
+
   constructor(options: LeasedCredentialCacheOptions) {
     this.options = options;
   }
@@ -200,20 +253,46 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
     signal?.throwIfAborted();
     const { scope, request } = await this.options.resolveLease();
     signal?.throwIfAborted();
+    if (this.activeScope !== scope) {
+      this.activeScope = scope;
+      if (this.rateLimited && this.rateLimited.scope !== scope) {
+        this.rateLimited = undefined;
+      }
+    }
+    const now = this.now();
     const cached = this.cached;
     const sameScope = cached?.scope === scope;
     if (
       !forceRefresh &&
       sameScope &&
-      this.now() < cached.expiresAt - LEASED_CREDENTIAL_EXPIRY_SKEW_MS
+      now < cached.expiresAt - LEASED_CREDENTIAL_EXPIRY_SKEW_MS
     ) {
       return toLeasedCredential(cached);
     }
     // The backend serves its stored token until close to expiry, so a forced
     // refresh must name the token it replaces or it would get the same one.
+    // Evict only the matching rejected token immediately so a failed or
+    // rate-limited forced refresh cannot leave a provider-rejected credential
+    // cached for subsequent ordinary lookups while keeping any newer token.
     const rejected = forceRefresh
       ? (rejectedAccessToken ?? (sameScope ? cached.accessToken : undefined))
       : undefined;
+    if (
+      rejected !== undefined &&
+      sameScope &&
+      cached.accessToken === rejected
+    ) {
+      this.cached = undefined;
+    }
+    if (this.rateLimited?.scope === scope && now < this.rateLimited.until) {
+      const reusable = !forceRefresh
+        ? this.getReusableCached(scope)
+        : undefined;
+      if (reusable) {
+        return toLeasedCredential(reusable);
+      }
+      throw createRateLimitError(this.options.credentialSource);
+    }
     // A forced refresh joins only a lease that excludes the same token; any
     // other lease in flight may still return it.
     const existing = this.inFlight;
@@ -223,17 +302,62 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
       (!forceRefresh || existing.rejectedAccessToken === rejected)
         ? existing
         : this.startLease({ scope, request }, rejected);
-    const leased = await waitForAbortableInFlight(flight.entry, signal);
-    return toLeasedCredential(leased);
+    try {
+      const leased = await waitForAbortableInFlight(flight.entry, signal);
+      return toLeasedCredential(leased);
+    } catch (error) {
+      // A proactive refresh inside the expiry skew window should not fail a
+      // turn on a transient backend error or 429 when we still hold a genuinely
+      // unexpired token for this scope. Factory 401 denials are terminal auth
+      // rejections and must never fall back to a cached credential.
+      if (
+        !forceRefresh &&
+        !isAbortError(error) &&
+        error instanceof LeasedCredentialError &&
+        error.reason === LeasedCredentialFailureReason.LeaseFailed &&
+        error.metadata?.statusCode !== 401
+      ) {
+        const reusable = this.getReusableCached(scope);
+        if (reusable) {
+          logWarn(
+            '[LLM] Leased credential refresh failed transiently; reusing unexpired token',
+            {
+              providerType: this.options.credentialSource,
+              statusCode: error.metadata?.statusCode,
+            }
+          );
+          return toLeasedCredential(reusable);
+        }
+      }
+      throw error;
+    }
   }
 
+  /**
+   * Discards the cached provider token and detaches any in-flight lease.
+   * Preserves any active same-scope Factory 429 cooldown because rejecting a
+   * provider credential does not reset the Factory lease rate limit.
+   */
   invalidate(): void {
     this.cached = undefined;
     this.inFlight = undefined;
+    this.invalidationEpoch += 1;
   }
 
   private now(): number {
     return this.options.now?.() ?? Date.now();
+  }
+
+  private getReusableCached(scope: string): LeasedToken | undefined {
+    const cached = this.cached;
+    if (!cached || cached.scope !== scope) return undefined;
+    if (
+      this.now() >=
+      cached.expiresAt - LEASED_CREDENTIAL_STALE_FALLBACK_MARGIN_MS
+    ) {
+      return undefined;
+    }
+    return cached;
   }
 
   private startLease(
@@ -241,18 +365,38 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
     rejectedAccessToken: string | undefined
   ): LeaseFlight {
     const { credentialSource } = this.options;
+    const startedEpoch = this.invalidationEpoch;
     const entry = startAbortableInFlight(async (signal) => {
       let body: unknown;
       try {
         body = await request(signal, { rejectedAccessToken });
       } catch (error) {
-        // The backend refused this person, so a token cached before the
-        // refusal must not be reused on the next turn.
-        if (
-          getLeaseRefusal(error, credentialSource) &&
-          this.inFlight?.entry === entry
-        ) {
-          this.cached = undefined;
+        if (this.invalidationEpoch === startedEpoch) {
+          if (isLeaseRateLimitError(error) && this.activeScope === scope) {
+            const now = this.now();
+            const until = now + parseRateLimitCooldownMs(error, now);
+            if (
+              !this.rateLimited ||
+              this.rateLimited.scope !== scope ||
+              until > this.rateLimited.until
+            ) {
+              this.rateLimited = { scope, until };
+            }
+          } else if (
+            this.inFlight?.entry === entry &&
+            (isLeaseAuthDenialError(error) ||
+              getAccountRefusal(error, credentialSource))
+          ) {
+            // Factory denied auth (401) or permanently refused this account
+            // (403/404/409), so any cached token for this scope must not be
+            // reused on the next turn.
+            if (this.cached?.scope === scope) {
+              this.cached = undefined;
+            }
+            if (this.rateLimited?.scope === scope) {
+              this.rateLimited = undefined;
+            }
+          }
         }
         throw toLeaseError(error, credentialSource);
       }
@@ -273,7 +417,15 @@ export class LeasedCredentialCache implements LeasedCredentialSource {
       };
       // An invalidation while this lease was in flight detached it, so its
       // token must not repopulate the cache.
-      if (this.inFlight?.entry === entry) this.cached = token;
+      if (
+        this.inFlight?.entry === entry &&
+        this.invalidationEpoch === startedEpoch
+      ) {
+        this.cached = token;
+        if (this.rateLimited?.scope === scope) {
+          this.rateLimited = undefined;
+        }
+      }
       return token;
     });
     const flight: LeaseFlight = { scope, rejectedAccessToken, entry };

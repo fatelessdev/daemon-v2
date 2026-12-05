@@ -15,6 +15,8 @@ interface ToolsOverviewViewProps {
   onToggleTool: (serverName: string, toolName: string) => void;
   onToggleServer: (serverName: string) => void;
   onToggleAll: () => void;
+  /** Whether the member can change the tools of a server; A changes only those. */
+  canToggleServerTools: (serverName: string) => boolean;
   onViewToolDetail?: (serverName: string, toolName: string) => void;
   paneHeight?: number;
 }
@@ -42,6 +44,7 @@ export function ToolsOverviewView({
   onToggleTool,
   onToggleServer,
   onToggleAll,
+  canToggleServerTools,
   onViewToolDetail,
   paneHeight,
 }: ToolsOverviewViewProps) {
@@ -98,7 +101,11 @@ export function ToolsOverviewView({
   // Calculate totals
   const totalTools = serverGroups.reduce((sum, g) => sum + g.totalCount, 0);
   const totalEnabled = serverGroups.reduce((sum, g) => sum + g.enabledCount, 0);
-  const allEnabled = totalEnabled === totalTools;
+  const toggleableTools = allTools.filter((tool) =>
+    canToggleServerTools(tool.serverName)
+  );
+  const canToggleAll = toggleableTools.length > 0;
+  const allEnabled = toggleableTools.every((tool) => tool.isEnabled);
 
   // Canonical menu-list selection over the flattened header+tool list. Enter
   // opens a tool's details (headers fall through); space/a/s toggle via
@@ -126,6 +133,7 @@ export function ToolsOverviewView({
           return true;
         case 'a':
         case 'A':
+          if (!canToggleAll) return false;
           onToggleAll();
           return true;
         case 's':
@@ -192,16 +200,22 @@ export function ToolsOverviewView({
       })}
       items={items}
       selectedIndex={selectedIndex}
-      helpText={t('mcpViews.toolsOverview.hint')}
+      helpText={
+        canToggleAll
+          ? t('mcpViews.toolsOverview.hint')
+          : t('mcpViews.toolsOverview.hintNoToggleAll')
+      }
       visibleCount={12}
       paneHeight={paneHeight}
-      reservedContentRows={2}
+      reservedContentRows={canToggleAll ? 2 : 0}
     >
-      <Box marginBottom={1}>
-        <Text color={COLORS.text.secondary}>
-          [{allEnabled ? '✓' : ' '}] {t('mcpViews.toolsOverview.selectAll')}
-        </Text>
-      </Box>
+      {canToggleAll && (
+        <Box marginBottom={1}>
+          <Text color={COLORS.text.secondary}>
+            [{allEnabled ? '✓' : ' '}] {t('mcpViews.toolsOverview.selectAll')}
+          </Text>
+        </Box>
+      )}
     </McpMenuList>
   );
 }

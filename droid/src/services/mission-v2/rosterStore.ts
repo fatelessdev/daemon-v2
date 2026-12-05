@@ -49,11 +49,14 @@ import {
   MISSION_AGENT_READ_CONCURRENCY,
   MISSION_LEAD_PULL_REQUEST_READ_MS,
 } from '@/services/mission-v2/constants';
-import { MissionRosterCallReason } from '@/services/mission-v2/enums';
+import {
+  MissionRosterCallReason,
+  MissionStorageMode,
+} from '@/services/mission-v2/enums';
+import { MissionRosterListingError } from '@/services/mission-v2/errors';
 import { PreviewReadPacer } from '@/services/mission-v2/PreviewReadPacer';
 import {
   asPaused,
-  getMissionLeadMachineId,
   getMissionMachineId,
   isListedMissionAgentActive,
   isListedMissionAgentInTurn,
@@ -61,10 +64,12 @@ import {
   remotePrompt,
 } from '@/services/mission-v2/roster';
 import type {
+  ListedMissionRoster,
   MissionAgentRosterEntry,
   MissionLeadListing,
   MissionLiveSessions,
   MissionPreviewCacheEntry,
+  MissionRosterFound,
   MissionRosterListing,
   MissionRosterSnapshot,
   MissionRosterStoreDeps,
@@ -74,6 +79,9 @@ import { createChangeSignal } from '@/utils/changeSignal';
 
 import type { MissionV2SessionTagMetadata } from '@factory/common/session';
 import type { ActivitySnapshot } from '@factory/daemon-sdk/activity';
+
+/** What a roster listing found, with the session machine it listed for. */
+type FoundListing = MissionRosterFound & { sessionMachineId: string };
 
 /** How long after a preview read the mission's previews are stored. */
 const PREVIEW_SAVE_DELAY_MS = 1_000;
@@ -178,6 +186,13 @@ export class MissionRosterStore {
    * served by its Remote Control daemon, which must not load them again.
    */
   private openedLocally: ReadonlySet<string> = new Set();
+
+  /**
+   * What the last roster listing found, for the session machine it listed
+   * for. Kept across holds and moves: a lead doesn't move, so a session on
+   * that machine finds the same again.
+   */
+  private found: FoundListing | null = null;
 
   private pollTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -370,14 +385,15 @@ export class MissionRosterStore {
 
   /**
    * Moves the held mission to another of its sessions, as switching between
-   * its lead and agents does: places the lead again, and relists only when
-   * the listing comes from the daemon of the session's machine.
+   * its lead and agents does: places the lead again, and relists when the
+   * session's machine changes unless the backend lists the agents. Where it
+   * doesn't, the session's sources depend on where its lead is found, which
+   * only a listing for its machine tells.
    */
   place(identity: MissionV2SessionTagMetadata, sessionMachineId: string): void {
     if (!this.identity) return;
     const relist =
-      sessionMachineId !== this.sessionMachineId &&
-      this.deps.listsOnSessionMachine(identity);
+      sessionMachineId !== this.sessionMachineId && !this.deps.canReadBackend();
     this.identity = identity;
     this.sessionMachineId = sessionMachineId;
     if (relist) this.placements += 1;
@@ -579,7 +595,7 @@ export class MissionRosterStore {
   ): Promise<void> {
     const { missionId } = identity;
     const placement = this.placements;
-    this.logListing(identity, reason);
+    const { sessionMachineId } = this;
     this.listedAt = Date.now();
     if (
       !this.leadRead ||
@@ -590,23 +606,41 @@ export class MissionRosterStore {
     }
     const localComputerIdRead = this.getLocalComputerId();
     const openedLocallyRead = this.readOpenedLocally(identity, reason);
-    if (!this.snapshot.loaded && !this.deps.listsOnSessionMachine(identity)) {
-      void this.listLocalFirst(
-        identity,
-        placement,
-        localComputerIdRead,
-        openedLocallyRead
-      );
-    }
-    let answer: [MissionRosterListing, string | undefined, ReadonlySet<string>];
+    // Only the first listing shows this machine's agents before the rest;
+    // a later one has them already.
+    const showLocal = this.snapshot.loaded
+      ? undefined
+      : (listing: MissionRosterListing) => {
+          void Promise.all([localComputerIdRead, openedLocallyRead]).then(
+            ([localComputerId, openedLocally]) => {
+              if (this.snapshot.loaded) return;
+              this.applyListing(
+                placement,
+                listing,
+                localComputerId,
+                openedLocally,
+                null
+              );
+            },
+            // The roster listing awaits the same reads and reports them.
+            () => {}
+          );
+        };
+    let answer: [ListedMissionRoster, string | undefined, ReadonlySet<string>];
     try {
       answer = await Promise.all([
-        this.deps.listRoster(identity, this.sessionMachineId),
+        this.deps.listRoster(identity, sessionMachineId, showLocal),
         localComputerIdRead,
         openedLocallyRead,
       ]);
-    } catch (error) {
+    } catch (thrown) {
       if (this.placements !== placement) return;
+      // A listing that failed after it chose its sources still says which,
+      // so a roster the backend serves is retried on the timer.
+      const reported =
+        thrown instanceof MissionRosterListingError ? thrown : null;
+      if (reported) this.found = { ...reported.found, sessionMachineId };
+      const error = reported ? reported.cause : thrown;
       logWarn('[MissionRoster] Could not list the mission agents', {
         missionId,
         errorName: error instanceof Error ? error.name : 'UnknownError',
@@ -617,7 +651,17 @@ export class MissionRosterStore {
       this.publish({ ...this.snapshot, error: message });
       return;
     }
-    this.applyListing(placement, ...answer, { compare: true });
+    const [
+      { storageMode, leadMachineId, ...listing },
+      localComputerId,
+      openedLocally,
+    ] = answer;
+    this.logListing(reason, sessionMachineId, storageMode);
+    this.applyListing(placement, listing, localComputerId, openedLocally, {
+      sessionMachineId,
+      storageMode,
+      leadMachineId,
+    });
   }
 
   /**
@@ -631,12 +675,7 @@ export class MissionRosterStore {
     identity: MissionV2SessionTagMetadata,
     reason: MissionRosterCallReason
   ): void {
-    if (
-      this.deps.listsOnSessionMachine(identity) ||
-      !this.deps.canReadBackend()
-    ) {
-      return;
-    }
+    if (!this.deps.canReadBackend()) return;
     if (this.leadReadInFlight) {
       if (reason === MissionRosterCallReason.Request) {
         this.leadRereadQueued = true;
@@ -717,41 +756,8 @@ export class MissionRosterStore {
   }
 
   /**
-   * Shows the lead and agents this machine's daemon lists while a backend
-   * listing, which can take seconds, is in flight. Only for a lead on this
-   * machine, whose daemon lists every agent running here; agents on other
-   * machines join once the backend answers.
-   */
-  private async listLocalFirst(
-    identity: MissionV2SessionTagMetadata,
-    placement: number,
-    localComputerIdRead: Promise<string | undefined>,
-    openedLocallyRead: Promise<ReadonlySet<string>>
-  ): Promise<void> {
-    try {
-      const [listing, localComputerId, openedLocally] = await Promise.all([
-        this.deps.listLocalRoster(identity),
-        localComputerIdRead,
-        openedLocallyRead,
-      ]);
-      const leadMachineId = getMissionLeadMachineId(
-        identity,
-        localComputerId,
-        this.sessionMachineId,
-        openedLocally.has(identity.missionId)
-      );
-      if (this.snapshot.loaded || leadMachineId !== LOCAL_MACHINE_ID) return;
-      this.applyListing(placement, listing, localComputerId, openedLocally);
-    } catch (error) {
-      logWarn("[MissionRoster] Could not list this machine's mission agents", {
-        missionId: identity.missionId,
-        errorName: error instanceof Error ? error.name : 'UnknownError',
-      });
-    }
-  }
-
-  /**
-   * `compare`: the listing is the backend's, which shows which agents ran
+   * `found` is what the roster listing found, null for this machine's
+   * listing shown before it. Only a roster listing shows which agents ran
    * since the one before it.
    */
   private applyListing(
@@ -759,24 +765,21 @@ export class MissionRosterStore {
     { lead, agents }: MissionRosterListing,
     localComputerId: string | undefined,
     openedLocally: ReadonlySet<string>,
-    { compare = false }: { compare?: boolean } = {}
+    found: FoundListing | null
   ): void {
     // A hold or move since this listing started changed what it returns;
     // its own relist answers.
     const held = this.identity;
     if (this.placements !== placement || !held) return;
     const { missionId } = held;
+    const compare = found !== null;
+    if (found) this.found = found;
     const ran: ReadonlySet<string> = compare
       ? this.recordRuns(agents)
       : new Set();
     this.openedLocally = openedLocally;
     if (lead) this.rememberListedLead(lead);
-    const leadMachineId = getMissionLeadMachineId(
-      held,
-      localComputerId,
-      this.sessionMachineId,
-      openedLocally.has(missionId)
-    );
+    const leadMachineId = this.leadMachineFor(held, this.sessionMachineId);
     const agentMachineIds = this.placeAgents(
       agents,
       localComputerId,
@@ -1467,9 +1470,8 @@ export class MissionRosterStore {
    * only moves a scheduled relist earlier, as a machine dropping does.
    */
   private schedulePoll({ sooner = false }: { sooner?: boolean } = {}): void {
-    const identity = this.identity;
-    if (!this.isHeld() || !identity) return;
-    const ms = this.getPollMs(identity);
+    if (!this.isHeld() || !this.identity) return;
+    const ms = this.getPollMs();
     const dueAt = ms === null ? Number.POSITIVE_INFINITY : Date.now() + ms;
     if (sooner && dueAt >= this.pollDueAt) return;
     this.clearPoll();
@@ -1490,15 +1492,19 @@ export class MissionRosterStore {
   }
 
   /**
-   * How long until the next relist; null for none. A mission on one other
-   * machine is listed by that machine's daemon, which pushes every change,
-   * so a timer would only keep the machine awake. An open PRs tab relists
-   * at least every minute otherwise, for pull requests nothing pushes.
+   * How long until the next relist; null for none. A session on another
+   * machine, where the backend lists nothing elsewhere, gets every change
+   * pushed by that machine's daemon unless a listing for it found the
+   * backend among its sources, so a timer would only keep the machine awake
+   * and retry a machine that doesn't answer. An open PRs tab relists at
+   * least every minute otherwise, for pull requests nothing pushes.
    */
-  private getPollMs(identity: MissionV2SessionTagMetadata): number | null {
+  private getPollMs(): number | null {
     if (
-      this.deps.listsOnSessionMachine(identity) &&
-      getRemoteDaemonMachineId(this.sessionMachineId)
+      getRemoteDaemonMachineId(this.sessionMachineId) &&
+      !this.deps.canReadBackend() &&
+      this.foundFor(this.sessionMachineId)?.storageMode !==
+        MissionStorageMode.SyncOffMultiMachine
     ) {
       return null;
     }
@@ -1525,16 +1531,29 @@ export class MissionRosterStore {
       : ms;
   }
 
-  /** Where the mission's lead runs, as this store last placed it. */
+  /** What the last roster listing found, if it listed for `sessionMachineId`. */
+  private foundFor(sessionMachineId: string): MissionRosterFound | null {
+    return this.found?.sessionMachineId === sessionMachineId
+      ? this.found
+      : null;
+  }
+
+  /**
+   * Where the mission's lead runs for a session on `sessionMachineId`. A lead
+   * is the session on screen. An agent's runs here when this TUI's daemon has
+   * it open, and otherwise where a listing for that machine found it, or,
+   * before one does, where this machine's saved sessions and the agent's tag
+   * place it.
+   */
   private leadMachineFor(
     identity: MissionV2SessionTagMetadata,
     sessionMachineId: string
   ): string {
-    return getMissionLeadMachineId(
-      identity,
-      this.knownLocalComputerId,
-      sessionMachineId,
-      this.openedLocally.has(identity.missionId)
+    if (identity.kind !== MissionV2SessionKind.Agent) return sessionMachineId;
+    if (this.openedLocally.has(identity.missionId)) return LOCAL_MACHINE_ID;
+    return (
+      this.foundFor(sessionMachineId)?.leadMachineId ??
+      this.deps.locateLead(identity, sessionMachineId)
     );
   }
 
@@ -1596,16 +1615,17 @@ export class MissionRosterStore {
   }
 
   private logListing(
-    identity: MissionV2SessionTagMetadata,
-    reason: MissionRosterCallReason
+    reason: MissionRosterCallReason,
+    sessionMachineId: string,
+    storageMode: MissionStorageMode
   ): void {
-    if (this.deps.listsOnSessionMachine(identity)) {
+    if (storageMode === MissionStorageMode.SyncOffSingleMachine) {
       logRemoteCall({
         source: RemoteCallSource.MissionRoster,
         target: RemoteCallTarget.Daemon,
         method: 'list_available_sessions',
         machine: {
-          id: this.sessionMachineId,
+          id: sessionMachineId,
           machines: this.deps.getMachines(),
         },
         reason,

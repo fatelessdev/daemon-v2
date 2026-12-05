@@ -447,9 +447,10 @@ function overwriteOpenedFileSync(
 }
 
 /**
- * A backup failure is logged with the step it stopped at and is not thrown.
+ * Writes `bytes` over the store's backup. A backup failure is logged with
+ * the step it stopped at and is not thrown.
  */
-function tryWriteBackupSync(backupPath: string, bytes: Buffer): void {
+export function tryWriteBackupSync(backupPath: string, bytes: Buffer): void {
   let stage = JsonStoreBackupStage.Open;
   try {
     const descriptor = openForOverwriteSync(backupPath);

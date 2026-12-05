@@ -119,6 +119,7 @@ export {
   providerSupportsCrossSessionPromptCache,
   getCrossSessionPromptCacheTtl,
   getRequestPromptCacheTtl,
+  resolveCustomEndpointApiProvider,
 } from './provider-registry';
 export type { PromptCacheTtl } from './provider-registry/types';
 export {

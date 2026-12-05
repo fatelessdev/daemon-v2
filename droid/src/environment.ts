@@ -45,6 +45,7 @@ import { setFactorydCgroupRuntimeConfig } from '@factory/runtime/shell';
 import { buildAwsConfig, setAwsConfig } from '@factory/utils/aws/config';
 
 import {
+  assertAirgapSupported,
   createRuntimeAuthConfig,
   isEnvFlagEnabled,
   resolveAirgapEnabled,
@@ -53,10 +54,12 @@ import {
 import { MCP_BLOCKING_LOAD_TIMEOUT_MS } from '@/mcp/constants';
 import {
   getAgentEnvironmentVariable,
+  getAgentRuntimeScope,
   setAgentEnvironmentVariables,
 } from '@/runtime/agent/AgentRuntimeScope';
 import { peekAgentSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { getOwnedProcessHost } from '@/runtime/agent/OwnedProcessHost';
+import { launchRequiresOrgPolicy } from '@/utils/cliDotenv';
 import { readLiteralPath, readTrimmedHomePath } from '@/utils/commanderParsers';
 
 import type { AuthDeployment, RuntimeAuthConfig } from '@factory/runtime/auth';
@@ -169,6 +172,9 @@ const cliSourceSchema = z
 type CliEnvironment = z.infer<typeof cliSourceSchema>;
 
 function preprocessCliSource(source: NodeJS.ProcessEnv) {
+  // Again after the process entry's check, for a flag a dotenv file or
+  // managed provisioning supplied since.
+  assertAirgapSupported(source);
   const resolved = resolveCliEnvironment({ source });
   return {
     ...resolved,
@@ -330,8 +336,9 @@ export function isCustomerPremSelected(): boolean {
  * Whether Airgap Mode is on. Airgap-aware call sites check this before
  * building a Factory-bound request instead of letting the airgap fetch gate
  * reject it. Fails closed: if the env schema parse throws, the answer comes
- * from the raw resolver (baked --airgap define, then the env var), so a
- * malformed environment can never un-airgap the process.
+ * from the raw resolver (baked --airgap define, then the env var where the
+ * build honors it), so a malformed environment can never un-airgap the
+ * process, and an airgap request the load refused never throws here.
  */
 export function isAirgapEnabled(): boolean {
   try {
@@ -576,6 +583,49 @@ export function setRuntimeSettingsPathOverride(
     EnvironmentVariable.FACTORY_RUNTIME_SETTINGS_PATH,
     settingsPath
   );
+}
+
+/**
+ * Whether the daemon launched this worker for a session that requires its
+ * organization's policy confirmed and applied before any of its work starts.
+ * An embedded worker's scope holds the launch's option; a subprocess worker
+ * took it from its launch environment as the process started.
+ */
+export function requiresOrgPolicy(): boolean {
+  return getAgentRuntimeScope()?.requireOrgPolicy ?? launchRequiresOrgPolicy();
+}
+
+/**
+ * Whether a daemon spawned or embedded this worker. Only a daemon marks the
+ * workers it starts; anything else invoked exec itself, including SDK
+ * releases that predate the marker and name only FACTORY_UPSTREAM_CLIENT_TYPE.
+ */
+export function isDaemonWorker(): boolean {
+  return (
+    getAgentEnvironmentVariable(
+      EnvironmentVariable.FACTORY_EXEC_ORIGINAL_INVOCATION
+    ) === '0'
+  );
+}
+
+let directlyInvokedExec = false;
+
+/**
+ * Marks this process as a `droid exec` its caller invoked directly. The exec
+ * entry sets it once, for every run but one that serves an editor over ACP.
+ */
+export function markDirectlyInvokedExec(): void {
+  directlyInvokedExec = true;
+}
+
+/**
+ * Whether this process is a `droid exec` its caller invoked directly, so each
+ * session it starts asks once more for org policy a failed startup request
+ * left degraded. A daemon worker reads false, one embedded in a marked
+ * process included: its scope carries the daemon's mark.
+ */
+export function isDirectlyInvokedExec(): boolean {
+  return directlyInvokedExec && !isDaemonWorker();
 }
 
 /** Append-system-prompt text inherited from a parent CLI. */

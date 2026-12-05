@@ -16,6 +16,7 @@ import {
 import { MetaError } from '@factory/logging/errors';
 import { assertNever } from '@factory/utils/errors';
 
+import { resolveSubagentSystemPromptAppend } from '@/hooks/buildSystemMessageBlocks';
 import { isFusionActive } from '@/models/fusion';
 import { isFusionHelperContext } from '@/models/fusionSidekick';
 import { dispatchReplTool } from '@/repl/bridge';
@@ -58,8 +59,7 @@ function captureSessionExecutionContext(
   dependencies: CliClientToolDependencies
 ): CliClientToolDependencies {
   const sessionService = getSessionService();
-  const parentSessionId = getParentSessionId(dependencies);
-  if (sessionService.getCurrentSessionId() !== parentSessionId) {
+  if (!sessionService.isCurrentSession(getParentSessionId(dependencies))) {
     throw new MetaError(
       'Script execution context does not match its parent session'
     );
@@ -77,9 +77,6 @@ function captureSessionExecutionContext(
       isMissionMode: sessionService.isLegacyMissionMode(),
       isSpecMode: sessionService.isSpecMode(),
       autoApproveFileEdits: sessionService.shouldAutoApproveFileEdits(),
-      restrictToolIds: sessionService.getRestrictToolIds(),
-      disabledToolIds: sessionService.getDisabledToolIds(),
-      enabledToolIds: sessionService.getEnabledToolIds(),
       sessionSource: sessionService.getSessionSource(),
       sessionLocation: sessionService.getSessionLocation(),
       autoRejectPermissionRequests:
@@ -88,7 +85,8 @@ function captureSessionExecutionContext(
       sessionTags: sessionService.getCurrentSessionTags(),
       isSideChat: isSideChatSession(),
       toolExecutionModeOverride: sessionService.getToolExecutionModeOverride(),
-      systemPrompt: sessionService.getSystemPrompt(),
+      subagentSystemPromptAppend:
+        resolveSubagentSystemPromptAppend(sessionService),
       fusionActive: isFusionActive(sessionService),
       fusionHelper: isFusionHelperContext(sessionService),
     },

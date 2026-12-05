@@ -1,5 +1,6 @@
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException, logInfo } from '@factory/logging';
+import { SettingsOrigin } from '@factory/runtime/settings';
 
 import { McpCommandResult } from '@/commands/mcp/types';
 import { waitForOrgSettings } from '@/commands/mcp/utils';
@@ -20,6 +21,15 @@ export async function handleRemoveCommand(
       return {
         success: false,
         error: t('commands:mcp.remove.serverNotFound', { name }),
+      };
+    }
+
+    if (owner.origin === SettingsOrigin.UserCloud) {
+      return {
+        success: false,
+        error: t('commands:mcp.remove.cannotRemoveUserCloud', {
+          name: owner.name,
+        }),
       };
     }
 

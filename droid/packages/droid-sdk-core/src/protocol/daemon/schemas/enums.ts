@@ -61,6 +61,8 @@ export enum DaemonTerminalEvent {
 export enum DaemonDroidMethod {
   INITIALIZE_SESSION = 'daemon.initialize_session',
   LOAD_SESSION = 'daemon.load_session',
+  /** Loads a session; the result arrives as a `daemon.session_page`. */
+  LOAD_SESSION_PAGE = 'daemon.load_session_page',
   ADD_USER_MESSAGE = 'daemon.add_user_message',
   ADMIT_SESSION_EVENT = 'daemon.admit_session_event',
   RESOLVE_QUEUED_USER_MESSAGE = 'daemon.resolve_queued_user_message',
@@ -74,6 +76,8 @@ export enum DaemonDroidMethod {
   GET_SESSION_MESSAGES = 'daemon.get_session_messages',
   GET_MESSAGE_BLOCKS = 'daemon.get_message_blocks',
   GET_SESSION_TURN_OUTCOME = 'daemon.get_session_turn_outcome',
+  LIST_SUBAGENT_SESSION_IDS = 'daemon.list_subagent_session_ids',
+  OBSERVE_SESSION = 'daemon.observe_session',
   UPDATE_SESSION_SETTINGS = 'daemon.update_session_settings',
   CHANGE_WORKING_DIRECTORY = 'daemon.change_working_directory',
   VALIDATE_WORKING_DIRECTORY = 'daemon.validate_working_directory',
@@ -812,6 +816,12 @@ export enum DaemonSpecificNotificationType {
 // Droid-specific events (notifications and requests from server to client)
 export enum DaemonDroidEvent {
   SESSION_NOTIFICATION = 'daemon.session_notification',
+  /**
+   * A load's result, sent to the connection that asked for it. What that
+   * connection was sent about the session before it is superseded by it;
+   * every session notification after it is a change to it.
+   */
+  SESSION_PAGE = 'daemon.session_page',
   REQUEST_PERMISSION = 'daemon.request_permission',
   ASK_USER = 'daemon.ask_user',
   PICK_OPTIONS = 'daemon.pick_options',

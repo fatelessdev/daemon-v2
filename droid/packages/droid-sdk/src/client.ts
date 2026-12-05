@@ -135,6 +135,10 @@ import {
   type InterruptSessionParams,
   type InterruptSessionRequest,
   type InterruptSessionResponse,
+  LoadSessionPageResponseSchema,
+  SessionPageNotificationSchema,
+  type LoadSessionPageRequest,
+  type SessionPage,
   type LoadSessionRequest,
   type RequestPermissionEvent,
   type UpdateSessionSettingsRequest,
@@ -199,6 +203,7 @@ import { DroidClientEvent } from './enums';
 import {
   ConnectionError,
   DroidConnectionEndedError,
+  DroidRefusalError,
   PickOptionsUnavailableError,
   ProcessExitError,
   RequestCancelledError,
@@ -257,6 +262,16 @@ type PermissionHandlerResult =
   | RequestPermissionHandlerResult
   | ToolConfirmationOutcome
   | RequestPermissionResult;
+
+interface SendRequestOptions {
+  sessionId?: string;
+  requireSupport?: () => void;
+  /**
+   * Runs as the response is read: before the next line from the worker is
+   * handled and before anything awaiting the request resumes.
+   */
+  onResponse?: (response: JsonRpcBaseResponse) => void;
+}
 
 const JsonRpcEnvelopePeekSchema = JsonRpcEnvelopeSchema.partial()
   .extend({
@@ -356,14 +371,16 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
 
   private pendingRequests: Map<
     string,
-    {
+    Pick<SendRequestOptions, 'sessionId' | 'onResponse'> & {
       method: DroidServerMethod;
       resolve: (value: JsonRpcBaseResponse) => void;
       reject: (error: Error) => void;
       timeoutId: NodeJS.Timeout | undefined;
-      sessionId?: string;
     }
   > = new Map();
+
+  /** The page loads in flight, by request ID. */
+  private pageTakers = new Map<string, (page: SessionPage) => void>();
 
   private permissionHandlers: Map<
     string,
@@ -445,17 +462,25 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
   private peerEnforcesQueueOwnership = false;
 
   /**
-   * Sticky error from a transport failure. Once set, all subsequent
-   * `sendRequest()` calls throw this error immediately, preventing
-   * requests from hanging on a dead transport.
+   * The latest fault that ended this client: a transport failure or the
+   * worker's refusal to serve. Once set, all subsequent `sendRequest()`
+   * calls throw it immediately, preventing requests from hanging on a dead
+   * transport.
    */
   private transportError: Error | null = null;
 
   /**
-   * What ended this client first: its transport's failure, or `close()`. A
+   * What ended this client first: its worker's fault, or `close()`. A
    * caller still waiting in `admit` is pending for neither, and is told this.
    */
   private ended: Error | null = null;
+
+  /**
+   * The id every probe this client writes carries, until the worker answers
+   * one. A worker refused at startup answers only the first frame it read,
+   * which can be a probe that timed out before a caller asked again.
+   */
+  private probeId: string | undefined;
 
   private completedTurnObserved = false;
 
@@ -516,12 +541,7 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
           sessionId,
         });
       }
-      this.transportError = err;
-      this.ended ??= err;
-      this.rejectAllPending(err);
-      if (this.listenerCount(DroidClientEvent.ERROR) > 0) {
-        this.emit(DroidClientEvent.ERROR, err);
-      }
+      this.end(err);
       this.emit(
         DroidClientEvent.SESSION_NOTIFICATION,
         DroidClient.createNotificationEvent(
@@ -658,11 +678,11 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
   /**
    * Writes the probe and waits until the worker's protocol is known: a
    * worker that predates protocol versions answers with a null id. The probe
-   * is never a pending request, so its answer is only read for its envelope;
-   * its id is its method, which tells that answer from a stray response.
-   * A worker that stays silent times out as a session's initialize does and
-   * one that is gone is the transport's error; neither says anything about
-   * its protocol.
+   * is never a pending request; its id is this client's own, which tells its
+   * answer from a stray response, and `readProbeAnswer` reads that answer for
+   * a refusal. A worker that stays silent times out as a session's initialize
+   * does and one that is gone is the transport's error; neither says
+   * anything about its protocol.
    */
   private async probePeer(): Promise<void> {
     const request = {
@@ -670,7 +690,7 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
       factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
       type: 'request' as const,
       jsonrpc: JSONRPC_VERSION,
-      id: PROTOCOL_PROBE_METHOD,
+      id: (this.probeId ??= uuidv4()),
       method: PROTOCOL_PROBE_METHOD,
       params: {},
     };
@@ -799,7 +819,7 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
     const rawResponse = await this.sendRequest(
       request,
       this.sessionInitTimeout,
-      params.sessionId
+      { sessionId: params.sessionId }
     );
     const response = InitializeSessionResponseSchema.parse(rawResponse);
     this.peerProtocolVersion = response.factoryProtocolVersion;
@@ -820,7 +840,7 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
   }
 
   async loadSession(params: LoadSessionParams): Promise<LoadSessionResponse> {
-    const request: LoadSessionRequest = {
+    const response = await this.requestLoad({
       factoryApiVersion: LEGACY_FACTORY_API_VERSION,
       factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
       type: 'request' as const,
@@ -828,19 +848,89 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
       id: uuidv4(),
       method: DroidServerMethod.LOAD_SESSION,
       params,
-    };
+    });
+    // `requestLoad` threw for an error response.
+    this.peerEnforcesQueueOwnership =
+      !response.error && response.result?.enforcesQueueOwnership === true;
+    return response;
+  }
+
+  /**
+   * Loads a session whose result the droid publishes as a page in its
+   * notification stream. `takePage` runs in the step that reads the page, in
+   * order with the session notifications read before and after it, though
+   * only its synchronous work is; a page is never emitted to listeners.
+   * Resolves with what `takePage` returned once the droid acknowledges the
+   * load, and rejects with what it threw, even if the request then fails. A
+   * droid without the method refuses it, and an acknowledgement with no page
+   * fails the load, each as a `ProtocolError`: nothing is negotiated, and
+   * {@link loadSession} loads from an older droid.
+   */
+  async loadSessionPage<T>(
+    params: LoadSessionParams,
+    takePage: (page: SessionPage) => T
+  ): Promise<T> {
+    const id = uuidv4();
+    let taken: { value: T } | { error: unknown } | undefined;
+    this.pageTakers.set(id, (page) => {
+      this.peerEnforcesQueueOwnership = page.enforcesQueueOwnership === true;
+      try {
+        taken = { value: takePage(page) };
+      } catch (error) {
+        logWarn('[DroidClient] A page callback threw', {
+          requestId: id,
+          errorName: errorName(error),
+        });
+        taken = { error };
+      }
+    });
+    try {
+      await this.requestLoad({
+        factoryApiVersion: LEGACY_FACTORY_API_VERSION,
+        factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
+        type: 'request' as const,
+        jsonrpc: JSONRPC_VERSION,
+        id,
+        method: DroidServerMethod.LOAD_SESSION_PAGE,
+        params,
+      });
+    } catch (error) {
+      throw taken && 'error' in taken ? taken.error : error;
+    } finally {
+      this.pageTakers.delete(id);
+    }
+    if (!taken) {
+      throw new ProtocolError('Load acknowledged before its page', {
+        requestId: id,
+      });
+    }
+    if ('error' in taken) {
+      throw taken.error;
+    }
+    return taken.value;
+  }
+
+  private requestLoad(
+    request: LoadSessionRequest
+  ): Promise<LoadSessionResponse>;
+
+  private requestLoad(
+    request: LoadSessionPageRequest
+  ): Promise<JsonRpcBaseResponse>;
+
+  private async requestLoad(
+    request: LoadSessionRequest | LoadSessionPageRequest
+  ): Promise<JsonRpcBaseResponse> {
+    const { params } = request;
     // A load applies the MCP config before answering, so a peer whose version
     // is already known must be checked before the request is sent.
     if (this.peerProtocolVersion !== undefined) {
       this.validateMcpServersProtocolSupport(params.mcpServers);
     }
-
     // Use extended timeout for session load since it may involve CLI startup
-    const response = await this.sendRequest(
-      request,
-      this.sessionInitTimeout,
-      params.sessionId
-    );
+    const response = await this.sendRequest(request, this.sessionInitTimeout, {
+      sessionId: params.sessionId,
+    });
     this.peerProtocolVersion = response.factoryProtocolVersion;
     if (response.error) {
       // Check if this is a session not found error
@@ -864,15 +954,25 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
       });
     }
     this.validateMcpServersProtocolSupport(params.mcpServers);
-    this.peerEnforcesQueueOwnership =
-      response.result?.enforcesQueueOwnership === true;
     this.currentSessionId = params.sessionId;
     return response;
   }
 
+  /**
+   * Hands a user message to the session. Resolves once the worker accepts
+   * it; with `timeout`, rejects with a `TimeoutError` if it has not by then.
+   * `onSettled` learns the worker's valid answer (accepted or refused) as
+   * soon as it is read: before any message the worker sent after it is
+   * handled and before anything awaiting this call resumes. It is not called
+   * on timeout, transport failure, or a malformed response.
+   */
   async addUserMessage(
     params: AddUserMessageParams,
-    requestId?: string
+    requestId?: string,
+    {
+      timeout,
+      onSettled,
+    }: { timeout?: number; onSettled?: (accepted: boolean) => void } = {}
   ): Promise<AddUserMessageResponse> {
     if (!this.currentSessionId) {
       throw new SessionError(
@@ -894,7 +994,9 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
       },
     };
 
-    const rawResponse = await this.sendRequest(request);
+    const rawResponse = await this.sendRequest(request, timeout, {
+      onResponse: onSettled && ((answer) => onSettled(!answer.error)),
+    });
     // handleResponse already validates with method-specific schema
     const response = AddUserMessageResponseSchema.parse(rawResponse);
     if (response.error) {
@@ -948,7 +1050,8 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
   }
 
   async resolveQueuedUserMessage(
-    params: ResolveQueuedUserMessageParams
+    params: ResolveQueuedUserMessageParams,
+    { onSettled }: { onSettled?: (accepted: boolean) => void } = {}
   ): Promise<ResolveQueuedUserMessageResponse> {
     if (!this.currentSessionId) {
       throw new SessionError(
@@ -966,7 +1069,9 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
       params,
     };
 
-    const rawResponse = await this.sendRequest(request, this.requestTimeout);
+    const rawResponse = await this.sendRequest(request, this.requestTimeout, {
+      onResponse: onSettled && ((answer) => onSettled(!answer.error)),
+    });
     const response = ResolveQueuedUserMessageResponseSchema.parse(rawResponse);
     if (response.error) {
       throw new ProtocolError('Resolve queued user message request failed', {
@@ -1221,11 +1326,8 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
           : params,
     };
 
-    const rawResponse = await this.sendRequest(
-      request,
-      this.requestTimeout,
-      undefined,
-      () => {
+    const rawResponse = await this.sendRequest(request, this.requestTimeout, {
+      requireSupport: () => {
         const unsupported =
           params.missionMachines === undefined
             ? undefined
@@ -1240,8 +1342,8 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
             message: unsupported,
           });
         }
-      }
-    );
+      },
+    });
     const responseParsed =
       UpdateSessionSettingsResponseSchema.safeParse(rawResponse);
     if (!responseParsed.success) {
@@ -1427,12 +1529,9 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
       params,
     };
 
-    const rawResponse = await this.sendRequest(
-      request,
-      this.requestTimeout,
-      undefined,
-      () => this.validateMcpOAuthProtocolSupport(params.oauth)
-    );
+    const rawResponse = await this.sendRequest(request, this.requestTimeout, {
+      requireSupport: () => this.validateMcpOAuthProtocolSupport(params.oauth),
+    });
     const response = AddMcpServerResponseSchema.parse(rawResponse);
     return response;
   }
@@ -2312,6 +2411,20 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
     await this.transport.close();
   }
 
+  /**
+   * Ends this client on its worker's fault, its transport's failure or a
+   * refusal to serve, and tells error listeners. Later requests fail with the
+   * latest fault, which `onError` replays to a listener that comes later.
+   */
+  private end(fault: Error): void {
+    this.transportError = fault;
+    this.ended ??= fault;
+    this.rejectAllPending(fault);
+    if (this.listenerCount(DroidClientEvent.ERROR) > 0) {
+      this.emit(DroidClientEvent.ERROR, fault);
+    }
+  }
+
   private rejectAllPending(error: Error): void {
     this.peerKnown.reject(error);
     this.pendingRequests.forEach(({ timeoutId, reject }, requestId) => {
@@ -2393,45 +2506,45 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
     }, timeout);
   }
 
-  private sendRequest(
-    request: LoadSessionRequest,
-    timeout?: number,
-    sessionId?: string
-  ): Promise<LoadSessionResponse>;
-
-  private sendRequest(
-    request: ClientRequest,
-    timeout?: number,
-    sessionId?: string,
-    requireSupport?: () => void
-  ): Promise<JsonRpcBaseResponse>;
-
-  private async sendRequest(
-    request: ClientRequest,
-    timeout?: number,
-    sessionId?: string,
-    requireSupport?: () => void
-  ): Promise<JsonRpcBaseResponse> {
-    if (this.transportError) {
-      // A feature the worker lacks is reported before a worker that is gone.
-      requireSupport?.();
-      throw this.transportError;
-    }
-
-    // Build metadata before registering the request so a failing supplier or
-    // trace context cannot leave an unsent request pending until timeout.
-    // This is the one read of the request's caller. A request that names a
-    // minimum protocol version is its own caller on every client, so no worker
-    // serves it unchecked; any other names whom the client's supplier names.
+  /**
+   * Whom `request` is made for, read once per request. A request that names a
+   * minimum protocol version is its own caller on every client, so no worker
+   * serves it unchecked; any other names whom the client's supplier names.
+   */
+  private callerOf(
+    request: ClientRequest
+  ): ClientRequestAttribution | undefined {
     const scoped = getRequestStore()?.requestAttribution;
     const named =
       request._meta?.requestAttribution ??
       (minimumProtocolVersionOf(scoped) === undefined
         ? this.getRequestAttribution?.()
         : scoped);
-    const requestAttribution = SENT_WITHOUT_MINIMUM.has(request.method)
+    return SENT_WITHOUT_MINIMUM.has(request.method)
       ? withoutMinimumProtocolVersion(named)
       : named;
+  }
+
+  private async sendRequest(
+    request: ClientRequest,
+    timeout?: number,
+    { sessionId, requireSupport, onResponse }: SendRequestOptions = {}
+  ): Promise<JsonRpcBaseResponse> {
+    if (this.transportError) {
+      // The latest recorded fault decides. After a refusal to serve, a caller
+      // the worker is too old for is told so first, as `admit` does; after any
+      // other fault nothing is asked of the caller. A feature the worker lacks
+      // is reported next, then the fault itself.
+      if (this.transportError instanceof DroidRefusalError) {
+        this.assertServesIfKnown(this.callerOf(request));
+      }
+      requireSupport?.();
+      throw this.transportError;
+    }
+
+    // Build metadata before registering the request so a failing supplier or
+    // trace context cannot leave an unsent request pending until timeout.
+    const requestAttribution = this.callerOf(request);
     const _meta: TraceContextMeta = { ...request._meta };
     delete _meta.requestAttribution;
     if (requestAttribution) _meta.requestAttribution = requestAttribution;
@@ -2471,6 +2584,7 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
           reject,
           timeoutId,
           sessionId,
+          onResponse,
         });
       }
     );
@@ -2542,6 +2656,29 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
     }
   }
 
+  /**
+   * A worker that serves the protocol answers the probe as an unknown
+   * method. Any other error is the worker refusing to serve, as one refused
+   * at startup answers the first request it reads, and it reads none after
+   * it: the refusal ends this client, so a caller waiting in `admit`, and
+   * a request made before the worker's exit is reported, is told why
+   * instead of reaching a worker that is going. A waiting caller whose
+   * minimum the worker's reported protocol does not meet is told it is too
+   * old instead.
+   */
+  private readProbeAnswer(probeId: string, response: unknown): void {
+    const { error } = JsonRpcBaseResponseSchema.parse(response);
+    if (!error || error.code === JsonRpcErrorCode.METHOD_NOT_FOUND) return;
+    this.end(
+      new DroidRefusalError({
+        requestId: probeId,
+        code: error.code,
+        message: error.message,
+        data: error.data,
+      })
+    );
+  }
+
   private handleResponse(response: unknown): void {
     try {
       // Extract the ID first to look up the request method
@@ -2562,6 +2699,9 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
               break;
             case DroidServerMethod.LOAD_SESSION:
               validatedResponse = LoadSessionResponseSchema.parse(response);
+              break;
+            case DroidServerMethod.LOAD_SESSION_PAGE:
+              validatedResponse = LoadSessionPageResponseSchema.parse(response);
               break;
             case DroidServerMethod.UNLOAD_SESSION:
               validatedResponse = UnloadSessionResponseSchema.parse(response);
@@ -2731,7 +2871,15 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
           }
           this.settleRequest(responseId);
           pending.resolve(validatedResponse);
-        } else if (responseId !== PROTOCOL_PROBE_METHOD) {
+          this.invokeOnResponse(
+            pending.onResponse,
+            validatedResponse,
+            responseId
+          );
+        } else if (responseId === this.probeId) {
+          this.probeId = undefined;
+          this.readProbeAnswer(responseId, response);
+        } else {
           // Response for a request that isn't pending (could be timed out or never sent)
           // Use generic schema as we don't know the method
           const validatedResponse = JsonRpcBaseResponseSchema.parse(response);
@@ -2824,8 +2972,40 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
     }
   }
 
+  private invokeOnResponse(
+    onResponse: ((response: JsonRpcBaseResponse) => void) | undefined,
+    response: JsonRpcBaseResponse,
+    requestId: string | number
+  ): void {
+    if (!onResponse) return;
+    try {
+      void Promise.resolve(onResponse(response)).catch((error: unknown) => {
+        logException(error, '[DroidClient] onResponse callback rejected', {
+          requestId: String(requestId),
+        });
+      });
+    } catch (error) {
+      logException(error, '[DroidClient] onResponse callback threw', {
+        requestId: String(requestId),
+      });
+    }
+  }
+
   private async handleEvent(event: unknown): Promise<void> {
     try {
+      // A page goes to the load that asked for it, here, in the step that
+      // dispatches session notifications: an await before the hand-off would
+      // let a later notification pass it.
+      if (
+        DroidClient.getNestedString(event, ['method']) ===
+        DroidClientMethod.SESSION_PAGE
+      ) {
+        const { requestId, page } =
+          SessionPageNotificationSchema.parse(event).params;
+        this.pageTakers.get(requestId)?.(page);
+        return;
+      }
+
       const validatedEvent = CliRequestOrNotificationSchema.parse(event);
 
       if (validatedEvent.method === DroidClientMethod.SESSION_NOTIFICATION) {
@@ -3411,6 +3591,7 @@ export class DroidClient extends EventEmitter<DroidEventMap> {
       case DroidConnectionEndedError:
         return DroidErrorType.CONNECTION_ERROR;
       case ProtocolError:
+      case DroidRefusalError:
         return DroidErrorType.PROTOCOL_ERROR;
       case SessionError:
         return DroidErrorType.SESSION_ERROR;

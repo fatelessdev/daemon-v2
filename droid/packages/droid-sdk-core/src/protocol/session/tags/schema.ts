@@ -797,8 +797,9 @@ export const MissionV2SessionTagMetadataSchema = wireRole(
         kind: z.literal(MissionV2SessionKind.Agent),
         /**
          * The computer the orchestrator runs on, so the agent can address it
-         * through the daemon on that machine. Absent when the orchestrator runs
-         * on a device with no computer record.
+         * through the daemon on that machine. Absent when the workstream runs
+         * on one machine, or the orchestrator runs on a device with no
+         * computer record.
          */
         orchestratorComputerId: z.string().min(1).optional(),
         /**

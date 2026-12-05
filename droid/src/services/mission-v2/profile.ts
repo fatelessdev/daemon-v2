@@ -29,7 +29,6 @@ import {
   HB_SOCKET_PATH,
 } from '@/sandbox/hackbotAirgapPolicy';
 import {
-  formatAgentMissionBrief,
   getMissionV2OrchestratorBrief,
   type MissionV2RoleGuidanceOptions,
 } from '@/services/mission/prompts';
@@ -183,13 +182,12 @@ function getHackbotAgentGuidance(
     MissionV2SessionTagMetadata,
     { kind: MissionV2SessionKind.Agent }
   >,
-  { missionTitle }: MissionV2RoleGuidanceOptions
+  _options: MissionV2RoleGuidanceOptions
 ): string {
   // The agent's own session id reaches it after the cache breakpoint, as
-  // Factory's getMissionV2AgentSessionIdentity block.
+  // Factory's getMissionV2AgentSessionIdentity block; its workstream title
+  // comes as the title reminder, as Factory's agents get it since 1.28.0.
   return `# Workstream agent
-${formatAgentMissionBrief(missionTitle)}
-
 You are an agent in a security audit workstream run by an orchestrator (session ${identity.missionId}). Your session title names the area of the target you own. The orchestrator's opening message provides workstream and machine context, your area and its scope, which skills to load, and your first assignment; own it end to end within the constraints you are given and do not take over other agents' areas.
 
 Messages headed [From orchestrator] are your instructions. Messages without a header come from the human.

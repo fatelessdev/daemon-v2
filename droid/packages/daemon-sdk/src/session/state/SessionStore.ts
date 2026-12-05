@@ -4,6 +4,8 @@ import {
   type AttentionRequest,
   ToolExecutionLifecyclePhase,
   mergeToolExecutionLifecyclePhase,
+  type AgentTurnCompletedNotification,
+  type AgentTurnUsageLimit,
   type DecompSessionType,
   type AvailableModelConfig,
   type LlmRetryInfo,
@@ -68,6 +70,11 @@ import type {
 
 const NO_MESSAGE_REACTIONS: readonly MessageReaction[] = [];
 const NO_ATTENTION_REQUESTS: readonly AttentionRequest[] = [];
+
+type AgentTurnCompletion = Pick<
+  AgentTurnCompletedNotification,
+  'reason' | 'usageLimit'
+>;
 
 interface SessionStoreParams {
   sessionId: string;
@@ -358,7 +365,9 @@ export class SessionStore implements IToolProgressStore {
 
   private callingToolUseId: string | null = null;
 
-  private agentTurnCompletionReason: AgentTurnCompletionReason | null = null;
+  private agentTurnCompletion: AgentTurnCompletion | null = null;
+
+  private agentTurnCompletionRevision = 0;
 
   // Transient status describing an in-progress LLM retry (provider overload /
   // throttling backoff). Present only while the agent is retrying; cleared
@@ -676,13 +685,18 @@ export class SessionStore implements IToolProgressStore {
   }
 
   /**
-   * Set the session messages (clears existing messages first).
+   * Set the session messages (clears existing messages first), together with
+   * the display boundary they were read under when their source states one:
+   * subscribers are then told once, of rows pruned by their own boundary.
    * Note: sessionId is immutable and cannot be changed.
    */
   setSession(
     sessionId: string,
     session: Session,
-    { keepLiveTurn = false }: { keepLiveTurn?: boolean } = {}
+    {
+      keepLiveTurn = false,
+      hiddenThroughMessageId,
+    }: { keepLiveTurn?: boolean; hiddenThroughMessageId?: string | null } = {}
   ): void {
     // Validate that we're not trying to change the session ID
     if (sessionId !== this.sessionId) {
@@ -706,6 +720,9 @@ export class SessionStore implements IToolProgressStore {
       this.messageOrder.push(msg.id);
     });
     this.recomputeLastConversationMessageId();
+    if (hiddenThroughMessageId !== undefined) {
+      this.uiRenderCutoffMessageId = hiddenThroughMessageId;
+    }
     this.pruneMessagesBeforeCutoff();
 
     this.messagesVersion++;
@@ -1377,26 +1394,58 @@ export class SessionStore implements IToolProgressStore {
     return this.callingToolUseId;
   }
 
-  setAgentTurnCompletionReason(reason: AgentTurnCompletionReason): void {
-    this.agentTurnCompletionReason = reason;
-    this.notify(SessionStateEvent.SessionMetadataUpdated);
+  setAgentTurnCompletionReason(
+    reason: AgentTurnCompletionReason,
+    usageLimit?: AgentTurnUsageLimit
+  ): void {
+    this.agentTurnCompletionRevision += 1;
+    this.applyAgentTurnCompletion({ reason, usageLimit });
   }
 
   /**
-   * Reset the completion reason when a new turn starts so it always describes
-   * the latest turn; a stale terminal reason would otherwise mask a mid-turn
-   * failure or misreport a running session as finished.
+   * A new turn clears the previous ending and invalidates an in-flight
+   * snapshot even if the client held no ending yet.
    */
   clearAgentTurnCompletionReason(): void {
-    if (this.agentTurnCompletionReason === null) {
+    this.agentTurnCompletionRevision += 1;
+    this.applyAgentTurnCompletion(null);
+  }
+
+  getAgentTurnCompletionRevision(): number {
+    return this.agentTurnCompletionRevision;
+  }
+
+  hydrateAgentTurnOutcome(
+    outcome: AgentTurnCompletion | null,
+    liveRevision: number
+  ): void {
+    if (this.agentTurnCompletionRevision === liveRevision) {
+      this.applyAgentTurnCompletion(outcome);
+    }
+  }
+
+  private applyAgentTurnCompletion(
+    completion: AgentTurnCompletion | null
+  ): void {
+    if (completion === null && this.agentTurnCompletion === null) {
       return;
     }
-    this.agentTurnCompletionReason = null;
+    this.agentTurnCompletion = completion && {
+      reason: completion.reason,
+      usageLimit:
+        completion.reason === AgentTurnCompletionReason.ModelUsageExhausted
+          ? completion.usageLimit
+          : undefined,
+    };
     this.notify(SessionStateEvent.SessionMetadataUpdated);
   }
 
   getAgentTurnCompletionReason(): AgentTurnCompletionReason | null {
-    return this.agentTurnCompletionReason;
+    return this.agentTurnCompletion?.reason ?? null;
+  }
+
+  getAgentTurnUsageLimit(): AgentTurnUsageLimit | null {
+    return this.agentTurnCompletion?.usageLimit ?? null;
   }
 
   setLlmRetryStatus(status: LlmRetryInfo): void {

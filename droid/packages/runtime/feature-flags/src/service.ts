@@ -256,6 +256,20 @@ export function getFeatureFlagsGeneration(): number {
 }
 
 /**
+ * Whether runtime env vars may pin test-only behaviour: outside a build, in
+ * a development build, or in a build that opts in. A production build never
+ * lets them.
+ */
+export function allowsRuntimeFlagOverrides(): boolean {
+  return (
+    typeof __FACTORY_ENV__ === 'undefined' ||
+    __FACTORY_ENV__ === 'development' ||
+    (typeof __FACTORY_ALLOW_FEATURE_FLAG_OVERRIDES__ !== 'undefined' &&
+      __FACTORY_ALLOW_FEATURE_FLAG_OVERRIDES__ === true)
+  );
+}
+
+/**
  * Memoized parse of the env override JSON. `undefined` = not yet parsed,
  * `null` = none configured or unparseable. Overrides are process-lifetime
  * env pins, so `getFlag` honors them from the first call; without this, a
@@ -265,17 +279,7 @@ export function getFeatureFlagsGeneration(): number {
 let parsedFlagOverrides: Record<string, boolean> | null | undefined;
 
 function getParsedFlagOverrides(): Record<string, boolean> | null {
-  // Runtime env vars must not enable test pins in a production build.
-  if (
-    typeof __FACTORY_ENV__ !== 'undefined' &&
-    __FACTORY_ENV__ !== 'development' &&
-    !(
-      typeof __FACTORY_ALLOW_FEATURE_FLAG_OVERRIDES__ !== 'undefined' &&
-      __FACTORY_ALLOW_FEATURE_FLAG_OVERRIDES__ === true
-    )
-  ) {
-    return null;
-  }
+  if (!allowsRuntimeFlagOverrides()) return null;
   if (parsedFlagOverrides !== undefined) {
     return parsedFlagOverrides;
   }

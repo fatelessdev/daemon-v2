@@ -4,6 +4,11 @@ import path from 'path';
 import { writeFileSync as writeFileAtomicSync } from 'atomically';
 
 import { SessionSummaryEventSchema } from '@factory/common/session/summary';
+import {
+  LEADING_SESSION_EVENT_TIMESTAMP_BYTES,
+  readLeadingSessionEventTimestampMs,
+  resolveSessionStartedAt,
+} from '@factory/droid-sdk-core/protocol/session';
 import { escapeJsonLineSeparators } from '@factory/droid-sdk-core/protocol/shared';
 import { isSharingViolationErrno } from '@factory/utils/errors/errorCode';
 import { hasLegacySessionTitle } from '@factory/utils/session';
@@ -27,6 +32,7 @@ import type {
   SessionSummaryRewriteResult,
 } from '../types';
 
+const LF = 0x0a;
 const SESSION_START_TOKEN = Buffer.from('"session_start"');
 /** A summary line fits in this, so most files cost one small read. */
 const SESSION_START_FIRST_READ_BYTES = 4096;
@@ -121,6 +127,79 @@ export async function readSessionStartRecord(
       { firstReadBytes: SESSION_START_FIRST_READ_BYTES }
     );
     return found;
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * The leading bytes of the first nonblank line from `start` on, as many as
+ * `readLeadingSessionEventTimestampMs` reads and none past the line's end.
+ * The rest of the line is never read: a session's first record holds its first
+ * prompt, which can run to megabytes. Spaces, tabs and CRs alone make a blank
+ * line.
+ */
+async function readFirstRecordHead(
+  handle: fs.promises.FileHandle,
+  start: number
+): Promise<Buffer | undefined> {
+  const buffer = Buffer.allocUnsafe(LEADING_SESSION_EVENT_TIMESTAMP_BYTES);
+  let position = start;
+  let lineStart = start;
+  let recordStart: number | undefined;
+  while (recordStart === undefined) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, position);
+    if (bytesRead === 0) return undefined;
+    for (const [index, byte] of buffer.subarray(0, bytesRead).entries()) {
+      if (byte === LF) {
+        lineStart = position + index + 1;
+      } else if (byte !== 0x20 && byte !== 0x09 && byte !== 0x0d) {
+        recordStart = lineStart;
+        break;
+      }
+    }
+    position += bytesRead;
+  }
+  const { bytesRead } = await handle.read(
+    buffer,
+    0,
+    buffer.length,
+    recordStart
+  );
+  const end = buffer.subarray(0, bytesRead).indexOf(LF);
+  return buffer.subarray(0, end === -1 ? bytesRead : end);
+}
+
+/**
+ * When the session in `sessionPath` started, by
+ * {@link resolveSessionStartedAt}: the time of the first record after its
+ * summary, found as {@link readSessionStartRecord} finds it, and the birth
+ * time of the file. Of that record, only the leading bytes that hold its time
+ * are read. The file is opened as that function opens it, following a
+ * symlink. One open file is read and stat'd, so a transcript replaced
+ * meanwhile cannot mix two versions. fs errors propagate.
+ */
+export async function readSessionStartedAt(sessionPath: string): Promise<Date> {
+  const handle = await fs.promises.open(sessionPath, 'r');
+  try {
+    let recordsStart: number | undefined;
+    await visitTranscriptRecordBuffersFromHandle(
+      handle,
+      (line, { offset, terminated }) => {
+        if (parseSessionStartLine(line) === undefined) return true;
+        if (terminated) recordsStart = offset + line.length + 1;
+        return false;
+      },
+      { firstReadBytes: SESSION_START_FIRST_READ_BYTES }
+    );
+    const head =
+      recordsStart === undefined
+        ? undefined
+        : await readFirstRecordHead(handle, recordsStart);
+    return resolveSessionStartedAt(
+      head === undefined ? undefined : readLeadingSessionEventTimestampMs(head),
+      await handle.stat()
+    );
   } finally {
     await handle.close();
   }

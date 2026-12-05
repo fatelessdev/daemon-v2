@@ -65,6 +65,14 @@ export const AUTOMATION_MEMORY_FILE_TOO_LARGE_REASON = 'file_too_large';
 export const AUTOMATION_MEMORY_RPC_MAX_RESPONSE_BYTES = 3_500_000;
 
 /** Why a `memory/runs.json` change was refused, by `AutomationRunRecordErrorCode`. */
+/**
+ * Why a run was refused when no sync has said which machine owns its
+ * automation and none answered in time: a copy runs only once a sync says
+ * this machine owns it.
+ */
+export const AUTOMATION_OWNERSHIP_UNCONFIRMED_MESSAGE =
+  'Could not confirm that this machine owns the automation. Try again once Factory is reachable.';
+
 export const AUTOMATION_RUN_RECORD_ERROR_MESSAGES = {
   [AutomationRunRecordErrorCode.NotFound]:
     'No run record matches the given run.',

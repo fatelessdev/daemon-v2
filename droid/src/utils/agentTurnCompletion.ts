@@ -7,10 +7,13 @@ import {
   classifyLlmFailureReason,
   classifyNetworkFailureCause,
   extractHttpStatus,
+  getFactoryDisplayable402Body,
   hasTransientConnectionCode,
+  isNoActiveSubscription402Body,
   isTimeoutError,
   isTransientLlmFailureReason,
   isUpstreamAuthCredentialFailure,
+  isWorkstreamBudgetReached402Body,
   LLMError,
   LLMHostDurationLimitError,
 } from '@factory/droid-core/llms/errors';
@@ -18,6 +21,7 @@ import {
   AgentTurnCompletedNotificationSchema,
   AgentTurnCompletionReason,
   AgentTurnStopReason,
+  AgentTurnUsageLimit,
   StructuredOutputErrorCode,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
@@ -26,7 +30,10 @@ import {
 } from '@factory/droid-sdk-core/protocol/shared';
 import { findErrorCause, isHostResourceErrno } from '@factory/utils/errors';
 
-import { DiskAdmissionRefusedError } from '@/runtime/agent/errors';
+import {
+  DiskAdmissionRefusedError,
+  OrgPolicyUnconfirmedError,
+} from '@/runtime/agent/errors';
 
 const AGENT_TURN_COMPLETION_REASONS = new Set<string>(
   Object.values(AgentTurnCompletionReason)
@@ -49,10 +56,16 @@ export function isHostResourceFailure(error: unknown): boolean {
   );
 }
 
-/** Classifies local resource failures for the worker's structured RPC error. */
-export function getHostResourceErrorData(
+/**
+ * Classifies the failures a caller handles differently from a defect, for
+ * the worker's structured RPC error.
+ */
+export function getInternalErrorData(
   error: unknown
 ): InternalErrorData | undefined {
+  if (error instanceof OrgPolicyUnconfirmedError) {
+    return { reason: JsonRpcInternalErrorReason.OrgPolicyUnconfirmed };
+  }
   return isHostResourceFailure(error)
     ? { reason: JsonRpcInternalErrorReason.HostResourcesExhausted }
     : undefined;
@@ -243,6 +256,20 @@ export function classifyAgentTurnCompletionReason(
     return AgentTurnCompletionReason.ModelProviderUnavailable;
   }
   return AgentTurnCompletionReason.Error;
+}
+
+/** Identify the managed usage limit from the live error, not its display text. */
+export function classifyAgentTurnUsageLimit(
+  error: unknown
+): AgentTurnUsageLimit | undefined {
+  const body = getFactoryDisplayable402Body(error);
+  if (!body) return undefined;
+  if (isWorkstreamBudgetReached402Body(body)) {
+    return AgentTurnUsageLimit.WorkstreamBudget;
+  }
+  return isNoActiveSubscription402Body(body)
+    ? undefined
+    : AgentTurnUsageLimit.Account;
 }
 
 /** Project a forward-compatible persisted terminal reason into this protocol. */

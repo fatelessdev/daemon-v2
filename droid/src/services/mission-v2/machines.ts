@@ -81,7 +81,6 @@ import type {
   MissionAgentTarget,
   MissionTemplateFacts,
 } from '@/services/mission-v2/types';
-import { findWorkstreamLocalFolder } from '@/services/space-sync/layout';
 import { createChangeSignal } from '@/utils/changeSignal';
 
 import type {
@@ -614,31 +613,11 @@ export async function getMissionOrchestratorReach(): Promise<
 }
 
 /**
- * Whether every agent of the workstream `sessionId` orchestrates runs on this
- * machine: nothing beyond it can be reached, or the workstream has a local
- * shared folder. False for any other session: the edit refuses those anyway.
- */
-function isOneMachineWorkstream(
-  sessionId: string | undefined,
-  tags: SessionTag[] | undefined
-): boolean {
-  const identity = getMissionV2SessionTagMetadata(tags);
-  return (
-    isMissionV2Lead(identity) &&
-    identity.missionId === sessionId &&
-    (isLocalOnlyDeployment() ||
-      findWorkstreamLocalFolder({
-        orchestratorSessionId: identity.missionId,
-        spaceId: getMissionV2SpaceId(tags),
-      }) !== undefined)
-  );
-}
-
-/**
  * Applies a live machine edit to this orchestrator's own tag. What the edit
  * needs is read first; it is then validated and applied against the latest
  * tags with no await before the write, so a tag change made during the reads
- * is kept.
+ * is kept. `isOneMachine` says whether every agent of the workstream these
+ * tags lead runs on this machine.
  */
 export async function editMissionMachines({
   sessionId,
@@ -646,6 +625,7 @@ export async function editMissionMachines({
   editor,
   readTags,
   writeTags,
+  isOneMachine,
 }: {
   sessionId: string | undefined;
   edit: MissionMachinesEdit;
@@ -653,6 +633,7 @@ export async function editMissionMachines({
   editor?: MentionableMember;
   readTags: () => SessionTag[] | undefined;
   writeTags: (tags: SessionTag[]) => void;
+  isOneMachine: (tags: SessionTag[] | undefined) => boolean;
 }): Promise<void> {
   const additions = edit.add ?? [];
   const listed = readMissionV2MachineListsStrict(readTags())?.machines ?? [];
@@ -710,7 +691,7 @@ export async function editMissionMachines({
   // An edit the reducer will refuse makes no requests.
   const reads =
     orchestratorComputerId !== undefined &&
-    !isOneMachineWorkstream(sessionId, readTags()) &&
+    !isOneMachine(readTags()) &&
     remaining.length + lookups.length <= USER_MISSION_MACHINES_MAX;
   const [machineNames] = await Promise.all([
     reads && targets.size > 0
@@ -729,7 +710,7 @@ export async function editMissionMachines({
     edit,
     machineNames,
     orchestratorComputerId,
-    oneMachine: isOneMachineWorkstream(sessionId, tags),
+    oneMachine: isOneMachine(tags),
     editor,
   });
   if (!isDeepStrictEqual(edited, tags)) writeTags(edited);

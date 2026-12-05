@@ -161,7 +161,19 @@ export enum AuditEventType {
   SessionCreated = 'session_created',
   SessionSurfaceSyncChange = 'session_surface_sync_change',
   DirectoryGroupChange = 'directory_group_change',
+  /** Setting, changing or removing a workstream's FSC limit, directly or by approving a request. */
+  WorkstreamLimitChange = 'workstream_limit_change',
   DatasetChange = 'dataset_change',
+  /**
+   * A read by an org key role (SessionMetadata reporting or Agent Hub Read).
+   * Owners see names and IDs only, never what was read.
+   */
+  OrgKeyRoleRead = 'purpose_bound_api_key_read',
+  /**
+   * An Agent Hub Respond or Approve command and its outcome. Owners see names
+   * and IDs only; the Hub user is the caller's unverified assertion.
+   */
+  OrgKeyRoleCommand = 'org_key_role_command',
   /** A member connected or disconnected their own MCP OAuth grant in Prem. */
   McpOAuthConnectionChange = 'mcp_oauth_connection_change',
   /** An admin set, changed or deleted the OAuth client of an MCP server in Prem. */

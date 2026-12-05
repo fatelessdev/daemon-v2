@@ -90,12 +90,12 @@ function isConnectorUnavailableError(error: unknown): error is FetchError {
   return error instanceof FetchError && error.response.status === 503;
 }
 
-function isConnectorRateLimitError(error: unknown): error is FetchError {
+export function isConnectorRateLimitError(error: unknown): error is FetchError {
   return error instanceof FetchError && error.response.status === 429;
 }
 
 /** The public `code` on a 429's JSON body, kept by FetchError as its text. */
-function rateLimitCodeOf(error: FetchError): unknown {
+export function rateLimitCodeOf(error: FetchError): unknown {
   const body = error.metadata?.errorMessage;
   if (typeof body !== 'string') {
     return undefined;

@@ -20,6 +20,7 @@ import { logInfo, logWarn, MetaError } from '@factory/logging';
 import {
   hasUsableTextContent,
   shouldBeVisibleToUI,
+  withoutNul,
 } from '@factory/utils/messages';
 
 import {
@@ -303,6 +304,14 @@ function dropEmptyTextBlocks(content: ContentBlock[]): ContentBlock[] {
 
     return [block];
   });
+}
+
+function withoutNulText(content: ContentBlock[]): ContentBlock[] {
+  return content.map((block) =>
+    block.type === MessageContentBlockType.Text && block.text.includes('\0')
+      ? { ...block, text: withoutNul(block.text) }
+      : block
+  );
 }
 
 function promoteLegacyGeminiThoughtSignature(
@@ -983,13 +992,16 @@ function replayProgressOnlyReplyAsText(
  * 1. Dropping thinking blocks whose signatures are invalid for the current
  *    provider on Google, Anthropic and Bedrock Converse routes, and
  *    downgrading them to plain text elsewhere.
- * 2. Dropping orphaned `tool_use` / `tool_result` blocks and, for a reused
+ * 2. Removing NUL characters from assistant text, including text written
+ *    from thinking, and dropping text left empty. Tool output and tool-call
+ *    arguments keep their NULs; the Gemini converter cleans native turns.
+ * 3. Dropping orphaned `tool_use` / `tool_result` blocks and, for a reused
  *    tool-use id, every occurrence but the newest complete pair.
- * 3. Skipping messages whose content is empty after filtering.
- * 4. Trimming images/PDFs to within provider payload limits (oldest first),
+ * 4. Skipping messages whose content is empty after filtering.
+ * 5. Trimming images/PDFs to within provider payload limits (oldest first),
  *    counted over the messages that survived the steps above. For a model
  *    that cannot read images, every image is replaced with a placeholder.
- * 5. Stripping any pre-existing `cache_control` blocks and re-applying
+ * 6. Stripping any pre-existing `cache_control` blocks and re-applying
  *    Anthropic prompt caching to the first context and conversation tail.
  *
  * Extracted from `apps/cli/src/hooks/createLLMStreamingCore.ts` to share
@@ -1016,7 +1028,13 @@ export function prepareMessagesWithCaching<
   );
   const sanitizedSourceMessages = legacyNormalizedSourceMessages.flatMap(
     (msg): FactoryDroidMessage[] => {
-      const content = dropEmptyTextBlocks(msg.content);
+      // Stored text is cleaned before progress replay decides whether the
+      // turn has an answer, so NUL-only text cannot hide a progress update.
+      const content = dropEmptyTextBlocks(
+        msg.role === MessageRole.Assistant
+          ? withoutNulText(msg.content)
+          : msg.content
+      );
       return content.length > 0 ? [{ ...msg, content }] : [];
     }
   );
@@ -1027,14 +1045,20 @@ export function prepareMessagesWithCaching<
   for (const [messageIndex, msg] of pairedHistory.entries()) {
     if (msg.role === MessageRole.Assistant) {
       let downgradedToText = false;
-      const normalizedAssistantContent = normalizeThinkingBlocks(
-        replayProgressOnlyReplyAsText(msg.content),
-        { ...context, messageId: msg.id },
-        {
-          onDowngradedToText: () => {
-            downgradedToText = true;
-          },
-        }
+      // Progress replay and thinking downgrades write new text from thinking,
+      // so that text loses NUL once it is final.
+      const normalizedAssistantContent = dropEmptyTextBlocks(
+        withoutNulText(
+          normalizeThinkingBlocks(
+            replayProgressOnlyReplyAsText(msg.content),
+            { ...context, messageId: msg.id },
+            {
+              onDowngradedToText: () => {
+                downgradedToText = true;
+              },
+            }
+          )
+        )
       );
 
       const hasTextContent = hasUsableTextContent(normalizedAssistantContent);

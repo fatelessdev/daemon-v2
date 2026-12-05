@@ -48,6 +48,7 @@ import {
   getLiveHintUnitId,
   getUnitMentionClaims,
   isGrowingGroupUnit,
+  isLiveHintHeld,
   requestMentionedImages,
 } from '@/utils/transcriptRenderPlan';
 import { useTranscriptShellSearchDialect } from '@/utils/transcriptView';
@@ -286,8 +287,13 @@ interface MessageListProps {
   activeMachineName?: string;
   /** Where the images replies name are read, for a remote transcript. */
   remoteImageScope?: RemoteImageScope;
-  /** The agent's turn is running, so the last tool group may still grow. */
+  /**
+   * The agent's turn is running, so the last tool group may still grow and
+   * stays in the live tail, also while the turn compacts.
+   */
   isAgentActive?: boolean;
+  /** The turn is adding calls to its last tool group; see getGrowingUnitId. */
+  addingCalls?: boolean;
   /** An approval or AskUser prompt holds the input area; the Ctrl+O hint yields to it. */
   isSessionPromptActive?: boolean;
 }
@@ -342,6 +348,7 @@ export const MessageList = React.memo(
     activeMachineName,
     remoteImageScope,
     isAgentActive = false,
+    addingCalls = false,
     isSessionPromptActive = false,
   }: MessageListProps) => {
     const renderedMessages = React.useMemo(
@@ -701,10 +708,13 @@ export const MessageList = React.memo(
               pendingPermissionToolIds={pendingPermissionToolIds}
               growingUnitId={getGrowingUnitId(
                 transcriptCommitState.liveUnits,
-                isAgentActive
+                addingCalls
               )}
               liveHintUnitId={
-                isSessionPromptActive || pendingPermissionToolIds?.size
+                isLiveHintHeld(
+                  isSessionPromptActive === true,
+                  pendingPermissionToolIds
+                )
                   ? undefined
                   : getLiveHintUnitId(transcriptCommitState.liveUnits)
               }

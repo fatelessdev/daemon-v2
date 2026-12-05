@@ -3,7 +3,7 @@ import {
   JSONRPC_VERSION as SHARED_JSONRPC_VERSION,
 } from '../../shared/constants';
 
-export const FACTORY_PROTOCOL_VERSION = '1.394.0' as const;
+export const FACTORY_PROTOCOL_VERSION = '1.406.0' as const;
 
 /**
  * A method no worker serves, sent to a worker that has answered nothing to

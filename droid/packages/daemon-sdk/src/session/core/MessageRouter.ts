@@ -8,6 +8,7 @@ import {
   DaemonRelayEvent,
   DaemonSessionEvent,
   DaemonSessionNotificationSchema,
+  DaemonSessionPageNotificationSchema,
   DaemonSessionTransferEvent,
   DaemonSessionTransferProgressNotificationSchema,
   DaemonRequestPermissionSchema,
@@ -41,6 +42,7 @@ import {
 } from '../../deps';
 import { SpanName, SpanAttribute } from '../../enums';
 import { MetaError } from '../../errors';
+import { normalizeZodIssuePath } from '../../RequestEngine';
 import { JsonRpcRequestError } from '../errors';
 
 import type { MessageRouterEvents } from './types';
@@ -278,6 +280,7 @@ export class MessageRouter extends EventEmitter<MessageRouterEvents> {
               this.emit('notification', {
                 notification: msg.params.notification,
                 sessionId: msg.params.sessionId,
+                ...(msg.params.observed && { observed: true }),
               });
             },
             {
@@ -302,6 +305,32 @@ export class MessageRouter extends EventEmitter<MessageRouterEvents> {
 
           throw error;
         }
+      } else if (baseMsg.method === DaemonDroidEvent.SESSION_PAGE) {
+        // A load's result, handed on in this step like the notifications
+        // around it. What is reported of one this client cannot read names
+        // where it failed to parse, never what it held.
+        const parsed = DaemonSessionPageNotificationSchema.safeParse(message);
+        if (!parsed.success) {
+          const issue = parsed.error.issues[0];
+          throw new MetaError('Unreadable session page', {
+            requestId: DaemonSessionPageNotificationSchema.shape.params
+              .pick({ requestId: true })
+              .safeParse(baseMsg.params).data?.requestId,
+            code: issue?.code,
+            reason: issue && normalizeZodIssuePath(issue.path),
+          });
+        }
+        const msg = parsed.data;
+        this.traceReceive(
+          SpanName.WEB_RECEIVE_NOTIFICATION,
+          () => {
+            this.emit('sessionPage', msg.params);
+          },
+          {
+            attributes: { [SpanAttribute.RPC_METHOD]: msg.method },
+            parentContext: OtelTracing.extractContext(msg._meta),
+          }
+        );
       } else {
         if (protocolVersionMismatch) {
           logInfo(

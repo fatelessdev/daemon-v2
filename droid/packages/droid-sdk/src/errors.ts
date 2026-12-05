@@ -1,4 +1,7 @@
-import { DroidClientError } from '@factory/droid-sdk-core/errors';
+import {
+  DroidClientError,
+  ProtocolError,
+} from '@factory/droid-sdk-core/errors';
 
 import type { LogMetadata } from './metadata/types';
 import type { JsonRpcBaseResponseFailure } from '@factory/droid-sdk-core/protocol/shared';
@@ -34,6 +37,25 @@ export class DroidConnectionEndedError extends ConnectionError {
     super(message, metadata);
     this.name = 'DroidConnectionEndedError';
     Object.setPrototypeOf(this, DroidConnectionEndedError.prototype);
+  }
+}
+
+/**
+ * The droid refused to serve: it answered the protocol probe with its own
+ * error, as a droid refused at startup answers the first request it reads.
+ * Its JSON-RPC code, message and data are the droid's answer, not a fault of
+ * whoever relays them.
+ */
+export class DroidRefusalError extends ProtocolError {
+  constructor(metadata: {
+    requestId: string;
+    code: number;
+    message: string;
+    data?: unknown;
+  }) {
+    super('Droid refused to serve', metadata);
+    this.name = 'DroidRefusalError';
+    Object.setPrototypeOf(this, DroidRefusalError.prototype);
   }
 }
 

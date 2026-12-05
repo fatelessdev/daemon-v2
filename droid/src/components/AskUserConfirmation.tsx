@@ -496,7 +496,7 @@ export function AskUserConfirmation({
   });
 
   const escapeHint = onDismiss
-    ? t('common:askUser.hint.back')
+    ? t('common:askUser.hint.later')
     : t('common:askUser.hint.stop');
 
   if (parseError) {

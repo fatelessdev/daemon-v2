@@ -26,6 +26,7 @@ import {
   AutomationSkippedReason,
   AutomationStatus,
 } from '@factory/common/api/v0/automations';
+import { AUTOMATION_OWNED_BY_ANOTHER_HOST_MESSAGE } from '@factory/common/automations';
 import { DroidClientError, TimeoutError } from '@factory/droid-sdk';
 import { MachineType } from '@factory/droid-sdk-core/protocol/daemon';
 import {
@@ -47,6 +48,7 @@ import {
 } from '@factory/utils/automations';
 import { isErrnoException, isHostResourceErrno } from '@factory/utils/errors';
 
+import { readSessionLimitRefusal } from '../droid/droid-registry';
 import { readAutomationState, writeAutomationState } from './automation-state';
 import { backfillAutomationState } from './backfillAutomationState';
 import {
@@ -235,6 +237,8 @@ const AUTOMATION_FILES_MISSING_MESSAGES = new Set([
  * excluded from the GA reliability metric:
  *
  * - `dispatch_timed_out`: session init timed out (#20061).
+ * - `daemon_session_limit`: this daemon refused the run's session because it
+ *   already runs as many sessions as its limit allows.
  * - `automation_files_missing`: the user deleted/emptied the automation on
  *   disk (`ENOENT` on the HEARTBEAT.md read, or a known files-missing
  *   message). Spawn `ENOENT` (droid exec binary missing — ours, a bad
@@ -244,9 +248,9 @@ const AUTOMATION_FILES_MISSING_MESSAGES = new Set([
  * - `dispatch_exception`: the ours-by-definition residual (spawn/init/
  *   protocol defects).
  *
- * Keys off errno codes and known `MetaError` messages only — the reason is a
- * bounded enum and telemetry-safe; the raw message flows to the run record's
- * `errorMessage` alone.
+ * Keys off errno codes, known `MetaError` messages and the session limit
+ * refusal's data only — the reason is a bounded enum and telemetry-safe; the
+ * raw message flows to the run record's `errorMessage` alone.
  */
 export function classifyDispatchExceptionReason(
   err: unknown
@@ -256,6 +260,9 @@ export function classifyDispatchExceptionReason(
 > {
   if (err instanceof TimeoutError) {
     return 'dispatch_timed_out';
+  }
+  if (readSessionLimitRefusal(err)) {
+    return 'daemon_session_limit';
   }
   // Async spawn failures (Unix `ENOMEM`/`EAGAIN` etc.) surface through the
   // child's `error` event and reach us wrapped: `ManagedProcessImpl` stores
@@ -329,6 +336,13 @@ export class DueRunPoller {
   > | null;
 
   private readonly isDispatchWithheldByBackend?: PollerOptions['isDispatchWithheldByBackend'];
+
+  private readonly isOwnedByAnotherHost?: PollerOptions['isOwnedByAnotherHost'];
+
+  /** Ids whose skip as another machine's has been logged since they became so. */
+  private readonly ownedElsewhereSkipsLogged = new Set<string>();
+
+  private readonly isAwaitingOwnershipAnswer?: PollerOptions['isAwaitingOwnershipAnswer'];
 
   private readonly onScheduledRunApproaching?: PollerOptions['onScheduledRunApproaching'];
 
@@ -417,6 +431,8 @@ export class DueRunPoller {
     );
     this.getActiveAutomationRuns = options.getActiveAutomationRuns ?? null;
     this.isDispatchWithheldByBackend = options.isDispatchWithheldByBackend;
+    this.isOwnedByAnotherHost = options.isOwnedByAnotherHost;
+    this.isAwaitingOwnershipAnswer = options.isAwaitingOwnershipAnswer;
     this.onScheduledRunApproaching = options.onScheduledRunApproaching;
     this.isAutomationsProductEnabled = options.isAutomationsProductEnabled;
     this.initialEntitlementWaitMs =
@@ -961,13 +977,31 @@ export class DueRunPoller {
       return null;
     }
 
+    // The sync service's answers are keyed by the id it reports (the durable
+    // UUID when state.json has one), not the directory slug.
+    const syncedId = config.id ?? id;
+
+    // The last sync that carried it answered that another machine owns it,
+    // which runs it instead. Stays due, like the gate below, until a later
+    // sync releases it. A machine holding a copy holds it for good, so the
+    // skip is logged when it starts rather than on every check.
+    if (this.isOwnedByAnotherHost?.(syncedId)) {
+      if (!this.ownedElsewhereSkipsLogged.has(syncedId)) {
+        this.ownedElsewhereSkipsLogged.add(syncedId);
+        logInfo(
+          '[Automation] Poller skipping automation another machine owns',
+          { automationId: id }
+        );
+      }
+      return null;
+    }
+    this.ownedElsewhereSkipsLogged.delete(syncedId);
+
     // Per-automation form of the cycle-level gate above: the backend
     // withheld this automation's cloud record on the last sync (org without
     // the product), so a run could report no outcome. Stays due, like the
-    // cycle gate, until a later sync stops withholding it. Keyed by the id
-    // the sync service reports (the durable UUID when state.json has one),
-    // not the directory slug.
-    if (this.isDispatchWithheldByBackend?.(config.id ?? id)) {
+    // cycle gate, until a later sync stops withholding it.
+    if (this.isDispatchWithheldByBackend?.(syncedId)) {
       logInfo('[Automation] Poller skipping automation withheld by backend', {
         automationId: id,
       });
@@ -1058,6 +1092,16 @@ export class DueRunPoller {
     // normally records it has completed or succeeded. Skips never set
     // lastDispatched, so they still retry on the next poll.
     if (attemptCoversSlot(config.schedule, this.lastDispatched.get(id), now)) {
+      return null;
+    }
+
+    // A copy no sync has answered for may be another machine's to run, so it
+    // waits for the first answer, a deferral like the cap below.
+    if (this.isAwaitingOwnershipAnswer?.(syncedId)) {
+      logInfo(
+        '[Automation] Poller holding a due automation until a sync says which machine owns it',
+        { automationId: id }
+      );
       return null;
     }
 
@@ -1398,6 +1442,23 @@ export class DueRunPoller {
       // Invoke callback
       this.onDispatch?.(result);
     } catch (err) {
+      // The run start found that another machine owns the automation, which
+      // a sync learned after this cycle's check: no run started, so nothing
+      // failed, and the next check skips it.
+      if (
+        err instanceof MetaError &&
+        err.message === AUTOMATION_OWNED_BY_ANOTHER_HOST_MESSAGE
+      ) {
+        logInfo(
+          '[Automation] Poller dropped a dispatch of an automation another machine owns',
+          { automationId }
+        );
+        return {
+          ...result,
+          error: err.message,
+          failureReason: 'dispatch_skipped',
+        };
+      }
       // Treat a thrown dispatch as a terminal failure for this due window
       // (mirroring the control-plane dispatch_failed path): record it so a
       // sub-60s poll interval can't re-fire and persist duplicate

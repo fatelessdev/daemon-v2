@@ -10,6 +10,7 @@ import {
   BTW_FORK_PRIOR_EXCHANGE_QUESTION_MAX_CHARS,
   BTW_FORK_PRIOR_EXCHANGES_MAX_COUNT,
   BTW_FORK_PRIOR_EXCHANGES_METADATA_KEY,
+  DaemonSessionInUseRefusalSchema,
   DaemonSessionLimitRefusalSchema,
   MISSION_SESSION_TAG,
   MISSION_V2_SESSION_TAG,
@@ -34,6 +35,8 @@ import {
   SCRIPT_DELIVERY_ID_PREFIX,
   TASK_COMPLETION_TURN_MESSAGE_ID_PREFIX,
   WORKSTREAM_WAKE_DEADLINE_MESSAGE_ID_PREFIX,
+  IMPORTED_MESSAGE_ID_HASH_CHARS,
+  IMPORTED_MESSAGE_ID_PREFIX,
   SessionAmbientMode,
   SessionNotificationPolicy,
 } from '@factory/common/session';
@@ -66,6 +69,7 @@ import {
   SESSION_TAG_TASK_SUBAGENT_PROCESS,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
+  formatMessageSenderHeader,
   MessageContentBlockType,
   MessageRole,
   MessageVisibility,
@@ -115,6 +119,7 @@ import type { DelegationSurface } from '@factory/common/integrations-delegations
 import type {
   AutomationRunContextTagMetadata,
   BtwForkPriorExchange,
+  DaemonSessionInUseRefusal,
   DroidSessionEvent,
   FactorySessionData,
   MissionV2SessionTagMetadata,
@@ -177,8 +182,15 @@ export {
   isSessionEditorRole,
   isUnattributedOwnerMessage,
 } from './sharing';
+export {
+  buildMovedSessionAuthorsProgram,
+  compareTranscriptCopies,
+  getSessionIndexPath,
+  withoutMovedSessionAuthor,
+} from './movedSessionAuthors';
 export type {
   ChatThreadPlacement,
+  MovedSessionAttribution,
   OwnerMessageFields,
   ProfileInstructionsMessage,
   SessionLaunchOperation,
@@ -186,6 +198,21 @@ export type {
   SharedSessionAccessFields,
   SurfaceSyncSessionFields,
 } from './types';
+
+/**
+ * The refusal a daemon answered with because another process on its machine
+ * hosts the session, or undefined for any other error. Each client words it
+ * in its own language.
+ */
+export function getSessionInUseRefusal(
+  error: unknown
+): DaemonSessionInUseRefusal | undefined {
+  if (!(error instanceof JsonRpcRequestError)) {
+    return undefined;
+  }
+  const refusal = DaemonSessionInUseRefusalSchema.safeParse(error.error.data);
+  return refusal.success ? refusal.data : undefined;
+}
 
 /** Keep session-only tags, preferring current settings for matching names. */
 export function getEffectiveSessionTags(
@@ -315,6 +342,25 @@ export function isTaskCompletionTurnMessageId(
   return (
     typeof messageId === 'string' &&
     messageId.startsWith(TASK_COMPLETION_TURN_MESSAGE_ID_PREFIX)
+  );
+}
+
+const IMPORTED_MESSAGE_ID_PATTERN = new RegExp(
+  `^${IMPORTED_MESSAGE_ID_PREFIX}(?:rec-)?[a-z2-7]{${IMPORTED_MESSAGE_ID_HASH_CHARS}}$`
+);
+
+/**
+ * Whether a message row was copied in by the external import. Such a row is
+ * another tool's history: rewind and fork refuse a cut at it, compaction keeps
+ * it out of a kept tail, and statistics do not count it as Factory work. Only
+ * the exact shape the import writes counts, since a native client can send
+ * any id with the prefix.
+ */
+export function isImportedMessageId(
+  messageId: string | null | undefined
+): boolean {
+  return (
+    typeof messageId === 'string' && IMPORTED_MESSAGE_ID_PATTERN.test(messageId)
   );
 }
 
@@ -2697,10 +2743,18 @@ export function isSessionDrivenDirectly(
         ? stripSystemReminders(firstText.text).trimStart()
         : undefined;
     if (
+      !message.author &&
       text !== undefined &&
       // The header a top-level session's message carries in its text when it
-      // went to a daemon too old to store the sender.
-      text.startsWith(STORED_TOP_LEVEL_SENDER_HEADER)
+      // went to a daemon too old to store the sender. Accept both the legacy
+      // header and the Personal Partner header (standalone block or followed
+      // by the blank-line delimiter) ahead of DLG-796.
+      (text.startsWith(STORED_TOP_LEVEL_SENDER_HEADER) ||
+        text.split('\n\n', 1)[0] ===
+          formatMessageSenderHeader({
+            kind: MissionV2SessionKind.TopLevel,
+            sessionId: '',
+          }))
     ) {
       return false;
     }

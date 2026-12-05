@@ -1,5 +1,7 @@
 import { Box, Text } from 'ink';
+import { useSyncExternalStore } from 'react';
 
+import { DiffMode } from '@factory/common/settings';
 import { fileLines, formatDiffStats } from '@factory/utils/text';
 
 import {
@@ -9,7 +11,10 @@ import {
 import { COLORS } from '@/components/chat/themedColors';
 import { wrapStyledTextToPhysicalRows } from '@/components/chat/wrapText';
 import { HorizontalLine } from '@/components/common/HorizontalLine';
-import { DiffRenderer } from '@/components/DiffRenderer';
+import {
+  DiffRenderer,
+  getDiffLineNumberColumnWidth,
+} from '@/components/DiffRenderer';
 import { OverflowHintText } from '@/components/OverflowHintText';
 import { SyntaxHighlighter } from '@/components/SyntaxHighlighter';
 import { describeToolHeaderActivity } from '@/components/toolHeaderState';
@@ -27,12 +32,22 @@ import {
 import { ToolCallStatus } from '@/hooks/enums';
 import { useLanguageFromFilePath } from '@/hooks/useLanguageFromFilePath';
 import { getI18n } from '@/i18n';
+import {
+  getSettingsService,
+  subscribeToEffectiveSettings,
+} from '@/services/SettingsService';
 import type { AssociatedHooksByPlacement } from '@/types/types';
 import { smartTruncateDiff } from '@/utils/diff-utils';
+import { displayWidth } from '@/utils/displayWidth';
 import { getToolErrorMessage } from '@/utils/error-messages';
 import { SYNTAX_GUTTER_WIDTH } from '@/utils/syntaxHighlighter/constants';
 import { getThemedSyntaxConfig } from '@/utils/syntaxHighlighter/highlight';
-import { prepareDisplayLine, truncateFilePath } from '@/utils/truncate';
+import { useTranscriptWorkingDirectory } from '@/utils/transcriptView';
+import {
+  prepareDisplayLine,
+  truncateFilePath,
+  truncateLongLine,
+} from '@/utils/truncate';
 import type { DiffLine } from '@/utils/types';
 
 import type { ToolExecutionLifecyclePhase } from '@factory/droid-sdk-core/protocol/droid';
@@ -54,6 +69,9 @@ interface FileChangeToolDisplayProps {
   associatedHooks?: AssociatedHooksByPlacement;
 }
 
+// Unchanged lines the detailed view's diff keeps around each change, as
+// desktop's does.
+const DETAILED_DIFF_CONTEXT_LINES = 1;
 // Classic border (2) + left padding (1) of the detailed preview frame.
 const DETAILED_FRAME_CHROME_WIDTH = 3;
 // DiffRenderer draws a line-number-less unchanged line (an "N unchanged
@@ -83,6 +101,87 @@ function countWithinRowBudget<T>(
 function wrappedRowCount(line: string, wrapWidth: number): number {
   return wrapStyledTextToPhysicalRows(prepareDisplayLine(line), wrapWidth)
     .length;
+}
+
+/**
+ * The longest cut of `line` that wraps to at most `rows` rows. Word wrapping
+ * can take more rows than the cut's width alone suggests, so each candidate
+ * is measured as it wraps.
+ */
+function cutToWrappedRows(
+  line: string,
+  rows: number,
+  wrapWidth: number
+): string {
+  const display = prepareDisplayLine(line);
+  let low = 0;
+  let high = Math.min(displayWidth(display), rows * wrapWidth);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (wrappedRowCount(truncateLongLine(display, mid), wrapWidth) <= rows) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return truncateLongLine(display, low);
+}
+
+/**
+ * Lines too long for the row budget, as at a narrow width, would leave the
+ * first change out, or show its removed lines without what replaced them.
+ * When fewer of its added lines than removed ones would show, the lines
+ * through its end share the budget: each longer than the largest share that fits is cut to
+ * it, so the removed and added sides both show.
+ */
+function fitFirstChange(
+  lines: DiffLine[],
+  rowsOf: (line: DiffLine) => number,
+  wrapWidth: number
+): DiffLine[] {
+  const firstChange = lines.findIndex((line) => line.type !== 'unchanged');
+  if (firstChange < 0) return lines;
+  let changeEnd = firstChange;
+  while (changeEnd < lines.length && lines[changeEnd]!.type !== 'unchanged') {
+    changeEnd++;
+  }
+  // The removed lines lead the change; as many added lines as there are of
+  // them show what replaced each.
+  const removed = lines
+    .slice(firstChange, changeEnd)
+    .findIndex((line) => line.type === 'added');
+  const lastToShow =
+    removed < 0
+      ? firstChange
+      : Math.min(changeEnd, firstChange + removed + Math.max(1, removed)) - 1;
+  if (countWithinRowBudget(lines, rowsOf) > lastToShow) return lines;
+
+  const budget = DETAILED_MAX_DIFF_ROWS - 1;
+  const shared = lines.slice(0, Math.min(changeEnd, budget));
+  const isSeparator = (line: DiffLine) =>
+    line.type === 'unchanged' && !line.lineNumber;
+  const rows = shared.map(rowsOf);
+  const rowsAtShare = (share: number) =>
+    rows.reduce(
+      (total, count, index) =>
+        total + (isSeparator(shared[index]!) ? count : Math.min(count, share)),
+      0
+    );
+  let low = 1;
+  let high = Math.max(1, ...rows);
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (rowsAtShare(mid) <= budget) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return lines.map((line, index) =>
+    index < shared.length && !isSeparator(line) && rows[index]! > low
+      ? { ...line, content: cutToWrappedRows(line.content, low, wrapWidth) }
+      : line
+  );
 }
 
 function getStatusText(
@@ -140,6 +239,14 @@ function FileChangeResult({
   const t = getI18n().t;
   const filePath = change.moveTo ?? change.filePath;
   const language = useLanguageFromFilePath(filePath);
+  const diffMode = useSyncExternalStore(subscribeToEffectiveSettings, () =>
+    getSettingsService().getDiffMode()
+  );
+  // The call's header or row already names it and its state, so the detailed
+  // view draws only the change, signed and numbered. An approval preview
+  // keeps its status line, framing the change it proposes.
+  const bodyOnly = isDetailedView && !isApprovalPreview;
+  const framed = isDetailedView && !bodyOnly;
   if (change.outcome === 'failed') {
     return renderToolPlainText({
       text: getToolErrorMessage(change.error ?? ''),
@@ -159,7 +266,9 @@ function FileChangeResult({
   let hiddenLines = 0;
   if (content && contentLines) {
     const wrapWidth =
-      contentWidth - DETAILED_FRAME_CHROME_WIDTH - SYNTAX_GUTTER_WIDTH;
+      contentWidth -
+      (framed ? DETAILED_FRAME_CHROME_WIDTH : 0) -
+      SYNTAX_GUTTER_WIDTH;
     const displayLines = isDetailedView
       ? contentLines
           .slice(
@@ -180,17 +289,34 @@ function FileChangeResult({
       />
     );
   } else if (change.diffLines?.length) {
-    const rendererWidth = isDetailedView ? contentWidth - 4 : contentWidth;
-    // The renderer's indent (split) or +/- prefix (unified) column.
-    const wrapWidth = rendererWidth - 1;
+    const rendererWidth = framed ? contentWidth - 4 : contentWidth;
+    const showLineNumbers = !isDetailedView || bodyOnly;
+    let lines = bodyOnly
+      ? smartTruncateDiff(
+          change.diffLines,
+          DETAILED_DIFF_CONTEXT_LINES,
+          DETAILED_DIFF_CONTEXT_LINES * 2
+        )
+      : change.diffLines;
+    // The renderer's indent (split) or +/- prefix (unified) column, and the
+    // line numbers a split diff draws before it.
+    const wrapWidth = Math.max(
+      1,
+      rendererWidth -
+        1 -
+        (showLineNumbers && diffMode !== DiffMode.Unified
+          ? getDiffLineNumberColumnWidth(lines)
+          : 0)
+    );
     const rowsOf = (line: DiffLine) =>
       line.type === 'unchanged' && !line.lineNumber
         ? DIFF_SEPARATOR_ROWS
         : wrappedRowCount(line.content, wrapWidth);
-    let lines: DiffLine[];
     let shownLines: number;
-    if (isDetailedView) {
-      lines = change.diffLines;
+    if (bodyOnly) {
+      lines = fitFirstChange(lines, rowsOf, wrapWidth);
+      shownLines = countWithinRowBudget(lines, rowsOf);
+    } else if (isDetailedView) {
       shownLines = countWithinRowBudget(lines, rowsOf);
       if (shownLines < lines.length) {
         // Approval details supply whole-file context; collapse unchanged runs
@@ -206,10 +332,11 @@ function FileChangeResult({
     preview = (
       <DiffRenderer
         diffLines={lines.slice(0, shownLines)}
-        showLineNumbers={!isDetailedView}
+        showLineNumbers={showLineNumbers}
         maxWidth={rendererWidth}
         filePath={filePath}
         wrapWidth={isDetailedView ? wrapWidth : undefined}
+        showSigns={bodyOnly}
       />
     );
   }
@@ -230,6 +357,15 @@ function FileChangeResult({
           )}
         </Text>
       </>
+    );
+  }
+
+  // A change with nothing to show, such as a deleted file, keeps its status.
+  if (bodyOnly && preview) {
+    return (
+      <Box flexDirection="column" width={contentWidth} overflowX="hidden">
+        {preview}
+      </Box>
     );
   }
 
@@ -276,6 +412,7 @@ export function FileChangeToolDisplay({
   renderRegion,
   associatedHooks,
 }: FileChangeToolDisplayProps) {
+  const workingDirectory = useTranscriptWorkingDirectory();
   return (
     <ToolDisplayGroup
       associatedHooks={associatedHooks}
@@ -286,8 +423,8 @@ export function FileChangeToolDisplay({
         const displayName = getFileChangeLabel(change.operation);
         const label = change.filePath
           ? change.moveTo
-            ? `${truncateFilePath(change.filePath)} → ${truncateFilePath(change.moveTo)}`
-            : truncateFilePath(change.filePath)
+            ? `${truncateFilePath(change.filePath, workingDirectory)} → ${truncateFilePath(change.moveTo, workingDirectory)}`
+            : truncateFilePath(change.filePath, workingDirectory)
           : change.fileCount
             ? getI18n().t('common:toolDisplay.applyPatch.headerMultiFile', {
                 count: change.fileCount,
@@ -310,7 +447,11 @@ export function FileChangeToolDisplay({
               }),
             }}
             hideHeader={hideHeader}
-            showHeaderInput={showHeaderInput}
+            // Under a row that hides the header, each file's diff is still
+            // named by its path.
+            showHeaderInput={
+              showHeaderInput || (isDetailedView && changes.length > 1)
+            }
             contentWidth={contentWidth}
             preview={
               change.outcome === 'pending' &&

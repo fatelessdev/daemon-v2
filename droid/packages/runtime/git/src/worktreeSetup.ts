@@ -775,9 +775,11 @@ export async function setupWorktree(
     ) {
       throw error;
     }
-    // Raw git stderr is not user-facing text; it stays in the metadata.
+    // Raw git stderr is not user-facing text; it stays under the cause's
+    // `stderr`, which the log redacts for orgs whose content must stay
+    // opaque. An errorMessage here would carry it into a key the log only
+    // scrubs.
     throw new WorktreeSetupError('Failed to set up the git worktree', {
-      errorMessage: error instanceof Error ? error.message : String(error),
       cause: error,
     });
   }

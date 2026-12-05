@@ -3,7 +3,7 @@ import fs from 'fs';
 
 import treeKill from 'tree-kill';
 
-import { logInfo, logWarn } from '@factory/logging';
+import { logInfo, logWarn, logWarnOnce } from '@factory/logging';
 import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
 import {
   loadJsonFileWithBackup,
@@ -24,6 +24,7 @@ import {
 } from '@/services/backgroundExecuteWakes';
 import {
   BACKGROUND_EXIT_POLL_INTERVAL_MS,
+  UPDATE_STOP_COMPLETION_RETENTION_MS,
   WINDOWS_LIVENESS_CACHE_TTL_MS,
   WINDOWS_LIVENESS_PROBE_TIMEOUT_MS,
 } from '@/services/constants';
@@ -34,6 +35,7 @@ import {
   OwnedFamilyReapOutcome,
   ProcessExitReason,
   ProcessSource,
+  UpdateStop,
 } from '@/services/enums';
 import { ExitEnvelopeKind } from '@/services/exitCourier/enums';
 import { ExitSpool } from '@/services/exitCourier/ExitSpool';
@@ -47,6 +49,7 @@ import type {
   OwedCompletionWake,
   TrackedProcessRegistration,
 } from '@/services/types';
+import { SPAN_NAME_SUBJECT_REGEX } from '@/telemetry/agent/constants';
 import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
 import { WindowsFamilySweepOutcome } from '@/utils/enums';
 import { classifySignalSendFailure } from '@/utils/process-utils';
@@ -107,6 +110,28 @@ interface BackgroundProcessInfo {
   outputFile?: string;
   parentPid?: number;
   toolUseId?: string;
+  /**
+   * Set at launch on a command whose session is told if an update of Droid
+   * stops it, and turned by the daemon that exits for one. Absent on every
+   * other command.
+   */
+  updateStop?: UpdateStop;
+}
+
+/**
+ * The completion of a command that a daemon exiting for an update marked and
+ * the command's owner then killed, kept for the host that next loads its
+ * session. It names no owner and sits outside the tracked processes, so
+ * nothing reads it as a running process, signals its PID, or counts it as
+ * work its session waits on, whatever process the PID names by then.
+ */
+interface UpdateStopCompletion {
+  pid: number;
+  startTime: number;
+  sessionId: string;
+  toolUseId: string;
+  /** When the command's owner had killed it. */
+  stoppedAtMs: number;
 }
 
 interface BackgroundProcessRegistration {
@@ -121,6 +146,12 @@ interface BackgroundProcessRegistration {
   startToken: string | undefined;
   /** Runs once the process is no longer tracked; see `SandboxLaunch.release`. */
   release?: () => void;
+  /**
+   * Given for a command whose session is owed the completion if an update of
+   * Droid stops the command: one with its completion wake on, in a session
+   * that is not a Task child or a missions worker.
+   */
+  updateStop?: UpdateStop.OwesCompletion;
 }
 
 type OwedCompletionWakeRegistration = Omit<
@@ -137,10 +168,74 @@ function owedCommandKey(command: OwedCommand): string {
 
 interface BackgroundProcessStore {
   processes: BackgroundProcessInfo[];
+  /**
+   * The {@link UpdateStopCompletion}s. They are not validated with the store,
+   * so a damaged one never costs the tracked processes, and are read only
+   * through {@link retainedUpdateStopCompletions}.
+   */
+  updateStopCompletions?: unknown;
 }
 
 function emptyStore(): BackgroundProcessStore {
   return { processes: [] };
+}
+
+/**
+ * The completion the row of a killed command owes its session, or
+ * `undefined` unless a daemon exiting for an update had marked the row.
+ */
+function updateStopCompletion(
+  row: BackgroundProcessInfo,
+  stoppedAtMs: number
+): UpdateStopCompletion | undefined {
+  const { pid, startTime, sessionId, toolUseId } = row;
+  if (row.updateStop !== UpdateStop.Underway || !sessionId || !toolUseId) {
+    return undefined;
+  }
+  return { pid, startTime, sessionId, toolUseId, stoppedAtMs };
+}
+
+/**
+ * The stored update-stop completions still to deliver at `nowMs`: those that
+ * carry what a delivery reads and are within their retention. Every write of
+ * the list keeps only these. An entry past its retention is dropped without
+ * a log. Entries a delivery cannot read are counted in one warning per
+ * process, because every load reads the list and only a write drops them.
+ *
+ * A session's sandbox can write the store, and a completion's tool call id
+ * goes on into a wake, a turn id and log metadata. So an entry is one a
+ * delivery cannot read unless its id has the shape the agent trace requires
+ * of a tool call id, which every id a launch stores has:
+ * `call_<hash>_<slot>` for a model's call and `<uuid>-<n>` for a Script's.
+ */
+function retainedUpdateStopCompletions(
+  store: BackgroundProcessStore,
+  nowMs: number
+): UpdateStopCompletion[] {
+  const stored = store.updateStopCompletions;
+  if (!Array.isArray(stored)) return [];
+  const readable = stored.filter(
+    (
+      entry: Partial<UpdateStopCompletion> | null
+    ): entry is UpdateStopCompletion =>
+      typeof entry?.sessionId === 'string' &&
+      typeof entry.toolUseId === 'string' &&
+      SPAN_NAME_SUBJECT_REGEX.test(entry.toolUseId) &&
+      typeof entry.pid === 'number' &&
+      typeof entry.startTime === 'number' &&
+      typeof entry.stoppedAtMs === 'number'
+  );
+  if (readable.length < stored.length) {
+    logWarnOnce(
+      'unreadable-update-stop-completions',
+      '[Agent] Skipped unreadable update-stop background completions',
+      { count: stored.length - readable.length }
+    );
+  }
+  return readable.filter(
+    ({ stoppedAtMs }) =>
+      nowMs - stoppedAtMs < UPDATE_STOP_COMPLETION_RETENTION_MS
+  );
 }
 
 /** The protocol ID of a tracked process: its tool call when known. */
@@ -366,6 +461,7 @@ class BackgroundProcessTracker {
     startedAtMs = Date.now(),
     startToken,
     release,
+    updateStop,
   }: BackgroundProcessRegistration): void {
     this.mutateStore((store) => {
       // Remove if PID already exists (shouldn't happen for active processes)
@@ -379,6 +475,8 @@ class BackgroundProcessTracker {
         outputFile,
         parentPid: process.pid,
         ...(toolUseId ? { toolUseId } : {}),
+        // A preserved command outlives its droid process: no update stops it.
+        ...(updateStop && !preservedAsBackground() ? { updateStop } : {}),
       });
       return true;
     });
@@ -577,15 +675,7 @@ class BackgroundProcessTracker {
       this.notifyProcessExit(pid);
     }, BACKGROUND_EXIT_POLL_INTERVAL_MS);
     timer.unref?.();
-    if (scope && owedWake) {
-      // Re-registering replaces the hook, so each agent has one. It runs
-      // after owed-work settlement, which still counts these completions.
-      scope.processHost.registerShutdownHook(
-        'background-execute-completions',
-        () => this.abandonOwedWakes((owner) => owner === scope),
-        { priority: SHUTDOWN_HOOK_PRIORITY.ToolProcesses }
-      );
-    }
+    if (scope && owedWake) this.abandonOwedWakesWithAgent(scope);
     this.exitWatchers.set(pid, {
       timer,
       onExit,
@@ -601,6 +691,19 @@ class BackgroundProcessTracker {
           }
         : {}),
     });
+  }
+
+  /**
+   * Has an in-process agent's end abandon the wakes owed in its scope.
+   * Re-registering replaces the hook, so each agent has one. It runs after
+   * owed-work settlement, which still counts these completions.
+   */
+  private abandonOwedWakesWithAgent(scope: AgentRuntimeScope): void {
+    scope.processHost.registerShutdownHook(
+      'background-execute-completions',
+      () => this.abandonOwedWakes((owner) => owner === scope),
+      { priority: SHUTDOWN_HOOK_PRIORITY.ToolProcesses }
+    );
   }
 
   private noteOwedWakeOutput(pid: number): void {
@@ -1345,6 +1448,32 @@ class BackgroundProcessTracker {
   }
 
   /**
+   * Marks the commands that a daemon's exit for an update is about to stop:
+   * those owed a completion on such a stop whose owner is the process the
+   * daemon runs their session in, which `getSessionHostPid` names. A command
+   * that another process running a session it holds started (a terminal, an
+   * exec) outlives the exit and stays unmarked. A command of a session the
+   * daemon no longer holds stays unmarked too, although under shared agents
+   * the daemon still owns it and its exit stops it: that session is not
+   * told. It reads every owner's rows, because a session's worker owns its
+   * commands' rows, not the daemon. Throws when the store cannot be written.
+   */
+  markUpdateStopUnderway(
+    getSessionHostPid: (sessionId: string) => number | undefined
+  ): void {
+    this.mutateStore((store) => {
+      const stopping = store.processes.filter(
+        (row) =>
+          row.updateStop === UpdateStop.OwesCompletion &&
+          row.sessionId !== undefined &&
+          row.parentPid === getSessionHostPid(row.sessionId)
+      );
+      for (const row of stopping) row.updateStop = UpdateStop.Underway;
+      return stopping.length > 0;
+    });
+  }
+
+  /**
    * Kill all tracked processes owned by this CLI instance
    */
   async killAllProcesses(): Promise<number> {
@@ -1364,16 +1493,110 @@ class BackgroundProcessTracker {
     }
 
     const processes = this.getProcesses();
-    let killedCount = 0;
+    const killed: BackgroundProcessInfo[] = [];
 
     await Promise.all(
       processes.map(async (p) => {
         const success = await this.forceKillProcess(p.pid);
-        if (success) killedCount++;
+        if (success) killed.push(p);
       })
     );
 
-    return killedCount;
+    // Those a daemon exiting for an update had marked owe their sessions a
+    // completion, kept for the hosts that next load those sessions.
+    const nowMs = Date.now();
+    const stopped = killed.flatMap(
+      (row) => updateStopCompletion(row, nowMs) ?? []
+    );
+    if (stopped.length > 0) {
+      try {
+        this.mutateStore((store) => {
+          store.updateStopCompletions = [
+            ...retainedUpdateStopCompletions(store, nowMs),
+            ...stopped,
+          ];
+          return true;
+        });
+      } catch (error) {
+        // The commands are stopped all the same; their sessions are not told.
+        logWarn('[Agent] Failed to keep update-stop background completions', {
+          cause: error,
+        });
+      }
+    }
+
+    return killed.length;
+  }
+
+  /**
+   * Takes out of the store the completions a loaded session is owed for
+   * commands that were running when Droid stopped for an update, and hands
+   * each to `deliver`. Taking them is one write, so of two hosts that load
+   * the session at once only one delivers a completion. Once taken it is
+   * owed here like an exited command's, until its delivery settles: one
+   * whose delivery fails, or whose agent ends first, is not delivered again.
+   */
+  deliverUpdateStopCompletions(
+    sessionId: string,
+    deliver: (completion: UpdateStopCompletion) => Promise<void>
+  ): void {
+    const isOwedHere = (completion: UpdateStopCompletion): boolean =>
+      completion.sessionId === sessionId;
+    let taken: UpdateStopCompletion[] = [];
+    try {
+      // Nearly every load has none to take, and reads without the lock.
+      if (
+        !retainedUpdateStopCompletions(this.loadStore(), Date.now()).some(
+          isOwedHere
+        )
+      ) {
+        return;
+      }
+      this.mutateStore((store) => {
+        const retained = retainedUpdateStopCompletions(store, Date.now());
+        taken = retained.filter(isOwedHere);
+        store.updateStopCompletions = retained.filter(
+          (completion) => !isOwedHere(completion)
+        );
+        return taken.length > 0;
+      });
+    } catch (error) {
+      // What the store still holds is for the session's next load.
+      logWarn('[Agent] Failed to take update-stop background completions', {
+        sessionId,
+        cause: error,
+      });
+      return;
+    }
+    const scope = getAgentRuntimeScope();
+    if (scope && taken.length > 0) this.abandonOwedWakesWithAgent(scope);
+    for (const completion of taken) {
+      const key = owedCommandKey(completion);
+      this.exitedOwedWakes.set(key, {
+        wake: {
+          pid: completion.pid,
+          sessionId,
+          toolUseId: completion.toolUseId,
+          // The summary the model gave the call went with the stopped process.
+          summary: '',
+          startedAtMs: completion.startTime,
+          lastActivityAtMs: completion.stoppedAtMs,
+          state: OwedCompletionWakeState.Exited,
+          exitedAtMs: completion.stoppedAtMs,
+        },
+        ...(scope ? { scope } : {}),
+      });
+      void deliver(completion)
+        .catch((error: unknown) => {
+          logWarn('[Agent] Update-stop background completion delivery failed', {
+            sessionId,
+            cause: error,
+          });
+        })
+        .finally(() => {
+          this.exitedOwedWakes.delete(key);
+        });
+    }
   }
 }
 

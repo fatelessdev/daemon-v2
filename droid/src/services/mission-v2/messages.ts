@@ -181,7 +181,7 @@ const SHARED_FOLDER_DOCS_LINE =
   '- When asked for a plan, spec, design doc, proposal, or similar, write it as a Markdown doc in the shared folder.';
 
 const DOCUMENT_LINKS_LINE =
-  '- When you mention a doc in the shared folder, link it as [path/to/file.md](document://path/to/file.md) so the human can open it. (supports #heading anchors)';
+  "- When you mention a doc in the shared folder, link it as [path/to/file.md](document://path/to/file.md) so the human can open it. When you point at a part of a doc, link its heading: [file.md › Heading](document://path/to/file.md#heading), where #heading is the heading's slug.";
 
 const DOC_COMMENTS_LINE =
   '- When using the droid space comment CLI, be thoughtful whether to address and resolve a comment (requests) vs. when to reply directly (questions). Some questions may be interpreted as "change the doc so it answers the question" vs. "reply in the thread".';

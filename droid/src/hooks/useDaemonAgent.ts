@@ -62,6 +62,7 @@ import {
 } from '@/services/AskUserAnswerStore';
 import { getResumablePendingToolItems } from '@/services/ConversationStateManager';
 import {
+  getAuthenticationFailureMessage,
   getMessageSendErrorMessage,
   getSessionCreationErrorMessage,
   getSettingsUpdateErrorMessage,
@@ -355,9 +356,11 @@ export function useDaemonAgent({
   const {
     pendingConfirmation,
     pendingConfirmationRequestId,
-    pendingConfirmationDraft,
+    pendingConfirmationFormKey,
+    confirmationDraftFor,
     pendingPermissionCount,
     pendingPermissionTotal,
+    waitingPermissionToolIds,
     answerPermission,
     clearPermissionQueue,
     clearResolvedPermission,
@@ -1185,14 +1188,16 @@ export function useDaemonAgent({
             ? undefined
             : getMissingSessionCwd(e);
           if (pendingDaemonLoadSessionIdRef.current === pendingLoadId) {
-            const refused = isDaemonRefusal(e);
+            const refused =
+              isDaemonRefusal(e) || getAuthenticationFailureMessage(e) !== null;
             // Remote history must never fall back to a local daemon, and a
             // create for a stored session whose folder is missing can only
             // be refused: both stay pending, so the next attempt is this
-            // load again. A refused local load stays pending too, so the
-            // next send asks again, since the refusal lasts only as long as
-            // its cause. Other local failures retain their existing
-            // continuation path after a notice.
+            // load again. A local load the daemon refused, or one refused
+            // over the credential, stays pending too, so the next send asks
+            // again, since the refusal lasts only as long as its cause. Other
+            // local failures retain their existing continuation path after a
+            // notice.
             if (missingFolder !== undefined) {
               missingFolderSessionIdRef.current = pendingLoadId;
             } else if (
@@ -2100,9 +2105,11 @@ export function useDaemonAgent({
     loadConversationHistory: loadConversationHistoryFromSession,
     pendingConfirmation,
     pendingConfirmationRequestId,
-    pendingConfirmationDraft,
+    pendingConfirmationFormKey,
+    confirmationDraftFor,
     pendingPermissionCount,
     pendingPermissionTotal,
+    waitingPermissionToolIds,
     mcpAuthPending,
     prepareMessagesWithCaching,
     isAgentRunning,

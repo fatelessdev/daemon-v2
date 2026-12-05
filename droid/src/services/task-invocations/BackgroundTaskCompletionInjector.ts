@@ -15,6 +15,7 @@ import {
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { AgentTurnOutcomeDisputedError } from '@factory/runtime/session-paths';
 import { findErrorCause, isDiskFullErrno } from '@factory/utils/errors';
+import { withTimeout } from '@factory/utils/function';
 import { buildTaskCompletionTurnMessageId } from '@factory/utils/session';
 import { sleep } from '@factory/utils/time';
 
@@ -31,6 +32,7 @@ import {
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { DiskAdmissionRefusedError } from '@/runtime/agent/errors';
 import { ChildSessionNotificationKind } from '@/services/daemon/enums';
+import { SessionTurnHostReleasedError } from '@/services/daemon/errors';
 import {
   classifyChildSessionNotification,
   isChildProgressNotification,
@@ -75,6 +77,8 @@ import type {
   TaskProducer,
 } from '@/services/task-invocations/types';
 import { isSameStoppedScriptCalls } from '@/utils/agentTurnCompletion';
+import { SHUTDOWN_HOOK_PRIORITY } from '@/utils/constants';
+import { getShutdownCoordinator } from '@/utils/shutdownCoordinator';
 
 import type { DaemonSessionNotificationParams } from '@factory/droid-sdk-core/protocol/daemon';
 import type { ClientRequestAttribution } from '@factory/droid-sdk-core/protocol/shared';
@@ -252,6 +256,64 @@ const INJECTION_MAX_ATTEMPTS = 3;
 const INJECTION_RETRY_DELAY_MS = 2_000;
 const INJECTION_RECONCILIATION_DELAY_MS = 2_000;
 const INJECTION_RECONCILIATION_MAX_DELAY_MS = 30_000;
+/**
+ * How long an exiting process waits for the Task completions it is
+ * delivering to be sent to the daemon.
+ */
+const EXIT_HANDOFF_TIMEOUT_MS = 5_000;
+
+/**
+ * Deliveries whose current attempt has not sent its turn to the daemon yet.
+ * An exiting worker waits on them before its daemon client closes: the
+ * daemon forwards the turn to the session's current worker, which is the
+ * exiting one and never answers, so being sent is all the exit can wait for.
+ * The daemon redelivers the turn to the session's next worker.
+ */
+function createExitHandoffs(): {
+  owe: (delivery: object) => void;
+  settle: (delivery: object) => void;
+} {
+  const pending = new Set<object>();
+  let changed = Promise.withResolvers<void>();
+  let hookRegistered = false;
+
+  async function drain(): Promise<void> {
+    const sent = (async () => {
+      while (pending.size > 0) await changed.promise;
+    })();
+    try {
+      await withTimeout(sent, EXIT_HANDOFF_TIMEOUT_MS);
+    } catch {
+      logWarn(
+        '[Agent] Exit stopped waiting to hand Task completions to the daemon',
+        { count: pending.size }
+      );
+    }
+  }
+
+  return {
+    owe(delivery: object): void {
+      pending.add(delivery);
+      if (hookRegistered) return;
+      hookRegistered = true;
+      getShutdownCoordinator().registerHook(
+        'background-task-completion-handoff',
+        drain,
+        {
+          priority: SHUTDOWN_HOOK_PRIORITY.TaskCompletionHandoff,
+          timeoutMs: EXIT_HANDOFF_TIMEOUT_MS,
+        }
+      );
+    },
+    settle(delivery: object): void {
+      if (!pending.delete(delivery)) return;
+      changed.resolve();
+      changed = Promise.withResolvers();
+    },
+  };
+}
+
+const exitHandoffs = createExitHandoffs();
 
 function getReconciliationDelay(failedAttempts: number): number {
   return Math.min(
@@ -398,6 +460,11 @@ interface BackgroundTaskCompletionInjectorDeps {
     text: string;
     /** Consulted immediately before the turn is handed to the parent's host. */
     admit: () => boolean;
+    /**
+     * Called as the turn is sent to a daemon, before it answers; never for a
+     * host in this process.
+     */
+    onDispatched?: () => void;
   }) => Promise<void>;
   /** Whether the parent's host has queued a turn in delivery to it. */
   isParentTurnQueued: typeof isSessionTurnQueued;
@@ -503,6 +570,7 @@ function buildDefaultDeps(): BackgroundTaskCompletionInjectorDeps {
       text,
       requestAttribution,
       admit,
+      onDispatched,
     }) => {
       await deliverSessionTurn({
         client: getTuiDaemonAdapter(),
@@ -514,6 +582,7 @@ function buildDefaultDeps(): BackgroundTaskCompletionInjectorDeps {
         visibility: MessageVisibility.LLMOnly,
         survivesProcess: true,
         admit,
+        onDispatched,
       });
     },
     isParentTurnQueued: isSessionTurnQueued,
@@ -617,6 +686,9 @@ export class BackgroundTaskCompletionInjector {
   >();
 
   private unregisterChildActivitySource?: () => void;
+
+  /** This injector's deliveries an exit may wait on; see {@link exitHandoffs}. */
+  private readonly exitDeliveries = new Set<object>();
 
   constructor(deps: BackgroundTaskCompletionInjectorDeps = buildDefaultDeps()) {
     this.deps = deps;
@@ -1786,6 +1858,9 @@ export class BackgroundTaskCompletionInjector {
     this.awaitedChildActivityByChild.clear();
     this.owedScriptRunsByParent.clear();
     this.unregisterChildActivitySource?.();
+    // A disposed injector delivers nothing more, so no exit waits on it.
+    for (const delivery of this.exitDeliveries) exitHandoffs.settle(delivery);
+    this.exitDeliveries.clear();
     for (const taskInvocationId of this.deliveryStateByInvocation.keys()) {
       this.clearDeliveryState(taskInvocationId);
     }
@@ -2373,10 +2448,44 @@ export class BackgroundTaskCompletionInjector {
     standing: TurnCompletion;
     finalOutput: string;
   }): Promise<boolean> {
+    const delivery = {};
+    this.exitDeliveries.add(delivery);
+    try {
+      return await this.deliverWithRetry({
+        flight,
+        invocation,
+        state,
+        told: standing,
+        finalOutput,
+        delivery,
+      });
+    } finally {
+      this.exitDeliveries.delete(delivery);
+      exitHandoffs.settle(delivery);
+    }
+  }
+
+  private async deliverWithRetry({
+    flight,
+    invocation,
+    state,
+    told: standing,
+    finalOutput,
+    delivery,
+  }: {
+    flight: InjectionFlight;
+    invocation: TaskInvocationState;
+    state: InvocationDeliveryState;
+    told: TurnCompletion;
+    finalOutput: string;
+    delivery: object;
+  }): Promise<boolean> {
     const { parentSessionId, childSessionId } = flight;
     let told = standing;
     for (let attempt = 1; attempt <= INJECTION_MAX_ATTEMPTS; attempt++) {
       if (!this.ownsDelivery(invocation.taskInvocationId, state)) return true;
+      const attemptState = { sent: false };
+      exitHandoffs.owe(delivery);
       try {
         const moved = await this.deliverEnding({
           flight,
@@ -2384,6 +2493,10 @@ export class BackgroundTaskCompletionInjector {
           state,
           told,
           finalOutput,
+          onDispatched: () => {
+            attemptState.sent = true;
+            exitHandoffs.settle(delivery);
+          },
         });
         state.consecutiveRefusals = 0;
         if (!moved) return true;
@@ -2395,6 +2508,15 @@ export class BackgroundTaskCompletionInjector {
         // A flight that lost delivery ownership while the parent refused it
         // must not count against, or untrack, the owner that replaced it.
         if (!this.ownsDelivery(invocation.taskInvocationId, state)) return true;
+        if (attemptState.sent && getShutdownCoordinator().exitSignal.aborted) {
+          // The exit closed the daemon client after the turn was sent. The
+          // daemon has it, and the completion stays owed here.
+          logInfo('[Agent] Handed a Task completion to the daemon at exit', {
+            sessionId: childSessionId,
+            baseSessionId: parentSessionId,
+          });
+          return false;
+        }
         state.consecutiveRefusals = isLastingRefusal(error)
           ? state.consecutiveRefusals + 1
           : 0;
@@ -2435,6 +2557,11 @@ export class BackgroundTaskCompletionInjector {
           attempt,
           cause: error,
         });
+        // The parent's host let go of the session, which an exiting process
+        // does well within a retry delay: send the completion to the daemon
+        // now, while the exit waits for it.
+        if (error instanceof SessionTurnHostReleasedError) continue;
+        exitHandoffs.settle(delivery);
         await sleep(INJECTION_RETRY_DELAY_MS);
       }
     }
@@ -2453,18 +2580,21 @@ export class BackgroundTaskCompletionInjector {
     state,
     told,
     finalOutput,
+    onDispatched,
   }: {
     flight: InjectionFlight;
     invocation: TaskInvocationState;
     state: InvocationDeliveryState;
     told: TurnCompletion;
     finalOutput: string;
+    onDispatched: () => void;
   }): Promise<TurnCompletion | undefined> {
     const { taskInvocationId } = invocation;
     let moved: TurnCompletion | undefined;
     // The default end-of-turn queue placement defers the message when the
     // parent is mid-turn instead of interrupting it.
     await this.deps.deliverToParent({
+      onDispatched,
       requestAttribution: state.producer?.requestAttribution,
       parentSessionId,
       messageId: buildTaskCompletionTurnMessageId(taskInvocationId),

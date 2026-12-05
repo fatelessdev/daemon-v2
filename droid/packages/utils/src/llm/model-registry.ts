@@ -4108,6 +4108,7 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     billingPool: BillingPool.Core,
     images: true,
     pdf: false,
+    systemPromptReminders: [ModelSystemPromptReminder.BoundedValidation],
     // Baseten's served context is 1000k, below the native 1,048,576.
     // Fireworks' Pro example reserves 131,072 output tokens. Keep that
     // reserve inside the shared window rather than advertising it as input.
@@ -4947,7 +4948,10 @@ export const MODEL_REGISTRY = withChatModelDefaults({
     billingPool: BillingPool.Core,
     images: false,
     pdf: false,
-    systemPromptReminders: [ModelSystemPromptReminder.ParallelToolCalls],
+    systemPromptReminders: [
+      ModelSystemPromptReminder.ParallelToolCalls,
+      ModelSystemPromptReminder.BoundedValidation,
+    ],
     contextLimits: combinedWindowLimits(1_040_000, 131_072),
     disabledForPilots: false,
     // Fireworks: $1.40/M input and $4.40/M output

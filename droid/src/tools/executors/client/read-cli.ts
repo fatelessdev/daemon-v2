@@ -7,6 +7,7 @@ import mime from 'mime';
 import { ToolExecutionErrorType } from '@factory/common/session';
 import { ReadCliParams } from '@factory/droid-core/tools/definitions';
 import {
+  DEFAULT_READ_LIMIT,
   MAX_IMAGE_SIZE_BYTES,
   MAX_PDF_PAGES,
   MAX_PDF_SIZE_BYTES,
@@ -493,7 +494,9 @@ export class ReadCliExecutor implements ClientToolExecutor<
     const offset = Math.trunc(parameters.offset ?? 1);
     const limit = Math.trunc(
       parameters.limit ??
-        (dependencies.programmaticExecution ? Number.POSITIVE_INFINITY : 2400)
+        (dependencies.programmaticExecution
+          ? Number.POSITIVE_INFINITY
+          : DEFAULT_READ_LIMIT)
     );
     const zeroBasedOffset = offset > 0 ? offset - 1 : offset;
 

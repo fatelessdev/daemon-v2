@@ -1,10 +1,22 @@
+import { SESSION_TAG_REVIEW_GUIDELINES_CONTEXT } from '@factory/common/session';
+import { logWarn } from '@factory/logging';
 import { validateSkillDefinition } from '@factory/utils/frontmatter';
-import { sanitizeSkillName } from '@factory/utils/skills';
+import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { escapeSkillTokens, sanitizeSkillName } from '@factory/utils/skills';
 
+import { getSessionService } from '@/services/SessionService';
 import {
   CUSTOM_REVIEW_GUIDELINES_DIRECTIVE,
   CUSTOM_SECURITY_REVIEW_GUIDELINES_DIRECTIVE,
 } from '@/skills/review/constants';
+import { readRootReviewMd } from '@/skills/review/reviewMdSource';
+import {
+  formatSkippedGuidelineNote,
+  wrapGuidelineContent,
+} from '@/utils/agentsMdGuidelines';
+import { DynamicContextDiscovery } from '@/utils/dynamicContextDiscovery';
+import { GuidelineTag } from '@/utils/enums';
+import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
 
 import type { Skill } from '@factory/common/settings';
 import type { SkillInfo } from '@factory/droid-sdk-core/protocol/droid';
@@ -146,4 +158,131 @@ export function injectCustomSecurityReviewGuidelines(
     SECURITY_REVIEW_GUIDELINES_SKILL_NAME,
     CUSTOM_SECURITY_REVIEW_GUIDELINES_DIRECTIVE
   );
+}
+
+const MAX_REVIEW_GUIDELINES_SIZE = 150_000;
+const REVIEW_GUIDELINES_TRUNCATION_NOTE = `... [truncated - guidelines exceed ${MAX_REVIEW_GUIDELINES_SIZE} character limit]`;
+const REVIEW_GUIDELINES_TRUNCATION_OVERHEAD = wrapGuidelineContent(
+  GuidelineTag.Review,
+  '',
+  { maxContentChars: 0, note: REVIEW_GUIDELINES_TRUNCATION_NOTE }
+).length;
+
+function sanitizeReviewMdSegment(
+  segment: string,
+  escapeSkillTokensForPrompt: boolean
+): string {
+  const sanitized = escapeUserMessageSystemTags(scrubSecrets(segment));
+  return escapeSkillTokensForPrompt ? escapeSkillTokens(sanitized) : sanitized;
+}
+
+/**
+ * Loads root `REVIEW.md` for `cwd`, formats it within budget, and appends it
+ * to the `review` skill prompt.
+ */
+export async function injectReviewMdGuidelines(
+  reviewSystemPrompt: string,
+  cwd?: string,
+  options?: { escapeSkillTokensForPrompt?: boolean }
+): Promise<{
+  prompt: string;
+  includedFilePaths: string[];
+}> {
+  const read = await readRootReviewMd(cwd);
+  if (read.status === 'missing') {
+    return { prompt: reviewSystemPrompt, includedFilePaths: [] };
+  }
+
+  const shouldEscapeTokens = options?.escapeSkillTokensForPrompt === true;
+  const header = sanitizeReviewMdSegment(
+    `## ${read.filePath}\n`,
+    shouldEscapeTokens
+  );
+
+  let body: string;
+  let includedFilePaths: string[] = [];
+  if (read.status === 'skipped') {
+    body = sanitizeReviewMdSegment(
+      formatSkippedGuidelineNote(read.reason, read.fileName),
+      shouldEscapeTokens
+    );
+  } else {
+    const content = sanitizeReviewMdSegment(
+      read.content.trimEnd(),
+      shouldEscapeTokens
+    );
+    const wrapped = wrapGuidelineContent(GuidelineTag.Review, content);
+    if (header.length + wrapped.length > MAX_REVIEW_GUIDELINES_SIZE) {
+      body = wrapGuidelineContent(GuidelineTag.Review, content, {
+        maxContentChars: Math.max(
+          0,
+          MAX_REVIEW_GUIDELINES_SIZE -
+            header.length -
+            REVIEW_GUIDELINES_TRUNCATION_OVERHEAD
+        ),
+        note: REVIEW_GUIDELINES_TRUNCATION_NOTE,
+      });
+      logWarn('Review guidelines truncated due to size limit', {
+        fileCount: 1,
+      });
+    } else {
+      body = wrapped;
+      includedFilePaths = [read.filePath];
+    }
+  }
+
+  return {
+    prompt: appendDirective(reviewSystemPrompt, `${header}${body}`),
+    includedFilePaths,
+  };
+}
+
+function activateLocalReviewGuidelinesContext(sessionId?: string | null): void {
+  const sessionService = getSessionService();
+  if (sessionId && sessionId !== sessionService.getCurrentSessionId()) {
+    return;
+  }
+  const tags = sessionService.getCurrentSessionTags();
+  if (tags?.some((tag) => tag.name === SESSION_TAG_REVIEW_GUIDELINES_CONTEXT)) {
+    return;
+  }
+  try {
+    sessionService.patchTags({ [SESSION_TAG_REVIEW_GUIDELINES_CONTEXT]: {} });
+  } catch (error) {
+    logWarn('Failed to stamp review-guidelines-context session tag', { error });
+  }
+}
+
+/**
+ * Applies custom `review-guidelines` and root `REVIEW.md` to a `review` skill
+ * prompt, stamps `SESSION_TAG_REVIEW_GUIDELINES_CONTEXT` on the active session,
+ * and seeds `DynamicContextDiscovery` with any eagerly loaded root `REVIEW.md`.
+ */
+export async function activateReviewSkillGuidelines({
+  systemPrompt,
+  allSkills,
+  cwd,
+  sessionId,
+  signal,
+}: {
+  systemPrompt: string;
+  allSkills: readonly Skill[];
+  cwd?: string;
+  sessionId?: string | null;
+  signal?: AbortSignal;
+}): Promise<string> {
+  const withCustomSkill = injectCustomReviewGuidelines(systemPrompt, allSkills);
+  const reviewMd = await injectReviewMdGuidelines(withCustomSkill, cwd);
+  if (signal?.aborted) {
+    return reviewMd.prompt;
+  }
+  activateLocalReviewGuidelinesContext(sessionId);
+  if (reviewMd.includedFilePaths.length > 0) {
+    DynamicContextDiscovery.getInstance().seedLoadedGuidelines(
+      reviewMd.includedFilePaths,
+      [],
+      GuidelineTag.Review
+    );
+  }
+  return reviewMd.prompt;
 }

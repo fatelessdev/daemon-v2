@@ -15,6 +15,7 @@ import { getAllSkills } from '@/skills/builtin';
 import {
   injectCustomReviewGuidelines,
   injectRemoteCustomReviewGuidelines,
+  injectReviewMdGuidelines,
 } from '@/skills/review/customGuidelines';
 
 const SUGGESTION_BEGIN = '<!-- BEGIN_SUGGESTION_RULES -->';
@@ -32,6 +33,8 @@ interface ReviewMessageConfig {
   includeSuggestions?: boolean;
   /** A droid on another machine, whose repository's guidelines apply. */
   remoteSessionId?: string;
+  /** Skip foreground root `REVIEW.md` injection (e.g. Droids launcher composer). */
+  skipRootReviewMd?: boolean;
 }
 
 /**
@@ -102,7 +105,9 @@ const REVIEW_SKILL_INVALID_MESSAGE =
 const REVIEW_SKILL_DISABLED_MESSAGE =
   'The review skill is disabled. Re-enable it in /skills (or remove it from disabledSkills in settings.json) to use /review.';
 
-async function loadLocalReviewSkill(): Promise<LoadedReviewSkill> {
+async function loadLocalReviewSkill(
+  skipRootReviewMd?: boolean
+): Promise<LoadedReviewSkill> {
   const allSkills = await getAllSkills();
   const skill = allSkills.find(
     (s) => sanitizeSkillName(s.metadata.name) === 'review'
@@ -120,10 +125,21 @@ async function loadLocalReviewSkill(): Promise<LoadedReviewSkill> {
   if (skill.metadata.enabled === false) {
     throw new Error(REVIEW_SKILL_DISABLED_MESSAGE);
   }
+  const withCustomSkill = injectCustomReviewGuidelines(
+    skill.systemPrompt,
+    allSkills
+  );
+  const prompt = skipRootReviewMd
+    ? withCustomSkill
+    : (
+        await injectReviewMdGuidelines(withCustomSkill, undefined, {
+          escapeSkillTokensForPrompt: true,
+        })
+      ).prompt;
   return {
     name: skill.metadata.name,
     filePath: skill.filePath,
-    prompt: injectCustomReviewGuidelines(skill.systemPrompt, allSkills),
+    prompt,
   };
 }
 
@@ -171,11 +187,12 @@ async function loadRemoteReviewSkill(
 
 async function loadReviewSkill(
   includeSuggestions: boolean,
-  remoteSessionId: string | undefined
+  remoteSessionId: string | undefined,
+  skipRootReviewMd?: boolean
 ): Promise<{ name: string; filePath: string; content: string }> {
   const { name, filePath, prompt } = remoteSessionId
     ? await loadRemoteReviewSkill(remoteSessionId)
-    : await loadLocalReviewSkill();
+    : await loadLocalReviewSkill(skipRootReviewMd);
   return {
     name,
     filePath,
@@ -257,7 +274,8 @@ export async function generateReviewMessage(
   const includeSuggestions = config.includeSuggestions === true;
   const skill = await loadReviewSkill(
     includeSuggestions,
-    config.remoteSessionId
+    config.remoteSessionId,
+    config.skipRootReviewMd
   );
 
   // The skill block marks the load in the history of whichever session

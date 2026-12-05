@@ -39,6 +39,39 @@ export const GIT_GLOBAL_VALUE_OPTIONS: ReadonlySet<string> = new Set([
   '--config-env',
 ]);
 
+/**
+ * Global options that run a git read the way the daemon runs its own
+ * (`git-diff-data-builder.ts`): no optional index writes, no fsmonitor, no
+ * external diff. Repository config can also point the pager and signature
+ * verification at a program, so those are off too, and hooks are off because
+ * diff's index refresh fires `post-index-change`. `protocol.allow=never`
+ * denies transport by default; `protocol.<name>.allow` can override it.
+ * `-m` and `--diff-merges=on` take their format from `log.diffMerges`,
+ * which repository config can set to `remerge`, running its merge drivers.
+ */
+export const SAFE_GIT_READ_GLOBAL_OPTIONS = [
+  '--no-pager',
+  '--no-optional-locks',
+  '-c',
+  'core.fsmonitor=false',
+  '-c',
+  'diff.external=',
+  '-c',
+  'log.showSignature=false',
+  '-c',
+  'gpg.program=false',
+  '-c',
+  'gpg.ssh.program=false',
+  '-c',
+  'gpg.x509.program=false',
+  '-c',
+  'core.hooksPath=/dev/null',
+  '-c',
+  'protocol.allow=never',
+  '-c',
+  'log.diffMerges=separate',
+] as const;
+
 /** Characters of a commit SHA shown wherever a commit is named in the UI. */
 export const SHORT_COMMIT_SHA_LENGTH = 7;
 

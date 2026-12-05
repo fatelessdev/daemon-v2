@@ -22,7 +22,7 @@ import {
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException } from '@factory/logging';
 import { FetchError } from '@factory/logging/errors';
-import { McpSettingsManager } from '@factory/runtime/settings';
+import { McpSettingsManager, SettingsManager } from '@factory/runtime/settings';
 import { connectorRateLimitWaitSeconds } from '@factory/utils/connectors';
 import {
   formatMcpAuthCompletionMessage,
@@ -62,6 +62,7 @@ import type {
 import {
   buildServerListEntries,
   buildServerListFromDaemon,
+  getAddTakenServerNames,
 } from '@/commands/mcp/views/utils';
 import { COLORS } from '@/components/chat/themedColors';
 import { KeypressLayer } from '@/contexts/enums';
@@ -1071,21 +1072,28 @@ export function McpNavigator({
     [actionInProgress, sessionId, addEphemeralSystemMessage]
   );
 
+  const canToggleServerTools = useCallback(
+    (serverName: string) =>
+      servers.find((item) => item.name === serverName)?.memberCanChangeTools ??
+      true,
+    [servers]
+  );
+
   const handleOverviewToggleTool = useCallback(
     async (serverName: string, toolName: string) => {
-      if (actionInProgress) return;
+      if (actionInProgress || !canToggleServerTools(serverName)) return;
       const tool = tools.find(
         (item) => item.serverName === serverName && item.name === toolName
       );
       const isCurrentlyDisabled = tool ? !tool.isEnabled : false;
       await handleToggleTool({ serverName, toolName, isCurrentlyDisabled });
     },
-    [actionInProgress, tools, handleToggleTool]
+    [actionInProgress, canToggleServerTools, tools, handleToggleTool]
   );
 
   const handleOverviewToggleServer = useCallback(
     async (serverName: string) => {
-      if (actionInProgress) return;
+      if (actionInProgress || !canToggleServerTools(serverName)) return;
       setActionInProgress(true);
 
       try {
@@ -1128,19 +1136,30 @@ export function McpNavigator({
         setActionInProgress(false);
       }
     },
-    [actionInProgress, tools, sessionId, addEphemeralSystemMessage, loadData]
+    [
+      actionInProgress,
+      canToggleServerTools,
+      tools,
+      sessionId,
+      addEphemeralSystemMessage,
+      loadData,
+    ]
   );
 
   const handleOverviewToggleAll = useCallback(async () => {
     if (actionInProgress) return;
+    const toggleableTools = tools.filter((tool) =>
+      canToggleServerTools(tool.serverName)
+    );
+    if (toggleableTools.length === 0) return;
     setActionInProgress(true);
 
     try {
       const adapter = getTuiDaemonAdapter();
-      const allEnabled = tools.every((tool) => tool.isEnabled);
+      const allEnabled = toggleableTools.every((tool) => tool.isEnabled);
 
       const results = await Promise.allSettled(
-        tools.map((tool) =>
+        toggleableTools.map((tool) =>
           adapter.toggleMcpTool(
             sessionId,
             tool.serverName,
@@ -1171,7 +1190,11 @@ export function McpNavigator({
         void loadData();
       } else {
         setTools((prev) =>
-          prev.map((tool) => ({ ...tool, isEnabled: !allEnabled }))
+          prev.map((tool) =>
+            canToggleServerTools(tool.serverName)
+              ? { ...tool, isEnabled: !allEnabled }
+              : tool
+          )
         );
       }
     } catch (error) {
@@ -1180,7 +1203,14 @@ export function McpNavigator({
     } finally {
       setActionInProgress(false);
     }
-  }, [actionInProgress, tools, sessionId, addEphemeralSystemMessage, loadData]);
+  }, [
+    actionInProgress,
+    canToggleServerTools,
+    tools,
+    sessionId,
+    addEphemeralSystemMessage,
+    loadData,
+  ]);
 
   const handleAddFromRegistry = useCallback(
     async (selected: RegistryServer) => {
@@ -1198,9 +1228,7 @@ export function McpNavigator({
       }
       if (!registryServer.type) return;
 
-      const existingServerNames = servers.map((s) =>
-        normalizeServerName(s.name).toLowerCase()
-      );
+      const existingServerNames = getAddTakenServerNames(servers);
       if (
         existingServerNames.includes(
           normalizeServerName(registryServer.name).toLowerCase()
@@ -1408,6 +1436,9 @@ export function McpNavigator({
     ) {
       if (mcpLoadState !== McpLoadState.Loading) void loadData();
       void refreshConnectorsRef.current?.();
+      // Otherwise an account change arrives only on the timed refresh. A list
+      // that changes reloads the servers, which reports MCP status here.
+      void SettingsManager.getInstance().refreshUserCloudMcpServers();
       return true;
     }
 
@@ -1599,6 +1630,7 @@ export function McpNavigator({
         <ToolDetailView
           serverName={serverName}
           tool={tool}
+          canToggleTool={canToggleServerTools(serverName)}
           onSelectAction={(action) =>
             handleSelectToolAction(serverName, toolName, action)
           }
@@ -1615,6 +1647,7 @@ export function McpNavigator({
           onToggleTool={handleOverviewToggleTool}
           onToggleServer={handleOverviewToggleServer}
           onToggleAll={handleOverviewToggleAll}
+          canToggleServerTools={canToggleServerTools}
           onViewToolDetail={(serverName, toolName) => {
             pushView({
               type: ViewType.ToolDetail,
@@ -1626,9 +1659,7 @@ export function McpNavigator({
     }
 
     case ViewType.AddServer: {
-      const existingServerNames = servers.map((s) =>
-        normalizeServerName(s.name).toLowerCase()
-      );
+      const existingServerNames = getAddTakenServerNames(servers);
 
       return withBusyNotice(
         <AddServerView

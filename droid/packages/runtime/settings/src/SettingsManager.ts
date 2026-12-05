@@ -211,6 +211,7 @@ import {
   withoutWrittenGeneralSettings,
 } from './SettingsResolver';
 import { resolveOrgSettingsSource } from './startupTelemetry';
+import { userCloudMcpServers } from './UserCloudMcpServers';
 import { resolveSettingsFileLockPath } from './userSettingsFiles';
 
 import type { IdentityResolution } from '../../auth/src';
@@ -585,6 +586,14 @@ type OrgValue =
 /** A value a commit assigns: content, with its receipt when borrowed. */
 type CommittedOrgValue = Extract<OrgValue, { settings: Settings }>;
 
+/** The user servers (cloud) level: remote, so only a full resolution has it. */
+function userCloudMcpServersSettings(): Settings {
+  const servers = userCloudMcpServers.servers;
+  return Object.keys(servers).length > 0
+    ? { mcp: { mcpServers: { ...servers } } }
+    : {};
+}
+
 /**
  * The settings the org level serves: its content, `{}` while provisional,
  * and none while cold or released.
@@ -827,6 +836,15 @@ function isRemoteOrgSettingsSource(source: OrgSettingsSource): boolean {
   return source === 'api' || source === 'custom-url';
 }
 
+/**
+ * Whether the member's user servers (cloud) are asked for under `source`.
+ * Airgap cannot reach Prem, e2e runs must not depend on it, and without an
+ * API base URL there is nothing to ask.
+ */
+function loadsUserCloudMcpServers(source: OrgSettingsSource): boolean {
+  return source !== 'airgap' && source !== 'e2e' && source !== 'unconfigured';
+}
+
 // Module-level factories: FolderSettingsSource shares one folder (and one
 // watcher) per factory and path, and a per-call closure would defeat that.
 const createAgentSettingsFolder: SettingsFolderFactory = (folderPath) =>
@@ -876,6 +894,62 @@ export class SettingsManager extends EventEmitter {
   }
 
   private principalEpoch = 0;
+
+  private unsubscribeUserCloudMcpServers: (() => void) | null = null;
+
+  private orgLoadSettled = false;
+
+  /** Set while this manager retires a principal, which it announces itself. */
+  private retiringPrincipal = false;
+
+  private followUserCloudMcpServers(): void {
+    if (this.unsubscribeUserCloudMcpServers || this.disposed) return;
+    this.unsubscribeUserCloudMcpServers = userCloudMcpServers.subscribe(() => {
+      this.invalidateResolved();
+      if (this.retiringPrincipal) return;
+      this.emitSettingsChanged({
+        level: SettingsLevel.User,
+        fromFactoryAccount: true,
+      });
+    });
+  }
+
+  /**
+   * Asks the Factory account for the member's user servers (cloud) again,
+   * unless the org source rules them out. Never rejects.
+   */
+  async refreshUserCloudMcpServers(): Promise<void> {
+    if (this.disposed || !userCloudMcpServers.hasSource()) return;
+    if (!loadsUserCloudMcpServers(await this.resolveOrgSource())) return;
+    this.followUserCloudMcpServers();
+    await userCloudMcpServers.refresh();
+  }
+
+  /**
+   * Joins the first answer for the member's user servers (cloud) under the
+   * current principal, so a turn that starts now has them in its settings.
+   * It joins the request the first resolution sends, or sends that one
+   * request itself. It resolves at once when an answer came since the last
+   * principal change or when the org source rules the list out. Bounded by
+   * the same budget as the org settings join; false when the budget ended
+   * the wait. Never rejects.
+   */
+  async waitForUserCloudMcpServers(): Promise<boolean> {
+    try {
+      await withTimeout(
+        this.startUserCloudMcpServersLoad(this.resolveOrgSource()),
+        MANAGED_SETTINGS_REMOTE_TIMEOUT_MS
+      );
+      return true;
+    } catch (error) {
+      // The load itself never rejects, so only the budget ends the wait.
+      logWarn(
+        '[SettingsManager] User servers (cloud) list outlived the turn join budget; the turn starts without it',
+        { timeout: MANAGED_SETTINGS_REMOTE_TIMEOUT_MS, cause: error }
+      );
+      return false;
+    }
+  }
 
   /**
    * How many times this manager has retired what it derived from a
@@ -986,7 +1060,8 @@ export class SettingsManager extends EventEmitter {
   // honors it behind a value without authority, which a degraded completion
   // leaves retry-eligible. Cleared by an authoritative commit, a reset, and
   // the release of the borrowed answer it paced; explicit re-pulls
-  // (refetchOrgSettings) bypass it.
+  // (refetchOrgSettings) and a session start's one ask
+  // (askOrgPolicyForSessionStart) bypass it.
   private orgRetryFloorStartedAtMs: number | null = null;
 
   private orgSettingsAuthGeneration = 0;
@@ -1163,6 +1238,8 @@ export class SettingsManager extends EventEmitter {
     this.sharedOrgPolicySubscription = undefined;
     this.unsubscribeAuthChanges?.();
     this.unsubscribeAuthChanges = null;
+    this.unsubscribeUserCloudMcpServers?.();
+    this.unsubscribeUserCloudMcpServers = null;
     // A disposed loader may finish for other subscribers, but not commit
     // back into this manager, retry, or reinstall listeners.
     this.orgSettingsInflight = null;
@@ -2154,7 +2231,15 @@ export class SettingsManager extends EventEmitter {
     this.dynamicConfigInflight = null;
     this.dynamicConfigRecovery = null;
     this.principalEpoch += 1;
+    // The caller announces the end once its last write is done.
+    this.retiringPrincipal = true;
+    try {
+      userCloudMcpServers.retire();
+    } finally {
+      this.retiringPrincipal = false;
+    }
     this.invalidateResolved();
+    void this.refreshUserCloudMcpServers();
   }
 
   /**
@@ -2369,6 +2454,47 @@ export class SettingsManager extends EventEmitter {
     // grants no authority; the revalidation behind it does when it publishes.
     await this.getOrStartOrgLoad();
     await this.sharedOrgPolicySubscription?.source.revalidation();
+  }
+
+  /**
+   * Asks for org policy once for a session about to start, when a failed
+   * load left the manager without authority (degraded): past the retry
+   * floor, which paces reads, not session starts. A one-shot process makes
+   * one session, so a startup failure would otherwise leave that session
+   * degraded for its whole run. Waits for the load up to
+   * ORG_SETTINGS_COLD_WAIT_MS even while a saved policy is served, since the
+   * session records the policy it starts under; an answer after that still
+   * commits. A borrowed answer the shared owner serves stale is no answer:
+   * the wait covers the revalidation behind it, as ensureFreshOrgSettings
+   * joins it. A failure starts the floor again. A sticky 401/403 asks
+   * nothing until re-auth, and an answer that lands after a credential
+   * change is dropped like any load that change superseded. Resolves whether
+   * it ran a load: a request, or what stands in for one (a matching answer
+   * another process saved, a credential that could not be read).
+   */
+  async askOrgPolicyForSessionStart(): Promise<boolean> {
+    if (
+      this.disposed ||
+      this.orgSettingsAuthFailed ||
+      this.orgSettingsAuthority !== OrgPolicyAuthority.Degraded
+    ) {
+      return false;
+    }
+    try {
+      await withTimeout(
+        this.getOrStartOrgLoad().then(() =>
+          this.sharedOrgPolicySubscription?.source.revalidation()
+        ),
+        ORG_SETTINGS_COLD_WAIT_MS
+      );
+    } catch (error) {
+      if (!isTimeoutError(error)) throw error;
+      logWarn(
+        '[SettingsManager] Org policy ask for a session start exceeded its wait; the session starts on the policy held',
+        { timeout: ORG_SETTINGS_COLD_WAIT_MS }
+      );
+    }
+    return true;
   }
 
   /**
@@ -3024,6 +3150,13 @@ export class SettingsManager extends EventEmitter {
     }
     const loadPromise: Promise<Settings> = this.loadOrgLevelUncached(start)
       .then((result) => {
+        // A reload can follow an organization policy change, such as user
+        // servers (cloud) turned off, that the account list reflects too.
+        // The first load needs none: the first resolution asks already.
+        if (this.orgSettingsInflight === loadPromise) {
+          if (this.orgLoadSettled) void this.refreshUserCloudMcpServers();
+          this.orgLoadSettled = true;
+        }
         this.onOrgSettingsLoaded(result, loadPromise);
         return orgLoadSettings(result);
       })
@@ -3298,7 +3431,7 @@ export class SettingsManager extends EventEmitter {
 
   /**
    * The org's own settings for an access decision (Mission Access, Workstream
-   * Access), never merged ones: merging would let a member's own settings fill
+   * Access, local computers), never merged ones: merging would let a member's own settings fill
    * in a field the org left out, such as an allowlist. Waits for org settings
    * to load, retries a failed load once its retry floor has passed, and falls
    * back to the saved copy of the last successful load. A credential the
@@ -3330,6 +3463,7 @@ export class SettingsManager extends EventEmitter {
           verified: true,
           missionPolicy: orgSettings.general?.missionPolicy,
           workstreamPolicy: orgSettings.general?.workstreamPolicy,
+          localComputersEnabled: orgSettings.general?.localComputersEnabled,
         };
   }
 
@@ -3999,6 +4133,7 @@ export class SettingsManager extends EventEmitter {
       result: publication,
       scopedTo: identity,
     });
+    const previous = this.orgValue;
     const promise = Promise.resolve(orgLoadSettings(materialized));
     this.orgSettingsInflight = promise;
     try {
@@ -4007,6 +4142,17 @@ export class SettingsManager extends EventEmitter {
       if (this.orgSettingsInflight === promise) {
         this.orgSettingsInflight = null;
       }
+    }
+    // A published policy change can admit a server the list hid for the old
+    // policy, and no load of this manager follows it to ask again.
+    if (
+      previous.kind !== OrgValueKind.Cold &&
+      !isDeepStrictEqual(
+        servedOrgSettings(previous) ?? {},
+        servedOrgSettings(this.orgValue) ?? {}
+      )
+    ) {
+      void this.refreshUserCloudMcpServers();
     }
   }
 
@@ -4752,6 +4898,7 @@ export class SettingsManager extends EventEmitter {
     let featureFlagsGeneration = getFeatureFlagsGeneration();
 
     const orgSourcePromise = this.resolveOrgSource();
+    void this.startUserCloudMcpServersLoad(orgSourcePromise, remoteReady);
     const loadLocal = recordStartupPhases
       ? recordSettingsStartupPhase(
           StartupPhase.SettingsLocal,
@@ -4848,6 +4995,26 @@ export class SettingsManager extends EventEmitter {
     );
   }
 
+  /**
+   * Each full resolution asks for the user servers (cloud) once per
+   * principal, without waiting for them: they reach the settings with a
+   * change event, never holding startup on Prem. A turn joins them with
+   * `waitForUserCloudMcpServers` instead. The host installs the source as
+   * its sign-in becomes ready, which can be after a resolution starts, so
+   * the source is read only once `remoteReady` settles.
+   */
+  private async startUserCloudMcpServersLoad(
+    orgSourcePromise: Promise<OrgSettingsSource>,
+    remoteReady: Promise<unknown> = Promise.resolve()
+  ): Promise<void> {
+    const source = await orgSourcePromise.catch(() => undefined);
+    if (this.disposed || !source || !loadsUserCloudMcpServers(source)) return;
+    await remoteReady.catch(() => undefined);
+    if (this.disposed || !userCloudMcpServers.hasSource()) return;
+    this.followUserCloudMcpServers();
+    await userCloudMcpServers.ensure();
+  }
+
   private buildLocalSettingsHierarchy(
     local: LocalSettingsHierarchy
   ): SettingsHierarchyLevel[] {
@@ -4855,7 +5022,8 @@ export class SettingsManager extends EventEmitter {
       local,
       local.localOrg ?? {},
       {},
-      EMPTY_PLUGIN_LEVELS
+      EMPTY_PLUGIN_LEVELS,
+      {}
     );
   }
 
@@ -5043,11 +5211,13 @@ export class SettingsManager extends EventEmitter {
       ),
     ]);
 
-    return this.buildSettingsHierarchyLevels(local, org, dynamicConfig, {
-      org: orgPlugin,
-      project: projectPlugin,
-      user: userPlugin,
-    });
+    return this.buildSettingsHierarchyLevels(
+      local,
+      org,
+      dynamicConfig,
+      { org: orgPlugin, project: projectPlugin, user: userPlugin },
+      userCloudMcpServersSettings()
+    );
   }
 
   /**
@@ -5059,7 +5229,8 @@ export class SettingsManager extends EventEmitter {
     local: LocalSettingsHierarchy,
     org: Settings,
     dynamicConfig: Settings,
-    plugins: PluginSettingsLevels
+    plugins: PluginSettingsLevels,
+    userCloud: Settings
   ): SettingsHierarchyLevel[] {
     const {
       runtime,
@@ -5166,6 +5337,12 @@ export class SettingsManager extends EventEmitter {
           origin: SettingsOrigin.UserPlugin,
           settings: plugins.user,
           label: 'user plugins',
+        },
+        {
+          level: SettingsLevel.User,
+          origin: SettingsOrigin.UserCloud,
+          settings: userCloud,
+          label: 'user servers (cloud, remote)',
         },
         {
           level: SettingsLevel.Dynamic,

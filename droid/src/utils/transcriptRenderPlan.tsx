@@ -167,12 +167,14 @@ export function filterUserVisibleTranscriptItems<T extends ConversationUiItem>(
 
 function filterChatVisibleTranscriptItems(
   items: ConversationUiItem[],
-  showThinking: boolean
+  { showThinking, quietHooks }: { showThinking: boolean; quietHooks?: boolean }
 ): ConversationUiItem[] {
   return filterTranscriptItems(items, (item) => {
     if (isToolExecution(item)) return true;
     if (item.messageType === MessageType.HookExecution) {
-      return !shouldHideHookMessageFromChatView(item);
+      return quietHooks
+        ? !shouldHideHookMessageFromUserViews(item)
+        : !shouldHideHookMessageFromChatView(item);
     }
     // Unrendered thinking must not reach grouping, where it would split runs
     // of exploration tools.
@@ -396,7 +398,7 @@ function getHooksForGroup(
   return hasAssociatedHooks(grouped) ? grouped : undefined;
 }
 
-function buildAssociatedHooksUnit(
+export function buildAssociatedHooksUnit(
   hooks: AssociatedHookExecution[] | undefined,
   sourceIds?: string[]
 ): TranscriptRenderUnit | undefined {
@@ -1078,7 +1080,7 @@ function getVisibleTranscriptItems(
   view: TranscriptRenderContext['view']
 ): ConversationUiItem[] {
   return view.kind === 'chat'
-    ? filterChatVisibleTranscriptItems(items, view.showThinking)
+    ? filterChatVisibleTranscriptItems(items, view)
     : filterUserVisibleTranscriptItems(items);
 }
 
@@ -2549,17 +2551,30 @@ function holdTrailingGrowingGroup(
 }
 
 /**
- * The live row that can still take the next call while the turn runs: it
- * reads in the present tense even when every call in it has finished.
+ * The live row the turn is adding calls to: it reads in the present tense
+ * even when every call in it has finished. A turn that is compacting adds no
+ * calls, so its last row reads as finished, though a failed compaction lets
+ * the turn add to it again.
  */
 export function getGrowingUnitId(
   liveUnits: readonly TranscriptRenderUnit[],
-  turnActive: boolean
+  addingCalls: boolean
 ): string | undefined {
   const last = liveUnits.at(-1);
-  return turnActive && last && isGrowingGroupUnit(last)
+  return addingCalls && last && isGrowingGroupUnit(last)
     ? last.unitId
     : undefined;
+}
+
+/**
+ * Whether the input area is held, by a prompt or by a call waiting on the
+ * user's answer, so no row carries the Ctrl+O hint.
+ */
+export function isLiveHintHeld(
+  promptActive: boolean,
+  waitingToolIds: Pick<ReadonlySet<string>, 'size'> | undefined
+): boolean {
+  return promptActive || (waitingToolIds?.size ?? 0) > 0;
 }
 
 /**

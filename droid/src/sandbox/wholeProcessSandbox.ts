@@ -17,7 +17,7 @@ import {
   resolveDroidCommand,
 } from '@factory/runtime/cli';
 import { getProcessEnvironment } from '@factory/runtime/environment';
-import { getHostIdentityService } from '@factory/runtime/host';
+import { getHostIdentityService, holdBeacon } from '@factory/runtime/host';
 import {
   isFactorydWorkloadRoutingActive,
   withWorkloadCgroup,
@@ -83,6 +83,7 @@ import {
   serveWholeProcessUserSettingsFiles,
 } from '@/sandbox/wholeProcessUserSettingsBroker';
 import { adoptRootHistoryFile } from '@/services/HistoryService';
+import { launchRequiresOrgPolicy } from '@/utils/cliDotenv';
 import { ensureAllSecurePermissions } from '@/utils/filePermissions';
 import { classifyStartupProcess } from '@/utils/startupProcess';
 import { loadSystemCertificates } from '@/utils/systemCertificates';
@@ -244,6 +245,12 @@ interface EnsureWholeProcessSandboxDeps {
    * daemon`) from the subcommand.
    */
   subcommand: string | undefined;
+  /**
+   * Whether this process's launch requires its organization's policy. The
+   * process took that out of its environment as it started, and the sealed
+   * child is the same launch.
+   */
+  requireOrgPolicy: boolean;
   execPath: string;
   /**
    * True when this process was itself spawned with an `ipc` stdio slot (the
@@ -1523,6 +1530,7 @@ function getDefaultDeps(): EnsureWholeProcessSandboxDeps {
     argv: process.argv,
     runtimeSettingsPathInput: undefined,
     subcommand: classifyStartupProcess().subcommand,
+    requireOrgPolicy: launchRequiresOrgPolicy(),
     execPath: process.execPath,
     hasParentIpcChannel: typeof process.send === 'function',
     pid: process.pid,
@@ -1556,8 +1564,14 @@ function getDefaultDeps(): EnsureWholeProcessSandboxDeps {
         await import('@factory/runtime/git');
       return listCheckoutClaimDirectories(getAgentWorkingDirectory());
     },
-    readClaimHolder: async () =>
-      (await import('@factory/runtime/git')).claimHolder(),
+    readClaimHolder: async () => {
+      const { machineHoldsSessions } =
+        await import('@/services/daemon/sessionHostExclusion');
+      // A child that holds sessions names this process in its holds, which
+      // the processes of another seal tell ended by this one's beacon.
+      if (machineHoldsSessions()) holdBeacon();
+      return (await import('@factory/runtime/git')).claimHolder();
+    },
     materializeHostState: defaultMaterializeHostState,
     loadCurrentSandboxSettings: (runtimeSettingsPathInput) =>
       loadWholeProcessSandboxBootstrapSettings({ runtimeSettingsPathInput }),
@@ -1704,7 +1718,10 @@ async function installWholeProcessNetworkRuntime(
 }
 
 function buildCurrentProcessCommand(
-  deps: Pick<EnsureWholeProcessSandboxDeps, 'argv' | 'execPath'>,
+  deps: Pick<
+    EnsureWholeProcessSandboxDeps,
+    'argv' | 'execPath' | 'requireOrgPolicy'
+  >,
   guardPath: string,
   controlFd: number,
   claimHolder: string | undefined
@@ -1734,6 +1751,7 @@ function buildCurrentProcessCommand(
       : [
           `${EnvironmentVariable.FACTORY_CHECKOUT_CLAIM_HOLDER}=${claimHolder}`,
         ]),
+    `${EnvironmentVariable.FACTORY_REQUIRE_ORG_POLICY}=${deps.requireOrgPolicy ? '1' : '0'}`,
     deps.execPath,
     ...scriptAndArgs,
   ]);

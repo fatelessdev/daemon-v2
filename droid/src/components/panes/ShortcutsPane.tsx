@@ -36,8 +36,9 @@ export function ShortcutsPane({
     interactionMode,
     autonomyLevel,
     canStashDraft,
-    fullscreen,
-    ctrlHomeEnd,
+    ctrlO,
+    transcriptKeys,
+    workstreamControl,
   } = payload ?? {};
 
   const footerRows = footerVisible ? 1 : 0;
@@ -79,8 +80,9 @@ export function ShortcutsPane({
             autonomyLevel={autonomyLevel}
             width={width}
             canStashDraft={canStashDraft}
-            fullscreen={fullscreen}
-            ctrlHomeEnd={ctrlHomeEnd}
+            ctrlO={ctrlO}
+            transcriptKeys={transcriptKeys}
+            workstreamControl={workstreamControl}
           />
         </Box>
       </ScrollableViewport>

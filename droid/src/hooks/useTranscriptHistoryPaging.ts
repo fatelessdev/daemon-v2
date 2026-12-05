@@ -91,6 +91,24 @@ export function getTranscriptHistoryKeyStep(
   return undefined;
 }
 
+/**
+ * Live chat holds only the newest messages after a resume (the daemon's
+ * trailing window, or a load from the previous compaction's anchor), and
+ * compaction pruning drops the rows before that anchor and hides it.
+ */
+export function liveChatHasEarlierHistory(sessionId: string | null): boolean {
+  const sessionManager = sessionId
+    ? getTuiDaemonAdapter()
+        .getSessionStateManager()
+        .getSessionManager(sessionId)
+    : undefined;
+  return (
+    getSessionService().isHistoryTruncatedAtCompaction() ||
+    (sessionManager?.getHasOlderMessages() ?? false) ||
+    (sessionManager?.hasHiddenHistory() ?? false)
+  );
+}
+
 /** The rendered window's messages, oldest first, as chat rows. */
 export function getTranscriptHistoryUiMessages(
   window: TranscriptHistoryWindow

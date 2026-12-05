@@ -8,6 +8,7 @@ import {
 import { ApiKeyExpiresAtSchema } from '../../factoryApiKeys/schemas';
 import {
   AGENT_PROFILE_ACCESS_GROUPS_MAX,
+  AGENT_PROFILE_ACCESS_ROLES,
   AGENT_PROFILE_ACCESS_USER_ID_MAX_LENGTH,
   AGENT_PROFILE_ACCESS_USERS_MAX,
 } from '../organization/agent-profiles/constants';
@@ -30,59 +31,85 @@ export const ServiceAccountAccessUserIdSchema = z
   .min(1)
   .max(AGENT_PROFILE_ACCESS_USER_ID_MAX_LENGTH);
 
-/**
- * Who may use a service account, or the custom agent profile that runs as
- * one: members of any listed directory group, plus the individually listed
- * users. Absent access serves everyone, so access naming no one is rejected
- * rather than read as either everyone or no one. `groups` is always written,
- * even empty, because readers that predate `userIds` require it.
- */
-export const ServiceAccountAccessSchema = z
-  .object({
-    groups: z
-      .array(
-        z.object({
-          source: z.nativeEnum(AgentProfileGroupSource),
-          id: z.string().trim().min(1).max(256).refine(isPostgresText, {
-            message:
-              'Group IDs must contain well-formed Unicode and no U+0000 characters',
-          }),
+function hasKnownAccessGroupId({
+  source,
+  id,
+}: {
+  source: AgentProfileGroupSource;
+  id: string;
+}): boolean {
+  return (
+    source !== AgentProfileGroupSource.Role ||
+    AGENT_PROFILE_ACCESS_ROLES.some((role) => role.id === id)
+  );
+}
+
+const AccessGroupWriteSchema = z.object({
+  source: z.nativeEnum(AgentProfileGroupSource),
+  id: z.string().trim().min(1).max(256).refine(isPostgresText, {
+    message:
+      'Group IDs must contain well-formed Unicode and no U+0000 characters',
+  }),
+});
+
+const DirectoryAccessGroupSourceSchema = z.nativeEnum({
+  Directory: AgentProfileGroupSource.Directory,
+} as const);
+
+function accessWriteSchema(
+  group: z.ZodType<{ source: AgentProfileGroupSource; id: string }>
+) {
+  // Keep groups in user-only lists for readers predating userIds.
+  return z
+    .object({
+      groups: z
+        .array(group)
+        .max(AGENT_PROFILE_ACCESS_GROUPS_MAX)
+        .refine(
+          (groups) =>
+            new Set(groups.map(({ source, id }) => `${source}:${id}`)).size ===
+            groups.length,
+          { message: 'Access groups must be unique' }
+        )
+        .default([]),
+      userIds: z
+        .array(ServiceAccountAccessUserIdSchema)
+        .max(AGENT_PROFILE_ACCESS_USERS_MAX)
+        .refine((userIds) => new Set(userIds).size === userIds.length, {
+          message: 'Access users must be unique',
         })
-      )
-      .max(AGENT_PROFILE_ACCESS_GROUPS_MAX)
-      .refine(
-        (groups) =>
-          new Set(groups.map(({ source, id }) => `${source}:${id}`)).size ===
-          groups.length,
-        { message: 'Access groups must be unique' }
-      )
-      .default([]),
-    userIds: z
-      .array(ServiceAccountAccessUserIdSchema)
-      .max(AGENT_PROFILE_ACCESS_USERS_MAX)
-      .refine((userIds) => new Set(userIds).size === userIds.length, {
-        message: 'Access users must be unique',
-      })
-      .optional(),
-  })
-  .refine(({ groups, userIds }) => groups.length + (userIds?.length ?? 0) > 0, {
-    message: 'Access must name at least one group or user',
-  });
+        .optional(),
+    })
+    .refine(
+      ({ groups, userIds }) => groups.length + (userIds?.length ?? 0) > 0,
+      {
+        message: 'Access must name at least one group or user',
+      }
+    );
+}
 
 /**
- * `ServiceAccountAccessSchema` as a response reads it. Its limits and
- * uniqueness rules are the writer's to enforce, so a newer server may raise
- * them, and a group from a directory source this reader does not know is
- * skipped rather than failing the whole account.
+ * Who may use a service account or agent profile: listed directory groups
+ * and individual users, plus organization roles for agent profiles. Absent
+ * access means everyone, so a write naming no one is rejected instead.
  */
-export const ServiceAccountAccessReadSchema = z.object({
+export const ServiceAccountAccessSchema = accessWriteSchema(
+  AccessGroupWriteSchema.refine(hasKnownAccessGroupId, {
+    message: 'Unknown agent profile access role',
+    path: ['id'],
+  })
+);
+
+export const DirectoryServiceAccountAccessSchema = accessWriteSchema(
+  AccessGroupWriteSchema.extend({ source: DirectoryAccessGroupSourceSchema })
+);
+
+export const DirectoryServiceAccountAccessReadSchema = z.object({
   groups: filterInvalidArrayEntries(
     z.object({
-      source: z
-        .nativeEnum(AgentProfileGroupSource)
-        .describe(
-          'Where the group comes from. More values may be added; treat a value you do not know as unknown.'
-        ),
+      source: DirectoryAccessGroupSourceSchema.describe(
+        'Where the group comes from. More values may be added; treat a value you do not know as unknown.'
+      ),
       id: z
         .string()
         .describe(
@@ -90,6 +117,43 @@ export const ServiceAccountAccessReadSchema = z.object({
         ),
     })
   ).default([]),
+  userIds: z.array(z.string()).optional(),
+});
+
+// Keep the published row an object with two required strings. Validate both
+// fields before skipping unknown sources or organization roles.
+const AccessGroupReadSchema = z.object({
+  source: z
+    .string()
+    .describe(
+      'Where the group comes from: directory or role. More values may be added; treat a value you do not know as unknown.'
+    ),
+  id: z
+    .string()
+    .describe('Stable directory group ID or exact organization role'),
+});
+
+function isKnownAccessGroup(
+  group: z.infer<typeof AccessGroupReadSchema>
+): group is { source: AgentProfileGroupSource; id: string } {
+  return (
+    (group.source === AgentProfileGroupSource.Directory ||
+      group.source === AgentProfileGroupSource.Role) &&
+    hasKnownAccessGroupId({ source: group.source, id: group.id })
+  );
+}
+
+/**
+ * `ServiceAccountAccessSchema` as a response reads it. Its limits and
+ * uniqueness rules are the writer's to enforce, so a newer server may raise
+ * them. An unknown group source or role is skipped, but the access object
+ * remains restricted even when none of its rows are recognized.
+ */
+export const ServiceAccountAccessReadSchema = z.object({
+  groups: z
+    .array(AccessGroupReadSchema)
+    .transform((groups) => groups.filter(isKnownAccessGroup))
+    .default([]),
   userIds: z.array(z.string()).optional(),
 });
 
@@ -212,7 +276,7 @@ export const UpdateServiceAccountOwnersRequestSchema = z.object({
  * replacing the stored one. `null` opens the account to everyone.
  */
 export const UpdateServiceAccountAccessRequestSchema = z.object({
-  access: ServiceAccountAccessSchema.nullable().describe(
+  access: DirectoryServiceAccountAccessSchema.nullable().describe(
     `Who may run as or act as the service account besides Managers and its owners, replacing the stored access: members of any listed directory group (at most ${AGENT_PROFILE_ACCESS_GROUPS_MAX}), plus the listed users (at most ${AGENT_PROFILE_ACCESS_USERS_MAX} active members). It must name at least one group or user. \`null\` opens the account to everyone.`
   ),
 });

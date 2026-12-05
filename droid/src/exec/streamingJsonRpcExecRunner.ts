@@ -25,6 +25,7 @@ import {
   type MissionV2SessionTagMetadata,
 } from '@factory/common/session';
 import { ClientType, DroidMode, DroidSubMode } from '@factory/common/shared';
+import { SessionInUseError } from '@factory/daemon-core/session-host-admission';
 import {
   DaemonClient,
   DroidEvent,
@@ -37,6 +38,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   AgentTurnCompletionReason,
+  AgentTurnOutcomeSchema,
   ClientRequestSchema,
   DecompSessionType,
   DroidServerMethod,
@@ -51,6 +53,7 @@ import {
   type ClientRequest,
   type InitializeSessionRequest,
   type InitializeSessionResult,
+  type LoadSessionPageRequest,
   type LoadSessionRequest,
   type LoadSessionResult,
   type AddUserMessageRequest,
@@ -102,6 +105,7 @@ import {
   WorkerFailureReason,
   AgentTurnStopReason,
   buildQueuedMessageHandBackNotices,
+  SESSION_INIT_TIMEOUT,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { McpOAuthTokenEndpointAuthMethod } from '@factory/droid-sdk-core/protocol/mcp-oauth';
 import {
@@ -109,6 +113,7 @@ import {
   SESSION_TAG_REWIND_SOURCE_METADATA_KEY,
   SessionOrigin,
   SessionPlatform,
+  SystemPromptConfigSchema,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
   Base64ImageSource,
@@ -121,6 +126,7 @@ import {
   MessageContentBlockType,
   type MentionableMember,
   type MessageMention,
+  type MessageReaction,
   MessageReactionAction,
   MessageRole,
   MessageVisibility,
@@ -131,7 +137,6 @@ import {
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import {
   AutonomyMode,
-  JsonRpcBaseResponseFailure,
   JsonRpcError,
   JsonRpcErrorCode,
   type JsonRpcMessage,
@@ -146,6 +151,7 @@ import {
   getAskUserAnswerMessageId,
   getAskUserReceiptMessageId,
   isSharedCopyMarkerMessageId,
+  mergeAdditionalToolIds,
   parseAskUserAnswerMessageId,
   QueuedAskUserResolution,
   type QueuedAskUserRecord,
@@ -192,7 +198,6 @@ import {
 import { assertNever } from '@factory/utils/errors';
 import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import { FUSION_PRESET, isDroidCoreModel } from '@factory/utils/llm';
-import { isMcpToolAllowedByConfig } from '@factory/utils/mcp';
 import {
   isSettingChangeNoticeMessageId,
   projectProgressUpdatesAsText,
@@ -209,12 +214,14 @@ import {
   hasSubagentSessionTag,
   isAutomationRunSession,
   isBackgroundCompletionTurnMessageId,
+  isImportedMessageId,
   isSessionCloudSyncExcluded,
   missionV2AgentModelSettingsPatch,
   sanitizeChatReplyTo,
   sanitizeManualSessionTitle,
   SYSTEM_REMINDER_MESSAGE_ID_PREFIX,
 } from '@factory/utils/session';
+import { sleep } from '@factory/utils/time';
 
 import {
   JsonRpcProtocolAdapter,
@@ -223,6 +230,7 @@ import {
 import { PermissionRequestHandler } from '@/agent/PermissionRequestHandler';
 import {
   execSelectionMayIncludeConnectorTools,
+  getToolsOfferedAtStart,
   isToolNameRefusedInSideChat,
   prepareSessionTurnContext,
   sessionToolPredicate,
@@ -271,6 +279,7 @@ import {
 import { StoppedPromptDisposition } from '@/core/enums';
 import {
   SubmittedMessageNotSavedError,
+  SubmittedPromptRefusedError,
   type SubmittedMessageRefusedError,
 } from '@/core/errors';
 import {
@@ -295,6 +304,7 @@ import {
   runUserPromptSubmitHooks,
   stoppedPromptDisposition,
 } from '@/core/userPromptSubmit';
+import { startJsonRpcHostMcpInitialization } from '@/entrypoints/exec/mcpStartup';
 import { getMcpBlockingLoadTimeoutMs } from '@/environment';
 import {
   AgentEvent,
@@ -316,14 +326,17 @@ import {
 import {
   buildMcpStatusNotification,
   buildMcpStatusWarning,
+  buildMcpToolList,
   isMcpStatusSettled,
   setupMcpStatusListeners,
 } from '@/exec/mcpStatusHandler';
+import { OrgPolicyAdmission } from '@/exec/orgPolicyAdmission';
 import {
   countOwedBackgroundWork,
   createOwedWorkSettlement,
   createOwedWorkSources,
   createTurnArrivalSignal,
+  deliverUpdateStopExecuteCompletions,
   getOneShotCompletionOutcomeTimeoutMs,
   reportedActivity,
 } from '@/exec/owedWork';
@@ -351,7 +364,7 @@ import type {
   TurnCompletion,
 } from '@/exec/types';
 import { JsonRpcWireCloseReason } from '@/exec/wire/enums';
-import { StdioWire } from '@/exec/wire/StdioWire';
+import { failureResponse, StdioWire } from '@/exec/wire/StdioWire';
 import type { JsonRpcWire, JsonRpcWireCloseEvent } from '@/exec/wire/types';
 import { WorkerLifecycle } from '@/exec/workerLifecycle';
 import { IdeConnectionStatus } from '@/hooks/enums';
@@ -359,7 +372,9 @@ import { HookStopError } from '@/hooks/errors';
 import { createDetachedSpecHandoffSession } from '@/hooks/spec-mode/createSpecImplementationSession';
 import type { IdeContextState } from '@/hooks/types';
 import { getI18n, loadUserLocale } from '@/i18n';
+import { flushCustomModelUsage } from '@/llm-proxy/customModelUsage';
 import type { McpToolListRejection } from '@/mcp/enums';
+import { exactSelector, parseMcpToolSelector } from '@/mcp/utils';
 import {
   getAvailableModelsForResponse,
   listModels as listAvailableModels,
@@ -386,6 +401,7 @@ import {
 } from '@/runtime/agent/AgentRuntimeScope';
 import { getAgentMcpSettingsManager } from '@/runtime/agent/AgentRuntimeSettings';
 import { AgentCrashSignal, AgentProcessHostKind } from '@/runtime/agent/enums';
+import { OrgPolicyUnconfirmedError } from '@/runtime/agent/errors';
 import type { AgentProcessHost } from '@/runtime/agent/types';
 import {
   HACKBOT_AIRGAP_PROFILE,
@@ -440,6 +456,11 @@ import {
   getConversationStateManager,
   getResumablePendingToolItems,
 } from '@/services/ConversationStateManager';
+import { SessionTurnHostReleasedError } from '@/services/daemon/errors';
+import {
+  enterSession,
+  noteSessionHeldBySender,
+} from '@/services/daemon/sessionHostExclusion';
 import {
   consumeCancelledSessionTurnDelivery,
   registerLocalSessionTurnHost,
@@ -489,6 +510,7 @@ import {
   getHackbotHeadlessBasePrompt,
   isHackbotSession,
 } from '@/services/mission-v2/profile';
+import { SPEC_MODE_REFUSED_MESSAGE } from '@/services/mission-v2/constants';
 import { editMissionMachines } from '@/services/mission-v2/machines';
 import { getMessageReminders } from '@/services/mission-v2/messages';
 import {
@@ -496,6 +518,7 @@ import {
   isMachineRemovalEdit,
   wakeOrchestratorForMachineRemoval,
 } from '@/services/mission-v2/removal';
+import { refusesSpecMode } from '@/services/mission-v2/session';
 import { abortActiveModelInit, initModel } from '@/services/modelInit';
 import { processTracker } from '@/services/ProcessTracker';
 import {
@@ -509,12 +532,14 @@ import {
 } from '@/services/RemoteDelegationService';
 import { getSandboxService } from '@/services/SandboxService';
 import { getSessionService } from '@/services/SessionService';
+import { readLastTranscriptRecordSync } from '@/services/sessionTranscriptEvents';
 import { getSettingsService } from '@/services/SettingsService';
 import { getSkillsManagerService } from '@/services/SkillsManagerService';
 import {
   getFileSnapshotService,
   recordedEntry,
 } from '@/services/snapshots/FileSnapshotService';
+import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import { getBackgroundTaskCompletionInjector } from '@/services/task-invocations/BackgroundTaskCompletionInjector';
 import {
   getLoadSessionInvocationSummaries,
@@ -553,7 +578,8 @@ import type {
 } from '@/types/types';
 import {
   classifyAgentTurnCompletionReason,
-  getHostResourceErrorData,
+  classifyAgentTurnUsageLimit,
+  getInternalErrorData,
   isSuccessfulTurnCompletionReason,
 } from '@/utils/agentTurnCompletion';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
@@ -563,14 +589,16 @@ import {
   isStandardPoolModel,
   recordStandardModelsToRestore,
 } from '@/utils/droidCoreOverageRouting';
-import { ShutdownTrigger } from '@/utils/enums';
+import { PreloadToolIdsRefusal, ShutdownTrigger } from '@/utils/enums';
 import {
   FusionSelectionError,
-  ModelRefusedError,
+  PreloadToolIdsError,
+  RequestRefusedError,
   SessionNotFoundError,
 } from '@/utils/errors';
 import { compressImageForLLM } from '@/utils/images/compressForLLM';
 import { initializeCliHostIdentity } from '@/utils/initializeCliHostIdentity';
+import { loadMissionStateWithDetails } from '@/utils/loadMissionState';
 import { HarnessReminder } from '@/utils/messages/enums';
 import {
   persistLlmOnlyReminder,
@@ -788,25 +816,6 @@ function mergeJsonRpcMcpConfigs(
   }
 
   return merged;
-}
-
-function mergeAdditionalToolIds(params: {
-  additionalToolIds?: string[];
-  enabledToolIds?: string[];
-}): string[] | undefined {
-  if (
-    params.additionalToolIds === undefined &&
-    params.enabledToolIds === undefined
-  ) {
-    return undefined;
-  }
-
-  return Array.from(
-    new Set([
-      ...(params.enabledToolIds ?? []),
-      ...(params.additionalToolIds ?? []),
-    ])
-  );
 }
 
 /**
@@ -1355,11 +1364,11 @@ function mcpReadinessStepOutcome(
 }
 
 /**
- * How long a turn an exit stopped gets to settle and emit its own
- * `agent_turn_completed` before the exit completes it. On a signal-driven exit
- * the `tool-processes` shutdown hook kills the active tool first; at the
- * graceful shutdown's deadline the worker stops the turn, and the stop and the
- * settle share this bound. Either way a stuck turn can't stall exit.
+ * How long a turn an exit stops gets to settle and emit its own
+ * `agent_turn_completed` before the exit completes it: the stop and the
+ * settle share this bound, so a stuck turn can't stall exit. A signal-driven
+ * exit stops the turn once its `tool-processes` shutdown hook has killed the
+ * active tool, and a graceful shutdown stops it at its deadline.
  */
 const TURN_COMPLETION_SETTLE_TIMEOUT_MS = 5000;
 
@@ -1408,8 +1417,9 @@ const TURN_COMPLETION_FLUSH_HOOK_TIMEOUT_MS =
  * prompt's model input to forks, compaction, and retries, a standalone
  * system reminder is trusted reminder state, an injected summary is the
  * request's summary boundary, and a shared copy marker's row shows as the
- * sharer's divider and is dropped when the session is copied again, and a
- * setting change notice shows as a caption.
+ * sharer's divider and is dropped when the session is copied again, a
+ * setting change notice shows as a caption, and an imported row is another
+ * tool's history that rewind, fork and compaction will not cut at.
  */
 function isReservedClientMessageId(id: string): boolean {
   return (
@@ -1420,7 +1430,17 @@ function isReservedClientMessageId(id: string): boolean {
     id.startsWith(COMPACTION_NOTICE_MESSAGE_ID_PREFIX) ||
     isSharedCopyMarkerMessageId(id) ||
     isSettingChangeNoticeMessageId(id) ||
+    isImportedMessageId(id) ||
     parseAmbientHeldNoticeId(id) !== undefined
+  );
+}
+
+function requestsSpecMode(
+  settings: Parameters<typeof resolveInteractionSettingsWithLegacyFallback>[0]
+): boolean {
+  return (
+    resolveInteractionSettingsWithLegacyFallback(settings, undefined)
+      .interactionMode === DroidInteractionMode.Spec
   );
 }
 
@@ -1511,7 +1531,8 @@ export class JsonRpcStreamingExecRunner {
 
   /**
    * Reserved behind a stopped turn and held until release. Stop, close,
-   * worker-kill and owner loss abort it; close and shutdown await it.
+   * worker-kill, owner loss and the process's exit abort it; close, shutdown
+   * and that exit await it.
    */
   private activeCompaction:
     | { controller: AbortController; settled: Promise<void> }
@@ -1869,12 +1890,14 @@ export class JsonRpcStreamingExecRunner {
       // state.
       if (this.sessionController.getSessionId() === sessionId) {
         this.sessionController.setWorkingState(
-          DroidWorkingState.StreamingAssistantMessage
+          DroidWorkingState.StreamingAssistantMessage,
+          { synthetic: true }
         );
       }
       await emitAgentTurnCompletedNotification({
         sessionId,
         turnId,
+        unstarted: true,
         reason: AgentTurnCompletionReason.Cancelled,
         callbacks: {
           getTurnCompletion: (defaultReason) =>
@@ -2310,18 +2333,14 @@ export class JsonRpcStreamingExecRunner {
       return null;
     }
 
-    const {
-      queuePlacement: _queuePlacement,
-      images,
-      imagePaths,
-      files,
-      ...params
-    } = resolved.params;
+    const { queuePlacement, images, imagePaths, files, ...params } =
+      resolved.params;
     try {
       return {
         ...params,
         ...(await this.prepareQueuedAttachments({ images, imagePaths, files })),
         requestId: req.id,
+        asSent: { text: req.params.text, queuePlacement },
         ...(req.lateToolCatalogWake
           ? { lateToolCatalogWake: req.lateToolCatalogWake }
           : {}),
@@ -2665,8 +2684,20 @@ export class JsonRpcStreamingExecRunner {
     typeof getSettingsService
   > | null = null;
 
-  /** Custom-model fingerprint of the model list the client last received. */
-  private sentAvailableModelsKey: string | null = null;
+  /** The model list clients were last sent, with the key it was sent under. */
+  private sentAvailableModels: {
+    models: AvailableModelConfig[];
+    key: string;
+  } | null = null;
+
+  /**
+   * Each session's reactions as its last reaction request that was not
+   * refused read them under the transcript lock.
+   */
+  private readonly recordedMessageReactions = new Map<
+    string | null,
+    MessageReaction[]
+  >();
 
   private availableModelsCheckSeq = 0;
 
@@ -2682,6 +2713,10 @@ export class JsonRpcStreamingExecRunner {
   private orgSettingsRefresh: Promise<void> | null = null;
 
   private ideInitPromise: Promise<void> | null = null;
+
+  readonly orgPolicyAdmission = new OrgPolicyAdmission(
+    this.workerLifecycle.stoppingSignal
+  );
 
   private ideState: IdeContextState = {
     activeFile: null,
@@ -2743,7 +2778,10 @@ export class JsonRpcStreamingExecRunner {
     // without an `agent_turn_completed` notification on the wire. Ensure one
     // is emitted before exit (AC-597); the coordinator drains stdout after the
     // hooks. Runs after `tool-processes` (priority 5) so the tool child is
-    // already killed and the turn can settle.
+    // already killed and the turn can settle, and so the exit's own stop has
+    // the session's Script runs before the turn's stop here reaches them: a
+    // run the exit stopped stays owed to the session's next host, and one the
+    // turn's stop took would wait in this process for a notice instead.
     if (this.ownsProcess) {
       this.processHost.registerShutdownHook(
         'jsonrpc-turn-completion-flush',
@@ -2761,13 +2799,19 @@ export class JsonRpcStreamingExecRunner {
     return settleWithin(this.activeTurnSettledPromise, timeoutMs);
   }
 
-  private async flushTurnCompletionBeforeExit(
-    timeoutMs = TURN_COMPLETION_SETTLE_TIMEOUT_MS
-  ): Promise<void> {
-    await this.waitForActiveTurnToSettle(timeoutMs);
-    // A turn that outlives the settle wait (e.g. the post-kill LLM roundtrip
-    // is still in flight) would otherwise exit without any completion on the
-    // wire. The shutdown coordinator drains stdout before process.exit().
+  /**
+   * Ends the turn an exit finds running: stops it, waits for it to settle,
+   * and completes it if it has not. Stopped rather than only awaited: a turn
+   * left running takes the result of the tool the exit killed into another
+   * model request, and a model request reports its usage only as it ends.
+   */
+  private async flushTurnCompletionBeforeExit(): Promise<void> {
+    const deadline = Date.now() + TURN_COMPLETION_SETTLE_TIMEOUT_MS;
+    await this.interruptActiveRequestBefore(deadline);
+    await this.waitForActiveTurnToSettle(Math.max(0, deadline - Date.now()));
+    // A turn that outlives the settle wait (e.g. a tool that ignores its
+    // stop) would otherwise exit without any completion on the wire. The
+    // shutdown coordinator drains stdout before process.exit().
     await this.completeOpenTurnOnExit();
   }
 
@@ -3024,7 +3068,9 @@ export class JsonRpcStreamingExecRunner {
 
     // Initialize IDE connection (VSCode/JetBrains MCP)
     if (this.ownsProcess) {
-      this.ideInitPromise = this.initializeIdeConnection();
+      this.orgPolicyAdmission.whenAdmitted(() => {
+        this.ideInitPromise = this.initializeIdeConnection();
+      });
     }
 
     return new Promise<void>((resolve) => {
@@ -3480,11 +3526,7 @@ export class JsonRpcStreamingExecRunner {
     if (registration) takeLateToolCatalogWake(registration.sessionId);
     // This process no longer hosts the session; reject so the injector's
     // retry lands on the daemon path and the next live host instead.
-    this.rejectPendingCompletionDeliveries(
-      new MetaError(
-        'Session turn host unregistered before background completion settled'
-      )
-    );
+    this.rejectPendingCompletionDeliveries(new SessionTurnHostReleasedError());
   }
 
   /**
@@ -3919,7 +3961,10 @@ export class JsonRpcStreamingExecRunner {
    */
   private watchAvailableModels(sentModels?: AvailableModelConfig[]): void {
     if (sentModels) {
-      this.sentAvailableModelsKey = getAvailableModelsKey(sentModels);
+      this.sentAvailableModels = {
+        models: sentModels,
+        key: getAvailableModelsKey(sentModels),
+      };
     }
     const settingsService = getSettingsService();
     if (this.availableModelsSettingsService !== settingsService) {
@@ -4053,7 +4098,7 @@ export class JsonRpcStreamingExecRunner {
 
   private async pushAvailableModelsIfChanged(): Promise<void> {
     const settingsService = this.availableModelsSettingsService;
-    if (!settingsService || this.sentAvailableModelsKey === null) return;
+    if (!settingsService || this.sentAvailableModels === null) return;
     const seq = ++this.availableModelsCheckSeq;
     try {
       const models = await getAvailableModelsForResponse(
@@ -4062,8 +4107,8 @@ export class JsonRpcStreamingExecRunner {
       // A newer settings change, or an init/load response, superseded this one.
       if (seq !== this.availableModelsCheckSeq) return;
       const key = getAvailableModelsKey(models);
-      if (key === this.sentAvailableModelsKey) return;
-      this.sentAvailableModelsKey = key;
+      if (key === this.sentAvailableModels?.key) return;
+      this.sentAvailableModels = { models, key };
       this.protocolAdapter.emitAvailableModelsUpdated(models);
     } catch (error) {
       logWarn('[Daemon] Failed to push updated available models', {
@@ -5326,15 +5371,31 @@ export class JsonRpcStreamingExecRunner {
    * unsent, ending its admission, and a background completion delivery under
    * its id is handed back for the injector to retry. Both end as the turn
    * refuses it, before the turn completes, so a resend under the same id that
-   * follows the turn's end is a fresh submission.
+   * follows the turn's end is a fresh submission. A prompt its hooks blocked
+   * goes back with their reason. One a stop reached while they decided is
+   * discarded as the Stop drain discards it still queued
+   * ({@link drainQueueAndNotify}), its text listed when the stop hands it
+   * back.
    */
   private releaseRefusedMessage(refusal: SubmittedMessageRefusedError): void {
     const admission = this.admittedTurnRequests.get(refusal.messageId);
     if (admission && admission.request.id === refusal.requestId) {
-      this.handBackAdmittedRequest(
-        { ...admission.request, admission },
-        refusal.message
-      );
+      const request = { ...admission.request, admission };
+      if (!(refusal instanceof SubmittedPromptRefusedError)) {
+        this.handBackAdmittedRequest(request, refusal.message);
+      } else if (refusal.decision.kind === 'blocked') {
+        this.handBackAdmittedRequest(request, refusal.decision.reason);
+      } else {
+        this.stopPublishListeners(request.id);
+        agentEventBus.emit(AgentEvent.QueuedMessagesDiscarded, {
+          drainedRequestIds: [request.id],
+          messages:
+            refusal.decision.disposition === StoppedPromptDisposition.HandBack
+              ? [{ requestId: request.id, text: request.params.text.trim() }]
+              : [],
+        });
+        this.releaseAdmittedTurn(refusal.messageId, admission);
+      }
     }
     const delivery = this.pendingCompletionDeliveries.get(refusal.messageId);
     if (delivery) this.settleCompletionDelivery(delivery, refusal);
@@ -6165,7 +6226,8 @@ export class JsonRpcStreamingExecRunner {
       // delegated turn that ends meanwhile keeps the host alive to send it.
       const settleSessionSwitch =
         request.method === DroidServerMethod.INITIALIZE_SESSION ||
-        request.method === DroidServerMethod.LOAD_SESSION
+        request.method === DroidServerMethod.LOAD_SESSION ||
+        request.method === DroidServerMethod.LOAD_SESSION_PAGE
           ? getSessionService().beginSessionSwitch(request.params.sessionId)
           : undefined;
       try {
@@ -6205,12 +6267,28 @@ export class JsonRpcStreamingExecRunner {
           SpanName.CLI_RPC_REQUEST,
           async (_span, rpcContext) => {
             switch (request.method) {
-              case DroidServerMethod.INITIALIZE_SESSION:
-                await this.handleInitializeSession(request);
+              case DroidServerMethod.INITIALIZE_SESSION: {
+                // An empty id names no session: this start generates its own.
+                const givenId = request.params.sessionId || generateUUID();
+                await this.orgPolicyAdmission.admit(() =>
+                  this.enteringGivenSession(
+                    givenId,
+                    request.params.heldBySender,
+                    () => this.handleInitializeSession(request, givenId)
+                  )
+                );
                 break;
+              }
 
               case DroidServerMethod.LOAD_SESSION:
-                await this.handleLoadSession(request);
+              case DroidServerMethod.LOAD_SESSION_PAGE:
+                await this.orgPolicyAdmission.admit(() =>
+                  this.enteringGivenSession(
+                    request.params.sessionId,
+                    request.params.heldBySender,
+                    () => this.handleLoadSession(request)
+                  )
+                );
                 break;
 
               case DroidServerMethod.ADD_USER_MESSAGE:
@@ -6425,7 +6503,7 @@ export class JsonRpcStreamingExecRunner {
               // factory.session.origin is owned by the parent that
               // spawned this child; stamping here would double-count.
             },
-            isExpectedError: (error) => error instanceof ModelRefusedError,
+            isExpectedError: (error) => error instanceof RequestRefusedError,
           }
         );
       } catch (error) {
@@ -6438,7 +6516,7 @@ export class JsonRpcStreamingExecRunner {
               method: request.method,
             }
           );
-        } else if (!(error instanceof ModelRefusedError)) {
+        } else if (!(error instanceof RequestRefusedError)) {
           logException(error, '[Daemon] JSON-RPC error processing request');
         }
         let queued: DrainableQueuedItem | null = null;
@@ -6452,6 +6530,7 @@ export class JsonRpcStreamingExecRunner {
               sessionId: turnSessionId,
               turnId,
               requests: queued && isTurnItem(queued) ? [queued.request] : [],
+              unstarted: true,
             });
             // Commit the resting state after the failed turn's completion,
             // as sharedAgentRunner does for a turn that ran.
@@ -6477,10 +6556,12 @@ export class JsonRpcStreamingExecRunner {
       sessionId,
       turnId,
       requests,
+      unstarted,
     }: {
       sessionId: string | null;
       turnId: string;
       requests: readonly AcceptedAddUserMessageRequest[];
+      unstarted?: boolean;
     }
   ): Promise<void> {
     // A sessionless failure has nowhere to store an outcome or a prompt.
@@ -6493,12 +6574,22 @@ export class JsonRpcStreamingExecRunner {
     // The error goes first, as it does on every other failing path: a client
     // reads an error into the turn that is running now, so it must arrive
     // before the completion that ends this turn and moves the session on.
-    agentEventBus.emit(AgentEvent.AgentError, { error, sessionId });
+    agentEventBus.emit(AgentEvent.AgentError, {
+      error,
+      sessionId,
+      ...(unstarted && { turnId, unstarted: true }),
+    });
     try {
+      const reason = classifyAgentTurnCompletionReason(error);
       await emitAgentTurnCompletedNotification({
         sessionId,
-        reason: classifyAgentTurnCompletionReason(error),
+        reason,
+        usageLimit:
+          reason === AgentTurnCompletionReason.ModelUsageExhausted
+            ? classifyAgentTurnUsageLimit(error)
+            : undefined,
         turnId,
+        ...(unstarted && { unstarted: true }),
         callbacks: {
           onTurnOutcome: (outcome) => this.settleAdmissions(requests, outcome),
         },
@@ -6657,8 +6748,25 @@ export class JsonRpcStreamingExecRunner {
     configureStructuredOutputTool(outputFormat);
   }
 
+  /**
+   * Runs the request that gives this runner `sessionId` as one entry into
+   * the session, made before anything the request changes: a refusal leaves
+   * this runner's folder and MCP callbacks as they were.
+   */
+  private enteringGivenSession(
+    sessionId: string,
+    heldBySender: true | undefined,
+    run: () => Promise<void>
+  ): Promise<void> {
+    if (heldBySender) {
+      noteSessionHeldBySender(sessionId);
+    }
+    return enterSession(sessionId, run);
+  }
+
   private async handleInitializeSession(
-    request: InitializeSessionRequest
+    request: InitializeSessionRequest,
+    normalizedSessionId: string
   ): Promise<void> {
     const initializeStart = performance.now();
     let initializeOutcome = 'success';
@@ -6671,6 +6779,17 @@ export class JsonRpcStreamingExecRunner {
 
     if (request.params.fusion === true) {
       await this.assertFusionInitializeParams(request.params);
+    }
+
+    if (
+      requestsSpecMode(request.params) &&
+      refusesSpecMode(request.params.tags)
+    ) {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: SPEC_MODE_REFUSED_MESSAGE,
+      });
+      return;
     }
 
     // Track init so same-session loads wait for local creation.
@@ -6688,6 +6807,21 @@ export class JsonRpcStreamingExecRunner {
     }
 
     try {
+      const parsedPreloads = (request.params.preloadToolIds ?? []).map(
+        (raw) => ({ raw, selector: parseMcpToolSelector(raw) })
+      );
+      const malformedPreloads = parsedPreloads.flatMap(({ raw, selector }) =>
+        selector ? [] : [raw]
+      );
+      if (malformedPreloads.length > 0) {
+        throw new PreloadToolIdsError({
+          [PreloadToolIdsRefusal.Malformed]: malformedPreloads,
+        });
+      }
+      const preloads = parsedPreloads.flatMap(({ raw, selector }) =>
+        selector ? [{ raw, selector }] : []
+      );
+
       const {
         sessionId: requestSessionId,
         cwd,
@@ -6700,6 +6834,7 @@ export class JsonRpcStreamingExecRunner {
         reasoningEffort,
         systemPrompt,
         systemPromptOverride,
+        subagentsInheritSystemPrompt,
         specModeModelId,
         specModeReasoningEffort,
         missionSettings,
@@ -6738,7 +6873,6 @@ export class JsonRpcStreamingExecRunner {
         clientCapabilities,
       } = request.params;
 
-      const normalizedSessionId = requestSessionId || generateUUID();
       const normalizedMissionId =
         decompSessionType === DecompSessionType.Orchestrator
           ? (decompMissionId ?? normalizedSessionId)
@@ -6811,7 +6945,7 @@ export class JsonRpcStreamingExecRunner {
         !importedHistory &&
         sessionSource?.platform !== SessionPlatform.Automation &&
         sessionOriginHint !== SessionOrigin.Automation;
-      const strictModelOverrides = isStrictSdkSessionStart
+      const strictModelSelection = isStrictSdkSessionStart
         ? await this.sessionController.preflightStrictModelSelection({
             sessionId: requestSessionId,
             cwd,
@@ -6842,6 +6976,12 @@ export class JsonRpcStreamingExecRunner {
       if (this.sessionController.getSessionId() !== normalizedSessionId) {
         getMissionMachineRemovalEnforcer().reset();
       }
+      const resolvedSystemPrompt =
+        systemPrompt ??
+        (systemPromptOverride !== undefined &&
+        SystemPromptConfigSchema.safeParse(systemPromptOverride).success
+          ? systemPromptOverride
+          : undefined);
       const createSessionStart = performance.now();
       const sessionId = await this.hookConfigWatch.hold(() =>
         this.sessionController
@@ -6885,6 +7025,7 @@ export class JsonRpcStreamingExecRunner {
             importedHistory,
             startCause,
             hasActiveLiveTurn: () => this.hasActiveLiveTurn(),
+            orgPolicyAsk: strictModelSelection?.orgPolicyAsk,
             onStartRow: (row) => {
               startRows.push(row);
             },
@@ -6899,7 +7040,7 @@ export class JsonRpcStreamingExecRunner {
               ...(modelId !== undefined && { modelId }),
               ...(reasoningEffort !== undefined && { reasoningEffort }),
               ...(specModeModelId !== undefined && { specModeModelId }),
-              ...(strictModelOverrides ?? {}),
+              ...strictModelSelection?.models,
               ...(specModeReasoningEffort !== undefined && {
                 specModeReasoningEffort,
               }),
@@ -6911,8 +7052,11 @@ export class JsonRpcStreamingExecRunner {
               ...(allowSubagentsInScripts !== undefined && {
                 allowSubagentsInScripts,
               }),
-              ...((systemPrompt ?? systemPromptOverride) !== undefined && {
-                systemPrompt: systemPrompt ?? systemPromptOverride,
+              ...(resolvedSystemPrompt !== undefined && {
+                systemPrompt: resolvedSystemPrompt,
+              }),
+              ...(subagentsInheritSystemPrompt !== undefined && {
+                subagentsInheritSystemPrompt,
               }),
               ...(fusion === true && {
                 modelId: FUSION_PRESET.lead.modelId,
@@ -7046,6 +7190,61 @@ export class JsonRpcStreamingExecRunner {
         await mcpService.stopWatching();
       }
 
+      if (preloads.length > 0) {
+        // Whether a tool exists is known only once its server has listed
+        // its tools live, so the answer waits for the named servers alone,
+        // but no longer than the client waits for it: that clock started
+        // before this worker was spawned, so the answer comes within half of
+        // it, refusals included.
+        const ownerLoss = this.workerLifecycle.ownerLossSignal;
+        const notAfter = initializeStart + SESSION_INIT_TIMEOUT / 2;
+        // This host starts MCP without the member's user servers (cloud),
+        // which the first turn joins before it reads the catalog. The join
+        // never rejects and its load finishes on its own, so the create
+        // stops waiting for it at notAfter or owner loss.
+        const joined = new AbortController();
+        await Promise.race([
+          getSettingsService().waitForUserCloudMcpServers(),
+          sleep(
+            Math.max(0, notAfter - performance.now()),
+            AbortSignal.any([ownerLoss, joined.signal])
+          ),
+        ]);
+        joined.abort();
+        const listed = await Promise.all(
+          preloads.map(({ selector }) =>
+            mcpService.liveToolsFor(selector, { notAfter, signal: ownerLoss })
+          )
+        );
+        ownerLoss.throwIfAborted();
+        const offered = new Set(
+          await getToolsOfferedAtStart(
+            sessionId,
+            listed.flatMap((tools) => tools ?? [])
+          )
+        );
+        ownerLoss.throwIfAborted();
+        const refused: Partial<Record<PreloadToolIdsRefusal, string[]>> = {};
+        const loads = preloads.flatMap(({ raw }, index) => {
+          const tools = listed[index];
+          const loadable = tools?.filter((tool) => offered.has(tool)) ?? [];
+          const kind =
+            tools === undefined
+              ? PreloadToolIdsRefusal.Unlisted
+              : tools.length === 0
+                ? PreloadToolIdsRefusal.Unknown
+                : loadable.length === 0
+                  ? PreloadToolIdsRefusal.Removed
+                  : undefined;
+          if (kind) (refused[kind] ??= []).push(raw);
+          return loadable.map(exactSelector);
+        });
+        if (Object.keys(refused).length > 0) {
+          throw new PreloadToolIdsError(refused);
+        }
+        getSessionService().loadDeferredTools(sessionId, loads);
+      }
+
       const availableModels = await availableModelsPromise;
       const settings = this.sessionController.getSettings();
       this.subscribeToAssociatedPermissionRequests(sessionId);
@@ -7114,7 +7313,7 @@ export class JsonRpcStreamingExecRunner {
       resolveInit?.();
     } catch (error) {
       initializeOutcome =
-        error instanceof ModelRefusedError ? 'refused' : 'error';
+        error instanceof RequestRefusedError ? 'refused' : 'error';
       rejectInit?.(error);
       throw error;
     } finally {
@@ -7133,7 +7332,9 @@ export class JsonRpcStreamingExecRunner {
     }
   }
 
-  private async handleLoadSession(request: LoadSessionRequest): Promise<void> {
+  private async handleLoadSession(
+    request: LoadSessionRequest | LoadSessionPageRequest
+  ): Promise<void> {
     const loadStart = performance.now();
     let loadOutcome = 'error';
     try {
@@ -7146,7 +7347,11 @@ export class JsonRpcStreamingExecRunner {
   }
 
   /** Resolves false when it refused the load in place of answering it. */
-  private async loadSession(request: LoadSessionRequest): Promise<boolean> {
+  private async loadSession(
+    request: LoadSessionRequest | LoadSessionPageRequest
+  ): Promise<boolean> {
+    // A start published before here went to that moment's listeners only.
+    const hooksBefore = new Set(this.protocolAdapter.runningHooks.keys());
     if (request.params.sessionId !== this.sessionController.getSessionId()) {
       this.configPullWait?.abort();
       this.preTurnWait?.abort();
@@ -7220,6 +7425,7 @@ export class JsonRpcStreamingExecRunner {
 
     // Custom models are read from settings when this call starts, and
     // loadSession is what prepares settings for the session's cwd.
+    const modelsSentBeforeRead = this.sentAvailableModels;
     const availableModelsPromise = getAvailableModelsForResponse().catch(
       (err) => {
         logWarn(
@@ -7284,7 +7490,7 @@ export class JsonRpcStreamingExecRunner {
       await mcpService.stopWatching();
     }
 
-    const availableModels = await OtelTracing.traceSessionLoadPhase(
+    const readModels = await OtelTracing.traceSessionLoadPhase(
       SessionLoadPhase.AvailableModels,
       () => availableModelsPromise
     );
@@ -7308,13 +7514,47 @@ export class JsonRpcStreamingExecRunner {
           () => getSessionService().readAgentTurnOutcome({ sessionId, turnId })
         )
       : undefined;
-    const messageReactions = await OtelTracing.traceSessionLoadPhase(
+    const reactionsRecordedBeforeRead =
+      this.recordedMessageReactions.get(sessionId);
+    const readReactions = await OtelTracing.traceSessionLoadPhase(
       SessionLoadPhase.MessageReactions,
       () => getSessionService().getMessageReactions()
     );
+
+    const publishesPage =
+      request.method === DroidServerMethod.LOAD_SESSION_PAGE;
+    // A page's mission is the load's last await. A mission notification
+    // published while the files were read may describe a write the read
+    // missed, so the read repeats until none was. Every emitter writes its
+    // file before it emits, so a notification published before a read began
+    // describes what that read sees.
+    let missionSnapshot = loadedSession.missionSnapshot;
+    if (
+      publishesPage &&
+      loadedSession.decompSessionType === DecompSessionType.Orchestrator
+    ) {
+      const missionSessionId = loadedSession.decompMissionId ?? sessionId;
+      let published: number;
+      do {
+        published = this.protocolAdapter.missionNotificationsPublished;
+        const read = await OtelTracing.traceSessionLoadPhase(
+          SessionLoadPhase.MissionState,
+          () => loadMissionStateWithDetails(missionSessionId)
+        );
+        missionSnapshot = read.success ? read.data : null;
+      } while (
+        this.protocolAdapter.missionNotificationsPublished !== published
+      );
+    }
+
+    // The cut. Nothing awaits from here until the result is written, so a
+    // page holds the session as it is where the page enters the notification
+    // stream.
+    const latestAgentTurnOutcome =
+      this.readIdleLatestAgentTurnOutcome(sessionId);
     // The worker owns only its current conversation, request queue and settings.
     // Do not mix a saved load result with the worker that replaced it.
-    const current = readSessionForReply(loadedSession);
+    const current = readSessionForReply({ ...loadedSession, missionSnapshot });
     if (!current) {
       this.emitError(request.id, {
         code: JsonRpcErrorCode.REQUEST_CANCELLED,
@@ -7360,21 +7600,57 @@ export class JsonRpcStreamingExecRunner {
       }
     }
 
-    // The models key records the routed pick this reply carries, so a change
-    // after it is pushed.
+    // A list the watch pushed since this load read its own came from later
+    // settings and is ahead of a page in the stream, so a page carries it. A
+    // reply carries the list the load read. The watch records what the
+    // result carries, routed pick included, so a change after it is pushed.
+    const availableModels =
+      publishesPage &&
+      this.sentAvailableModels !== modelsSentBeforeRead &&
+      this.sentAvailableModels !== null
+        ? this.sentAvailableModels.models
+        : readModels;
     this.watchAvailableModels(availableModels);
-    this.protocolAdapter.emitResponse(
-      request.id,
-      OtelTracing.traceSessionLoadPhase(SessionLoadPhase.Reply, () =>
+    // A reaction request recorded since this load began its read took the
+    // session's whole list after it, and what it changed was announced ahead
+    // of a page, so a page carries that list. A reply carries the list the
+    // load read.
+    const recorded = this.recordedMessageReactions.get(sessionId);
+    const messageReactions =
+      publishesPage &&
+      recorded !== reactionsRecordedBeforeRead &&
+      recorded !== undefined
+        ? recorded
+        : readReactions;
+    const result = OtelTracing.traceSessionLoadPhase(
+      SessionLoadPhase.Reply,
+      () =>
         this.loadSessionReply(request, {
           loadedSession: current,
           availableModels,
           agentTurnOutcome,
+          latestAgentTurnOutcome,
           messageReactions,
           ...invocations,
         })
-      )
     );
+    if (publishesPage) {
+      const conversation = getConversationStateManager();
+      const streaming = conversation.getStreamingAssistantMessage();
+      const mcpStatus = this.mcpStatusHandle?.lastEmitted();
+      this.protocolAdapter.emitSessionPage(request.id, {
+        ...result,
+        ...(streaming && { streaming }),
+        ...(mcpStatus && { mcpStatus }),
+        hiddenThroughMessageId: conversation.getUiRenderCutoff(),
+        runningHooks: [...this.protocolAdapter.runningHooks.values()].filter(
+          ({ hookId }) => !hooksBefore.has(hookId)
+        ),
+      });
+      this.protocolAdapter.emitResponse(request.id, { accepted: true });
+    } else {
+      this.protocolAdapter.emitResponse(request.id, result);
+    }
     // The result tells only its caller the session's working state, while
     // the daemon lists what working-state reports told it.
     this.protocolAdapter.reconcile();
@@ -7396,6 +7672,7 @@ export class JsonRpcStreamingExecRunner {
     void recovery.finally(() => {
       this.backgroundChildRecoveries.delete(recovery);
     });
+    deliverUpdateStopExecuteCompletions(sessionId);
     void this.emitCurrentMcpStatus();
     this.replayToolsUnavailableNotices();
 
@@ -7407,8 +7684,11 @@ export class JsonRpcStreamingExecRunner {
 
   /** Reads the worker's live fields in the synchronous step that sends its reply. */
   private loadSessionReply(
-    request: LoadSessionRequest,
-    awaited: Pick<LoadSessionResult, 'availableModels' | 'agentTurnOutcome'> &
+    request: LoadSessionRequest | LoadSessionPageRequest,
+    awaited: Pick<
+      LoadSessionResult,
+      'availableModels' | 'agentTurnOutcome' | 'latestAgentTurnOutcome'
+    > &
       ReturnType<typeof getLoadSessionInvocationSummaries> & {
         loadedSession: LoadedSessionResult;
         messageReactions: NonNullable<LoadSessionResult['messageReactions']>;
@@ -7416,6 +7696,7 @@ export class JsonRpcStreamingExecRunner {
   ): LoadSessionResult {
     const { sessionId } = request.params;
     const { availableModels, agentTurnOutcome, messageReactions } = awaited;
+    const { latestAgentTurnOutcome } = awaited;
     const { loadedSession, subagentInvocations, taskInvocation } = awaited;
     const settings = this.sessionController.getSettings();
     const currentCwd = getAgentWorkingDirectory();
@@ -7464,6 +7745,10 @@ export class JsonRpcStreamingExecRunner {
       ...(request.params.agentTurnOutcomeTurnId && {
         agentTurnOutcome: agentTurnOutcome ?? null,
       }),
+      ...(workingState === DroidWorkingState.Idle &&
+        !this.isAgentLoopInProgress &&
+        !hasResumablePendingTools &&
+        latestAgentTurnOutcome !== undefined && { latestAgentTurnOutcome }),
       hasOlderMessages: messageWindow.hasOlderMessages,
       hostId: loadedSession.hostId,
       ...(loadedSession.updatedAt !== undefined && {
@@ -7596,7 +7881,7 @@ export class JsonRpcStreamingExecRunner {
       await resumeAgentWithSession(
         {
           permissionHandler: this.permissionHandler,
-          systemPromptOverride: this.getSystemPromptOverride(),
+          resolveSystemPrompt: () => this.getSystemPromptOverride(),
           getIdeClient: () => getAgentIdeClient() ?? undefined,
           getIdeState: () => getAgentIdeState() ?? this.ideState,
           turnId,
@@ -7628,6 +7913,43 @@ export class JsonRpcStreamingExecRunner {
       });
     } finally {
       this.finishAgentLoop();
+    }
+  }
+
+  /**
+   * Synchronous: from here the load answers and registers this worker as the
+   * session's turn host without yielding. An owed turn's delivery that ran in
+   * a yield would find no host and hand the turn to a daemon instead.
+   */
+  private readIdleLatestAgentTurnOutcome(
+    sessionId: string
+  ): LoadSessionResult['latestAgentTurnOutcome'] {
+    const sessionService = getSessionService();
+    if (
+      this.isAgentLoopInProgress ||
+      this.sessionController.getWorkingState() !== DroidWorkingState.Idle ||
+      sessionService.isDaemonIdleHeld(sessionId) ||
+      this.hasResumablePendingTools()
+    ) {
+      return undefined;
+    }
+    // Best effort: a load never fails because this optional read did.
+    try {
+      const sessionPath = sessionService.getSessionTranscriptPath(sessionId);
+      if (!sessionPath) return undefined;
+      const record = readLastTranscriptRecordSync({
+        sessionPath,
+        recordType: 'agent_turn_outcome',
+      });
+      if (record === null) return null;
+      const outcome = AgentTurnOutcomeSchema.safeParse(JSON.parse(record));
+      return outcome.success ? outcome.data : undefined;
+    } catch (error) {
+      logWarn('[Daemon] Failed to read the latest agent turn outcome', {
+        sessionId,
+        cause: error,
+      });
+      return undefined;
     }
   }
 
@@ -7698,6 +8020,7 @@ export class JsonRpcStreamingExecRunner {
             sessionId: turnSessionId,
             reason: AgentTurnCompletionReason.Error,
             turnId: request.params.messageId,
+            unstarted: true,
             callbacks: {
               onTurnOutcome: (outcome) =>
                 this.settleAdmissions([request], outcome),
@@ -7817,7 +8140,8 @@ export class JsonRpcStreamingExecRunner {
     if (decision && decision.kind !== 'admitted') {
       // Streaming, a veto's error, then Idle only after the durable completion.
       this.sessionController.setWorkingState(
-        DroidWorkingState.StreamingAssistantMessage
+        DroidWorkingState.StreamingAssistantMessage,
+        { synthetic: true }
       );
       // What the sender gets back, and how the turn completes: decided here,
       // applied in the one stretch below.
@@ -7828,6 +8152,8 @@ export class JsonRpcStreamingExecRunner {
           agentEventBus.emit(AgentEvent.AgentError, {
             error: new HookStopError(decision.reason, decision.noticeAppended),
             sessionId: hookSessionId,
+            turnId: messageId,
+            unstarted: true,
           });
           handBack = { reason: decision.reason };
           completion = () => ({
@@ -7864,6 +8190,8 @@ export class JsonRpcStreamingExecRunner {
             error: decision.refusal,
             sessionId: decision.turnSession.sessionId,
             userMessage: decision.refusal.message,
+            turnId: messageId,
+            unstarted: true,
           });
           completion = () => ({
             reason: AgentTurnCompletionReason.PromptRejected,
@@ -7895,10 +8223,12 @@ export class JsonRpcStreamingExecRunner {
             sessionId: turnSessionId,
             ...completion(),
             turnId: messageId,
+            unstarted: true,
             // A refusal stores no outcome, so a resend runs once the
             // session can take it.
-            refusals:
-              decision.kind === 'refused' ? [decision.refusal] : undefined,
+            ...(decision.kind === 'refused'
+              ? { refusals: [decision.refusal] }
+              : {}),
             callbacks: {
               onTurnOutcome: (outcome) =>
                 this.settleAdmissions([request], outcome),
@@ -7966,7 +8296,8 @@ export class JsonRpcStreamingExecRunner {
         answersClient(this.activeQueuedItem(messageId))
       ) {
         this.sessionController.setWorkingState(
-          DroidWorkingState.StreamingAssistantMessage
+          DroidWorkingState.StreamingAssistantMessage,
+          { synthetic: true }
         );
       }
       throw error;
@@ -8490,7 +8821,8 @@ export class JsonRpcStreamingExecRunner {
    */
   private reportPromptHandledWithoutTurn(): void {
     this.sessionController.setWorkingState(
-      DroidWorkingState.StreamingAssistantMessage
+      DroidWorkingState.StreamingAssistantMessage,
+      { synthetic: true }
     );
     this.commitRestingWorkingState();
   }
@@ -8590,7 +8922,9 @@ export class JsonRpcStreamingExecRunner {
       // unrelated turn ends, so a client that waits for its own turn to end
       // would wait forever. End the turn the client thinks it started.
       if (!request.params.skipAgentLoop) {
-        this.reportPromptHandledWithoutTurn();
+        this.sessionController.setWorkingState(
+          DroidWorkingState.StreamingAssistantMessage
+        );
         const sessionId = this.sessionController.getSessionId();
         if (sessionId) {
           await emitAgentTurnCompletedNotification({
@@ -8599,6 +8933,7 @@ export class JsonRpcStreamingExecRunner {
             turnId: messageId,
           });
         }
+        this.commitRestingWorkingState();
       }
       return;
     }
@@ -8755,8 +9090,6 @@ export class JsonRpcStreamingExecRunner {
       return;
     }
 
-    const systemPromptOverride = this.getSystemPromptOverride();
-
     let turnError: unknown;
     try {
       // Use shared agent runner
@@ -8771,7 +9104,7 @@ export class JsonRpcStreamingExecRunner {
           images: compressedImages,
           files: processedFiles,
           permissionHandler: this.permissionHandler,
-          systemPromptOverride,
+          resolveSystemPrompt: () => this.getSystemPromptOverride(),
           messageId,
           requestId: activeRequest.id,
           role,
@@ -9103,7 +9436,7 @@ export class JsonRpcStreamingExecRunner {
           role: MessageRole.User,
           visibility: MessageVisibility.LLMOnly,
           permissionHandler: this.permissionHandler,
-          systemPromptOverride: this.getSystemPromptOverride(),
+          resolveSystemPrompt: () => this.getSystemPromptOverride(),
           messageId: turnId,
           mcpStatusWarning,
           getIdeClient: () => getAgentIdeClient() ?? undefined,
@@ -9659,8 +9992,10 @@ export class JsonRpcStreamingExecRunner {
     let mcpStatusWarning: McpStatusWarning | undefined;
     if ((!startup || !released()) && mcpLeg.notification !== undefined) {
       const { notification } = mcpLeg;
+      // Through the listeners' handle, the one publisher of MCP status: what
+      // it remembers is then what the stream last carried.
       if (notification.summary.total > 0 || notification.summary.configError) {
-        agentEventBus.emit(AgentEvent.McpStatusChanged, { notification });
+        this.mcpStatusHandle?.emit(notification);
       }
       mcpStatusWarning = buildMcpStatusWarning(notification, {
         sessionId,
@@ -9963,25 +10298,35 @@ export class JsonRpcStreamingExecRunner {
     getSessionService().endDiskWaits();
 
     try {
-      const activeTurn =
-        this.workerLifecycle.getActiveRequest() ??
-        this.activeTurnSettledPromise;
-      if (activeTurn) {
-        await activeTurn.catch((error) => {
-          logWarn(
-            '[Daemon] JSON-RPC active turn failed while closing session',
-            {
-              cause: error,
-            }
-          );
+      try {
+        const activeTurn =
+          this.workerLifecycle.getActiveRequest() ??
+          this.activeTurnSettledPromise;
+        if (activeTurn) {
+          await activeTurn.catch((error) => {
+            logWarn(
+              '[Daemon] JSON-RPC active turn failed while closing session',
+              {
+                cause: error,
+              }
+            );
+          });
+        }
+        await Promise.all([
+          compaction?.settled,
+          this.requestQueueSettledPromise,
+        ]);
+        await getSessionService().releaseBackgroundChildStatus();
+        await getSessionService().executeSessionEndHooks({
+          reason: reason ?? 'other',
+          owner: 'agent',
         });
+      } finally {
+        // Its client may end this worker as soon as the close is answered,
+        // whichever way it is answered, and the turn stopped above reported
+        // its usage only as it unwound.
+        if (sessionId) await flushCustomModelUsage(sessionId);
       }
-      await Promise.all([compaction?.settled, this.requestQueueSettledPromise]);
-      await getSessionService().releaseBackgroundChildStatus();
-      await getSessionService().executeSessionEndHooks({
-        reason: reason ?? 'other',
-        owner: 'agent',
-      });
       this.workerLifecycle.answer(request);
       this.protocolAdapter.emitResponse(requestId, {});
       void Promise.resolve().then(() => this.stop());
@@ -10459,7 +10804,7 @@ export class JsonRpcStreamingExecRunner {
           isDroidCoreModel(modelId) && isStandardPoolModel(currentModelId)
             ? {
                 model: sessionService.getDisplayModel(),
-                reasoningEffort: sessionService.getDisplayReasoningEffort(),
+                reasoningEffort: sessionService.getSavedReasoningEffort(),
               }
             : undefined;
         const result = await this.sessionController.switchModel(
@@ -10480,8 +10825,7 @@ export class JsonRpcStreamingExecRunner {
     }
     if (
       agentReasoningEffort !== undefined &&
-      agentReasoningEffort !==
-        this.sessionController.getSettings().reasoningEffort
+      agentReasoningEffort !== getSessionService().getSavedReasoningEffort()
     ) {
       this.sessionController.setReasoningEffort(agentReasoningEffort);
     }
@@ -10523,6 +10867,9 @@ export class JsonRpcStreamingExecRunner {
             void getMissionMachineRemovalEnforcer().reconcile();
             written.after = getMissionV2SessionTagMetadata(editedTags);
           },
+          isOneMachine: (tags) =>
+            sessionId !== undefined &&
+            getSpaceSyncService().isOneMachineOrchestrator(sessionId, tags),
         });
       } catch (error) {
         if (!(error instanceof MissionMachineEditError)) throw error;
@@ -10587,6 +10934,17 @@ export class JsonRpcStreamingExecRunner {
       this.emitError(request.id, {
         code: JsonRpcErrorCode.INVALID_PARAMS,
         message: 'Send either tags or tagPatch, not both',
+      });
+      return;
+    }
+
+    if (
+      requestsSpecMode(request.params) &&
+      refusesSpecMode(tags ?? sessionService.getCurrentSessionTags())
+    ) {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: SPEC_MODE_REFUSED_MESSAGE,
       });
       return;
     }
@@ -10677,6 +11035,8 @@ export class JsonRpcStreamingExecRunner {
     }
 
     const previousModelSettings = this.sessionController.getSettings();
+    const previousSavedReasoningEffort =
+      sessionService.getSavedReasoningEffort();
     // Picking another model leaves Fusion; re-sending the current one (as
     // clients echo settings back) or changing the effort does not.
     const leavesFusion =
@@ -10874,7 +11234,7 @@ export class JsonRpcStreamingExecRunner {
     const modelSettings = this.sessionController.getSettings();
     if (
       modelSettings.modelId !== previousModelSettings.modelId ||
-      modelSettings.reasoningEffort !== previousModelSettings.reasoningEffort
+      sessionService.getSavedReasoningEffort() !== previousSavedReasoningEffort
     ) {
       const record = this.recordMissionSettingsForAgentPick();
       this.missionAgentPickRecord = record;
@@ -11182,12 +11542,13 @@ export class JsonRpcStreamingExecRunner {
    *
    * Returns all MCP tools across all servers with their enabled/disabled state.
    *
-   * Does NOT await `mcpService.start()`: the navigator renders this in
+   * Does NOT await the MCP start: the navigator renders this in
    * parallel with list_mcp_servers, so blocking it would defeat the
-   * early-render behavior of list_mcp_servers. We kick start() off in the
-   * background and return whatever tools are already known (empty during
-   * the very first load). The UI refreshes on each MCP_STATUS_CHANGED
-   * notification, so tools populate incrementally as servers come online.
+   * early-render behavior of list_mcp_servers. We kick the host's start off
+   * in the background, once the worker is admitted and not before, and
+   * return whatever tools are already known (empty during the very first
+   * load). The UI refreshes on each MCP_STATUS_CHANGED notification, so
+   * tools populate incrementally as servers come online.
    */
   private async handleListMcpTools(
     request: ListMcpToolsRequest
@@ -11195,53 +11556,14 @@ export class JsonRpcStreamingExecRunner {
     logInfo('[Daemon] JSON-RPC handling list_mcp_tools');
 
     try {
+      this.orgPolicyAdmission.whenAdmitted(startJsonRpcHostMcpInitialization);
       const mcpService = getMcpService();
-      void mcpService.start().catch((error) => {
-        logException(
-          error,
-          '[Daemon] JSON-RPC background MCP startup failed during list_mcp_tools'
-        );
-      });
 
       // Snapshot current tools without awaiting the initial bulk reload.
       // `getAllTools` would otherwise block here until every MCP server
       // finishes connecting (or hits its ~15s timeout); the UI refreshes
       // via MCP_STATUS_CHANGED notifications as servers come online.
-      const toolsByServer = await mcpService.getAllToolsSnapshot({
-        includeDisabled: true,
-      });
-      const userConfigs = mcpService.getUserMcpConfigs();
-
-      // Flatten and transform to the schema format
-      const tools: Array<{
-        serverName: string;
-        name: string;
-        description?: string;
-        isEnabled: boolean;
-        isReadOnly?: boolean;
-        inputSchema: {
-          type: 'object';
-          properties?: Record<string, unknown>;
-          required?: string[];
-        };
-      }> = [];
-
-      for (const [serverName, serverTools] of Object.entries(toolsByServer)) {
-        const serverConfig = userConfigs[serverName];
-        for (const tool of serverTools) {
-          tools.push({
-            serverName,
-            name: tool.name,
-            description: tool.description,
-            isEnabled: isMcpToolAllowedByConfig(
-              serverName,
-              tool.name,
-              serverConfig
-            ),
-            inputSchema: tool.inputSchema,
-          });
-        }
-      }
+      const tools = await buildMcpToolList(mcpService);
 
       // Emit success response
       this.protocolAdapter.emitResponse(request.id, { tools });
@@ -11352,11 +11674,12 @@ export class JsonRpcStreamingExecRunner {
    * Returns current MCP server statuses (same shape as MCP_STATUS_CHANGED notification).
    * This enables pull-based status recovery after page refresh.
    *
-   * Does NOT await `mcpService.start()`: the initial bulk reload can take
+   * Does NOT await the MCP start: the initial bulk reload can take
    * up to ~15s when a remote server is unresponsive, and blocking the list
-   * response makes the MCP navigator appear frozen. Instead we kick off
-   * start() in the background and return the current best-effort state
-   * (configured servers are shown as Connecting until they come online).
+   * response makes the MCP navigator appear frozen. Instead we kick the
+   * host's start off in the background, once the worker is admitted and not
+   * before, and return the current best-effort state (configured servers
+   * are shown as Connecting until they come online).
    * The UI keeps up via MCP_STATUS_CHANGED notifications fired from
    * SERVERS_RELOADING / SERVERS_RELOADED.
    */
@@ -11366,13 +11689,8 @@ export class JsonRpcStreamingExecRunner {
     logInfo('[Daemon] JSON-RPC handling list_mcp_servers');
 
     try {
+      this.orgPolicyAdmission.whenAdmitted(startJsonRpcHostMcpInitialization);
       const mcpService = getMcpService();
-      void mcpService.start().catch((error) => {
-        logException(
-          error,
-          '[Daemon] JSON-RPC background MCP startup failed during list_mcp_servers'
-        );
-      });
       const notification = await buildMcpStatusNotification(mcpService);
 
       this.protocolAdapter.emitResponse(request.id, {
@@ -11741,6 +12059,15 @@ export class JsonRpcStreamingExecRunner {
     const { messageId } = request.params;
     logInfo('[Daemon] JSON-RPC handling get_rewind_info', { messageId });
     this.ensureSessionInitialized();
+    // execute_rewind refuses this cut, so it is refused before the user
+    // confirms it.
+    if (isImportedMessageId(messageId)) {
+      this.emitError(request.id, {
+        code: JsonRpcErrorCode.INVALID_PARAMS,
+        message: 'Cannot rewind to a message imported from another tool',
+      });
+      return;
+    }
 
     try {
       const snapshotService = getFileSnapshotService();
@@ -11986,10 +12313,15 @@ export class JsonRpcStreamingExecRunner {
       const messages = await sessionService.readSessionMessages(sessionId);
       signal.throwIfAborted();
       if (messages.length === 0) {
+        const emptyMessage = 'Nothing to compact — the conversation is empty.';
+        agentEventBus.emit(AgentEvent.AgentError, {
+          error: new MetaError(emptyMessage, { sessionId }),
+          sessionId,
+        });
         releaseCompaction();
         this.emitError(request.id, {
           code: JsonRpcErrorCode.INVALID_PARAMS,
-          message: 'Nothing to compact — the conversation is empty.',
+          message: emptyMessage,
         });
         return;
       }
@@ -12045,6 +12377,12 @@ export class JsonRpcStreamingExecRunner {
         count: compactionResult.removedCount,
       });
     } catch (error) {
+      if (publishedCompaction && !signal.aborted) {
+        agentEventBus.emit(AgentEvent.AgentError, {
+          error: refusal ? new MetaError(refusal, { sessionId }) : error,
+          sessionId,
+        });
+      }
       releaseCompaction();
       if (refusal) {
         this.emitError(request.id, {
@@ -12426,6 +12764,10 @@ export class JsonRpcStreamingExecRunner {
       });
       return;
     }
+    this.recordedMessageReactions.set(
+      this.sessionController.getSessionId(),
+      outcome.reactions
+    );
     if (outcome.kind === 'changed') {
       agentEventBus.emit(AgentEvent.ProjectNotification, {
         notification: {
@@ -12488,6 +12830,9 @@ export class JsonRpcStreamingExecRunner {
       ...(settings.systemPrompt !== undefined && {
         systemPrompt: settings.systemPrompt,
       }),
+      ...(settings.subagentsInheritSystemPrompt !== undefined && {
+        subagentsInheritSystemPrompt: settings.subagentsInheritSystemPrompt,
+      }),
       additionalToolIds: settings.enabledToolIds,
       enabledToolIds: settings.enabledToolIds,
       disabledToolIds: settings.disabledToolIds,
@@ -12538,10 +12883,20 @@ export class JsonRpcStreamingExecRunner {
   }
 
   private emitRequestError(requestId: string | null, error: unknown): void {
-    if (error instanceof ModelRefusedError) {
+    if (error instanceof SessionInUseError) {
+      // The caller reads which process hosts the session from the data.
+      this.emitError(requestId, {
+        code: JsonRpcErrorCode.CONFLICT,
+        message: error.message,
+        data: error.refusal,
+      });
+      return;
+    }
+    if (error instanceof RequestRefusedError) {
       this.emitError(requestId, {
         code: JsonRpcErrorCode.INVALID_PARAMS,
         message: error.userMessage,
+        ...(error.data !== undefined && { data: error.data }),
       });
       return;
     }
@@ -12551,28 +12906,23 @@ export class JsonRpcStreamingExecRunner {
           ? JsonRpcErrorCode.ENTITY_NOT_FOUND
           : error instanceof CheckoutRemovalInProgressError
             ? JsonRpcErrorCode.CONFLICT
-            : error instanceof FusionSelectionError
-              ? JsonRpcErrorCode.INVALID_PARAMS
-              : JsonRpcErrorCode.INTERNAL_ERROR,
+            : error instanceof OrgPolicyUnconfirmedError &&
+                error.credentialRejected
+              ? JsonRpcErrorCode.AUTHENTICATION_ERROR
+              : error instanceof FusionSelectionError
+                ? JsonRpcErrorCode.INVALID_PARAMS
+                : JsonRpcErrorCode.INTERNAL_ERROR,
       message:
         error instanceof Error
           ? LLMError.getLocalDiagnosticMessage(error)
           : String(error),
-      // The daemon classifies host exhaustion from data, never free text.
-      data: getHostResourceErrorData(error),
+      // The daemon classifies these causes from data, never free text.
+      data: getInternalErrorData(error),
     });
   }
 
   private emitError(requestId: string | null, error: JsonRpcError): void {
-    const response: JsonRpcBaseResponseFailure = {
-      jsonrpc: JSONRPC_VERSION,
-      type: 'response',
-      factoryApiVersion: LEGACY_FACTORY_API_VERSION,
-      factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
-      id: requestId,
-      error,
-    };
-    this.wire.write(response);
+    this.wire.write(failureResponse(requestId, error));
   }
 
   // ============================================================================
@@ -12652,6 +13002,9 @@ export class JsonRpcStreamingExecRunner {
   }
 
   private requestOwnerLossShutdown(resolve: () => void): void {
+    // In the wire event's run, before the stop record below yields: an open
+    // whose policy answer lands later must not start on a worker nobody owns.
+    this.workerLifecycle.beginStopping();
     this.wireCloseUnsubscribe?.();
     this.wireCloseUnsubscribe = undefined;
     // No one is left to report a hook or tool to, and a graceful kill's grace
@@ -12845,9 +13198,15 @@ export class JsonRpcStreamingExecRunner {
           sessionId,
           turnId: item.request.params.messageId,
           requests: [item.request],
+          unstarted: true,
         });
       } else if (sessionId) {
-        agentEventBus.emit(AgentEvent.AgentError, { error, sessionId });
+        agentEventBus.emit(AgentEvent.AgentError, {
+          error,
+          sessionId,
+          turnId: item.request.params.messageId,
+          unstarted: true,
+        });
       }
     }
     logInfo('[Daemon] JSON-RPC shutting down', {
@@ -12897,15 +13256,11 @@ export class JsonRpcStreamingExecRunner {
         // loss does, and a tool that ignores the stop is recorded cancelled
         // without its settle grace. An embedded runner shares its host's
         // shutdown coordinator, where the mark would start the host's own
-        // exit. The stop and the flush share one settle bound.
+        // exit.
         if (this.ownsProcess) {
           getShutdownCoordinator().markExitTriggered(ShutdownTrigger.Other);
         }
-        const settleDeadline = Date.now() + TURN_COMPLETION_SETTLE_TIMEOUT_MS;
-        await this.interruptActiveRequestBefore(settleDeadline);
-        await this.flushTurnCompletionBeforeExit(
-          Math.max(0, settleDeadline - Date.now())
-        );
+        await this.flushTurnCompletionBeforeExit();
       }
     }
 
@@ -12942,11 +13297,15 @@ export class JsonRpcStreamingExecRunner {
   }
 
   private async interruptActiveRequestBefore(deadline: number): Promise<void> {
+    // A compaction or a summary runs no agent loop for the turn's stop to
+    // reach, and its model request, too, reports its usage only as it ends.
+    const compaction = this.activeCompaction;
+    compaction?.controller.abort();
     const stopAgent = this.stopTurn(
       this.activeQueueItem,
       InterruptReason.Shutdown
     );
-    if (!stopAgent) {
+    if (!stopAgent && !compaction) {
       return;
     }
 
@@ -12954,7 +13313,7 @@ export class JsonRpcStreamingExecRunner {
       let timeout: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          stopAgent,
+          Promise.all([stopAgent, compaction?.settled]),
           new Promise<void>((resolve) => {
             timeout = setTimeout(resolve, Math.max(0, deadline - Date.now()));
           }),

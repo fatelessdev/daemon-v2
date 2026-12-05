@@ -1,3 +1,5 @@
+import { z } from 'zod';
+
 import {
   BTW_FORK_MEMBER_USER_ID_METADATA_KEY,
   BTW_FORK_PRIOR_EXCHANGES_METADATA_KEY,
@@ -11,9 +13,14 @@ import {
 } from '@factory/common/session';
 import {
   DaemonDroidMethod,
+  DaemonRequestSchema,
   DaemonTerminalMethod,
+  TerminalRequestSchema,
 } from '@factory/droid-sdk-core/protocol/daemon';
-import { SHARED_SESSION_PERMISSION_OUTCOMES } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  SHARED_SESSION_PERMISSION_OUTCOMES,
+  ToolOverrideParamsSchema,
+} from '@factory/droid-sdk-core/protocol/droid';
 import {
   MISSION_SYMBOL_COLOR_PATTERN,
   SessionTagSchema,
@@ -85,7 +92,8 @@ const LOAD_SESSION_FIELDS = fields(
   'display',
   'maxBytes',
   'sessionOriginHint',
-  'clientCapabilities'
+  'clientCapabilities',
+  'requireOrgPolicy'
 );
 const SESSION_MESSAGES_FIELDS = fields(
   'sessionId',
@@ -98,6 +106,26 @@ const SESSION_MESSAGES_FIELDS = fields(
 const MESSAGE_BLOCKS_FIELDS = fields('sessionId', 'refs');
 const SESSION_ID_FIELDS = fields('sessionId');
 const MESSAGE_REACTION_FIELDS = fields('sessionId', 'messageId', 'emoji');
+
+/**
+ * Fields a member may not name where its method declares them: the file the
+ * session runs under, and what its agent may use (tool lists, builtin skills,
+ * permission prompts, Task inside Script). Dropped, the request would succeed
+ * while the session runs otherwise than it names. `toolExecutionMode`, which
+ * initialize declares beside them, is dropped instead: it picks the session's
+ * execution surface (Script or direct tool calls), a preference the account
+ * keeps; `allowSubagentsInScripts` separately controls Task inside Script.
+ * A method that does not declare one
+ * never applies it, so there it is an unknown key like any other: dropped, or
+ * refused under `refusesOtherFields`.
+ */
+const MEMBER_REFUSED_FIELDS = [
+  'runtimeSettingsPath',
+  ...ToolOverrideParamsSchema.keyof().options,
+  'disableBuiltinSkills',
+  'autoRejectPermissionRequests',
+  'allowSubagentsInScripts',
+];
 
 /**
  * The methods a shared-session member connection may call; the keys are the
@@ -120,14 +148,17 @@ const MESSAGE_REACTION_FIELDS = fields('sessionId', 'messageId', 'emoji');
  * dispatcher scopes those separately.
  *
  * Any other field a member sends is dropped before the handler runs: fields
- * such as `skipPermissionsUnsafe`, tool overrides,
- * `tags`, worktree options, `imagePaths`, `sender`, `role`, `cwd`, `env`, or
- * `mcpOAuthCallbackUri` configure the service account's machine or
- * impersonate another author, and only the account itself may set them.
- * `runtimeSettingsPath` is the account's too, but a request naming one is
- * refused: dropped, it would open the session under another file than the
- * one the request names.
- * The exceptions are `tags` on `fork_session`, which the fork handler
+ * such as `skipPermissionsUnsafe`, `tags`, worktree options, `imagePaths`,
+ * `sender`, `role`, `cwd`, `env`, or `mcpOAuthCallbackUri` configure the
+ * service account's machine or impersonate another author, and only the
+ * account itself may set them. The fields in {@link MEMBER_REFUSED_FIELDS} are
+ * the account's too, but a request naming one its method declares is refused:
+ * dropped, the request would succeed while running as something other than
+ * what it names.
+ * `requireOrgPolicy` on `initialize_session` and on either load passes: it
+ * configures nothing and only holds back the worker the open launches until
+ * the organization's policy applies, so a member may ask for it.
+ * The other exceptions are `tags` on `fork_session`, which the fork handler
  * rebuilds with {@link getMemberSideChatForkTags}, and `tags` on
  * `update_session_settings`, which admission turns into the equivalent
  * `tagPatch` with {@link getMemberSessionSettingsPatchFromTags}. Only the
@@ -164,7 +195,8 @@ const MEMBER_METHOD_RULES: Readonly<Partial<Record<string, MemberMethodRule>>> =
         'organizationId',
         'title',
         'sessionOriginHint',
-        'clientCapabilities'
+        'clientCapabilities',
+        'requireOrgPolicy'
       ),
     },
     // Another daemon copying a session into the reserved one sends it piece
@@ -181,8 +213,13 @@ const MEMBER_METHOD_RULES: Readonly<Partial<Record<string, MemberMethodRule>>> =
         'title'
       ),
     },
-    // The one way to listen to the session, so a viewer may call it.
+    // The two ways to listen to the session, so a viewer may call either.
     [DaemonDroidMethod.LOAD_SESSION]: {
+      root: LOAD_SESSION_FIELDS,
+      sideChat: LOAD_SESSION_FIELDS,
+      viewer: true,
+    },
+    [DaemonDroidMethod.LOAD_SESSION_PAGE]: {
       root: LOAD_SESSION_FIELDS,
       sideChat: LOAD_SESSION_FIELDS,
       viewer: true,
@@ -399,6 +436,58 @@ const MEMBER_METHOD_RULES: Readonly<Partial<Record<string, MemberMethodRule>>> =
 export const SHARED_SESSION_ALLOWED_METHODS: ReadonlySet<string> = new Set(
   Object.keys(MEMBER_METHOD_RULES)
 );
+
+/** Every top-level key a params schema declares, across all its branches. */
+function declaredParamsKeys(schema: z.ZodTypeAny): string[] {
+  if (schema instanceof z.ZodObject) return Object.keys(schema.shape);
+  if (schema instanceof z.ZodEffects) {
+    return declaredParamsKeys(schema.innerType());
+  }
+  if (schema instanceof z.ZodIntersection) {
+    return [
+      ...declaredParamsKeys(schema._def.left),
+      ...declaredParamsKeys(schema._def.right),
+    ];
+  }
+  if (
+    schema instanceof z.ZodUnion ||
+    schema instanceof z.ZodDiscriminatedUnion
+  ) {
+    return schema.options.flatMap(declaredParamsKeys);
+  }
+  throw new MetaError('Cannot read the params of a shared-session method');
+}
+
+/**
+ * The {@link MEMBER_REFUSED_FIELDS} each member method's own request schema
+ * declares, so a method whose params gain one refuses it with no edit here.
+ * A rule under `refusesOtherFields` already refuses every unlisted field, so
+ * it has no entry.
+ */
+const MEMBER_REFUSED_FIELDS_BY_METHOD: ReadonlyMap<string, MemberFields> =
+  new Map(
+    Object.entries(MEMBER_METHOD_RULES).flatMap(
+      ([method, rule]): Array<[string, MemberFields]> => {
+        if (rule?.refusesOtherFields) return [];
+        const params = (
+          DaemonRequestSchema.optionsMap.get(method) ??
+          TerminalRequestSchema.optionsMap.get(method)
+        )?.shape.params;
+        if (!params) {
+          throw new MetaError('A shared-session method has no params schema');
+        }
+        const declared = new Set(declaredParamsKeys(params));
+        return [
+          [
+            method,
+            fields(
+              ...MEMBER_REFUSED_FIELDS.filter((name) => declared.has(name))
+            ),
+          ],
+        ];
+      }
+    )
+  );
 
 /** The session a member connection is limited to; undefined for every other connection. */
 export function getSharedSessionScope(
@@ -911,13 +1000,14 @@ export function admitSharedSessionRequest({
   if (isViewer && target === SharedSessionTarget.SideChat) {
     return { admitted: false, refusal: 'viewer' };
   }
-  if (Reflect.get(requestParams, 'runtimeSettingsPath') !== undefined) {
-    return { admitted: false, refusal: 'fields' };
-  }
+  const refused = MEMBER_REFUSED_FIELDS_BY_METHOD.get(method);
   if (
-    rule.refusesOtherFields &&
     Object.entries(requestParams).some(
-      ([key, value]) => value !== undefined && !allowed.has(key)
+      ([key, value]) =>
+        value !== undefined &&
+        (rule.refusesOtherFields
+          ? !allowed.has(key)
+          : refused?.has(key) === true)
     )
   ) {
     return { admitted: false, refusal: 'fields' };
@@ -1025,7 +1115,11 @@ export function admitSharedSessionRequest({
       ),
     };
   }
-  if (isViewer && method === DaemonDroidMethod.LOAD_SESSION) {
+  if (
+    isViewer &&
+    (method === DaemonDroidMethod.LOAD_SESSION ||
+      method === DaemonDroidMethod.LOAD_SESSION_PAGE)
+  ) {
     const {
       sessionOriginHint: _sessionOriginHint,
       clientCapabilities: _clientCapabilities,

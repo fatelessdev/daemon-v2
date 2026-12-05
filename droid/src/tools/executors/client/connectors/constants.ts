@@ -1,3 +1,5 @@
+import { ConnectorRateLimitScope } from '@factory/utils/connectors';
+
 export const JSON_HEADERS = { 'Content-Type': 'application/json' } as const;
 
 /** On-disk connector catalog snapshot format version. */
@@ -7,6 +9,13 @@ export const CONNECTOR_CATALOG_CACHE_DIRECTORY =
   'cache/connector-tool-catalogs';
 /** Maximum accepted connector catalog snapshot size on disk. */
 export const CONNECTOR_CATALOG_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
+/**
+ * Deadline for one connector `tools/list` request. Production catalog
+ * listings for a cold identity routinely take 10-16 s (the backend provisions
+ * connector tool packs on first use); a tighter abort turns that latency into
+ * a failure a cooldown then pins for a minute.
+ */
+export const CONNECTOR_TOOLS_REQUEST_TIMEOUT_MS = 30_000;
 /** On-disk connector catalog request hold format version. */
 export const CONNECTOR_CATALOG_REQUEST_HOLD_VERSION = 1;
 /** Maximum accepted connector catalog request hold size on disk. */
@@ -136,6 +145,14 @@ export const SCRIPT_DEFERRED_TOOLS_REMINDER_SENTINEL =
 export const CONNECT_APP_UNLISTED_APP_RULE =
   'This list carries only the connectors the user has already connected, and the organization may offer more that are simply not connected yet. An app missing from this list therefore never means no connector exists for it: do not tell the user the app is unavailable before you have checked what the organization offers.';
 
+/**
+ * Longest Retry-After ConnectApp's listing waits out before re-sending a
+ * rate-limited listing, once. Merge's shared limiter often refuses a listing
+ * for a few seconds while a connector sweep runs; a longer window is reported
+ * to the model rather than held inside the call.
+ */
+export const CONNECT_APP_LISTING_RETRY_MAX_SECONDS = 10;
+
 /** The line above ConnectApp's list of connectable app slugs. */
 export const CONNECTABLE_APPS_HEADER =
   'Third-party connectors you can connect (call ConnectApp with app="<slug>" to get a connector link for the user):';
@@ -159,6 +176,33 @@ export const CONNECT_APP_STATUS_UNKNOWN_NOTICE =
 export const CONNECT_APP_STATUS_UNKNOWN_REMINDER =
   'This listing could not check connection status, so do not tell the user that a connector is connected until a later ConnectApp result confirms it. A connector tool already in your tool list can still be called. For a connector with no tools there, or whose tool fails, call ConnectApp with app="<slug>": it returns a connector link if the connector is not connected yet, or confirms that it is already connected.';
 
+/**
+ * Opens ConnectApp's line naming the connectors its unfiltered listing
+ * advertises but its authenticated listing omits. The listings look the same
+ * for a connector the user never connected and one whose credential expired,
+ * so the line names neither state.
+ */
+export const CONNECTORS_NOT_CONNECTED_PREFIX =
+  'Connectors that are not connected:';
+
+/** What that line tells the model to do about the connectors it names. */
+export const CONNECTORS_NOT_CONNECTED_GUIDANCE =
+  'Do NOT call these connectors\' tools — they fail until the user connects them. Call ConnectApp with app="<slug>" to get a connector link first.';
+
+/** Whose limit a rate-limited connector request hit, as the model is told. */
+export const CONNECTOR_RATE_LIMIT_REASONS: Record<
+  ConnectorRateLimitScope,
+  string
+> = {
+  [ConnectorRateLimitScope.User]:
+    'you have reached your personal connector request limit',
+  [ConnectorRateLimitScope.Organization]:
+    'your organization has reached its shared connector request limit',
+  [ConnectorRateLimitScope.Upstream]:
+    'the upstream connector service is rate limiting requests',
+  [ConnectorRateLimitScope.Unknown]:
+    'connector requests are being rate limited',
+};
 /**
  * The unified reminder's rule that ConnectApp's check precedes any route Droid
  * picks on its own. A connect card that gated a route the user chose would

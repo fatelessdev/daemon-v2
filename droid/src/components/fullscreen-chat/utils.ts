@@ -22,18 +22,17 @@ import type {
 import {
   estimateToolResultRows,
   findTranscriptRow,
+  getCutOutputLines,
   getHooksSignature,
   getToolContentSignature,
   getToolUnitKey,
+  ctrlOOpensLevel,
 } from '@/components/transcript-rows/utils';
 import type { HistoryMessage } from '@/hooks/types';
 import { getI18n } from '@/i18n';
 import { areSearchToolsRolledIntoExecute } from '@/services/ExecRuntimeConfigService';
 import type { AssociatedHookExecution, ToolExecution } from '@/types/types';
-import {
-  TOOL_SUMMARY_ITEM_REASON_INDENT,
-  TOOL_SUMMARY_PREVIEW_ROWS,
-} from '@/utils/constants';
+import { TOOL_SUMMARY_ITEM_REASON_INDENT } from '@/utils/constants';
 import {
   buildToolSummaryRows,
   describeFailureReasonLine,
@@ -42,9 +41,11 @@ import {
   describeToolRun,
   describeToolSummaryHeader,
   describeToolSummaryItemRows,
+  getListedSearches,
   getCallTitle,
   getToolSummaryRowFailedMembers,
   getToolSummaryRowMembers,
+  getToolSummaryRowPreview,
   isOpenableCall,
   isToolSummaryRowActive,
 } from '@/utils/toolOutputGrouping';
@@ -52,6 +53,7 @@ import { isToolExecution } from '@/utils/transcriptLiveness';
 import {
   getGrowingUnitId,
   getLiveHintUnitId,
+  isLiveHintHeld,
 } from '@/utils/transcriptRenderPlan';
 import type {
   ToolRowSegment,
@@ -189,8 +191,8 @@ interface LeadChatToolGroupContext {
   shellSearchDialect: ShellSearchDialect;
   /** Draws messages as the main chat does, `indent` columns in. */
   pushChatUnits: (messages: readonly HistoryMessage[], indent: number) => void;
-  /** Draws a call as the surface folds it. */
-  pushToolUnit: (tool: ToolExecution) => void;
+  /** Draws a call as the surface folds it, for the calls `ownsRow` claims. */
+  pushToolUnit?: (tool: ToolExecution) => void;
   hookRowsShown: boolean | undefined;
 }
 
@@ -315,74 +317,104 @@ function isLeadChatGroupOpen(
 
 /**
  * A call opened under its Concise row, which stays its call row; its input
- * shows above its output when that row doesn't name it. `nested` in a group.
+ * shows above its output when that row doesn't name it, as a command its
+ * group lists as its search never does. `nested` in a group.
  */
 function pushLeadChatGroupDetail(
   context: LeadChatToolGroupContext,
   tool: ToolExecution,
   indent: number,
-  nested: boolean
+  nested: boolean,
+  listedAsSearch = false
 ): void {
-  const showInput = !getCallTitle(tool, nested).namesInput;
+  const showInput = listedAsSearch || !getCallTitle(tool, nested).namesInput;
+  const cutOutputLines = getCutOutputLines(
+    tool,
+    context.expandedIds,
+    context.shellSearchDialect
+  );
   context.units.push({
     kind: LeadChatUnitKind.ToolDetail,
     key: getToolUnitKey(tool),
-    signature: `${getToolContentSignature(tool)}\u0000${indent}\u0000${showInput ? 'input' : ''}`,
+    signature: `${getToolContentSignature(tool)}\u0000${indent}\u0000${showInput ? 'input' : ''}\u0000${cutOutputLines ?? ''}`,
     gapBefore: false,
-    estimatedRows: estimateToolResultRows(tool) + (showInput ? 1 : 0),
+    estimatedRows:
+      estimateToolResultRows(tool, cutOutputLines) + (showInput ? 1 : 0),
     tool,
     mainChat: true,
     indent,
     ...(showInput ? { showInput } : {}),
+    ...(cutOutputLines === undefined ? {} : { cutOutputLines }),
   });
 }
 
 /**
+ * Whether a Concise row that joins the row above stacks under `above`, the
+ * units drawn before it: only under a folded row and the calls it lists.
+ * Under an open row or a call's output it would read as part of what is
+ * above.
+ */
+export function stacksUnderUnitsAbove(above: readonly LeadChatUnit[]): boolean {
+  const last = above.findLast(
+    (drawn) => drawn.kind !== LeadChatUnitKind.ToolGroupItem
+  );
+  return (
+    last?.kind === LeadChatUnitKind.ToolGroup && last.indent === 0 && !last.open
+  );
+}
+
+/**
  * The calls and thoughts a group lists under its header, each call with a
- * body opening to it, and a failed call folded with why it failed.
+ * body opening to it, and a failed call folded with why it failed. With
+ * `ownTitles`, each call is titled as its own row titles it.
  */
 function pushLeadChatGroupItems(
   context: LeadChatToolGroupContext,
   items: readonly (HistoryMessage | ToolExecution)[],
   indent: number,
-  rowContext: ToolSummaryRowContext
+  rowContext: ToolSummaryRowContext,
+  searches: ReadonlyMap<string, ToolExecution>,
+  ownTitles: boolean
 ): void {
-  describeToolSummaryItemRows(items, rowContext).forEach((line, index) => {
-    const item = items[index];
-    if (!item) return;
-    const call = isToolExecution(item) ? item : undefined;
-    const foldId = call && isOpenableCall(call) ? call.id : undefined;
-    const open = foldId !== undefined && context.expandedIds.has(foldId);
-    // An opened call shows its whole error in place of the reason.
-    const reason =
-      call && !open ? describeListedFailureReasonLine(call) : undefined;
-    context.units.push({
-      kind: LeadChatUnitKind.ToolGroupItem,
-      key: `group-item:${item.id}`,
-      signature: [
-        getToolRowSegmentsSignature(line.segments),
-        reason ? getToolRowSegmentsSignature(reason.segments) : '',
-        foldId ?? '',
-        open ? 'open' : '',
+  describeToolSummaryItemRows(items, rowContext, searches, ownTitles).forEach(
+    (line, index) => {
+      const item = items[index];
+      if (!item) return;
+      const call = isToolExecution(item) ? item : undefined;
+      const foldId = call && isOpenableCall(call) ? call.id : undefined;
+      const open = foldId !== undefined && context.expandedIds.has(foldId);
+      // An opened call shows its whole error in place of the reason.
+      const reason =
+        call && !open ? describeListedFailureReasonLine(call) : undefined;
+      context.units.push({
+        kind: LeadChatUnitKind.ToolGroupItem,
+        key: `group-item:${item.id}`,
+        signature: [
+          getToolRowSegmentsSignature(line.segments),
+          reason ? getToolRowSegmentsSignature(reason.segments) : '',
+          foldId ?? '',
+          open ? 'open' : '',
+          indent,
+        ].join('\u0000'),
+        gapBefore: false,
+        estimatedRows: reason ? 2 : 1,
+        line,
+        ...(reason ? { reason } : {}),
+        ...(foldId === undefined ? {} : { foldId }),
+        open,
         indent,
-      ].join('\u0000'),
-      gapBefore: false,
-      estimatedRows: reason ? 2 : 1,
-      line,
-      ...(reason ? { reason } : {}),
-      ...(foldId === undefined ? {} : { foldId }),
-      open,
-      indent,
-    });
-    if (call && open) {
-      pushLeadChatGroupDetail(
-        context,
-        call,
-        indent + GROUP_ITEM_DETAIL_INDENT,
-        true
-      );
+      });
+      if (call && open) {
+        pushLeadChatGroupDetail(
+          context,
+          call,
+          indent + GROUP_ITEM_DETAIL_INDENT,
+          true,
+          searches.has(call.id)
+        );
+      }
     }
-  });
+  );
 }
 
 /**
@@ -414,9 +446,14 @@ function pushLeadChatToolRow(
   }
 ): boolean {
   if (row.kind === 'thinking') return false;
-  const { units, groups } = context;
-  if (row.kind === 'call' && indent === 0 && groups.ownsRow?.(row.call)) {
-    context.pushToolUnit(row.call);
+  const { units, groups, pushToolUnit } = context;
+  if (
+    row.kind === 'call' &&
+    indent === 0 &&
+    pushToolUnit &&
+    groups.ownsRow?.(row.call)
+  ) {
+    pushToolUnit(row.call);
     if (drawsHookSummary(hooks, context.hookRowsShown)) {
       units.push({
         kind: LeadChatUnitKind.ToolGroup,
@@ -464,7 +501,7 @@ function pushLeadChatToolRow(
       ? describeFailureReasonLine(row.call)
       : undefined;
   const headerLines = reason ? [...lines, reason] : lines;
-  const hint = liveHint && rowContext.active && row.kind !== 'call';
+  const hint = liveHint && rowContext.active && row.kind !== 'call' && !open;
   units.push({
     kind: LeadChatUnitKind.ToolGroup,
     key: `group:${rowId}`,
@@ -493,21 +530,26 @@ function pushLeadChatToolRow(
     if (open) pushLeadChatGroupDetail(context, row.call, indent, false);
     return true;
   }
-  const members = getToolSummaryRowMembers(row, items);
   // A running group lists its latest calls and folds back once done, unless
   // a click opened or folded it; folded, it still names its first failed
   // calls, and a click on how many more failed opens it.
   if (open || (rowContext.active && !groups.clicked.has(groupId))) {
+    const shown = open
+      ? getToolSummaryRowMembers(row, items)
+      : getToolSummaryRowPreview(row, items);
     pushLeadChatGroupItems(
       context,
-      open ? members : members.slice(-TOOL_SUMMARY_PREVIEW_ROWS),
+      shown,
       indent,
-      rowContext
+      rowContext,
+      getListedSearches(row, shown),
+      false
     );
     return true;
   }
+  // As scrollback's folded group, each failed call is titled as its own row.
   const { listed, more } = getToolSummaryRowFailedMembers(row, items);
-  pushLeadChatGroupItems(context, listed, indent, rowContext);
+  pushLeadChatGroupItems(context, listed, indent, rowContext, new Map(), true);
   if (more > 0) {
     const line = describeMoreFailedLine(more, TOOL_SUMMARY_ITEM_REASON_INDENT);
     units.push({
@@ -545,13 +587,13 @@ function pushLeadChatToolGroup(
     pendingPermissionToolIds: groups.waitingToolIds,
   });
   if (unit.kind === 'summary-group') {
+    const joins = unit.joinsPreviousRow && stacksUnderUnitsAbove(units);
     pushLeadChatToolRow(context, {
       row: unit.row,
       items: unit.items,
       hooks: unit.associatedHooks,
       groupId: unit.unitId,
-      // Unlike the main chat's printed history, each row is set apart.
-      gapBefore: !isFirst,
+      gapBefore: !isFirst && !joins,
       indent: 0,
       rowContext: rowContext(unit.items, growing),
       liveHint: unit.unitId === context.liveHintUnitId,
@@ -591,8 +633,9 @@ function pushLeadChatToolGroup(
     }
     return;
   }
-  const hint = unit.unitId === context.liveHintUnitId && runContext.active;
   const open = isLeadChatGroupOpen(groups, unit.unitId, 1);
+  const hint =
+    unit.unitId === context.liveHintUnitId && runContext.active && !open;
   units.push({
     kind: LeadChatUnitKind.ToolGroup,
     key: `group:${unit.unitId}`,
@@ -667,10 +710,13 @@ export function getLeadChatToolGrouping(
       units,
       groups,
       expandedIds,
-      growingUnitId: getGrowingUnitId(chatUnits, groups.turnActive),
-      // As in scrollback, a prompt waiting on the user hides the hint.
+      growingUnitId: getGrowingUnitId(chatUnits, groups.addingCalls),
+      // As in scrollback, a prompt waiting on the user hides the hint, and so
+      // does the last level, where Ctrl+O folds every row.
       liveHintUnitId:
-        groups.waitingToolIds.size > 0
+        groups.printed ||
+        !ctrlOOpensLevel(groups.openLevel, groups.mode) ||
+        isLiveHintHeld(groups.promptActive, groups.waitingToolIds)
           ? undefined
           : getLiveHintUnitId(chatUnits),
       searchToolsInExecute: areSearchToolsRolledIntoExecute(),

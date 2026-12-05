@@ -136,9 +136,13 @@ export enum MissionToolOutcome {
 export enum MissionAgentSpawnPhase {
   /** Target lookup and the settings, privacy and host identity reads. */
   Resolve = 'resolve',
+  /**
+   * Setting up the shared folder, and the placement checks that wait for it,
+   * so a refusal of the target can end a spawn here.
+   */
+  PrepareSpace = 'prepare_space',
   /** Provisioning a template's computer, or reading an existing computer. */
   Provision = 'provision',
-  PrepareSpace = 'prepare_space',
   Connect = 'connect',
   SessionInit = 'session_init',
   OpeningPrompt = 'opening_prompt',

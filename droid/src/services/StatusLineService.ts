@@ -2,13 +2,17 @@ import { spawn } from 'child_process';
 import { StringDecoder } from 'string_decoder';
 
 import { StatusLineConfig } from '@factory/common/cli';
+import { EnvironmentVariable } from '@factory/environment/constants';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { raceWithAbort } from '@factory/utils/function';
 import { isRouterModel } from '@factory/utils/llm';
 
 import { getTuiModelConfig } from '@/models/config';
 import { getFusionDisplayName, isFusionActive } from '@/models/fusion';
-import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
+import {
+  getAgentWorkingDirectory,
+  withEnvironmentVariables,
+} from '@/runtime/agent/AgentRuntimeScope';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 import { StatusLineFailureReason } from '@/services/enums';
 import { getFolderTrustService } from '@/services/FolderTrustService';
@@ -409,10 +413,13 @@ export class StatusLineService {
         // otherwise a script using git or a relative path reads one directory
         // and is told about another.
         cwd: folder,
-        env: stripWholeProcessSandboxBridgeEnv({
-          ...process.env,
-          FACTORY_PROJECT_DIR: folder,
-        }),
+        // What a launch's settings say about telemetry is droid's own to read.
+        env: stripWholeProcessSandboxBridgeEnv(
+          withEnvironmentVariables(
+            { ...process.env, FACTORY_PROJECT_DIR: folder },
+            [[EnvironmentVariable.FACTORY_LAUNCH_TELEMETRY_OFF, undefined]]
+          )
+        ),
         timeout: COMMAND_TIMEOUT_MS,
         stdio: ['pipe', 'pipe', 'pipe'],
       });

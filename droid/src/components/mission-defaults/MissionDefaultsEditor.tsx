@@ -53,6 +53,7 @@ import {
   formatMissionDefaultsSize,
   formatMissionDefaultsSizeConflict,
   formatTokenCount,
+  missionDefaultsComputers,
   missionDefaultsMachinesOfRole,
   parseCompactionTokenLimit,
   sameMissionDefaultsMachines,
@@ -164,12 +165,16 @@ export function MissionDefaultsEditor({
   // Keys that arrive before the next render must not start a second save.
   const savingRef = useRef(false);
 
+  const accept = (read: MissionDefaultsRead) => {
+    setStored(read);
+    void inventory.lookUpComputers(missionDefaultsComputers(read.settings));
+  };
   const load = () => {
     setLoadError(undefined);
     readMissionDefaults().then(
       (read) => {
         if (!mountedRef.current) return;
-        if (read) setStored(read);
+        if (read) accept(read);
         else setSignedOut(true);
       },
       (error: unknown) => {
@@ -444,7 +449,7 @@ export function MissionDefaultsEditor({
     try {
       const result = await saveMissionDefaults(next, stored);
       if (!mountedRef.current) return;
-      setStored(result.read);
+      accept(result.read);
       const unsaved = 'draft' in result ? result : undefined;
       if (replacesDraft) {
         settleDraft(unsaved?.draft, unsaved?.conflicts ?? []);

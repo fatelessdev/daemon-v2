@@ -63,7 +63,10 @@ export function FullscreenDetailScreen({
   };
 
   // Rows are keyed by their place in the content, so a selection follows
-  // them as the view scrolls.
+  // them as the view scrolls. The keys follow the offset this render draws:
+  // the view reports `hiddenRows` a render later, and a held drag captures
+  // the frame in between.
+  const drawnAbove = Math.min(offset, maxOffset);
   const getDetailsArea = (): MouseSelectionArea => ({
     kind: MouseSelectionAreaKind.Details,
     left: 0,
@@ -71,12 +74,12 @@ export function FullscreenDetailScreen({
     width,
     rows: viewRows,
     rowKeys: Array.from({ length: viewRows }, (_, row) =>
-      String(hiddenRows.above + row)
+      String(drawnAbove + row)
     ),
     keys: Array.from({ length: maxOffset + viewRows }, (_, row) => String(row)),
     scroll: scrollBack,
     rejoins: false,
-    clippedAt: hiddenRows.below > 0 ? viewRows : undefined,
+    clippedAt: drawnAbove < maxOffset ? viewRows : undefined,
   });
   let detailsArea: MouseSelectionArea | undefined;
   const selectionAreas: MouseSelectionAreas = {

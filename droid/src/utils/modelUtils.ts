@@ -276,13 +276,12 @@ export function isLastMessageText<
 /**
  * Clamp a reasoning effort to the supported efforts of the given model.
  * Returns the effort if supported, otherwise the model's default effort.
- * Organization-disabled levels are kept: saved levels are clamped here, and
- * policy is applied when a turn reads them (see
- * {@link resolveReasoningEffortForTurn}) so lifting a rule restores them.
+ * Organization-disabled levels are kept: policy is applied when a turn reads
+ * them (see {@link resolveSlotReasoningEffortForTurn}).
  */
 export function clampReasoningEffortForModel(
   model: string,
-  effort: ReasoningEffort
+  effort: ReasoningEffort | undefined
 ): ReasoningEffort {
   return clampReasoningEffortForConfig(
     getTuiModelCapabilityConfig(model),
@@ -291,7 +290,7 @@ export function clampReasoningEffortForModel(
 }
 
 /**
- * The level a turn runs a saved `requested` level at on `modelId`: an
+ * The level a turn runs `requested` at on `modelId`: an
  * organization-disabled level steps down, and any other level (one the model
  * does not list included) passes through untouched.
  */
@@ -308,6 +307,22 @@ export function resolveReasoningEffortForTurn(
     ? clampReasoningEffortForConfig(config, requested)
     : requested;
   return { modelId, requested, used };
+}
+
+/**
+ * The level a turn runs a session slot at on `modelId`: `saved` is the level
+ * a person chose, kept across model switches, or undefined when none is
+ * saved. It is fitted to what the model offers before
+ * {@link resolveReasoningEffortForTurn} resolves it.
+ */
+export function resolveSlotReasoningEffortForTurn(
+  modelId: string,
+  saved: ReasoningEffort | undefined
+): ResolvedReasoningEffort {
+  return resolveReasoningEffortForTurn(
+    modelId,
+    clampReasoningEffortForModel(modelId, saved)
+  );
 }
 
 /**
@@ -505,9 +520,10 @@ export function calculateNextReasoningEffort(
   model: string,
   currentEffort: ReasoningEffort
 ): ReasoningEffort {
+  // A held level the model lacks steps from the level the slot shows.
   return calculateNextReasoningEffortForConfig(
     getTuiModelConfig(model),
-    currentEffort
+    clampReasoningEffortForModel(model, currentEffort)
   );
 }
 
@@ -548,8 +564,8 @@ export function getSessionModelReasoning(
 
 /**
  * The level a session's turn runs a saved `requested` level at on
- * `modelId`: a level the session's rules disable steps down, by
- * {@link getSessionModelReasoning}.
+ * `modelId`: a level the model does not offer, or the session's rules
+ * disable, becomes the allowed default, by {@link getSessionModelReasoning}.
  */
 export function getSessionTurnReasoningEffort(
   modelId: string,
@@ -557,8 +573,8 @@ export function getSessionTurnReasoningEffort(
   source: SessionModelSource
 ): ReasoningEffort | null {
   if (requested === null) return null;
-  const reasoning = getSessionModelReasoning(modelId, source);
-  return reasoning.disabledReasoningEfforts?.includes(requested)
-    ? clampReasoningEffortForConfig(reasoning, requested)
-    : requested;
+  return clampReasoningEffortForConfig(
+    getSessionModelReasoning(modelId, source),
+    requested
+  );
 }

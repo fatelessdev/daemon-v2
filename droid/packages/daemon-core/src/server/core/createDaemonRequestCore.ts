@@ -81,6 +81,7 @@ export async function createDaemonRequestCore(
   const registry = new DroidRegistry(config.machineId, config.machineType, {
     readMaxSessions: () => getMaxDaemonSessions(config.maxSessions),
     sessionHostLockDir: config.sessionHostLockDir,
+    hostAdmission: config.hostAdmission,
     sessionTimeoutMsOverride: config.sessionTimeoutMsOverride,
     shouldRetainSessionForCleanup: async (params) =>
       isWaitingOnUser(pendingRequests, params.sessionId) ||
@@ -206,6 +207,10 @@ export async function createDaemonRequestCore(
     getActiveAutomationRuns: () => droidHandler.getActiveAutomationRuns(),
     isDispatchWithheldByBackend: (automationId) =>
       droidHandler.isDispatchWithheldByBackend(automationId),
+    isOwnedByAnotherHost: (automationId) =>
+      droidHandler.isOwnedByAnotherHost(automationId),
+    isAwaitingOwnershipAnswer: (automationId) =>
+      droidHandler.isAwaitingOwnershipAnswer(automationId),
     syncBeforeRun: () => droidHandler.syncBeforeRun(),
     isAutomationsProductEnabled: () =>
       droidHandler.isAutomationsProductEnabled(),
@@ -214,6 +219,7 @@ export async function createDaemonRequestCore(
     isSessionLoadedOrLoading: (sessionId) =>
       registry.hasDroidClient(sessionId) ||
       droidHandler.isSessionLoadPending(sessionId),
+    startCronRuntime: () => droidHandler.startCronRuntime(),
     shutdown: async () => {
       // Before the registry teardown closes sessions, so tracked automation
       // runs it kills stamp `daemon_restarted` (AUT-2068).

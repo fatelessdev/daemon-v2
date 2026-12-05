@@ -10,6 +10,7 @@ import {
   ScriptStepSchema,
   ToolUseSchema,
 } from '@factory/droid-sdk-core/protocol/sessionV2/messages/schemas';
+import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
 
 import { CompactionSummaryKind } from './enums';
 
@@ -264,7 +265,7 @@ export const DeferredToolsLoadedEventSchema: z.ZodType<DeferredToolsLoadedEvent>
  * text, and an optional timestamp. Unknown message and envelope fields pass
  * through so a new persisted field cannot invalidate otherwise-readable history.
  */
-export const SessionListingEventTimestampSchema = z
+const SessionListingEventTimestampSchema = z
   .object({
     timestamp: z.union([z.string(), z.number()]).optional(),
   })
@@ -287,15 +288,46 @@ export const SessionListingMessageEventSchema =
   });
 
 /**
+ * A message row the new session's CLI can write, load, and append after:
+ * every block parses as a persisted block, and a `seq` the next append
+ * counts up from stays a safe integer. A writer checks its rows with it
+ * before it writes them, so it keeps closed enums and the bound.
+ */
+export const ImportableMessageEventSchema = wireRole(
+  SessionListingMessageEventSchema.extend({
+    id: z.string(),
+    seq: z.number().int().nonnegative().safe().optional(),
+    message: SessionListingMessageEventSchema.shape.message.extend({
+      content: z.union([
+        z.string(),
+        z.array(LocallyPersistedContentBlockSchema),
+      ]),
+    }),
+  }),
+  'write'
+);
+
+/**
+ * A persisted message row read only for its message object, whatever that
+ * holds. Every other field passes through, so rows that older or newer
+ * clients wrote stay readable.
+ */
+export const PersistedMessageRowSchema = z
+  .object({
+    type: z.literal('message'),
+    message: z.object({}).passthrough(),
+  })
+  .passthrough();
+
+/**
  * A persisted message row read only for its block list. Every other field
  * passes through, so a row can be rewritten without losing what it carries.
  */
-export const PersistedMessageBlocksRowSchema = z
-  .object({
-    type: z.literal('message'),
+export const PersistedMessageBlocksRowSchema = PersistedMessageRowSchema.extend(
+  {
     message: z.object({ content: z.array(z.unknown()) }).passthrough(),
-  })
-  .passthrough();
+  }
+);
 
 /**
  * A persisted document block that names a file on the machine that wrote the

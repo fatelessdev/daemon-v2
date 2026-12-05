@@ -16,6 +16,9 @@ export const MAX_SHARED_SESSION_MEMBERS = 50;
 /** Most active pending invitations allowed on one session at a time. */
 export const MAX_SESSION_PENDING_INVITES = 50;
 
+/** Most active pending session or workstream invitations returned for one user. */
+export const MAX_USER_PENDING_SESSION_INVITES = 50;
+
 /** Lifetime of a pending session or workstream invitation before it expires (7 days). */
 export const SESSION_INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
@@ -57,6 +60,40 @@ export const SESSION_PENDING_INVITES_LIMIT_REACHED_ERROR_CODE =
 /** Error code of the 429 when resending or re-inviting within the cooldown window. */
 export const SESSION_INVITE_RESEND_COOLDOWN_ERROR_CODE =
   'session_invite_resend_cooldown';
+
+/** Most active pending access requests allowed on one session at a time. */
+export const MAX_SESSION_PENDING_ACCESS_REQUESTS = 50;
+
+/** Minimum interval before re-requesting access after a recent denial (1 min). */
+export const SESSION_ACCESS_REQUEST_COOLDOWN_MS = 60_000;
+
+/** Error code of the 503 when Prem has not yet rolled out access-request routes. */
+export const SESSION_ACCESS_REQUESTS_UNAVAILABLE_ERROR_CODE =
+  'session_access_requests_unavailable';
+
+/** Error code of the 404 when no matching pending access request exists. */
+export const SESSION_ACCESS_REQUEST_NOT_FOUND_ERROR_CODE =
+  'session_access_request_not_found';
+
+/** Error code of the 409 when an access request is no longer pending. */
+export const SESSION_ACCESS_REQUEST_NOT_PENDING_ERROR_CODE =
+  'session_access_request_not_pending';
+
+/** Error code of the 409 when an access request's TTL elapsed before approval. */
+export const SESSION_ACCESS_REQUEST_EXPIRED_ERROR_CODE =
+  'session_access_request_expired';
+
+/** Error code of the 409 when denying an already-approved access request. */
+export const SESSION_ACCESS_REQUEST_ALREADY_APPROVED_ERROR_CODE =
+  'session_access_request_already_approved';
+
+/** Error code of the 409 when a session already holds `MAX_SESSION_PENDING_ACCESS_REQUESTS` active requests. */
+export const SESSION_ACCESS_REQUEST_LIMIT_REACHED_ERROR_CODE =
+  'session_access_request_limit_reached';
+
+/** Error code of the 429 when re-requesting access within the cooldown window. */
+export const SESSION_ACCESS_REQUEST_COOLDOWN_ERROR_CODE =
+  'session_access_request_cooldown';
 
 /**
  * Most people one message in a shared session notifies by mentioning them:

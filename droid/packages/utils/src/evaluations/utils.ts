@@ -101,6 +101,14 @@ export function getEvaluationTrialKey({
   return `${taskId}/${trialName}`;
 }
 
+interface EvalArtifactObjectRef {
+  firestoreOrgId: string;
+  evalRunId: string;
+  taskId: string;
+  sha256: string;
+  relativePath: string;
+}
+
 /** Org-scoped, content-addressed object name for one run artifact. */
 export function evalArtifactObjectName({
   firestoreOrgId,
@@ -108,13 +116,7 @@ export function evalArtifactObjectName({
   taskId,
   sha256,
   relativePath,
-}: {
-  firestoreOrgId: string;
-  evalRunId: string;
-  taskId: string;
-  sha256: string;
-  relativePath: string;
-}): string {
+}: EvalArtifactObjectRef): string {
   // Match Python's urllib.parse.quote(value, safe='') used by the writer.
   const encodeSegment = (value: string) =>
     encodeURIComponent(value).replace(
@@ -123,6 +125,37 @@ export function evalArtifactObjectName({
     );
   const basename = relativePath.split('/').at(-1) ?? '';
   return `orgs/${encodeSegment(firestoreOrgId)}/${evalRunId}/${encodeSegment(taskId)}/${sha256}/${basename}`;
+}
+
+const TASK_SEGMENT = 3;
+
+/**
+ * Whether `objectName` stores the artifact: the name `evalArtifactObjectName`
+ * gives it or, for a task renamed from `<prefix>/<folder>` to its folder
+ * after upload, the same name under the prefixed task.
+ */
+export function isEvalArtifactObjectName(
+  objectName: string,
+  artifact: EvalArtifactObjectRef
+): boolean {
+  if (objectName === evalArtifactObjectName(artifact)) return true;
+  if (!artifact.taskId || artifact.taskId.includes('/')) return false;
+  const storedTask = objectName.split('/')[TASK_SEGMENT];
+  if (!storedTask) return false;
+  let decodedTask: string;
+  try {
+    decodedTask = decodeURIComponent(storedTask);
+  } catch (error) {
+    if (error instanceof URIError) return false;
+    throw error;
+  }
+  const suffix = `/${artifact.taskId}`;
+  if (decodedTask.length <= suffix.length || !decodedTask.endsWith(suffix)) {
+    return false;
+  }
+  return (
+    objectName === evalArtifactObjectName({ ...artifact, taskId: decodedTask })
+  );
 }
 
 /** Files that belong to no reported trial, such as the runner log. */

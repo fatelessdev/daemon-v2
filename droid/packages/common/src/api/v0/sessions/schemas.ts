@@ -8,6 +8,10 @@ import {
 import { wireRole } from '@factory/droid-sdk-core/protocol/shared';
 
 import {
+  DEFAULT_SESSION_SEARCH_SESSIONS,
+  MAX_SESSION_SEARCH_SESSIONS,
+} from '../../../session/constants';
+import {
   DroidExecutionStatus,
   MissionAgentAttentionKind,
 } from '../../../session/enums';
@@ -23,6 +27,7 @@ import { isPostgresText } from '../../../shared';
 import {
   CloudSyncSessionArtifactsReadSchema,
   CloudSyncSessionIdsQuerySchema,
+  CloudSyncSessionSearchQuerySchema,
 } from '../../prem/schemas';
 import { sessionMetadataTimestampSchema } from '../../sessions/schemas';
 import {
@@ -91,6 +96,10 @@ const CreateSessionSettingsSchema = SessionSettingsSchema.omit({
   ...LOCAL_ONLY_SESSION_SETTINGS_KEYS,
   ...TOKEN_USAGE_SETTINGS_KEYS,
   ...DAEMON_OWNED_SETTINGS_KEYS,
+  // Public /api/v0 forwarding (apps/backend internal.ts, OpenAPI, and Swift
+  // client) is intentionally separate from the CLI/protocol toggle so /api/v0
+  // does not accept a field that backend creation currently drops.
+  subagentsInheritSystemPrompt: true,
 });
 
 // System prompts are accepted only during creation. They are immutable and may
@@ -254,6 +263,12 @@ export const SessionDetailSchema = wireRole(
       .optional()
       .describe(
         'Pin preference reported by this operation. Present on a successful getSession response when includePinned=true, or on a successful updateSession response when its body supplied pinned. Absence means not reported, not unpinned.'
+      ),
+    archived: z
+      .boolean()
+      .optional()
+      .describe(
+        'Archive state reported by this operation. Present on a successful updateSession response when its body supplied archived. Absence means not reported, not unarchived.'
       ),
   }),
   'write'
@@ -453,6 +468,84 @@ export const ListOwnedWorkResponseSchema = z.object({
     ),
 });
 
+const searchQuerySchema = CloudSyncSessionSearchQuerySchema.shape.query;
+
+// POST /api/v0/sessions/search; Prem's text search parses the same body.
+export const SearchSessionsRequestSchema = z
+  .object({
+    query: searchQuerySchema
+      .refine(
+        isPostgresText,
+        'Query cannot contain a NUL character or an unpaired surrogate'
+      )
+      .describe(
+        `Phrase to find, matched as written and ignoring case. Leading and trailing whitespace is removed first; the rest is ${searchQuerySchema.minLength} to ${searchQuerySchema.maxLength} UTF-16 code units and cannot contain NUL or an unpaired surrogate.`
+      ),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_SESSION_SEARCH_SESSIONS)
+      .default(DEFAULT_SESSION_SEARCH_SESSIONS)
+      .describe(
+        `Most sessions to return, from 1 to ${MAX_SESSION_SEARCH_SESSIONS}. Defaults to ${DEFAULT_SESSION_SEARCH_SESSIONS}.`
+      ),
+    updatedAfter: sessionMetadataTimestampSchema
+      .optional()
+      .describe(
+        'Only search sessions last updated at or after this time (Unix ms)'
+      ),
+    // Prem treats a zero upper bound as unset.
+    updatedBefore: sessionMetadataTimestampSchema
+      .min(1)
+      .optional()
+      .describe(
+        'Only search sessions last updated before this time (Unix ms); later than updatedAfter'
+      ),
+  })
+  .refine(
+    ({ updatedAfter, updatedBefore }) =>
+      updatedAfter === undefined ||
+      updatedBefore === undefined ||
+      updatedAfter < updatedBefore,
+    {
+      message: 'updatedAfter must be earlier than updatedBefore.',
+      path: ['updatedAfter'],
+    }
+  );
+
+export const SessionSearchResponseSchema = z.object({
+  sessions: z
+    .array(
+      z.object({
+        sessionId: z.string().describe('Session ID'),
+        title: z.string().optional().describe('Session title'),
+        updatedAt: z.number().int().describe('Last update timestamp (Unix ms)'),
+        hits: z
+          .array(
+            z.object({
+              messageId: z
+                .string()
+                .describe(
+                  'ID of the message that holds the match, for `GET /api/v0/sessions/{sessionId}/messages/{messageId}`, which cannot open a message whose ID has the reserved form `__name__`'
+                ),
+              snippet: z
+                .string()
+                .describe(
+                  'Excerpt of the matching text block, with `…` where text was cut'
+                ),
+            })
+          )
+          .describe(
+            "The session's newest matching text blocks, newest message first by the millisecond it was stored; not necessarily all of them"
+          ),
+      })
+    )
+    .describe(
+      'Sessions that contain the phrase, most recently updated first; at most `limit`'
+    ),
+});
+
 // GET /sessions/workstreams/home
 const LIST_HOME_WORKSTREAMS_MAX_LIMIT = 50;
 
@@ -561,6 +654,12 @@ export const UpdateSessionRequestSchema = z
       .optional()
       .describe(
         "true pins the session for you and false unpins it; omit it to leave the pin unchanged. Only a person can change their own session's pin preference."
+      ),
+    archived: z
+      .boolean()
+      .optional()
+      .describe(
+        'true archives the session record and false unarchives it; omit it to leave the archive state unchanged. A session already in the requested state is left as it is; otherwise true answers 409 with code session_not_idle while the status is pending or running.'
       ),
   })
   .strict();

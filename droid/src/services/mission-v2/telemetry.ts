@@ -93,7 +93,7 @@ export function reportMissionV2Started({
   if (identity?.kind !== MissionV2SessionKind.Orchestrator) return;
   Metrics.addToCounter(Metric.MISSION_V2_STARTED_COUNT, 1, {
     ...(surface ? { surface } : {}),
-    type: getMissionStorageMode(identity),
+    type: getMissionStorageMode(identity, () => identity),
     executionLocation: summarizeAgentMachineKinds(identity),
     count: identity.machines?.length ?? 0,
     triggerSource: trigger,

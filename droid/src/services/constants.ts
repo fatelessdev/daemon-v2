@@ -44,6 +44,24 @@ export const BACKGROUND_EXECUTE_USER_STOP_CLOSING =
 export const BACKGROUND_EXECUTE_EXIT_CLOSING =
   'This is a new asynchronous completion event, not a repeat of the launch request. Do not repeat the earlier launch acknowledgement. Briefly report the terminal outcome or use its result for any necessary follow-up.';
 
+/**
+ * Closing guidance of the completion of a command that was running when
+ * Droid stopped to restart on an update. Each sentence holds for every such
+ * completion: it says neither that Droid is running again nor what ended
+ * this one command, and nothing of what the output file holds, which may be
+ * gone or replaced by the time the session loads.
+ */
+export const BACKGROUND_EXECUTE_UPDATE_STOP_CLOSING =
+  'Droid on this machine installed an update and stopped to restart on it. This background command was running at that moment and is no longer running. Its exit status was not recorded. Its output is not included here; its launch result names the file it was writing to. This is a new asynchronous completion event, not a repeat of the launch request. Check what the command left before deciding whether anything still needs to run.';
+
+/**
+ * How long the completion of a command that was running when Droid stopped
+ * for an update waits for its session to be loaded. Past that it is dropped
+ * at the next write of the list and a session loaded later is not told, so
+ * the completions of sessions nobody reopens do not accumulate.
+ */
+export const UPDATE_STOP_COMPLETION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
 /** How often a watched background process is polled for its exit. */
 export const BACKGROUND_EXIT_POLL_INTERVAL_MS = 1000;
 

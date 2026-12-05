@@ -107,7 +107,6 @@ import {
   resolveDestinationToolExecutionMode,
   serializeAndPersistForProviderSwitch,
 } from '@/hooks/compaction/providerSwitchUtils';
-import { loadLastSummaryMetas } from '@/hooks/compaction/summaryMeta';
 import type { LastSummaryMeta } from '@/hooks/compaction/types';
 import { getI18n, loadUserLocale } from '@/i18n';
 import { isModelFeatureFlagEnabled } from '@/models/availability';
@@ -132,8 +131,10 @@ import {
 } from '@/runtime/agent/AgentRuntimeScope';
 import { createAgentServiceDescriptor } from '@/runtime/agent/AgentServiceDescriptor';
 import { getConversationStateManager } from '@/services/ConversationStateManager';
+import { holdSessionHost } from '@/services/daemon/sessionHostExclusion';
 import { isSideChatSession } from '@/services/delegatedSession/detection';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
+import { OrgPolicyAsk } from '@/services/enums';
 import {
   getLocalMachineIdentity,
   isRowOnAnotherMachine,
@@ -328,6 +329,7 @@ export interface SessionSettings {
   sandbox?: SandboxStatus;
   compactionThresholdCheckEnabled?: boolean;
   systemPrompt?: SystemPromptConfig;
+  subagentsInheritSystemPrompt?: boolean;
   migrationActive?: boolean;
   /** The active migration's records directory on the session's machine. */
   migrationDirectory?: string;
@@ -344,6 +346,14 @@ export interface SessionSettings {
   fusion?: boolean;
 }
 
+/** A new session's settings; a `null` level saves none, as a copy's does. */
+type CreateSessionSettings = Omit<
+  Partial<SessionSettings>,
+  'reasoningEffort'
+> & {
+  reasoningEffort?: ReasoningEffort | null;
+};
+
 /**
  * Parameters for creating a new session
  */
@@ -357,7 +367,9 @@ export interface CreateSessionParams {
   /** First user message for session title generation */
   firstUserMessage?: string;
   /** Initial settings to apply (overrides defaults) */
-  initialSettings?: Partial<SessionSettings>;
+  initialSettings?: CreateSessionSettings;
+  /** See the session service's `orgPolicyAsk`. */
+  orgPolicyAsk?: OrgPolicyAsk;
   /**
    * Carry the current session's model + autonomy selection into the new
    * session instead of resetting to account/session defaults. Any explicit
@@ -673,7 +685,7 @@ function supersededSwitch(): ModelSwitchResult {
  * interactionMode/autonomyLevel so they are included in that write.
  */
 export function toSessionServiceInitialSettings(
-  settings: Partial<SessionSettings>
+  settings: CreateSessionSettings
 ) {
   // An explicit pick; creation caps it to the org maximum.
   const resolved = resolveInteractionSettingsWithLegacyFallback(
@@ -700,6 +712,9 @@ export function toSessionServiceInitialSettings(
     }),
     ...(settings.systemPrompt !== undefined && {
       systemPrompt: settings.systemPrompt,
+    }),
+    ...(settings.subagentsInheritSystemPrompt !== undefined && {
+      subagentsInheritSystemPrompt: settings.subagentsInheritSystemPrompt,
     }),
     ...(settings.fusion === true && { fusion: true }),
   };
@@ -873,6 +888,8 @@ export class SessionController {
       compactionThresholdCheckEnabled:
         sessionService.getCompactionThresholdCheckEnabled(),
       systemPrompt: sessionService.getSystemPrompt(),
+      subagentsInheritSystemPrompt:
+        sessionService.getSubagentsInheritSystemPrompt(),
       migrationActive,
       ...(migrationActive &&
         sessionId && {
@@ -914,9 +931,17 @@ export class SessionController {
   /**
    * Validates explicit model slots for a strict SDK start before any runner
    * or controller mutations (clearing notices, MCP callbacks, session origin,
-   * working directory, or settings). Returns canonicalized overrides for a
-   * fresh start, or `undefined` when adopting an existing transcript or when
-   * no string model slots were requested.
+   * working directory, or settings). It is the start's only model refusal:
+   * a policy that lands after it moves the model as for any session. A start
+   * that stays in this process's folder asks for org policy first and checks
+   * under the answer; `orgPolicyAsk` is `Asked` when that ask ran a load, so
+   * the create does not ask again, and a refusal right after it does not
+   * load again: after an ask that finished it reads that load's outcome;
+   * after one that ran out its wait it reads the policy held, with the load
+   * still in flight, where a refetch would wait for it. Otherwise it is
+   * `Owed` and the create asks (see `OrgPolicyAsk`). Returns the
+   * canonicalized model overrides, empty when no model slot was named or the
+   * start adopts.
    */
   async preflightStrictModelSelection(params: {
     sessionId?: string;
@@ -924,9 +949,10 @@ export class SessionController {
     importedHistory?: CreateSessionParams['importedHistory'];
     initialSettings?: Partial<SessionSettings>;
     skipAdoptCheck?: boolean;
-  }): Promise<
-    Partial<Pick<SessionSettings, 'modelId' | 'specModeModelId'>> | undefined
-  > {
+  }): Promise<{
+    models: Partial<Pick<SessionSettings, 'modelId' | 'specModeModelId'>>;
+    orgPolicyAsk: OrgPolicyAsk;
+  }> {
     const requests: Array<{
       slot: 'model' | 'specModeModel';
       requested: string;
@@ -943,7 +969,9 @@ export class SessionController {
         requested: params.initialSettings.specModeModelId,
       });
     }
-    if (requests.length === 0) return undefined;
+    if (requests.length === 0) {
+      return { models: {}, orgPolicyAsk: OrgPolicyAsk.Owed };
+    }
 
     const targetCwd = params.cwd
       ? this.resolveRequestedSessionCwd(params.cwd)
@@ -957,11 +985,16 @@ export class SessionController {
           searchFrom: targetCwd,
           importsHistory: Boolean(params.importedHistory),
         });
-      if (existingSessionPath) return undefined;
+      if (existingSessionPath) {
+        return { models: {}, orgPolicyAsk: OrgPolicyAsk.Owed };
+      }
     }
 
+    let orgPolicyLoaded = false;
     if (targetCwd === getAgentWorkingDirectory()) {
       await getSettingsService().initialize();
+      orgPolicyLoaded =
+        await getSettingsService().askOrgPolicyForSessionStart();
     }
 
     const result = await withModelResolutionSettingsView(
@@ -970,6 +1003,8 @@ export class SessionController {
         resolveExplicitModelSlots(requests, {
           settingsView,
           deferAppliedFallbackLog: true,
+          orgPolicyLoaded,
+          refuseBlockedCustomModels: true,
         })
     );
     if (result.kind === 'unknown') {
@@ -1003,11 +1038,30 @@ export class SessionController {
         overrides.specModeModelId = value;
       }
     }
-    return overrides;
+    return {
+      models: overrides,
+      orgPolicyAsk: orgPolicyLoaded ? OrgPolicyAsk.Asked : OrgPolicyAsk.Owed,
+    };
   }
 
   /** Create a new session. Emits a `cli.create_session` span. */
   async createSession(params: CreateSessionParams = {}): Promise<string> {
+    // As for a load: taken before anything about the session changes here,
+    // so a create under the id of a session another process hosts is
+    // refused with this process still in its own folder and settings.
+    const hold = params.sessionId
+      ? await holdSessionHost(params.sessionId)
+      : undefined;
+    try {
+      return await this.createAdmittedSession(params);
+    } finally {
+      hold?.release();
+    }
+  }
+
+  private async createAdmittedSession(
+    params: CreateSessionParams
+  ): Promise<string> {
     const resolvedParams: CreateSessionParams = params.preserveSessionSettings
       ? {
           ...params,
@@ -1068,8 +1122,9 @@ export class SessionController {
    * carry that selection into a new session instead of resetting to the
    * account/session defaults.
    */
-  private getPreservableSettings(): Partial<SessionSettings> {
+  private getPreservableSettings(): CreateSessionSettings {
     const current = this.getSettings();
+    const sessionService = getSessionService();
     // Mission interactionMode is coupled to orchestrator session metadata
     // (decompSessionType / mission linkage) that the plain session created by
     // /clear won't have. Drop it so the new session falls back to a normal
@@ -1079,14 +1134,16 @@ export class SessionController {
       current.interactionMode !== DroidInteractionMode.Mission;
     return {
       modelId: current.modelId,
-      reasoningEffort: current.reasoningEffort,
+      reasoningEffort: sessionService.getSavedReasoningEffort() ?? null,
       ...(preserveInteractionMode
         ? { interactionMode: current.interactionMode }
         : {}),
       autonomyLevel: current.autonomyLevel,
       specModeModelId: current.specModeModelId,
-      specModeReasoningEffort: current.specModeReasoningEffort,
+      specModeReasoningEffort:
+        sessionService.getSavedSpecModeReasoningEffort() ?? null,
       systemPrompt: current.systemPrompt,
+      subagentsInheritSystemPrompt: current.subagentsInheritSystemPrompt,
     };
   }
 
@@ -1261,7 +1318,6 @@ export class SessionController {
       SessionController.installConversationHistory({
         messages: [],
         uiRenderCutoffMessageId: null,
-        summaryAnchorIds: [],
       });
       startRows.installed(sessionService.getCurrentSessionId());
       params.onFreshStart?.();
@@ -1297,6 +1353,7 @@ export class SessionController {
             disabledToolIds: params.disabledToolIds,
             restrictToolIds: params.restrictToolIds,
             initialSettings: serviceInitialSettings,
+            orgPolicyAsk: params.orgPolicyAsk,
             runAutonomy: params.runAutonomy,
             skipPermissionsUnsafe: params.skipPermissionsUnsafe,
             autoRejectPermissionRequests:
@@ -1332,6 +1389,7 @@ export class SessionController {
             ...(params.disableBuiltinSkills !== undefined
               ? { disableBuiltinSkills: params.disableBuiltinSkills }
               : {}),
+            orgPolicyAsk: params.orgPolicyAsk,
             onStartRow: startRows.report,
             onCurrent,
           });
@@ -1408,13 +1466,10 @@ export class SessionController {
           uiRenderCutoffMessageId: adopted.uiRenderCutoffMessageId ?? null,
         }
       : await sessionService.readCurrentSessionConversation();
-    const summaryAnchorIds =
-      await SessionController.loadSummaryAnchorIds(sessionId);
     const installedSaved = SessionController.restoreSavedConversation({
       sessionId,
       sessionIdBeforeRead: sessionIdBeforeCreate,
       saved,
-      summaryAnchorIds,
       hasActiveLiveTurn: () => this.hasActiveLiveTurn(runtimeTurnSignal),
     });
     onInstalled();
@@ -1468,7 +1523,6 @@ export class SessionController {
     sessionId,
     sessionIdBeforeRead,
     saved,
-    summaryAnchorIds,
     hasActiveLiveTurn,
   }: {
     sessionId: string;
@@ -1477,7 +1531,6 @@ export class SessionController {
       messages: FactoryDroidMessage[];
       uiRenderCutoffMessageId: string | null;
     };
-    summaryAnchorIds: string[];
     hasActiveLiveTurn: () => boolean;
   }): boolean {
     const liveMessages = getConversationStateManager().getAllMessages();
@@ -1496,41 +1549,12 @@ export class SessionController {
       );
       return false;
     }
-    // Anchor protection applies only when the saved conversation replaces
-    // the live one; for a live session AgentLoop's turn-start refresh owns
-    // the protection set, and a stale disk read could revert it mid-turn.
     // Empty snapshots (including handoff successors) replace history too.
     SessionController.installConversationHistory({
       messages: saved.messages,
       uiRenderCutoffMessageId: saved.uiRenderCutoffMessageId,
-      summaryAnchorIds,
     });
     return true;
-  }
-
-  /**
-   * The ids of the latest summary anchors, which the load-time env-block
-   * collapse must never drop. Best-effort: without metas the shared
-   * resolver's fail-open covers the collapse.
-   */
-  private static async loadSummaryAnchorIds(
-    sessionId: string
-  ): Promise<string[]> {
-    try {
-      const { latest, latestLlm } = await loadLastSummaryMetas(
-        getSessionService(),
-        sessionId
-      );
-      return [...new Set([latest?.anchorId, latestLlm?.anchorId])].filter(
-        (id): id is string => id !== undefined
-      );
-    } catch (error) {
-      logWarn(
-        '[SessionController] Failed to load summary anchors for collapse protection',
-        { sessionId, cause: error }
-      );
-      return [];
-    }
   }
 
   /**
@@ -1582,21 +1606,17 @@ export class SessionController {
 
   /**
    * Replaces the agent's conversation with a restored transcript, keeping
-   * its summary anchors and display boundary.
+   * its display boundary.
    */
   private static installConversationHistory({
     messages,
     uiRenderCutoffMessageId,
-    summaryAnchorIds,
   }: {
     messages: FactoryDroidMessage[];
     uiRenderCutoffMessageId: string | null;
-    summaryAnchorIds: string[];
   }): void {
     const conversationStateManager = getConversationStateManager();
-    conversationStateManager.loadConversationHistory(messages, {
-      protectedMessageIds: summaryAnchorIds,
-    });
+    conversationStateManager.loadConversationHistory(messages);
     conversationStateManager.setUiRenderCutoff(uiRenderCutoffMessageId);
   }
 
@@ -1675,19 +1695,29 @@ export class SessionController {
     if (params.remoteSnapshot) {
       return this.loadRemoteSession(params.sessionId, params.remoteSnapshot);
     }
-    const folder =
-      params.cwd === undefined &&
-      getSessionService().getCurrentSessionId() === params.sessionId
-        ? undefined
-        : await SessionController.holdSessionFolder(
-            params.sessionId,
-            params.cwd
-          );
+    // Before anything about the session changes here, so a session another
+    // process hosts is refused with the current one untouched. The session
+    // service takes its own hold as the session becomes the active one.
+    const hold = params.displayOnly
+      ? undefined
+      : await holdSessionHost(params.sessionId);
     try {
-      return await this.loadLocalSession(params, folder?.directory);
+      const folder =
+        params.cwd === undefined &&
+        getSessionService().getCurrentSessionId() === params.sessionId
+          ? undefined
+          : await SessionController.holdSessionFolder(
+              params.sessionId,
+              params.cwd
+            );
+      try {
+        return await this.loadLocalSession(params, folder?.directory);
+      } finally {
+        // Entering the folder took the agent's own claim on it.
+        folder?.hold.release();
+      }
     } finally {
-      // Entering the folder took the agent's own claim on it.
-      folder?.hold.release();
+      hold?.release();
     }
   }
 
@@ -2008,13 +2038,6 @@ export class SessionController {
       missionSettingsSessionId
     );
 
-    // Read the summary anchor ids while awaits are still allowed: nothing may
-    // await between the write-time recheck below and the write itself or its
-    // live-turn guarantee (AC-597) is void.
-    const summaryAnchorIds = await SessionController.loadSummaryAnchorIds(
-      params.sessionId
-    );
-
     // Write-time recheck of the entry-time snapshot decision.
     let installedSaved = false;
     if (!isActiveSessionSnapshot) {
@@ -2025,7 +2048,6 @@ export class SessionController {
           messages,
           uiRenderCutoffMessageId: uiRenderCutoffMessageId ?? null,
         },
-        summaryAnchorIds,
         hasActiveLiveTurn,
       });
       startRows.installed(params.sessionId);
@@ -2929,13 +2951,17 @@ export class SessionController {
   /**
    * Set the working state
    */
-  setWorkingState(state: DroidWorkingState): void {
+  setWorkingState(
+    state: DroidWorkingState,
+    options?: { synthetic?: boolean }
+  ): void {
     if (this.workingState !== state) {
       this.workingState = state;
       const sessionId = this.getSessionId();
       agentEventBus.emit(AgentEvent.WorkingStateChanged, {
         state,
         sessionId: sessionId ?? '',
+        ...(options?.synthetic && { synthetic: true }),
       });
     }
   }

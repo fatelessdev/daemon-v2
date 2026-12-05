@@ -2,18 +2,30 @@ import fs from 'fs';
 import path from 'path';
 import readline from 'readline';
 
+import { MissionV2SessionKind } from '@factory/common/session';
 import { MessageVisibility } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logException, logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getFactoryHome } from '@factory/runtime/cli';
 import { getFactoryHomeOperationalPath } from '@factory/runtime/cli/home';
+import { openTranscriptForReadSync } from '@factory/runtime/session-paths';
+import { readSessionStartedAt } from '@factory/runtime/session-paths/summary';
 import { buildBugReportZip } from '@factory/utils/bugReport';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever } from '@factory/utils/errors';
+import { withTimeout } from '@factory/utils/function';
 import { deriveMissionWorkerSessionReferences } from '@factory/utils/mission';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
+import {
+  getMissionV2SessionTagMetadata,
+  getMissionV2SpaceId,
+} from '@factory/utils/session';
 
 import { getCommandSession } from '@/commands/_helpers/commandSession';
+import type {
+  WorkstreamBugReport,
+  WorkstreamBugReportAgent,
+} from '@/commands/bug/types';
 import {
   SlashCommand,
   CommandContext,
@@ -26,10 +38,14 @@ import { getI18n } from '@/i18n';
 import { PaneKind } from '@/panes/enums';
 import { getAgentProcessHost } from '@/runtime/agent/AgentRuntimeScope';
 import { getMissionFileService } from '@/services/mission/MissionFileService';
+import { listMissionAgentTargets } from '@/services/mission-v2/agents';
+import type { MissionAgentRosterEntry } from '@/services/mission-v2/types';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
+import { findPublishedTranscriptCopy } from '@/services/space-sync/layout';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 
+import type { MissionV2SessionTagMetadata } from '@factory/common/session';
 import type { CustomModel } from '@factory/common/settings';
 
 const MAX_ZIP_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB (leaving buffer for base64 + JSON overhead)
@@ -91,6 +107,7 @@ const MISSION_ARTIFACT_FILES = [
   { name: 'canonical-artifact-layout.json', trimmable: false },
   { name: 'progress_log.jsonl', trimmable: true },
 ] as const;
+const WORKSTREAM_AGENTS_MANIFEST_FILE_NAME = 'workstream-agents.json';
 const OPTIONAL_FILE_DROP_PRIORITIES: Record<string, number> = {
   'init.sh': 11,
   'services.yaml': 12,
@@ -102,10 +119,14 @@ const OPTIONAL_FILE_DROP_PRIORITIES: Record<string, number> = {
   'features.json': 40,
   'state.json': 50,
   'byok-config.json': 55,
+  [WORKSTREAM_AGENTS_MANIFEST_FILE_NAME]: 58,
 };
 
 const BYOK_CONFIG_FILE_NAME = 'byok-config.json';
 const REDACTED_API_KEY_PLACEHOLDER = '[REDACTED]';
+const WORKSTREAM_BUG_REPORT_AGENT_LIMIT = 8;
+// The agent list only widens the report, so a slow one must not hold it up.
+const WORKSTREAM_ROSTER_TIMEOUT_MS = 10_000;
 
 type BugReportSessionContext = {
   sessionId: string;
@@ -426,51 +447,12 @@ export function selectRelevantLogLines(
   return normalizedLines.filter((_, index) => selectedIndexes.has(index));
 }
 
-/**
- * Get session start time from session file by reading only the first line.
- */
 async function getSessionStartTime(sessionFilePath: string): Promise<Date> {
   try {
     if (!fs.existsSync(sessionFilePath)) {
       return new Date();
     }
-
-    const fileStream = fs.createReadStream(sessionFilePath, {
-      encoding: 'utf-8',
-    });
-    const rl = readline.createInterface({
-      input: fileStream,
-      crlfDelay: Infinity,
-    });
-
-    let firstLine: string | null = null;
-    try {
-      const iterator = rl[Symbol.asyncIterator]();
-      const { value = null } = await iterator.next();
-      firstLine = value;
-    } finally {
-      rl.close();
-      fileStream.destroy();
-    }
-
-    if (!firstLine) {
-      const stats = fs.statSync(sessionFilePath);
-      return stats.birthtime || stats.ctime;
-    }
-
-    // Try the first event's timestamp
-    try {
-      const firstEvent = JSON.parse(firstLine);
-      if (firstEvent.timestamp) {
-        return new Date(firstEvent.timestamp);
-      }
-    } catch (_e) {
-      // Ignore parse errors, try fallback
-    }
-
-    // Fallback to file stats
-    const stats = fs.statSync(sessionFilePath);
-    return stats.birthtime || stats.ctime;
+    return await readSessionStartedAt(sessionFilePath);
   } catch (_error) {
     // Ultimate fallback
     return new Date();
@@ -524,6 +506,124 @@ function appendBugReportFileIfExists(
   });
 }
 
+/**
+ * Where this machine has an agent's transcript: its own session files, else
+ * the copy in the workstream's Shared File Space.
+ */
+async function findWorkstreamAgentTranscript(
+  sessionId: string,
+  spaceId: string | undefined
+): Promise<WorkstreamBugReportAgent['transcript']> {
+  try {
+    const sessionService = getSessionService();
+    const local = await sessionService.getVisibleSessionFiles(sessionId);
+    if (local) {
+      return {
+        source: 'local',
+        filePath: local.sessionFilePath,
+        settingsPath: local.sessionSettingsPath,
+      };
+    }
+    // A local transcript the active organization may not see stays out, even
+    // when the space holds a copy of it.
+    if (sessionService.getSessionTranscriptPath(sessionId)) {
+      return {
+        source: null,
+        unavailableReason: 'local_transcript_not_visible',
+      };
+    }
+    const copy = findPublishedTranscriptCopy(spaceId, sessionId);
+    if (!copy)
+      return { source: null, unavailableReason: 'not_on_this_machine' };
+    // The space lists a session with Cloud Sync off with no records.
+    if (fs.statSync(copy).size === 0) {
+      return { source: null, unavailableReason: 'shared_copy_empty' };
+    }
+    return { source: 'shared_file_space', filePath: copy, settingsPath: null };
+  } catch (error) {
+    logWarn('[bug] Failed to find a workstream agent transcript', {
+      cause: error,
+    });
+    return { source: null, unavailableReason: 'unreadable' };
+  }
+}
+
+/**
+ * The workstream's most recently active agents, newest first, each with where
+ * this machine has its transcript: its own session files, else the copy in
+ * the workstream's Shared File Space. Agents on other machines with neither
+ * are kept with the reason, so the report says whom it leaves out.
+ */
+async function readWorkstreamBugReport(
+  identity: MissionV2SessionTagMetadata,
+  spaceId: string | undefined
+): Promise<WorkstreamBugReport> {
+  let roster: MissionAgentRosterEntry[];
+  try {
+    // A partial list would pass for the most recent agents, so a listing
+    // that fails is reported as unread instead.
+    roster = await withTimeout(
+      listMissionAgentTargets(identity, { requireCompleteRoster: true }),
+      WORKSTREAM_ROSTER_TIMEOUT_MS
+    );
+  } catch (error) {
+    logWarn('[bug] Failed to list workstream agents', { cause: error });
+    return {
+      orchestratorSessionId: identity.missionId,
+      totalAgents: null,
+      agents: [],
+    };
+  }
+  const lastActivityAt = (agent: MissionAgentRosterEntry) =>
+    agent.updatedAt ?? agent.createdAt;
+  const members = [
+    ...new Map(
+      roster
+        .filter((agent) => agent.sessionId !== identity.missionId)
+        .map((agent) => [agent.sessionId, agent])
+    ).values(),
+  ];
+  const recent = members
+    .sort(
+      (left, right) =>
+        (lastActivityAt(right) ?? 0) - (lastActivityAt(left) ?? 0)
+    )
+    .slice(0, WORKSTREAM_BUG_REPORT_AGENT_LIMIT);
+  const agents = await Promise.all(
+    recent.map(async (agent): Promise<WorkstreamBugReportAgent> => ({
+      sessionId: agent.sessionId,
+      lastActivityAt: lastActivityAt(agent),
+      archived: agent.archived !== undefined,
+      transcript: await findWorkstreamAgentTranscript(agent.sessionId, spaceId),
+    }))
+  );
+  return {
+    orchestratorSessionId: identity.missionId,
+    totalAgents: members.length,
+    agents,
+  };
+}
+
+/**
+ * The last `maxBytes` of a transcript, from its first whole line. Several
+ * agents' transcripts are read for one report, so none is read whole.
+ */
+function readTranscriptTail(filePath: string, maxBytes: number): string {
+  const fd = openTranscriptForReadSync(filePath);
+  try {
+    const { size } = fs.fstatSync(fd);
+    const start = Math.max(0, size - maxBytes);
+    const buffer = Buffer.alloc(size - start);
+    const read = fs.readSync(fd, buffer, 0, buffer.length, start);
+    const text = buffer.subarray(0, read).toString('utf-8');
+    if (start === 0) return text;
+    const firstLineEnd = text.indexOf('\n');
+    return firstLineEnd === -1 ? '' : text.slice(firstLineEnd + 1);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 export async function getBugReportRelatedSessions(
   sessionId: string,
   sessionFilePath: string,
@@ -532,6 +632,7 @@ export async function getBugReportRelatedSessions(
 ): Promise<{
   missionId?: string;
   relatedSessions: BugReportSessionContext[];
+  workstream?: WorkstreamBugReport;
 }> {
   const sessionService = getSessionService();
   const relatedSessionPaths = new Map<
@@ -560,6 +661,24 @@ export async function getBugReportRelatedSessions(
     }
   }
 
+  let workstream: WorkstreamBugReport | undefined;
+  try {
+    const tags = sessionService.getSessionTags(sessionId);
+    const identity = getMissionV2SessionTagMetadata(tags);
+    // An agent's report stays its own: its orchestrator may run elsewhere,
+    // and the orchestrator's report is the one that covers the workstream.
+    if (identity?.kind === MissionV2SessionKind.Orchestrator) {
+      workstream = await readWorkstreamBugReport(
+        identity,
+        getMissionV2SpaceId(tags)
+      );
+    }
+  } catch (error) {
+    logWarn('[bug] Failed to resolve workstream agent sessions', {
+      cause: error,
+    });
+  }
+
   const relatedSessions = await Promise.all(
     Array.from(relatedSessionPaths.entries()).map(
       async ([relatedSessionId, paths]) => ({
@@ -572,7 +691,7 @@ export async function getBugReportRelatedSessions(
     )
   );
 
-  return { missionId, relatedSessions };
+  return { missionId, relatedSessions, workstream };
 }
 
 function getBugReportTimeWindow(
@@ -720,15 +839,7 @@ function isSessionTranscriptFile(fileName: string): boolean {
   return fileName.endsWith('.jsonl') && fileName !== 'progress_log.jsonl';
 }
 
-/**
- * Trim trimmable files to fit within the given raw byte budget.
- * Budget weights are normalized across the trimmable files present.
- * Unused budget from small files redistributes proportionally.
- */
-export function trimFilesToBudget(
-  files: BugReportFile[],
-  budgetBytes: number
-): void {
+function trimFilesToShares(files: BugReportFile[], budgetBytes: number): void {
   let reservedBytes = 0;
   for (const file of files) {
     if (!file.trimmable) {
@@ -743,8 +854,9 @@ export function trimFilesToBudget(
   const includesSessionFile = trimmableFiles.some((f) =>
     isSessionTranscriptFile(f.name)
   );
+  const ratioOf = (name: string) => getBudgetRatio(name, includesSessionFile);
   const totalWeight = trimmableFiles.reduce(
-    (sum, file) => sum + getBudgetRatio(file.name, includesSessionFile),
+    (sum, file) => sum + ratioOf(file.name),
     0
   );
 
@@ -754,7 +866,7 @@ export function trimFilesToBudget(
   let totalRatioOfOversize = 0;
 
   for (const file of trimmableFiles) {
-    const ratio = getBudgetRatio(file.name, includesSessionFile);
+    const ratio = ratioOf(file.name);
     const allocation =
       totalWeight > 0 ? (trimmableBudget * ratio) / totalWeight : 0;
     const fileSize = Buffer.byteLength(file.content, 'utf-8');
@@ -774,7 +886,7 @@ export function trimFilesToBudget(
       const fileSize = Buffer.byteLength(file.content, 'utf-8');
       const currentAllocation = allocations.get(file.name) ?? 0;
       if (fileSize > currentAllocation) {
-        const ratio = getBudgetRatio(file.name, includesSessionFile);
+        const ratio = ratioOf(file.name);
         const extraBudget = totalUnusedBudget * (ratio / totalRatioOfOversize);
         allocations.set(file.name, currentAllocation + extraBudget);
       }
@@ -795,6 +907,38 @@ export function trimFilesToBudget(
       });
     }
   }
+}
+
+/**
+ * Trim trimmable files to fit within the given raw byte budget.
+ * Budget weights are normalized across the trimmable files present.
+ * Unused budget from small files redistributes proportionally.
+ * Other sessions' transcripts (a workstream's agents) share only what the
+ * reported session's files leave, so those keep the shares of a report
+ * without them.
+ */
+export function trimFilesToBudget(
+  files: BugReportFile[],
+  budgetBytes: number,
+  sessionId: string
+): void {
+  const others = files.filter(
+    (file) =>
+      file.trimmable &&
+      isSessionTranscriptFile(file.name) &&
+      file.name !== `${sessionId}.jsonl`
+  );
+  if (others.length === 0) {
+    trimFilesToShares(files, budgetBytes);
+    return;
+  }
+  const own = files.filter((file) => !others.includes(file));
+  trimFilesToShares(own, budgetBytes);
+  const usedBytes = own.reduce(
+    (sum, file) => sum + Buffer.byteLength(file.content, 'utf-8'),
+    0
+  );
+  trimFilesToShares(others, Math.max(0, budgetBytes - usedBytes));
 }
 
 /**
@@ -848,6 +992,50 @@ export function buildRedactedByokConfigContent(
 }
 
 /**
+ * The agents of a workstream orchestrator's report, newest first: where each
+ * one's transcript was found, or why it was not. Which files made it into the
+ * report is its file list, since size limits can drop them after this is
+ * written. Session ids only; titles are user content.
+ */
+function buildWorkstreamAgentsManifest(
+  workstream: WorkstreamBugReport,
+  includesTranscripts: boolean,
+  unreadable: ReadonlySet<string>
+): string {
+  return JSON.stringify(
+    {
+      orchestratorSessionId: workstream.orchestratorSessionId,
+      agentLimit: WORKSTREAM_BUG_REPORT_AGENT_LIMIT,
+      totalAgents: workstream.totalAgents,
+      includesTranscripts,
+      ...(workstream.totalAgents === null && {
+        note: 'The agent list could not be read, so no agent is included.',
+      }),
+      agents: workstream.agents.map(
+        ({ sessionId, lastActivityAt, archived, transcript }) => ({
+          sessionId,
+          lastActivityAt:
+            lastActivityAt === null
+              ? null
+              : new Date(lastActivityAt).toISOString(),
+          archived,
+          ...(unreadable.has(sessionId)
+            ? { transcriptSource: null, unavailableReason: 'unreadable' }
+            : {
+                transcriptSource: transcript.source,
+                ...(transcript.source === null && {
+                  unavailableReason: transcript.unavailableReason,
+                }),
+              }),
+        })
+      ),
+    },
+    null,
+    2
+  );
+}
+
+/**
  * Collect all bug report file contents into a structured list.
  * Returns raw (unscrubbed) content for trimmable files -- callers must
  * trim first, then call scrubFilesContent() before zipping.
@@ -865,7 +1053,8 @@ function collectBugReportFiles(
   relatedSessions?: BugReportSessionContext[],
   missionId?: string,
   customModels?: CustomModel[],
-  tuiLogs?: string
+  tuiLogs?: string,
+  workstream?: WorkstreamBugReport
 ): BugReportFile[] {
   const files: BugReportFile[] = [];
 
@@ -897,6 +1086,22 @@ function collectBugReportFiles(
       trimmable: false,
     });
   }
+  // Another session's files are optional: one that can't be read is left out.
+  for (const { sessionId: agentId, transcript } of workstream?.agents ?? []) {
+    if (transcript.source === null || !transcript.settingsPath) continue;
+    if (sessionSettingsFiles.has(agentId)) continue;
+    try {
+      appendBugReportFileIfExists(files, {
+        name: `${agentId}.settings.json`,
+        filePath: transcript.settingsPath,
+        trimmable: false,
+      });
+    } catch (error) {
+      logWarn('[bug] Failed to read a workstream agent settings file', {
+        cause: error,
+      });
+    }
+  }
 
   const byokConfigContent = buildRedactedByokConfigContent(customModels);
   if (byokConfigContent) {
@@ -908,13 +1113,47 @@ function collectBugReportFiles(
   }
 
   const includeSessionFile =
-    process.env.FACTORY_ENV === 'development' || isInternalOrg;
+    process.env.FACTORY_ENV === 'development' || isInternalOrg === true;
 
   if (includeSessionFile && fs.existsSync(sessionFilePath)) {
     appendBugReportFileIfExists(files, {
       name: `${sessionId}.jsonl`,
       filePath: sessionFilePath,
       trimmable: true,
+    });
+  }
+
+  if (workstream) {
+    const readable = workstream.agents.filter(
+      (agent) => agent.transcript.source !== null
+    );
+    // The agents' transcripts share at most the whole budget, so reading more
+    // than their split of it only to trim it away is wasted memory.
+    const tailBytes = Math.ceil(RAW_SIZE_BUDGET / readable.length);
+    const unreadable = new Set<string>();
+    for (const { sessionId: agentId, transcript } of readable) {
+      if (!includeSessionFile || transcript.source === null) continue;
+      try {
+        files.push({
+          name: `${agentId}.jsonl`,
+          content: readTranscriptTail(transcript.filePath, tailBytes),
+          trimmable: true,
+        });
+      } catch (error) {
+        unreadable.add(agentId);
+        logWarn('[bug] Failed to read a workstream agent transcript', {
+          cause: error,
+        });
+      }
+    }
+    files.push({
+      name: WORKSTREAM_AGENTS_MANIFEST_FILE_NAME,
+      content: buildWorkstreamAgentsManifest(
+        workstream,
+        includeSessionFile,
+        unreadable
+      ),
+      trimmable: false,
     });
   }
 
@@ -1067,7 +1306,8 @@ export async function createZipBuffer(
   clientLogs?: string,
   relatedSessions?: BugReportSessionContext[],
   missionId?: string,
-  tuiLogs?: string
+  tuiLogs?: string,
+  workstream?: WorkstreamBugReport
 ): Promise<Buffer> {
   const effectiveRelatedSessions =
     relatedSessions && relatedSessions.length > 0
@@ -1082,6 +1322,8 @@ export async function createZipBuffer(
           },
         ];
   const timeWindow = getBugReportTimeWindow(effectiveRelatedSessions);
+  // Workstream agents are left out of log selection: their lines would
+  // crowd the reported session's diagnostics out of the logs' budget.
   const selectionContext: BugReportLogSelectionContext = {
     missionId,
     relatedSessionIds: effectiveRelatedSessions.map(
@@ -1123,11 +1365,12 @@ export async function createZipBuffer(
     effectiveRelatedSessions,
     missionId,
     customModels,
-    tuiLogs
+    tuiLogs,
+    workstream
   );
 
   // Trim first (cheap) so scrubSecrets never processes huge content
-  trimFilesToBudget(files, RAW_SIZE_BUDGET);
+  trimFilesToBudget(files, RAW_SIZE_BUDGET, sessionId);
 
   // Scrub secrets only on already-trimmed content
   scrubFilesContent(files);
@@ -1140,7 +1383,7 @@ export async function createZipBuffer(
       '[bug] Zip exceeds limit after initial trim, retrying with halved budget',
       { size: zipBuffer.length }
     );
-    trimFilesToBudget(files, RAW_SIZE_BUDGET / 2);
+    trimFilesToBudget(files, RAW_SIZE_BUDGET / 2, sessionId);
     zipBuffer = await buildZipFromFiles(files);
   }
 

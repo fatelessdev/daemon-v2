@@ -377,8 +377,8 @@ export function useUiMessages(
 }
 
 /**
- * Discovery/bookkeeping tools the main chat hides (they stay visible in the
- * Ctrl+O detailed transcript). Failures are hidden too — a tool the model could
+ * Discovery/bookkeeping tools the main chat hides (an Expanded chat's Ctrl+O
+ * detailed transcript still shows them). Failures are hidden too — a tool the model could
  * not load is noise to the user, and the web transcript hides them the same
  * way. A failed hook on a hidden parent still surfaces via isFailedHookMessage.
  */

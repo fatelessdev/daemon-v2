@@ -11,6 +11,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
+import { EnvironmentVariable } from '@factory/environment/constants';
 import { logException, logInfo, logWarnOnce } from '@factory/logging';
 import { getAuthedUser } from '@factory/runtime/auth';
 import { getFactoryHome } from '@factory/runtime/cli/home';
@@ -20,6 +21,7 @@ import { isTimeoutError, withTimeout } from '@factory/utils/function/timeout';
 
 import { readRequestOrganizationId } from '@/api/BackendClient';
 import { getRuntimeAuthConfig } from '@/environment';
+import { withEnvironmentVariables } from '@/runtime/agent/AgentRuntimeScope';
 import {
   EXIT_COURIER_COMMAND,
   EXIT_SPOOL_CLAIM_LEASE_MS,
@@ -210,7 +212,13 @@ function takeExitCourierReports(): ExitCourierReport[] {
 }
 
 function spawnExitCourier(): void {
-  spawnDetachedDroid(EXIT_COURIER_COMMAND).once('error', (error) => {
+  // The courier delivers what every launch in this home queued, and a launch
+  // queues Factory telemetry only while its own consent allows it, so this
+  // launch's opt-out is not the courier's to apply to the others' batches.
+  const env = withEnvironmentVariables(process.env, [
+    [EnvironmentVariable.FACTORY_LAUNCH_TELEMETRY_OFF, undefined],
+  ]);
+  spawnDetachedDroid(EXIT_COURIER_COMMAND, env).once('error', (error) => {
     // The kind only: a spawn error names the executable's path.
     logWarnOnce(
       'exit-courier-spawn-failed',

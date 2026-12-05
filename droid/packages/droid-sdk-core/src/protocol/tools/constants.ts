@@ -1,6 +1,8 @@
 export const NO_MATCHES_FOUND = 'No matches found';
 export const NO_MATCHING_FILES_FOUND = 'No matching files found';
 
+/** Structural marker opening an ApplyPatch document. */
+export const APPLY_PATCH_BEGIN_MARKER = '*** Begin Patch';
 /** Structural marker for an ApplyPatch file creation header. */
 export const APPLY_PATCH_ADD_FILE_MARKER = '*** Add File: ';
 /** Structural marker for an ApplyPatch file deletion header. */

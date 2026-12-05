@@ -34,6 +34,7 @@ import { TERMINAL_TASK_INVOCATION_STATUSES } from '../constants';
 import {
   AgentTurnCompletionReason,
   AgentTurnStopReason,
+  AgentTurnUsageLimit,
   DroidClientMethod,
   DroidErrorType,
   DroidIdleActivity,
@@ -105,6 +106,10 @@ const ErrorNotificationSchema = z.object({
   errorType: z.nativeEnum(DroidErrorType),
   timestamp: z.string(),
   exitCode: z.number().int().optional(),
+  /** Submission message id when this error belongs to a specific submission rather than the session's active turn. */
+  turnId: z.string().optional(),
+  /** True when the diagnostic describes a submission that never opened a foreground turn. */
+  unstarted: z.boolean().optional().catch(undefined),
   error: z
     .object({
       name: z.string(),
@@ -135,6 +140,10 @@ const DroidWorkingStateChangedNotificationSchema = z.object({
   // background commands and Script runs still running and subagent results
   // still owed, any of which wakes it later. Older workers omit it.
   backgroundWork: z.number().int().nonnegative().optional().catch(undefined),
+  // True when a non-idle state is a synthetic rest pulse for a prompt that
+  // never started a turn (rejected admission, discarded prompt, ambient hold),
+  // emitted only so optimistic clients reset back to Idle.
+  synthetic: z.boolean().optional().catch(undefined),
 });
 
 export const SessionCompactedNotificationSchema = z.object({
@@ -283,6 +292,10 @@ export const ChildSessionAvailableNotificationSchema = z.object({
   timestamp: z.number(),
 });
 
+const terminalStatusList = [...TERMINAL_TASK_INVOCATION_STATUSES]
+  .map((status) => `\`${status}\``)
+  .join(', ');
+
 export const ChildSessionSettledNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.CHILD_SESSION_SETTLED),
   childSessionId: z.string(),
@@ -299,7 +312,8 @@ export const ChildSessionSettledNotificationSchema = z.object({
       TERMINAL_TASK_INVOCATION_STATUSES.has(status)
         ? status
         : TaskInvocationStatus.Failed
-    ),
+    )
+    .describe(`Droid sends one of ${terminalStatusList}.`),
   timestamp: z.number(),
 });
 
@@ -308,12 +322,14 @@ const SpecHandoffSessionCreatedNotificationSchema = z.object({
   newSessionId: z.string(),
   /** The first user message that starts the implementation in the new session. */
   initialPrompt: z.string(),
-  /** Echoes the accepted permission response's specHandoffId. */
-  specHandoffId: z.string().optional(),
+  specHandoffId: z
+    .string()
+    .describe('The `specHandoffId` of the accepted permission result.')
+    .optional(),
   timestamp: z.number(),
 });
 
-const McpStatusChangedNotificationSchema = z.object({
+export const McpStatusChangedNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.MCP_STATUS_CHANGED),
   servers: z.array(McpServerStatusInfoSchema),
   summary: McpStatusSummarySchema,
@@ -383,6 +399,8 @@ export const AgentTurnCompletedNotificationSchema = z.object({
   reason: z.nativeEnum(AgentTurnCompletionReason),
   /** Set only beside a ProcessExit reason the turn's own process recorded. */
   stopReason: z.nativeEnum(AgentTurnStopReason).optional().catch(undefined),
+  /** Set only beside ModelUsageExhausted when the limit was identified. */
+  usageLimit: z.nativeEnum(AgentTurnUsageLimit).optional().catch(undefined),
   /**
    * Tool-use ids of the outer Script calls the turn's close left cancelled.
    * A Task's ledger row keeps the list and is read through this field.
@@ -405,6 +423,19 @@ export const AgentTurnCompletedNotificationSchema = z.object({
   naturalStop: z.literal(true).optional().catch(undefined),
   turnId: z.string().optional(),
   /**
+   * True when this completion settles a submission that never opened a
+   * foreground turn (for example, a queued prompt failed during shutdown or
+   * rejected before the agent loop started). Clients settle only that
+   * submission without closing an unrelated active foreground turn.
+   */
+  unstarted: z.boolean().optional().catch(undefined),
+  /**
+   * The session this turn's approved spec was implemented in, sent with the
+   * reason `spec_handoff` once the agent has run it there. Left out when a
+   * client starts that session, which `spec_handoff_session_created` names.
+   */
+  newSessionId: z.string().optional(),
+  /**
    * Inclusive of any subagent sessions this turn delegated to. The
    * `child*` fields carry that contribution on its own, so a consumer can
    * recover the session's own spend by subtracting them.
@@ -421,6 +452,23 @@ export const AgentTurnCompletedNotificationSchema = z.object({
    * parent's, so the two cannot be summed.
    */
   durationMs: z.number().nonnegative().optional(),
+  /**
+   * Assistant messages this turn's loop saved to the transcript, exec's
+   * insufficient-permission notice included. A saved `StructuredOutput`
+   * tool-call message counts even if the tool rejects its arguments; rejected
+   * final-message structured-output attempts are not saved and do not count.
+   * Also not counted: messages dropped, retracted, or never saved, tool
+   * results, a Script's nested calls, rows a client submitted, compaction
+   * summaries, and subagent messages. Zero when the turn ended without saving
+   * an assistant message (for example a refused prompt, an error before the
+   * loop, or only rejected final-message structured-output attempts). Scoped
+   * to this turn, unlike exec's `num_turns`, which totals the session. A run
+   * resumed after a crash counts only what the resumed run saved. Absent when
+   * the CLI that ran the turn predates this field, and on a completion its
+   * host forces as the process exits, before the turn published its own: that
+   * turn was cut short, so it claims no count, even if its loop had finished.
+   */
+  turnAssistantMessageCount: z.number().int().nonnegative().optional(),
 });
 
 // Mission notification schemas
@@ -589,11 +637,12 @@ const UserMessageSettledNotificationSchema = z.object({
   turnId: z.string(),
 });
 /**
- * Keep-alive notification emitted while a long-running tool (e.g.
- * Execute/pytest) is actively running without producing new streaming
- * output. The daemon refreshes the session inactivity timeout on it and
- * forwards it to that session's listeners only (so a parent watching a
- * subagent sees it is still alive), never to daemon-wide listeners.
+ * Keep-alive notification that Execute, Task and TaskOutput emit while their
+ * call runs, whether or not it streams output, and that a background Execute
+ * keeps emitting after its call returns (see `detached`). The daemon refreshes
+ * the session inactivity timeout on it and forwards it to that session's
+ * listeners only (so a parent watching a subagent sees it is still alive),
+ * never to daemon-wide listeners.
  */
 const ToolExecutionHeartbeatNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.TOOL_EXECUTION_HEARTBEAT),
@@ -634,7 +683,7 @@ const LlmRetryNotificationSchema = z.object({
   reason: z.nativeEnum(LlmRetryReason).catch(LlmRetryReason.Unknown),
 });
 
-const HookExecutionStartedNotificationSchema = z.object({
+export const HookExecutionStartedNotificationSchema = z.object({
   type: z.literal(SessionNotificationType.HOOK_EXECUTION_STARTED),
   hookId: z.string(),
   hookEventName: z.string(),
@@ -1130,19 +1179,24 @@ export const RequestPermissionResultSchema = z
   .object({
     selectedOption: z.nativeEnum(ToolConfirmationOutcome),
     comment: z.string().optional(),
-    editedSpecContent: z.string().optional(),
-    /**
-     * With a proceed_new_session* outcome: the client starts the new session
-     * itself after a spec_handoff_session_created notification, so the agent
-     * must not run it in place. Older agents ignore it and run it in place.
-     */
-    clientStartsHandoffSession: z.boolean().optional(),
-    /**
-     * Echoed on spec_handoff_session_created, so that when several clients
-     * answer the same permission only the one whose answer was accepted
-     * starts the new session.
-     */
-    specHandoffId: z.string().optional(),
+    editedSpecContent: z
+      .string()
+      .describe(
+        `Required when \`selectedOption\` is \`${ToolConfirmationOutcome.ProceedEdit}\`.`
+      )
+      .optional(),
+    clientStartsHandoffSession: z
+      .boolean()
+      .describe(
+        'Set it with a `proceed_new_session*` option to start the new session yourself: Droid creates the session without switching to it and sends `spec_handoff_session_created` with its ID and first prompt, instead of starting the implementation in place. A Droid that predates the field ignores it and starts in place.'
+      )
+      .optional(),
+    specHandoffId: z
+      .string()
+      .describe(
+        'Droid echoes it on `spec_handoff_session_created`, so that when several clients answer the same permission request, only the one whose answer was accepted starts the new session.'
+      )
+      .optional(),
     /** Who answered, when not the session's account; stamped by the daemon. */
     respondedBy: MessageAuthorSchema.optional().catch(undefined),
   })

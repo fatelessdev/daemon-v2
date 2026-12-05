@@ -7,13 +7,16 @@ import {
 
 import { getApiErrorCode, isApiRateLimitError } from '../api/getApiErrorDetail';
 import { readFieldPath } from '../json';
+import { stripErrorEnvelopes } from '../toolCallGrouping/toolCallState';
 import {
+  CONNECT_APP_RATE_LIMITED_USER_NOTICE,
   CONNECT_APP_RETIRED_MESSAGE,
   CONNECTOR_AUTH_REQUIRED_PREFIX,
   CONNECTOR_DISPLAY_NAMES,
   CONNECTOR_RATE_LIMIT_DEFAULT_SECONDS,
   CONNECTOR_RATE_LIMIT_MAX_SECONDS,
   CONNECTOR_NEEDS_CONNECTION_SIGNALS,
+  CONNECTOR_RATE_LIMITED_PREFIX,
   CONNECTOR_RECORD_HOSTS,
   CONNECTOR_RECORD_IDENTITY_HOSTS,
   CONNECTOR_RECORD_URL_TEMPLATES,
@@ -30,9 +33,11 @@ import type {
 } from './types';
 
 export {
+  CONNECT_APP_RATE_LIMITED_USER_NOTICE,
   CONNECT_APP_RETIRED_MESSAGE,
   CONNECTOR_RATE_LIMIT_DEFAULT_SECONDS,
   CONNECTOR_RATE_LIMIT_MAX_SECONDS,
+  CONNECTOR_RATE_LIMITED_PREFIX,
 } from './constants';
 export { ConnectAppOutcome, ConnectorRateLimitScope } from './enums';
 export type { ConnectorRecordLink, SignInRequiredResult } from './types';
@@ -545,6 +550,19 @@ export function connectorSlugFromAuthResult(
   return resultText.match(AUTH_RESULT_CONNECTOR_PATTERN)?.[1];
 }
 
+/**
+ * Whether a failed ConnectApp result is the connectors API's rate-limit
+ * notice: the model's notice a stored result carries, or the user's notice a
+ * live call streams.
+ */
+function isConnectAppRateLimitedResult(resultText: string): boolean {
+  const notice = stripErrorEnvelopes(resultText);
+  return (
+    notice.startsWith(CONNECTOR_RATE_LIMITED_PREFIX) ||
+    notice === CONNECT_APP_RATE_LIMITED_USER_NOTICE
+  );
+}
+
 function getConnectAppOutcome({
   requestedSlug,
   resultText,
@@ -560,7 +578,9 @@ function getConnectAppOutcome({
     return ConnectAppOutcome.Unavailable;
   }
   if (isError === true) {
-    return ConnectAppOutcome.Failed;
+    return isConnectAppRateLimitedResult(resultText)
+      ? ConnectAppOutcome.RateLimited
+      : ConnectAppOutcome.Failed;
   }
   if (!requestedSlug) {
     return ConnectAppOutcome.ListedApps;

@@ -33,14 +33,6 @@ export const SESSION_TAG_NOTIFICATION_POLICY = 'notification-policy';
 export const SESSION_TAG_AMBIENT_MODE = 'ambient-mode';
 export const SESSION_TAG_BTW_FORK = 'btw-fork';
 /**
- * A session kept out of cloud session sync and Local Signals: no remote
- * create, and no message, settings, title, artifact, status, archive or Local
- * Signals uploads. Model requests still go wherever the user's model and
- * runtime configuration send them. Unlike a `btw-fork` it is an ordinary,
- * listed session the user can resume.
- */
-export const SESSION_TAG_LOCAL_ONLY = 'local-only';
-/**
  * Read-only permission policy: every permission prompt is cancelled instead of
  * forwarded, so no approver can widen what the session may do. Stamped on
  * read-only subagents and on /btw side-chat forks; promoting a side chat
@@ -118,6 +110,9 @@ export const SESSION_TAG_PULL_REQUEST_REVIEW = 'pull-request-review';
  */
 export const SESSION_TAG_CODE_REVIEW = 'code-review';
 export const CODE_REVIEW_SOURCE_BUILTIN_SKILL = 'builtin-skill';
+/** Marks a local code-review session (and its Task subagents) for lazy subdirectory `REVIEW.md` discovery; separate from `SESSION_TAG_CODE_REVIEW` analytics. */
+export const SESSION_TAG_REVIEW_GUIDELINES_CONTEXT =
+  'review-guidelines-context';
 
 /**
  * Stamped alongside `remote-delegations` when the backend spine enrolls a

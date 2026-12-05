@@ -39,7 +39,9 @@ const factorydHandshake =
     ? process.argv[3]
     : undefined;
 if (factorydHandshake === FACTORYD_CGROUP_PROBE_ARGUMENT) {
-  let sandboxPolicyVeto: boolean;
+  // Fail closed without exposing settings paths or policy contents; an
+  // environment the load refused names its own fix.
+  let unavailable: string | undefined;
   try {
     // The managed unit compares this probe's whole stdout to the token, and
     // the settings scan below can log: the default sink prints on stdout.
@@ -47,21 +49,34 @@ if (factorydHandshake === FACTORYD_CGROUP_PROBE_ARGUMENT) {
     setLogToConsole((level, msg) => {
       process.stderr.write(`${JSON.stringify({ level, msg })}\n`);
     });
-    const { getEnv } = await import('@/environment');
-    getEnv();
-    const {
-      isWholeProcessSandboxRequested,
-      loadWholeProcessSandboxBootstrapSettings,
-    } = await import('@/sandbox/wholeProcessSandboxSettings');
-    sandboxPolicyVeto = isWholeProcessSandboxRequested(
-      await loadWholeProcessSandboxBootstrapSettings()
-    );
+    const [{ getEnv }, { EnvironmentError }] = await Promise.all([
+      import('@/environment'),
+      import('@factory/environment'),
+    ]);
+    try {
+      getEnv();
+    } catch (error) {
+      if (!(error instanceof EnvironmentError)) throw error;
+      unavailable = error.message;
+    }
+    if (unavailable === undefined) {
+      const {
+        isWholeProcessSandboxRequested,
+        loadWholeProcessSandboxBootstrapSettings,
+      } = await import('@/sandbox/wholeProcessSandboxSettings');
+      if (
+        isWholeProcessSandboxRequested(
+          await loadWholeProcessSandboxBootstrapSettings()
+        )
+      ) {
+        unavailable = 'sandbox policy';
+      }
+    }
   } catch {
-    sandboxPolicyVeto = true;
+    unavailable = 'sandbox policy';
   }
-  if (sandboxPolicyVeto) {
-    // Fail closed without exposing settings paths or policy contents.
-    process.stderr.write('Factoryd cgroup probe unavailable: sandbox policy\n');
+  if (unavailable !== undefined) {
+    process.stderr.write(`Factoryd cgroup probe unavailable: ${unavailable}\n`);
     process.exit(1);
   }
   process.stdout.write(`${FACTORYD_CGROUP_SUPPORT_TOKEN}\n`);
@@ -82,106 +97,134 @@ if (factorydHandshake === FACTORYD_CGROUP_LIMITS_ARGUMENT) {
 // The first accessor fixes the process-wide wall/monotonic clock anchor.
 const recorder = getStartupTraceRecorder();
 
-// Re-entry short-circuits: these processes exist for one narrow job and must
-// never load the command router, boot the TUI, or trigger sandbox re-exec.
-const awsCredentialRequest = process.env[AWS_CREDENTIAL_HELPER_ENV];
-if (awsCredentialRequest !== undefined) {
-  const { runAwsCredentialHelperEntrypoint } =
-    await import('@/services/awsCredentials/runtime');
-  process.exit(await runAwsCredentialHelperEntrypoint(awsCredentialRequest));
-}
-
-// Whole-process sandbox descendant-network probe: spawned solely to prove a
-// denied host is unreachable from a sandbox descendant; exits 0/42.
-const wholeProcessNetProbeSpec = process.env[DROID_WHOLE_PROCESS_NET_PROBE_ENV];
-if (wholeProcessNetProbeSpec) {
-  const { runWholeProcessNetworkProbeEntrypoint } =
-    await import('@/sandbox/wholeProcessNetworkProbe');
-  process.exit(
-    await runWholeProcessNetworkProbeEntrypoint(wholeProcessNetProbeSpec)
-  );
-}
-
-// Backfill the pre-recorder window so startup attribution starts at
-// monotonic zero: native runtime boot, then the entry module graph up to
-// this point. Without these the window reports as a leading coverage_gap.
-// The dynamic import resolves the module the side-effect import above
-// already evaluated; a second static import would duplicate it.
-const { firstJsMonotonicMs } = await import('@/utils/e2eClock');
-const entryInitEndMonoMs = performance.now();
-recorder.recordBackfilledOperation({
-  name: SpanName.CLI_STARTUP_PHASE,
-  phase: StartupPhase.RuntimeBoot,
-  startMonotonicMs: 0,
-  endMonotonicMs: firstJsMonotonicMs,
-});
-recorder.recordBackfilledOperation({
-  name: SpanName.CLI_STARTUP_PHASE,
-  phase: StartupPhase.EntryInit,
-  startMonotonicMs: firstJsMonotonicMs,
-  endMonotonicMs: entryInitEndMonoMs,
-});
-
-// Dispatch only the exact first command, never an option value or prompt.
-// This local-only command must also work when saved selection or auth is broken.
-if (process.argv[2] === 'deployment') {
-  const { runDeploymentCommand } =
-    await import('@/entrypoints/deployment/command');
-  const { drainStdio, trackStdioWrites } = await import('@/utils/stdioDrain');
-  trackStdioWrites();
-  const code = await runDeploymentCommand(process.argv);
-  await drainStdio();
-  process.exit(code);
-}
-
-// Managed-image daemons start before the Computer is provisioned, and their
-// API key arrives only through the provisioning env file. It must be in
-// process.env before the runtime auth config below parses and freezes the
-// environment. This runs ahead of `entrypoint_import` so a long provisioning
-// wait is not attributed to it. Commander has not parsed argv yet; managed
-// images launch `droid daemon` with either Remote Control spelling, so a root option placed
-// before `daemon` intentionally skips the wait.
+// Git AI callbacks that earlier releases persisted in user hooks and in Git
+// AI's own config. They stay inert, since the default command would read them
+// as a TUI prompt: each drains piped input and exits 0. They start no session
+// and reach no network, so they also run ahead of the Airgap Mode check.
 if (
-  process.argv[2] === 'daemon' &&
-  (process.argv.includes('--remote-control') ||
-    process.argv.includes('--remote-access'))
+  process.argv[2] === 'git-ai-checkpoint-hook' ||
+  process.argv[2] === 'push-git-ai-notes'
 ) {
-  const provisioningId = recorder.beginOperation({
-    name: SpanName.CLI_STARTUP_PHASE,
-    phase: StartupPhase.ManagedProvisioning,
-  });
-  try {
-    const { waitForManagedProvisioning } =
-      await import('@/entrypoints/daemon/provisioning');
-    const environment = await waitForManagedProvisioning();
-    if (environment) Object.assign(process.env, environment);
-    recorder.endOperation(provisioningId, {
-      outcome: StartupOperationOutcome.Success,
-    });
-  } catch (error) {
-    recorder.endOperation(provisioningId, {
-      outcome: StartupOperationOutcome.Error,
-    });
-    throw error;
+  if (!process.stdin.isTTY) {
+    for await (const _chunk of process.stdin) {
+      // Drain without buffering so piped hook payloads do not hit EPIPE.
+    }
   }
+  process.exit(0);
 }
 
-const entrypointImportId = recorder.beginOperation({
-  name: SpanName.CLI_STARTUP_PHASE,
-  phase: StartupPhase.EntrypointImport,
-});
-const { initializeCliOtelContextManager } =
-  await import('@/utils/startupProcess');
-initializeCliOtelContextManager();
-// All native processes resolve the saved deployment once, before services load.
-// Changing deployments requires restarting the applications and their daemons.
+// `--help` and `--version` alone print and exit before anything loads the
+// environment, so they report no usage and need none of its checks.
+const loadsEnvironment = !(
+  process.argv.length === 3 &&
+  ['--help', '-h', '--version', '-v'].includes(process.argv[2] ?? '')
+);
+
 try {
+  // Ahead of every route below: each may read settings, wait on
+  // provisioning, or reach the network before the environment load would
+  // refuse the flag. Guard the import on the env var so normal starts do not
+  // load @factory/environment during entry_init.
+  if (loadsEnvironment && process.env.FACTORY_AIRGAP_ENABLED !== undefined) {
+    const { assertAirgapSupported } = await import('@/environmentResolution');
+    assertAirgapSupported(process.env);
+  }
+
+  // Re-entry short-circuits: these processes exist for one narrow job and must
+  // never load the command router, boot the TUI, or trigger sandbox re-exec.
+  const awsCredentialRequest = process.env[AWS_CREDENTIAL_HELPER_ENV];
+  if (awsCredentialRequest !== undefined) {
+    const { runAwsCredentialHelperEntrypoint } =
+      await import('@/services/awsCredentials/runtime');
+    process.exit(await runAwsCredentialHelperEntrypoint(awsCredentialRequest));
+  }
+
+  // Whole-process sandbox descendant-network probe: spawned solely to prove a
+  // denied host is unreachable from a sandbox descendant; exits 0/42.
+  const wholeProcessNetProbeSpec =
+    process.env[DROID_WHOLE_PROCESS_NET_PROBE_ENV];
+  if (wholeProcessNetProbeSpec) {
+    const { runWholeProcessNetworkProbeEntrypoint } =
+      await import('@/sandbox/wholeProcessNetworkProbe');
+    process.exit(
+      await runWholeProcessNetworkProbeEntrypoint(wholeProcessNetProbeSpec)
+    );
+  }
+
+  // Backfill the pre-recorder window so startup attribution starts at
+  // monotonic zero: native runtime boot, then the entry module graph up to
+  // this point. Without these the window reports as a leading coverage_gap.
+  // The dynamic import resolves the module the side-effect import above
+  // already evaluated; a second static import would duplicate it.
+  const { firstJsMonotonicMs } = await import('@/utils/e2eClock');
+  const entryInitEndMonoMs = performance.now();
+  recorder.recordBackfilledOperation({
+    name: SpanName.CLI_STARTUP_PHASE,
+    phase: StartupPhase.RuntimeBoot,
+    startMonotonicMs: 0,
+    endMonotonicMs: firstJsMonotonicMs,
+  });
+  recorder.recordBackfilledOperation({
+    name: SpanName.CLI_STARTUP_PHASE,
+    phase: StartupPhase.EntryInit,
+    startMonotonicMs: firstJsMonotonicMs,
+    endMonotonicMs: entryInitEndMonoMs,
+  });
+
+  // Dispatch only the exact first command, never an option value or prompt.
+  // This local-only command must also work when saved selection or auth is broken.
+  if (process.argv[2] === 'deployment') {
+    const { runDeploymentCommand } =
+      await import('@/entrypoints/deployment/command');
+    const { drainStdio, trackStdioWrites } = await import('@/utils/stdioDrain');
+    trackStdioWrites();
+    const code = await runDeploymentCommand(process.argv);
+    await drainStdio();
+    process.exit(code);
+  }
+
+  // Managed-image daemons start before the Computer is provisioned, and their
+  // API key arrives only through the provisioning env file. It must be in
+  // process.env before the runtime auth config below parses and freezes the
+  // environment. This runs ahead of `entrypoint_import` so a long provisioning
+  // wait is not attributed to it. Commander has not parsed argv yet; managed
+  // images launch `droid daemon` with either Remote Control spelling, so a root option placed
+  // before `daemon` intentionally skips the wait.
   if (
-    !(
-      process.argv.length === 3 &&
-      ['--help', '-h', '--version', '-v'].includes(process.argv[2] ?? '')
-    )
+    process.argv[2] === 'daemon' &&
+    (process.argv.includes('--remote-control') ||
+      process.argv.includes('--remote-access'))
   ) {
+    const provisioningId = recorder.beginOperation({
+      name: SpanName.CLI_STARTUP_PHASE,
+      phase: StartupPhase.ManagedProvisioning,
+    });
+    try {
+      const { waitForManagedProvisioning } =
+        await import('@/entrypoints/daemon/provisioning');
+      const environment = await waitForManagedProvisioning();
+      if (environment) Object.assign(process.env, environment);
+      recorder.endOperation(provisioningId, {
+        outcome: StartupOperationOutcome.Success,
+      });
+    } catch (error) {
+      recorder.endOperation(provisioningId, {
+        outcome: StartupOperationOutcome.Error,
+      });
+      throw error;
+    }
+  }
+
+  const entrypointImportId = recorder.beginOperation({
+    name: SpanName.CLI_STARTUP_PHASE,
+    phase: StartupPhase.EntrypointImport,
+  });
+  const { initializeCliOtelContextManager } =
+    await import('@/utils/startupProcess');
+  initializeCliOtelContextManager();
+  // All native processes resolve the saved deployment once, before services load.
+  // Changing deployments requires restarting the applications and their daemons.
+  if (loadsEnvironment) {
     const { loadCliDotenv } = await import('@/utils/cliDotenv');
     loadCliDotenv();
     const { anchorLaunchRelativeEnvPaths, getRuntimeAuthConfig } =
@@ -224,12 +267,29 @@ try {
   if (!(error instanceof EnvironmentError) && !isFactoryApiUrlError(error))
     throw error;
   const { writeFatalError } = await import('@/utils/format');
-  writeFatalError(`Startup failed: ${error.message}`, error);
+  const message = `Startup failed: ${error.message}`;
+  writeFatalError(message, error);
+  process.exitCode = 1;
   // The dispatch closes the startup root for a failure that unwinds through
   // it. One refused before the dispatch ran has no other owner.
   if (!recorder.isRootClosed()) {
     const { markStartupFailed } = await import('@/utils/startupLatency');
     markStartupFailed(error);
+    // No wire is open yet, and a protocol client may read only stdout: its
+    // first request gets the refusal, so it learns why instead of seeing EOF.
+    const { isStreamJsonRpcWorkerArgv } =
+      await import('@/entrypoints/exec/command');
+    if (isStreamJsonRpcWorkerArgv(process.argv)) {
+      const [{ JsonRpcErrorCode }, { refuseFirstRequest }] = await Promise.all([
+        import('@factory/droid-sdk-core/protocol/shared'),
+        import('@/exec/wire/StdioWire'),
+      ]);
+      const answerUnread = await refuseFirstRequest({
+        code: JsonRpcErrorCode.INTERNAL_ERROR,
+        message,
+      });
+      // Only exiting drops the write that would hold the process open.
+      if (answerUnread) process.exit();
+    }
   }
-  process.exitCode = 1;
 }

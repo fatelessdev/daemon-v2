@@ -24,6 +24,7 @@ import {
   setConnectedModelProvidersSource,
   setCustomerHostedDeploymentProvider,
   setOrgSettingsIdentityProvider,
+  setUserCloudMcpServersSource,
   toOrgSettingsIdentity,
 } from '@factory/runtime/settings';
 import { CredentialAvailability } from '@factory/utils/api';
@@ -120,6 +121,11 @@ export function registerOrgIdentityProviders(
     return await requestConnectedModelProviders({
       includeAvailableModels: true,
     });
+  });
+  setUserCloudMcpServersSource(async (signal) => {
+    const { requestUserCloudMcpServers } =
+      await import('@/services/mcp/userCloudMcpServersSource');
+    return await requestUserCloudMcpServers(signal);
   });
   // Local session visibility widens to the user's opted-in organizations.
   // The settings service is uninitialized in processes that never list

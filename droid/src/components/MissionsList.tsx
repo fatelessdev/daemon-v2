@@ -47,6 +47,7 @@ import {
 } from '@/services/mission/enums';
 import { MissionMetadata } from '@/services/mission/types';
 import type {
+  MissionV2LeadSearch,
   MissionV2Opening,
   MissionV2SessionMetadata,
 } from '@/services/mission/types';
@@ -161,6 +162,7 @@ interface MissionsListProps {
   missions: MissionMetadata[];
   missionsV2: MissionV2SessionMetadata[];
   missionsV2Availability: MissionV2EntryAvailability;
+  searchingElsewhere?: MissionV2LeadSearch;
   currentMissionId: string | null;
   currentMissionV2Id: string | null;
   /**
@@ -281,6 +283,7 @@ export function MissionsList({
   missions,
   missionsV2,
   missionsV2Availability,
+  searchingElsewhere,
   currentMissionId,
   currentMissionV2Id,
   remoteMachine,
@@ -443,11 +446,13 @@ export function MissionsList({
         title: 'missions.workstreamsTitle',
         searchPlaceholder: 'missions.workstreamsSearchPlaceholder',
         noMatchSearch: 'missions.workstreamsNoMatchSearch',
-        emptyState: isArchivedView
-          ? 'missions.emptyArchived'
-          : canStartMissionV2
-            ? 'missions.workstreamsEmptyState'
-            : 'missions.workstreamsEmptyStateNoStart',
+        emptyState: searchingElsewhere?.[isArchivedView ? 'archived' : 'live']
+          ? 'missions.workstreamsSearchingElsewhere'
+          : isArchivedView
+            ? 'missions.emptyArchived'
+            : canStartMissionV2
+              ? 'missions.workstreamsEmptyState'
+              : 'missions.workstreamsEmptyStateNoStart',
         renameLabel: 'missions.workstreamRenameLabel',
       } as const)
     : ({

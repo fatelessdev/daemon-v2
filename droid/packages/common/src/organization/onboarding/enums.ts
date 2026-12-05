@@ -310,6 +310,8 @@ export enum OnboardingFunnelSignalKind {
   AddModels = 'add-models',
   /** The onboarding theme toggle; carries the theme switched to. */
   ThemeChanged = 'theme-changed',
+  /** Finish setup: the sidebar card and the surfaces its steps open. */
+  FinishSetup = 'finish-setup',
   /** The own-key card above the empty new-session composer. */
   OwnKeySetup = 'own-key-setup',
   /** The "cloud computers are not available" card above the empty composer. */
@@ -446,6 +448,72 @@ export enum OnboardingAddModelsAction {
 export enum OnboardingAddModelsPlanTrigger {
   /** Send was pressed on the new-session page with no model to send with. */
   Send = 'send',
+}
+
+/** What happened in Finish setup, the steps the sidebar offers after first run. */
+export enum OnboardingFinishSetupAction {
+  /** A surface appeared; carries the open step or the environment's status. */
+  Shown = 'shown',
+  /** Pressed a step's button; carries `step`. */
+  StepStarted = 'step-started',
+  /**
+   * The card found a step done that this browser had found open; carries
+   * `step`. Once per user, organization, step and browser, however the step
+   * was finished.
+   */
+  StepCompleted = 'step-completed',
+  /** The personal GitHub connection a step started came back. */
+  GitHubConnected = 'github-connected',
+  /**
+   * Put a surface or step off: the prompt's dismiss, the card's Skip, which
+   * carries `step`, Skip for now, or the status card's dismiss.
+   */
+  Dismissed = 'dismissed',
+  /** The GitHub dialog got back the environment it asked to create. */
+  EnvironmentRequested = 'environment-requested',
+  /**
+   * The GitHub dialog saw its request to create an environment fail. The
+   * server can have created it all the same, with its answer lost on the way.
+   */
+  EnvironmentRequestFailed = 'environment-request-failed',
+  /** Pressed Start session on a ready environment. */
+  SessionStarted = 'session-started',
+  /** Pressed a connector in the tools dialog; carries `tool`. */
+  ToolSelected = 'tool-selected',
+  /** A connector pressed there became connected while the dialog was open; carries `tool`. */
+  ToolConnected = 'tool-connected',
+}
+
+/** Where in Finish setup something happened. */
+export enum OnboardingFinishSetupSurface {
+  /** The sidebar card. */
+  Card = 'card',
+  /** The GitHub prompt in the corner of the new session page. */
+  GitHubPrompt = 'github-prompt',
+  /** The Finish connecting GitHub dialog. */
+  GitHubDialog = 'github-dialog',
+  /** The build status under the new session composer of the environment being set up. */
+  EnvironmentStatus = 'environment-status',
+  /** The Connect your tools dialog. */
+  ToolsDialog = 'tools-dialog',
+}
+
+/**
+ * A step of Finish setup. The values are stable identifiers, not labels:
+ * Finish setup signals send them, and the browser stores them as the steps a
+ * user skipped, so renaming one splits its history and forgets its skips.
+ */
+export enum OnboardingFinishSetupStep {
+  ConnectAiInference = 'connect-ai-inference',
+  ConnectGitHub = 'connect-github',
+  ConnectTools = 'connect-tools',
+}
+
+/** What the environment status card of Finish setup shows. */
+export enum OnboardingFinishSetupEnvironmentStatus {
+  Building = 'building',
+  Ready = 'ready',
+  Failed = 'failed',
 }
 
 /** A way to get a model on the Add models step. */

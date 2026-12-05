@@ -2,7 +2,6 @@ import { Box, Text } from 'ink';
 
 import { MissionV2SessionKind } from '@factory/common/session';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
-import { SettingsOrigin } from '@factory/runtime/settings';
 import {
   isCustomModelOfferedToMissionAgents,
   resolveMissionOrchestratorCompactionTokenLimit,
@@ -61,6 +60,7 @@ import {
 } from '@/utils/modelUtils';
 
 import type { MissionV2AgentModelSettings } from '@factory/droid-sdk-core/protocol/session';
+import type { MissionAgentCustomModel } from '@factory/utils/mission';
 
 const LABEL_GAP = 2;
 
@@ -139,24 +139,30 @@ export function MissionSettings({
   // The custom models the model picker lists: the remote orchestrator's, or
   // this machine's. A custom model only the orchestrator's machine configures
   // is offered to agents only while every agent runs there.
+  const customModels: readonly MissionAgentCustomModel[] =
+    sessionModels?.filter((sessionModel) => sessionModel.isCustom) ??
+    settingsService.getCustomModels();
+  const isOfferedToAgents = (customModel: (typeof customModels)[number]) =>
+    isCustomModelOfferedToMissionAgents({
+      model: customModel,
+      isOrganizationModel: settingsService.isOrganizationModel(customModel.id),
+      machines: agentMachines?.machines ?? [],
+      orchestratorComputerId: getRemoteDaemonMachineId(lead.machineId),
+    });
   const agentModelIds = [
     ...builtInModels,
-    ...(
-      sessionModels?.filter((sessionModel) => sessionModel.isCustom) ??
-      settingsService.getCustomModels()
-    )
-      .filter((customModel) =>
-        isCustomModelOfferedToMissionAgents({
-          model: customModel,
-          isOrganizationModel:
-            settingsService.getModelSource(customModel.id) ===
-            SettingsOrigin.OrgRemote,
-          machines: agentMachines?.machines ?? [],
-          orchestratorComputerId: getRemoteDaemonMachineId(lead.machineId),
-        })
-      )
+    ...customModels
+      .filter(isOfferedToAgents)
       .map((customModel) => customModel.id),
   ];
+  // Agents that inherit such a model get it on the orchestrator's machine
+  // only; elsewhere they start on their machine's default model.
+  const orchestratorCustomModel = customModels.find(
+    (customModel) => customModel.id === orchestratorModelId
+  );
+  const inheritedModelStaysOnOrchestrator =
+    orchestratorCustomModel !== undefined &&
+    !isOfferedToAgents(orchestratorCustomModel);
   const canSave = orchestratorModelId !== undefined && !roster.settingsSaving;
   const canSaveAgents = canSave && isOrchestrator;
 
@@ -167,11 +173,14 @@ export function MissionSettings({
   const closePicker = closeSettingsPicker;
 
   const label = (row: MissionSettingsRow) => getMissionSettingText(row).label;
-  const agentModelDefaultLabel = inheritLabel(
+  const agentModelDefaultLabel =
     orchestratorModelId === undefined
-      ? undefined
-      : modelName(orchestratorModelId)
-  );
+      ? inheritLabel(undefined)
+      : inheritedModelStaysOnOrchestrator
+        ? t('common:missionSettings.inheritOptionOrchestratorMachineOnly', {
+            name: modelName(orchestratorModelId),
+          })
+        : inheritLabel(modelName(orchestratorModelId));
   // A pinned model that lacks the orchestrator's effort starts on its own
   // default, as the agent's daemon fits it at spawn.
   const inheritedAgentEffort =

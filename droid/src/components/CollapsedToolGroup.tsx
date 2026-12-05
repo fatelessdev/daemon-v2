@@ -10,12 +10,14 @@ import { ToolCallState } from '@factory/utils/toolCallGrouping';
 
 import { AssociatedHooksSummary } from '@/components/AssociatedHooksSummary';
 import { COLORS } from '@/components/chat/themedColors';
-import { ToolHeaderState } from '@/components/enums';
+import { CallStopKind, ToolHeaderState } from '@/components/enums';
 import { OverflowHintText } from '@/components/OverflowHintText';
 import {
+  getCallStop,
   getCompactRowState,
-  getNeverRunReason,
+  getHookStopText,
   resolveToolHeaderState,
+  splitLabelAndTail,
 } from '@/components/toolHeaderState';
 import { getFetchUrlSignInNotice } from '@/components/tools/implementations/FetchUrlTool';
 import {
@@ -25,6 +27,7 @@ import {
 } from '@/components/tools/implementations/MissionAgentTools';
 import { ToolHeaderName } from '@/components/tools/ToolHeader';
 import { toneColor } from '@/components/ToolSummaryRow';
+import type { CallStop } from '@/components/types';
 import { getI18n } from '@/i18n';
 import type {
   CollapsedToolGroup as CollapsedToolGroupType,
@@ -146,21 +149,24 @@ interface CollapsedToolDisplayEntry {
    */
   state: ToolCallState;
   /**
-   * How the entry's calls that were not rejected stand together, which its
-   * counts give beside any rejection; undefined when every call was.
+   * How the entry's calls that were neither rejected nor stopped by a hook
+   * stand together, which its counts give beside those; undefined when every
+   * call was one of them.
    */
   ranState?: ToolCallState;
   /** Whether any of the entry's calls was rejected before it ran. */
   rejected: boolean;
+  /** Whether a hook's stop cut any of the entry's calls off. */
+  hookStopped: boolean;
   /** Whether any of those calls can still get its result. */
   isLive: boolean;
   /** A fetch that hit a sign-in wall: shown in place of a generic error. */
   signInNotice?: ReturnType<typeof getFetchUrlSignInNotice>;
   /**
-   * The first line of the reason the latest call holds when it never ran:
-   * shown in place of a failure, which it is not.
+   * How the latest call ended when it had no outcome of its own, with the
+   * first line of its reason: shown in place of a failure, which it is not.
    */
-  neverRunReason?: string;
+  stop?: CallStop;
   identity: CollapsedToolDisplayIdentity;
 }
 
@@ -353,11 +359,12 @@ function getSignInNotice(
   return getFetchUrlSignInNotice(tool.result);
 }
 
-function getNeverRunReasonLine(tool: ToolExecution): string | undefined {
-  const line = getNeverRunReason(tool)
-    ?.split('\n')
-    .find((candidate) => candidate.trim() !== '');
-  return line === undefined ? undefined : sanitizeTerminalDisplayText(line);
+function getStopLine(tool: ToolExecution): CallStop | undefined {
+  const stop = getCallStop(tool);
+  if (stop === undefined || stop.kind === CallStopKind.Interrupted) return stop;
+  const line =
+    stop.reason.split('\n').find((candidate) => candidate.trim() !== '') ?? '';
+  return { ...stop, reason: sanitizeTerminalDisplayText(line) };
 }
 
 function buildDisplayEntries(
@@ -376,9 +383,10 @@ function buildDisplayEntries(
     );
     const subtitle = getToolSubtitle(tool, leadTags);
     const state = getCompactRowState(tool);
-    const rejected =
-      getOutcomeState(state, getNeverRunReason(tool)) ===
-      ToolCallOutcome.Rejected;
+    const outcome = getOutcomeState(state, getCallStop(tool));
+    const rejected = outcome === ToolCallOutcome.Rejected;
+    const hookStopped = outcome === ToolCallOutcome.HookStopped;
+    const ran = !rejected && !hookStopped;
     const isLive = isLiveToolExecutionForTranscript(tool);
 
     if (existingIndex === -1) {
@@ -386,11 +394,12 @@ function buildDisplayEntries(
         key: getDisplayKey(identity),
         subtitle,
         state,
-        ...(rejected ? {} : { ranState: state }),
+        ...(ran ? { ranState: state } : {}),
         rejected,
+        hookStopped,
         isLive,
         signInNotice: getSignInNotice(tool),
-        neverRunReason: getNeverRunReasonLine(tool),
+        stop: getStopLine(tool),
         identity,
       });
       continue;
@@ -398,17 +407,18 @@ function buildDisplayEntries(
 
     const existing = entries[existingIndex];
     existing.subtitle = subtitle;
-    if (!rejected) {
+    if (ran) {
       existing.ranState =
         existing.ranState === undefined
           ? state
           : mergeState(existing.ranState, state);
     }
     existing.rejected ||= rejected;
+    existing.hookStopped ||= hookStopped;
     existing.state = existing.ranState ?? mergeState(existing.state, state);
     existing.isLive ||= isLive;
     existing.signInNotice = getSignInNotice(tool) ?? existing.signInNotice;
-    existing.neverRunReason = getNeverRunReasonLine(tool);
+    existing.stop = getStopLine(tool);
     existing.identity = mergeIdentity(existing.identity, identity);
     existing.key = getDisplayKey(existing.identity);
     entries.splice(existingIndex, 1);
@@ -481,8 +491,8 @@ export function CollapsedToolGroupComponent({
   const leadTags = useContext(MissionToolsMissionContext)?.leadTags;
   const displayEntries = buildDisplayEntries(tools, leadTags);
   const count = displayEntries.length;
-  // An entry counts how its calls that ran stand and, apart, any rejection,
-  // so a rejected retry hides no failure. An expanded entry gives the reason
+  // An entry counts how its calls that ran stand and, apart, any hook's stop
+  // or rejection, so a rejected or stopped retry hides no failure. An expanded entry gives the reason
   // its latest call was rejected, so only the compact header, which lists no
   // entries, counts that rejection.
   const outcomeCounts = stateCounts(
@@ -490,7 +500,9 @@ export function CollapsedToolGroupComponent({
       .filter((entry) => !entry.signInNotice)
       .flatMap((entry) => [
         ...(entry.ranState === undefined ? [] : [entry.ranState]),
-        ...(entry.rejected && (compact || !entry.neverRunReason)
+        ...(entry.hookStopped ? [ToolCallOutcome.HookStopped] : []),
+        ...(entry.rejected &&
+        (compact || entry.stop?.kind !== CallStopKind.Rejected)
           ? [ToolCallOutcome.Rejected]
           : []),
       ])
@@ -642,30 +654,46 @@ export function CollapsedToolGroupComponent({
           {visibleEntries.map((entry, index) => {
             const subtitle = entry.subtitle!;
             const connectLink = entry.signInNotice?.connectLink;
-            const suffix = entry.signInNotice
+            const { stop } = entry;
+            const rejection =
+              stop?.kind === CallStopKind.Rejected && stop.reason !== ''
+                ? stop.reason
+                : undefined;
+            // The suffix and its color follow the same call: a hook-stopped
+            // retry of a failed one reads as stopped, not failed.
+            const failed =
+              stop?.kind !== CallStopKind.HookStop &&
+              (rejection !== undefined || entry.state === ToolCallState.Failed);
+            const fullSuffix = entry.signInNotice
               ? ` · ${sanitizeTerminalDisplayText(entry.signInNotice.label)}`
-              : entry.neverRunReason
-                ? ` · ${entry.neverRunReason}`
-                : entry.state === ToolCallState.Failed
-                  ? ` ${getI18n().t('common:toolDisplay.errorSuffix')}`
-                  : entry.state === ToolCallState.Interrupted
-                    ? ` ${getI18n().t('common:toolDisplay.interruptedSuffix')}`
-                    : '';
+              : stop?.kind === CallStopKind.HookStop
+                ? ` ${getHookStopText(stop.reason, 'suffix')}`
+                : rejection !== undefined
+                  ? ` · ${sanitizeTerminalDisplayText(rejection, { stripSgr: true })}`
+                  : entry.state === ToolCallState.Failed
+                    ? ` ${getI18n().t('common:toolDisplay.errorSuffix')}`
+                    : entry.state === ToolCallState.Interrupted
+                      ? ` ${getI18n().t('common:toolDisplay.interruptedSuffix')}`
+                      : '';
+            const label = sanitizeTerminalDisplayText(subtitle);
+            const widths = splitLabelAndTail(
+              contentWidth - SUBTITLE_INDENT,
+              displayWidth(label),
+              displayWidth(fullSuffix)
+            );
+            const shownLabel = truncateLongLine(label, widths.label);
+            const suffix = truncateLongLine(fullSuffix, widths.tail);
             return (
               <Box key={entry.key} flexDirection="column">
                 <Text color={COLORS.text.muted}>
                   {index === 0 ? '↳ ' : '  '}
-                  {truncateSubtitle(
-                    subtitle,
-                    contentWidth - SUBTITLE_INDENT - displayWidth(suffix)
-                  )}
+                  {shownLabel}
                   {suffix && (
                     <Text
                       color={
                         entry.signInNotice
                           ? COLORS.warning
-                          : entry.neverRunReason ||
-                              entry.state === ToolCallState.Failed
+                          : failed
                             ? COLORS.error
                             : COLORS.text.muted
                       }

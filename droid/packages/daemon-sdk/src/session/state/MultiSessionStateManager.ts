@@ -66,6 +66,8 @@ import type {
 } from '@factory/droid-sdk-core/protocol/daemon';
 import type {
   AttentionRequest,
+  LoadSessionResult,
+  SessionPage,
   SubagentInvocationSummary,
   WorkingStateActivity,
 } from '@factory/droid-sdk-core/protocol/droid';
@@ -1573,9 +1575,10 @@ export class MultiSessionStateManager {
       /**
        * The messages are the session's newest rows, as a session load serves
        * them, rather than an older page fetched from a cursor. Carries the
-       * ids of the messages the session held when the load was requested.
+       * ids of the messages the session held when the load was requested;
+       * without them, the messages are newer than every row held now.
        */
-      newestPage?: { cachedMessageIdsAtRequest: ReadonlySet<string> };
+      newestPage?: { cachedMessageIdsAtRequest?: ReadonlySet<string> };
       /**
        * The load lists the daemon's running terminals after this, so the
        * session reports `isRestoringTerminals` from the moment it is Loaded.
@@ -1583,6 +1586,21 @@ export class MultiSessionStateManager {
       restoresTerminals?: boolean;
       workingState?: DroidWorkingState;
       activity?: WorkingStateActivity;
+      latestAgentTurnOutcome?: {
+        outcome: Exclude<
+          LoadSessionResult['latestAgentTurnOutcome'],
+          undefined
+        >;
+        liveRevision: number;
+      };
+      /**
+       * The result was read from the session's notification stream, as a
+       * page: it is newer than every notification received before it, so the
+       * ones queued for the session are dropped rather than replayed onto it.
+       * `streaming` is the message in progress at the load's cut, and
+       * `hiddenThroughMessageId` the display boundary the session had there.
+       */
+      fromStream?: Pick<SessionPage, 'streaming' | 'hiddenThroughMessageId'>;
     }
   ): void {
     MultiSessionStateManager.validateSessionId(sessionId);
@@ -1603,6 +1621,13 @@ export class MultiSessionStateManager {
       manager.getMessages().map((message) => message.id)
     );
 
+    // What older history the store held before a newest page, and from where
+    // the next older page reads.
+    const heldWindow = options?.newestPage && {
+      firstMessageId: manager.getMessages()[0]?.id,
+      hasOlderMessages: manager.getHasOlderMessages(),
+      cursor: manager.getOlderMessagesCursor(),
+    };
     // The cursor is taken from the page, not the merged store, which also
     // holds cached rows the daemon did not serve.
     manager.setOlderMessagesWindow(
@@ -1614,13 +1639,41 @@ export class MultiSessionStateManager {
         hydrate: true,
       });
     }
+    const latest = options?.latestAgentTurnOutcome;
+    if (latest && manager.getDroidWorkingState() === DroidWorkingState.Idle) {
+      manager
+        .getStore()
+        .hydrateAgentTurnOutcome(latest.outcome, latest.liveRevision);
+    }
     const newestPage = options?.newestPage && {
-      ...options.newestPage,
+      cachedMessageIdsAtRequest:
+        options.newestPage.cachedMessageIdsAtRequest ?? priorMessageIds,
       fallbackTranscript: this.fallbackTranscriptOffers
         .get(sessionId)
         ?.getMessages(),
     };
-    manager.loadSession(sessionId, messages, { newestPage });
+    manager.loadSession(sessionId, messages, {
+      newestPage,
+      streaming: options?.fromStream?.streaming,
+      hiddenThroughMessageId: options?.fromStream?.hiddenThroughMessageId,
+    });
+    // A newest page that kept the older history held before it, as a reload
+    // that shares rows with it does, pages on from where that history ends.
+    // From the page's own first row, the next pages would read back over
+    // rows the store already holds.
+    const mergedMessages = manager.getMessages();
+    if (
+      heldWindow?.firstMessageId !== undefined &&
+      heldWindow.firstMessageId !== messages[0]?.id &&
+      mergedMessages[0]?.id === heldWindow.firstMessageId &&
+      (heldWindow.cursor === undefined ||
+        mergedMessages.some(({ id }) => id === heldWindow.cursor))
+    ) {
+      manager.setOlderMessagesWindow(
+        heldWindow.cursor === undefined ? [] : [{ id: heldWindow.cursor }],
+        heldWindow.hasOlderMessages
+      );
+    }
     if (options && 'cwd' in options) {
       manager.getStore().setCwd(options.cwd ?? null);
     }
@@ -1658,9 +1711,13 @@ export class MultiSessionStateManager {
       if (stored) this.notifyUserMessageStored(sessionId, requestId, stored);
     }
 
-    this.whileLoading(sessionId, () => {
-      this.replayPendingNotifications(sessionId, 'load');
-    });
+    if (options?.fromStream) {
+      this.pendingNotifications.delete(sessionId);
+    } else {
+      this.whileLoading(sessionId, () => {
+        this.replayPendingNotifications(sessionId, 'load');
+      });
+    }
 
     // An earlier session that finished loading may now be evictable, so
     // re-run eviction to drain any capacity overage.

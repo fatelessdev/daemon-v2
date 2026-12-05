@@ -49,18 +49,61 @@ export const DISPATCH_AUTOMATION_RUN_CHAIN_PROTOCOL_VERSION = '1.252.0';
 export const DISPATCH_AUTOMATION_RUN_CONTEXT_PROTOCOL_VERSION = '1.277.0';
 
 /**
+ * The first protocol version whose `LIST_AVAILABLE_SESSIONS` reads
+ * `strictPage`. A caller must not send `strictPage.afterSessionId` to a
+ * daemon below it: an older daemon would strip it and resume below the
+ * cursor's instant, skipping the sessions at that instant it has not listed
+ * yet.
+ *
+ * The protocol manifest check holds it to the `FACTORY_PROTOCOL_VERSION`
+ * that first shipped `strictPage` (`protocolManifestFloors` in
+ * `apps/scripts/src/protocol-manifest/constants.ts`).
+ */
+export const STRICT_SESSION_PAGING_PROTOCOL_VERSION = '1.398.0';
+
+/**
  * The first protocol version whose daemon serves everything the SDK calls
- * on it: `LIST_TOOLS`, `GET_CONTEXT_STATS` and the `cwd` filter of
- * `LIST_AVAILABLE_SESSIONS`. The SDK refuses to connect to a daemon below
- * it. The two methods would fail with METHOD_NOT_FOUND, and the session
- * filter schema is non-strict, so an older daemon would strip `cwd` and list
- * every directory's sessions without an error.
+ * on it: `LIST_TOOLS`, `GET_CONTEXT_STATS`, `LIST_SUBAGENT_SESSION_IDS`,
+ * `OBSERVE_SESSION` with its `observed` notification marker, the `cwd`
+ * filter of `LIST_AVAILABLE_SESSIONS`, and the `subagentsInheritSystemPrompt`
+ * and `preloadToolIds` options of `INITIALIZE_SESSION`. The SDK refuses to
+ * connect to a daemon below it. The methods would fail with
+ * METHOD_NOT_FOUND, and an older daemon's schemas strip `cwd`,
+ * `subagentsInheritSystemPrompt` and `preloadToolIds` without an error, so
+ * it would list every directory's sessions, start Task subagents without the
+ * session's system prompt, and start sessions with the tools to preload
+ * deferred. What the SDK needs from the worker that serves a session is
+ * `SDK_WORKER_PROTOCOL_VERSION`.
  *
  * The protocol manifest check holds it to the `FACTORY_PROTOCOL_VERSION`
  * that first shipped them (`protocolManifestFloors` in
- * `apps/scripts/src/protocol-manifest/constants.ts`).
+ * `apps/scripts/src/protocol-manifest/constants.ts`). The SDK's refusal
+ * names the droid release that first reports it, `minimumDroidVersion` in
+ * `packages/droid-sdk-ext/package.json`, which the SDK's release gate holds
+ * to that release.
  */
-export const SDK_DAEMON_PROTOCOL_VERSION = '1.387.0';
+export const SDK_DAEMON_PROTOCOL_VERSION = '1.406.0';
+
+/**
+ * The protocol a worker must report to serve an SDK request: the first
+ * whose `droid` names the session an approved spec ran in, as the
+ * `newSessionId` of the `agent_turn_completed` that ends in the handoff,
+ * reports how many assistant messages the turn saved as that event's
+ * `turnAssistantMessageCount`, which the SDK reads as `turnCount`, and
+ * honors `subagentsInheritSystemPrompt` and `preloadToolIds` on
+ * `initialize_session`, which an older `droid` drops, so its Task subagents
+ * start without the session's system prompt and the tools to preload stay
+ * deferred. Every SDK request names it as the `minimumProtocolVersion`
+ * of its attribution, and the daemon refuses the request when the session's
+ * worker reports less. It moves only when the SDK needs something new from a
+ * worker, not with `SDK_DAEMON_PROTOCOL_VERSION`, which also moves for
+ * surfaces the daemon serves alone: a worker that reports this version
+ * behind a newer daemon still serves `create` and `resume`.
+ *
+ * The protocol manifest check holds it to the `FACTORY_PROTOCOL_VERSION`
+ * that first shipped those fields, as it holds `SDK_DAEMON_PROTOCOL_VERSION`.
+ */
+export const SDK_WORKER_PROTOCOL_VERSION = '1.406.0';
 
 /**
  * The `type` of the message a daemon sends over an inherited IPC channel
@@ -164,6 +207,7 @@ export const DAEMON_AUTHENTICATE_PIPELINE_METHODS: ReadonlySet<string> =
     DaemonDroidMethod.GET_SESSION_MESSAGES,
     DaemonDroidMethod.GET_MESSAGE_BLOCKS,
     DaemonDroidMethod.LOAD_SESSION,
+    DaemonDroidMethod.LOAD_SESSION_PAGE,
   ]);
 
 /** Compressed payload prefix; JSON payloads never start with 0x01. */
@@ -194,8 +238,9 @@ export const DAEMON_DISK_RECLAIM_TIMEOUT_MS = 5 * 60_000;
  * How long a loop on a Droid Computer runs before it expires on its own,
  * counted from its creation or the user's last change to it. A Computer wakes
  * for every loop boundary, so a forgotten loop would otherwise keep it running
- * and billing until someone finds it. The wake alarm a daemon reports is a
- * boundary set after that last change, so the loop behind an alarm is
+ * and billing until someone finds it. A standing automation is not bounded:
+ * it runs until its automation is cancelled. The wake alarm a daemon reports
+ * is a boundary set after that last change, so the loop behind an alarm is
  * certainly expired once the alarm is this long overdue.
  */
 export const COMPUTER_LOOP_LIFETIME_DAYS = 7;

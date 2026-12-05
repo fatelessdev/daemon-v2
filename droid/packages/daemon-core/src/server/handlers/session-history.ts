@@ -5,6 +5,7 @@ import {
   PersistedDocumentPathBlockSchema,
   PersistedMessageBlocksRowSchema,
 } from '@factory/common/session';
+import { ImportableMessageEventSchema } from '@factory/common/session/jsonl';
 import { SessionNotFoundError } from '@factory/droid-sdk';
 import { DaemonSessionTransferRefusalReason } from '@factory/droid-sdk-core/protocol/daemon';
 import {
@@ -39,11 +40,7 @@ import {
 } from '../constants/constants';
 import { CopyableHistory } from './enums';
 import { SessionTransferRefusalError } from './errors';
-import {
-  ImportableHistoryEventSchema,
-  ImportableMessageEventSchema,
-  JsonObjectSchema,
-} from './schemas';
+import { ImportableHistoryEventSchema, JsonObjectSchema } from './schemas';
 
 import type { CompactionStateEvent } from '@factory/common/session';
 

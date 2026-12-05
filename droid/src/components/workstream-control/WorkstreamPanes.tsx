@@ -148,6 +148,7 @@ import type {
 } from '@/hooks/types';
 import { useCountdownTick } from '@/hooks/useCountdownTick';
 import { useMountEffect } from '@/hooks/useMountEffect';
+import { usePromptStash } from '@/hooks/usePromptStash';
 import { useQueuedMessageReview } from '@/hooks/useQueuedMessageReview';
 import { useRemoteSkillCommands } from '@/hooks/useRemoteSkillCommands';
 import { useRepaintOnThemeChange } from '@/hooks/useRepaintOnThemeChange';
@@ -722,13 +723,9 @@ function LeadComposer({
       remote ? (options) => adapter.searchFiles(sessionId, options) : undefined,
     [adapter, remote, sessionId]
   );
-  // Workstream Control builds `availability` afresh each render; a new list
-  // would make the composer rebuild its menu and drop the highlighted row.
-  const { availability } = commands;
-  const { remote: remoteSession, onScreen } = availability;
   const hiddenCommands = useMemo(
-    () => getLeadHiddenCommands(skills, { remote: remoteSession, onScreen }),
-    [skills, remoteSession, onScreen]
+    () => getLeadHiddenCommands(skills, commands.remote),
+    [skills, commands.remote]
   );
   // A composer that has unmounted can't take a failed send back.
   const mountedRef = useRef(true);
@@ -818,14 +815,26 @@ function LeadComposer({
     (id: string) => adapter.getSessionStateManager().getSessionManager(id),
     [adapter]
   );
+  const { promptStash, notice: stashNotice } = usePromptStash({
+    composerStore: draft.store,
+  });
+  useLayoutEffect(() => {
+    const { announceParked } = draft;
+    announceParked.current = promptStash.announceParked;
+    return () => {
+      if (announceParked.current === promptStash.announceParked) {
+        announceParked.current = undefined;
+      }
+    };
+  }, [draft, promptStash]);
   const composerPort = useMemo<ComposerPort>(
     () => ({
       store: draft.store,
-      stash: null,
+      stash: promptStash,
       restoreDraft: (prompt: RestorablePrompt) =>
         prependPromptToComposerStore(draft.store, prompt),
     }),
-    [draft.store]
+    [draft.store, promptStash]
   );
   const notices = useMemo<NoticePort>(
     () => ({
@@ -891,17 +900,21 @@ function LeadComposer({
       getQueuedUserMessageDisplayGroup(item.kind) ===
       QueuedUserMessageDisplayGroup.Queued
   ).length;
+  // A failed send's hand-back can park the draft typed meanwhile, so the
+  // stash's notice leads, where the row cap cannot cut it.
+  const shownNotice =
+    [stashNotice, notice].filter(Boolean).join(' · ') || undefined;
   // A long notice, such as one ending in a URL, takes up to half the rows
   // the pane gives the composer, since the tab has no transcript row for it.
   const noticeRows =
-    notice === undefined
+    shownNotice === undefined
       ? 0
       : Math.min(
           Math.max(
             WORKSTREAM_CONTROL_NOTICE_MAX_ROWS,
             Math.floor(maxHeight / 2)
           ),
-          getWrappedTextRowCount(notice, width)
+          getWrappedTextRowCount(shownNotice, width)
         );
   const statusRows = pickingModel
     ? Math.min(INLINE_MODEL_PICKER_ROWS, cycleModelIds.length)
@@ -943,7 +956,8 @@ function LeadComposer({
   /**
    * Whether the message went, or with `handBack`, whether the composer can
    * let go of it: a failed send then hands it back to the draft. Without, a
-   * failed send stays the caller's to put back.
+   * failed send stays the caller's to put back. `onPromptTaken` runs once
+   * the session has the prompt, including one a command sends.
    */
   const submit = async (
     text: string,
@@ -951,13 +965,19 @@ function LeadComposer({
     images: ImageAttachment[] | undefined,
     options: ChatSubmitOptions | undefined,
     handBack: boolean,
+    onPromptTaken: (() => void) | undefined,
     routeCommands = true
   ): Promise<boolean> => {
     const files = options?.files;
+    const draftId = draft.store.getState().active.id;
     let route = LeadSlashCommandRoute.Text;
     if (routeCommands && isSlashCommandInput(trimmed)) {
       await ensureSlashCommandExecutionReady(trimmed.slice(1));
-      route = getLeadSlashCommandRoute(trimmed.slice(1), skills, availability);
+      route = getLeadSlashCommandRoute(
+        trimmed.slice(1),
+        skills,
+        commands.remote
+      );
       const refuse = (content: string) => {
         noticeDraftRef.current = text;
         setNotice(content);
@@ -1016,7 +1036,15 @@ function LeadComposer({
           // Goes as a message even when it reads as a slash command, such as
           // one whose arguments didn't parse: routing it would run it again.
           submit: (prompt) =>
-            submit(prompt, prompt, undefined, undefined, false, false),
+            submit(
+              prompt,
+              prompt,
+              undefined,
+              undefined,
+              false,
+              onPromptTaken,
+              false
+            ),
           ...(dispatch === SlashBusyDispatch.ConfirmInterrupt && {
             confirmInterrupt: {
               // A compaction that started while the confirmation waited
@@ -1045,26 +1073,30 @@ function LeadComposer({
       if (route === LeadSlashCommandRoute.Unavailable) {
         noticeDraftRef.current = text;
         setNotice(
-          getLeadCommandUnavailableNotice(trimmed.slice(1), availability)
+          getLeadCommandUnavailableNotice(trimmed.slice(1), commands.remote)
         );
         return false;
       }
     }
     // An unchanged resend of a send that went unconfirmed reuses its IDs, so
     // the daemon can drop it if it took the first. The draft keeps them for a
-    // composer that has remounted since.
-    const kept = handBack ? draft.unsentRef.current : undefined;
-    const unsent =
-      options?.draft?.unsentIds ??
-      (kept?.text === text &&
-      sameItems(
-        kept.attachments.images,
-        images ?? [],
-        (one, other) => one.id === other.id
-      ) &&
-      sameItems(kept.attachments.files, files ?? [], Object.is)
-        ? kept.ids
-        : undefined);
+    // composer that has remounted since; another draft with the same text is
+    // a new message. The composer renews the draft's id as it submits, so a
+    // record follows its draft to the id it goes by now.
+    const kept = handBack
+      ? draft.unsentRef.current.findLast(
+          (send) =>
+            draft.store.liveIdOf(send.draftId) === draftId &&
+            send.text === text &&
+            sameItems(
+              send.attachments.images,
+              images ?? [],
+              (one, other) => one.id === other.id
+            ) &&
+            sameItems(send.attachments.files, files ?? [], Object.is)
+        )
+      : undefined;
+    const unsent = options?.draft?.unsentIds ?? kept?.ids;
     const ids =
       unsent?.sessionId === sessionId
         ? unsent
@@ -1082,12 +1114,16 @@ function LeadComposer({
     // Only this message's own record goes once it is through: another
     // send's, restored while this one was in flight, still needs its IDs.
     const dropUnsent = () => {
-      if (draft.unsentRef.current?.ids.messageId === ids.messageId) {
-        draft.unsentRef.current = undefined;
-      }
+      draft.unsentRef.current = draft.unsentRef.current.filter(
+        (send) => send.ids.messageId !== ids.messageId
+      );
+    };
+    const taken = () => {
+      dropUnsent();
+      onPromptTaken?.();
     };
     if (isAlreadyDelivered()) {
-      dropUnsent();
+      taken();
       return true;
     }
     let confirmed = false;
@@ -1124,11 +1160,11 @@ function LeadComposer({
         userMessageSource: SessionOrigin.CliTui,
         beforeDispatch: () => !isAlreadyDelivered(),
       });
-      dropUnsent();
+      taken();
     } catch (error) {
       // Handing back a message the daemon took would invite a duplicate.
       if (confirmed || isAlreadyDelivered()) {
-        dropUnsent();
+        taken();
         return true;
       }
       const failure = t('common:workstreamControl.sendFailed', {
@@ -1140,19 +1176,31 @@ function LeadComposer({
       }
       const restored = mountedRef.current && options?.draft?.restore(ids);
       // Gone, or typed over since, the composer keeps the text alone, unless
-      // a draft typed while the send was in flight wins over it.
-      const restoredText =
-        !restored && draft.store.getState().active.text.trim() === '';
-      if (restoredText) draft.restoreText(text);
+      // a draft typed while the send was in flight wins over it. A tab that
+      // closed and reopened since takes the text, and the record, into its
+      // new draft.
+      const keptBy = restored
+        ? draft
+        : draft.store.getState().active.text.trim() === ''
+          ? draft.restoreText(text)
+          : undefined;
       // After the restore, which reports the text back as typed. A draft
-      // that won over this one keeps its own record.
-      if (restored || restoredText) {
-        draft.unsentRef.current = {
-          text,
-          attachments: { images: images ?? [], files: files ?? [] },
-          ids,
-        };
+      // the restore parked keeps its own record.
+      if (keptBy) {
+        dropUnsent();
+        keptBy.unsentRef.current = [
+          ...keptBy.unsentRef.current,
+          {
+            draftId: keptBy.store.getState().active.id,
+            text,
+            attachments: { images: images ?? [], files: files ?? [] },
+            ids,
+          },
+        ];
       }
+      // The composer reports the restored draft as typed; only an edit to
+      // it clears the failure.
+      noticeDraftRef.current = draft.store.getState().active.text;
       setNotice(failure);
     } finally {
       stopWatchingConfirmation();
@@ -1164,7 +1212,8 @@ function LeadComposer({
     text: string,
     images: ImageAttachment[] | undefined,
     options: ChatSubmitOptions | undefined,
-    handBack: boolean
+    handBack: boolean,
+    onPromptTaken?: () => void
   ): Promise<boolean> => {
     const trimmed = text.trim();
     if (!trimmed && !images?.length && !options?.files?.length) return true;
@@ -1174,7 +1223,14 @@ function LeadComposer({
     onSubmitStart();
     const endSend = draft.beginSend();
     try {
-      return await submit(text, trimmed, images, options, handBack);
+      return await submit(
+        text,
+        trimmed,
+        images,
+        options,
+        handBack,
+        onPromptTaken
+      );
     } finally {
       endSend();
       onSubmitSettled();
@@ -1184,7 +1240,7 @@ function LeadComposer({
     text: string,
     images?: ImageAttachment[],
     options?: ChatSubmitOptions
-  ) => deliver(text, images, options, true);
+  ) => deliver(text, images, options, true, promptStash.startSend());
   // The review puts a queued message that fails back in the queue itself.
   sendRef.current = (text, images, options) =>
     deliver(text, images, options, false);
@@ -1232,10 +1288,15 @@ function LeadComposer({
           </Text>
         </Box>
       ) : null}
-      {notice !== undefined ? (
+      {shownNotice !== undefined ? (
         <Box width={width} height={noticeRows} overflow="hidden">
-          <Text color={COLORS.warning} wrap="wrap">
-            {notice}
+          <Text
+            color={
+              notice !== undefined ? COLORS.warning : COLORS.text.secondary
+            }
+            wrap="wrap"
+          >
+            {shownNotice}
           </Text>
         </Box>
       ) : null}
@@ -1283,7 +1344,7 @@ function LeadComposer({
         isMissionV2
         isSessionRunning={busy}
         composerStore={composerPort.store}
-        promptStash={composerPort.stash ?? undefined}
+        promptStash={composerPort.stash}
         onInputChange={(value) => {
           if (value === noticeDraftRef.current) return;
           noticeDraftRef.current = undefined;
@@ -1529,7 +1590,9 @@ export function AgentTabDetails({
 export function LeadChatPane({
   hidden,
   tabLayout,
+  activeTabKey,
   tabNote,
+  itemPane,
   details,
   items,
   width,
@@ -1545,6 +1608,7 @@ export function LeadChatPane({
   cardBanner,
   cardFocused,
   enterAnswers,
+  lineSkips,
   awaitingApproval,
   emptyText,
   sessionId,
@@ -1572,8 +1636,14 @@ export function LeadChatPane({
    */
   hidden: boolean;
   tabLayout: PaneTabBarLayout;
+  activeTabKey: string;
   /** At the right of the tab row. */
   tabNote: string | undefined;
+  /**
+   * An item's tab's content, in place of the chat and the composer, which
+   * stays mounted, hidden.
+   */
+  itemPane: ReactNode | undefined;
   /** An agent's tab's row of details, drawn over its chat. */
   details: ReactNode | undefined;
   /** The rows to show, already windowed to the pane. */
@@ -1601,6 +1671,8 @@ export function LeadChatPane({
   cardFocused: boolean;
   /** Enter shows the queued form the line over the composer counts. */
   enterAnswers: boolean;
+  /** Ctrl+X skips the set Enter would show first. */
+  lineSkips: boolean;
   /** The tab's session waits for the user to approve a tool call. */
   awaitingApproval: boolean;
   /** Shown in place of a chat with no messages. */
@@ -1637,9 +1709,11 @@ export function LeadChatPane({
   const detailsRows = details ? WORKSTREAM_CONTROL_AGENT_DETAILS_ROWS : 0;
   // A failed send hands its draft back, attachments included, only to the
   // composer it went from while that composer is mounted. So the composer
-  // stays mounted under the detailed transcript and an open pane, and a tab
-  // shown away from keeps its composer until its submissions settle.
-  const composerShown = !hidden && !transcript && !pane;
+  // stays mounted under the detailed transcript, an open pane and an item's
+  // tab, and a tab shown away from keeps its composer until its submissions
+  // settle. An open pane, which has the keys, shows over an item's tab.
+  const itemShown = itemPane !== undefined && !pane;
+  const composerShown = !hidden && !transcript && !pane && !itemShown;
   const cardRows = cardShown ? (card.view?.rows ?? 0) : 0;
   // A prompt shows in the composer's place. The composer stays mounted
   // under it, keeping a failed send's draft.
@@ -1680,7 +1754,7 @@ export function LeadChatPane({
       <PaneTabBar
         width={width}
         layout={tabLayout}
-        activeKey={sessionId}
+        activeKey={activeTabKey}
         focused={focused}
         note={tabNote}
       />
@@ -1691,7 +1765,9 @@ export function LeadChatPane({
         paddingX={1}
         overflow="hidden"
       >
-        {hidden ? null : (
+        {hidden ? null : itemShown ? (
+          itemPane
+        ) : (
           <>
             {details ? (
               <>
@@ -1744,6 +1820,7 @@ export function LeadChatPane({
             shown={cardShown}
             focused={cardFocused}
             enterAnswers={enterAnswers}
+            lineSkips={lineSkips}
           />
           {composerIds.map((id) => {
             const shown = id === sessionId;

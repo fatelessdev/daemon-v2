@@ -4,6 +4,7 @@ import { logWarn } from '@factory/logging';
 import { toolResultDisplayText } from '@factory/utils/messages';
 
 import { COLORS } from '@/components/chat/themedColors';
+import { CallStopKind } from '@/components/enums';
 import { renderToolPlainText } from '@/components/tools/implementations/DefaultTool';
 import {
   ToolComponent,
@@ -24,16 +25,16 @@ export const SkillTool: ToolComponent = {
     result,
     isError,
     contentWidth,
-    neverRunReason,
+    callStop,
   }: ToolComponentProps) {
     const skillName = input.skill as string;
     const t = getI18n().t;
 
     // A call rejected before it ran loaded nothing, so it did not fail to
     // load: it gives the reason it was rejected, as every view does.
-    if (neverRunReason) {
+    if (callStop?.kind === CallStopKind.Rejected) {
       return renderToolPlainText({
-        text: neverRunReason,
+        text: callStop.reason,
         mode: 'preview',
         contentWidth,
       });

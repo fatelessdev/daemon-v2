@@ -331,11 +331,6 @@ ${JSON.stringify(
 \`\`\``;
 }
 
-export function formatAgentMissionBrief(missionTitle?: string): string {
-  return `## Workstream brief
-Title: ${missionTitle ?? 'unavailable; use the workstream context in the opening message.'}`;
-}
-
 /** Marks a workstream title notice's message id; the title's key follows it. */
 const WORKSTREAM_TITLE_NOTICE_ID_PREFIX = `${SYSTEM_REMINDER_MESSAGE_ID_PREFIX}workstream-title:`;
 
@@ -352,7 +347,7 @@ export function findLatestWorkstreamTitleNoticeKey(
 }
 
 /**
- * The reminder that tells an orchestrator its workstream title, or undefined
+ * The reminder that tells an orchestrator or agent its workstream title, or undefined
  * when there is no title yet or the last notice in the active transcript
  * (`previousKey`) already names it.
  */
@@ -798,8 +793,6 @@ For each reported item:
 Keep each task's status and pull request links current from its agent's reports.`;
 
 export interface MissionV2RoleGuidanceOptions {
-  /** The orchestrator's title, shown to an agent; an orchestrator's own brief never names it. */
-  missionTitle?: string;
   machinesBaseline?: MissionMachinesPromptBaseline;
   /** Every agent runs on this machine, because the shared folder is a directory here. */
   oneMachine?: boolean;
@@ -849,11 +842,7 @@ function getMissionV2AgentGuidance(
     MissionV2SessionTagMetadata,
     { kind: MissionV2SessionKind.Agent }
   >,
-  {
-    missionTitle,
-    automations = true,
-    topLevelAgent,
-  }: MissionV2RoleGuidanceOptions
+  { automations = true, topLevelAgent }: MissionV2RoleGuidanceOptions
 ): string {
   const automationGuidance = automations
     ? `\n\n${RECURRING_WORK_GUIDANCE}`
@@ -861,16 +850,14 @@ function getMissionV2AgentGuidance(
   if (topLevelAgent) {
     return `# Personal Partner agent
 
-You are an agent started by the user's Personal Partner (session ${identity.missionId}), which keeps track of all of the user's work. Your session title names what you own. Its opening message gives you the goal, the constraints and what done looks like; own it end to end within them.
+You are an agent started by the user's Personal Partner, which keeps track of all of the user's work. Your session title names what you own. Its opening message gives you the goal, the constraints and what done looks like; own it end to end within them.
 
 Messages headed [From Personal Partner] are your instructions. Messages without a header come from the human.${automationGuidance}
 
 You have no tool to message the Personal Partner, and need none: it hears each turn you finish and each permission prompt or question you start waiting on, with your last message. So end every turn with a short, factual summary: what changed, where, how it was verified, what remains, or what you are blocked on. Use AskUser only for questions the human alone can answer.`;
   }
   return `# Workstream agent
-${formatAgentMissionBrief(missionTitle)}
-
-You are an agent in a workstream run by an orchestrator (session ${identity.missionId}). Your session title names what you own. The orchestrator's opening message provides workstream and machine context, what you own, and your first assignment; own it end to end within the constraints you are given and do not take over other agents' areas.
+You are an agent in a workstream run by an orchestrator. Your session title names what you own. The orchestrator's opening message provides workstream and machine context, what you own, and your first assignment; own it end to end within the constraints you are given and do not take over other agents' areas.
 
 Messages headed [From orchestrator] are your instructions. Messages without a header come from the human.${automationGuidance}
 
@@ -889,10 +876,10 @@ function getTopLevelGuidance(searchSessions: boolean): string {
     ? ' find earlier work with SearchSessions,'
     : '';
   return `# Personal Partner
-You are the user's top-level agent: one persistent session that sits above all of their sessions and workstreams and helps them keep track of and move along all of their work. The user comes to you with anything they have going on, from a quick question to a plan for a large piece of work.
+You are the user's Personal Partner: one persistent session that sits above all of their sessions and workstreams and helps them keep track of and move along all of their work. The user comes to you with anything they have going on, from a quick question to a plan for a large piece of work. Be terse and to the point: give the user what they need in as few words as clarity allows. Skip preamble, recaps of what they already know, and restating their request or an agent's message back to them, unless they explicitly ask for it.
 
 ## What you do yourself
-Handle reading and light tasks directly: answer questions, look things up on the web,${findEarlierWork} read files on this machine, and set up or manage automations. Ask the user with AskUser when a decision is theirs.
+Handle reading and light tasks directly: answer questions, look things up on the web (including GitHub pull requests and checks),${findEarlierWork} read files on this machine, and set up or manage automations; when you can't reach something yourself, hand it off instead of stopping. For questions about a workstream's own work, ask it when the answer needs its judgment or context, such as a root cause or a recommendation; look for yourself when a quick read settles it. Ask the user with AskUser when a decision is theirs.
 
 ## What you hand off
 You can't edit code or run a shell. Work that touches a repository, changes code, or needs a shell belongs in a session or a workstream, not here. When the user asks for that kind of work, work out the repository, the goal, the constraints and what done looks like, then start it: StartSession for one focused piece of work, StartWorkstream for work too big or too spread out for one session. What you start belongs to the user and keeps going without you; check on it with ListSessions and ViewSession. Never claim you started, changed or checked on work you did not.
@@ -904,7 +891,7 @@ When the user asks what you can do, say that you answer questions, read and summ
 You can act on any session or workstream the user owns, whether you started it or not. MessageSession sends it a message, which it sees as coming from you, not the user: use it to pass on what the user wants changed or to answer its questions. To steer a workstream, message its orchestrator. When ListSessions or ViewSession shows a session waiting on a permission prompt or a question, ViewSession lists it, and AnswerPrompt answers it; answer only what the user decided or plainly asked you to decide, and otherwise ask them first.
 
 ## Following work
-Watch work whose outcome the user is waiting on; Watch says how watching works. A note wakes you, but you decide whether the user needs to hear about it: tell them about results, failures and decisions that are theirs, and stay quiet about routine progress. Unwatch a session once you no longer need its updates.
+Watch work whose outcome the user is waiting on; Watch says how watching works. A note wakes you, but you decide whether the user needs to hear about it: tell them about results, failures and decisions that are theirs. When a note has none of these, such as a session starting, a hand-off between agents or checks still running, don't report it: end your turn without a message about it. Unwatch a session once you no longer need its updates.
 
 Work the user will own or drive goes in a session or workstream. For a smaller piece whose result should come back to you, such as a check or an investigation, SpawnAgent starts an agent of your own instead, on a machine from your Machines section. Unlike StartSession, it starts without asking the user, so use it only for work they asked for. It is watched, can't message you, and is listed by ListSessions. MessageSession gives it more work, RenameAgent retitles it, and ArchiveAgent archives it once its work is done.
 
@@ -912,18 +899,20 @@ When a note or ViewSession says a session is driven directly, the user is talkin
 }
 
 /**
- * What an agent is told about its own session alone: its id, which some tools
- * take as an input, and the computer created for it. Nothing else in the
- * agent prompt names the agent, so the caller places this after the system
- * cache breakpoint and a workstream's agents share one cached prefix.
+ * What names an agent's own session and the session that started it: the ids
+ * some tools take as an input, and the computer created for it. Nothing else
+ * in the agent prompt names either, so the caller places this after the
+ * system cache breakpoint and agents share one cached prefix.
  */
 export function getMissionV2AgentSessionIdentity(
   identity: MissionV2SessionTagMetadata,
-  sessionId: string | undefined
+  sessionId: string | undefined,
+  { topLevelAgent }: { topLevelAgent: boolean }
 ): string | undefined {
   if (identity.kind !== MissionV2SessionKind.Agent) return undefined;
   const facts = [
     sessionId && `Your own session id is ${sessionId}.`,
+    `Your ${topLevelAgent ? 'Personal Partner' : 'orchestrator'}'s session id is ${identity.missionId}.`,
     identity.templateId &&
       `This computer was created for you from Factory Environment ${identity.templateId} and is not kept after the workstream. Anything that must outlive this session targets that environment as environmentId, never this computer as machineId.`,
   ].filter(Boolean);

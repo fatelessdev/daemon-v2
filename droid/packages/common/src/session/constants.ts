@@ -54,6 +54,20 @@ export const WORKSTREAM_WAKE_DEADLINE_MESSAGE_ID_PREFIX =
 export const COMPACTION_NOTICE_MESSAGE_ID_PREFIX =
   '__internal__system-notice__compaction:';
 
+/**
+ * Prefix of every message row the external import writes. Statistics, rewind
+ * and compaction recognise imported rows by it, also in forks and rewind
+ * children, and also after the import gate is switched off.
+ */
+export const IMPORTED_MESSAGE_ID_PREFIX = 'imp-';
+
+/**
+ * Lower-case base32 characters after {@link IMPORTED_MESSAGE_ID_PREFIX} (and
+ * after `rec-` for the import's record): the import writes exactly this many,
+ * so an id a native client picked with the prefix is not taken for one.
+ */
+export const IMPORTED_MESSAGE_ID_HASH_CHARS = 26;
+
 export const SESSION_PLACEHOLDER_TITLE = 'New Session';
 
 /**
@@ -80,6 +94,13 @@ export const RESERVED_SESSION_ROUTE_SEGMENTS: ReadonlySet<string> = new Set([
   'new',
   'all',
 ]);
+
+/**
+ * The search parameter of a session's page that names the thread open over
+ * its chat. Not `thread`: beside `doc`, the page reads that one as a comment
+ * thread of the document, and follows it to the document.
+ */
+export const SESSION_CHAT_THREAD_SEARCH_PARAM = 'chatThread';
 
 export const GENERATING_TITLE_PLACEHOLDER = 'Generating title…';
 
@@ -169,3 +190,22 @@ export const BTW_FORK_PRIOR_EXCHANGE_ANSWER_MAX_CHARS = 4_000;
  * start with when it is at its session limit.
  */
 export const DAEMON_SESSION_LIMIT_REASON = 'daemon_session_limit';
+
+/** How the message of that refusal starts. */
+export const DAEMON_SESSION_LIMIT_MESSAGE = 'Session limit reached';
+
+/**
+ * Every way that message has started, current first: a daemon keeps sending
+ * the wording it was released with. An automation dispatch answers with the
+ * message alone, so the backend recognizes the refusal there by these.
+ * Rewording the message adds its old text here instead of dropping it.
+ */
+export const DAEMON_SESSION_LIMIT_MESSAGES = [
+  DAEMON_SESSION_LIMIT_MESSAGE,
+  'Daemon session limit reached',
+] as const;
+/**
+ * `reason` in the `data` of the JSON-RPC error that refuses a session
+ * another process on this machine hosts.
+ */
+export const DAEMON_SESSION_IN_USE_REASON = 'session_in_use';

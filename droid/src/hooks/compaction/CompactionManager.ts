@@ -27,6 +27,7 @@ import {
 } from '@factory/utils/llm';
 import { shouldBeVisibleToLLM, toolResultText } from '@factory/utils/messages';
 import { findCustomModel } from '@factory/utils/models';
+import { isImportedMessageId } from '@factory/utils/session';
 
 import { INJECTED_SUMMARY_MESSAGE_ID_PREFIX } from '@/constants/constants';
 import {
@@ -642,8 +643,8 @@ export function injectedSummary(
   const lists = renderRetainedLists(summary);
   const listsSection = lists ? `${lists}\n\n` : '';
   // The embedded environment block rides in its own text block so it stays
-  // classifiable by isStandaloneSystemInfoReminder and a later refresh can
-  // supersede it, instead of staying fused to the summary text forever.
+  // classifiable by isStandaloneSystemInfoReminder instead of fused to the
+  // summary text.
   const environmentText = summaryEnvironmentText(summary);
   const environmentBlocks: ContentBlock[] = environmentText
     ? [
@@ -1407,6 +1408,17 @@ export async function compactAfterContextLimit(
         }
       }
     }
+    suffixTokens = sumRange(suffixStart, N);
+  }
+
+  // Rows imported from another tool reach the model only through their
+  // import's serialization record. A kept tail holding them would replay them
+  // as structured rows behind a summary anchored before them.
+  const lastImportedIndex = messages.findLastIndex((message) =>
+    isImportedMessageId(message.id)
+  );
+  if (suffixStart <= lastImportedIndex) {
+    suffixStart = safeSuffixStartFrom(lastImportedIndex + 1);
     suffixTokens = sumRange(suffixStart, N);
   }
 

@@ -1,18 +1,22 @@
+import { agentProtocolRouter } from '@agentclientprotocol/sdk/experimental/v2';
 import {
   agent as createAcpApp,
   ndJsonStream,
 } from '@agentclientprotocol/sdk/unstable';
 
+import { FactoryFeatureFlags } from '@factory/common/feature-flags';
 import { DroidMode, DroidSubMode } from '@factory/common/shared';
 import { ListModelsOptionsSchema } from '@factory/droid-sdk-core/protocol/models';
 import { logInfo, logWarn } from '@factory/logging';
+import { getFlag } from '@factory/runtime/feature-flags';
 
-import { AcpAgent } from '@/acp/AcpAgent';
+import { AcpAgent, createV1AcpWire } from '@/acp/AcpAgent';
 import {
   AuthStatusRequestSchema,
   SetSessionModelRequestSchema,
 } from '@/acp/protocol/schemas';
 import { nodeToWebReadable, nodeToWebWritable } from '@/acp/utils/nodeStreams';
+import { createAcpV2App } from '@/acp/v2/AcpV2Adapter';
 import { getDroidRuntimeService } from '@/services/DroidRuntimeService';
 import { CliTelemetryClient } from '@/utils/cliTelemetryClient';
 import { ShutdownPhase, ShutdownTrigger } from '@/utils/enums';
@@ -45,7 +49,14 @@ function redirectConsoleOutput(): void {
 
 export async function runAcpDaemon(): Promise<void> {
   redirectConsoleOutput();
-  logInfo('[Daemon] Starting ACP daemon runner');
+  // Read the rollout gate once synchronously from the hydrated cache before
+  // building the protocol router; never wait on a remote fetch before
+  // serving `initialize`.
+  const acpV2Enabled = getFlag(FactoryFeatureFlags.AcpV2);
+  logInfo('[Daemon] Starting ACP daemon runner', {
+    featureFlag: FactoryFeatureFlags.AcpV2.statsigName,
+    isEnabled: acpV2Enabled,
+  });
   getDroidRuntimeService().setDroidMode(
     DroidMode.InteractiveCLI,
     DroidSubMode.ACP
@@ -62,52 +73,60 @@ export async function runAcpDaemon(): Promise<void> {
     { maxMessageBytes: ACP_MAX_MESSAGE_BYTES }
   );
 
-  let agent: AcpAgent;
-  const connection = createAcpApp()
+  let v1Agent: AcpAgent | undefined;
+  const v1App = createAcpApp()
     .onConnect(({ client }) => {
-      agent = new AcpAgent(client);
+      v1Agent = new AcpAgent(createV1AcpWire(client));
     })
-    .onRequest('initialize', ({ params }) => agent.initialize(params))
+    .onRequest('initialize', ({ params }) => v1Agent!.initialize(params))
     .onRequest('authenticate', async (context) => {
-      await agent.authenticate(context.params, context);
+      await v1Agent!.authenticate(context.params, context);
       return {};
     })
     .onRequest('session/new', (context) =>
-      agent.newSession(context.params, context)
+      v1Agent!.newSession(context.params, context)
     )
     .onRequest('session/load', (context) =>
-      agent.loadSession(context.params, context)
+      v1Agent!.loadSession(context.params, context)
     )
     .onRequest('session/resume', (context) =>
-      agent.resumeSession(context.params, context)
+      v1Agent!.resumeSession(context.params, context)
     )
     .onRequest('session/fork', (context) =>
-      agent.unstable_forkSession(context.params, context)
+      v1Agent!.unstable_forkSession(context.params, context)
     )
-    .onRequest('session/list', ({ params }) => agent.listSessions(params))
-    .onRequest('session/close', ({ params }) => agent.closeSession(params))
-    .onRequest('logout', ({ params }) => agent.logout(params))
-    .onRequest('auth/status', AuthStatusRequestSchema, () => agent.authStatus())
+    .onRequest('session/list', ({ params }) => v1Agent!.listSessions(params))
+    .onRequest('session/close', ({ params }) => v1Agent!.closeSession(params))
+    .onRequest('logout', ({ params }) => v1Agent!.logout(params))
+    .onRequest('auth/status', AuthStatusRequestSchema, () =>
+      v1Agent!.authStatus()
+    )
     .onRequest(
       '_factory/models/list',
       ListModelsOptionsSchema.default({}),
-      (context) => agent.listModels(context.params, context)
+      (context) => v1Agent!.listModels(context.params, context)
     )
     .onRequest('session/prompt', (context) =>
-      agent.prompt(context.params, context)
+      v1Agent!.prompt(context.params, context)
     )
-    .onNotification('session/cancel', ({ params }) => agent.cancel(params))
-    .onRequest('session/set_mode', ({ params }) => agent.setSessionMode(params))
+    .onNotification('session/cancel', ({ params }) => v1Agent!.cancel(params))
+    .onRequest('session/set_mode', ({ params }) =>
+      v1Agent!.setSessionMode(params)
+    )
     .onRequest('session/set_config_option', ({ params }) =>
-      agent.setSessionConfigOption(params)
+      v1Agent!.setSessionConfigOption(params)
     )
     // Older editors still send this method instead of the model config option.
     .onRequest(
       'session/set_model',
       SetSessionModelRequestSchema,
-      ({ params }) => agent.setSessionModel(params)
-    )
-    .connect(stream);
+      ({ params }) => v1Agent!.setSessionModel(params)
+    );
+
+  const v2 = acpV2Enabled ? createAcpV2App() : undefined;
+  const connection = v2
+    ? agentProtocolRouter().withV1(v1App).withV2(v2.app).connect(stream)
+    : v1App.connect(stream);
 
   let shuttingDown = false;
   const shutdown = async (trigger: ShutdownTrigger) => {
@@ -123,11 +142,11 @@ export async function runAcpDaemon(): Promise<void> {
     // signal also reaches the exec command wrapper, which requests the
     // coordinated exit at once; held, that exit waits for the disposal, whose
     // worker closes are bounded by the daemon's own close grace.
-    const disposal = agent
-      ? agent.dispose().catch((error: unknown) => {
-          logWarn('[Daemon] ACP error disposing agent', { cause: error });
-        })
-      : Promise.resolve();
+    const disposal = Promise.all([v1Agent?.dispose(), v2?.dispose()])
+      .then(() => undefined)
+      .catch((error: unknown) => {
+        logWarn('[Daemon] ACP error disposing agent', { cause: error });
+      });
     coordinator.deferExit(disposal);
     await disposal;
     coordinator.endExitPhase(ShutdownPhase.ExitCleanup);

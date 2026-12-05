@@ -23,12 +23,14 @@ import {
   type DroidDisplayState,
   type ErrorNotification,
   type McpServerStatusInfo,
+  type SessionPage,
   type SettingsUpdatedNotification,
   type WorkingStateActivity,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 import {
   applySessionTagPatch,
+  SESSION_TAG_EXTERNAL_IMPORT,
   type SessionTagPatch,
 } from '@factory/droid-sdk-core/protocol/session';
 import {
@@ -63,6 +65,7 @@ import {
 import { SessionTerminals } from './SessionTerminals';
 import { SessionTodoTracker } from './todoState';
 
+import type { LogMetadata } from '../../types';
 import type { TerminalMetadata, TerminalSerializedState } from '../types';
 import type {
   PauseAfterEscOptions,
@@ -319,6 +322,40 @@ function settingsFieldsFromNotification(
     missionSettings: settings.missionSettings ?? null,
     tags: settings.tags,
     compactionThresholdCheckEnabled: settings.compactionThresholdCheckEnabled,
+  };
+}
+
+/**
+ * What the settings-updated log records for a SETTINGS_UPDATED notification.
+ * Custom model names are admin- and user-authored, so the pushed model list is
+ * logged only as a count. The migration and shared folder paths hold the
+ * user's home directory, so they are left out. The import tag's metadata names
+ * the other tool's session, so only its name is logged.
+ */
+function settingsUpdateLogMetadata(
+  sessionId: string,
+  settings: SettingsUpdatedNotification['settings']
+): LogMetadata {
+  const {
+    availableModels,
+    migrationDirectory: _migrationDirectory,
+    sharedFolderPath: _sharedFolderPath,
+    ...loggedSettings
+  } = settings;
+  return {
+    sessionId,
+    value:
+      loggedSettings.tags === undefined
+        ? loggedSettings
+        : {
+            ...loggedSettings,
+            tags: loggedSettings.tags.map((tag) =>
+              tag.name === SESSION_TAG_EXTERNAL_IMPORT
+                ? { name: tag.name }
+                : tag
+            ),
+          },
+    ...(availableModels !== undefined && { count: availableModels.length }),
   };
 }
 
@@ -1642,6 +1679,16 @@ export class SessionStateManager {
         cachedMessageIdsAtRequest: ReadonlySet<string>;
         fallbackTranscript?: readonly FactoryDroidMessage[];
       };
+      /**
+       * The message in progress at the cut of a load whose result arrived as
+       * a page, with the stream index of each of its blocks.
+       */
+      streaming?: SessionPage['streaming'];
+      /**
+       * The display boundary the session had at that cut. A reply states
+       * none, and the store keeps the one it has.
+       */
+      hiddenThroughMessageId?: SessionPage['hiddenThroughMessageId'];
     }
   ): void {
     const currentSessionId = this.store.getSessionId();
@@ -1778,7 +1825,10 @@ export class SessionStateManager {
       this.store.setSession(
         sessionId,
         { messages: mergedMessages },
-        { keepLiveTurn: keepLiveTurn && !hadNoConfirmedMessagesBeforeMerge }
+        {
+          keepLiveTurn: keepLiveTurn && !hadNoConfirmedMessagesBeforeMerge,
+          hiddenThroughMessageId: options?.hiddenThroughMessageId,
+        }
       );
 
       this.restorePreservedSettings(preserved);
@@ -1833,10 +1883,34 @@ export class SessionStateManager {
       this.initializeSession(sessionId, loadedMessages);
     }
 
+    if (options?.streaming) {
+      this.restoreStreamingBlocks(options.streaming);
+    }
+
     // Messages above reconcile server-wins; executing hook rows have no
     // server counterpart, so expired leases are terminalized here instead of
     // surviving the reload and pinning the transcript boundary (CLI-1124).
     this.store.reconcileStaleHookExecutions();
+  }
+
+  /**
+   * Gives the message in progress what a client that received it from its
+   * first delta holds: the content index each stream index names. Complete
+   * blocks get their index too, so a delta that names an index the page did
+   * not list starts a new block.
+   */
+  private restoreStreamingBlocks(
+    streaming: NonNullable<SessionPage['streaming']>
+  ): void {
+    for (const [contentIndex, blockIndex] of streaming.blockIndices.entries()) {
+      if (blockIndex !== null) {
+        this.rememberStreamingBlock(
+          streaming.messageId,
+          blockIndex,
+          contentIndex
+        );
+      }
+    }
   }
 
   /**
@@ -2472,22 +2546,10 @@ export class SessionStateManager {
         // the trailing-edge flush includes the full batch of settings.
         this.store.notify(SessionStateEvent.SettingsUpdated);
 
-        // Custom model names are admin- and user-authored, so the pushed
-        // model list is logged only as a count. The migration and shared
-        // folder paths hold the user's home directory, so they are left out.
-        const {
-          availableModels,
-          migrationDirectory: _migrationDirectory,
-          sharedFolderPath: _sharedFolderPath,
-          ...loggedSettings
-        } = settings;
-        logInfo('[Daemon] Settings updated', {
-          sessionId: params.sessionId,
-          value: loggedSettings,
-          ...(availableModels !== undefined && {
-            count: availableModels.length,
-          }),
-        });
+        logInfo(
+          '[Daemon] Settings updated',
+          settingsUpdateLogMetadata(params.sessionId, settings)
+        );
         break;
       }
 

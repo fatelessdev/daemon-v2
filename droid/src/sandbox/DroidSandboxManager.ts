@@ -53,7 +53,9 @@ import { getFactoryHome } from '@factory/runtime/cli';
 import {
   FACTORY_HOME_OPERATIONAL_SUBPATHS,
   getFactoryHomeOperationalPath,
+  SESSION_HOSTS_SUBPATH,
 } from '@factory/runtime/cli/home';
+import { sealHolderShellPrelude } from '@factory/runtime/host';
 import { COMPUTER_IDENTITY_DIRNAME } from '@factory/runtime/host/constants';
 import {
   ORG_SETTINGS_DISK_CACHE_RELATIVE_PATHS,
@@ -100,6 +102,7 @@ import type {
   PlatformSupportResult,
   DependencyCheckResult,
 } from '@/sandbox/types';
+import { machineHoldsSessions } from '@/services/daemon/sessionHostExclusion';
 import { EXIT_SPOOL_DIR_NAME } from '@/services/exitCourier/constants';
 import {
   ensureSessionEnvRoots,
@@ -442,12 +445,20 @@ const MAX_SYMLINK_RESOLUTION_DEPTH = 40;
 
 /**
  * Absolute operational-state paths within the Factory home that are always
- * writable for a sandboxed process (the writable allowlist).
+ * writable for a sandboxed process (the writable allowlist). Where this
+ * process holds the sessions it hosts, so does a Droid process a sandboxed
+ * command starts, which writes their holds.
  */
 export function getOperationalFactoryPaths(): string[] {
-  return FACTORY_HOME_OPERATIONAL_SUBPATHS.map((name) =>
+  const paths = FACTORY_HOME_OPERATIONAL_SUBPATHS.map((name) =>
     getFactoryHomeOperationalPath(name)
   );
+  return machineHoldsSessions()
+    ? [
+        ...paths,
+        join(getFactoryHome(), getFactoryDirName(), SESSION_HOSTS_SUBPATH),
+      ]
+    : paths;
 }
 
 function getFactoryDirEntries(
@@ -1118,7 +1129,17 @@ export class DroidSandboxManager {
     // bash, does not source $BASH_ENV first.
     return {
       file: '/bin/sh',
-      args: ['-c', wrapped],
+      args: [
+        '-c',
+        // Linux runs the command in a PID namespace, where the pid a process
+        // sees itself by is not the one the host knows. Where sessions are
+        // held, a Droid process the command starts names its seal holder in
+        // its lock records and checkout claims instead, which the shell
+        // exports first.
+        process.platform === 'linux' && machineHoldsSessions()
+          ? `${sealHolderShellPrelude()}${wrapped}`
+          : wrapped,
+      ],
       cwd: request.cwd,
       env: request.env,
       windowsVerbatimArguments: false,

@@ -32,7 +32,7 @@ export const AUTOMATIONS_COMMAND_METRIC = 'automations_command_count';
 
 /**
  * Commands that act only on this machine (its IDE, terminal, configuration,
- * usage and session files) and have no way to reach a droid on another
+ * usage and session tree) and have no way to reach a droid on another
  * machine. That droid's chat neither suggests nor runs them.
  */
 export const REMOTE_DROID_HIDDEN_COMMANDS: readonly string[] = [
@@ -46,8 +46,6 @@ export const REMOTE_DROID_HIDDEN_COMMANDS: readonly string[] = [
   SlashCommandName.SettingsDebug,
   SlashCommandName.Stats,
   SlashCommandName.Commands,
-  SlashCommandName.Sessions,
-  SlashCommandName.Resume,
 ];
 
 // ---------------------------------------------------------------------------

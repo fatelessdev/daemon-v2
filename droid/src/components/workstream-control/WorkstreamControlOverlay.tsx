@@ -15,19 +15,16 @@ import {
   JsonRpcRequestError,
   RequestFailureKind,
   classifyRequestFailure,
+  isReviewableQueuedMessageKind,
 } from '@factory/daemon-sdk';
 import { useSessionIsIdle } from '@factory/daemon-sdk/messages';
-import {
-  DroidWorkingState,
-  toTurnState,
-} from '@factory/droid-sdk-core/protocol/droid';
+import { toTurnState } from '@factory/droid-sdk-core/protocol/droid';
 import { logException, logWarn } from '@factory/logging';
 import { assertNever } from '@factory/utils/errors';
 
 import { hasExpandableDiff } from '@/agent/tool-confirmation';
 import { compactionFailureNotice } from '@/commands/compact';
 import { COLORS } from '@/components/chat/themedColors';
-import type { ChatInputApi } from '@/components/chat/types';
 import { getComposerFrameInset } from '@/components/chat/viewportBudget';
 import {
   createMouseTargetHoverTracker,
@@ -144,11 +141,13 @@ import {
 } from '@/components/transcript-rows/useTranscriptViewport';
 import {
   buildLeadChatUnits,
+  ctrlOOpensLevel,
   cycleTranscriptFolds,
   findLeadChatUserMessage,
   getCachedToolRows,
   getLeadChatNewerLabel,
   getLeadChatRowCopy,
+  getOpenTranscriptFolds,
   getTranscriptOpenIds,
 } from '@/components/transcript-rows/utils';
 import {
@@ -278,6 +277,7 @@ import {
 import { useMountEffect } from '@/hooks/useMountEffect';
 import { usePermissionTranscriptSnapshots } from '@/hooks/usePermissionTranscriptSnapshots';
 import { usePullRequestRows } from '@/hooks/usePullRequestRows';
+import { useSessionQueuedMessages } from '@/hooks/useSessionQueuedMessages';
 import {
   useLoadedSessionSettings,
   useSessionAvailableModels,
@@ -314,6 +314,7 @@ import {
 } from '@/services/droids-view/droidState';
 import { DroidGroup } from '@/services/droids-view/enums';
 import type { DroidNode } from '@/services/droids-view/types';
+import { getHistoryService } from '@/services/HistoryService';
 import {
   getSettingsService,
   subscribeToSettingsAndFlags,
@@ -331,7 +332,10 @@ import { getRemoteSessionModelSource } from '@/utils/modelUtils';
 import { openBrowser } from '@/utils/openBrowser';
 import { getStatusBannerHint } from '@/utils/statusBannerHint';
 import { canViewTokenUsage } from '@/utils/tokenUsageVisibility';
-import { TranscriptShellSearchDialectContext } from '@/utils/transcriptView';
+import {
+  TranscriptShellSearchDialectContext,
+  TranscriptWorkingDirectoryContext,
+} from '@/utils/transcriptView';
 import { resolveTuiSpinnerStatusBanner } from '@/utils/tuiSpinner/status';
 
 import type { TokenUsage } from '@factory/common/session/settings';
@@ -391,11 +395,16 @@ export const WorkstreamControlOverlay = forwardRef<
     onSessionCommand,
     onChatCommand,
     onOpenDroidsView,
+    initialTabSessionId,
     onOpenHelp,
     covered = false,
     onScreenPrompts,
+    confirmationDraftFor,
     routeHandBack,
     keepHandedBackDraft,
+    keepTabDraft,
+    heldTabs,
+    keptTabsRef,
   },
   ref
 ) {
@@ -514,9 +523,10 @@ export const WorkstreamControlOverlay = forwardRef<
 
   const lead = model.roster.lead;
   // The roster selects the lead when it opens; the lead has no row here, so
-  // until the user picks an agent the one whose chat it opened from is
-  // selected, as its tab shows, else the first one listed: the first
-  // waiting on them, else the first working, else the first.
+  // until the user picks an agent the one whose tab first shows is selected,
+  // else the first one listed: the first waiting on them, else the first
+  // working, else the first.
+  const initialSessionId = initialTabSessionId ?? roster.currentSessionId;
   const pickedId =
     list.selectedId !== leadId
       ? list.selectedId
@@ -524,7 +534,7 @@ export const WorkstreamControlOverlay = forwardRef<
           items.find(
             (item) =>
               item.kind === DroidsListItemKind.Droid &&
-              item.node.droid.sessionId === roster.currentSessionId
+              item.node.droid.sessionId === initialSessionId
           ) ?? items.find((item) => item.kind === DroidsListItemKind.Droid)
         )?.id;
   const selectionFallbackRef = useRef(0);
@@ -611,8 +621,6 @@ export const WorkstreamControlOverlay = forwardRef<
     !paneOpen && (!composerFocused || roster.dialog !== undefined);
   const showsLead = wide || !sidebarHasKeys;
   const showsSidebar = wide || sidebarHasKeys;
-  const composerShown = showsLead && !transcript;
-  const composerActive = composerFocused && composerShown;
   // The composer's rows as its layout measures them, its banner, status row
   // and queue included, and the tab whose composer they measure.
   const [composerMeasure, setComposerMeasure] = useState<{
@@ -620,7 +628,6 @@ export const WorkstreamControlOverlay = forwardRef<
     tabKey: string | undefined;
   }>({ rows: WORKSTREAM_CONTROL_COMPOSER_ROWS + 1, tabKey: undefined });
   const composerRows = composerMeasure.rows;
-  const composerApiRef = useRef<ChatInputApi>(null);
 
   // Only this full-screen surface takes the mouse; everywhere else the
   // terminal keeps native selection and scrollback. Hovering a target tints
@@ -665,10 +672,13 @@ export const WorkstreamControlOverlay = forwardRef<
   // selects its agent. Opened from an agent's chat, the agent's tab shows.
   const leftTabs = useWorkstreamLeftTabs({
     model,
-    composerApiRef,
-    initialSessionId: roster.currentSessionId,
+    heldTabs,
+    initialSessionId,
+    chatSessionId: roster.currentSessionId,
     routeHandBack,
     keepHandedBackDraft,
+    keepTabDraft,
+    keptTabsRef,
     onShow: (key) => {
       setTranscript(undefined);
       const index = items.findIndex(
@@ -681,6 +691,7 @@ export const WorkstreamControlOverlay = forwardRef<
   });
   const {
     node: tabNode,
+    item: shownItem,
     activeKey: activeTabKey,
     chatView: tabChatView,
     setChatView: setTabChatView,
@@ -690,9 +701,13 @@ export const WorkstreamControlOverlay = forwardRef<
     unsentDraft,
     hasUnsentDraft,
     clearDraft,
+    composerApiRef,
   } = leftTabs;
-  // Closing drops every tab's draft, so the Droids view opens only while
-  // none has one.
+  const chatShown = showsLead && !shownItem;
+  const composerShown = chatShown && !transcript;
+  const composerActive = composerFocused && composerShown;
+  // The Droids view can leave the workstream, which ends every tab's draft, so
+  // it opens only while none has one.
   const canOpenDroidsView = !unsentDraft && onOpenDroidsView !== undefined;
   // As from the chat, without its roster pane or background tasks to reach.
   const composerNavigation = getComposerNavigation({
@@ -701,6 +716,8 @@ export const WorkstreamControlOverlay = forwardRef<
     canOpenDroidsView,
   });
   const tabDroid = (tabNode ?? lead).droid;
+  // The tab's agent can run in another folder than this TUI.
+  const tabWorkingDirectory = tabDroid.cwd ?? undefined;
   const tabNote = transcript
     ? t('common:workstreamControl.transcript')
     : undefined;
@@ -712,6 +729,7 @@ export const WorkstreamControlOverlay = forwardRef<
     // An agent's live session loads once there is something to send it.
     composerSessionId:
       composerActive && (!tabNode || !draftEmpty) ? tabDroid.sessionId : null,
+    keptTabsRef,
   });
   const leadView = transcripts.lead;
   const chatView = tabNode ? transcripts.focused : leadView;
@@ -843,6 +861,7 @@ export const WorkstreamControlOverlay = forwardRef<
   const leadStatus = mapWorkingState(toTurnState(lead.droid.workingState));
   const tabStatus = mapWorkingState(toTurnState(tabDroid.workingState));
   const awaitingApproval = tabStatus === AgentStatusState.ToolConfirmation;
+  const tabCompacting = tabStatus === AgentStatusState.Compressing;
   const bannerConfig = resolveTuiSpinnerStatusBanner({
     isRewindProcessing: false,
     isCancelling: lead.droid.stopping,
@@ -874,6 +893,11 @@ export const WorkstreamControlOverlay = forwardRef<
   // would. Queued questions take a line over the composer.
   const cardRoom = composerShown && !paneOpen && !tooSmall;
   const cardMaxRows = Math.max(1, paneRows - chatTop - 1 - 1);
+  // While the tab's session has queued messages, Ctrl+X clears them, so the
+  // line leaves skipping its sets to Enter's form.
+  const queueTakesCtrlX = useSessionQueuedMessages(tabDroid.sessionId).some(
+    ({ kind }) => isReviewableQueuedMessageKind(kind)
+  );
   const card = useAnswerCard({
     node: tabNode ?? lead,
     maxRows: cardMaxRows,
@@ -881,6 +905,8 @@ export const WorkstreamControlOverlay = forwardRef<
       tabDroid.sessionId === roster.currentSessionId
         ? onScreenPrompts
         : undefined,
+    confirmationDraftFor,
+    queueTakesCtrlX,
   });
   const keypressProvider = useKeypressProvider();
   const isPromptInputFresh = usePromptInputFresh();
@@ -925,6 +951,7 @@ export const WorkstreamControlOverlay = forwardRef<
   // Enter with nothing drafted shows the queued form the line counts.
   const enterAnswers =
     composerFocused && cardShown && queuedView !== undefined && draftEmpty;
+  const lineSkips = enterAnswers && !queueTakesCtrlX;
   // A confirmation's diffs take Ctrl+O to expand them, as in the main chat.
   const promptTakesCtrlO =
     cardFocused &&
@@ -1041,7 +1068,7 @@ export const WorkstreamControlOverlay = forwardRef<
   );
   const tabItems = useMemo(
     () =>
-      showsLead
+      chatShown
         ? applyPendingPermissionToolInputs(
             getWorkstreamChatItems(chatView.messages, {
               sessionStatus: tabTurnActive
@@ -1053,7 +1080,7 @@ export const WorkstreamControlOverlay = forwardRef<
           )
         : [],
     [
-      showsLead,
+      chatShown,
       chatView.messages,
       tabTurnActive,
       settledHydrationFloorMessageId,
@@ -1062,28 +1089,37 @@ export const WorkstreamControlOverlay = forwardRef<
   );
   const buildUnits = useCallback(
     (folds: TranscriptFolds) => {
-      if (!showsLead) return [];
+      if (!chatShown) return [];
       const folded = new Set<string>();
+      // The detailed transcript opens every group and each call with a body,
+      // as scrollback's Ctrl+O view does at its Detailed level; Ctrl+O there
+      // closes it rather than opening a level.
+      const transcriptOpen = chatMode === LeadChatMode.Detailed;
+      const shownFolds = transcriptOpen
+        ? getOpenTranscriptFolds(toolOutputMode)
+        : folds;
       const units = buildLeadChatUnits({
         source: {
           kind: LeadChatSourceKind.Main,
           items: tabItems,
           toolOutputMode,
           groupTools: getMainChatToolGrouping(toolOutputMode, {
-            turnActive: tabToolGroupsGrowing,
+            addingCalls: tabToolGroupsGrowing && !tabCompacting,
             callsLive: !chatView.synced || tabToolGroupsGrowing,
             // An agent call names the roster's agent as the tab's mission has it.
             ownsRow: (call) =>
               getMissionAgentToolSummary(call, toolsMission) !== undefined,
             waitingToolIds: card.waitingToolIds,
-            folds,
+            promptActive: answerable,
+            folds: shownFolds,
+            printed: transcriptOpen,
             described,
           }),
           header: false,
         },
         mode: chatMode,
         width: chatWidth,
-        expandedIds: getTranscriptOpenIds(folds, toolOutputMode),
+        expandedIds: getTranscriptOpenIds(shownFolds, toolOutputMode),
         getToolRows: (tool, uncut) => {
           const options = {
             width: uncut ? Number.POSITIVE_INFINITY : chatWidth,
@@ -1092,6 +1128,7 @@ export const WorkstreamControlOverlay = forwardRef<
             waitingToolIds: card.waitingToolIds,
             mission: toolsMission,
             shellSearchDialect,
+            workingDirectory: tabWorkingDirectory,
           };
           // The cache keeps one set of rows per call: the folded ones.
           if (uncut) {
@@ -1119,9 +1156,11 @@ export const WorkstreamControlOverlay = forwardRef<
       tabItems,
       toolOutputMode,
       tabToolGroupsGrowing,
+      tabCompacting,
       described,
       chatView.synced,
       card.waitingToolIds,
+      answerable,
       toolsMission,
       chatMode,
       chatWidth,
@@ -1132,6 +1171,7 @@ export const WorkstreamControlOverlay = forwardRef<
       // The units read Show thinking as they are built.
       thinkingShown,
       shellSearchDialect,
+      tabWorkingDirectory,
     ]
   );
   // Until the chat's rows draw at a new width they count their estimates,
@@ -1152,7 +1192,7 @@ export const WorkstreamControlOverlay = forwardRef<
     // A pane over the detailed transcript shows the chat in its place, whose
     // rows the transcript's scroll is not among until the pane closes.
     settled:
-      showsLead &&
+      chatShown &&
       !(transcriptOn && paneOpen) &&
       composerMeasured &&
       drawnChat?.width === chatWidth &&
@@ -1211,8 +1251,7 @@ export const WorkstreamControlOverlay = forwardRef<
     cardHosted?.kind === AnswerCardHostedKind.QueuedSets ||
     cardHosted?.kind === AnswerCardHostedKind.QueuedAskUser;
   const ctrlOCyclesFolds = mouseOn && !transcript && !askUserWaiting;
-  const ctrlOUnfolds =
-    cycleTranscriptFolds(tabChatView.folds, toolOutputMode).level > 0;
+  const ctrlOUnfolds = ctrlOOpensLevel(tabChatView.folds.level, toolOutputMode);
   const cycleChatFolds = () => {
     if (!hasTranscript) return;
     chatViewport.refold((folds) => cycleTranscriptFolds(folds, toolOutputMode));
@@ -1232,7 +1271,7 @@ export const WorkstreamControlOverlay = forwardRef<
 
   // A hidden pane has no rows, so it would read on until the whole history
   // was in.
-  const chatAtTop = showsLead && chatViewport.atOldest;
+  const chatAtTop = chatShown && chatViewport.atOldest;
   const olderReads = transcripts.getOlderReads({
     lead: chatAtTop && !tabNode,
     focused: chatAtTop && tabNode !== undefined,
@@ -1602,7 +1641,7 @@ export const WorkstreamControlOverlay = forwardRef<
     const remoteMachineId = getRemoteDaemonMachineId(droid.machineId);
     const onScreen = roster.currentSessionId === droid.sessionId;
     return {
-      availability: { remote: remoteMachineId !== undefined, onScreen },
+      remote: remoteMachineId !== undefined,
       run: (text, composer) => {
         const { sessionId, machineId } = droid;
         const cwd = droid.cwd ?? undefined;
@@ -1704,10 +1743,13 @@ export const WorkstreamControlOverlay = forwardRef<
   // and PgDn undoes PgUp.
   const chatPage = Math.max(1, paneChatRows - (transcript ? 2 : 1));
   // Text fields in this pane, such as the card's, whose Ctrl+Home and End
-  // the chat's keys leave to them.
+  // the chat's keys leave to them, and End too while they hold text.
   const leadFields = useTextFieldWatch();
   // The chat's keys, ahead of the composer's and the card's.
   const handleChatKey = (event: KeyEvent): boolean => {
+    // The composer keeps Ctrl+Home/End, End and Shift+↓ while it holds a draft.
+    const composerHoldsDraft = () =>
+      composerShown && draft.store.getState().active.text !== '';
     const transcriptKey = handleTranscriptKey(
       event,
       {
@@ -1718,19 +1760,27 @@ export const WorkstreamControlOverlay = forwardRef<
       },
       {
         page: chatPage,
+        scrolledBack: chatViewport.isScrolled,
         ctrlHomeEndTaken: () =>
-          cardFocused
-            ? leadFields.textFieldFocused()
-            : composerShown && draft.store.getState().active.text !== '',
+          cardFocused ? leadFields.textFieldFocused() : composerHoldsDraft(),
+        endTaken: () =>
+          cardFocused ? leadFields.textFieldHoldsText() : composerHoldsDraft(),
+        // A card moves between its options on ↓, with Shift or without. A
+        // composer whose recalled prompt was erased looks empty, but its ↓
+        // still steps back toward the draft the recall replaced.
+        shiftDownTaken: () =>
+          cardFocused ||
+          composerHoldsDraft() ||
+          (composerShown && getHistoryService().getSavedDraft() !== null),
       }
     );
     if (transcriptKey) return true;
-    const arrows = transcript ? {} : { altFamily: true };
-    if (isKey(event, NamedKey.UpArrow, { ctrl: false, ...arrows })) {
+    if (!transcript) return false;
+    if (isKey(event, NamedKey.UpArrow, { ctrl: false })) {
       scrollChat(1);
       return true;
     }
-    if (isKey(event, NamedKey.DownArrow, { ctrl: false, ...arrows })) {
+    if (isKey(event, NamedKey.DownArrow, { ctrl: false })) {
       scrollChat(-1);
       return true;
     }
@@ -1951,9 +2001,13 @@ export const WorkstreamControlOverlay = forwardRef<
   // keys instead, and the paste once it has them; the hidden composer gets
   // none. useKeypressHandler never delivers pastes, so this subscribes
   // directly.
-  // An open rename dialog's editor takes the paste instead.
+  // An open rename dialog's editor takes the paste instead. On an item's
+  // tab, the paste shows the orchestrator's tab, whose composer it holds.
   const pasteFocusesComposer =
     !composerActive && !paneOpen && roster.dialog === undefined;
+  const itemTabShown = shownItem !== undefined;
+  const leftTabsRef = useRef(leftTabs);
+  leftTabsRef.current = leftTabs;
   const promptId = promptView?.requestId;
   const { holdPaste } = card;
   useLayoutEffect(() => {
@@ -1966,6 +2020,7 @@ export const WorkstreamControlOverlay = forwardRef<
         return true;
       }
       setFocus(WorkstreamFocus.Composer);
+      if (itemTabShown) leftTabsRef.current.show(leadId);
       if (transcript) {
         setTranscript(undefined);
         followNewest();
@@ -1982,6 +2037,8 @@ export const WorkstreamControlOverlay = forwardRef<
   }, [
     keypressProvider,
     pasteFocusesComposer,
+    itemTabShown,
+    leadId,
     promptId,
     holdPaste,
     transcript,
@@ -1999,8 +2056,8 @@ export const WorkstreamControlOverlay = forwardRef<
   // moving the selection. A burst of reports is handled in one turn, so
   // what changes within it is read from refs or updated in place.
   const wheelRef = useRef<MouseWheel>(undefined);
-  const hitTest = (column: number, row: number): WorkstreamMouseHit =>
-    hitTestWorkstreamOverview(
+  const hitTest = (column: number, row: number): WorkstreamMouseHit => {
+    const hit = hitTestWorkstreamOverview(
       layout,
       {
         focus,
@@ -2013,6 +2070,13 @@ export const WorkstreamControlOverlay = forwardRef<
       column,
       row
     );
+    // An item's tab draws no chat under its tab row.
+    return shownItem &&
+      (hit.target === WorkstreamMouseTarget.LeadChat ||
+        hit.target === WorkstreamMouseTarget.LeadChatNewer)
+      ? { ...hit, target: WorkstreamMouseTarget.Orchestrator }
+      : hit;
+  };
   // The sidebar's panels scroll under the wheel even while the composer's
   // menu or a pane in the orchestrator's place has it everywhere else.
   // Narrower, an open pane fills the frame.
@@ -2684,6 +2748,22 @@ export const WorkstreamControlOverlay = forwardRef<
     onPressTaken: forgetPress,
     isActive: hoverShown,
   });
+  // An item's tab has no draft to keep, so Ctrl+W closes it at once, and no
+  // composer: `i` shows the orchestrator's, and the chords that would act on
+  // its hidden chat or composer do nothing.
+  const handleItemTabKey = (event: KeyEvent): boolean => {
+    if (isCtrlLetter(event, 'w')) {
+      closeLeftTab(activeTabKey);
+      return true;
+    }
+    if (plainChar(event) === 'i') {
+      leftTabs.show(leadId);
+      return true;
+    }
+    return [chords.ctrlS, chords.autonomyCycle, chords.ctrlO].some((chord) =>
+      matchKeyboardChord(event, chord)
+    );
+  };
   // The draft as typed, since a burst of keys runs before a redraw.
   const isDraftEmptyNow = () => {
     const { text, attachments } = draft.store.getState().active;
@@ -2714,12 +2794,19 @@ export const WorkstreamControlOverlay = forwardRef<
       stepLoop(event.modifiers.shift ? -1 : 1);
       return true;
     }
+    if (composerFocused && shownItem) return handleItemTabKey(event);
     // Ctrl+W deletes a word while the draft has text, as in a shell, and
-    // closes the tab only once nothing is drafted, attachments included.
-    // A prompt in the composer's place may be typing an answer, so it gets
-    // the key.
+    // closes the tab only once nothing is drafted, attachments and parked
+    // drafts included. A prompt in the composer's place may be typing an
+    // answer, so it gets the key.
     if (composerFocused && isCtrlLetter(event, 'w')) {
-      if (cardFocused || !isDraftEmptyNow()) return false;
+      if (
+        cardFocused ||
+        !isDraftEmptyNow() ||
+        draft.store.getState().shelf.length > 0
+      ) {
+        return false;
+      }
       closeLeftTab(activeTabKey);
       return true;
     }
@@ -2729,20 +2816,20 @@ export const WorkstreamControlOverlay = forwardRef<
       return true;
     }
     // While nothing is drafted to send, Enter shows the queued form the
-    // user hid.
-    if (
-      composerFocused &&
-      cardShown &&
-      queuedView &&
-      isKey(event, NamedKey.Return, {
+    // user hid and Ctrl+X skips the set it would show first.
+    if (composerFocused && cardShown && queuedView) {
+      const enter = isKey(event, NamedKey.Return, {
         ctrl: false,
         shift: false,
         altFamily: false,
-      }) &&
-      isDraftEmptyNow()
-    ) {
-      queuedView.onOpen();
-      return true;
+      });
+      const skip =
+        !enter && !queueTakesCtrlX && matchKeyboardChord(event, chords.ctrlX);
+      if ((enter || skip) && isDraftEmptyNow()) {
+        if (enter) queuedView.onOpen();
+        else queuedView.onSkip();
+        return true;
+      }
     }
     return composerFocused ? handleChatKey(event) : handleSidebarKey(event);
   };
@@ -2773,6 +2860,10 @@ export const WorkstreamControlOverlay = forwardRef<
           setFocus(WorkstreamFocus.Composer);
           return true;
         }
+        if (itemTabShown) {
+          setFocus(WorkstreamFocus.Sidebar);
+          return true;
+        }
         if (transcript) {
           setTranscript(undefined);
           followNewest();
@@ -2783,7 +2874,7 @@ export const WorkstreamControlOverlay = forwardRef<
         return false;
       },
       clearDraft,
-      getShownSessionId: () => activeTabKey,
+      getShownSessionId: () => tabDroid.sessionId,
     }),
     [
       tooSmall,
@@ -2791,10 +2882,11 @@ export const WorkstreamControlOverlay = forwardRef<
       queuedReviewing,
       selection,
       focus,
+      itemTabShown,
       transcript,
       followNewest,
       clearDraft,
-      activeTabKey,
+      tabDroid.sessionId,
     ]
   );
   const handleMouse = (event: MouseEvent): KeypressHandlerResult => {
@@ -3016,7 +3108,7 @@ export const WorkstreamControlOverlay = forwardRef<
   };
   // A prompt in the composer's place keeps Ctrl+W, and says its own keys.
   const closeTabHint: WorkstreamFooterHint[] =
-    tabNode && !cardFocused
+    (tabNode || shownItem) && !cardFocused
       ? [
           {
             key: 'Ctrl+W',
@@ -3252,7 +3344,20 @@ export const WorkstreamControlOverlay = forwardRef<
               closeHint,
               ...selectTextHint,
             ]
-          : getComposerHints(sidebarHint);
+          : shownItem
+            ? [
+                { key: 'Esc', label: sidebarHint.label },
+                ...closeTabHint,
+                {
+                  key: 'i',
+                  label: t('common:workstreamControl.orchestrator'),
+                  dropRank: 1.2,
+                },
+                { ...nextTabHint, dropRank: 1 },
+                closeHint,
+                ...selectTextHint,
+              ]
+            : getComposerHints(sidebarHint);
   const footerWidth = contentWidth - 2;
   const fittedHints = fitFooterHints(hints, footerWidth);
   // Esc reaches the sidebar from an empty composer; the hint says so only
@@ -3261,6 +3366,7 @@ export const WorkstreamControlOverlay = forwardRef<
     composerFocused &&
     !cardFocused &&
     !transcript &&
+    !shownItem &&
     !paneOpen &&
     composerEscape === LeadComposerEscape.FocusSidebar
       ? fitFooterHints(
@@ -3456,81 +3562,88 @@ export const WorkstreamControlOverlay = forwardRef<
             <TranscriptShellSearchDialectContext.Provider
               value={shellSearchDialect}
             >
-              <MenuWheelPassThroughContext.Provider
-                value={menuWheelPassThrough}
+              <TranscriptWorkingDirectoryContext.Provider
+                value={tabWorkingDirectory}
               >
-                <LeadChatPane
-                  hidden={!showsLead || tooSmall}
-                  tabLayout={leftTabLayout}
-                  tabNote={tabNote}
-                  details={
-                    tabNode ? (
-                      <AgentTabDetails
-                        node={tabNode}
-                        machine={model.machinesById.get(
-                          tabNode.droid.machineId
-                        )}
-                        templateNames={roster.templateNames}
-                        // The listing dates the agent; its transcript only once read whole.
-                        startedAt={tabListing?.createdAt ?? chatView.startedAt}
-                        listedUsage={tabListing?.usage}
-                        width={chatWidth}
-                      />
-                    ) : undefined
-                  }
-                  items={chatItems}
-                  width={tooSmall ? frameWidth : leadWidth}
-                  chatWidth={chatWidth}
-                  height={paneRows}
-                  chatRows={chatRows}
-                  focused={composerFocused}
-                  transcript={transcript}
-                  newCount={chatRowsBelow}
-                  banner={banner}
-                  card={card}
-                  cardShown={cardShown}
-                  cardBanner={cardBanner}
-                  cardFocused={cardFocused}
-                  enterAnswers={enterAnswers}
-                  awaitingApproval={awaitingApproval}
-                  emptyText={
-                    tabNode
-                      ? getWorkstreamTranscriptStatusText(chatView.status)
-                      : t('common:workstreamControl.leadChatEmpty')
-                  }
-                  sessionId={tabDroid.sessionId}
-                  tab={{
-                    cwd: tabDroid.cwd,
-                    busy: isDroidInTurn(tabDroid),
-                    compacting:
-                      toTurnState(tabDroid.workingState) ===
-                      DroidWorkingState.CompactingConversation,
-                    placeholder: tabNode
-                      ? t('common:workstreamControl.agentPlaceholder', {
-                          name: getDroidTitle(tabNode.droid),
-                        })
-                      : t('common:workstreamControl.composerPlaceholder'),
-                    orchestrator: leadOrchestrator,
-                    commands: getTabCommands(tabDroid, tabNode),
-                  }}
-                  draft={draft}
-                  draftOf={leftTabs.draftOf}
-                  pane={leadPane}
-                  onComposerRowsChange={reportComposerRows}
-                  onComposerEscape={escapeComposer}
-                  composerNavigation={chatInputNavigation}
-                  onTab={stepLoop}
-                  onChatCommand={onChatCommand}
-                  // Snap back to the latest message, so a send from a scrolled pane shows.
-                  onSend={followNewest}
-                  composerApiRef={composerApiRef}
-                  onDrawnRows={reportChatDrawnRows}
-                  rowSources={rowSources}
-                  queuedReviewSessionId={queuedReviewSessionId}
-                  onQueuedReviewSessionIdChange={setQueuedReviewSessionId}
-                  covered={covered}
-                />
-              </MenuWheelPassThroughContext.Provider>
+                <MenuWheelPassThroughContext.Provider
+                  value={menuWheelPassThrough}
+                >
+                  <LeadChatPane
+                    hidden={!showsLead || tooSmall}
+                    tabLayout={leftTabLayout}
+                    activeTabKey={activeTabKey}
+                    tabNote={tabNote}
+                    itemPane={shownItem ? <Box flexGrow={1} /> : undefined}
+                    details={
+                      tabNode ? (
+                        <AgentTabDetails
+                          node={tabNode}
+                          machine={model.machinesById.get(
+                            tabNode.droid.machineId
+                          )}
+                          templateNames={roster.templateNames}
+                          // The listing dates the agent; its transcript only once read whole.
+                          startedAt={
+                            tabListing?.createdAt ?? chatView.startedAt
+                          }
+                          listedUsage={tabListing?.usage}
+                          width={chatWidth}
+                        />
+                      ) : undefined
+                    }
+                    items={chatItems}
+                    width={tooSmall ? frameWidth : leadWidth}
+                    chatWidth={chatWidth}
+                    height={paneRows}
+                    chatRows={chatRows}
+                    focused={composerFocused}
+                    transcript={transcript}
+                    newCount={chatRowsBelow}
+                    banner={banner}
+                    card={card}
+                    cardShown={cardShown}
+                    cardBanner={cardBanner}
+                    cardFocused={cardFocused}
+                    enterAnswers={enterAnswers}
+                    lineSkips={lineSkips}
+                    awaitingApproval={awaitingApproval}
+                    emptyText={
+                      tabNode
+                        ? getWorkstreamTranscriptStatusText(chatView.status)
+                        : t('common:workstreamControl.leadChatEmpty')
+                    }
+                    sessionId={tabDroid.sessionId}
+                    tab={{
+                      cwd: tabDroid.cwd,
+                      busy: isDroidInTurn(tabDroid),
+                      compacting: tabCompacting,
+                      placeholder: tabNode
+                        ? t('common:workstreamControl.agentPlaceholder', {
+                            name: getDroidTitle(tabNode.droid),
+                          })
+                        : t('common:workstreamControl.composerPlaceholder'),
+                      orchestrator: leadOrchestrator,
+                      commands: getTabCommands(tabDroid, tabNode),
+                    }}
+                    draft={draft}
+                    draftOf={leftTabs.draftOf}
+                    pane={leadPane}
+                    onComposerRowsChange={reportComposerRows}
+                    onComposerEscape={escapeComposer}
+                    composerNavigation={chatInputNavigation}
+                    onTab={stepLoop}
+                    onChatCommand={onChatCommand}
+                    // Snap back to the latest message, so a send from a scrolled pane shows.
+                    onSend={followNewest}
+                    composerApiRef={composerApiRef}
+                    onDrawnRows={reportChatDrawnRows}
+                    rowSources={rowSources}
+                    queuedReviewSessionId={queuedReviewSessionId}
+                    onQueuedReviewSessionIdChange={setQueuedReviewSessionId}
+                    covered={covered}
+                  />
+                </MenuWheelPassThroughContext.Provider>
+              </TranscriptWorkingDirectoryContext.Provider>
             </TranscriptShellSearchDialectContext.Provider>
           </MissionToolsMissionContext.Provider>
         </KeypressContext.Provider>

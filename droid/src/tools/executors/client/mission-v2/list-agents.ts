@@ -1,6 +1,3 @@
-import fs from 'fs';
-import path from 'path';
-
 import { TOOL_LLM_ID_LIST_AGENTS } from '@factory/droid-sdk-core/protocol/tools';
 import { logWarn } from '@factory/logging';
 import { readMissionAgentRoster } from '@factory/runtime/mission';
@@ -11,7 +8,7 @@ import { getMissionLocalComputerId } from '@/services/mission-v2/machines';
 import { isListedMissionAgentActive } from '@/services/mission-v2/roster';
 import type { MissionAgentRosterEntry } from '@/services/mission-v2/types';
 import { getSessionService } from '@/services/SessionService';
-import { getSpaceLayout, isContextId } from '@/services/space-sync/layout';
+import { findPublishedTranscriptCopy } from '@/services/space-sync/layout';
 import {
   readMissionSessionTags,
   runMissionTool,
@@ -41,14 +38,10 @@ function findTranscriptPath(
   sessionId: string,
   spaceId: string | undefined
 ): string | null {
-  const sessionFile = getSessionService().getSessionTranscriptPath(sessionId);
-  if (sessionFile) return sessionFile;
-  if (!spaceId || !isContextId(spaceId)) return null;
-  const copy = path.join(
-    getSpaceLayout(spaceId).sessionsDir,
-    `${sessionId}.jsonl`
+  return (
+    getSessionService().getSessionTranscriptPath(sessionId) ||
+    findPublishedTranscriptCopy(spaceId, sessionId)
   );
-  return fs.existsSync(copy) ? copy : null;
 }
 
 /**

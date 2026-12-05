@@ -4,7 +4,10 @@ import {
   isSystemNotice,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logWarn } from '@factory/logging';
-import { isSessionTurnUserMessage } from '@factory/utils/session';
+import {
+  isImportedMessageId,
+  isSessionTurnUserMessage,
+} from '@factory/utils/session';
 
 import { ForkMessageEventSchema } from './schemas';
 
@@ -455,6 +458,14 @@ export async function readForkTranscriptEvents(
       (turnMessageId !== null && !foundTurnMessage))
   ) {
     invalidTarget = 'notFound';
+  }
+  // An import's record of the conversation is its last line, so a cut at an
+  // imported row would hand the model the copied rows themselves.
+  if (
+    invalidTarget === undefined &&
+    isImportedMessageId(targetMessageId ?? turnMessageId)
+  ) {
+    invalidTarget = 'imported';
   }
 
   const { trimmedEvents, ...transcript } = computeForkedTranscript({

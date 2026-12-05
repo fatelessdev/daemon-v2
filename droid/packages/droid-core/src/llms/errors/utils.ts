@@ -12,6 +12,7 @@ import {
   PROXY_INVALID_MODEL_CODE,
   PROXY_NO_ACTIVE_SUBSCRIPTION_CODE,
   PROXY_NO_ACTIVE_SUBSCRIPTION_FIRST_LINE,
+  PROXY_WORKSTREAM_BUDGET_REACHED_CODE,
   ProxyReasoningEffortPolicyRejectionBodySchema,
 } from '@factory/common/api/llm-proxy';
 import { ApiProvider } from '@factory/droid-sdk-core/protocol/llm';
@@ -30,6 +31,7 @@ import {
 import { classifyAnthropicError } from '../provider/anthropic/classifyAnthropicError';
 import {
   AWS_CREDENTIALS_PROVIDER_ERROR_NAME,
+  FACTORY_402_REASON_USER_OVER_QUOTA,
   RESPONSES_WS_REJECTION_HEADER,
 } from './constants';
 import {
@@ -901,6 +903,29 @@ export function isNoActiveSubscription402Body(
   return firstLine?.trimEnd() === PROXY_NO_ACTIVE_SUBSCRIPTION_FIRST_LINE;
 }
 
+/** Whether a displayable 402 refuses the call because its workstream reached its FSC limit. */
+export function isWorkstreamBudgetReached402Body(
+  body: FactoryDisplayable402Body
+): boolean {
+  return body.code === PROXY_WORKSTREAM_BUDGET_REACHED_CODE;
+}
+
+/**
+ * Whether a displayable 402 refuses every model, so moving to Droid Core
+ * cannot unblock it: an enterprise per-user cap, an organization with no
+ * plan, or a workstream at its FSC limit. Core costs FSC too, and a swap would
+ * also override the admin's model policy behind a misleading notice.
+ */
+export function isDroidCoreSwapIneligible402Body(
+  body: FactoryDisplayable402Body
+): boolean {
+  return (
+    body.reason === FACTORY_402_REASON_USER_OVER_QUOTA ||
+    isNoActiveSubscription402Body(body) ||
+    isWorkstreamBudgetReached402Body(body)
+  );
+}
+
 /**
  * Convenience predicate for callers that only need a boolean. Equivalent
  * to `getFactoryDisplayable402Body(error) !== null`.
@@ -944,6 +969,17 @@ export function isAuthenticationError(error: unknown): boolean {
   if (cause && isAuthenticationError(cause)) return true;
 
   return isHttpStatusError(error, 401);
+}
+
+/**
+ * Returns true when an error is a Factory billing or authentication denial
+ * (a Factory-displayable 402 or an authentication failure). Callers use this
+ * when a BYOK operation temporarily hops onto a Factory-managed fallback or
+ * compaction model so the Factory denial does not masquerade as the user's
+ * BYOK failure.
+ */
+export function isFactoryManagedBillingOrAuthError(error: unknown): boolean {
+  return isFactoryDisplayable402(error) || isAuthenticationError(error);
 }
 
 /** A custom model credential whose `${VAR}` is unset, raised before any request. */
@@ -1083,6 +1119,44 @@ export function isPossibleThinkingDisplayRejection(error: unknown): boolean {
   return THINKING_DISPLAY_REJECTION_PATTERN.test(
     extractErrorMessage(error) ?? ''
   );
+}
+
+const THINKING_BLOCK_BINDING_FIELD_PATTERN = /thinking\.block_binding/i;
+const THINKING_BLOCK_BINDING_BETA_PATTERN = /thinking-binding-controls/i;
+const THINKING_BLOCK_BINDING_REJECTION_PATTERN =
+  /block_binding|thinking-binding-controls/i;
+
+/**
+ * Whether an HTTP 400 error is Anthropic's preserved-thinking prefix-binding
+ * rejection instructing the caller to send `thinking.block_binding` with the
+ * `thinking-binding-controls` beta header.
+ */
+export function isThinkingBlockBindingRequiredError(error: unknown): boolean {
+  if (extractHttpStatus(error) !== 400) return false;
+  const message =
+    (error instanceof Error
+      ? LLMError.getLocalDiagnosticMessage(error)
+      : undefined) ?? extractErrorMessage(error);
+  if (!message) return false;
+  return (
+    THINKING_BLOCK_BINDING_FIELD_PATTERN.test(message) &&
+    THINKING_BLOCK_BINDING_BETA_PATTERN.test(message)
+  );
+}
+
+/**
+ * Whether an HTTP 400 error rejected a request that already carried
+ * `thinking.block_binding` (for example, a proxy rejecting the field or
+ * stripping the `thinking-binding-controls` beta header).
+ */
+export function isThinkingBlockBindingRejectionError(error: unknown): boolean {
+  if (extractHttpStatus(error) !== 400) return false;
+  const message =
+    (error instanceof Error
+      ? LLMError.getLocalDiagnosticMessage(error)
+      : undefined) ?? extractErrorMessage(error);
+  if (!message) return false;
+  return THINKING_BLOCK_BINDING_REJECTION_PATTERN.test(message);
 }
 
 /**
@@ -1551,6 +1625,14 @@ export function isTransientLlmFailureReason(
 }
 
 /**
+ * Whether an HTTP status is a deterministic client error that should not be
+ * retried. Request timeouts (408) and throttling (429) remain retryable.
+ */
+export function isNonRetryableClientStatus(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
+/**
  * Whether the same request is worth sending again, read from
  * {@link classifyLlmFailureReason}. The checks before the reason cover
  * deterministic failures whose reason they share with transient ones.
@@ -1575,10 +1657,7 @@ export function isRetryableLLMError(error: unknown): boolean {
   if (
     !(error instanceof LLMError) &&
     status !== undefined &&
-    status >= 400 &&
-    status < 500 &&
-    status !== 408 &&
-    status !== 429
+    isNonRetryableClientStatus(status)
   ) {
     return false;
   }

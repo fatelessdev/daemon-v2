@@ -30,6 +30,7 @@ import { getRuntimeAuthConfig } from '@/environment';
 import { agentEventBus, AgentEvent } from '@/events/AgentEventBus';
 import { buildSystemMessageBlocks } from '@/hooks/buildSystemMessageBlocks';
 import { getI18n } from '@/i18n';
+import { trackCustomModelUsage } from '@/llm-proxy/customModelUsage';
 import {
   canRotateProvider,
   getNextProvider,
@@ -167,6 +168,7 @@ const cliPlatform: Omit<SendMessagePlatform, 'llmProxyUrls'> = {
   isE2EMockEnabled: () => false,
   createProviderRoutingCacheActivityRecorder,
   recordCustomModelUsage,
+  trackCustomModelUsage,
   assertCustomModelUsageAllowed,
   // Each host's pre-turn join waits, within the cap, for this re-pull so the
   // next turn reads the policy it brings; the server judges that send.

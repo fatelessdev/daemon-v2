@@ -1,3 +1,4 @@
+import * as fs from 'fs';
 import * as path from 'path';
 
 import { logWarnOnce } from '@factory/logging';
@@ -93,6 +94,27 @@ export function getSpaceLayout(
     rejectedDir: path.join(syncDir, 'rejected'),
     revokedPath: path.join(syncDir, 'revoked.json'),
   };
+}
+
+/**
+ * Where this machine keeps the space's published copy of a session's
+ * transcript, or null when the space has none here: no space, a Prem space
+ * (no local copy), a space whose access was revoked, or a session not
+ * published to it.
+ */
+export function findPublishedTranscriptCopy(
+  spaceId: string | undefined,
+  sessionId: string
+): string | null {
+  if (!spaceId || !isContextId(spaceId)) return null;
+  // An id names one file; one with separators would resolve outside the space.
+  if (path.basename(sessionId) !== sessionId) return null;
+  const { sessionsDir, revokedPath } = getSpaceLayout(spaceId);
+  // Sync records a revocation before deleting the copy, and the deletion can
+  // fail, so a copy left behind is not one this machine may still read.
+  if (fs.existsSync(revokedPath)) return null;
+  const copy = path.join(sessionsDir, `${sessionId}.jsonl`);
+  return fs.existsSync(copy) ? copy : null;
 }
 
 /**

@@ -13,6 +13,8 @@ import {
 } from '@/components/common/menuListSelection';
 import { MouseTargetBox } from '@/components/common/MouseTargetBox';
 import { TextInput } from '@/components/common/TextInput';
+import { useDraft } from '@/hooks/permissionQueue';
+import type { ApprovalDraft } from '@/hooks/types';
 import { useKeypressHandler } from '@/hooks/useKeypressHandler';
 import { useTerminalDimensions } from '@/hooks/useTerminalDimensions';
 import { NamedKey } from '@/keyboard/enums';
@@ -33,6 +35,8 @@ interface MissionProposalConfirmationProps {
   onCancel: () => void;
   isFocused?: boolean;
   width?: number;
+  /** The approval's draft, which brings back a comment being written when the form is drawn anew. */
+  draft?: ApprovalDraft;
 }
 
 interface MenuItem {
@@ -47,12 +51,15 @@ export function MissionProposalConfirmation({
   onCancel,
   isFocused = true,
   width,
+  draft,
 }: MissionProposalConfirmationProps) {
   const { t } = useTranslation();
+  // Set, even empty, while the comment is being written.
+  const [draftComment, setComment] = useDraft(draft, 'comment');
+  const comment = draftComment ?? '';
   const [stage, setStage] = useState<'choose-option' | 'enter-comment'>(
-    'choose-option'
+    draftComment === undefined ? 'choose-option' : 'enter-comment'
   );
-  const [comment, setComment] = useState('');
   const sanitizedTitle = useMemo(
     () =>
       title === undefined
@@ -84,6 +91,7 @@ export function MissionProposalConfirmation({
       const action = selectedItem.action;
 
       if (action === MissionProposalAction.ApproveWithComment) {
+        setComment('');
         setStage('enter-comment');
         return;
       }
@@ -92,7 +100,7 @@ export function MissionProposalConfirmation({
       // (user might have started typing a comment, pressed ESC, then selected another option)
       onConfirm(action, undefined);
     },
-    [onConfirm, menuItems]
+    [onConfirm, menuItems, setComment]
   );
 
   const handleCommentSubmit = useCallback(() => {
@@ -128,11 +136,11 @@ export function MissionProposalConfirmation({
       // In enter-comment stage, only handle Esc to go back
       // TextInput handles all other input
       if (stage === 'enter-comment' && isKey(event, NamedKey.Escape)) {
-        setComment('');
+        setComment(undefined);
         setStage('choose-option');
       }
     },
-    [stage]
+    [stage, setComment]
   );
 
   useKeypressHandler(handleInput, { isActive: isFocused });

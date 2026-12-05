@@ -3,60 +3,60 @@
 
 import embeddedBinaryPath from './agent-browser' with { type: 'file' };
 import skillData_protected_vercel_deployments_SKILL_md from './skill-data/protected-vercel-deployments/SKILL.md.asset' with { type: 'file' };
-import skillData_dogfood_references_issue_taxonomy_md from './skill-data/dogfood/references/issue-taxonomy.md.asset' with { type: 'file' };
-import skillData_dogfood_SKILL_md from './skill-data/dogfood/SKILL.md.asset' with { type: 'file' };
-import skillData_dogfood_templates_dogfood_report_template_md from './skill-data/dogfood/templates/dogfood-report-template.md.asset' with { type: 'file' };
-import skillData_core_references_session_management_md from './skill-data/core/references/session-management.md.asset' with { type: 'file' };
+import skillData_vercel_sandbox_SKILL_md from './skill-data/vercel-sandbox/SKILL.md.asset' with { type: 'file' };
+import skillData_core_SKILL_md from './skill-data/core/SKILL.md.asset' with { type: 'file' };
+import skillData_core_references_authentication_md from './skill-data/core/references/authentication.md.asset' with { type: 'file' };
+import skillData_core_references_snapshot_refs_md from './skill-data/core/references/snapshot-refs.md.asset' with { type: 'file' };
+import skillData_core_references_proxy_support_md from './skill-data/core/references/proxy-support.md.asset' with { type: 'file' };
+import skillData_core_references_webgpu_md from './skill-data/core/references/webgpu.md.asset' with { type: 'file' };
 import skillData_core_references_streaming_md from './skill-data/core/references/streaming.md.asset' with { type: 'file' };
 import skillData_core_references_profiling_md from './skill-data/core/references/profiling.md.asset' with { type: 'file' };
-import skillData_core_references_snapshot_refs_md from './skill-data/core/references/snapshot-refs.md.asset' with { type: 'file' };
-import skillData_core_references_authentication_md from './skill-data/core/references/authentication.md.asset' with { type: 'file' };
-import skillData_core_references_webgpu_md from './skill-data/core/references/webgpu.md.asset' with { type: 'file' };
-import skillData_core_references_commands_md from './skill-data/core/references/commands.md.asset' with { type: 'file' };
+import skillData_core_references_session_management_md from './skill-data/core/references/session-management.md.asset' with { type: 'file' };
 import skillData_core_references_trust_boundaries_md from './skill-data/core/references/trust-boundaries.md.asset' with { type: 'file' };
-import skillData_core_references_proxy_support_md from './skill-data/core/references/proxy-support.md.asset' with { type: 'file' };
 import skillData_core_references_video_recording_md from './skill-data/core/references/video-recording.md.asset' with { type: 'file' };
-import skillData_core_SKILL_md from './skill-data/core/SKILL.md.asset' with { type: 'file' };
+import skillData_core_references_commands_md from './skill-data/core/references/commands.md.asset' with { type: 'file' };
 import skillData_core_templates_capture_workflow_sh from './skill-data/core/templates/capture-workflow.sh.asset' with { type: 'file' };
-import skillData_core_templates_form_automation_sh from './skill-data/core/templates/form-automation.sh.asset' with { type: 'file' };
 import skillData_core_templates_authenticated_session_sh from './skill-data/core/templates/authenticated-session.sh.asset' with { type: 'file' };
-import skillData_electron_SKILL_md from './skill-data/electron/SKILL.md.asset' with { type: 'file' };
-import skillData_webmcp_gen_SKILL_md from './skill-data/webmcp-gen/SKILL.md.asset' with { type: 'file' };
-import skillData_vercel_sandbox_SKILL_md from './skill-data/vercel-sandbox/SKILL.md.asset' with { type: 'file' };
-import skillData_derive_client_SKILL_md from './skill-data/derive-client/SKILL.md.asset' with { type: 'file' };
+import skillData_core_templates_form_automation_sh from './skill-data/core/templates/form-automation.sh.asset' with { type: 'file' };
 import skillData_agentcore_SKILL_md from './skill-data/agentcore/SKILL.md.asset' with { type: 'file' };
-import skillData_slack_references_slack_tasks_md from './skill-data/slack/references/slack-tasks.md.asset' with { type: 'file' };
+import skillData_dogfood_SKILL_md from './skill-data/dogfood/SKILL.md.asset' with { type: 'file' };
+import skillData_dogfood_references_issue_taxonomy_md from './skill-data/dogfood/references/issue-taxonomy.md.asset' with { type: 'file' };
+import skillData_dogfood_templates_dogfood_report_template_md from './skill-data/dogfood/templates/dogfood-report-template.md.asset' with { type: 'file' };
+import skillData_webmcp_gen_SKILL_md from './skill-data/webmcp-gen/SKILL.md.asset' with { type: 'file' };
+import skillData_derive_client_SKILL_md from './skill-data/derive-client/SKILL.md.asset' with { type: 'file' };
 import skillData_slack_SKILL_md from './skill-data/slack/SKILL.md.asset' with { type: 'file' };
+import skillData_slack_references_slack_tasks_md from './skill-data/slack/references/slack-tasks.md.asset' with { type: 'file' };
 import skillData_slack_templates_slack_report_template_md from './skill-data/slack/templates/slack-report-template.md.asset' with { type: 'file' };
+import skillData_electron_SKILL_md from './skill-data/electron/SKILL.md.asset' with { type: 'file' };
 
 export const AGENT_BROWSER_BINARY_SHA256 = 'f8e5f9294bd0da70dda61854f12004fd61c668cd682bfb600cdf6d0df73dea69';
 
 export const AGENT_BROWSER_EMBEDDED_FILES = [
   { outputName: 'agent-browser', embeddedPath: embeddedBinaryPath, mode: 0o755 },
   { outputName: "skill-data/protected-vercel-deployments/SKILL.md", embeddedPath: skillData_protected_vercel_deployments_SKILL_md },
-  { outputName: "skill-data/dogfood/references/issue-taxonomy.md", embeddedPath: skillData_dogfood_references_issue_taxonomy_md },
-  { outputName: "skill-data/dogfood/SKILL.md", embeddedPath: skillData_dogfood_SKILL_md },
-  { outputName: "skill-data/dogfood/templates/dogfood-report-template.md", embeddedPath: skillData_dogfood_templates_dogfood_report_template_md },
-  { outputName: "skill-data/core/references/session-management.md", embeddedPath: skillData_core_references_session_management_md },
+  { outputName: "skill-data/vercel-sandbox/SKILL.md", embeddedPath: skillData_vercel_sandbox_SKILL_md },
+  { outputName: "skill-data/core/SKILL.md", embeddedPath: skillData_core_SKILL_md },
+  { outputName: "skill-data/core/references/authentication.md", embeddedPath: skillData_core_references_authentication_md },
+  { outputName: "skill-data/core/references/snapshot-refs.md", embeddedPath: skillData_core_references_snapshot_refs_md },
+  { outputName: "skill-data/core/references/proxy-support.md", embeddedPath: skillData_core_references_proxy_support_md },
+  { outputName: "skill-data/core/references/webgpu.md", embeddedPath: skillData_core_references_webgpu_md },
   { outputName: "skill-data/core/references/streaming.md", embeddedPath: skillData_core_references_streaming_md },
   { outputName: "skill-data/core/references/profiling.md", embeddedPath: skillData_core_references_profiling_md },
-  { outputName: "skill-data/core/references/snapshot-refs.md", embeddedPath: skillData_core_references_snapshot_refs_md },
-  { outputName: "skill-data/core/references/authentication.md", embeddedPath: skillData_core_references_authentication_md },
-  { outputName: "skill-data/core/references/webgpu.md", embeddedPath: skillData_core_references_webgpu_md },
-  { outputName: "skill-data/core/references/commands.md", embeddedPath: skillData_core_references_commands_md },
+  { outputName: "skill-data/core/references/session-management.md", embeddedPath: skillData_core_references_session_management_md },
   { outputName: "skill-data/core/references/trust-boundaries.md", embeddedPath: skillData_core_references_trust_boundaries_md },
-  { outputName: "skill-data/core/references/proxy-support.md", embeddedPath: skillData_core_references_proxy_support_md },
   { outputName: "skill-data/core/references/video-recording.md", embeddedPath: skillData_core_references_video_recording_md },
-  { outputName: "skill-data/core/SKILL.md", embeddedPath: skillData_core_SKILL_md },
+  { outputName: "skill-data/core/references/commands.md", embeddedPath: skillData_core_references_commands_md },
   { outputName: "skill-data/core/templates/capture-workflow.sh", embeddedPath: skillData_core_templates_capture_workflow_sh },
-  { outputName: "skill-data/core/templates/form-automation.sh", embeddedPath: skillData_core_templates_form_automation_sh },
   { outputName: "skill-data/core/templates/authenticated-session.sh", embeddedPath: skillData_core_templates_authenticated_session_sh },
-  { outputName: "skill-data/electron/SKILL.md", embeddedPath: skillData_electron_SKILL_md },
-  { outputName: "skill-data/webmcp-gen/SKILL.md", embeddedPath: skillData_webmcp_gen_SKILL_md },
-  { outputName: "skill-data/vercel-sandbox/SKILL.md", embeddedPath: skillData_vercel_sandbox_SKILL_md },
-  { outputName: "skill-data/derive-client/SKILL.md", embeddedPath: skillData_derive_client_SKILL_md },
+  { outputName: "skill-data/core/templates/form-automation.sh", embeddedPath: skillData_core_templates_form_automation_sh },
   { outputName: "skill-data/agentcore/SKILL.md", embeddedPath: skillData_agentcore_SKILL_md },
-  { outputName: "skill-data/slack/references/slack-tasks.md", embeddedPath: skillData_slack_references_slack_tasks_md },
+  { outputName: "skill-data/dogfood/SKILL.md", embeddedPath: skillData_dogfood_SKILL_md },
+  { outputName: "skill-data/dogfood/references/issue-taxonomy.md", embeddedPath: skillData_dogfood_references_issue_taxonomy_md },
+  { outputName: "skill-data/dogfood/templates/dogfood-report-template.md", embeddedPath: skillData_dogfood_templates_dogfood_report_template_md },
+  { outputName: "skill-data/webmcp-gen/SKILL.md", embeddedPath: skillData_webmcp_gen_SKILL_md },
+  { outputName: "skill-data/derive-client/SKILL.md", embeddedPath: skillData_derive_client_SKILL_md },
   { outputName: "skill-data/slack/SKILL.md", embeddedPath: skillData_slack_SKILL_md },
+  { outputName: "skill-data/slack/references/slack-tasks.md", embeddedPath: skillData_slack_references_slack_tasks_md },
   { outputName: "skill-data/slack/templates/slack-report-template.md", embeddedPath: skillData_slack_templates_slack_report_template_md },
+  { outputName: "skill-data/electron/SKILL.md", embeddedPath: skillData_electron_SKILL_md },
 ] as const;

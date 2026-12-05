@@ -299,6 +299,7 @@ export async function startPullRequestLayerManifestGeneration({
     const initializeParams: InitializeSessionParams = {
       machineId: LOCAL_MACHINE_ID,
       sessionId: params.sessionId,
+      heldBySender: registry.heldBySender,
       cwd,
       autoRejectPermissionRequests: true,
       disableBuiltinSkills: false,

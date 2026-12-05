@@ -7,8 +7,8 @@ import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 
 import { getProcessEnvironmentVariable } from '../../environment/src';
-import { isProcessAlive } from '../../file-lock/src';
 import { UNKNOWN_START_TOKEN } from '../../host/src/constants';
+import { isProcessAlive } from '../../host/src/hostProcess';
 import {
   readParentPid,
   readProcessIdentity,

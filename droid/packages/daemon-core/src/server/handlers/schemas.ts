@@ -4,10 +4,7 @@ import {
   AutomationCreatedBySchema,
   AutomationTemplateId,
 } from '@factory/common/automations';
-import {
-  LocallyPersistedContentBlockSchema,
-  SessionListingMessageEventSchema,
-} from '@factory/common/session';
+import { ImportableMessageEventSchema } from '@factory/common/session/jsonl';
 
 import type { ProviderPullRequest } from './types';
 
@@ -123,23 +120,6 @@ export const GitLabMergeRequestListSchema: PullRequestLookupListSchema =
         })
       )
   );
-
-/**
- * A message row the new session's CLI can write, load, and append after:
- * every block parses as a persisted block, and a `seq` the next append
- * counts up from stays a safe integer.
- */
-export const ImportableMessageEventSchema =
-  SessionListingMessageEventSchema.extend({
-    id: z.string(),
-    seq: z.number().int().nonnegative().safe().optional(),
-    message: SessionListingMessageEventSchema.shape.message.extend({
-      content: z.union([
-        z.string(),
-        z.array(LocallyPersistedContentBlockSchema),
-      ]),
-    }),
-  });
 
 /**
  * One event of a history a new session can start with: a message row, or any

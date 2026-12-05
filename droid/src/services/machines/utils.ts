@@ -10,6 +10,7 @@ import {
   type Computer,
 } from '@factory/common/api/v0/computers';
 import { ConnectionFailureError } from '@factory/daemon-sdk/session';
+import { HostIdSchema } from '@factory/droid-sdk-core/protocol/host';
 import { logWarn } from '@factory/logging';
 import { getAuthedUser } from '@factory/runtime/auth';
 import {
@@ -25,11 +26,12 @@ import {
   isByomProvider,
   tryNormalizeComputerName,
 } from '@factory/utils/computers';
-import { assertNever } from '@factory/utils/errors';
+import { assertNever, getErrorCode } from '@factory/utils/errors';
 import { isOpenComputeProviderType } from '@factory/utils/opencompute';
 import { isOwningServicePrincipal } from '@factory/utils/organization/computers/utils';
 
 import { getComputerById } from '@/api/computer';
+import { getHttpStatus } from '@/api/schemas';
 import type { BackendSessionRow } from '@/api/types';
 import { getEnv, getRuntimeAuthConfig } from '@/environment';
 import {
@@ -48,6 +50,8 @@ import {
   MachineState,
 } from '@/services/machines/enums';
 import type {
+  ComputerReadPlan,
+  ComputerReference,
   LocalMachineIdentity,
   MachineEntry,
   MachineError,
@@ -176,6 +180,70 @@ export function isRowOnAnotherMachine(
   if (row.hostId && row.hostId === identity.hostId) return false;
   if (row.computerId && row.computerId === identity.computerId) return false;
   return Boolean(row.hostId || row.computerId);
+}
+
+/**
+ * The references a computer list can't place a session on: those on another
+ * machine whose host has no computer among `live`, or, named by no host,
+ * whose computer `live` lacks. A host outranks the computer recorded with it
+ * (see `createRemoteMachineResolver`), which may be gone or registered on
+ * another host now, with another registered on its host since: so one named
+ * with such a host is unplaced even when `live` holds its computer, and
+ * then names the host alone.
+ */
+export function selectUnplacedReferences({
+  references,
+  localIdentity,
+  live,
+}: {
+  references: readonly ComputerReference[];
+  localIdentity: LocalMachineIdentity;
+  live: readonly Computer[];
+}): ComputerReference[] {
+  const liveIds = new Set(live.map(({ id }) => id));
+  const liveHostIds = new Set(live.map(({ hostId }) => hostId));
+  return references.flatMap((reference) => {
+    if (!isRowOnAnotherMachine(reference, localIdentity)) return [];
+    const { hostId, computerId } = reference;
+    const held = Boolean(computerId && liveIds.has(computerId));
+    if (!hostId) return held ? [] : [reference];
+    if (liveHostIds.has(hostId)) return [];
+    return [held ? { hostId } : reference];
+  });
+}
+
+/**
+ * What reads the computers these references name: a list of every computer
+ * on each host, and a read by id of each computer named without one. A host
+ * id the list route would refuse names no host: the route refuses every host
+ * sent with it.
+ */
+export function planComputerReads(
+  references: readonly ComputerReference[]
+): ComputerReadPlan {
+  const hostIds = new Set<string>();
+  const computerIds = new Set<string>();
+  for (const { hostId, computerId } of references) {
+    if (hostId && HostIdSchema.safeParse(hostId).success) hostIds.add(hostId);
+    else if (computerId) computerIds.add(computerId);
+  }
+  return { hostIds: [...hostIds], computerIds: [...computerIds] };
+}
+
+/**
+ * What of a failure is logged: not the error itself, as a refused backend
+ * request's message carries the response's text.
+ */
+export function describeFailure(error: unknown): {
+  statusCode: number | undefined;
+  errorName: string;
+  errnoCode: string | undefined;
+} {
+  return {
+    statusCode: getHttpStatus(error),
+    errorName: error instanceof Error ? error.name : typeof error,
+    errnoCode: getErrorCode(error),
+  };
 }
 
 /**

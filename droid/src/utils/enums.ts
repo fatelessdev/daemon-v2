@@ -35,6 +35,7 @@ export enum GuidelineReadStatus {
 export enum GuidelineTag {
   Coding = 'coding_guidelines',
   Design = 'design_guidelines',
+  Review = 'review_guidelines',
 }
 
 /** Why an existing guideline (AGENTS.md / design.md) candidate was not loaded. */
@@ -44,6 +45,15 @@ export enum GuidelineSkipReason {
   OutsideDirectory = 'outside_directory',
   BrokenSymlink = 'broken_symlink',
   NotRegularFile = 'not_regular_file',
+}
+
+/** How far the discovery of repositories below a session folder got. */
+export enum NestedRepositoryDiscoveryStatus {
+  /** The session folder is a repository, so nothing below it is scanned. */
+  NotApplicable = 'not_applicable',
+  Complete = 'complete',
+  /** The wait lapsed; what discovery finds later registers when it finishes. */
+  DeadlineExceeded = 'deadline_exceeded',
 }
 
 /** Which session path a disk entry in the environment block measures. */
@@ -357,7 +367,6 @@ export enum SettingsModelChangeOrigin {
   ModelPicker = 'model-picker',
   DefaultSettings = 'default-settings',
   ModelCycle = 'model-cycle',
-  EffortCycle = 'effort-cycle',
   ExecRestore = 'exec-restore',
 }
 export enum CloudPreferencesStartup {
@@ -441,6 +450,8 @@ export enum ToolRowTone {
 export enum ToolCallOutcome {
   /** Refused before it ran, with a reason of its own: no failure. */
   Rejected = 'rejected',
+  /** Cut off by a hook's stop, before or while it ran: no failure. */
+  HookStopped = 'hookStopped',
 }
 
 /** The gutter of a Concise step row that draws lines under its header. */
@@ -499,7 +510,32 @@ export enum ToolRunClauseKind {
   Other = 'other',
 }
 
+/** How a Minimal clause reads; one whose calls all wait on a review is unrun. */
+export enum ToolRunClauseTense {
+  Past = 'past',
+  Present = 'present',
+  Unrun = 'unrun',
+}
+
 export enum ModelRefusalReason {
   Unknown = 'unknown',
   PolicyBlocked = 'policy_blocked',
+}
+
+/** Why a new session cannot load an entry of `preloadToolIds`. */
+export enum PreloadToolIdsRefusal {
+  /** Not `mcp:<server>/<tool>`. */
+  Malformed = 'malformed',
+  /**
+   * Its server has no live tool list by the create's deadline: it is still
+   * connecting, failed, or is not configured.
+   */
+  Unlisted = 'unlisted',
+  /** Its server listed no such tool. */
+  Unknown = 'unknown',
+  /**
+   * The session does not offer it to its model: its restrict or disabled
+   * list removes it, or a connected connector covers it.
+   */
+  Removed = 'removed',
 }

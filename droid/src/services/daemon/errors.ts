@@ -28,6 +28,21 @@ export class TaskModelRefusalError extends MetaError {
   }
 }
 
+/**
+ * The session's in-process turn host let go of the session (its process is
+ * exiting or it hosts another session) before a completion it held settled.
+ * The completion is still owed; the next attempt goes to the daemon.
+ */
+export class SessionTurnHostReleasedError extends MetaError {
+  constructor() {
+    super(
+      'Session turn host unregistered before background completion settled'
+    );
+    Object.setPrototypeOf(this, SessionTurnHostReleasedError.prototype);
+    this.name = 'SessionTurnHostReleasedError';
+  }
+}
+
 /** Typed watchdog outcome so callers can map inactivity without parsing text. */
 export class ChildSessionInactivityError extends MetaError {
   readonly sessionId: string;

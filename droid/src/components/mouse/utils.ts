@@ -1151,6 +1151,8 @@ function isCopyMargin(left: string, signs: string): boolean {
   );
 }
 
+const CUT_LINE_ELLIPSIS = '...';
+
 /**
  * Where the text `row`, a frame row's text as {@link getFrameRowText} reads
  * it, draws of `line` from `offset` on: the column it starts at, its first
@@ -1162,7 +1164,8 @@ function placeCopyRow(
   row: string,
   line: string,
   offset: number,
-  sign?: string
+  sign?: string,
+  cut = false
 ):
   | { column: number; end: number; from: number; to: number; join?: string }
   | undefined {
@@ -1183,6 +1186,29 @@ function placeCopyRow(
       return to >= line.length
         ? placed
         : { ...placed, join: line.slice(stop, to) };
+    }
+  }
+  // A line cut short to fit, as a narrow opened Edit's, ends its last row in
+  // an ellipsis in place of the rest, which copies as drawn. Only where
+  // `cut`, as a line may end a row in a literal ellipsis too.
+  if (!cut) return undefined;
+  for (let column = 0; column < row.length; column++) {
+    if (!startsCopyText(row, column, sign?.trim() ?? '')) continue;
+    for (const end of ends) {
+      const drawn = end.slice(column);
+      const kept = drawn.slice(0, -CUT_LINE_ELLIPSIS.length);
+      if (
+        kept !== '' &&
+        drawn.endsWith(CUT_LINE_ELLIPSIS) &&
+        piece.startsWith(kept)
+      ) {
+        return {
+          column,
+          end: column + drawn.length - 1,
+          from,
+          to: line.length,
+        };
+      }
     }
   }
   return undefined;
@@ -1265,8 +1291,8 @@ export function alignMouseCopyRows(
   // A row searched for among the lines draws only margin before the line it
   // starts: text there is the rest of a line whose start is out of view,
   // which matching a later line past it would leave out.
-  const placeStart = (row: string, line: number) => {
-    const placed = placeCopyRow(row, texts[line]!, 0, signOf(line));
+  const placeStart = (row: string, line: number, cut = false) => {
+    const placed = placeCopyRow(row, texts[line]!, 0, signOf(line), cut);
     return placed && isCopyMargin(row.slice(0, placed.column), signs)
       ? placed
       : undefined;
@@ -1286,6 +1312,21 @@ export function alignMouseCopyRows(
   // in turn confirm it, as a repeated line can lead to the wrong one.
   let unanchored = false;
   let unique = true;
+  // What is left of a numbered blank line of spaces too long for its row,
+  // wrapped onto rows of only spaces past `wrapIndent`.
+  let wrappedSpaces = 0;
+  let wrapIndent = 0;
+  // Where a signed line's text starts, past its numbers and sign, once a row
+  // whose line rows in view above fix has shown it: a numbered blank line
+  // draws nothing from there on.
+  let textColumn: number | undefined;
+  // Loose rows of only line numbers and a sign, read as blank lines until a
+  // row below fixes them, which copy as drawn where it does not.
+  let numberedLoose = new Set<number>();
+  const settleNumberedLoose = () => {
+    for (const index of numberedLoose) layouts[index] = undefined;
+    numberedLoose = new Set();
+  };
   const blank = (line: number, content: number): MouseCopyLayout => {
     const { prefix } = lines[line]!;
     at = { line: line + 1, offset: 0 };
@@ -1319,10 +1360,22 @@ export function alignMouseCopyRows(
       at = undefined;
       anchored = false;
       loose = [];
+      settleNumberedLoose();
+      wrappedSpaces = 0;
       layouts.push(undefined);
       continue;
     }
     const row = getCellsText(cells);
+    if (wrappedSpaces > 0 && row.trim() === '') {
+      wrappedSpaces -= Math.max(1, row.length - wrapIndent);
+      layouts.push({
+        region,
+        kind: MouseCopyRegionKind.Decoration,
+        content: 0,
+      });
+      continue;
+    }
+    wrappedSpaces = 0;
     const expected = at?.offset === 0 ? texts[at.line] : undefined;
     // A frame's blank line: only its sides.
     const side = /^\s*[|│]\s+[|│]\s*$/.test(row) ? row.search(/[|│]/) : -1;
@@ -1355,35 +1408,94 @@ export function alignMouseCopyRows(
       layouts.push(blank(at.line, 0));
       continue;
     }
+    // A diff's blank line, numbered: only its line numbers and sign, which
+    // its own sign ends, after a space, until a row shows where text starts,
+    // as digits or a run of dashes there would read as margin too. Before any
+    // line is read, with no row out of view above, it is the first line. Its
+    // sign copies where the selection starts on or before it.
+    const blankLine =
+      at !== undefined ? at.line : anchored && next === 0 ? 0 : undefined;
+    const margin = row.trimEnd();
+    if (
+      blankLine !== undefined &&
+      (at === undefined || at.offset === 0) &&
+      texts[blankLine]?.trim() === '' &&
+      lines[blankLine]?.prefix !== undefined &&
+      isCopyMargin(row, signs) &&
+      (textColumn === undefined
+        ? margin.endsWith(` ${lines[blankLine]!.prefix!.trim()}`) &&
+          lines[blankLine]!.prefix!.trim() !== ''
+        : margin.length <= textColumn)
+    ) {
+      wrapIndent = margin.length;
+      wrappedSpaces = texts[blankLine]!.length - (row.length - wrapIndent);
+      layouts.push(blank(blankLine, wrapIndent - 1));
+      continue;
+    }
     // A frame's blank line, where a blank line is expected.
     if (side >= 0 && expected?.trim() === '' && at !== undefined) {
       layouts.push(blank(at.line, side + 1));
       continue;
     }
     let line = at?.line;
+    const atText = at === undefined ? undefined : texts[at.line];
     let placed =
-      at && texts[at.line] !== undefined
-        ? placeCopyRow(row, texts[at.line]!, at.offset, signOf(at.line))
+      at && atText !== undefined
+        ? placeCopyRow(row, atText, at.offset, signOf(at.line))
         : undefined;
     const candidates =
       (!placed && (at === undefined || at.offset === 0)) ||
       (!anchored && at?.offset === 0)
         ? findCandidates(row)
         : [];
-    if (placed) {
-      unanchored &&= !unique || at?.offset !== 0;
-    } else {
-      for (const index of candidates) {
-        placed = placeStart(row, index);
-        if (placed) {
-          line = index;
-          unanchored = !anchored;
-          unique = !candidates.some(
-            (other) => other !== index && placeStart(row, other) !== undefined
-          );
-          break;
-        }
+    // A row a line draws whole wins over one it draws cut short, which a
+    // line out of view starting the same may otherwise take. Below a row out
+    // of view, a row is never read as cut short: it may be the rest of a line
+    // whose start is out of view.
+    let cut = false;
+    let fromAt = placed !== undefined;
+    for (const pass of placed ? [] : anchored ? [false, true] : [false]) {
+      if (pass && at && atText !== undefined) {
+        placed = placeCopyRow(row, atText, at.offset, signOf(at.line), true);
+        fromAt = placed !== undefined;
       }
+      for (const index of placed ? [] : candidates) {
+        placed = placeStart(row, index, pass);
+        if (!placed) continue;
+        line = index;
+        unanchored = !anchored;
+        unique = !candidates.some(
+          (other) =>
+            other !== index && placeStart(row, other, pass) !== undefined
+        );
+        break;
+      }
+      if (placed) {
+        cut = pass;
+        break;
+      }
+    }
+    if (fromAt) unanchored &&= !unique || at?.offset !== 0;
+    // A row of only line numbers and maybe a sign below rows out of view, as
+    // a numbered blank line draws, is one until a row below fixes it.
+    const numbered = row.trimEnd();
+    if (
+      (!placed || line === undefined) &&
+      at === undefined &&
+      !anchored &&
+      signs !== '' &&
+      isCopyMargin(row, signs) &&
+      /\d/.test(numbered) &&
+      (/\d$/.test(numbered) || / \S$/.test(numbered))
+    ) {
+      numberedLoose.add(layouts.length);
+      loose = [...loose, { index: layouts.length, row }];
+      layouts.push({
+        region,
+        kind: MouseCopyRegionKind.Blank,
+        content: /\d$/.test(numbered) ? numbered.length : numbered.length - 1,
+      });
+      continue;
     }
     if (!placed || line === undefined) {
       at = undefined;
@@ -1403,7 +1515,7 @@ export function alignMouseCopyRows(
         (index) =>
           index !== line &&
           lines[index]!.prefix !== source.prefix &&
-          placeStart(row, index) !== undefined
+          placeStart(row, index, cut) !== undefined
       );
     if (ambiguous) {
       loose =
@@ -1417,19 +1529,24 @@ export function alignMouseCopyRows(
         const layout = layouts[index];
         const { prefix } = lines[above] ?? {};
         const text = texts[above];
+        const sign = numberedLoose.has(index) ? drawn.trimEnd().at(-1)! : '';
         if (
           !layout ||
           text === undefined ||
           (layout.kind === MouseCopyRegionKind.Blank
-            ? text.trim() !== ''
+            ? text.trim() !== '' ||
+              (numberedLoose.has(index) &&
+                (prefix?.trim() ?? '') !== (/\d/.test(sign) ? '' : sign))
             : !placeCopyRow(drawn, text, 0, signOf(above)))
         ) {
           break;
         }
+        numberedLoose.delete(index);
         if (prefix !== undefined) layouts[index] = { ...layout, prefix };
         above--;
       }
       loose = [];
+      settleNumberedLoose();
     }
     // A line's first row draws its indent too, where the cells left of it are blank.
     const indent = first ? placed.from : 0;
@@ -1439,6 +1556,9 @@ export function alignMouseCopyRows(
       row.slice(placed.column - indent, placed.column).trim() === ''
         ? placed.column - indent
         : placed.column;
+    if (first && source.prefix !== undefined && !unanchored) {
+      textColumn = content;
+    }
     layouts.push({
       region,
       kind: source.kind,
@@ -1456,6 +1576,7 @@ export function alignMouseCopyRows(
         : { line, offset: placed.to };
     next = at.line;
   }
+  settleNumberedLoose();
   return layouts;
 }
 

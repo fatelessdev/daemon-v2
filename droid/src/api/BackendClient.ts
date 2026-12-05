@@ -2,6 +2,7 @@ import { BackendRoute } from '@factory/common/api/backend';
 import { LlmProxyPath } from '@factory/common/api/llm-proxy';
 import { McpCatalogPath } from '@factory/common/api/mcp-catalog';
 import { McpOAuthVaultPath } from '@factory/common/api/mcp-oauth-vault';
+import { UserMcpServersPath } from '@factory/common/api/mcp-servers/user';
 import {
   PR_AUTOFIX_BRANCH_PULL_REQUESTS_ENDPOINT,
   PR_AUTOFIX_MISSIONS_ENDPOINT,
@@ -226,6 +227,17 @@ function requirePremVault(): never {
   );
 }
 
+/**
+ * The hosted path of the user servers (cloud) list. Only Prem keeps a
+ * member's user servers (cloud), so a client that has not resolved its Prem
+ * host fails before sending.
+ */
+function requirePremUserMcpServers(): never {
+  throw new MetaError(
+    'The user servers (cloud) list needs the Prem host, which this client has not resolved'
+  );
+}
+
 const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
   [BackendRoute.HostedEmbeddings]: {
     method: 'POST',
@@ -319,6 +331,13 @@ const BACKEND_ROUTES: Record<BackendRoute, BackendRouteDefinition> = {
     hosted: requirePremVault,
     prem: () => McpOAuthVaultPath.Token,
     // Customer-hosted Prem keeps the vault off until it is supported there.
+    managedPremOnly: true,
+  },
+  [BackendRoute.UserMcpServersList]: {
+    method: 'GET',
+    hosted: requirePremUserMcpServers,
+    prem: () => UserMcpServersPath.Collection,
+    // The same deployments as the vault, which signs in to these servers.
     managedPremOnly: true,
   },
   [BackendRoute.CreateSession]: {

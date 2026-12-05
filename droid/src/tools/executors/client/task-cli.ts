@@ -9,6 +9,7 @@ import {
   SESSION_TAG_MISSION_V2_SUBAGENT,
   SESSION_TAG_REMOTE_DELEGATIONS,
   SESSION_TAG_READ_ONLY,
+  SESSION_TAG_REVIEW_GUIDELINES_CONTEXT,
   SESSION_TAG_SUBAGENT,
   ToolExecutionErrorType,
   type AgentTurnOutcomeEvent,
@@ -18,6 +19,7 @@ import {
   type CustomDroid,
   type DroidModel,
 } from '@factory/common/settings';
+import { JsonRpcRequestError } from '@factory/daemon-sdk';
 import { SessionNotFoundError } from '@factory/daemon-sdk/session';
 import {
   AUTOMATION_WRITE_TOOL_IDS,
@@ -32,6 +34,10 @@ import {
   ClientToolExecutor,
   DraftToolFeedback,
 } from '@factory/droid-core/tools/types';
+import {
+  type DaemonInitializeSessionRequestParams,
+  type DaemonLoadSessionRequestParams,
+} from '@factory/droid-sdk-core/protocol/daemon';
 import {
   AgentTurnCompletionReason,
   DroidWorkingState,
@@ -50,6 +56,9 @@ import {
 import {
   AutonomyLevel,
   DroidInteractionMode,
+  InternalErrorDataSchema,
+  JsonRpcErrorCode,
+  JsonRpcInternalErrorReason,
   type ToolExecutionMode,
 } from '@factory/droid-sdk-core/protocol/shared';
 import { logException, logInfo, logWarn, Metrics } from '@factory/logging';
@@ -75,9 +84,10 @@ import {
 } from '@factory/utils/session';
 
 import { getClientRequestAttribution } from '@/api/config';
+import { requiresOrgPolicy } from '@/environment';
 import { AgentEvent, agentEventBus } from '@/events/AgentEventBus';
 import type { TurnCompletion } from '@/exec/types';
-import { resolveSystemPromptOverride } from '@/hooks/buildSystemMessageBlocks';
+import { resolveSubagentSystemPromptAppend } from '@/hooks/buildSystemMessageBlocks';
 import {
   FUSION_CHECK_LINE_PRECEDENCE_NOTE,
   FUSION_SIDEKICK_RULES_WAIT_BY_REPLY,
@@ -189,6 +199,7 @@ import {
 } from '@/utils/sessionStateProgress';
 import { generateUUID } from '@/utils/uuid';
 
+import type { SessionToolLists } from '@factory/common/session/settings';
 import type { SessionTagsUpdate } from '@factory/daemon-sdk';
 import type { ReasoningEffort } from '@factory/droid-sdk-core/protocol/llm';
 
@@ -318,6 +329,11 @@ interface StreamJsonRpcTaskConfig {
    */
   restrictToolIds?: string[];
   /**
+   * The resuming parent's current tool lists, set only on a resume: they
+   * bring the child's saved lists under the parent's before it runs.
+   */
+  parentToolLists?: Required<SessionToolLists>;
+  /**
    * The parent's explicit tool execution mode, forwarded so a new child
    * follows the same deliberate choice instead of resolving one from its own
    * model. Absent when the parent's mode is model-resolved, and never set for
@@ -388,7 +404,7 @@ function buildSubagentSystemPrompt(
   droidSystemPrompt: string,
   contract: string,
   parentIsInSpecMode: boolean,
-  parentSystemPrompt: SystemPromptConfig | undefined
+  parentAppend: string | undefined
 ): string {
   // Per-machine and per-turn details stay in the child's own
   // formatSystemReminder, so identical inputs produce identical,
@@ -404,14 +420,8 @@ function buildSubagentSystemPrompt(
         ]
       : []),
   ].join('\n');
-  // A replacement string is the parent's own base prompt, which the child's
-  // persona stands in for; only a preset append extends every Droid prompt.
   // The CLI append is left to the child's runtime, which applies it per turn.
-  return resolveSystemPromptOverride({
-    systemPrompt:
-      typeof parentSystemPrompt === 'object' ? parentSystemPrompt : undefined,
-    systemPromptOverride: childPrompt,
-  });
+  return parentAppend ? `${childPrompt}\n\n${parentAppend}` : childPrompt;
 }
 
 function buildForwardedImageSection(
@@ -523,6 +533,11 @@ function withInheritedSubagentTags(
   const isLocalOnly = parentTags?.some(
     (tag) => tag.name === SESSION_TAG_LOCAL_ONLY
   );
+  const hasReviewGuidelinesContext =
+    parentTags?.some(
+      (tag) => tag.name === SESSION_TAG_REVIEW_GUIDELINES_CONTEXT
+    ) === true &&
+    !tags.some((tag) => tag.name === SESSION_TAG_REVIEW_GUIDELINES_CONTEXT);
   return [
     ...tags,
     ...(delegationTag ? [delegationTag] : []),
@@ -533,6 +548,9 @@ function withInheritedSubagentTags(
             getSessionWorkstreamId(parentTags, parentSessionId)
           ),
         ]
+      : []),
+    ...(hasReviewGuidelinesContext
+      ? [{ name: SESSION_TAG_REVIEW_GUIDELINES_CONTEXT }]
       : []),
     ...(runContext ? [buildAutomationRunContextTag(runContext)] : []),
   ];
@@ -559,58 +577,51 @@ function isSameTag(
   );
 }
 
-interface ToolLists {
-  restrictToolIds?: string[];
-  disabledToolIds?: string[];
-}
-
-// Matches no tool: an empty restrict list means unrestricted, but a non-empty
-// one whose entries are all unregistered restricts the session to nothing.
-const NO_TOOLS_RESTRICT_SELECTOR = '__no-tools__';
+const isSameToolIdList = (left: string[], right: string[]) =>
+  left.length === right.length &&
+  left.every((id, index) => id === right[index]);
 
 /**
- * The tool-list settings that bring a resumed child under its resuming
- * parent's ceiling, holding only the lists that change. Disabled lists are
- * unioned, so a droid's own scoping survives. Restrict lists intersect on
- * raw selectors, so differently spelled selectors for one tool drop out.
- * Plain tool IDs compare case-insensitively, as tool lookup does; `MCP:`
- * selectors compare exactly because MCP tool names match case-sensitively.
+ * The tool-list settings that put a resumed child under its resuming parent's
+ * current lists the way a new child is put under them, holding only the lists
+ * that change. The child takes the parent's restrict list as its own, and its
+ * opt-in grants are derived again from the parent's grant for the tools its
+ * droid lists. Disabled lists are unioned instead: the child's list carries
+ * its droid's own scoping, which a resume has no droid definition to rebuild.
  */
 function getResumedChildToolListUpdates({
   child,
   parent,
 }: {
-  child: ToolLists;
-  parent: ToolLists;
-}): ToolLists {
+  child: SessionToolLists;
+  parent: Required<SessionToolLists>;
+}): SessionToolLists {
   const childDisabled = child.disabledToolIds ?? [];
-  const addedDisabled = [...new Set(parent.disabledToolIds ?? [])].filter(
+  const addedDisabled = [...new Set(parent.disabledToolIds)].filter(
     (id) => !childDisabled.includes(id)
   );
-  const parentRestrict = parent.restrictToolIds ?? [];
-  const childRestrict = child.restrictToolIds ?? [];
-  const selectorKey = (id: string) =>
-    id.toLowerCase().startsWith('mcp:') ? id : id.toLowerCase();
-  const parentSelectors = new Set(parentRestrict.map(selectorKey));
-  const keptRestrict = childRestrict.filter((id) =>
-    parentSelectors.has(selectorKey(id))
-  );
-  const nextRestrict =
-    parentRestrict.length === 0
-      ? childRestrict
-      : childRestrict.length === 0
-        ? parentRestrict
-        : keptRestrict.length > 0
-          ? keptRestrict
-          : [NO_TOOLS_RESTRICT_SELECTOR];
-  const restrictChanged =
-    nextRestrict.length !== childRestrict.length ||
-    nextRestrict.some((id, index) => id !== childRestrict[index]);
+  const childEnabled = child.enabledToolIds ?? [];
+  const listedTools = DroidValidator.withoutListedGrantedToolIds(childEnabled);
+  const nextEnabled = [
+    ...listedTools,
+    ...DroidValidator.getListedGrantedToolIds(
+      listedTools,
+      parent.enabledToolIds
+    ),
+  ];
   return {
     ...(addedDisabled.length > 0 && {
       disabledToolIds: [...childDisabled, ...addedDisabled],
     }),
-    ...(restrictChanged && { restrictToolIds: nextRestrict }),
+    ...(!isSameToolIdList(
+      child.restrictToolIds ?? [],
+      parent.restrictToolIds
+    ) && {
+      restrictToolIds: parent.restrictToolIds,
+    }),
+    ...(!isSameToolIdList(childEnabled, nextEnabled) && {
+      enabledToolIds: nextEnabled,
+    }),
   };
 }
 
@@ -847,7 +858,33 @@ function resolveForegroundSubagentOutcome({
   }
 }
 
+/**
+ * The delegation message for a daemon's refusal to start a Task child without
+ * its organization's policy, or undefined for any other failure. A credential
+ * the policy request rejected is refused with the code of the daemon's own
+ * authentication failures, and told apart by the refusal's reason.
+ */
+function orgPolicyRefusalOf(
+  error: JsonRpcRequestError
+): 'orgPolicyUnconfirmed' | 'credentialRejected' | undefined {
+  if (
+    InternalErrorDataSchema.safeParse(error.error.data).data?.reason !==
+    JsonRpcInternalErrorReason.OrgPolicyUnconfirmed
+  ) {
+    return undefined;
+  }
+  return error.error.code === JsonRpcErrorCode.AUTHENTICATION_ERROR
+    ? 'credentialRejected'
+    : 'orgPolicyUnconfirmed';
+}
+
 type TaskCliResult = string | Record<string, unknown> | ToolStreamingUpdate;
+
+/** The fields every open of a Task child carries, in both daemon opens. */
+type ChildOpen = Pick<
+  DaemonInitializeSessionRequestParams & DaemonLoadSessionRequestParams,
+  'sessionId' | 'requireOrgPolicy'
+>;
 
 export class TaskCliExecutor implements ClientToolExecutor<
   CliClientSpecificToolDependencies,
@@ -1066,7 +1103,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
       yield {
         type: DraftToolFeedbackType.Result,
         isError: true,
-        errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+        errorType: delegationRejection.errorType,
         llmError: delegationRejection.llmError,
         userError: delegationRejection.userError,
       };
@@ -1108,16 +1145,25 @@ export class TaskCliExecutor implements ClientToolExecutor<
 
   /**
    * Map a Task depth/lineage `MetaError`, or a daemon's refusal to start the
-   * child at its session limit, to model-facing guidance plus a localized user
-   * message, or undefined when the error is unrelated. Keeps the fixed reason
-   * code for control flow while rendering a translated, content-free message.
+   * child (at its session limit, or for want of the organization's policy or
+   * a credential it accepts) to model-facing guidance, a localized user
+   * message and the type the failure is reported under, or undefined when the
+   * error is unrelated. Keeps the fixed reason code for control flow while
+   * rendering a translated, content-free message.
    */
-  private static describeDelegationRejection(
-    error: unknown
-  ): { llmError: string; userError: string } | undefined {
+  private static describeDelegationRejection(error: unknown):
+    | {
+        llmError: string;
+        userError: string;
+        errorType: ToolExecutionErrorType;
+      }
+    | undefined {
     const t = getI18n().t;
     if (error instanceof TaskModelRefusalError) {
-      return error.refusal;
+      return {
+        ...error.refusal,
+        errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+      };
     }
     if (isDaemonSessionLimitRefusal(error)) {
       // The daemon's own message tells the model when to retry. The user
@@ -1126,7 +1172,18 @@ export class TaskCliExecutor implements ClientToolExecutor<
       return {
         llmError: error.error.message,
         userError: t('common:taskDelegation.sessionLimit'),
+        errorType: ToolExecutionErrorType.InvalidParameterLLMError,
       };
+    }
+    if (error instanceof JsonRpcRequestError) {
+      const refusal = orgPolicyRefusalOf(error);
+      if (refusal !== undefined) {
+        return {
+          llmError: error.error.message,
+          userError: t(`common:taskDelegation.${refusal}`),
+          errorType: ToolExecutionErrorType.EnvironmentStateError,
+        };
+      }
     }
     if (!(error instanceof MetaError)) {
       return undefined;
@@ -1138,6 +1195,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
         return {
           llmError: error.message,
           userError: t('common:taskDelegation.unavailable'),
+          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
         };
       default:
         return undefined;
@@ -1231,6 +1289,14 @@ export class TaskCliExecutor implements ClientToolExecutor<
     }
     const childSessionId =
       existingInvocation?.childSessionId ?? effectiveConfig.sessionId;
+    // Any of these opens can launch the child's worker, which then holds the
+    // child's work for the organization's policy as this worker's launch did.
+    const childOpen = requiresOrgPolicy()
+      ? ({
+          sessionId: childSessionId,
+          requireOrgPolicy: true,
+        } satisfies ChildOpen)
+      : ({ sessionId: childSessionId } satisfies ChildOpen);
     const promptMessageId =
       existingInvocation?.promptMessageId ??
       inFlightResumedInvocation?.promptMessageId ??
@@ -1262,11 +1328,12 @@ export class TaskCliExecutor implements ClientToolExecutor<
     // Loads the child without this parent's policy: auto-rejection and
     // disabled skills latch on an active session, and structured output is
     // a per-parent contract, so none of it may touch a child this parent is
-    // not admitted to yet.
-    const probeChild = () => adapter.loadSession({ sessionId: childSessionId });
+    // not admitted to yet. The organization's policy is not this parent's,
+    // so the probe carries it too.
+    const probeChild = () => adapter.loadSession(childOpen);
     const loadChild = () =>
       adapter.loadSession({
-        sessionId: childSessionId,
+        ...childOpen,
         autoRejectPermissionRequests: subagentAutoRejectPermissionRequests,
         skipPermissionsUnsafe: effectiveConfig.skipPermissionsUnsafe,
         ...(effectiveConfig.structuredOutputFormat !== undefined && {
@@ -1289,7 +1356,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
         throw new TaskModelRefusalError(effectiveConfig.modelRefusal);
       }
       const { settings } = await adapter.initializeSession({
-        sessionId: childSessionId,
+        ...childOpen,
         cwd: effectiveConfig.cwd,
         modelId: effectiveConfig.modelId,
         reasoningEffort: effectiveConfig.reasoningEffort,
@@ -1746,7 +1813,8 @@ export class TaskCliExecutor implements ClientToolExecutor<
         // The marker itself stays, so the child keeps its mission guidance.
         const missingSubagentTags = effectiveConfig.tags.filter(
           (tag) =>
-            tag.name === SESSION_TAG_MISSION_V2_SUBAGENT &&
+            (tag.name === SESSION_TAG_MISSION_V2_SUBAGENT ||
+              tag.name === SESSION_TAG_REVIEW_GUIDELINES_CONTEXT) &&
             !persistedTags.some(
               (persistedTag) =>
                 persistedTag.name === tag.name &&
@@ -1824,10 +1892,10 @@ export class TaskCliExecutor implements ClientToolExecutor<
             ? { tagPatch, tagPatchBase: persistedTags }
             : {};
         const policySettings = {
-          ...(effectiveConfig.isResume &&
+          ...(effectiveConfig.parentToolLists &&
             getResumedChildToolListUpdates({
               child: loadResult.settings,
-              parent: effectiveConfig,
+              parent: effectiveConfig.parentToolLists,
             })),
           ...(effectiveConfig.parentIsInSpecMode &&
             loadResult.settings.interactionMode !==
@@ -2889,19 +2957,25 @@ export class TaskCliExecutor implements ClientToolExecutor<
     };
   }
 
+  /**
+   * The calling session's tool lists as that session has them now, which
+   * bound the child. A Script's Task asks for the Script's own session, which
+   * another session may have replaced as the current one since launch.
+   */
   private static getParentToolLists(
     dependencies: CliClientToolDependencies | undefined
-  ): Required<ToolLists> {
-    const sessionExecutionContext = dependencies?.sessionExecutionContext;
+  ): Required<SessionToolLists> {
     const sessionService = getSessionService();
-    return {
-      restrictToolIds:
-        sessionExecutionContext?.restrictToolIds ??
-        sessionService.getRestrictToolIds(),
-      disabledToolIds:
-        sessionExecutionContext?.disabledToolIds ??
-        sessionService.getDisabledToolIds(),
-    };
+    const sessionId =
+      dependencies?.sessionId ?? sessionService.getCurrentSessionId();
+    const read = sessionService.getSessionToolLists(sessionId);
+    if (!read.readable) {
+      throw new MetaError(
+        "The calling session's saved tool lists cannot be read, so no child can be bounded by them",
+        { sessionId: sessionId ?? undefined }
+      );
+    }
+    return read.lists;
   }
 
   private static async buildStreamJsonRpcTaskConfig(
@@ -2965,7 +3039,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
         prompt,
         parentIsInSpecMode,
         parentAutonomyLevel,
-        ...TaskCliExecutor.getParentToolLists(dependencies),
+        parentToolLists: TaskCliExecutor.getParentToolLists(dependencies),
         skipPermissionsUnsafe:
           TaskCliExecutor.resolveSubagentSkipPermissionsUnsafe({
             usesReadOnlyPolicy,
@@ -3124,6 +3198,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
     const {
       restrictToolIds: parentRestrictToolIds,
       disabledToolIds: parentDisabledToolIds,
+      enabledToolIds: parentEnabledToolIds,
     } = TaskCliExecutor.getParentToolLists(dependencies);
 
     // When the droid scopes tools, translate its allowlist into the restrictive
@@ -3156,8 +3231,8 @@ export class TaskCliExecutor implements ClientToolExecutor<
       fusionWorker,
       prompt: taskPrompt,
       // Persist the composed prompt so a resumed subagent keeps its droid
-      // persona and the preset append it launched with. Cloud sync strips the
-      // prompt from the backend projection.
+      // persona and any inherited parent prompt it launched with. Cloud sync
+      // strips the prompt from the backend projection.
       systemPrompt: buildSubagentSystemPrompt(
         // The sidekick rules assume a worker that runs code and writes files,
         // so read-only droids such as the explorer keep their own prompt.
@@ -3174,11 +3249,11 @@ export class TaskCliExecutor implements ClientToolExecutor<
         fusionWorker ? FUSION_WORKER_CONTRACT : SUBAGENT_SESSION_CONTRACT,
         parentIsInSpecMode,
         // Context presence decides the source: a Script-launched Task uses the
-        // config captured at launch even when none was, never the ambient
-        // session's.
+        // prompt append captured at launch even when none was, never the
+        // ambient session's.
         sessionExecutionContext
-          ? sessionExecutionContext.systemPrompt
-          : sessionService.getSystemPrompt()
+          ? sessionExecutionContext.subagentSystemPromptAppend
+          : resolveSubagentSystemPromptAppend(sessionService)
       ),
       modelId,
       reasoningEffort,
@@ -3187,8 +3262,7 @@ export class TaskCliExecutor implements ClientToolExecutor<
             ...expandedTools,
             ...DroidValidator.getListedGrantedToolIds(
               expandedTools,
-              sessionExecutionContext?.enabledToolIds ??
-                sessionService.getEnabledToolIds()
+              parentEnabledToolIds
             ),
           ]
         : undefined,

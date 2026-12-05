@@ -8,6 +8,7 @@ import {
   findUnresolvedCustomModelCredential,
   getCustomModelCredentialTrust,
   getModelCredentialRegistryId,
+  replacesCustomModelApiKey,
 } from '@factory/runtime/settings';
 import { getModel, resolveCustomModelCapabilityId } from '@factory/utils/llm';
 import {
@@ -67,13 +68,8 @@ interface ModelInitRequest extends Pick<
  * only in the local diagnostic, never in `message`, which logs serialize.
  */
 function findCredentialError(customModel: CustomModel): Error | undefined {
-  // A Bedrock signer, a leased credential, or an apiKeyHelper replaces the
-  // configured key, so only forwarded headers count for those models.
   const unresolved = findUnresolvedCustomModelCredential(customModel, {
-    ignoreApiKey:
-      (isBedrockCustomModel(customModel) && !!customModel.bedrock) ||
-      !!getLeasedCredentialProvider(customModel) ||
-      !!customModel.apiKeyHelper,
+    ignoreApiKey: replacesCustomModelApiKey(customModel),
     sessionIdFilledLater: true,
   });
   if (unresolved?.withheldSource) {
@@ -95,7 +91,7 @@ function findCredentialError(customModel: CustomModel): Error | undefined {
       'Custom model credentials reference an environment variable that is not set on this machine. Set it in the environment droid runs in (for a computer, add it as a computer secret), or replace the reference with a literal value.',
       { reason: 'unresolved_env_var_reference' }
     ),
-    `Custom model ${unresolved.field} references the environment variable "${unresolved.envVar}", which is not set on this machine. ${remedy}`
+    `Custom model "${customModel.displayName ?? customModel.model}" ${unresolved.field} references the environment variable "${unresolved.envVar}", which is not set on this machine. ${remedy}`
   );
 }
 

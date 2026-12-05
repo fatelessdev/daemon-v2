@@ -35,6 +35,7 @@ import {
   agentEventBus,
   subscribeToAgentEvents,
 } from '@/events/AgentEventBus';
+import { ExecErrorCode } from '@/exec/enums';
 import { convertBase64ImagesToStoredAttachments } from '@/exec/imageAttachments';
 import {
   createOwedWorkSettlement,
@@ -50,6 +51,7 @@ import {
   resolveAgentLoopTurnReason,
   waitForOwedWorkAfterMainTurn,
 } from '@/exec/sharedAgentRunner';
+import { classifyExecErrorCode } from '@/exec/streamJsonEventHelpers';
 import type {
   ExecModelOptions,
   ExecRunnerProps,
@@ -213,8 +215,9 @@ function createAddMessage(manager: ConversationStateManager): (
  *
  * Uses the single {@link shouldAutoRejectPermissionRequest} predicate shared
  * with the daemon runners. It is autonomy-independent: a matching session
- * cancels at every autonomy level. ToolExecutor decides whether that
- * cancellation is recoverable. When the predicate returns false — a human
+ * cancels at every autonomy level, and ToolExecutor surfaces each cancelled
+ * call via `buildDelegatedDenialMessage` so the turn continues. When the
+ * predicate returns false — a human
  * top-level `droid exec` — leave `toolExecutionContext` untouched so it falls
  * through to the existing "Re-run with --skip-permissions-unsafe" error, the
  * right UX for a human operator.
@@ -390,6 +393,7 @@ async function runExecAgent({
   messageId,
   requestId,
   onExit,
+  onMainTurnAssistantMessageCount,
   callbacks,
   toolExecutionContext,
   systemPromptOverride,
@@ -397,6 +401,7 @@ async function runExecAgent({
 }: ExecRunnerProps & {
   submittedPrompt?: string;
   persistentTurnQueue?: RenderlessCompletionTurnQueue;
+  onMainTurnAssistantMessageCount?: (count: number) => void;
 }): Promise<void> {
   const manager = getConversationStateManager();
   const addMessage = createAddMessage(manager);
@@ -404,6 +409,7 @@ async function runExecAgent({
   const turnId = messageId ?? generateUUID();
   const sessionTags = getSessionService().getCurrentSessionTags();
   let wasCancelled = false;
+  let appendedAssistantMessages = 0;
   const captureTurnMetrics = () => ({
     tokenUsageAtTurnStart: getSessionService().getInclusiveTokenUsage(),
     childTokenUsageAtTurnStart: getSessionService().getChildTokenUsage(),
@@ -484,6 +490,9 @@ async function runExecAgent({
     setUiRenderCutoff: (cutoffMessageId) =>
       manager.setUiRenderCutoff(cutoffMessageId),
     drainAllQueuedUserMessages: () => completionTurnQueue.drainForLiveRun(),
+    onAssistantMessageAppended: () => {
+      appendedAssistantMessages += 1;
+    },
     onSubmittedMessageRefused: (refusal) => {
       refusedMessages.set(refusal.messageId, refusal);
     },
@@ -514,13 +523,19 @@ async function runExecAgent({
     runTurnId: string;
     error?: unknown;
     reason?: AgentTurnCompletionReason;
-  }): Promise<{ persisted: boolean; reason: AgentTurnCompletionReason }> => {
+  }): Promise<{
+    persisted: boolean;
+    reason: AgentTurnCompletionReason;
+    turnAssistantMessageCount: number;
+  }> => {
     const served = completionTurnQueue.takeServed();
     // A refused message took nothing. A resendable one leaves its id free once
     // its turn settles: a redelivery under it in a later turn is a fresh
     // submission.
     const refusals = new Map(refusedMessages);
     refusedMessages.clear();
+    const turnAssistantMessageCount = appendedAssistantMessages;
+    appendedAssistantMessages = 0;
     const loopTurnReason = resolveAgentLoopTurnReason(agentLoop, params.error);
     const reason = wasCancelled
       ? AgentTurnCompletionReason.Cancelled
@@ -529,6 +544,7 @@ async function runExecAgent({
       await emitAgentTurnCompletedNotification({
         sessionId,
         reason,
+        usageLimit: loopTurnReason.usageLimit,
         callbacks,
         turnId: params.runTurnId,
         turnExit: agentLoop.consumeTurnExit(),
@@ -537,11 +553,12 @@ async function runExecAgent({
         structuredOutputObligation,
         loopReason: loopTurnReason.reason,
         reasonFromCatchSite: !wasCancelled && loopTurnReason.fromCatchSite,
+        readTurnAssistantMessageCount: () => turnAssistantMessageCount,
         ...turnMetrics,
       });
       if (params.error !== undefined) {
         for (const turn of served) turn.reject(params.error);
-        return { persisted: false, reason };
+        return { persisted: false, reason, turnAssistantMessageCount };
       }
       for (const turn of served) {
         const refused = refusals.get(turn.messageId);
@@ -552,7 +569,7 @@ async function runExecAgent({
         completionTurnQueue.deliveredMessageIds.add(turn.messageId);
         turn.resolve();
       }
-      return { persisted: true, reason };
+      return { persisted: true, reason, turnAssistantMessageCount };
     } catch (persistError) {
       logWarn('[Daemon] Failed to persist renderless turn outcome', {
         sessionId,
@@ -561,7 +578,7 @@ async function runExecAgent({
       for (const turn of served) {
         turn.reject(persistError);
       }
-      return { persisted: false, reason };
+      return { persisted: false, reason, turnAssistantMessageCount };
     }
   };
 
@@ -580,13 +597,26 @@ async function runExecAgent({
   const stopPolicyNotices = writeReasoningEffortPolicyNotices(sessionId);
   let runError: unknown;
   let mainTurnReason: AgentTurnCompletionReason | undefined;
+  let mainTurnAssistantMessageCount = 0;
   // Completion turns reuse the loop, so the main turn's error is captured
   // before they can overwrite it: the result reports the caller's own turn.
   let mainTurnError: string | undefined;
+  let mainTurnErrorCode: ExecErrorCode | undefined;
   let mainTurnHookReason: ExecRunResult['hookReason'];
   try {
     // Each turn holds the space sync poll; waiting for owed work does not.
     const endMainSpaceTurn = getSpaceSyncService().beginTurn(sessionId);
+    const stopErrorTracking = subscribeToAgentEvents(
+      AgentEvent.AgentError,
+      (event) => {
+        if (event.sessionId !== sessionId) return;
+        const activeModel = getSessionService().getActiveModel();
+        const code = classifyExecErrorCode(event.error, undefined, {
+          isCustomModel: activeModel != null && isCustomModelID(activeModel),
+        });
+        if (code) mainTurnErrorCode = code;
+      }
+    );
     try {
       // Authority join (join-at-consumption): the turn must run under hydrated
       // org policy, not the bounded provisional startup resolution. The
@@ -637,15 +667,24 @@ async function runExecAgent({
       callbacks?.onInterruptReady?.(agentLoop.stopAgent.bind(agentLoop));
 
       await runPromise;
-      ({ reason: mainTurnReason } = await settleTurn({ runTurnId: turnId }));
+      ({
+        reason: mainTurnReason,
+        turnAssistantMessageCount: mainTurnAssistantMessageCount,
+      } = await settleTurn({ runTurnId: turnId }));
+      onMainTurnAssistantMessageCount?.(mainTurnAssistantMessageCount);
     } catch (err) {
       runError = err;
-      ({ reason: mainTurnReason } = await settleTurn({
+      ({
+        reason: mainTurnReason,
+        turnAssistantMessageCount: mainTurnAssistantMessageCount,
+      } = await settleTurn({
         runTurnId: turnId,
         error: err,
         reason: mainTurnReason,
       }));
+      onMainTurnAssistantMessageCount?.(mainTurnAssistantMessageCount);
     } finally {
+      stopErrorTracking();
       void endMainSpaceTurn();
     }
     mainTurnError = agentLoop.state.error ?? undefined;
@@ -739,12 +778,22 @@ async function runExecAgent({
       : mainTurnError ||
         (runError ? formatStartupError(runError) : '') ||
         extractAssistantFinalText(events, turnId);
+    const completionReason = mainTurnReason ?? AgentTurnCompletionReason.Error;
+    const activeModel = sessionService.getActiveModel();
+    const errorCode = isError
+      ? (mainTurnErrorCode ??
+        classifyExecErrorCode(runError, completionReason, {
+          isCustomModel: activeModel != null && isCustomModelID(activeModel),
+        }))
+      : undefined;
     onExit({
       finalText,
       numTurns,
+      turnAssistantMessageCount: mainTurnAssistantMessageCount,
       isError,
       // Unset only when settling the turn itself threw.
-      completionReason: mainTurnReason ?? AgentTurnCompletionReason.Error,
+      completionReason,
+      ...(errorCode ? { errorCode } : {}),
       sessionId,
       hookReason: mainTurnHookReason,
     });
@@ -782,6 +831,7 @@ export async function prepareExecRun(
     return {
       finalText: `Airgap Mode is enabled. Model "${runModelId ?? 'default'}" routes through Factory's LLM proxy and cannot be used. Configure a BYOK custom model in settings.json to continue. See https://docs.factory.ai/cli/byok/overview`,
       numTurns: 0,
+      turnAssistantMessageCount: 0,
       isError: true,
       completionReason: AgentTurnCompletionReason.Error,
       sessionId,
@@ -795,8 +845,10 @@ export async function prepareExecRun(
         message: getAuthErrorMessage(),
       }),
       numTurns: 0,
+      turnAssistantMessageCount: 0,
       isError: true,
       completionReason: AgentTurnCompletionReason.ModelAuthenticationFailed,
+      errorCode: ExecErrorCode.AuthError,
       sessionId,
     };
   }
@@ -883,6 +935,7 @@ export async function runRenderlessExec(params: {
     restoreAutomaticSettingsWrites();
   };
 
+  let mainTurnAssistantMessageCount = 0;
   return new Promise<ExecRunResult>((resolve) => {
     runExecAgent({
       sessionId,
@@ -893,17 +946,24 @@ export async function runRenderlessExec(params: {
       callbacks,
       systemPromptOverride,
       persistentTurnQueue,
+      onMainTurnAssistantMessageCount: (count) => {
+        mainTurnAssistantMessageCount = count;
+      },
       onExit: (result) => {
         restoreSettings();
         resolve(result);
       },
     }).catch((err) => {
       restoreSettings();
+      const completionReason = classifyAgentTurnCompletionReason(err);
+      const errorCode = classifyExecErrorCode(err, completionReason);
       resolve({
         finalText: `Error: ${err instanceof Error ? err.message : String(err)}`,
         numTurns: 0,
+        turnAssistantMessageCount: mainTurnAssistantMessageCount,
         isError: true,
-        completionReason: classifyAgentTurnCompletionReason(err),
+        completionReason,
+        ...(errorCode ? { errorCode } : {}),
         sessionId,
       });
     });

@@ -152,6 +152,37 @@ export function stripHiddenUserTextTags(text: string): string {
   );
 }
 
+const BASH_RESULT_OPENING = '{"type":"bash_result",';
+
+/**
+ * Whether a message is a stored bash-mode result: a user message whose whole
+ * content, a string or one text block, opens and closes as the JSON bash mode
+ * writes. It shows in the transcript without being a prompt or running a turn.
+ * Readers ask on every derivation, so this decodes nothing and its cost does
+ * not grow with what the command printed; typed text with the same opening
+ * and closing matches too.
+ */
+export function isBashResultMessage(message: {
+  role: string;
+  content?: unknown;
+}): boolean {
+  if (message.role !== MessageRole.User) return false;
+  const { content } = message;
+  const block: Partial<TextBlock> | null | undefined =
+    Array.isArray(content) && content.length === 1 ? content[0] : undefined;
+  const text =
+    typeof content === 'string'
+      ? content
+      : block?.type === MessageContentBlockType.Text
+        ? block.text
+        : undefined;
+  return (
+    typeof text === 'string' &&
+    text.startsWith(BASH_RESULT_OPENING) &&
+    text.endsWith('}')
+  );
+}
+
 function hasHiddenUserTextTag(text: string): boolean {
   for (const [startTag] of HIDDEN_USER_TEXT_TAGS) {
     if (text.includes(startTag)) return true;
@@ -172,14 +203,18 @@ function isPersistedHookMessage(
 
 /**
  * The content a user sees for a message: hidden tagged sections removed from
- * user text. Returns `message.content` itself when nothing is hidden.
+ * user text. Returns `message.content` itself when nothing is hidden. A
+ * bash-mode result is not text a person wrote: tags in it are the command's
+ * and its output's own, so it shows whole.
  */
 export function visibleMessageContent(
   message: FactoryDroidMessage
 ): ContentBlock[] {
   const { content } = message;
   if (!Array.isArray(content)) return [];
-  if (message.role === MessageRole.Assistant) return content;
+  if (message.role === MessageRole.Assistant || isBashResultMessage(message)) {
+    return content;
+  }
   let visible: ContentBlock[] | undefined;
   for (let index = 0; index < content.length; index++) {
     const block = content[index]!;

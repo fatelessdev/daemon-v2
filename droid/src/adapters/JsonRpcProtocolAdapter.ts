@@ -21,11 +21,14 @@ import {
   type ToolConfirmationListItem,
   type WorkingStateActivity,
   type SessionNotificationParams,
+  type SessionPage,
+  type SessionPageNotification,
   type DisconnectEvent,
   type SettingsUpdatedNotification,
   type CreateMessageNotification,
   type ToolResultNotification,
   type ErrorNotification,
+  type HookExecutionStartedNotification,
   type RequestPermissionRequest,
   type AskUserRequest,
   type AskUserResult,
@@ -181,6 +184,16 @@ interface PendingPickOptionsRequest {
   timestamp: number;
 }
 
+/** The mission notifications that carry mission state; a heartbeat carries none. */
+const MISSION_STATE_NOTIFICATION_TYPES: ReadonlySet<SessionNotificationType> =
+  new Set([
+    SessionNotificationType.MISSION_STATE_CHANGED,
+    SessionNotificationType.MISSION_FEATURES_CHANGED,
+    SessionNotificationType.MISSION_PROGRESS_ENTRY,
+    SessionNotificationType.MISSION_WORKER_STARTED,
+    SessionNotificationType.MISSION_WORKER_COMPLETED,
+  ]);
+
 const IDLE_RECHECK_MS = 500;
 
 /** What the daemon is told of a session's working state. */
@@ -189,6 +202,8 @@ interface WorkingStateReport {
   activity: WorkingStateActivity | undefined;
   /** Only an Idle carries it: the background work it still owes. */
   backgroundWork: number | undefined;
+  /** True for synthetic rest pulses emitted when no turn started. */
+  synthetic?: boolean;
 }
 
 /**
@@ -225,6 +240,19 @@ const UNTOLD_REPORT: WorkingStateReport = {
  * ```
  */
 export class JsonRpcProtocolAdapter {
+  /**
+   * Mission notifications published so far. Every one passes this adapter, so
+   * a count that did not move across a read of the mission's files means the
+   * read missed none.
+   */
+  missionNotificationsPublished = 0;
+
+  /**
+   * The hook starts published so far with no end published after them, by
+   * hook id, in the order they were published.
+   */
+  readonly runningHooks = new Map<string, HookExecutionStartedNotification>();
+
   private unsubscribe: (() => void) | null = null;
 
   private unregisterWorkingStatePublisher: () => void = () => {};
@@ -438,6 +466,7 @@ export class JsonRpcProtocolAdapter {
 
       [AgentEvent.WorkingStateChanged]: (params) => {
         if (
+          !params.synthetic &&
           DROID_RUNNING_STATES.has(params.state) &&
           this.getTurnPhase() === TurnPhase.Running &&
           params.sessionId === (this.sessionController.getSessionId() ?? '')
@@ -447,7 +476,11 @@ export class JsonRpcProtocolAdapter {
         const sessionService = getSessionService();
         if (params.state !== DroidWorkingState.Idle) {
           sessionService.turnReportedToDaemon(params.sessionId);
-          this.emitWorkingStateChanged(params.sessionId, params.state);
+          this.emitWorkingStateChanged(
+            params.sessionId,
+            params.state,
+            params.synthetic
+          );
           return;
         }
         // An automation run's Task children can hold its Idle from the
@@ -469,14 +502,18 @@ export class JsonRpcProtocolAdapter {
             type: SessionNotificationType.AGENT_TURN_COMPLETED,
             reason: params.reason,
             stopReason: params.stopReason,
+            usageLimit: params.usageLimit,
             stoppedScriptCalls: params.stoppedScriptCalls,
             naturalStop: params.naturalStop,
             turnId: params.turnId,
+            ...(params.unstarted && { unstarted: true }),
+            newSessionId: params.newSessionId,
             tokenUsage: params.tokenUsage,
             cumulativeTokenUsage: params.cumulativeTokenUsage,
             childTokenUsage: params.childTokenUsage,
             cumulativeChildTokenUsage: params.cumulativeChildTokenUsage,
             durationMs: params.durationMs,
+            turnAssistantMessageCount: params.turnAssistantMessageCount,
           },
         });
       },
@@ -710,6 +747,8 @@ export class JsonRpcProtocolAdapter {
               ? DroidErrorType.TIMEOUT_ERROR
               : DroidErrorType.ERROR,
           timestamp: new Date().toISOString(),
+          ...(params.turnId !== undefined && { turnId: params.turnId }),
+          ...(params.unstarted && { unstarted: true }),
           error: { name: errorName, message: errorMessage },
         };
 
@@ -808,9 +847,23 @@ export class JsonRpcProtocolAdapter {
         this.emitSettingsUpdatedNotification(params.settings, params.requestId);
       },
 
-      [AgentEvent.ProjectNotification]: (params) => {
+      [AgentEvent.ProjectNotification]: ({ notification }) => {
+        // An emitter writes its file before it emits: a load that finds this
+        // count unmoved takes the mission files it read as current.
+        if (MISSION_STATE_NOTIFICATION_TYPES.has(notification.type)) {
+          this.missionNotificationsPublished += 1;
+        }
+        if (
+          notification.type === SessionNotificationType.HOOK_EXECUTION_STARTED
+        ) {
+          this.runningHooks.set(notification.hookId, notification);
+        } else if (
+          notification.type === SessionNotificationType.HOOK_EXECUTION_COMPLETED
+        ) {
+          this.runningHooks.delete(notification.hookId);
+        }
         this.emitNotification(DroidClientMethod.SESSION_NOTIFICATION, {
-          notification: params.notification,
+          notification,
         });
       },
 
@@ -1552,8 +1605,14 @@ export class JsonRpcProtocolAdapter {
       if (settled) {
         return;
       }
+      const affectsOwnWorkingState = this.isOwnPermissionTarget(
+        sessionId,
+        options?.workerSessionId
+      );
       this.syncSessionAttention();
-      this.commitPromptWorkingState();
+      if (affectsOwnWorkingState) {
+        this.commitPromptWorkingState();
+      }
 
       const abort = () => {
         if (settled) {
@@ -1562,9 +1621,12 @@ export class JsonRpcProtocolAdapter {
         settled = true;
         agentEventBus.off(AgentEvent.PermissionResponse, handleResponse);
         options?.signal?.removeEventListener('abort', abort);
-        if (this.pendingPermissionRequests.delete(requestId)) {
+        const removed = this.pendingPermissionRequests.get(requestId);
+        if (removed && this.pendingPermissionRequests.delete(requestId)) {
           this.syncSessionAttention();
-          this.commitPromptWorkingState();
+          if (this.isOwnPendingPermission(removed)) {
+            this.commitPromptWorkingState();
+          }
           this.emitPermissionResolved(request, ToolConfirmationOutcome.Cancel);
         }
         reject(new ToolAbortError());
@@ -1669,11 +1731,14 @@ export class JsonRpcProtocolAdapter {
       : (approvedToolIds ?? pendingToolIds);
 
     // Approval resumes tool execution; cancel hands control back to the agent loop.
-    this.commitPromptWorkingState(
-      isCancelled
-        ? DroidWorkingState.StreamingAssistantMessage
-        : DroidWorkingState.ExecutingTool
-    );
+    // Relayed child permissions do not alter the parent session's working state.
+    if (this.isOwnPendingPermission(pending)) {
+      this.commitPromptWorkingState(
+        isCancelled
+          ? DroidWorkingState.StreamingAssistantMessage
+          : DroidWorkingState.ExecutingTool
+      );
+    }
 
     const permissionResponse: PermissionResponse = {
       outcome,
@@ -1796,13 +1861,43 @@ export class JsonRpcProtocolAdapter {
     );
   }
 
-  /** The prompts the agent waits on; a queued question set is not one. */
+  /**
+   * The prompts this session's own agent waits on; queued question sets and
+   * relayed child permissions do not block this session's own loop.
+   */
   hasPendingPrompts(): boolean {
     return (
-      this.pendingPermissionRequests.size > 0 ||
+      this.ownPendingPermissionCount() > 0 ||
       this.blockingAskUserRequestCount() > 0 ||
       this.pendingPickOptionsRequests.size > 0
     );
+  }
+
+  private isOwnPermissionTarget(
+    sessionId: string,
+    workerSessionId?: string
+  ): boolean {
+    const ownSessionId = this.sessionController.getSessionId();
+    if (ownSessionId === null) return true;
+    return (
+      sessionId === ownSessionId &&
+      (workerSessionId === undefined || workerSessionId === ownSessionId)
+    );
+  }
+
+  private isOwnPendingPermission(pending: PendingPermissionRequest): boolean {
+    return this.isOwnPermissionTarget(
+      pending.sessionId,
+      pending.request.params.workerSessionId
+    );
+  }
+
+  private ownPendingPermissionCount(): number {
+    let count = 0;
+    for (const pending of this.pendingPermissionRequests.values()) {
+      if (this.isOwnPendingPermission(pending)) count += 1;
+    }
+    return count;
   }
 
   private blockingAskUserRequestCount(): number {
@@ -1965,6 +2060,15 @@ export class JsonRpcProtocolAdapter {
   }
 
   /**
+   * Publishes a load's result in the notification stream. Called in the
+   * synchronous step that read the session, so the page is in order with the
+   * notifications written before and after it.
+   */
+  emitSessionPage(requestId: string, page: SessionPage): void {
+    this.emitNotification(DroidClientMethod.SESSION_PAGE, { requestId, page });
+  }
+
+  /**
    * Emit a JSON-RPC success response
    */
   emitResponse(
@@ -1995,7 +2099,8 @@ export class JsonRpcProtocolAdapter {
    */
   private emitWorkingStateChanged(
     sessionId: string,
-    state: DroidWorkingState
+    state: DroidWorkingState,
+    synthetic?: boolean
   ): void {
     this.tell(sessionId, {
       state,
@@ -2004,6 +2109,7 @@ export class JsonRpcProtocolAdapter {
         state === DroidWorkingState.Idle
           ? countOwedBackgroundWork(sessionId)
           : undefined,
+      ...(synthetic && { synthetic: true }),
     });
   }
 
@@ -2020,6 +2126,7 @@ export class JsonRpcProtocolAdapter {
         ...(report.backgroundWork !== undefined && {
           backgroundWork: report.backgroundWork,
         }),
+        ...(report.synthetic && { synthetic: true }),
       },
     });
     this.told = { sessionId, ...report };
@@ -2150,6 +2257,7 @@ export class JsonRpcProtocolAdapter {
   private emitNotification(
     ...[method, params]:
       | [DroidClientMethod.SESSION_NOTIFICATION, SessionNotificationParams]
+      | [DroidClientMethod.SESSION_PAGE, SessionPageNotification['params']]
       | [DroidClientMethod.DISCONNECT, DisconnectEvent['params']]
   ): void {
     // Trace the notification send operation

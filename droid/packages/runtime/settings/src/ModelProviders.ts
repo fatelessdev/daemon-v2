@@ -321,9 +321,9 @@ export function getEmbeddingModelCatalog(
  * type) is on. Airgap Mode reads no flag service, so the rollout flag would
  * keep it off there for good, while BYOK is the only way Airgap reaches a model.
  */
-export function isAzureFoundryByokEnabled(): boolean {
+export function isAzureFoundryByokEnabled(readFlag = getFlag): boolean {
   return (
-    getFlag(FactoryFeatureFlags.AzureFoundryByok) ||
+    readFlag(FactoryFeatureFlags.AzureFoundryByok) ||
     getFactoryApiConfig()?.airgapEnabled?.() === true
   );
 }
@@ -332,8 +332,11 @@ export function isAzureFoundryByokEnabled(): boolean {
  * Whether entries of a provider type are read at all. A type behind a rollout
  * flag reads, while the flag is off, exactly like an unknown type.
  */
-export function isModelProviderTypeEnabled(type: ByokProviderType): boolean {
-  return type !== ByokProviderType.Azure || isAzureFoundryByokEnabled();
+export function isModelProviderTypeEnabled(
+  type: ByokProviderType,
+  readFlag = getFlag
+): boolean {
+  return type !== ByokProviderType.Azure || isAzureFoundryByokEnabled(readFlag);
 }
 
 /**
@@ -341,13 +344,16 @@ export function isModelProviderTypeEnabled(type: ByokProviderType): boolean {
  * is dropped on its own, so one bad entry never costs the document its other
  * settings or models.
  */
-function readProviders(raw: readonly unknown[]): ManagedByokProvider[] {
+function readProviders(
+  raw: readonly unknown[],
+  readFlag = getFlag
+): ManagedByokProvider[] {
   const seen = new Set<string>();
   return raw.flatMap((entry) => {
     const parsed = ProviderSchema.safeParse(entry);
     if (
       !parsed.success ||
-      !isModelProviderTypeEnabled(parsed.data.type) ||
+      !isModelProviderTypeEnabled(parsed.data.type, readFlag) ||
       seen.has(parsed.data.id)
     )
       return [];
@@ -499,7 +505,8 @@ function providerCredentials(
  */
 export function deriveProviderConfigurations(
   provider: Readonly<ManagedByokProvider>,
-  availableModels?: ConnectedModelProviderAvailableModels
+  availableModels?: ConnectedModelProviderAvailableModels,
+  readFlag = getFlag
 ): DerivedConfiguration[] | undefined {
   if (!PROVIDER_ID_PATTERN.test(provider.id)) return undefined;
   if (provider.models?.include?.length === 0) return [];
@@ -507,7 +514,7 @@ export function deriveProviderConfigurations(
     ? availableModels?.get(provider.type)
     : undefined;
   const configurations: DerivedConfiguration[] = [];
-  for (const modelId of listProviderOfferableModels((flag) => getFlag(flag))) {
+  for (const modelId of listProviderOfferableModels(readFlag)) {
     const config = getModel(modelId);
     const route = routeFor(provider, modelId);
     if (!route) continue;
@@ -676,7 +683,8 @@ function routeKey(
 function deriveTrustedProviderModels(
   levels: readonly ProviderLevel[],
   modelPolicy: GeneralSettings['modelPolicy'],
-  availableModels: ConnectedModelProviderAvailableModels | undefined
+  availableModels: ConnectedModelProviderAvailableModels | undefined,
+  readFlag: typeof getFlag
 ): {
   derivedByLevel: Map<number, DerivedConfiguration[]>;
   providerIds: Set<string>;
@@ -694,7 +702,7 @@ function deriveTrustedProviderModels(
       const connected = isObjectRecord(entry)
         ? getConnectedModelProvider(entry.type)
         : undefined;
-      return !connected || getFlag(connected.featureFlag);
+      return !connected || readFlag(connected.featureFlag);
     });
     if (raw.length === 0) return;
     const trust = getCustomModelCredentialTrust(level.origin);
@@ -707,7 +715,7 @@ function deriveTrustedProviderModels(
       );
       return;
     }
-    const providers = readProviders(raw);
+    const providers = readProviders(raw, readFlag);
     unusable += raw.length - providers.length;
     const derived = providers.flatMap((provider) => {
       // A connected provider spends the user's own credential, so only
@@ -728,7 +736,8 @@ function deriveTrustedProviderModels(
       providerIds.add(provider.id);
       const configurations = deriveProviderConfigurations(
         provider,
-        availableModels
+        availableModels,
+        readFlag
       );
       if (configurations === undefined) {
         unusable += 1;
@@ -828,9 +837,10 @@ function admitExplicitModels(
  */
 export function materializeModelProviders<T extends ProviderLevel>(
   levels: readonly T[],
-  availableModels?: ConnectedModelProviderAvailableModels
+  availableModels?: ConnectedModelProviderAvailableModels,
+  readFlag = getFlag
 ): T[] {
-  const enabled = getFlag(FactoryFeatureFlags.ByokProviders);
+  const enabled = readFlag(FactoryFeatureFlags.ByokProviders);
   const modelPolicy = levels.reduce<GeneralSettings | undefined>(
     (merged, level) =>
       mergeGeneral(
@@ -842,7 +852,12 @@ export function materializeModelProviders<T extends ProviderLevel>(
     undefined
   )?.modelPolicy;
   const { derivedByLevel, providerIds, auxiliaryByLevel } = enabled
-    ? deriveTrustedProviderModels(levels, modelPolicy, availableModels)
+    ? deriveTrustedProviderModels(
+        levels,
+        modelPolicy,
+        availableModels,
+        readFlag
+      )
     : {
         derivedByLevel: new Map<number, DerivedConfiguration[]>(),
         providerIds: new Set<string>(),

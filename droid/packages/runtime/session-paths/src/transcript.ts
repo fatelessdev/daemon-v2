@@ -3,7 +3,10 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { z } from 'zod';
 
-import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
+import {
+  AgentTurnCompletionReason,
+  AgentTurnUsageLimit,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { MessageSequenceSchema } from '@factory/droid-sdk-core/protocol/sessionV2';
 
 import {
@@ -439,18 +442,18 @@ const AgentTurnOutcomeBaseSchema = z.object({
   type: z.literal('agent_turn_outcome'),
   turnId: z.string().min(1),
   reason: z.string().min(1),
+  usageLimit: z.nativeEnum(AgentTurnUsageLimit).optional().catch(undefined),
 });
 
-const AgentTurnOutcomeRecordSchema: z.ZodType<AgentTurnOutcomeRecord> =
-  z.discriminatedUnion('resultKind', [
-    AgentTurnOutcomeBaseSchema.extend({
-      resultKind: z.literal('structured'),
-      result: z.record(z.unknown()),
-      schemaFingerprint: z.string().min(1),
-    }),
-    AgentTurnOutcomeBaseSchema.extend({ resultKind: z.literal('text') }),
-    AgentTurnOutcomeBaseSchema.extend({ resultKind: z.literal('null') }),
-  ]);
+const AgentTurnOutcomeRecordSchema = z.discriminatedUnion('resultKind', [
+  AgentTurnOutcomeBaseSchema.extend({
+    resultKind: z.literal('structured'),
+    result: z.record(z.unknown()),
+    schemaFingerprint: z.string().min(1),
+  }),
+  AgentTurnOutcomeBaseSchema.extend({ resultKind: z.literal('text') }),
+  AgentTurnOutcomeBaseSchema.extend({ resultKind: z.literal('null') }),
+]);
 
 /**
  * Validate a `message` transcript record, or return null when the value is
@@ -493,6 +496,10 @@ export function parseAgentTurnOutcomeRecord(
     throw new AgentTurnOutcomeDisputedError(
       'Existing agent turn outcome is invalid'
     );
+  }
+  // Unknown usage limits must compare equal to absent ones in receipt dedupe.
+  if (parsed.data.usageLimit === undefined) {
+    delete parsed.data.usageLimit;
   }
   return parsed.data;
 }

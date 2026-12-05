@@ -24,6 +24,8 @@ export enum PromptCacheRetention {
 export enum ModelSystemPromptReminder {
   /** Add Astra-specific initiative guidance to the CLI system prompt. */
   AstraAutonomy = 'astra-autonomy',
+  /** Keep changes minimal and stop validation once required checks pass. */
+  BoundedValidation = 'bounded-validation',
   /** Describe Execute risk fields when the advertised schema includes them. */
   GeminiRiskLevel = 'gemini-risk-level',
   /** Reinforce Gemini-specific constraints while planning in spec mode. */

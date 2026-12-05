@@ -47,20 +47,24 @@ function buildReasoningEffortOption(
   const entry = availableModels.find((model) => model.modelId === modelId);
   const supported = entry?._meta.factory.supportedReasoningEfforts ?? [];
   // The saved level stays current, so a client that writes it back keeps it.
-  // When the organization disabled it, its own option names the level the
-  // turn runs; the other disabled levels are not offered.
+  // When the model lacks it or the organization disabled it, its own option
+  // names the level the turn runs; the other disabled levels are not offered.
+  // A custom model's unlisted level keeps its plain name: its provider can
+  // cap it instead of falling back to the default, and the row does not name
+  // the provider.
   const disabled = entry?._meta.factory.disabledReasoningEfforts ?? [];
   const runsAs =
-    entry && disabled.includes(savedValue)
-      ? resolveAllowedReasoningEffort(
+    !entry ||
+    (entry.supportedReasoningEfforts && !disabled.includes(savedValue))
+      ? savedValue
+      : resolveAllowedReasoningEffort(
           {
             supported: [...supported, ...disabled],
             default: entry._meta.factory.defaultReasoningEffort,
           },
           savedValue,
           disabled
-        )
-      : savedValue;
+        );
   const effortSet = supported.includes(savedValue)
     ? supported
     : [...supported, savedValue];
@@ -79,7 +83,7 @@ function buildReasoningEffortOption(
       value: effort,
       name:
         effort === savedValue && runsAs !== savedValue
-          ? `${label(effort)}, runs as ${label(runsAs)}: disabled by your organization`
+          ? `${label(effort)}, runs as ${label(runsAs)}${disabled.includes(savedValue) ? ': disabled by your organization' : ''}`
           : label(effort),
     })),
   };

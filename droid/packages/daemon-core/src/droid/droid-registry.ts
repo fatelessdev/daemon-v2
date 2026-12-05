@@ -1,4 +1,8 @@
-import { DAEMON_SESSION_LIMIT_REASON } from '@factory/common/session';
+import {
+  DAEMON_SESSION_LIMIT_MESSAGE,
+  DAEMON_SESSION_LIMIT_REASON,
+  DaemonSessionLimitRefusalSchema,
+} from '@factory/common/session';
 import {
   DroidClient,
   DroidClientEvent,
@@ -97,8 +101,10 @@ import type {
   BroadcastRecipientFilter,
   IAuthedDaemonConnection,
 } from '../server/types';
+import type { SessionHostAdmission } from './session-host-admission/SessionHostAdmission';
 import type { SessionWorktreeMetadata } from '@factory/common/session/settings';
 import type { WorktreeSessionInfo } from '@factory/runtime/git';
+import type { z } from 'zod';
 
 type SessionWithState = {
   sessionId: string;
@@ -125,6 +131,11 @@ type ActiveListenerLifecycleEvent =
       listener: IAuthedDaemonConnection;
       /** The worker whose registration connected the listener. */
       registering?: DroidClient;
+      /**
+       * The listener was connected by its page of the session, which lists
+       * the prompts the session itself waits on.
+       */
+      paged?: true;
     }
   | {
       type: ActiveListenerLifecycleEventType.Disconnected;
@@ -181,6 +192,18 @@ function taskSubagentSessionLimit(maxSessions: number): number {
     maxSessions - SESSIONS_RESERVED_FROM_TASK_SUBAGENTS,
     Math.min(maxSessions, SESSIONS_OPEN_TO_TASK_SUBAGENTS)
   );
+}
+
+/**
+ * The refusal `DroidRegistry.admitSessionStart` throws when this daemon is at
+ * its session limit, or undefined for any other error.
+ */
+export function readSessionLimitRefusal(
+  error: unknown
+): z.infer<typeof DaemonSessionLimitRefusalSchema> | undefined {
+  if (!(error instanceof MetaError)) return undefined;
+  const refusal = DaemonSessionLimitRefusalSchema.safeParse(error.metadata);
+  return refusal.success ? refusal.data : undefined;
 }
 
 type UnregisterDroidClientOptions = {
@@ -260,7 +283,40 @@ export class DroidRegistry {
 
   private readonly machineType: MachineType;
 
+  /** Admission to the sessions this core hosts, where its process holds them. */
+  readonly hostAdmission: SessionHostAdmission | undefined;
+
+  /**
+   * What a worker is told with the request that gives it a session, as
+   * `heldBySender`: this core holds the session, and names the process it
+   * started as the worker in that hold, so the worker takes none of its
+   * own. Undefined where this core holds no sessions.
+   */
+  get heldBySender(): true | undefined {
+    return this.hostAdmission && true;
+  }
+
+  /**
+   * This core's door to a session: runs `run` as one entry of its
+   * process's admission, which holds the session before `run` starts and
+   * until it settles. Where this core holds no sessions it only runs `run`.
+   */
+  hostingSession<Result>(
+    sessionId: string,
+    run: () => Promise<Result>
+  ): Promise<Result> {
+    return this.hostAdmission
+      ? this.hostAdmission.entering(sessionId, run)
+      : run();
+  }
+
   private readonly sessionHostLock: SessionHostLock | undefined;
+
+  /**
+   * The session each registered client keeps held for this process, from
+   * its registration until its close settles.
+   */
+  private readonly hostReferences = new Map<DroidClient, string>();
 
   private readonly sessionTimeoutMsOverride: number | undefined;
 
@@ -291,6 +347,7 @@ export class DroidRegistry {
     this.machineId = machineId;
     this.machineType = machineType ?? MachineType.Local;
     this.readMaxSessions = options.readMaxSessions;
+    this.hostAdmission = options.hostAdmission;
     this.sessionHostLock = options.sessionHostLockDir
       ? new SessionHostLock(options.sessionHostLockDir)
       : undefined;
@@ -307,6 +364,22 @@ export class DroidRegistry {
   }
 
   isSessionHostedElsewhere(sessionId: string): boolean {
+    if (this.hostAdmission) {
+      try {
+        return this.hostAdmission.holderElsewhere(sessionId) !== null;
+      } catch (error) {
+        // As on a Computer: a hold that cannot be read is another host's
+        // until it can, and the caller goes on to its other sessions.
+        logWarn(
+          '[Daemon] Could not tell whether a session is hosted elsewhere',
+          {
+            sessionId,
+            cause: error,
+          }
+        );
+        return true;
+      }
+    }
     if (
       this.sessionHostLock &&
       this.droidClients.has(sessionId) &&
@@ -374,6 +447,16 @@ export class DroidRegistry {
    * Maps session ID to the DroidClient instance managing that session
    */
   private droidClients: Map<string, DroidClient> = new Map();
+
+  /**
+   * The connections observing each worker's session (`OBSERVE_SESSION`), read
+   * only through `droidClients`: a worker that no longer hosts its session
+   * reaches none of its observers, even if ending them was missed.
+   */
+  private readonly observers = new WeakMap<
+    DroidClient,
+    Set<IAuthedDaemonConnection>
+  >();
 
   // SessionStart can spawn resources before initialize/load returns a session
   // to register. Each start's end, from admitSessionStart, is the one owner
@@ -489,8 +572,8 @@ export class DroidRegistry {
       if (!admitted) {
         throw new MetaError(
           isTaskSubagent
-            ? `Session limit reached for Task subagents (maximum: ${admissibleSessions} of ${maxSessions} sessions). Wait for a running task or session to finish, or close an idle session.`
-            : `Session limit reached (maximum: ${maxSessions}). Wait for a running session or task to finish, or close an idle session.`,
+            ? `${DAEMON_SESSION_LIMIT_MESSAGE} for Task subagents (maximum: ${admissibleSessions} of ${maxSessions} sessions). Wait for a running task or session to finish, or close an idle session.`
+            : `${DAEMON_SESSION_LIMIT_MESSAGE} (maximum: ${maxSessions}). Wait for a running session or task to finish, or close an idle session.`,
           { reason: DAEMON_SESSION_LIMIT_REASON, limit: maxSessions }
         );
       }
@@ -715,9 +798,9 @@ export class DroidRegistry {
 
   /**
    * Gives the client's slot back when this close settles, whether it
-   * succeeded or failed. Returns the promise it was given, so the caller
-   * awaits the close itself and resumes exactly when it would without the
-   * pool.
+   * succeeded or failed, and with it the hold a registered client kept on
+   * its session. Returns the promise it was given, so the caller awaits the
+   * close itself and resumes exactly when it would without the pool.
    */
   private freeSlotWhenClosed(
     client: DroidClient,
@@ -725,6 +808,11 @@ export class DroidRegistry {
   ): Promise<void> {
     const free = () => {
       this.sessionSlots.delete(client);
+      const heldSessionId = this.hostReferences.get(client);
+      if (heldSessionId !== undefined) {
+        this.hostReferences.delete(client);
+        this.hostAdmission?.release(heldSessionId);
+      }
     };
     void closed.then(free, free);
     return closed;
@@ -914,14 +1002,24 @@ export class DroidRegistry {
       }
 
       // Set this authenticated connection as the active listener for this session
-      this.verifyUserAndSetActiveListener(sessionId, connection, {
-        registering: droidClient,
-        clientCapabilities,
-      });
+      if (connection) {
+        this.verifyUserAndSetActiveListener(sessionId, connection, {
+          registering: droidClient,
+          clientCapabilities,
+        });
+      }
       this.assertNotShuttingDown();
 
-      // After authentication, set the droid client
+      // The entry that started this client holds the session; the client
+      // keeps it held until its own close settles.
+      if (this.hostAdmission && !this.hostReferences.has(droidClient)) {
+        this.hostAdmission.retain(sessionId);
+        this.hostReferences.set(droidClient, sessionId);
+      }
       this.droidClients.set(sessionId, droidClient);
+      if (existingDroidClient) {
+        this.endObservations(sessionId, existingDroidClient);
+      }
       const start = this.startingClients.get(droidClient);
       if (start) {
         start.registered = true;
@@ -1112,21 +1210,26 @@ export class DroidRegistry {
    * viewer's connection listens without becoming it, and without the
    * `Connected` event that sends a listener the session's pending prompts.
    * `registering` is the worker whose registration connects the listener,
-   * when one does. `clientCapabilities` is what the connection declares for
-   * the session; a connection attached without one keeps what it declared
-   * before.
-   *
+   * when one does, and `paged` says the listener's page of the session
+   * connects it. `clientCapabilities` is what the connection declares for the
+   * session; a connection attached without one keeps what it declared before.
    * A connection that closed or logged out is left out: its cleanup may
    * already have run, and nothing would remove it after that.
+   *
+   * Synchronous, so a connection can be admitted in the step that hands it
+   * the session's state: it then hears every notification after that state
+   * and none before it.
    */
   verifyUserAndSetActiveListener(
     sessionId: string,
     connection: IAuthedDaemonConnection,
     {
       registering,
+      paged,
       clientCapabilities,
     }: {
       registering?: DroidClient;
+      paged?: true;
       clientCapabilities?: ClientCapabilities;
     } = {}
   ): void {
@@ -1161,7 +1264,93 @@ export class DroidRegistry {
         sessionId,
         listener: connection,
         registering,
+        paged,
       });
+    }
+  }
+
+  /**
+   * Adds `connection` to the observers of the worker hosting `sessionId` now.
+   * It then gets a marked copy of the session's ordinary notifications until
+   * that worker stops hosting the session, which ends with one marked
+   * `session_unsubscribed`. Returns false, adding nothing, when the
+   * connection has closed or no connected worker hosts the session: one
+   * whose process exited and that the daemon has not removed yet is no host.
+   */
+  observeSession(
+    sessionId: string,
+    connection: IAuthedDaemonConnection
+  ): boolean {
+    const client = this.droidClients.get(sessionId);
+    if (!client?.isConnected || !connection.isOpen()) {
+      return false;
+    }
+    const observers = this.observers.get(client) ?? new Set();
+    observers.add(connection);
+    this.observers.set(client, observers);
+    return true;
+  }
+
+  /**
+   * The observers of the worker hosting `sessionId` that are not among
+   * `listeners`: those get a session's frames unmarked, as listeners.
+   */
+  private getObserversNotListening(
+    sessionId: string,
+    listeners: readonly IAuthedDaemonConnection[]
+  ): IAuthedDaemonConnection[] {
+    const client = this.droidClients.get(sessionId);
+    const observers = client && this.observers.get(client);
+    return observers
+      ? [...observers].filter((connection) => !listeners.includes(connection))
+      : [];
+  }
+
+  private static markObserved(
+    message: DaemonSessionNotification
+  ): DaemonSessionNotification {
+    return { ...message, params: { ...message.params, observed: true } };
+  }
+
+  /** Removes `connection` from the observers of the worker hosting `sessionId`. */
+  unobserveSession(
+    sessionId: string,
+    connection: IAuthedDaemonConnection
+  ): void {
+    const client = this.droidClients.get(sessionId);
+    if (client) {
+      this.observers.get(client)?.delete(connection);
+    }
+  }
+
+  /** Every way a worker stops hosting its session outside shutdown runs this once. */
+  private endObservations(sessionId: string, client: DroidClient): void {
+    const observers = this.observers.get(client);
+    if (!observers) return;
+    this.observers.delete(client);
+    const notice: DaemonSessionNotification = {
+      type: 'notification',
+      jsonrpc: JSONRPC_VERSION,
+      factoryApiVersion: LEGACY_FACTORY_API_VERSION,
+      factoryProtocolVersion: FACTORY_PROTOCOL_VERSION,
+      method: DaemonDroidEvent.SESSION_NOTIFICATION,
+      params: {
+        sessionId,
+        observed: true,
+        notification: {
+          type: DaemonSpecificNotificationType.SESSION_UNSUBSCRIBED,
+          message: 'The worker hosting the session ended',
+        },
+      },
+    };
+    for (const connection of observers) {
+      try {
+        connection.sendMessage(notice);
+      } catch (error) {
+        logException(error, '[Daemon] Failed to end an observation', {
+          sessionId,
+        });
+      }
     }
   }
 
@@ -1538,8 +1727,16 @@ export class DroidRegistry {
     // continues to mean the client is routable.
     if (this.droidClients.get(sessionId) === client) {
       this.droidClients.delete(sessionId);
+      this.endObservations(sessionId, client);
     }
     this.forgetTurnSubmissionsOwnedBy(client);
+    // The close ends with the draft check, which deletes the session's
+    // files: it keeps the session held past the client's own reference,
+    // which goes as the client's close settles.
+    const retirementHold = this.hostReferences.has(client)
+      ? this.hostAdmission
+      : undefined;
+    retirementHold?.retain(sessionId);
     const entry: ClosingDroidClient = {
       client,
       closed: this.closeDroidClient(client, options).then(async () => {
@@ -1575,6 +1772,10 @@ export class DroidRegistry {
         await this.releaseUnusedSessionHostLock(sessionId);
       }),
     };
+    if (retirementHold) {
+      const release = () => retirementHold.release(sessionId);
+      void entry.closed.then(release, release);
+    }
     this.closingDroidClients.set(sessionId, entry);
 
     this.emitActiveListenerLifecycleEvent({
@@ -2209,7 +2410,7 @@ export class DroidRegistry {
 
     const shouldBroadcastDaemonWide =
       parseResult.success &&
-      message.type === 'notification' &&
+      message.method === DaemonDroidEvent.SESSION_NOTIFICATION &&
       DroidRegistry.shouldBroadcastDaemonWide(
         parseResult.data.params.notification.type
       );
@@ -2218,9 +2419,24 @@ export class DroidRegistry {
     const isCriticalRequest = message.type === 'request';
 
     if (!listenerOverride && shouldBroadcastDaemonWide) {
+      const isRecipient = this.getDaemonWideSessionUpdateRecipients(sessionId);
+      const observers = this.getObserversNotListening(
+        sessionId,
+        this.getListenersForSession(sessionId)
+      );
+      if (observers.length === 0) {
+        this.broadcastToAllDaemonConnections(message, isRecipient);
+        return;
+      }
       this.broadcastToAllDaemonConnections(
         message,
-        this.getDaemonWideSessionUpdateRecipients(sessionId)
+        (connection) =>
+          !observers.includes(connection) && isRecipient(connection)
+      );
+      this.broadcastToAllDaemonConnections(
+        DroidRegistry.markObserved(message),
+        (connection) =>
+          observers.includes(connection) && isRecipient(connection)
       );
       return;
     }
@@ -2301,6 +2517,32 @@ export class DroidRegistry {
         logException(
           error,
           '[Daemon] Failed to send notification to connection',
+          {
+            sessionId,
+          }
+        );
+      }
+    }
+
+    if (
+      listenerOverride ||
+      message.method !== DaemonDroidEvent.SESSION_NOTIFICATION
+    ) {
+      return;
+    }
+    let observed: DaemonSessionNotification | undefined;
+    for (const connection of this.getObserversNotListening(
+      sessionId,
+      listeners
+    )) {
+      try {
+        connection.sendMessage(
+          (observed ??= DroidRegistry.markObserved(message))
+        );
+      } catch (error) {
+        logException(
+          error,
+          '[Daemon] Failed to send notification to observer',
           {
             sessionId,
           }
@@ -2501,6 +2743,9 @@ export class DroidRegistry {
     for (const [sessionId, listeners] of this.presenceListeners) {
       listeners.delete(connection);
       if (listeners.size === 0) this.presenceListeners.delete(sessionId);
+    }
+    for (const client of this.droidClients.values()) {
+      this.observers.get(client)?.delete(connection);
     }
 
     for (const [sessionId, state] of this.sessionStates.entries()) {
@@ -2810,7 +3055,7 @@ export class DroidRegistry {
   /**
    * Cancels scheduled cleanup for a session (e.g., when client reconnects)
    */
-  private cancelSessionTimeout(sessionId: string): void {
+  cancelSessionTimeout(sessionId: string): void {
     const state = this.sessionStates.get(sessionId);
     if (state?.timeout) {
       clearTimeout(state.timeout.timer);

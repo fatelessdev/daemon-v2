@@ -116,9 +116,28 @@ export enum DaemonAuthenticateFailureReason {
 }
 
 /**
+ * Why a droid process refused to run on the credential it started with. Sent
+ * as `error.data.reason` on the `AUTHENTICATION_ERROR` that answers its first
+ * request; absent from every other authentication failure.
+ */
+export enum CredentialRefusalReason {
+  /** Factory did not accept the API key. */
+  ApiKeyRejected = 'api_key_rejected',
+  /** Factory did not accept the stored login. */
+  LoginRejected = 'login_rejected',
+  /**
+   * Factory answered forbidden. That says nothing about the credential: an
+   * organization policy, such as an IP allowlist, denies a valid one the same
+   * way.
+   */
+  AccessDenied = 'access_denied',
+}
+
+/**
  * Why an `INTERNAL_ERROR` response failed, when the responder can name a
  * cause its caller should handle differently from a defect. Sent as
- * `error.data.reason`; absent from every other failure.
+ * `error.data.reason`; absent from every other failure except the one
+ * `OrgPolicyUnconfirmed` names under `AUTHENTICATION_ERROR`.
  */
 export enum JsonRpcInternalErrorReason {
   /**
@@ -126,6 +145,15 @@ export enum JsonRpcInternalErrorReason {
    * filesystem, memory, or a process limit.
    */
   HostResourcesExhausted = 'host_resources_exhausted',
+  /**
+   * A session open that asked for `requireOrgPolicy` was refused because
+   * the organization's settings could not be confirmed and applied in time.
+   * No worker session work has started, though daemon worktree setup may
+   * already have run; the same request may be sent again. Sent with
+   * `AUTHENTICATION_ERROR` instead when the policy request rejected the
+   * worker's credential, which has to be fixed before a retry.
+   */
+  OrgPolicyUnconfirmed = 'org_policy_unconfirmed',
 }
 
 /**

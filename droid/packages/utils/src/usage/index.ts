@@ -22,6 +22,7 @@ import {
   getOutputTokenMultiplierForModelConfig,
 } from './factory-credits';
 import {
+  ProviderFscDecimalSchema,
   ProviderPricingSnapshotSchema,
   ProviderTokenUsageSchema,
 } from './schemas';
@@ -38,6 +39,7 @@ import type { InferenceRegion } from '@factory/common/shared';
 import type { TokenUsage } from '@factory/common/usage';
 
 export { calculateFactoryTokenUsageFromModel } from './factory-credits';
+export { PROVIDER_DECIMAL_SCALE } from './constants';
 
 /** Input has already passed the fixed-precision decimal schema. */
 function providerDecimalUnits(value: string): bigint {
@@ -46,6 +48,11 @@ function providerDecimalUnits(value: string): bigint {
     BigInt(whole) * PROVIDER_DECIMAL_SCALE +
     BigInt(fraction.padEnd(PROVIDER_FSC_DECIMAL_PLACES, '0'))
   );
+}
+
+/** Validate a stored FSC decimal using the calculator's exact scale and grammar. */
+export function providerFscDecimalUnits(value: string): bigint {
+  return providerDecimalUnits(ProviderFscDecimalSchema.parse(value));
 }
 
 /**

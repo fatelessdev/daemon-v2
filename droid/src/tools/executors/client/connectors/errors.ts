@@ -1,5 +1,7 @@
 import { MetaError } from '@factory/logging/errors';
 
+import type { ConnectorRateLimitScope } from '@factory/utils/connectors';
+
 /**
  * Thrown when the connectors API returns a payload that does not match the
  * expected `tools/list` shape. Distinct from network/HTTP errors so callers can
@@ -26,6 +28,24 @@ export class ConnectorCatalogRequestHeldError extends MetaError {
     super('Connector catalog requests are held after a 429 or 503.');
     Object.setPrototypeOf(this, ConnectorCatalogRequestHeldError.prototype);
     this.name = 'ConnectorCatalogRequestHeldError';
+  }
+}
+
+/**
+ * A listing sent again after a 429 did not answer by the listing's deadline.
+ * It keeps whose limit the 429 named, but no wait: that 429's Retry-After
+ * had passed before the retry was sent, and no response since named another.
+ */
+export class ConnectorListingRetryTimeoutError extends MetaError {
+  readonly scope: ConnectorRateLimitScope;
+
+  constructor(scope: ConnectorRateLimitScope) {
+    super(
+      'Connector tools are rate limited, and the retried listing did not answer before its deadline.'
+    );
+    this.scope = scope;
+    Object.setPrototypeOf(this, ConnectorListingRetryTimeoutError.prototype);
+    this.name = 'ConnectorListingRetryTimeoutError';
   }
 }
 

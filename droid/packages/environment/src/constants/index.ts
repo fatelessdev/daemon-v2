@@ -52,6 +52,13 @@ export const EnvironmentVariable = {
   // Opaque, path-safe token for the startup diagnostic's plugin completion marker.
   FACTORY_STARTUP_PERF_RUN_ID: 'FACTORY_STARTUP_PERF_RUN_ID',
   FACTORY_RUNTIME_SETTINGS_PATH: 'FACTORY_RUNTIME_SETTINGS_PATH',
+  /**
+   * `1` when a settings document handed to a launch above this process turns
+   * telemetry off. The process that started this one read the documents it
+   * may not be able to, and answers for them here. Removed from prepared
+   * command environments and from the exit courier's.
+   */
+  FACTORY_LAUNCH_TELEMETRY_OFF: 'FACTORY_LAUNCH_TELEMETRY_OFF',
   FACTORY_ORG_MANAGED_SETTINGS_LOCAL_PATH:
     'FACTORY_ORG_MANAGED_SETTINGS_LOCAL_PATH',
   /**
@@ -176,6 +183,13 @@ export const EnvironmentVariable = {
   // Launchers set this after user/inherited env; not a billing wire field
   // or an authentication/authorization signal.
   FACTORY_EXEC_ORIGINAL_INVOCATION: 'FACTORY_EXEC_ORIGINAL_INVOCATION',
+  // Set on every daemon spawn of a worker: '1' when the open behind it
+  // requires the organization's policy, so the worker starts none of its
+  // session's work until its own settings confirm and apply it, and '0'
+  // otherwise. The worker takes it as its process starts and removes it, so
+  // no child inherits it; a worker that seals itself in the whole-process
+  // sandbox states it again for the sealed process.
+  FACTORY_REQUIRE_ORG_POLICY: 'FACTORY_REQUIRE_ORG_POLICY',
   // Dev backend API key for connector traffic. Only honored while the
   // connector_dev_backend_override gate is on for the signed-in user.
   FACTORY_CONNECTORS_DEV_API_KEY: 'FACTORY_CONNECTORS_DEV_API_KEY',
@@ -476,13 +490,15 @@ export const EnvironmentVariable = {
   // file runs only after the workload cgroup join (toolShellEnv in
   // apps/cli/src/sandbox/env.ts). Internal; never set it yourself.
   FACTORY_DEFERRED_BASH_ENV: 'FACTORY_DEFERRED_BASH_ENV',
-  // The `<pid>-<start>` a Droid process names its checkout claims after
-  // instead of its own. Set by the process that seals it where the host
-  // cannot see its pid (the whole-process sandbox's PID namespace on Linux)
-  // to its own, which the sealed process cannot outlive, and inherited by
-  // everything the sealed process starts. Read by claimHolder in
-  // packages/runtime/git/src/checkoutOccupancy.ts. Internal; never set it
-  // yourself.
+  // The `<pid>-<identity>` of the process the host knows a sealed Droid
+  // process by, which its checkout claims and lock records name instead of
+  // its own. Set by the process that seals it where the host cannot see its
+  // pid (a PID namespace on Linux: the whole-process sandbox, and the
+  // sandbox each tool command runs in) to its own, and inherited by
+  // everything the sealed process starts. Read by readSealHolder in
+  // packages/runtime/host/src/hostProcess.ts. The name predates lock records
+  // and stays: a supervisor of an earlier release hands it to binaries
+  // upgraded under it. Internal; never set it yourself.
   FACTORY_CHECKOUT_CLAIM_HOLDER: 'FACTORY_CHECKOUT_CLAIM_HOLDER',
   // Set by the evals harness on the `droid exec` process that attempts a
   // task, so telemetry can tag eval traffic the way it tags CI.

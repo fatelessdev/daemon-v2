@@ -60,7 +60,12 @@ import {
 } from '@/components/common/getWindowedListSlice';
 import { useMenuListSelection } from '@/components/common/menuListSelection';
 import { CompactionLimitSelector } from '@/components/CompactionLimitSelector';
-import { MissionRole, SettingsRowId, SettingsTab } from '@/components/enums';
+import {
+  MissionRole,
+  SettingsRowId,
+  SettingsScope,
+  SettingsTab,
+} from '@/components/enums';
 import { GlobalSpecModeModelConfigurator } from '@/components/GlobalSpecModeModelConfigurator';
 import { MissionDefaultsEditor } from '@/components/mission-defaults/MissionDefaultsEditor';
 import type { MissionDefaultsEntry } from '@/components/mission-defaults/types';
@@ -176,12 +181,34 @@ interface SettingsListProps {
    * Missions 1.0 settings; without it the tab lists only the latter.
    */
   missionDefaults?: MissionDefaultsEntry;
+  /** Which settings it lists, by `SETTINGS_SCOPE_ROWS`. */
+  scope?: SettingsScope;
 }
 
 // The MenuContainer/search/safety/editor-status chrome rows are single-sourced
 // in @/panes/constants so the content-height resolver and this menu's
 // visible-row windowing can never disagree (no blank intra-box padding).
 const MIN_SETTINGS_MENU_ROWS = 3;
+
+/** Rows that only change how this computer draws chats. */
+const DISPLAY_SETTINGS_ROW_IDS: ReadonlySet<string> = new Set<SettingsRowId>([
+  SettingsRowId.ToolResultDisplay,
+  SettingsRowId.ShowHookOutput,
+  SettingsRowId.ShowThinking,
+]);
+
+/** The rows each scope lists; a tab left with none of them is not shown. */
+const SETTINGS_SCOPE_ROWS: Record<
+  SettingsScope,
+  (row: { id: string; tab: SettingsTab }) => boolean
+> = {
+  [SettingsScope.All]: () => true,
+  [SettingsScope.DisplayRows]: (row) => DISPLAY_SETTINGS_ROW_IDS.has(row.id),
+  // Switching organization starts a new session in the chat on screen.
+  [SettingsScope.MachineWide]: (row) =>
+    row.tab !== SettingsTab.Session &&
+    row.id !== SettingsRowId.ActiveOrganization,
+};
 
 // path resolution moved to utils/factoryPaths
 
@@ -406,6 +433,7 @@ export function SettingsList({
   onRowCountChange,
   initialRow,
   missionDefaults,
+  scope = SettingsScope.All,
 }: SettingsListProps) {
   const { t } = useTranslation();
   const inlineImagesEnabled = useFeatureFlagValue(
@@ -428,9 +456,7 @@ export function SettingsList({
   const missionsTabHidden = !missionsV2Enabled && missionsHidden;
   const { width: terminalWidth } = useTerminalDimensions();
   const [selectedTab, setSelectedTab] = useState<SettingsTab>(
-    initialRow?.tab === SettingsTab.Missions && missionsTabHidden
-      ? SettingsTab.Session
-      : (initialRow?.tab ?? SettingsTab.Session)
+    initialRow?.tab ?? SettingsTab.Session
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [showModelSelector, setShowModelSelector] = useState(false);
@@ -1915,18 +1941,28 @@ export function SettingsList({
     ]
   );
 
-  // Mission Defaults rows leave with their tab, search results included.
-  const allMenuItems = useMemo(
-    () =>
-      missionsHidden
-        ? unfilteredMenuItems.filter(
-            (item) =>
-              item.tab !== SettingsTab.Missions ||
-              item.id === SettingsRowId.MissionV2Defaults
-          )
-        : unfilteredMenuItems,
-    [missionsHidden, unfilteredMenuItems]
-  );
+  // Rows outside the scope leave search results too; Mission Defaults stays
+  // while missions are hidden.
+  const allMenuItems = useMemo(() => {
+    const inScope = SETTINGS_SCOPE_ROWS[scope];
+    const hiddenWithMissions = (item: ItemEntry) =>
+      missionsHidden &&
+      item.tab === SettingsTab.Missions &&
+      item.id !== SettingsRowId.MissionV2Defaults;
+    return unfilteredMenuItems.filter(
+      (item) => inScope(item) && !hiddenWithMissions(item)
+    );
+  }, [missionsHidden, scope, unfilteredMenuItems]);
+
+  const visibleTabs = useMemo(() => {
+    const inScope = SETTINGS_SCOPE_ROWS[scope];
+    return settingsTabs.filter((tab) =>
+      unfilteredMenuItems.some((item) => item.tab === tab.id && inScope(item))
+    );
+  }, [scope, settingsTabs, unfilteredMenuItems]);
+  const activeTab = visibleTabs.some((tab) => tab.id === selectedTab)
+    ? selectedTab
+    : (visibleTabs[0]?.id ?? selectedTab);
 
   const menuItems: MenuEntry[] = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -1937,16 +1973,16 @@ export function SettingsList({
           item.value.toLowerCase().includes(query)
       );
     }
-    return allMenuItems.filter((item) => item.tab === selectedTab);
-  }, [allMenuItems, selectedTab, searchQuery]);
+    return allMenuItems.filter((item) => item.tab === activeTab);
+  }, [allMenuItems, activeTab, searchQuery]);
 
   // Current-tab selectable-item count, EXCLUDING the search filter, reported up
   // so the host content-sizes the pane to the visible tab. Excluding the query
   // keeps the pane height stable across search keystrokes (it only reflows on a
   // deliberate tab switch).
   const currentTabItemCount = useMemo(
-    () => allMenuItems.filter((item) => item.tab === selectedTab).length,
-    [allMenuItems, selectedTab]
+    () => allMenuItems.filter((item) => item.tab === activeTab).length,
+    [allMenuItems, activeTab]
   );
 
   const isMainMenuActive =
@@ -1991,7 +2027,7 @@ export function SettingsList({
     rows: selectableItems,
     isSelectable: (item) => !item.disabled,
     rowKey: (item) => item.id,
-    epoch: selectedTab,
+    epoch: activeTab,
     anchorKey:
       (selectableItems.some((item) => item.id === initialRow?.id)
         ? initialRow?.id
@@ -2005,8 +2041,8 @@ export function SettingsList({
   useKeypressHandler(
     (event) => {
       if (isKey(event, NamedKey.Tab) && !searchQuery.trim()) {
-        const tabIds = settingsTabs.map((tab) => tab.id);
-        const currentIndex = tabIds.indexOf(selectedTab);
+        const tabIds = visibleTabs.map((tab) => tab.id);
+        const currentIndex = tabIds.indexOf(activeTab);
         const nextIndex =
           currentIndex < tabIds.length - 1 ? currentIndex + 1 : 0;
         setSelectedTab(tabIds[nextIndex]);
@@ -2632,8 +2668,8 @@ export function SettingsList({
     <FilterableMenuContainer
       title={t('common:settings.title')}
       width={terminalWidth}
-      tabs={settingsTabs}
-      activeTab={selectedTab}
+      tabs={visibleTabs}
+      activeTab={activeTab}
       hideHeaderWhenSearching
       searchValue={searchQuery}
       onSearchChange={(value) => setSearchQuery(cleanPastedText(value))}

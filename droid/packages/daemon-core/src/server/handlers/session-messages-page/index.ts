@@ -19,6 +19,7 @@ import {
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import {
+  openTranscriptForRead,
   parseTranscriptMessageRecord,
   SessionPathReadError,
   visitTranscriptRecordBuffers,
@@ -672,17 +673,43 @@ async function readIndexedMessage(
   };
 }
 
-/** Undefined when no transcript exists yet; any other failure rejects. */
+/**
+ * Undefined when no transcript exists yet; any other failure rejects. Opened
+ * the way the index scan opens it, so a transcript the scan would refuse is
+ * refused here.
+ */
 async function openSessionFile(
   sessionId: string,
   sessionPath: string
 ): Promise<fs.promises.FileHandle | undefined> {
   try {
-    return await fs.promises.open(sessionPath, 'r');
+    return await openTranscriptForRead(sessionPath);
   } catch (error) {
     if (getErrorCode(error) === 'ENOENT') return undefined;
     throw new MetaError('Session file not found', { sessionId, cause: error });
   }
+}
+
+/**
+ * The transcript a history read answers from, open, or undefined when history
+ * reads the session as missing: no transcript, or an empty one (for example a
+ * deleted side-chat fork). Any other failure rejects. Admitting a session for
+ * listing or observing asks the same question, so it calls this too.
+ */
+export async function openHistoryTranscript(
+  sessionId: string,
+  sessionPath: string
+): Promise<fs.promises.FileHandle | undefined> {
+  const handle = await openSessionFile(sessionId, sessionPath);
+  if (handle === undefined) return undefined;
+  try {
+    if ((await handle.stat()).size > 0) return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+  await handle.close();
+  return undefined;
 }
 
 /**
@@ -781,9 +808,9 @@ export async function readSessionMediaPaths(params: {
 }
 
 /**
- * Runs `read` against an open, indexed transcript. A missing or empty file is
- * a missing session, which clients read as "session gone" (for example a
- * deleted side-chat fork).
+ * Runs `read` against an open, indexed transcript. A session
+ * {@link openHistoryTranscript} reads as missing is one clients read as
+ * "session gone".
  */
 async function readIndexedTranscript<T>(
   sessionId: string,
@@ -793,15 +820,12 @@ async function readIndexedTranscript<T>(
     index: SessionMessageIndex
   ) => Promise<T>
 ): Promise<T> {
-  const handle = await openSessionFile(sessionId, sessionPath);
+  const handle = await openHistoryTranscript(sessionId, sessionPath);
   if (handle === undefined) {
     throw new SessionNotFoundError(sessionId);
   }
   try {
     const index = await getIndex(sessionPath, handle);
-    if (index.size === 0) {
-      throw new SessionNotFoundError(sessionId);
-    }
     return await read(handle, index);
   } finally {
     await handle.close();

@@ -47,11 +47,12 @@ import {
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 /**
- * Waits before each inventory reload for an agent's computer the inventory
- * lacks. A reload can fail, or answer before the backend lists a computer
- * just created, so a few more follow at growing gaps.
+ * Waits before each inventory reload for a computer of the mission that the
+ * inventory still lacks once asked for it. The read can fail, and the
+ * inventory reads a computer again only after a reload, so a few follow at
+ * growing gaps.
  */
-const UNKNOWN_MACHINE_RELOAD_DELAYS_MS = [0, 2_000, 10_000, 30_000];
+const UNKNOWN_MACHINE_RELOAD_DELAYS_MS = [2_000, 10_000, 30_000];
 
 /** Changes to a loaded session that show on its roster row. */
 const LIVE_SESSION_EVENTS = [
@@ -249,20 +250,25 @@ export function useMissionRoster(
     [machines]
   );
 
-  const agentMachineIds = useMemo(
+  const missionMachineIds = useMemo(
     () =>
       missionSnapshot
-        ? [...new Set(missionSnapshot.agentMachineIds.values())].filter(
-            (machineId) => machineId !== LOCAL_MACHINE_ID
-          )
+        ? [
+            ...new Set([
+              missionSnapshot.leadMachineId,
+              ...missionSnapshot.agentMachineIds.values(),
+            ]),
+          ].filter((machineId) => machineId !== LOCAL_MACHINE_ID)
         : [],
     [missionSnapshot]
   );
 
-  // A template agent's computer is created after the inventory loaded, so an
-  // agent on a computer the inventory lacks reloads it, a bounded number of
-  // times per computer. The roster dials each agent's computer once the
-  // inventory knows it.
+  // A template agent's computer is created after the inventory loaded, and
+  // the inventory lists no unlisted computer, such as the lead's seen from an
+  // agent's session. So the inventory is asked for each computer of the
+  // mission it lacks, and reloaded for it a bounded number of times, as it
+  // reads a computer again only after a load. The roster dials each agent's
+  // computer once the inventory knows it.
   const machineReloadsRef = useRef(new Map<string, number>());
   const pendingMachineReloadRef = useRef<{
     timer: ReturnType<typeof setTimeout>;
@@ -278,9 +284,16 @@ export function useMissionRoster(
     const reloads = machineReloadsRef.current;
     const pending = pendingMachineReloadRef.current;
     const known = new Set(machines.map(({ id }) => id));
-    const unknown = agentMachineIds.filter(
+    const lacking = missionMachineIds.filter(
+      (machineId) => !known.has(machineId)
+    );
+    if (lacking.length > 0) {
+      void inventory.lookUpComputers(
+        lacking.map((computerId) => ({ computerId }))
+      );
+    }
+    const unknown = lacking.filter(
       (machineId) =>
-        !known.has(machineId) &&
         (reloads.get(machineId) ?? 0) < UNKNOWN_MACHINE_RELOAD_DELAYS_MS.length
     );
     if (unknown.length === 0) {
@@ -312,7 +325,7 @@ export function useMissionRoster(
       }, UNKNOWN_MACHINE_RELOAD_DELAYS_MS[attempt]),
     };
     pendingMachineReloadRef.current = reload;
-  }, [agentMachineIds, machines, inventory, machineReloadTick]);
+  }, [missionMachineIds, machines, inventory, machineReloadTick]);
   useEffect(
     () => () => {
       const pending = pendingMachineReloadRef.current;

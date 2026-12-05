@@ -11,6 +11,9 @@ that file from evidence: review comments that reviewers in this repository made 
 then acted on. Guidelines built this way mostly add the maintainability and convention points a
 generic reviewer misses.
 
+This skill always writes `.factory/skills/review-guidelines/SKILL.md` and leaves human-authored
+`REVIEW.md` files untouched. Both coexist additively during code review.
+
 Run from a clone of the target repository with `gh` authenticated and `droid` on the PATH.
 
 ## Arguments

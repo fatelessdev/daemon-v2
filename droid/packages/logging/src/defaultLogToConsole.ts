@@ -43,6 +43,7 @@ function getLoggableRequestContext(
   | 'turnId'
   | 'turnTrigger'
   | 'rootTurnId'
+  | 'routerId'
 > {
   if (
     store.requestAttribution === undefined &&
@@ -52,7 +53,8 @@ function getLoggableRequestContext(
     store.execInputFormat === undefined &&
     store.turnId === undefined &&
     store.turnTrigger === undefined &&
-    store.rootTurnId === undefined
+    store.rootTurnId === undefined &&
+    store.routerId === undefined
   ) {
     return store;
   }
@@ -66,6 +68,7 @@ function getLoggableRequestContext(
     turnId: _turnId,
     turnTrigger: _turnTrigger,
     rootTurnId: _rootTurnId,
+    routerId: _routerId,
     ...loggableContext
   } = store;
   return loggableContext;

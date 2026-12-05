@@ -240,7 +240,7 @@ export const SpawnAgentResultSchema = z.object({
     .boolean()
     .optional()
     .describe(
-      "A top-level session's agent only: whether it is on your watch list."
+      'A Personal Partner agent only: whether it is on your watch list.'
     ),
   watchNote: z
     .string()

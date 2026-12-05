@@ -27,6 +27,7 @@ type Props = {
 export function ReviewOverlay({ width, controller }: Props) {
   const { t } = useTranslation();
   const remoteSessionId = controller.remoteTarget?.sessionId;
+  const skipRootReviewMd = Boolean(controller.skipRootReviewMd);
   // Handle preset selection and navigate to appropriate next step
   const handlePresetSelection = async (
     preset: ReviewPreset,
@@ -51,6 +52,7 @@ export function ReviewOverlay({ width, controller }: Props) {
           const { openingLine, fullMessage } = await generateReviewMessage({
             preset,
             remoteSessionId,
+            skipRootReviewMd,
           });
           controller.startReview(openingLine, fullMessage, queuePlacement);
         } catch (error) {
@@ -79,6 +81,7 @@ export function ReviewOverlay({ width, controller }: Props) {
         baseBranch: branch,
         currentBranch: currentBranch || undefined,
         remoteSessionId,
+        skipRootReviewMd,
       });
       controller.startReview(openingLine, fullMessage, queuePlacement);
     } catch (error) {
@@ -99,6 +102,7 @@ export function ReviewOverlay({ width, controller }: Props) {
         preset: controller.preset!,
         commit,
         remoteSessionId,
+        skipRootReviewMd,
       });
       controller.startReview(openingLine, fullMessage, queuePlacement);
     } catch (error) {
@@ -119,6 +123,7 @@ export function ReviewOverlay({ width, controller }: Props) {
         preset: controller.preset!,
         customInstructions: instructions,
         remoteSessionId,
+        skipRootReviewMd,
       });
       controller.startReview(openingLine, fullMessage, queuePlacement);
     } catch (error) {

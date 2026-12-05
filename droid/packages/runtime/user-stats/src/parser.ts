@@ -6,6 +6,7 @@ import { basename, join } from 'path';
 import { SessionSettings } from '@factory/common/session/settings';
 import { logWarn } from '@factory/logging';
 import { getFactoryDirName } from '@factory/utils/environment';
+import { isImportedMessageId } from '@factory/utils/session';
 
 import { getFactoryHome } from '../../cli/src';
 import {
@@ -119,6 +120,7 @@ async function parseSession(
   let lastTimestamp: Date | null = null;
   let actualModel: string | null = null;
   let cwd: string | null = null;
+  let hasImportedMessages = false;
   const skillsUsed: string[] = [];
   const droidsUsed: string[] = [];
 
@@ -142,6 +144,11 @@ async function parseSession(
         const msg: SessionMessage = JSON.parse(line) as SessionMessage;
 
         if (msg.type === 'message') {
+          if (isImportedMessageId(msg.id)) {
+            // Rows imported from another tool are not Factory work.
+            hasImportedMessages = true;
+            continue;
+          }
           messageCount++;
           if (msg.message?.role === 'user') {
             userMessageCount++;
@@ -236,6 +243,8 @@ async function parseSession(
         cause: error,
       });
   }
+
+  if (hasImportedMessages && messageCount === 0) return null;
 
   if (!firstTimestamp && settings.providerLockTimestamp) {
     firstTimestamp = new Date(settings.providerLockTimestamp);

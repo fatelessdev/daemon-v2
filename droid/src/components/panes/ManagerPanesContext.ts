@@ -84,11 +84,6 @@ interface MissionsV2Picker {
 interface ListedMissionsV2Picker extends MissionsV2Picker {
   /** The sessions the picker's last listing had. */
   listedMissionV2Ids: ReadonlySet<string>;
-  /**
-   * Set when the picker listed the leads before the computer list loaded:
-   * the leads once it has placed them.
-   */
-  missionsV2Placed?: Promise<readonly MissionV2SessionMetadata[]>;
 }
 
 /**
@@ -115,26 +110,6 @@ export function relistMissionsV2(
     }
     return picker.listedMissionV2Ids.has(mission.sessionId) ? [] : [mission];
   });
-}
-
-/**
- * The remote mission picked in the picker `requestId` opened, as the computer
- * list places it, when the picker listed it before that list loaded: its
- * host may since run as another computer, or be this machine. Undefined when
- * the picker's listing already placed it.
- */
-export function placeMissionV2Pick(
-  picker: ListedMissionsV2Picker | null,
-  requestId: symbol | undefined,
-  mission: MissionV2SessionMetadata
-): Promise<MissionV2SessionMetadata> | undefined {
-  if (!mission.machineId || !picker || picker.requestId !== requestId) {
-    return undefined;
-  }
-  return picker.missionsV2Placed?.then(
-    (placed) =>
-      placed.find(({ sessionId }) => sessionId === mission.sessionId) ?? mission
-  );
 }
 
 /**

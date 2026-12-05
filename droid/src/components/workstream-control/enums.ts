@@ -224,6 +224,12 @@ export enum WorkstreamTabHitKind {
   Close = 'close',
 }
 
+/** What a left pane tab holds in place of a chat. */
+export enum WorkstreamLeftItemKind {
+  Task = 'task',
+  File = 'file',
+}
+
 /** What closing a left pane tab did. */
 export enum LeftTabCloseResult {
   Closed = 'closed',

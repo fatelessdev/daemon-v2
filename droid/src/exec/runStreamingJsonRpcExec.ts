@@ -76,9 +76,11 @@ export async function hostJsonRpcSession({
     // session; a runtime built ahead of its session idles on the wire until
     // the daemon binds the session that claims it.
     if (runtimeScope) {
-      runtimeScope.whenDaemonConnectionBound(startSessionServices);
+      runtimeScope.whenDaemonConnectionBound(() => {
+        runner.orgPolicyAdmission.whenAdmitted(startSessionServices);
+      });
     } else {
-      startSessionServices();
+      runner.orgPolicyAdmission.whenAdmitted(startSessionServices);
     }
     await running;
   };

@@ -16,9 +16,6 @@
  * would drop the rest.
  */
 
-import { sha256 } from '@noble/hashes/sha256';
-import { bytesToHex } from '@noble/hashes/utils';
-
 import {
   ATOMIC_TEMP_FILE_PATTERN,
   AUTOMATION_DAEMON_OWNED_MEMORY_FILES,
@@ -35,6 +32,7 @@ import {
 } from '@factory/common/automations';
 
 import { assertNever } from '../errors';
+import { textSha256 } from '../security';
 import { exceedsUtf8Bytes } from '../text/unicode';
 
 import type {
@@ -71,16 +69,6 @@ function conflict(
   return matches === undefined
     ? { kind: 'conflict', reason, current }
     : { kind: 'conflict', reason, matches, current };
-}
-
-/**
- * Lower-case hex sha256 of `text` as UTF-8: the fingerprint the store
- * reports for a memory file's text, which a whole-file write or a delete
- * names as its base. The one implementation, so what a read reports and what
- * the engine compares against can never disagree.
- */
-export function textSha256(text: string): string {
-  return bytesToHex(sha256(new TextEncoder().encode(text)));
 }
 
 /** Whether `baseSha256` names `current` (in either case). */

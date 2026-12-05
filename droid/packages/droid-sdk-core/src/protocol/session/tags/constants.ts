@@ -41,6 +41,14 @@ export const SESSION_TAG_PULL_REQUEST_LAYER_MANIFEST =
  * user-only features exclude them.
  */
 export const SESSION_TAG_SEMANTIC_DIFF = 'semantic-diff';
+/**
+ * A session kept out of cloud session sync and Local Signals: no remote
+ * create, and no message, settings, title, artifact, status, archive or Local
+ * Signals uploads. Model requests still go wherever the user's model and
+ * runtime configuration send them. Unlike a `btw-fork` it is an ordinary,
+ * listed session the user can resume.
+ */
+export const SESSION_TAG_LOCAL_ONLY = 'local-only';
 
 /**
  * Marks the successor session a rewind creates. `metadata.rewoundFromSessionId`
@@ -51,6 +59,14 @@ export const SESSION_TAG_SEMANTIC_DIFF = 'semantic-diff';
  */
 export const SESSION_TAG_REWIND = 'rewind';
 export const SESSION_TAG_REWIND_SOURCE_METADATA_KEY = 'rewoundFromSessionId';
+
+/**
+ * Marks a session the external import wrote from another tool's session
+ * (Claude Code, Codex or Cursor), with `ExternalImportTagMetadata`. Written
+ * together with `local-only` on every imported session, and inherited by its
+ * forks and rewind children, so several sessions can carry the same source id.
+ */
+export const SESSION_TAG_EXTERNAL_IMPORT = 'external-import';
 
 /**
  * Tool ceiling for reviewer sessions that generate a layer manifest, shared

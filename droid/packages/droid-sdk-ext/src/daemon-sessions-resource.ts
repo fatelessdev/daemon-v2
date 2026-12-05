@@ -1,13 +1,21 @@
 import { v4 as uuidv4 } from 'uuid';
 
-import { logWarn, raceWithAbort } from '@factory/daemon-sdk';
-import { DroidClientError } from '@factory/droid-sdk-core/errors';
+import {
+  logWarn,
+  raceWithAbort,
+  RequestTimeoutError,
+} from '@factory/daemon-sdk';
+import {
+  DroidClientError,
+  type ProtocolError,
+} from '@factory/droid-sdk-core/errors';
 import {
   DaemonLoadSessionSpawnOptionsSchema,
   MachineType,
   type DaemonListAvailableSessionsRequestParams,
   type DaemonListAvailableSessionsResult,
 } from '@factory/droid-sdk-core/protocol/daemon';
+import { DroidWorkingState } from '@factory/droid-sdk-core/protocol/droid';
 import {
   SessionOrigin,
   SessionPlatform,
@@ -19,21 +27,25 @@ import {
   createSessionOperationsResource,
   toSessionSummary,
 } from './daemon-resource-adapters.js';
-import {
-  requireNonBlockingAskUserSupport,
-  type HandlerOptions,
-} from './handlers.js';
+import { type HandlerOptions } from './handlers.js';
 import {
   InitializeSessionRequestParamsSchema,
   LoadSessionRequestParamsSchema,
 } from './schemas/sdk-local/schema.js';
-import { DroidSession, type SessionLink } from './session.js';
+import {
+  DroidSession,
+  type OpenedSession,
+  type SessionLink,
+} from './session.js';
 import {
   daemonAuthenticationError,
   readSessionOptions,
   restrictToolIdsMismatch,
+  restrictToolIdsRefusal,
+  subagentsInheritSystemPromptMismatch,
   withoutUndefined,
   withSdkTag,
+  type WithoutMovedOptions,
 } from './utils.js';
 
 import type {
@@ -45,9 +57,9 @@ import type { DroidMcpServerConfig, SdkMcpServer } from './mcp.js';
 import type { RemoteSessionListResponse } from './rest-types.js';
 import type { McpServerConfig } from './schemas/sdk-local/schema.js';
 import type { SessionSummary } from './schemas/session-metadata.js';
+import type { SessionObserver } from './session-observer.js';
 import type { DaemonSessionController } from '@factory/daemon-sdk';
 import type { ClientCapabilities } from '@factory/droid-sdk-core/protocol/droid';
-import type { SessionSettings } from '@factory/droid-sdk-core/sessions';
 import type { z } from 'zod';
 
 const LaunchFileSchema = DaemonLoadSessionSpawnOptionsSchema.pick({
@@ -99,12 +111,14 @@ const PublicCreateSessionParamsSchema =
     interactionMode: true,
     mcpServers: true,
     modelId: true,
+    preloadToolIds: true,
     privacyLevel: true,
     reasoningEffort: true,
     restrictToolIds: true,
     specModeModelId: true,
     specModeReasoningEffort: true,
     structuredOutputFormat: true,
+    subagentsInheritSystemPrompt: true,
     systemPrompt: true,
     tags: true,
     title: true,
@@ -118,7 +132,7 @@ type PublicCreateSessionParams = z.infer<
 >;
 
 /** What `sessions.create()` and `sessions.resume()` both take to attach a handle. */
-interface AttachSessionOptions extends HandlerOptions {
+interface AttachSessionOptions extends HandlerOptions, WithoutMovedOptions {
   /**
    * MCP server configs, and in-process servers from `createSdkMcpServer()`.
    * An in-process server runs while a handle that was given it is attached.
@@ -161,7 +175,16 @@ interface AttachSessionOptions extends HandlerOptions {
    * when it named none.
    */
   runtimeSettingsPath?: string;
-  /** Cancels opening the session. It has no effect once the session is returned. */
+  /**
+   * Cancels opening the session. It has no effect once the session is
+   * returned. A create that names no `sessionId` asks the droid to close the
+   * session it started, and rejects once the droid has accepted that close;
+   * the droid ends the session when its start finishes. A droid that
+   * predates this close can leave such a session open, and a close request
+   * that fails is logged, not thrown. A resume, and a create that names its
+   * `sessionId`, reject at once and leave the session as the open leaves it,
+   * reachable by that id.
+   */
   abortSignal?: AbortSignal;
 }
 
@@ -177,10 +200,10 @@ export type CreateSessionOptions = Omit<
      * Allow-only list: the session can call these tools and no others,
      * however late a tool registers (MCP servers, connectors). It is a
      * ceiling, not a grant: a listed tool the session's model is not offered
-     * stays unavailable. Only creating a session takes it: resuming, forking,
-     * compacting, or handing off keeps it, and `updateSettings()` does not
-     * take it. Use it instead of `disabledToolIds` when the tool set must be
-     * closed.
+     * stays unavailable. Resuming, forking, compacting, or handing off keeps
+     * it, and resuming takes no list of its own. `updateSettings()` replaces
+     * it, or removes it when given `null`. Use it instead of
+     * `disabledToolIds` when the tool set must be closed.
      *
      * Droid keeps a few tools of its own outside the list: `Script` and
      * `WaitForScript` on models that call tools through Script, where they
@@ -191,10 +214,49 @@ export type CreateSessionOptions = Omit<
      * An empty list is refused before anything starts or is launched. A
      * create whose session does not report the list rejects as
      * `ProtocolError`, and ends that session unless the call named its
-     * `sessionId`; with `environment`, the error is the cause of the
+     * `sessionId`. A create the daemon refuses because the session it names
+     * is already running with tools outside the list rejects as the same
+     * `ProtocolError`. With `environment`, the error is the cause of the
      * `EnvironmentLaunchError`.
      */
     restrictToolIds?: string[];
+    /**
+     * Task subagents the session starts also receive its replacement
+     * `systemPrompt`: the string is appended to each subagent's own prompt.
+     * Off by default, so a replacement prompt stays with the session that
+     * set it. A preset `systemPrompt` needs no opt-in: its `append` already
+     * reaches subagents. Only creating a session takes it; a resumed or
+     * forked session keeps the choice it was created with.
+     *
+     * A create whose session does not report the choice it named rejects as
+     * `ProtocolError`, and ends that session unless the call named its
+     * `sessionId`: a create that joins another open of the same `sessionId`
+     * gets the session that open started, under that open's choice.
+     */
+    subagentsInheritSystemPrompt?: boolean;
+    /**
+     * MCP tools the session starts with loaded, as `mcp:<server>/<tool>`:
+     * the model is offered their schemas from its first request, without a
+     * ToolSearch call. The server's other tools still load on demand. The
+     * create waits for the member's user servers (cloud) list and for the
+     * named servers to list their tools, for half of `SESSION_INIT_TIMEOUT`
+     * at most, and rejects with INVALID_PARAMS (`JsonRpcRequestError`),
+     * naming each entry that is not `mcp:<server>/<tool>`, whose server has
+     * not listed its tools by then (still connecting, failed, not
+     * configured, or a user server (cloud) whose list was late), that names
+     * a tool its server did not list, or that the session does not offer
+     * its model (`restrictToolIds` or `disabledToolIds` removes it, or a
+     * connected connector covers it); the error's `data` is `{ refused }`,
+     * those entries keyed by `malformed`, `unlisted`, `unknown` or
+     * `removed`. A create that joins another create of the same `sessionId`
+     * still in progress must name the same tools, and one that waits out a
+     * resume of that `sessionId` and then finds a droid serving the session
+     * must name none; otherwise it rejects with INVALID_PARAMS. Loading
+     * changes what the model is offered, not what it may call: every call is
+     * approved as before. Only creating a session takes it; resuming,
+     * forking, compacting and handing off keep the tools loaded.
+     */
+    preloadToolIds?: string[];
     sessionId?: string;
   };
 
@@ -236,7 +298,7 @@ export interface DaemonSessionSummary extends SessionSummary {
 
 export type ListDaemonSessionsOptions = Omit<
   DaemonListAvailableSessionsRequestParams,
-  'limit' | 'endBefore'
+  'limit' | 'endBefore' | 'strictPage'
 > & {
   limit?: number;
   /**
@@ -262,6 +324,21 @@ export interface SessionsResource extends SessionOperationsResource {
     sessionId: string,
     options?: ResumeSessionOptions
   ): Promise<DroidSession>;
+  /**
+   * Follows the session's notifications without opening it (see
+   * `SessionObserver`). Resolves with `null` when no live worker hosts the
+   * session now; nothing is started, so read it with `getMessages()`
+   * instead. Rejects when no session the caller can read has this id. A
+   * connection holds one handle or observer per session.
+   *
+   * The follow is passive on a connection that has not loaded the session.
+   * A connection that has opened a session already loads and listens to
+   * each subagent that session's Task calls start, so an observer of one of
+   * them there is not passive, and its `detach()` does not stop that
+   * listening: observe a subagent from a second connection to follow it
+   * passively.
+   */
+  observe(sessionId: string): Promise<SessionObserver | null>;
 }
 
 function createSdkSessionAttribution(sessionId: string) {
@@ -400,6 +477,38 @@ function readListFilter(
   return withoutUndefined(read);
 }
 
+type ListCursor = Pick<
+  DaemonListAvailableSessionsRequestParams,
+  'endBefore' | 'strictPage'
+>;
+
+/**
+ * The request fields that resume after `cursor`: a page's `nextCursor` and,
+ * after a colon, its `nextCursorSessionId`. Every page is asked for strictly,
+ * so none is longer than `limit` and each ends on one session. Every daemon
+ * the SDK connects to reads `strictPage`: `SDK_DAEMON_PROTOCOL_VERSION` is
+ * above the version that first shipped it.
+ */
+function readListCursor(
+  cursor: ListDaemonSessionsOptions['cursor']
+): ListCursor {
+  if (cursor == null) {
+    return { strictPage: {} };
+  }
+  if (typeof cursor !== 'string') {
+    return { endBefore: Number.NaN, strictPage: {} };
+  }
+  const separator = cursor.indexOf(':');
+  const instant = separator === -1 ? cursor : cursor.slice(0, separator);
+  const endBefore = instant.trim() === '' ? Number.NaN : Number(instant);
+  if (separator === -1) {
+    return { endBefore, strictPage: {} };
+  }
+  return {
+    endBefore,
+    strictPage: { afterSessionId: cursor.slice(separator + 1) },
+  };
+}
 class SessionsResourceImpl implements Omit<
   SessionsResource,
   keyof SessionOperationsResource
@@ -418,6 +527,7 @@ class SessionsResourceImpl implements Omit<
     cwd: (path: string) => string,
     private readonly registerSession: (session: SessionLink) => void,
     private readonly unregisterSession: (session: SessionLink) => void,
+    readonly observe: (sessionId: string) => Promise<SessionObserver | null>,
     private readonly ensureConnected: () => void,
     private readonly operations: SessionOperationsResource
   ) {
@@ -437,14 +547,7 @@ class SessionsResourceImpl implements Omit<
     const result = await this.controller.listAvailableSessions({
       ...request,
       limit,
-      ...(cursor == null
-        ? {}
-        : {
-            endBefore:
-              typeof cursor === 'string' && cursor.trim() !== ''
-                ? Number(cursor)
-                : Number.NaN,
-          }),
+      ...readListCursor(cursor),
     });
     return {
       sessions: result.sessions.map((session) =>
@@ -456,12 +559,22 @@ class SessionsResourceImpl implements Omit<
       pagination: {
         hasMore: result.hasMore,
         nextCursor:
-          result.nextCursor === undefined ? null : String(result.nextCursor),
+          result.nextCursor === undefined ||
+          result.nextCursorSessionId === undefined
+            ? null
+            : `${result.nextCursor}:${result.nextCursorSessionId}`,
       },
     };
   }
 
-  async create(options: CreateSessionOptions): Promise<DroidSession> {
+  /**
+   * `sessionIdMinted` marks a `sessionId` the SDK generated before the call,
+   * which no other client can hold.
+   */
+  async create(
+    options: CreateSessionOptions,
+    sessionIdMinted = false
+  ): Promise<DroidSession> {
     this.ensureConnected();
     const {
       permissionHandler,
@@ -474,6 +587,7 @@ class SessionsResourceImpl implements Omit<
       ...sessionOptions
     } = readSessionOptions(options);
     const sessionId = namedSessionId ?? uuidv4();
+    const minted = sessionIdMinted || namedSessionId === undefined;
     if (!this.#apiKey) throw new Error('No API key available');
     const apiKey = this.#apiKey;
     const machineId = this.controller.getMachineId();
@@ -512,6 +626,7 @@ class SessionsResourceImpl implements Omit<
         const acquired = held
           ? null
           : sessionStateManager.getSessionManager(sessionId);
+        let mismatch: ProtocolError | undefined;
         try {
           const result = await raceWithAbort(
             this.controller.initializeSession({
@@ -525,27 +640,24 @@ class SessionsResourceImpl implements Omit<
             }),
             abortSignal
           );
-          const mismatch = restrictToolIdsMismatch(
-            params.restrictToolIds,
-            result.settings.restrictToolIds
-          );
-          if (mismatch) {
-            // Nothing else holds a session whose id was generated here, so it
-            // is ended rather than left running outside its list. An id the
-            // caller named can be a session another client opened.
-            if (namedSessionId === undefined) {
-              await this.controller
-                .closeSession(sessionId)
-                .catch(logFailedCleanup(sessionId));
-            }
-            throw mismatch;
-          }
+          mismatch =
+            restrictToolIdsMismatch(
+              params.restrictToolIds,
+              result.settings.restrictToolIds
+            ) ??
+            subagentsInheritSystemPromptMismatch(
+              params.subagentsInheritSystemPrompt,
+              result.settings.subagentsInheritSystemPrompt
+            );
+          if (mismatch) throw mismatch;
           return {
             settings: result.settings,
             // A worktree the daemon adopted leaves the session where it was asked to start.
             cwd: result.worktree?.isNewlyCreated
               ? result.worktree.path
               : params.cwd,
+            workingState: DroidWorkingState.Idle,
+            activity: undefined,
           };
         } catch (error) {
           // A close while this open waits removes `acquired`, and a later open
@@ -556,7 +668,25 @@ class SessionsResourceImpl implements Omit<
           ) {
             sessionStateManager.removeSession(sessionId);
           }
-          throw error;
+          // The create walks away from a session the daemon opened or is still
+          // opening: its signal fired, the daemon never answered, or the
+          // session does not report what it asked for. A minted id names a
+          // session no other client holds and its caller cannot reach, so it
+          // is closed; the daemon answers at once and closes an open still in
+          // flight when it finishes. A refusal from the daemon opened
+          // nothing. An id the caller named can be a session another client
+          // opened.
+          if (
+            minted &&
+            (abortSignal?.aborted ||
+              error instanceof RequestTimeoutError ||
+              error === mismatch)
+          ) {
+            await this.controller
+              .closeSession(sessionId)
+              .catch(logFailedCleanup(sessionId));
+          }
+          throw restrictToolIdsRefusal(error) ?? error;
         }
       }
     );
@@ -593,7 +723,12 @@ class SessionsResourceImpl implements Omit<
           }),
           abortSignal
         );
-        return { settings: result.settings, cwd: result.cwd };
+        return {
+          settings: result.settings,
+          cwd: result.cwd,
+          workingState: result.workingState,
+          activity: result.activity,
+        };
       }
     );
   }
@@ -608,7 +743,7 @@ class SessionsResourceImpl implements Omit<
     open: (
       mcpServers: McpServerConfig[] | undefined,
       clientCapabilities: ClientCapabilities
-    ) => Promise<{ settings: SessionSettings; cwd: string | undefined }>
+    ) => Promise<OpenedSession>
   ): Promise<DroidSession> {
     // A successor takes its tool selection from the session it came from: the
     // daemon copies it, and `updateSettings()` may have changed it since then.
@@ -626,10 +761,6 @@ class SessionsResourceImpl implements Omit<
         options.nonBlockingAskUserHandler ??
         this.defaultHandlers.nonBlockingAskUserHandler,
     };
-    requireNonBlockingAskUserSupport(
-      handlers,
-      this.controller.peerProtocolVersion
-    );
     assertAbsoluteRuntimeSettingsPath(
       options.runtimeSettingsPath,
       this.controller.getMachineInfo()?.platform
@@ -662,11 +793,7 @@ class SessionsResourceImpl implements Omit<
       // The signal can fire while the servers start, before anything is sent.
       abortSignal?.throwIfAborted();
       this.registerSession(link);
-      const { settings, cwd } = await open(
-        servers.mcpServers,
-        clientCapabilities
-      );
-      link.setMetadata(settings, cwd);
+      link.setMetadata(await open(servers.mcpServers, clientCapabilities));
       return session;
     } catch (error) {
       await session.detach().catch(logFailedCleanup(sessionId));
@@ -687,6 +814,8 @@ interface SessionsResourceOptions {
   cwd: (path: string) => string;
   registerSession: (session: SessionLink) => void;
   unregisterSession: (session: SessionLink) => void;
+  /** Takes the session's id on this connection and observes it. */
+  observeSession: (sessionId: string) => Promise<SessionObserver | null>;
   ensureConnected: () => void;
 }
 
@@ -697,25 +826,36 @@ export function createSessionsResource({
   cwd,
   registerSession,
   unregisterSession,
+  observeSession,
   ensureConnected,
-}: SessionsResourceOptions): SessionsResource {
+}: SessionsResourceOptions): {
+  sessions: SessionsResource;
+  /**
+   * `sessions.create()` for options whose `sessionId` the SDK generated: a
+   * create aborted or timed out while it opens, or refused for the settings
+   * its session reports, ends that session, as one with no `sessionId` does.
+   */
+  createWithMintedId: (options: CreateSessionOptions) => Promise<DroidSession>;
+} {
   const operations = createSessionOperationsResource(
     controller,
     ensureConnected
   );
-  // Composing here, not inside the constructor, lets the compiler check the
-  // SessionsResource shape from Object.assign's return type.
-  return Object.assign(
-    new SessionsResourceImpl(
-      controller,
-      apiKey,
-      defaultHandlers,
-      cwd,
-      registerSession,
-      unregisterSession,
-      ensureConnected,
-      operations
-    ),
+  const impl = new SessionsResourceImpl(
+    controller,
+    apiKey,
+    defaultHandlers,
+    cwd,
+    registerSession,
+    unregisterSession,
+    observeSession,
+    ensureConnected,
     operations
   );
+  return {
+    // Composing here, not inside the constructor, lets the compiler check the
+    // SessionsResource shape from Object.assign's return type.
+    sessions: Object.assign(impl, operations),
+    createWithMintedId: async (options) => await impl.create(options, true),
+  };
 }

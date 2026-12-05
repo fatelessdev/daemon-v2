@@ -2,7 +2,11 @@ import { LogMetadata } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors';
 
-import { ModelRefusalReason, RipgrepFailure } from '@/utils/enums';
+import {
+  ModelRefusalReason,
+  PreloadToolIdsRefusal,
+  RipgrepFailure,
+} from '@/utils/enums';
 import type { FusionSelectionErrorParams } from '@/utils/types';
 
 /**
@@ -113,6 +117,59 @@ export class FusionSelectionError extends MetaError {
 }
 
 /**
+ * A request refused for what its caller asked: the caller is answered
+ * INVALID_PARAMS with `userMessage`. The error's own message is a fixed
+ * phrase, because `userMessage` may quote the caller's input, which is
+ * content under the logging policy, and logs and spans record the message.
+ */
+export abstract class RequestRefusedError extends MetaError {
+  public readonly userMessage: string;
+
+  /** What the caller can act on without reading `userMessage`, sent as the error's `data`. */
+  public readonly data: unknown;
+
+  protected constructor(message: string, userMessage: string, data?: unknown) {
+    super(message);
+    this.userMessage = userMessage;
+    this.data = data;
+  }
+}
+
+/**
+ * `preloadToolIds` a new session cannot load, each named under its refusal;
+ * the error's `data` is `{ refused }`, the entries by refusal.
+ */
+export class PreloadToolIdsError extends RequestRefusedError {
+  constructor(
+    refused: Partial<Record<PreloadToolIdsRefusal, readonly string[]>>
+  ) {
+    const reasons: Record<PreloadToolIdsRefusal, string> = {
+      [PreloadToolIdsRefusal.Malformed]: 'not mcp:<server>/<tool>',
+      [PreloadToolIdsRefusal.Unlisted]:
+        'no tool list from their server (not configured, failed, or not listed in time)',
+      [PreloadToolIdsRefusal.Unknown]: 'not listed by their server',
+      [PreloadToolIdsRefusal.Removed]:
+        'not offered to the model (restrictToolIds, disabledToolIds, or a connector covering the same tool)',
+    };
+    const parts = Object.values(PreloadToolIdsRefusal).flatMap((kind) => {
+      const toolIds = refused[kind];
+      return toolIds?.length
+        ? [
+            `${reasons[kind]}: ${toolIds.map((id) => JSON.stringify(id)).join(', ')}`,
+          ]
+        : [];
+    });
+    super(
+      'preloadToolIds names tools the session cannot load',
+      `preloadToolIds names MCP tools the session cannot load, ${parts.join('; ')}`,
+      { refused }
+    );
+    this.name = 'PreloadToolIdsError';
+    Object.setPrototypeOf(this, PreloadToolIdsError.prototype);
+  }
+}
+
+/**
  * The active organization or account changed before a request bound to
  * another went out.
  */
@@ -203,22 +260,45 @@ export class UnreadableSettingsFileError extends MetaError {
   }
 }
 
+/** Ctrl-C at a prompt; readline takes it as input, so no SIGINT reaches the process. */
+export class PromptInterruptedError extends MetaError {
+  constructor() {
+    super('The prompt was interrupted', { reason: 'interrupted' });
+    this.name = 'PromptInterruptedError';
+    Object.setPrototypeOf(this, PromptInterruptedError.prototype);
+  }
+}
+
+/** The input ended (Ctrl-D, or a closed pipe) before an answer. */
+export class PromptClosedError extends MetaError {
+  constructor() {
+    super('The input closed before an answer', { reason: 'closed' });
+    this.name = 'PromptClosedError';
+    Object.setPrototypeOf(this, PromptClosedError.prototype);
+  }
+}
+
 /**
  * An explicit model requested at session start was unknown or disallowed by
  * organization policy. Expected caller input error: telemetry does not mark it
  * as an internal fault, and the generic message keeps raw model IDs out of
  * telemetry and logs.
  */
-export class ModelRefusedError extends MetaError {
+export class ModelRefusedError extends RequestRefusedError {
   public readonly reason: ModelRefusalReason;
 
-  public readonly userMessage: string;
-
   constructor(reason: ModelRefusalReason, userMessage: string) {
-    super('Model refused');
+    super('Model refused', userMessage);
     this.name = 'ModelRefusedError';
     this.reason = reason;
-    this.userMessage = userMessage;
     Object.setPrototypeOf(this, ModelRefusedError.prototype);
+  }
+}
+
+export class InvalidSessionListCursorError extends Error {
+  constructor(cursor: string) {
+    super(`Invalid session list cursor: ${cursor}`);
+    this.name = 'InvalidSessionListCursorError';
+    Object.setPrototypeOf(this, InvalidSessionListCursorError.prototype);
   }
 }

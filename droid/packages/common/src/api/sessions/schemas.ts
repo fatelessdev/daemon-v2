@@ -109,13 +109,16 @@ export const UpdateSurfaceSyncRequestSchema = z.object({
  * a newer backend's response.
  */
 export const SharedSessionJoinPreviewSchema = z.object({
-  mode: z.enum(['link', 'invite']).optional().catch(undefined),
+  mode: z
+    .enum(['link', 'invite', 'request_access'])
+    .optional()
+    .catch(undefined),
   title: z.string().optional().catch(undefined),
   /** Display name of the member whose link or invite the viewer opened. */
   inviterName: z.string().optional().catch(undefined),
   /** Role granted on acceptance (present in `invite` mode). */
   role: ReportedSessionMemberRoleSchema,
-  /** Whether the invited target is a workstream (present in `invite` mode). */
+  /** Whether the target is a workstream (present in `invite`, `link`, and `request_access` modes). */
   isWorkstream: z.boolean().optional().catch(undefined),
   /** Whether the UI should display the invited role (present in `invite` mode). */
   showRole: z.boolean().optional().catch(undefined),
@@ -123,6 +126,12 @@ export const SharedSessionJoinPreviewSchema = z.object({
   generation: z.number().int().positive().optional().catch(undefined),
   /** ISO-8601 expiration timestamp for the pending invitation in `invite` mode. */
   expiresAt: z.string().optional().catch(undefined),
+  /** Active member count of the session (present in `invite` mode when available). */
+  memberCount: z.number().int().nonnegative().optional().catch(undefined),
+  /** Whether the caller already has a pending access request (present in `request_access` mode). */
+  hasPendingRequest: z.boolean().optional().catch(undefined),
+  /** Whether the caller may request access (present in `request_access` mode). */
+  canRequestAccess: z.boolean().optional().catch(undefined),
 });
 
 /**
@@ -204,6 +213,54 @@ export const SharedSessionMembersResponseSchema = z.object({
     SharedSessionPendingInviteSchema
   ).optional(),
   pendingInvitesTotal: z.number().optional(),
+  /** Pending access requests (returned only to owners when `includePending=true`). */
+  pendingAccessRequests: readableListSchema(
+    z.object({
+      userId: z.string(),
+      name: z.string().optional().catch(undefined),
+      photoUrl: z.string().optional().catch(undefined),
+      email: z.string().optional().catch(undefined),
+      requestedAt: z.string(),
+      generation: z.number().int().positive().optional().catch(undefined),
+      expiresAt: z.string().optional().catch(undefined),
+    })
+  ).optional(),
+  pendingAccessRequestsTotal: z.number().optional(),
+});
+
+/** Response of POST /api/sessions/:sessionId/access-requests. */
+export const CreateSessionAccessRequestResponseSchema = z.object({
+  success: z.literal(true),
+  status: z
+    .enum(['pending', 'already_pending', 'already_member', 'already_invited'])
+    .catch('pending'),
+  generation: z.number().int().positive().optional().catch(undefined),
+  expiresAt: z.string().optional().catch(undefined),
+});
+
+/** Body of POST /api/sessions/:sessionId/access-requests/:userId/approve. */
+export const ApproveSessionAccessRequestRequestSchema = z.object({
+  role: StrictSessionMemberRoleSchema.optional(),
+  expectedGeneration: z.number().int().positive().optional(),
+});
+
+/** Response of POST /api/sessions/:sessionId/access-requests/:userId/approve. */
+export const ApproveSessionAccessRequestResponseSchema = z.object({
+  success: z.literal(true),
+  status: z.enum(['approved', 'already_member', 'unknown']).catch('unknown'),
+  role: ReportedSessionMemberRoleSchema,
+  isWorkstream: z.boolean(),
+});
+
+/** Body of POST /api/sessions/:sessionId/access-requests/:userId/deny. */
+export const DenySessionAccessRequestRequestSchema = z.object({
+  expectedGeneration: z.number().int().positive().optional(),
+});
+
+/** Response of POST /api/sessions/:sessionId/access-requests/:userId/deny. */
+export const DenySessionAccessRequestResponseSchema = z.object({
+  success: z.literal(true),
+  status: z.enum(['denied', 'already_closed']).catch('already_closed'),
 });
 
 /**
@@ -249,6 +306,31 @@ export const AcceptSessionInviteResponseSchema = z.object({
 export const DeclineSessionInviteResponseSchema = z.object({
   success: z.literal(true),
   status: z.enum(['declined', 'already_closed']).catch('already_closed'),
+});
+
+/**
+ * Redacted sidebar summary of one pending session or workstream invitation
+ * returned by GET /api/sessions/invites/pending. Contains no transcript,
+ * worktree, or host metadata; full session access requires accepting.
+ */
+export const UserPendingSessionInviteSchema = z.object({
+  sessionId: z.string(),
+  /** Session or workstream title when available and cloud sync is enabled. */
+  title: z.string().optional().catch(undefined),
+  invitedAt: z.string(),
+  invitedByUserId: z.string(),
+  /** Display name of the member who sent the invitation, when resolvable. */
+  inviterName: z.string().optional().catch(undefined),
+  isWorkstream: z.boolean().catch(false),
+  /** Linked external surface (e.g. 'slack') when present. */
+  sharedSurface: z.string().optional().catch(undefined),
+  /** Last updated timestamp of the session row, for sidebar recency ordering. */
+  updatedAt: z.string().optional().catch(undefined),
+});
+
+/** Response of GET /api/sessions/invites/pending. */
+export const UserPendingSessionInvitesResponseSchema = z.object({
+  invites: readableListSchema(UserPendingSessionInviteSchema),
 });
 
 /** Query of DELETE /api/sessions/:sessionId/invites/:userId. */

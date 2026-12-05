@@ -4,6 +4,7 @@ import {
   isSystemNotice,
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { isForkSidebandMessage } from '@factory/runtime/session-paths/fork';
+import { isImportedMessageId } from '@factory/utils/session';
 
 import {
   SESSION_TREE_LABEL_MAX_LENGTH,
@@ -303,6 +304,10 @@ export function buildSessionTree(params: BuildSessionTreeParams): SessionTree {
       continue;
     }
     if (node.selection === SessionTreeSelectionKind.EditResubmit) {
+      if (isImportedMessageId(node.id)) {
+        node.selection = SessionTreeSelectionKind.None;
+        continue;
+      }
       node.forkPoint = { sessionId: owningSessionId, beforeMessageId: node.id };
       continue;
     }
@@ -313,10 +318,12 @@ export function buildSessionTree(params: BuildSessionTreeParams): SessionTree {
       node.selection = SessionTreeSelectionKind.None;
       continue;
     }
-    node.forkPoint = {
-      sessionId: owningSessionId,
-      beforeMessageId: findForkBoundary(position.member, position.index),
-    };
+    const beforeMessageId = findForkBoundary(position.member, position.index);
+    if (isImportedMessageId(beforeMessageId)) {
+      node.selection = SessionTreeSelectionKind.None;
+      continue;
+    }
+    node.forkPoint = { sessionId: owningSessionId, beforeMessageId };
   }
 
   const roots: SessionTreeNode[] = [];

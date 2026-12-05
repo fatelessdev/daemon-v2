@@ -547,14 +547,19 @@ export function startTuiBootstrap({
   const settingsLocalReady = settingsLocal.promise;
 
   // Keeps connected account providers in user settings in step with their
-  // connections, and rechecks them and their models while the TUI runs.
+  // connections, and rechecks them, their models and the member's user
+  // servers (cloud) while the TUI runs.
   void settingsReady
     .then(async () => {
       const {
+        SettingsManager,
         startPeriodicConnectedModelProvidersRefresh,
         syncConnectedModelProviders,
       } = await import('@factory/runtime/settings');
-      startPeriodicConnectedModelProvidersRefresh();
+      startPeriodicConnectedModelProvidersRefresh(async () => {
+        await SettingsManager.getInstance().refreshUserCloudMcpServers();
+        await syncConnectedModelProviders();
+      });
       await syncConnectedModelProviders();
     })
     .catch(() => undefined);

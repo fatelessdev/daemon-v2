@@ -53,6 +53,7 @@ import { getSessionService } from '@/services/SessionService';
 import type { AppendMessageToSessionResult } from '@/services/types';
 import { getTUIToolRegistry } from '@/tools/registry';
 import type { CliClientToolDependencies } from '@/tools/types';
+import { hookStopResultText } from '@/utils/error-messages';
 
 import type { FactoryTool } from '@factory/droid-core/tools/types';
 
@@ -561,6 +562,7 @@ export class NestedCalls {
         : rawDispatch;
     params.handle.tasks.trackDispatch(params.call, dispatchPromise);
     let result: ReplDispatchedToolResult;
+    let hookStoppedRun = false;
     try {
       result = await dispatchPromise;
     } catch (dispatchError) {
@@ -578,9 +580,25 @@ export class NestedCalls {
       // while Promise.allSettled keeps the Script alive. Persist its ordinary
       // interrupted result so the transcript cannot retain a permanently
       // pending ToolUse. A call whose side effect landed keeps its own outcome.
+      //
+      // A run this call's hook stops answers the call with the hook's stop,
+      // as a direct call reads, so the call is committed first: once the run
+      // aborts, only a committed call still writes its own row. A run already
+      // stopping keeps that stop's answer.
+      const answersHookStop =
+        preToolHookStop !== undefined &&
+        !signal.aborted &&
+        params.handle.cancellation === null &&
+        !params.handle.controller.signal.aborted;
+      if (answersHookStop) params.handle.tasks.commit(params.call);
       const preToolStoppedRun =
         preToolHookStop !== undefined &&
         this.stopForegroundTurn(params, preToolHookStop);
+      const hookStopAnswer =
+        preToolHookStop !== undefined && answersHookStop && preToolStoppedRun
+          ? hookStopResultText(preToolHookStop.message)
+          : undefined;
+      hookStoppedRun = hookStopAnswer !== undefined;
       const runStoppedForCall =
         signal.aborted ||
         preToolStoppedRun ||
@@ -604,13 +622,16 @@ export class NestedCalls {
           toolErrorType: dispatchError.errorType,
         });
       }
-      result = isToolAbortError(dispatchError)
-        ? errorResult(TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT, call.input)
-        : errorResult(
-            errorMessage(dispatchError),
-            call.input,
-            rowErrorMessage(dispatchError)
-          );
+      result =
+        hookStopAnswer !== undefined
+          ? errorResult(hookStopAnswer, call.input)
+          : isToolAbortError(dispatchError)
+            ? errorResult(TOOL_EXECUTION_INTERRUPTED_RESULT_TEXT, call.input)
+            : errorResult(
+                errorMessage(dispatchError),
+                call.input,
+                rowErrorMessage(dispatchError)
+              );
     } finally {
       params.handle.tasks.finishDispatch(dispatchPromise);
     }
@@ -630,7 +651,6 @@ export class NestedCalls {
     if (result.llmReminders?.length) {
       params.handle.tally.reminded(reminderCall, result.llmReminders);
     }
-    let hookStoppedRun = false;
     if (result.hookStop) {
       // The tool completed before its hook ended the turn, so its result
       // outlives the stop like any call whose side effect landed.

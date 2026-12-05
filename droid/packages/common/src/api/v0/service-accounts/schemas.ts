@@ -1,7 +1,10 @@
 import { z } from 'zod';
 
 import { ApiKeyExpiresAtSchema } from '../../../factoryApiKeys/schemas';
-import { ServiceAccountConfigSchema } from '../../service-accounts/schemas';
+import {
+  DirectoryServiceAccountAccessReadSchema,
+  ServiceAccountConfigSchema,
+} from '../../service-accounts/schemas';
 import { FactoryApiKeyMetadataV0Schema } from '../factory-api-keys/schemas';
 
 export const ServiceAccountIdParamSchema = z
@@ -110,15 +113,6 @@ export const RotateServiceAccountApiKeyRequestSchema = z
 export const ServiceAccountV0Schema = ServiceAccountConfigSchema.omit({
   firestoreOrgId: true,
   agentConfig: true,
-  // Staged fields stay out of the public contract until their rollouts
-  // launch; the backend returns them only to organizations inside the
-  // rollout. `ownerUserIds` and `locked`: service_account_owners. `access`:
-  // service_account_access. `displayName`, set only on custom agent
-  // profiles' accounts: agent_profile_user_groups.
-  ownerUserIds: true,
-  locked: true,
-  access: true,
-  displayName: true,
 })
   .extend({
     name: z
@@ -131,10 +125,24 @@ export const ServiceAccountV0Schema = ServiceAccountConfigSchema.omit({
     agentProfileId: ServiceAccountConfigSchema.shape.agentProfileId.describe(
       'ID of the agent profile that runs as this service account (`default` for Org Default). Absent on an account no agent profile owns. Not available on self-hosted deployments.'
     ),
+    displayName: ServiceAccountConfigSchema.shape.displayName.describe(
+      'Label of the custom agent profile that runs as this service account; `name` stays the immutable identifier. Absent on every other account, and while custom agent profiles are not enabled for the organization.'
+    ),
+    ownerUserIds: ServiceAccountConfigSchema.shape.ownerUserIds.describe(
+      "IDs of the members who own the service account, who may manage it without the Manager role. Absent when it has no owners and while service account owners are not enabled for the organization. An agent profile's service account lists none here: the profile's owners own it."
+    ),
+    locked: ServiceAccountConfigSchema.shape.locked.describe(
+      "Whether the service account is locked. While it is locked, only its owners and organization Owners may change it. Absent means unlocked, and the field is absent while service account owners are not enabled for the organization. For an agent profile's service account, the profile's lock applies instead and any value stored here has no effect."
+    ),
+    access: DirectoryServiceAccountAccessReadSchema.nullable()
+      .optional()
+      .describe(
+        "Who may run as or act as a standalone service account besides Managers and its owners: members of any listed directory group, plus the listed users. `null` means everyone, and so does absent, which also means access was never set. For an account a custom agent profile runs as, the profile's current access applies instead, and this stored copy may lag behind it. Also absent while service account access is not enabled for the organization."
+      ),
     status: ServiceAccountConfigSchema.shape.status
       .optional()
       .describe(
-        'Absent on an account stored without a status, which cannot authenticate.'
+        'Absent on an account stored without a status, which cannot authenticate. More values may be added; treat a value you do not know as unknown.'
       ),
     createdBy: ServiceAccountConfigSchema.shape.createdBy
       .optional()

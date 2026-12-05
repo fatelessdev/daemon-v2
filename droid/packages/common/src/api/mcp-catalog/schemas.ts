@@ -34,6 +34,8 @@ export const McpCatalogEntrySchema = z.object({
     .catch(undefined),
   /** The publisher's own documentation for the server. */
   docsUrl: z.string().url().optional().catch(undefined),
+  /** The gallery's featured slot, 1 first; none on an entry not featured. */
+  featuredRank: z.number().int().min(1).optional().catch(undefined),
 });
 
 /** The whole catalog; the route's ETag names its content. */

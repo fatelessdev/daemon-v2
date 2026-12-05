@@ -78,6 +78,11 @@ type SessionTurnAdmissionParams = {
    * waiting for an outcome that cannot come first.
    */
   onAdmitted?: () => void;
+  /**
+   * Called as the turn is sent to a daemon, before the daemon answers. A
+   * host in this process never calls it.
+   */
+  onDispatched?: () => void;
 };
 
 function deliveryKey(sessionId: string, messageId: string): string {
@@ -134,7 +139,8 @@ function logLeftAtExit(
  * waits on it and only its own message is refused.
  */
 async function enqueueRemoteSessionTurn(
-  params: SessionTurnDeliveryParams & Pick<SessionTurnAdmissionParams, 'admit'>
+  params: SessionTurnDeliveryParams &
+    Pick<SessionTurnAdmissionParams, 'admit' | 'onDispatched'>
 ): Promise<SessionTurnAttempt> {
   const { admit } = params;
   // Asked once: which daemon a client reaches does not change on the way.
@@ -165,6 +171,7 @@ async function enqueueRemoteSessionTurn(
         requestId: turn.messageId,
         queuePlacement: QueuePlacement.EndOfTurn,
         ...((admit || endsWithProcess) && { beforeDispatch }),
+        ...(params.onDispatched && { onDispatch: params.onDispatched }),
       })
     );
   } catch (error) {

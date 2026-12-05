@@ -10,7 +10,7 @@ import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
 import {
   git,
-  scopeGitCommits,
+  scopeGitSubcommand,
 } from '@/tools/executors/client/shell/git-scope-planner';
 import type { ScopedGitPush } from '@/tools/executors/client/shell/types';
 
@@ -75,16 +75,11 @@ async function resolveGitRepoContext(): Promise<GitRepoContext> {
     remoteResult.status === 'fulfilled'
       ? parsePullRequestRemote(remoteResult.value, GitProvider.GitLab)
       : null;
-  const rawBranch =
-    branchResult.status === 'fulfilled' ? branchResult.value.trim() : '';
-  const branch = rawBranch && rawBranch !== 'HEAD' ? rawBranch : undefined;
-
   return {
-    ...(parsedRemote && {
-      host: parsedRemote.host,
-      repo: parsedRemote.repositoryPath,
-    }),
-    ...(branch && { branch }),
+    host: parsedRemote?.host,
+    repo: parsedRemote?.repositoryPath,
+    branch:
+      branchResult.status === 'fulfilled' ? branchResult.value : undefined,
   };
 }
 
@@ -158,21 +153,18 @@ export async function recordSessionGitBranch(
 export async function trackGitOperations(
   command: string,
   output: string,
-  exitCode: number,
   sessionId?: string,
   cwd?: string
 ): Promise<void> {
-  if (exitCode !== 0) return;
   if (!/\bcommit\b/i.test(command)) return;
 
   const reports = parseGitCommitReports(output);
   if (reports.length === 0) return;
 
   const agentCwd = getAgentWorkingDirectory();
-  const commits = (await scopeGitCommits(command, cwd ?? agentCwd)).filter(
-    (commit) => !isGitCommitDryRun(commit.args)
-  );
-  if (commits.length === 0) return;
+  const commits = (
+    await scopeGitSubcommand('commit', command, cwd ?? agentCwd)
+  ).filter((commit) => !isGitCommitDryRun(commit.args));
 
   for (const { report, commit } of attributeCommitReports(reports, commits)) {
     const remote = await resolveRemoteForScope(commit, agentCwd);

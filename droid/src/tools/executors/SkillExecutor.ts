@@ -13,7 +13,7 @@ import { getAllSkills } from '@/skills/builtin';
 import { SkillStatus } from '@/skills/enums';
 import { resolveSkillByName } from '@/skills/resolveEffectiveSkills';
 import {
-  injectCustomReviewGuidelines,
+  activateReviewSkillGuidelines,
   injectCustomSecurityReviewGuidelines,
 } from '@/skills/review/customGuidelines';
 import { SkillActivationSource } from '@/telemetry/enums';
@@ -59,6 +59,9 @@ export class SkillExecutor implements ClientToolExecutor<
 
     // Load skills from SettingsManager and merge with built-in skills
     const allSkills = await getAllSkills();
+    if (dependencies.abortSignal?.aborted) {
+      throw new ToolAbortError();
+    }
     const sanitized = sanitizeSkillName(skillName);
     const resolved = resolveSkillByName(allSkills, skillName);
 
@@ -110,13 +113,29 @@ export class SkillExecutor implements ClientToolExecutor<
     // *-guidelines directive into the payload so the model knows to invoke the
     // guidelines skill and treat its rules as taking priority (and does not
     // error on repos that don't define one).
-    const systemPromptWithGuidelines =
-      sanitized === 'review'
-        ? injectCustomReviewGuidelines(skill.systemPrompt, allSkills)
-        : sanitized === 'security-review' ||
-            sanitized === 'deep-security-review'
-          ? injectCustomSecurityReviewGuidelines(skill.systemPrompt, allSkills)
-          : skill.systemPrompt;
+    let systemPromptWithGuidelines: string;
+    if (sanitized === 'review') {
+      systemPromptWithGuidelines = await activateReviewSkillGuidelines({
+        systemPrompt: skill.systemPrompt,
+        allSkills,
+        cwd: dependencies.workingDirectoryFullPath,
+        sessionId: dependencies.sessionId,
+        signal: dependencies.abortSignal,
+      });
+      if (dependencies.abortSignal?.aborted) {
+        throw new ToolAbortError();
+      }
+    } else if (
+      sanitized === 'security-review' ||
+      sanitized === 'deep-security-review'
+    ) {
+      systemPromptWithGuidelines = injectCustomSecurityReviewGuidelines(
+        skill.systemPrompt,
+        allSkills
+      );
+    } else {
+      systemPromptWithGuidelines = skill.systemPrompt;
+    }
     // Our build keeps airgap only to stay off Factory's servers; the machine
     // has internet, so neither security review is told the public network
     // is off (Factory's deep and shallow airgap runtime contexts).

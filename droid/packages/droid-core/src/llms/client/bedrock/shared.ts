@@ -37,7 +37,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/settings';
 import { logInfo, logWarn, MetaError } from '@factory/logging';
 import { AuthenticationError, isFetchError } from '@factory/logging/errors';
-import { findUnresolvedEnvVarRefs } from '@factory/runtime/settings';
+import { findUnresolvedBedrockEnvVarRefs } from '@factory/runtime/settings';
 import {
   applyBedrockCrossRegionPrefix,
   buildBedrockCustomModelBaseUrl,
@@ -499,37 +499,20 @@ export function headersToRecord(headers: Headers): Record<string, string> {
  * reference reaches the AWS SDK, which fails with an opaque error like
  * `Region not accepted: region="${AWS_REGION}" is not a valid hostname
  * component`.
+ *
+ * Pass `sendsRequestMetadata` only where the metadata is actually sent (the
+ * InvokeModel header and the Converse body). OpenAI Responses never sends it,
+ * so configuration that has no effect there must not fail the model. Tags can
+ * be chargeback data a customer depends on, so an unresolved reference in a
+ * sent key or value is reported rather than shipped as a literal `${VAR}`.
  */
-function throwOnUnresolvedEnvVarRefs(
-  fields: Record<string, string | undefined>
-): void {
-  const [unresolved] = findUnresolvedEnvVarRefs(fields);
-  if (unresolved) {
-    throw new LLMInvalidRequestError({
-      message: `${unresolved.field} references the environment variable "${unresolved.envVar}", which is not set in this workspace. Export ${unresolved.envVar} before starting droid, or replace the reference with a literal value.`,
-    });
-  }
-}
-
 function assertNoUnresolvedEnvVarRefs(
-  bedrock: CustomModelBedrockConfig,
-  environment: Record<string, string | undefined>
+  params: Parameters<typeof findUnresolvedBedrockEnvVarRefs>[0]
 ): void {
-  // Bearer authentication never uses AWS credentials, but a profile is still
-  // needed if it is the only source of the request region.
-  const bearerRegionIsConfigured =
-    bedrock.authMethod === CustomModelBedrockAuthMethod.EnvironmentApiKey &&
-    !!(
-      bedrock.awsRegion ||
-      environment.AWS_REGION ||
-      environment.AWS_DEFAULT_REGION
-    );
-  throwOnUnresolvedEnvVarRefs({
-    'bedrock.awsRegion': bedrock.awsRegion,
-    'bedrock.awsProfile': bearerRegionIsConfigured
-      ? undefined
-      : bedrock.awsProfile,
-    'bedrock.bedrockBaseUrl': bedrock.bedrockBaseUrl,
+  const [unresolved] = findUnresolvedBedrockEnvVarRefs(params);
+  if (!unresolved) return;
+  throw new LLMInvalidRequestError({
+    message: `${unresolved.field} references the environment variable "${unresolved.envVar}", which is not set in this workspace. Export ${unresolved.envVar} before starting droid, or replace the reference with a literal value.`,
   });
 }
 
@@ -538,29 +521,17 @@ function assertNoUnresolvedEnvVarRefs(
  * settings load. `parseBedrockRequestMetadata` cannot throw without
  * discarding the user's whole settings file, so misconfigs are carried
  * through to here, where the blast radius is the single model that declares
- * it. Only labels, variable names and lengths reach the messages, never a
- * metadata value.
+ * it. Only labels and lengths reach the messages, never a metadata value.
  *
- * Called only where the metadata is actually sent (the InvokeModel header and
- * the Converse body). OpenAI Responses never sends it, so its resolver
- * skips this: configuration that has no effect there must not fail the model.
+ * Call it after {@link assertNoUnresolvedEnvVarRefs}, and only where the
+ * metadata is sent: an unresolved `${VAR}` is also outside Bedrock's charset,
+ * and naming the missing variable beats a charset error about its braces.
  */
-function assertBedrockRequestMetadataUsable(
+function assertBedrockRequestMetadataWithinLimits(
   bedrock: CustomModelBedrockConfig
 ): void {
   const { requestMetadata } = bedrock;
   if (requestMetadata === undefined) return;
-  // Tags can be chargeback data a customer depends on, so an unresolved
-  // reference is reported rather than silently shipped as a literal `${VAR}`.
-  // Keys are expanded too, so both sides are checked. Checked before the AWS
-  // limits: an unresolved `${VAR}` is also outside Bedrock's charset, and
-  // naming the missing variable beats a charset error about its braces.
-  const fields: Record<string, string> = {};
-  for (const [key, value] of Object.entries(requestMetadata)) {
-    fields[`bedrock.requestMetadata key "${key}"`] = key;
-    fields[`bedrock.requestMetadata."${key}"`] = value;
-  }
-  throwOnUnresolvedEnvVarRefs(fields);
   const violation = getBedrockRequestMetadataViolation(requestMetadata);
   if (violation === undefined) return;
   throw new LLMInvalidRequestError({
@@ -1275,7 +1246,12 @@ export async function initBedrockCredentials({
   signal,
   fetchImpl,
 }: Omit<ResolveBedrockClientConfigParams, 'modelId'>): Promise<void> {
-  assertNoUnresolvedEnvVarRefs(bedrock, environment);
+  // Resolving credentials sends no request, so no metadata.
+  assertNoUnresolvedEnvVarRefs({
+    bedrock,
+    environment,
+    sendsRequestMetadata: false,
+  });
   assertBedrockAuthenticationAvailable(bedrock, environment);
   if (getBedrockBearerToken(bedrock, environment)) {
     logInfo(
@@ -1505,8 +1481,12 @@ export async function resolveBedrockClientConfig({
 }: ResolveBedrockClientConfigParams): Promise<BedrockClientConfig> {
   const environment = { ...sourceEnvironment };
   throwIfAborted(signal);
-  assertNoUnresolvedEnvVarRefs(bedrock, environment);
-  assertBedrockRequestMetadataUsable(bedrock);
+  assertNoUnresolvedEnvVarRefs({
+    bedrock,
+    environment,
+    sendsRequestMetadata: true,
+  });
+  assertBedrockRequestMetadataWithinLimits(bedrock);
   const region = await resolveBedrockRegionOrThrow(bedrock, environment, cwd);
   const baseURL = buildBedrockCustomModelBaseUrl({
     bedrock,
@@ -1556,7 +1536,11 @@ export async function resolveBedrockOpenAIClientConfig({
   // `requestMetadata` is deliberately NOT validated here: AWS does not
   // support it on the Responses endpoint, so it is never sent on this path and
   // config that has no effect must not fail the model.
-  assertNoUnresolvedEnvVarRefs(bedrock, environment);
+  assertNoUnresolvedEnvVarRefs({
+    bedrock,
+    environment,
+    sendsRequestMetadata: false,
+  });
   const region = await resolveBedrockRegionOrThrow(bedrock, environment, cwd);
   return await resolveBedrockClientConfigForEndpoint({
     bedrock,

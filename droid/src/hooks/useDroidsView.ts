@@ -143,7 +143,10 @@ import type {
 import { isKnownStopped } from '@/services/machines/utils';
 import { isMissionsV2TuiEnabled } from '@/services/mission/missionV2Access';
 import { getListedMissionAgents } from '@/services/mission-v2/listedAgents';
-import { getMissionRosterStore } from '@/services/mission-v2/rosterStores';
+import {
+  getMissionRosterStore,
+  getMissionRosterStores,
+} from '@/services/mission-v2/rosterStores';
 import type { ChatSubmitOptions, ImageAttachment } from '@/types/types';
 import { usePacedStore } from '@/utils/changeSignal';
 import { resolveWorkingDirectoryPath } from '@/utils/sessionCwd';
@@ -1026,21 +1029,23 @@ export function useDroidsView() {
     ? async (query, options) => {
         if (options.cursors) return await catalog.search(query, options);
         const localMatches = searchLocalDroids(query);
-        let page: Awaited<ReturnType<typeof catalog.search>>;
-        try {
-          page = await catalog.search(query, options);
-        } catch (error) {
-          const local = await localMatches;
-          if (!local) throw error;
+        const page = await catalog
+          .search(query, options)
+          .catch((error: unknown) => ({ error }));
+        const local = await localMatches;
+        // A search dropped while it read leaves the newer one's matches alone.
+        options.signal.throwIfAborted();
+        if ('error' in page) {
+          if (!local) throw page.error;
           catalog.addLocalMatches(local);
           return { droids: local, failed: true };
         }
         const listed = new Set(page.droids.map((droid) => droid.sessionId));
-        const local = ((await localMatches) ?? []).filter(
+        const unlisted = (local ?? []).filter(
           (droid) => !listed.has(droid.sessionId)
         );
-        catalog.addLocalMatches(local);
-        return { ...page, droids: [...page.droids, ...local] };
+        catalog.addLocalMatches(unlisted);
+        return { ...page, droids: [...page.droids, ...unlisted] };
       }
     : undefined;
 
@@ -2054,7 +2059,8 @@ export function useDroidsView() {
     /**
      * Keeps droids from elsewhere relisting, every machine connected and the
      * backend checked while the view is open, and listed machines connected
-     * from then on.
+     * from then on. Asks the inventory for the computers mission agents run
+     * on, which no list names: at once, as they list and after each load.
      */
     holdMachineConnections: () => {
       const releaseReachability = reachability.hold();
@@ -2063,10 +2069,31 @@ export function useDroidsView() {
         measureLoad: measureNextLoad.current,
       });
       measureNextLoad.current = false;
+      const lookUpAgentComputers = () => {
+        // The load's own notice asks once it ends, while the view is open.
+        if (!inventory.isLoaded()) return;
+        void inventory.lookUpComputers(
+          listDroids(
+            [],
+            [],
+            readHeldMissionAgents(),
+            getListedMissionAgents().getSnapshot()
+          ).flatMap(({ machineId }) =>
+            machineId === LOCAL_MACHINE_ID ? [] : [{ computerId: machineId }]
+          )
+        );
+      };
+      const unfollowAgents = [
+        inventory,
+        getListedMissionAgents(),
+        getMissionRosterStores(),
+      ].map((store) => store.subscribe(lookUpAgentComputers));
+      lookUpAgentComputers();
       return () => {
         // A droid listing after the visit ends doesn't expand.
         pendingEntryRef.current = null;
         idleFoldRef.current = null;
+        for (const unfollow of unfollowAgents) unfollow();
         releaseCatalog?.();
         releaseConnections();
         releaseReachability();

@@ -1,4 +1,7 @@
-import { ConnectorRateLimitScope } from '@factory/utils/connectors';
+import {
+  CONNECTOR_RATE_LIMITED_PREFIX,
+  type ConnectorRateLimitScope,
+} from '@factory/utils/connectors';
 
 import {
   connectorOf,
@@ -10,6 +13,9 @@ import {
   CONNECT_APP_STATUS_UNKNOWN_REMINDER,
   CONNECTABLE_APPS_HEADER,
   CONNECTOR_CONNECTIVITY_SENTINEL,
+  CONNECTOR_RATE_LIMIT_REASONS,
+  CONNECTORS_NOT_CONNECTED_GUIDANCE,
+  CONNECTORS_NOT_CONNECTED_PREFIX,
 } from '@/tools/executors/client/connectors/constants';
 import { isReminderWithSentinel } from '@/utils/systemReminderUtils';
 
@@ -17,17 +23,6 @@ import type {
   ConnectorAuthenticationRequired,
   ConnectorTool,
 } from '@factory/common/api/connectors';
-
-const CONNECTOR_RATE_LIMIT_REASONS: Record<ConnectorRateLimitScope, string> = {
-  [ConnectorRateLimitScope.User]:
-    'you have reached your personal connector request limit',
-  [ConnectorRateLimitScope.Organization]:
-    'your organization has reached its shared connector request limit',
-  [ConnectorRateLimitScope.Upstream]:
-    'the upstream connector service is rate limiting requests',
-  [ConnectorRateLimitScope.Unknown]:
-    'connector requests are being rate limited',
-};
 
 /**
  * Model-facing text for a rate-limited connector call. It names whose limit
@@ -41,16 +36,30 @@ export function formatConnectorRateLimited({
   sent,
 }: {
   scope: ConnectorRateLimitScope;
-  retryAfterSeconds: number;
+  /**
+   * Null when no wait is known: the call was sent again once the wait a 429
+   * named had passed, and the retry did not answer in time.
+   */
+  retryAfterSeconds: number | null;
   /** False when the client refused the call locally inside an open window. */
   sent: boolean;
 }): string {
+  const reason = `${CONNECTOR_RATE_LIMITED_PREFIX} ${CONNECTOR_RATE_LIMIT_REASONS[scope]}.`;
+  const dontRetry =
+    'Do not retry this call immediately or in a loop. Continue with work that does not need connectors, or tell the user the connector is rate limited';
+  if (retryAfterSeconds === null) {
+    return [
+      reason,
+      'It was sent again after the wait the rate limit asked for, and the retry did not answer in time, so when connector tools can be used again is not known.',
+      `${dontRetry}.`,
+    ].join(' ');
+  }
   const unit = retryAfterSeconds === 1 ? 'second' : 'seconds';
   return [
-    `Connector rate limited: ${CONNECTOR_RATE_LIMIT_REASONS[scope]}.`,
+    reason,
     ...(sent ? [] : ['This call was not sent.']),
     `Connector tools can be used again in up to ${retryAfterSeconds} ${unit}.`,
-    'Do not retry this call immediately or in a loop. Continue with work that does not need connectors, or tell the user the connector is rate limited and when it can be used again.',
+    `${dontRetry} and when it can be used again.`,
   ].join(' ');
 }
 
@@ -108,10 +117,13 @@ function capabilityConnectors(tools: ConnectorTool[]): string[] {
  * `allTools` is the unfiltered listing (the only place `authenticate_*` connect
  * actions appear), while `authenticatedTools` is the same listing restricted to
  * connectors with working credentials. A connector present in the first but not
- * the second is linked yet not callable — Merge keeps advertising its tools
- * after the credential expires — so it is reported as needing reconnection
- * rather than as connected, which is what previously led the model to call an
- * app's tools and collect auth failures before routing back through ConnectApp.
+ * the second is not callable: either the user never connected it (the usual
+ * state of a connector the organization enabled) or its credential expired,
+ * since Merge keeps advertising a linked connector's tools. The listings look
+ * the same for both, so it is reported as not connected, in wording that fits
+ * either, rather than as connected, which is what previously led the model to
+ * call an app's tools and collect auth failures before routing back through
+ * ConnectApp.
  * Pass `null` when the authenticated listing could not be fetched: connectivity
  * is then unknown, and the listing claims no connector as connected or
  * disconnected ({@link CONNECT_APP_STATUS_UNKNOWN_NOTICE}), with what to do
@@ -143,7 +155,7 @@ export function formatConnectableAppsList(
   const advertisedConnectors = capabilityConnectors(allTools);
   const connectedConnectors = capabilityConnectors(authenticatedTools);
   const connectedSet = new Set(connectedConnectors);
-  const needsReconnection = advertisedConnectors.filter(
+  const notConnected = advertisedConnectors.filter(
     (connector) => !connectedSet.has(connector)
   );
 
@@ -153,10 +165,10 @@ export function formatConnectableAppsList(
       : 'No connectors are connected yet.'
   );
 
-  if (needsReconnection.length > 0) {
+  if (notConnected.length > 0) {
     lines.push('');
     lines.push(
-      `Linked but not connected connectors: ${needsReconnection.join(', ')}. Do NOT call these connectors' tools — they will fail until the user reconnects. Call ConnectApp with app="<slug>" to get a connector reconnect link first.`
+      `${CONNECTORS_NOT_CONNECTED_PREFIX} ${notConnected.join(', ')}. ${CONNECTORS_NOT_CONNECTED_GUIDANCE}`
     );
   }
 

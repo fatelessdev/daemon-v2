@@ -9,6 +9,7 @@ import {
   hasMissionMachineSizeChoice,
   MissionDefaultsMachineRole,
   MissionDefaultsRebaseConflict,
+  missionDefaultsDraftFromSettings,
   MissionMachineSizeConflictRole,
   missionMachineSizeChoices,
   missionDefaultsSizeConflicts,
@@ -21,7 +22,10 @@ import {
 import { MissionDefaultsAccess } from '@/api/enums';
 import { getI18n } from '@/i18n';
 
-import type { UserMissionDefaultSettings } from '@factory/common/api/user';
+import type {
+  UserMissionDefaultSettings,
+  UserMissionDefaultSettingsWithSizes,
+} from '@factory/common/api/user';
 import type { SandboxEnvironment } from '@factory/common/api/v0/environments';
 import type { OfferedComputerSize } from '@factory/droid-sdk-core/environments';
 import type {
@@ -64,6 +68,19 @@ export function getMissionDefaultsSummary(
       return unreachable;
     }
   }
+}
+
+/**
+ * The computers these defaults name, as the default machine or another. The
+ * computer list leaves out an unlisted one, such as a template's, so what
+ * draws them asks the inventory for them.
+ */
+export function missionDefaultsComputers(
+  settings: UserMissionDefaultSettingsWithSizes
+): { computerId: string }[] {
+  return missionDefaultsDraftFromSettings(settings).machines.flatMap(
+    ({ target }) => ('computerId' in target ? [target] : [])
+  );
 }
 
 /** Whether two drafts list the same machines, in order, at the same sizes. */

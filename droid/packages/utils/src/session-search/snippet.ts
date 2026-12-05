@@ -102,12 +102,19 @@ function getEnclosingCodeFence(
   return null;
 }
 
+function isLowSurrogateAt(text: string, index: number): boolean {
+  const unit = text.charCodeAt(index);
+  return unit >= 0xdc00 && unit <= 0xdfff;
+}
+
 /**
  * One hit's snippet: `contextChars` on each side of the first match in the
  * whole block, the match in `<mark>`. Both indexes build every snippet here.
  * `match` names the match when the caller found it another way (a regex).
  * `escapeSourceMarks` turns `&` and literal mark tags in the source into
- * entities.
+ * entities. `highlight: false` returns plain text: no mark, and no fence
+ * lines added around a match in a code block. A cut never splits a surrogate
+ * pair.
  */
 export function buildSnippet(
   text: string,
@@ -146,13 +153,16 @@ export function buildSnippet(
   }
 
   if (matchIndex === -1) {
-    const end = Math.min(text.length, contextChars * 2);
+    let end = Math.min(text.length, contextChars * 2);
+    if (isLowSurrogateAt(text, end)) end += 1;
     const slice = text.slice(0, end);
     return slice.length < text.length ? `${display(slice)}…` : display(slice);
   }
 
-  const start = Math.max(0, matchIndex - contextChars);
-  const end = Math.min(text.length, matchIndex + matchLen + contextChars);
+  let start = Math.max(0, matchIndex - contextChars);
+  if (start > 0 && isLowSurrogateAt(text, start)) start -= 1;
+  let end = Math.min(text.length, matchIndex + matchLen + contextChars);
+  if (isLowSurrogateAt(text, end)) end += 1;
   const prefixEllipsis = start > 0 ? '…' : '';
   const suffixEllipsis = end < text.length ? '…' : '';
 
@@ -167,7 +177,7 @@ export function buildSnippet(
 
   // If the match is inside a fenced code block, ensure we keep balanced fences even if
   // our context window doesn't include the fence markers.
-  const fenced = getEnclosingCodeFence(text, matchIndex);
+  const fenced = highlight && getEnclosingCodeFence(text, matchIndex);
   return fenced
     ? ensureBalancedFences(
         rawSnippet,

@@ -51,6 +51,13 @@ export const PROXY_REASONING_EFFORT_POLICY_CODE =
 export const PROXY_NO_ACTIVE_SUBSCRIPTION_CODE = 'no_active_subscription';
 
 /**
+ * Stable code on the 402 for a workstream at its FSC limit. It survives both the
+ * HTTP body and the Responses WebSocket error frame, which drops metadata.
+ * Every model costs FSC, so clients must not fall back to another model.
+ */
+export const PROXY_WORKSTREAM_BUDGET_REACHED_CODE = 'workstream_budget_reached';
+
+/**
  * Stable code on the 400 for a model the proxy will not serve the caller. An
  * id the proxy does not know and one the caller's organization is not offered
  * carry the same code and `detail`, so the response never says which.

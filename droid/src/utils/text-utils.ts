@@ -1,3 +1,5 @@
+import { DEFAULT_READ_LIMIT } from '@factory/droid-core/tools/definitions/cli/constants';
+
 /**
  * Extracts the last N non-empty lines from a text string
  * Always returns exactly N lines (padding with empty lines if needed)
@@ -23,6 +25,32 @@ export function getLastNLines(text: string, n: number): string {
   // Pad with empty lines at the beginning to always return exactly n lines
   const padding = Array(n - nonEmptyLines.length).fill('');
   return [...padding, ...nonEmptyLines].join('\n');
+}
+
+/**
+ * The lines a Read returned. A Read joins the lines it selected with
+ * newlines, so a final empty piece, or an empty text, is either a selected
+ * blank line or the empty piece after the file's final newline. A selection
+ * shorter than its limit reached the end of the file, so that piece is not a
+ * line; one that fills the limit may have stopped on a blank line. Without a
+ * `limit`, a model's Read stops at `DEFAULT_READ_LIMIT` lines and a program's
+ * reads to the end.
+ */
+export function countReadLines(
+  text: string,
+  limit: unknown,
+  programmatic: boolean
+): number {
+  const segments = text.split('\n');
+  const cap =
+    typeof limit === 'number'
+      ? Math.trunc(limit)
+      : programmatic
+        ? Number.POSITIVE_INFINITY
+        : DEFAULT_READ_LIMIT;
+  return segments.at(-1) === '' && segments.length < cap
+    ? segments.length - 1
+    : segments.length;
 }
 
 /**

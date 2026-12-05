@@ -122,8 +122,8 @@ export function SpecModeConfirmation({
   title,
   plan,
   allowedOutcomes,
-  onConfirm,
-  onCancel,
+  onConfirm: onConfirmProp,
+  onCancel: onCancelProp,
   onEditorGuidance,
   onReasoningCycle,
   isFocused = true,
@@ -147,6 +147,31 @@ export function SpecModeConfirmation({
   const maxAllowedAutonomyLevel =
     allowedAutonomyLevels[allowedAutonomyLevels.length - 1];
   const [highlight, setHighlight] = useDraft(draft, 'highlight');
+  // Once answered, the form may still be drawn while the answer is sent. It
+  // then ignores input, which would otherwise change the draft a failed send
+  // is retried from or start another answer, such as a new-session handoff.
+  // A handoff is not sent as an answer: the app may decline it, as its
+  // scheduled-loop warning does, and asks for it again in this form.
+  const answeredRef = useRef(false);
+  const onConfirm = useCallback(
+    (...answer: Parameters<typeof onConfirmProp>) => {
+      if (answeredRef.current) return;
+      if (answer[0] !== SpecModeAction.ApproveNewSession) {
+        answeredRef.current = true;
+      }
+      onConfirmProp(...answer);
+    },
+    [onConfirmProp]
+  );
+  // A cancel that fails to send comes back on the option that declines, so
+  // Enter declines again rather than taking an option the user left.
+  const onCancel = useCallback(() => {
+    if (answeredRef.current) return;
+    answeredRef.current = true;
+    setHighlight(SpecModeAction.Reject);
+    onCancelProp();
+  }, [onCancelProp, setHighlight]);
+  const selectKeyRef = useRef<(key: SpecModeAction) => void>(undefined);
   const [chosenLevel, setSelectedAutonomyLevel] = useDraft(draft, 'level');
   const [defaultLevel] = useState(
     () =>
@@ -408,8 +433,14 @@ export function SpecModeConfirmation({
 
   const handleSelect = useCallback(
     (index: number) => {
+      if (answeredRef.current) return;
       const selectedItem = menuItems[index];
       const action = selectedItem.action;
+      // A number answers with an option the highlight may not be on; moving
+      // the highlight and the menu's selection there keeps a retry after a
+      // failed send, or a return from the autonomy picker, on that option.
+      setHighlight(action);
+      selectKeyRef.current?.(action);
 
       if (stage === ConfirmationStage.ChooseOption) {
         if (action === SpecModeAction.Approve) {
@@ -463,6 +494,7 @@ export function SpecModeConfirmation({
       comment,
       chooseAutonomyForConfirmation,
       setComment,
+      setHighlight,
     ]
   );
 
@@ -476,6 +508,7 @@ export function SpecModeConfirmation({
       rowKey: (item) => item.action,
       anchorKey: highlight,
       onIndexChange: (index) => {
+        if (answeredRef.current) return;
         setHighlight(menuItems[index]?.action);
       },
       wrapAround: true,
@@ -490,6 +523,7 @@ export function SpecModeConfirmation({
       enableCharKeys: false,
       isActive: isFocused && stage === ConfirmationStage.ChooseOption,
     });
+  selectKeyRef.current = selectKey;
 
   // Canonical menu-list selection for the autonomy picker, re-anchored to the
   // clamped current level every time it opens (epoch).
@@ -508,6 +542,7 @@ export function SpecModeConfirmation({
     wrapAround: true,
     onSelect: (item) => confirmWithAutonomyLevel(item.level),
     onCancel: () => {
+      if (answeredRef.current) return;
       setStage(
         pendingAutonomyConfirmationRef.current?.returnStage ??
           ConfirmationStage.ChooseOption
@@ -583,6 +618,7 @@ export function SpecModeConfirmation({
         onReasoningCycle?.();
         return;
       }
+      if (answeredRef.current) return;
 
       // In enter-comment stage, only handle Esc to go back
       // TextInput handles all other input

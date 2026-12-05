@@ -29,6 +29,7 @@ import { getCloudSessionSettings } from '@factory/utils/settings';
 import { BackendClient } from '@/api/BackendClient';
 import {
   findPrAutofixBranchPullRequests,
+  isPrAutofixAvailable,
   subscribePrAutofixForWrite,
   upsertPrAutofixSubscription,
 } from '@/api/prAutofix';
@@ -389,8 +390,9 @@ export class CloudSyncService {
    * opened starts enabled, from the mission's and the owner's defaults; one
    * with `startsOff`, which the session only wrote to, starts off, through a
    * route an older backend does not serve, so it never starts one from the
-   * defaults. Never rejects: the backend declines (4xx)
-   * sessions or orgs that are not eligible, which is an expected outcome.
+   * defaults. Sends nothing where PR auto-fix is unavailable. Never rejects:
+   * the backend declines (4xx) sessions or orgs that are not eligible, which
+   * is an expected outcome.
    */
   subscribePrAutofix(
     sessionId: string,
@@ -400,7 +402,7 @@ export class CloudSyncService {
       startsOff = false,
     }: CloudSyncConsentOptions & { startsOff?: boolean }
   ): Promise<void> {
-    if (isAirgapEnabled()) return Promise.resolve();
+    if (!isPrAutofixAvailable(this.client)) return Promise.resolve();
     const subscription: Promise<void> = this.coordinator
       .whenCreateSettles(sessionId)
       .then(async () => {
@@ -450,7 +452,7 @@ export class CloudSyncService {
     request: PrAutofixBranchPullRequestsRequest,
     { consent }: CloudSyncConsentOptions
   ): Promise<string[]> {
-    if (isAirgapEnabled()) return Promise.resolve([]);
+    if (!isPrAutofixAvailable(this.client)) return Promise.resolve([]);
     const { sessionId } = request;
     return this.coordinator
       .whenCreateSettles(sessionId)

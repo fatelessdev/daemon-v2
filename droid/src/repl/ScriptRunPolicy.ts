@@ -64,6 +64,7 @@ import type {
   ScriptLogReference,
 } from '@/repl/types';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
+import { countReadLines } from '@/utils/text-utils';
 
 // The worker's bootstrap.js keeps its own copy; fixtures.json pins both.
 const SCRIPT_IMAGE_DATA_PLACEHOLDER =
@@ -705,8 +706,12 @@ export function withScriptRunStatusLine(state: ReplRunState): ReplRunState {
 }
 
 /** The lines of a text a Read returned: the range they cover and what they weigh. */
-function readTextExtent(offset: unknown, content: string): string {
-  const lineCount = content === '' ? 0 : content.split('\n').length;
+function readTextExtent(
+  offset: unknown,
+  limit: unknown,
+  content: string
+): string {
+  const lineCount = countReadLines(content, limit, true);
   const lines = counted(lineCount, 'line');
   const size = formatBytes(Buffer.byteLength(content));
   // A negative offset counts from the end of a file whose length the content
@@ -751,7 +756,7 @@ export function fileReadRecord(
   if (body === undefined) return undefined;
   const extent =
     typeof body === 'string'
-      ? readTextExtent(input.offset, body)
+      ? readTextExtent(input.offset, input.limit, body)
       : readMediaExtent(body.source);
   return `Read ${String(input.file_path)}: ${extent}; the file holds the bytes`;
 }
@@ -765,11 +770,12 @@ const FILE_READ_RECORD =
  * Read is stored as its record, which names the lines or the media type, and
  * the first line of a range. Any other Read's row is the text it returned:
  * that text may itself end in a record line, as a Script log does, and is
- * still only its own lines.
+ * still only its own lines, counted against the limit the Read asked for.
  */
 export function readResultExtent(
   row: string,
-  isScriptOwned: boolean
+  isScriptOwned: boolean,
+  limit?: unknown
 ): { lines: number; first?: number } | { mediaType: string } {
   const [, first, ranged, tail, mediaType] =
     (isScriptOwned ? FILE_READ_RECORD.exec(row) : null) ?? [];
@@ -778,7 +784,10 @@ export function readResultExtent(
     return { lines: Number(ranged), first: Number(first) };
   }
   return {
-    lines: tail === undefined ? row.split('\n').length : Number(tail),
+    lines:
+      tail === undefined
+        ? countReadLines(row, limit, isScriptOwned)
+        : Number(tail),
   };
 }
 

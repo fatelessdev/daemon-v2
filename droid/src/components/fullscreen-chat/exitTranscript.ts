@@ -16,7 +16,10 @@ import {
   buildUncommittedTranscriptRenderUnits,
   renderTranscriptUnit,
 } from '@/utils/transcriptRenderPlan';
-import { TranscriptShellSearchDialectContext } from '@/utils/transcriptView';
+import {
+  TranscriptShellSearchDialectContext,
+  TranscriptWorkingDirectoryContext,
+} from '@/utils/transcriptView';
 import type { TranscriptRenderUnit } from '@/utils/types';
 
 import type { ShellSearchDialect } from '@factory/utils/shell';
@@ -41,6 +44,7 @@ interface ExitTranscript {
   items: readonly ChatItem[];
   held: MainScreenCommit;
   shellSearchDialect: ShellSearchDialect;
+  workingDirectory: string | undefined;
 }
 
 let exitTranscript: ExitTranscript | undefined;
@@ -56,7 +60,8 @@ let exitTranscript: ExitTranscript | undefined;
  * Returns what scrollback's transcript reports each time it commits rows to
  * the main screen, with where it cut the streaming replies.
  * `shellSearchDialect` is the shell the chat's session ran its commands in,
- * as scrollback reads them.
+ * and `workingDirectory` the folder it names its files from, as scrollback
+ * reads them.
  */
 export function useFullscreenExitTranscript(
   items: readonly ChatItem[],
@@ -64,10 +69,12 @@ export function useFullscreenExitTranscript(
     isFullscreen,
     chatHidden,
     shellSearchDialect,
+    workingDirectory,
   }: {
     isFullscreen: boolean;
     chatHidden: boolean;
     shellSearchDialect: ShellSearchDialect;
+    workingDirectory?: string;
   }
 ): (
   committedUnits: readonly TranscriptRenderUnit[],
@@ -86,8 +93,13 @@ export function useFullscreenExitTranscript(
     // Scrollback's transcript unmounted when fullscreen was entered, so its
     // last commit is what the main screen holds.
     heldRef.current ??= committedRef.current;
-    exitTranscript = { items, held: heldRef.current, shellSearchDialect };
-  }, [chatHidden, isFullscreen, items, shellSearchDialect]);
+    exitTranscript = {
+      items,
+      held: heldRef.current,
+      shellSearchDialect,
+      workingDirectory,
+    };
+  }, [chatHidden, isFullscreen, items, shellSearchDialect, workingDirectory]);
   return useCallback((units, streamingCuts) => {
     committedRef.current = { units, streamingCuts };
   }, []);
@@ -145,13 +157,17 @@ export function takeFullscreenExitTranscript(width: number): string {
       renderRegion: 'static',
     });
     if (!element) continue;
-    // renderToString draws outside the app's tree, so the shell the app
-    // provides doesn't reach it.
+    // renderToString draws outside the app's tree, so the shell and folder
+    // the app provides don't reach it.
     const lines = renderToString(
       createElement(
         TranscriptShellSearchDialectContext.Provider,
         { value: kept.shellSearchDialect },
-        element
+        createElement(
+          TranscriptWorkingDirectoryContext.Provider,
+          { value: kept.workingDirectory },
+          element
+        )
       ),
       { columns: width }
     ).split('\n');

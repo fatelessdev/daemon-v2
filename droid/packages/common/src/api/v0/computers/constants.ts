@@ -31,13 +31,14 @@ export const FACTORY_MANAGED_COMPUTER_SIZE_OPTIONS: readonly FactoryManagedCompu
       memoryMiB: 16_384,
       available: true,
     },
-    // Factory's E2B teams reject template builds above 8 vCPU until E2B
-    // raises the limit.
+    // Relies on E2B's per-sandbox limits on Factory's teams (16 vCPU /
+    // 32 GiB); if E2B refuses the sized copy, the launch gets
+    // computer_size_unavailable.
     {
       preset: FactoryManagedComputerSizePreset.XLarge,
       cpuMillis: 16_000,
       memoryMiB: 32_768,
-      available: false,
+      available: true,
     },
   ];
 

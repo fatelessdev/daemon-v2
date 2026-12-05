@@ -125,24 +125,37 @@ export function getMissionMachineId(
 }
 
 /**
- * Where the mission's lead runs. A lead is the session on screen; an agent
- * names its lead's computer, or none when the lead shares its machine.
- * `leadRunsLocally`: this TUI's daemon has the lead open, which this host's
- * computer can't tell apart from the host's Remote Control daemon.
+ * Where the mission's lead runs, for a session on `sessionMachineId`. A lead
+ * is the session on screen. An agent's runs on the agent's machine when
+ * `isLeadThere` finds it there, on this machine when `isLeadSavedHere`
+ * finds it saved here, and otherwise on the computer the agent names, or on
+ * the agent's machine when it names none or names that machine. For an agent
+ * here both read this machine's saved sessions, and neither is called when
+ * every answer places the lead here.
  */
 export function getMissionLeadMachineId(
   identity: MissionV2SessionTagMetadata,
-  localComputerId: string | undefined,
   sessionMachineId: string,
-  leadRunsLocally = false
+  {
+    isLeadThere,
+    isLeadSavedHere,
+  }: { isLeadThere: () => boolean; isLeadSavedHere: () => boolean }
 ): string {
   if (identity.kind !== MissionV2SessionKind.Agent) return sessionMachineId;
-  if (leadRunsLocally) return LOCAL_MACHINE_ID;
-  return getMissionMachineId(
+  // Not compared with this host's computer: the agent's tag outlives this
+  // host's computer registration, and a lead saved here is placed here.
+  const named = getMissionMachineId(
     identity.orchestratorComputerId,
-    localComputerId,
+    undefined,
     sessionMachineId
   );
+  if (sessionMachineId === LOCAL_MACHINE_ID) {
+    return named === LOCAL_MACHINE_ID || isLeadThere()
+      ? LOCAL_MACHINE_ID
+      : named;
+  }
+  if (isLeadThere()) return sessionMachineId;
+  return isLeadSavedHere() ? LOCAL_MACHINE_ID : named;
 }
 
 /**

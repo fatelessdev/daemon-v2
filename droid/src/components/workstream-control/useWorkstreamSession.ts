@@ -1,4 +1,4 @@
-import { useMemo, useReducer, useRef, useState } from 'react';
+import { useMemo, useReducer, useRef, useState, type RefObject } from 'react';
 
 import { visibleMessageContent } from '@factory/daemon-sdk';
 import { useSessionLoadState } from '@factory/daemon-sdk/messages';
@@ -16,8 +16,10 @@ import {
 import { WorkstreamSessionStatus } from '@/components/workstream-control/enums';
 import type {
   WorkstreamOlderRead,
+  WorkstreamKeptTabs,
   WorkstreamParticipant,
   WorkstreamSessionView,
+  WorkstreamSyncedEntry,
   WorkstreamSyncedRead,
   WorkstreamSyncedTranscript,
   WorkstreamTranscripts,
@@ -47,17 +49,6 @@ import { isLoadedTaskStateCurrent } from '@/utils/sessionBackedTaskState';
 import type { DeriveCliMessagesOptions } from '@/utils/types';
 
 import type { FactoryDroidMessage } from '@factory/droid-sdk-core/protocol/sessionV2';
-
-/**
- * Cloud Sync's copy, the roster activity its latest page covers, how many
- * reads in a row since that activity came back older than the live copy, and
- * how many reads of its latest page arrived.
- */
-type SyncedEntry = WorkstreamSyncedTranscript & {
-  coversActivityAt: number;
-  laggingReads: number;
-  reads: number;
-};
 
 /**
  * Whether a stored copy is as new as what its session heard live: it holds
@@ -247,6 +238,7 @@ export function useWorkstreamTranscripts({
   focusedNode,
   selectedSessionId,
   composerSessionId,
+  keptTabsRef,
 }: {
   model: MissionRosterModel;
   focusedNode: DroidNode | undefined;
@@ -254,6 +246,8 @@ export function useWorkstreamTranscripts({
   selectedSessionId: string | undefined;
   /** The session an open composer messages, which needs it live. */
   composerSessionId: string | null;
+  /** Where the copies read for the tabs Workstream Control kept wait for the next one. */
+  keptTabsRef: RefObject<WorkstreamKeptTabs | undefined>;
 }): WorkstreamTranscripts {
   const lead = model.roster.lead;
   const leadId = lead.droid.sessionId;
@@ -261,9 +255,55 @@ export function useWorkstreamTranscripts({
   const ssm = getTuiDaemonAdapter().getSessionStateManager();
 
   const [readsSynced] = useState(canListMissionSessionsElsewhere);
-  const [synced, setSynced] = useState<ReadonlyMap<string, SyncedEntry>>(
-    () => new Map()
-  );
+  // What another workstream's Workstream Control kept is not this one's.
+  const keptHere = () =>
+    keptTabsRef.current?.leadId === leadId ? keptTabsRef.current : undefined;
+  // Only the tabs kept get their copies back, which the tabs saved apart. A
+  // copy read with Cloud Sync on may be Cloud Sync's, which is not read once
+  // it is off. The rest show at once and read their latest page again when
+  // they show, as no listed activity covers what a session heard from
+  // another client while Workstream Control was closed.
+  const [synced, setSynced] = useState<
+    ReadonlyMap<string, WorkstreamSyncedEntry>
+  >(() => {
+    const kept = keptHere();
+    return new Map(
+      Array.from(kept?.synced ?? [])
+        .filter(
+          ([sessionId, entry]) =>
+            (sessionId === leadId || kept?.openIds.includes(sessionId)) &&
+            (readsSynced || !entry.readWithCloudSync)
+        )
+        .map(([sessionId, entry]) => [
+          sessionId,
+          {
+            ...entry,
+            coversActivityAt: Number.NEGATIVE_INFINITY,
+            nextCursor: entry.nextCursor ?? entry.failedOlderCursor,
+            failedOlderCursor: null,
+          },
+        ])
+    );
+  });
+  const syncedRef = useRef(synced);
+  syncedRef.current = synced;
+  // The tabs save theirs apart, before or after this; a failed read is read
+  // again.
+  useMountEffect(() => () => {
+    const keptSynced = new Map(
+      Array.from(syncedRef.current).filter(([, entry]) => !entry.failed)
+    );
+    keptTabsRef.current = {
+      ...(keptHere() ?? {
+        leadId,
+        openIds: [],
+        chatViews: new Map(),
+        drafts: new Map(),
+        sessionIds: new Set([leadId]),
+      }),
+      synced: keptSynced,
+    };
+  });
   const shownActivity = useRef<ReadonlyMap<string, number>>(new Map());
   const onSyncedRead = (
     sessionId: string,
@@ -302,6 +342,10 @@ export function useWorkstreamTranscripts({
             : 1
           : 0,
         reads: (current?.reads ?? 0) + 1,
+        readWithCloudSync: readsSynced,
+        // A latest page that replaced the copy has a cursor of its own.
+        failedOlderCursor:
+          next === transcript ? null : (current?.failedOlderCursor ?? null),
       });
     });
   };
@@ -320,6 +364,8 @@ export function useWorkstreamTranscripts({
         coversActivityAt: current.coversActivityAt,
         laggingReads: current.laggingReads,
         reads: current.reads,
+        readWithCloudSync: current.readWithCloudSync,
+        failedOlderCursor: page.failed ? current.nextCursor : null,
       });
     });
   };
@@ -547,6 +593,7 @@ export function useWorkstreamTranscripts({
       const isLead = sessionId === leadId;
       if (!(isLead ? atTop.lead : atTop.focused)) return [];
       if ((isLead ? leadView : focusedView).synced) {
+        if (!readsSynced && !local) return [];
         const cursor = synced.get(sessionId)?.nextCursor;
         return cursor
           ? [{ sessionId, machineId, cursor, local, live: false }]

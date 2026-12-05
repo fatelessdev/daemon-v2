@@ -157,6 +157,19 @@ export const InboxInviteMetadataSchema = z.object({
   generation: z.number().int().positive().optional(),
 });
 
+/**
+ * Pending session or workstream access-request metadata carried on a
+ * `workstream_invite` inbox item delivered to session owners. Non-strict so
+ * older clients drop fields a newer server adds.
+ */
+const InboxAccessRequestMetadataSchema = z.object({
+  sessionId: z.string().min(1),
+  requesterUserId: z.string().min(1),
+  isWorkstream: z.boolean(),
+  showRole: z.boolean().optional(),
+  generation: z.number().int().positive().optional(),
+});
+
 // ---------------------------------------------------------------------------
 // Records
 // ---------------------------------------------------------------------------
@@ -284,6 +297,8 @@ export const InboxItemSchema = z.object({
   sender: InboxActorSchema.optional(),
   /** Pending invitation metadata on actionable `workstream_invite` items; absent on legacy items. */
   invite: InboxInviteMetadataSchema.optional(),
+  /** Pending access-request metadata on owner-facing `workstream_invite` items. */
+  accessRequest: InboxAccessRequestMetadataSchema.optional(),
   archivedAt: IsoTimestampSchema.optional(),
   snoozedUntil: IsoTimestampSchema.optional(),
   expiresAt: IsoTimestampSchema.optional(),

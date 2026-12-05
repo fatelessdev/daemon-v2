@@ -38,6 +38,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/daemon';
 import {
   AgentTurnCompletionReason,
+  DroidWorkingState,
   SessionNotificationType,
   TaskInvocationStatus,
   ToolConfirmationOutcome,
@@ -77,14 +78,31 @@ import { buildSubagentSessionTitle } from '@factory/utils/session';
 import { truncateString } from '@factory/utils/text';
 
 import packageJson from '../../package.json';
+import {
+  ACP_AUTH_METHOD_API_KEY,
+  ACP_AUTH_METHOD_API_KEY_LEGACY,
+  ACP_AUTH_METHOD_CUSTOMER_PREM,
+  ACP_AUTH_METHOD_DEVICE_PAIRING,
+  SUBAGENT_VIEW_READ_ONLY_MESSAGE,
+} from '@/acp/constants';
+import {
+  AcpForegroundState,
+  resolveIntervalOutcome,
+} from '@/acp/protocol/foregroundState';
 import type { SetSessionModelRequest } from '@/acp/protocol/schemas';
 import { AcpSessionUpdateTranslator } from '@/acp/protocol/sessionUpdates';
 import {
   buildToolCallDescriptor,
+  buildToolInputItems,
   extractImagesFromPrompt,
   formatPromptForExec,
 } from '@/acp/protocol/translator';
 import type {
+  AcpIntervalOutcome,
+  AcpIntervalResult,
+  AcpPromptContentBlock,
+  AcpPromptInput,
+  AcpStateUpdate,
   AcpUsageEvent,
   AcpV1SessionUpdateFrame,
 } from '@/acp/protocol/types';
@@ -120,7 +138,17 @@ import {
 } from '@/acp/tools/elicitation';
 import { mapOptionsToAcp } from '@/acp/tools/permissionMappers';
 import { permissionResponseToOutcome } from '@/acp/tools/permissions';
-import type { AcpSessionUpdate } from '@/acp/types';
+import type {
+  AcpConfigOptionValue,
+  AcpDevicePairingOptions,
+  AcpEncodedUpdateFrame,
+  AcpLoginContext,
+  AcpMcpServerInput,
+  AcpSessionUpdatePipeline,
+  AcpWire,
+  AvailableCommand,
+  CloseSessionOutcome,
+} from '@/acp/types';
 import { getRuntimeAuthConfig } from '@/environment';
 import { getI18n } from '@/i18n';
 import { customerLoginRequiredMessage } from '@/i18n/authMessages';
@@ -133,8 +161,10 @@ import {
   configureDaemonAgentHostFactory,
   resolveDaemonAgentHostFactory,
 } from '@/services/daemon/daemonAgentExecutionConfig';
+import { getSessionInUseMessage } from '@/services/daemon/daemonErrorMessages';
 import { ChildSessionNotificationKind } from '@/services/daemon/enums';
 import { classifyChildSessionNotification } from '@/services/daemon/processExitNotifications';
+import { holdSessionHost } from '@/services/daemon/sessionHostExclusion';
 import type { SameProcessDaemonConnection } from '@/services/daemon/types';
 import { getSessionService } from '@/services/SessionService';
 import { getSettingsService } from '@/services/SettingsService';
@@ -144,7 +174,10 @@ import {
 } from '@/services/task-invocations/taskInvocationStore';
 import type { TaskInvocationState } from '@/services/task-invocations/types';
 import { computeLastCallCompactionTokens } from '@/utils/contextUsage';
-import { SessionNotFoundError as TranscriptNotFoundError } from '@/utils/errors';
+import {
+  InvalidSessionListCursorError,
+  SessionNotFoundError as TranscriptNotFoundError,
+} from '@/utils/errors';
 import { openBrowser } from '@/utils/openBrowser';
 import { getForkSessionTitle } from '@/utils/sessionFork';
 import { canViewTokenUsage } from '@/utils/tokenUsageVisibility';
@@ -166,7 +199,6 @@ import type {
   LoadSessionResponse,
   LogoutRequest,
   LogoutResponse,
-  NewSessionRequest,
   NewSessionResponse,
   PromptRequest,
   PromptResponse,
@@ -230,18 +262,27 @@ interface TurnPrompt {
   delivery: PromptDelivery;
   settle: (result: PromptResponse | RequestError) => void;
   settled: Promise<PromptResponse | RequestError>;
+  /** Resolves once the daemon inserts the user message into the conversation. */
+  admit: () => void;
+  admitted: Promise<void>;
 }
 
 /**
- * How the daemon turn that just ended reported itself. One of these belongs to
- * each turn: it describes that turn's failure, not the prompts that outlive
- * it, so the next turn starts with a clean one.
+ * Tracks an ACP v2 `session/prompt` idempotency key within a live session so
+ * sequential and concurrent retries reuse the same insertion instead of
+ * inserting a second user message.
  */
-interface TurnOutcome {
-  message: string | null;
-  /** The model provider refused the request (a safety or policy block). */
-  refused: boolean;
-}
+type IdempotencyEntry =
+  | {
+      state: 'in_flight';
+      promise: Promise<{ messageId: string }>;
+      abort: AbortController;
+      activeCallers: number;
+    }
+  | {
+      state: 'admitted';
+      messageId: string;
+    };
 
 /**
  * The prompts this session is still waiting on. A batch outlives the daemon
@@ -258,7 +299,6 @@ interface PromptBatch {
   abort: AbortController;
   /** Prompts in flight by message id: the turn's own and any sent to steer it. */
   prompts: Map<string, TurnPrompt>;
-  outcome: TurnOutcome;
 }
 
 type AcpRequestContext = Pick<
@@ -318,7 +358,7 @@ interface AcpSession {
    * flight; null while none is.
    */
   heldSettingsReports: ReceivedReport[] | null;
-  encoder: AcpV1SessionUpdateEncoder;
+  updatePipeline: AcpSessionUpdatePipeline;
   translator: AcpSessionUpdateTranslator;
   /** Delivers session updates one at a time, in notification order. */
   updates: Promise<void>;
@@ -355,7 +395,35 @@ interface AcpSession {
   sentUsage: string | null;
   /** Session token totals as of the last usage notification. */
   usageTotals: string | null;
+  /** Runtime-fact foreground state reducer and single interval outcome. */
+  foreground: AcpForegroundState;
+  /**
+   * Unstarted submission errors keyed by `turnId` (e.g. queued prompt failed
+   * during worker shutdown or rejected before opening a turn), kept separate
+   * from `foreground` so they never overwrite an active foreground turn's error.
+   */
+  submissionErrors: Map<string, AcpIntervalOutcome>;
+  /**
+   * Bounded fallback timer armed when an active non-compaction interval sees
+   * `Idle` without `AGENT_TURN_COMPLETED` (e.g. an older worker predating
+   * `synthetic` rest pulses or an already-persisted duplicate outcome).
+   */
+  idleFallbackTimer: ReturnType<typeof setTimeout> | null;
+  /** In-flight and admitted ACP v2 prompt idempotency entries by opaque key. */
+  idempotencyKeys: Map<string, IdempotencyEntry>;
+  /** Aborted when the session closes so dialogs raised outside a turn cancel too. */
+  closeAbort: AbortController;
+  /** True once the initial create/load/resume response has been prepared for the client. */
+  published: boolean;
+  /** Immediate-release callbacks for active `holdUpdatesUntilResponse` barriers. */
+  updateHoldReleases: Set<() => void>;
 }
+
+type ExistingAuthResult =
+  | { status: 'authenticated' }
+  | { status: 'logged_out' }
+  | { status: 'customer_prem_login_required' }
+  | { status: 'unauthenticated' };
 
 type UsageSnapshot = Pick<
   AcpSession,
@@ -373,13 +441,21 @@ interface SubagentView {
   updates: Promise<void>;
 }
 
-/** What a pending session request saw before it awaited the daemon. */
+/** What a pending session request saw before it awaited auth or the daemon. */
 interface SessionEpoch {
+  auth: number;
   daemon: number;
   closes: number;
 }
 
 const SESSION_LIST_PAGE_SIZE = 50;
+
+/**
+ * Maximum wait after a non-compaction `Idle` working state before closing an
+ * active interval that received no `AGENT_TURN_COMPLETED` (for example, an
+ * older worker predating `synthetic` pulses or a deduplicated turn outcome).
+ */
+const IDLE_COMPLETION_FALLBACK_MS = 500;
 
 /**
  * `status` advertises `auth/status` from the draft ACP auth status RFD,
@@ -396,13 +472,22 @@ const ACP_LOAD_SESSION_MESSAGE_LIMIT = 100;
 
 const DAEMON_REQUEST_TIMEOUT_MS = 30_000;
 
-const SUCCESSFUL_TURN_REASONS: ReadonlySet<AgentTurnCompletionReason> = new Set(
-  [
-    AgentTurnCompletionReason.Completed,
-    AgentTurnCompletionReason.SpecHandoff,
-    AgentTurnCompletionReason.PermissionRejected,
-  ]
-);
+/**
+ * Projects a protocol-neutral foreground interval outcome into an ACP v1
+ * `session/prompt` response or JSON-RPC error.
+ */
+function projectIntervalResult(
+  sessionId: string,
+  result: AcpIntervalResult
+): PromptResponse | RequestError {
+  if (result.stopReason === 'error') {
+    return RequestError.internalError(
+      { sessionId, reason: result.error.reason },
+      result.error.message
+    );
+  }
+  return { stopReason: result.stopReason };
+}
 
 /**
  * The mode id a session shows, read as the session state reads it: from the
@@ -507,9 +592,6 @@ function requireExistingCwd(cwd: string): void {
   }
 }
 
-const SUBAGENT_VIEW_READ_ONLY_MESSAGE =
-  'This is a subagent session, which is read-only. Its parent session runs it; send prompts and setting changes to the parent session instead.';
-
 /** A ledger read failure leaves the subagent unlinked instead of failing. */
 function readTaskLedger(
   read: () => TaskInvocationState | undefined
@@ -604,13 +686,23 @@ function readBackgroundTaskStatus(
     : 'completed';
 }
 
-function toRequestError(error: unknown, sessionId?: string): unknown {
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === 'object' &&
+    error !== null &&
+    'name' in error &&
+    error.name === 'AbortError'
+  );
+}
+
+function toRequestError(
+  error: unknown,
+  sessionNotFoundError: (id: string) => Error,
+  sessionId?: string
+): unknown {
   if (error instanceof RequestError) return error;
   if (sessionId !== undefined && error instanceof SessionNotFoundError) {
-    return RequestError.invalidParams(
-      { sessionId },
-      'Unknown session identifier'
-    );
+    return sessionNotFoundError(sessionId);
   }
   if (error instanceof JsonRpcRequestError) {
     if (
@@ -623,14 +715,16 @@ function toRequestError(error: unknown, sessionId?: string): unknown {
         error.error.data
       );
     }
+    // A session another process hosts: the editor is told which.
+    const inUse = getSessionInUseMessage(error);
+    if (inUse !== undefined) {
+      return new RequestError(error.error.code, inUse, error.error.data);
+    }
     if (
       sessionId !== undefined &&
       error.error.code === JsonRpcErrorCode.ENTITY_NOT_FOUND
     ) {
-      return RequestError.invalidParams(
-        { sessionId },
-        'Unknown session identifier'
-      );
+      return sessionNotFoundError(sessionId);
     }
     if (error.error.code === JsonRpcErrorCode.AUTHENTICATION_ERROR) {
       return RequestError.authRequired(undefined, error.error.message);
@@ -645,11 +739,124 @@ function toRequestError(error: unknown, sessionId?: string): unknown {
 /** Longest editor name or version the session log lines keep. */
 const CLIENT_INFO_LOG_MAX_LENGTH = 64;
 
+export function getAcpAgentInfo() {
+  return {
+    name: packageJson.name,
+    title: 'Factory Droid',
+    version: packageJson.version,
+  };
+}
+
+export function getAcpAuthMethodCatalog(): Array<{
+  id: string;
+  name: string;
+  description: string;
+}> {
+  return getRuntimeAuthConfig().deployment?.kind === 'customer-prem'
+    ? [
+        {
+          id: ACP_AUTH_METHOD_CUSTOMER_PREM,
+          name: getI18n().t('common:deploymentLogin.customer'),
+          description: customerLoginRequiredMessage(),
+        },
+      ]
+    : [
+        {
+          id: ACP_AUTH_METHOD_DEVICE_PAIRING,
+          name: 'Login',
+          description:
+            'Authenticate with Factory using a device pairing code in your browser.',
+        },
+        {
+          id: ACP_AUTH_METHOD_API_KEY,
+          name: 'Factory API Key',
+          description:
+            'Authenticate using a Factory API key set in the FACTORY_API_KEY environment variable.',
+        },
+      ];
+}
+
 /**
  * The editor's name and version from initialize, cut to a fixed length because
  * the editor chooses them. The rest of `clientInfo` is not logged.
  */
-function toClientInfoLogFields(clientInfo: InitializeRequest['clientInfo']): {
+const MAX_V2_PERMISSION_TITLE_LENGTH = 220;
+const MAX_V2_PERMISSION_DETAIL_LENGTH = 200;
+
+function formatV2PermissionInputDetail(
+  toolName: string,
+  input: Record<string, unknown>,
+  title: string
+): string | undefined {
+  const items = buildToolInputItems(toolName, input);
+  if (!items || items.length === 0) return undefined;
+  const parts: string[] = [];
+  for (const item of items) {
+    if (item.type === 'diff') {
+      parts.push(`diff: ${item.path}`);
+    } else if (item.type === 'text') {
+      const trimmed = item.text.trim();
+      if (trimmed && trimmed !== title && !title.includes(trimmed)) {
+        parts.push(truncateString(trimmed, MAX_V2_PERMISSION_DETAIL_LENGTH));
+      }
+    }
+  }
+  return parts.length > 0 ? parts.join(' | ') : undefined;
+}
+
+/**
+ * Builds the ACP v2 `session/request_permission` title and description for a
+ * permission request. For multi-tool batches, every tool in `toolUses` is
+ * disclosed in both `title` and `description` so approving the batch never
+ * authorizes an undisclosed operation.
+ */
+function buildPermissionPromptSummary(
+  toolUses: PendingPermission['toolUses'],
+  cwd: string | undefined
+): { title: string; description?: string } {
+  const entries = toolUses.map((entry) => {
+    const descriptor = buildToolCallDescriptor(
+      entry.toolUse.name,
+      entry.toolUse.input,
+      cwd
+    );
+    const detail = formatV2PermissionInputDetail(
+      entry.toolUse.name,
+      entry.toolUse.input,
+      descriptor.title
+    );
+    return { title: descriptor.title, detail };
+  });
+  if (entries.length === 1) {
+    const [single] = entries;
+    return {
+      title: single.title,
+      ...(single.detail !== undefined && { description: single.detail }),
+    };
+  }
+  const joinedTitles = entries.map((entry) => entry.title).join('; ');
+  const summary =
+    joinedTitles.length > MAX_V2_PERMISSION_TITLE_LENGTH
+      ? `${joinedTitles.slice(0, MAX_V2_PERMISSION_TITLE_LENGTH - 3)}...`
+      : joinedTitles;
+  const description = entries
+    .map(
+      (entry, index) =>
+        `${index + 1}. ${entry.title}${entry.detail ? `\n   ${entry.detail}` : ''}`
+    )
+    .join('\n');
+  return {
+    title: `${entries.length} actions: ${summary}`,
+    description,
+  };
+}
+
+export function toClientInfoLogFields(
+  clientInfo:
+    | { name?: string | null; version?: string | null }
+    | null
+    | undefined
+): {
   name?: string;
   version?: string;
 } {
@@ -665,16 +872,138 @@ function toClientInfoLogFields(clientInfo: InitializeRequest['clientInfo']): {
   };
 }
 
+function deliverV1Frame(
+  connection: AgentContext,
+  sessionId: string,
+  frame: AcpV1SessionUpdateFrame
+): Promise<void> {
+  if (frame.kind === 'retract_message') {
+    return connection.notify('_factory/message_retracted', {
+      sessionId,
+      messageId: frame.messageId,
+    });
+  }
+  return connection.notify('session/update', {
+    sessionId,
+    update: frame.update,
+  });
+}
+
+/**
+ * Binds an ACP v1 SDK `AgentContext` to the protocol-neutral `AcpWire` port
+ * consumed by `AcpAgent`.
+ */
+export function createV1AcpWire(connection: AgentContext): AcpWire {
+  return {
+    protocolVersion: 1,
+    createSessionUpdatePipeline({ sessionId, terminalOutput, readOnly }) {
+      const encoder = new AcpV1SessionUpdateEncoder({
+        terminalOutput,
+        echoLiveUserText: readOnly,
+      });
+      return {
+        encode: (event) =>
+          encoder.encode(event).map((frame): AcpEncodedUpdateFrame => ({
+            kind: frame.kind,
+            logType:
+              frame.kind === 'retract_message'
+                ? undefined
+                : frame.update.sessionUpdate,
+            deliver: () => deliverV1Frame(connection, sessionId, frame),
+          })),
+      };
+    },
+    async sendUrlElicitation(params, signal) {
+      const result = await connection.request(
+        'elicitation/create',
+        { mode: 'url', ...params },
+        { cancellationSignal: signal, stopWaitingOnCancel: true }
+      );
+      return { accepted: CreateElicitationResponse.isAccept(result) };
+    },
+    async completeElicitation(elicitationId) {
+      await connection.notify('elicitation/complete', { elicitationId });
+    },
+    requestPermission(params, signal) {
+      return connection.request(
+        'session/request_permission',
+        {
+          sessionId: params.sessionId,
+          options: params.options,
+          toolCall: params.toolCall,
+        },
+        {
+          cancellationSignal: signal,
+        }
+      );
+    },
+    requestFormElicitation(params, signal) {
+      return connection.request('elicitation/create', params, {
+        cancellationSignal: signal,
+      });
+    },
+    notifyAuthStatusUpdate(status) {
+      return connection.notify('auth/status_update', status);
+    },
+    notifyStateUpdate() {
+      return Promise.resolve();
+    },
+    terminalTextEligible({ promptsSettled }) {
+      return promptsSettled;
+    },
+    sessionNotFoundError(sessionId) {
+      return RequestError.invalidParams(
+        { sessionId },
+        'Unknown session identifier'
+      );
+    },
+    subagentReadOnlyError(sessionId) {
+      return RequestError.invalidRequest(
+        { sessionId },
+        SUBAGENT_VIEW_READ_ONLY_MESSAGE
+      );
+    },
+  };
+}
 export class AcpAgent {
   private clientCapabilities: ClientCapabilities = {};
 
   private clientInfoLogFields: ReturnType<typeof toClientInfoLogFields> = {};
 
-  private authenticationPromise?: Promise<void>;
+  private authenticationPromise?: Promise<string>;
 
   private readonly lifetimeAbort = new AbortController();
 
+  private authAbortController = new AbortController();
+
+  private authGeneration = 0;
+
+  private readonly activeAuthOperations = new Set<Promise<unknown>>();
+
+  private logoutPromise: Promise<void> | null = null;
+
+  /**
+   * Set after an explicit ACP v2 `auth/logout` so subsequent session requests
+   * require a fresh `auth/login` instead of silently reusing `FACTORY_API_KEY`.
+   */
+  private explicitlyLoggedOut = false;
+
   private readonly sessions = new Map<string, AcpSession>();
+
+  /**
+   * In-flight session closes keyed by `sessionId`. Tracks the shared close
+   * settlement promise for concurrent callers alongside whether the closing
+   * registration still drains final foreground updates and flushes held usage.
+   */
+  private readonly closing = new Map<
+    string,
+    {
+      session: AcpSession;
+      done: Promise<void>;
+      drains: boolean;
+      flushHeldUsage: boolean;
+    }
+  >();
 
   private readonly subagentViews = new Map<string, SubagentView>();
 
@@ -714,10 +1043,44 @@ export class AcpAgent {
 
   private disposed = false;
 
-  private readonly connection: AgentContext;
+  private readonly wire: AcpWire;
 
-  constructor(connection: AgentContext) {
-    this.connection = connection;
+  constructor(wire: AcpWire) {
+    this.wire = wire;
+  }
+
+  private toRequestError(error: unknown, sessionId?: string): unknown {
+    return toRequestError(
+      error,
+      (id) => this.wire.sessionNotFoundError(id),
+      sessionId
+    );
+  }
+
+  /**
+   * Mirrors client info and elicitation capabilities onto the shared session
+   * engine when the connected protocol face handles `initialize` itself.
+   */
+  setClientContext(
+    info: { name?: string | null; version?: string | null } | null | undefined,
+    capabilities?: {
+      elicitation?: { url?: unknown; form?: unknown } | null;
+    } | null
+  ): void {
+    this.clientInfoLogFields = toClientInfoLogFields(info);
+    const elicitation = {
+      ...(capabilities?.elicitation?.url != null && { url: {} }),
+      ...(capabilities?.elicitation?.form != null && { form: {} }),
+    };
+    this.clientCapabilities = {
+      ...(Object.keys(elicitation).length > 0 && { elicitation }),
+    };
+  }
+
+  private protocolLogFields(): { protocolVersion: string } {
+    return {
+      protocolVersion: String(this.wire.protocolVersion),
+    };
   }
 
   // ==========================================================================
@@ -760,9 +1123,116 @@ export class AcpAgent {
     this.hasReloadedOrgSettingsForAuth = true;
   }
 
-  private async ensureAuthenticated(
-    context?: AcpRequestContext
+  private assertAuthGeneration(
+    generation: number,
+    authSignal?: AbortSignal,
+    data?: Record<string, unknown>
+  ): void {
+    if (generation !== this.authGeneration || authSignal?.aborted) {
+      throw RequestError.authRequired(
+        data,
+        'Authentication was cancelled by logout.'
+      );
+    }
+  }
+
+  private async commitAuthenticatedToken(
+    token: string,
+    generation: number,
+    authSignal?: AbortSignal,
+    data?: Record<string, unknown>
   ): Promise<void> {
+    this.assertAuthGeneration(generation, authSignal, data);
+    this.explicitlyLoggedOut = false;
+    await this.applyAuthenticatedToken(token);
+    this.assertAuthGeneration(generation, authSignal, data);
+  }
+
+  /**
+   * Runs one login flow from credential acquisition through token commit under
+   * a single logout fence so concurrent `logout` aborts and drains it before
+   * clearing credentials and a stale acquisition can never commit.
+   */
+  async runLogin(
+    methodId: string,
+    acquire: (context: AcpLoginContext) => Promise<string | null>,
+    options?: { log?: boolean }
+  ): Promise<void> {
+    if (options?.log !== false) {
+      logInfo('[Daemon] ACP authenticate called', {
+        method: methodId,
+        ...this.protocolLogFields(),
+      });
+    }
+    while (this.logoutPromise) {
+      await this.logoutPromise.catch(() => {});
+    }
+    const generation = this.authGeneration;
+    const authSignal = this.authAbortController.signal;
+    const errorData = { methodId };
+    const operation = (async () => {
+      const loginContext: AcpLoginContext = {
+        authSignal,
+        explicitlyLoggedOut: this.explicitlyLoggedOut,
+        checkCustomerPrem: async () => {
+          const config = getRuntimeAuthConfig();
+          if (config.airgapEnabled || config.apiKey?.trim()) {
+            const token = await getAuthToken(config);
+            this.assertAuthGeneration(generation, authSignal, errorData);
+            if (!token) {
+              await this.syncAuthStatus();
+            }
+            return token;
+          }
+          const snapshot = await getCustomerPremAuthSnapshot(config);
+          this.assertAuthGeneration(generation, authSignal, errorData);
+          if (!snapshot?.activeOrganizationId) {
+            await this.syncAuthStatus();
+            return null;
+          }
+          return snapshot.accessToken;
+        },
+        pairDevice: (pairingOptions) =>
+          this.pairDeviceWithinLogin(
+            authSignal,
+            generation,
+            methodId,
+            pairingOptions
+          ),
+      };
+      const token = await acquire(loginContext);
+      this.assertAuthGeneration(generation, authSignal, errorData);
+      if (token !== null) {
+        await this.commitAuthenticatedToken(
+          token,
+          generation,
+          authSignal,
+          errorData
+        );
+      }
+    })();
+    this.activeAuthOperations.add(operation);
+    try {
+      await operation;
+    } finally {
+      this.activeAuthOperations.delete(operation);
+    }
+  }
+
+  /**
+   * Checks whether usable credentials already exist and commits them under the
+   * logout fence without starting interactive login flows.
+   */
+  private async checkExistingAuth(options?: {
+    allowAfterExplicitLogout?: boolean;
+  }): Promise<ExistingAuthResult> {
+    while (this.logoutPromise) {
+      await this.logoutPromise.catch(() => {});
+    }
+    const entryAuthGeneration = this.authGeneration;
+    if (this.explicitlyLoggedOut && !options?.allowAfterExplicitLogout) {
+      return { status: 'logged_out' };
+    }
     const config = getRuntimeAuthConfig();
     if (
       config.deployment?.kind === 'customer-prem' &&
@@ -770,35 +1240,64 @@ export class AcpAgent {
       !config.apiKey?.trim()
     ) {
       const snapshot = await getCustomerPremAuthSnapshot(config);
+      this.assertAuthGeneration(entryAuthGeneration);
       if (!snapshot?.activeOrganizationId) {
         await this.syncAuthStatus();
-        throw RequestError.authRequired(
-          undefined,
-          customerLoginRequiredMessage()
-        );
+        return { status: 'customer_prem_login_required' };
       }
-      await this.applyAuthenticatedToken(snapshot.accessToken);
-      return;
+      await this.commitAuthenticatedToken(
+        snapshot.accessToken,
+        entryAuthGeneration
+      );
+      return { status: 'authenticated' };
     }
     const token = await getAuthToken(config);
+    this.assertAuthGeneration(entryAuthGeneration);
     if (token) {
-      await this.applyAuthenticatedToken(token);
-      return;
+      await this.commitAuthenticatedToken(token, entryAuthGeneration);
+      return { status: 'authenticated' };
     }
     await this.syncAuthStatus();
+    return { status: 'unauthenticated' };
+  }
+
+  private async ensureAuthenticated(
+    context?: AcpRequestContext,
+    options?: { allowAfterExplicitLogout?: boolean }
+  ): Promise<void> {
+    const auth = await this.checkExistingAuth(options);
+    if (auth.status === 'authenticated') {
+      return;
+    }
+    if (auth.status === 'logged_out') {
+      throw RequestError.authRequired(
+        undefined,
+        'Logged out. Call auth/login to authenticate.'
+      );
+    }
+    if (auth.status === 'customer_prem_login_required') {
+      throw RequestError.authRequired(
+        undefined,
+        customerLoginRequiredMessage()
+      );
+    }
 
     if (context && this.clientCapabilities.elicitation?.url) {
-      this.authenticationPromise ??= this.authenticateWithElicitation(
-        context
-      ).finally(() => {
-        this.authenticationPromise = undefined;
-      });
-      await this.authenticationPromise;
+      try {
+        await this.runLogin(
+          ACP_AUTH_METHOD_DEVICE_PAIRING,
+          ({ pairDevice }) => pairDevice({ context, completeAlways: true }),
+          { log: false }
+        );
+      } catch (error) {
+        throw this.toRequestError(error);
+      }
       return;
     }
 
     // Best-effort: include a device pairing code in the authRequired message.
     // Cache the device code to avoid issuing new codes on every request.
+    const config = getRuntimeAuthConfig();
     if (!this.isPendingDeviceAuthValid()) {
       try {
         this.pendingDeviceAuth = await requestDeviceAuthorization(config);
@@ -826,10 +1325,82 @@ export class AcpAgent {
     );
   }
 
+  private async pairDeviceWithinLogin(
+    authSignal: AbortSignal,
+    generation: number,
+    methodId: string,
+    options?: AcpDevicePairingOptions
+  ): Promise<string | null> {
+    const contextSignal = options?.context?.signal;
+    const signals: AbortSignal[] = [this.lifetimeAbort.signal, authSignal];
+    if (contextSignal) {
+      signals.push(contextSignal);
+    }
+    const signal = AbortSignal.any(signals);
+    try {
+      signal.throwIfAborted();
+      if (options?.context && this.clientCapabilities.elicitation?.url) {
+        const context = options.context;
+        this.authenticationPromise ??= this.authenticateWithElicitation(
+          context,
+          signal,
+          authSignal,
+          generation,
+          { completeAlways: options.completeAlways }
+        ).finally(() => {
+          this.authenticationPromise = undefined;
+        });
+        return await this.authenticationPromise;
+      }
+
+      const config = getRuntimeAuthConfig();
+      // Reuse the device code from ensureAuthenticated() so the code
+      // shown to the user matches the one opened in the browser.
+      const cachedAuth = this.isPendingDeviceAuthValid()
+        ? (this.pendingDeviceAuth ?? undefined)
+        : undefined;
+      this.pendingDeviceAuth = null;
+      this.pendingDeviceAuthTimestamp = null;
+
+      const flow = loginWithDeviceCode(config, cachedAuth, signal);
+      let browserOpened = false;
+      for await (const status of flow) {
+        signal.throwIfAborted();
+        if (status.type === 'pending' && !browserOpened) {
+          browserOpened = true;
+          const opened = await openBrowser(status.verificationUriComplete);
+          if (!opened && options?.onBrowserOpenFailed) {
+            options.onBrowserOpenFailed({
+              verificationUri: status.verificationUri,
+              userCode: status.userCode,
+            });
+          }
+        }
+      }
+
+      this.assertAuthGeneration(generation, authSignal, { methodId });
+      return await getAuthToken(config);
+    } catch (error) {
+      if (authSignal.aborted && !contextSignal?.aborted) {
+        throw RequestError.authRequired(
+          { methodId },
+          'Authentication was cancelled by logout.'
+        );
+      }
+      if (isAbortError(error) && contextSignal?.aborted) {
+        throw RequestError.requestCancelled();
+      }
+      throw error;
+    }
+  }
+
   private async authenticateWithElicitation(
-    context: AcpRequestContext
-  ): Promise<void> {
-    const signal = AbortSignal.any([context.signal, this.lifetimeAbort.signal]);
+    context: AcpRequestContext,
+    signal: AbortSignal,
+    authSignal: AbortSignal,
+    generation: number,
+    options?: { completeAlways?: boolean }
+  ): Promise<string> {
     signal.throwIfAborted();
     if (!this.isPendingDeviceAuthValid()) {
       this.pendingDeviceAuth = await requestDeviceAuthorization(
@@ -841,25 +1412,25 @@ export class AcpAgent {
     const auth = this.pendingDeviceAuth;
     if (!auth) throw RequestError.authRequired();
     const elicitationId = uuidv4();
+    let externalFlowStarted = false;
     try {
-      const result = await this.connection.request(
-        'elicitation/create',
+      const { accepted } = await this.wire.sendUrlElicitation(
         {
-          mode: 'url',
           requestId: context.requestId,
           elicitationId,
           message: 'Sign in to Factory to continue this Droid thread.',
           url: auth.verification_uri_complete,
         },
-        { cancellationSignal: signal }
+        signal
       );
       signal.throwIfAborted();
-      if (!CreateElicitationResponse.isAccept(result)) {
+      if (!accepted) {
         throw RequestError.authRequired(
           undefined,
           'Sign-in was cancelled. Retry to sign in.'
         );
       }
+      externalFlowStarted = true;
       this.pendingDeviceAuth = null;
       this.pendingDeviceAuthTimestamp = null;
       // The client opens the verification URL. Do not open a second browser tab.
@@ -870,12 +1441,18 @@ export class AcpAgent {
       )) {
         signal.throwIfAborted();
       }
-      const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
-      await this.applyAuthenticatedToken(token);
-    } catch (error) {
-      throw toRequestError(error);
+      this.assertAuthGeneration(generation, authSignal);
+      return await getAuthTokenOrThrow(getRuntimeAuthConfig());
     } finally {
-      await this.connection.notify('elicitation/complete', { elicitationId });
+      if (options?.completeAlways || externalFlowStarted) {
+        try {
+          await this.wire.completeElicitation(elicitationId);
+        } catch (error) {
+          logWarn('[Daemon] ACP failed to send elicitation/complete', {
+            cause: error,
+          });
+        }
+      }
     }
   }
 
@@ -883,95 +1460,106 @@ export class AcpAgent {
     params: AuthenticateRequest,
     context?: AcpRequestContext
   ): Promise<void> {
-    logInfo('[Daemon] ACP authenticate called', { method: params.methodId });
-    if (getRuntimeAuthConfig().deployment?.kind === 'customer-prem') {
-      await this.ensureAuthenticated();
-      return;
-    }
-
-    if (
-      params.methodId === 'factory-api-key' ||
-      params.methodId === 'api-key'
-    ) {
-      const token = await getAuthToken(getRuntimeAuthConfig());
-      if (!token) {
-        throw RequestError.internalError(
-          { methodId: params.methodId },
-          'API key authentication failed: No authentication available. Set FACTORY_API_KEY or login.'
-        );
-      }
-      await this.applyAuthenticatedToken(token);
-      return;
-    }
-
-    if (params.methodId === 'device-pairing') {
-      const existingToken = await getAuthToken(getRuntimeAuthConfig());
-      if (existingToken) {
-        await this.applyAuthenticatedToken(existingToken);
-        return;
+    const config = getRuntimeAuthConfig();
+    await this.runLogin(params.methodId, async (login) => {
+      if (config.deployment?.kind === 'customer-prem') {
+        const token = await login.checkCustomerPrem();
+        if (!token) {
+          throw RequestError.authRequired(
+            undefined,
+            customerLoginRequiredMessage()
+          );
+        }
+        return token;
       }
 
-      if (context && this.clientCapabilities.elicitation?.url) {
-        await this.ensureAuthenticated(context);
-        return;
+      if (
+        params.methodId === ACP_AUTH_METHOD_API_KEY ||
+        params.methodId === ACP_AUTH_METHOD_API_KEY_LEGACY
+      ) {
+        const token = await getAuthToken(config);
+        if (!token) {
+          throw RequestError.internalError(
+            { methodId: params.methodId },
+            'API key authentication failed: No authentication available. Set FACTORY_API_KEY or login.'
+          );
+        }
+        return token;
       }
 
-      try {
-        // Reuse the device code from ensureAuthenticated() so the code
-        // shown to the user matches the one opened in the browser.
-        const cachedAuth = this.isPendingDeviceAuthValid()
-          ? (this.pendingDeviceAuth ?? undefined)
-          : undefined;
-        this.pendingDeviceAuth = null;
-        this.pendingDeviceAuthTimestamp = null;
+      if (params.methodId === ACP_AUTH_METHOD_DEVICE_PAIRING) {
+        const existingToken = await getAuthToken(config);
+        if (existingToken) {
+          return existingToken;
+        }
 
-        const flow = loginWithDeviceCode(getRuntimeAuthConfig(), cachedAuth);
-        let browserOpened = false;
-        for await (const status of flow) {
-          if (status.type === 'pending' && !browserOpened) {
-            browserOpened = true;
-            await openBrowser(status.verificationUriComplete);
+        try {
+          return await login.pairDevice({
+            context,
+            completeAlways: true,
+          });
+        } catch (error) {
+          if (error instanceof RequestError) {
+            throw error;
           }
+          const message =
+            error instanceof Error ? error.message : 'Authentication failed';
+          throw RequestError.internalError(
+            { methodId: params.methodId },
+            `Device authentication failed: ${message}`
+          );
         }
-
-        const token = await getAuthToken(getRuntimeAuthConfig());
-        if (token) {
-          await this.applyAuthenticatedToken(token);
-        }
-      } catch (error) {
-        const message =
-          error instanceof Error ? error.message : 'Authentication failed';
-        throw RequestError.internalError(
-          { methodId: params.methodId },
-          `Device authentication failed: ${message}`
-        );
       }
-      return;
-    }
 
-    throw RequestError.invalidParams(
-      { method: params.methodId },
-      `Unknown authentication method: ${params.methodId}`
-    );
+      throw RequestError.invalidParams(
+        { method: params.methodId },
+        `Unknown authentication method: ${params.methodId}`
+      );
+    });
   }
 
   /**
-   * Remove the stored credentials. The daemon and its sessions run as the
-   * signed-in user, so they close first, while the credentials still work.
+   * Remove the stored credentials. In-flight auth flows are aborted and drained
+   * and the daemon and its sessions close before signing out, so stale polling
+   * cannot persist credentials after logout.
    */
-  async logout(_params: LogoutRequest): Promise<LogoutResponse> {
-    const config = getRuntimeAuthConfig();
-    if (config.deployment?.kind === 'customer-prem') {
-      assertAuthChangesAllowed();
+  async logout(
+    _params: LogoutRequest,
+    options?: { blockAmbientAuth?: boolean }
+  ): Promise<LogoutResponse> {
+    const runLogout = async () => {
+      const config = getRuntimeAuthConfig();
+      if (config.deployment?.kind === 'customer-prem') {
+        assertAuthChangesAllowed();
+      }
+      this.authGeneration += 1;
+      this.authAbortController.abort();
+      this.authAbortController = new AbortController();
+      if (options?.blockAmbientAuth) {
+        this.explicitlyLoggedOut = true;
+      }
+      await Promise.allSettled([...this.activeAuthOperations]);
+      await this.closeDaemon();
+      await signOut(config);
+      this.authToken = null;
+      this.hasReloadedOrgSettingsForAuth = false;
+      this.pendingDeviceAuth = null;
+      this.pendingDeviceAuthTimestamp = null;
+      logInfo('[Daemon] ACP logged out');
+      await this.syncAuthStatus();
+    };
+    const chained = (this.logoutPromise ?? Promise.resolve()).then(
+      runLogout,
+      runLogout
+    );
+    this.logoutPromise = chained;
+    try {
+      await chained;
+    } finally {
+      if (this.logoutPromise === chained) {
+        this.logoutPromise = null;
+      }
     }
-    await this.closeDaemon();
-    await signOut(config);
-    this.authToken = null;
-    this.hasReloadedOrgSettingsForAuth = false;
-    this.pendingDeviceAuth = null;
-    this.pendingDeviceAuthTimestamp = null;
-    logInfo('[Daemon] ACP logged out');
-    await this.syncAuthStatus();
     return {};
   }
 
@@ -998,7 +1586,7 @@ export class AcpAgent {
       const serialized = JSON.stringify(status);
       if (serialized === this.sentAuthStatus) return;
       this.sentAuthStatus = serialized;
-      await this.connection.notify('auth/status_update', status);
+      await this.wire.notifyAuthStatusUpdate(status);
     });
   }
 
@@ -1035,7 +1623,7 @@ export class AcpAgent {
   private ensureController(): Promise<DaemonSessionController> {
     this.controllerPromise ??= this.connectController().catch((error) => {
       this.controllerPromise = null;
-      throw toRequestError(error);
+      throw this.toRequestError(error);
     });
     return this.controllerPromise;
   }
@@ -1109,7 +1697,16 @@ export class AcpAgent {
     this.daemonGeneration += 1;
     const controller = await this.controllerPromise?.catch(() => null);
     const sessions = [...this.sessions.values()];
+    for (const session of sessions) {
+      this.clearIdleFallbackTimer(session);
+      session.closeAbort.abort();
+    }
+    for (const entry of this.closing.values()) {
+      this.clearIdleFallbackTimer(entry.session);
+      entry.session.closeAbort.abort();
+    }
     this.sessions.clear();
+    this.closing.clear();
     this.subagentViews.clear();
     if (controller) {
       await Promise.all(
@@ -1135,6 +1732,8 @@ export class AcpAgent {
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
+    this.authGeneration += 1;
+    this.authAbortController.abort();
     this.lifetimeAbort.abort();
     this.failActiveTurns('The ACP agent stopped');
     await this.closeDaemon();
@@ -1151,9 +1750,11 @@ export class AcpAgent {
     models: SettingsReport['availableModels']
   ): AcpSession {
     const acpSettings = toAcpSessionSettings(settings);
-    const { encoder, translator } = this.createSessionUpdates(
+    const { updatePipeline, translator } = this.createSessionUpdates(
       sessionId,
-      () => this.sessions.get(sessionId)?.cwd
+      () =>
+        this.sessions.get(sessionId)?.cwd ??
+        this.drainingSession(sessionId)?.cwd
     );
     const session: AcpSession = {
       sessionId,
@@ -1165,7 +1766,7 @@ export class AcpAgent {
       reportedModelId: acpSettings.modelId,
       settingsRequests: Promise.resolve(),
       heldSettingsReports: null,
-      encoder,
+      updatePipeline,
       translator,
       updates: Promise.resolve(),
       turn: null,
@@ -1176,7 +1777,18 @@ export class AcpAgent {
       factoryCredits: null,
       sentUsage: null,
       usageTotals: null,
+      foreground: new AcpForegroundState(),
+      submissionErrors: new Map(),
+      idleFallbackTimer: null,
+      idempotencyKeys: new Map(),
+      closeAbort: new AbortController(),
+      published: false,
+      updateHoldReleases: new Set(),
     };
+    const priorClose = this.closing.get(sessionId);
+    if (priorClose) {
+      priorClose.drains = false;
+    }
     this.sessions.set(sessionId, session);
     return session;
   }
@@ -1217,26 +1829,24 @@ export class AcpAgent {
     session.models = undefined;
   }
 
-  private async deliverV1Frame(
+  private createSessionUpdatePipeline(
     sessionId: string,
-    frame: AcpV1SessionUpdateFrame
-  ): Promise<void> {
-    if (frame.kind === 'retract_message') {
-      await this.connection.notify('_factory/message_retracted', {
-        sessionId,
-        messageId: frame.messageId,
-      });
-      return;
-    }
-    await this.sendSessionUpdate(sessionId, frame.update);
+    readOnly: boolean
+  ): AcpSessionUpdatePipeline {
+    return this.wire.createSessionUpdatePipeline({
+      sessionId,
+      terminalOutput: this.clientCapabilities._meta?.terminal_output === true,
+      readOnly,
+    });
   }
 
-  private async deliverV1Frames(
-    sessionId: string,
-    frames: AcpV1SessionUpdateFrame[]
+  private async deliverUpdateFrames(
+    frames: ReadonlyArray<AcpEncodedUpdateFrame>,
+    isOpen?: () => boolean
   ): Promise<void> {
     for (const frame of frames) {
-      await this.deliverV1Frame(sessionId, frame);
+      if (isOpen && !isOpen()) continue;
+      await frame.deliver();
     }
   }
 
@@ -1245,25 +1855,25 @@ export class AcpAgent {
     getCwd: () => string | undefined,
     { readOnly = false }: { readOnly?: boolean } = {}
   ): {
-    encoder: AcpV1SessionUpdateEncoder;
+    updatePipeline: AcpSessionUpdatePipeline;
     translator: AcpSessionUpdateTranslator;
   } {
-    const encoder = new AcpV1SessionUpdateEncoder({
-      terminalOutput: this.clientCapabilities._meta?.terminal_output === true,
-      echoLiveUserText: readOnly,
-    });
+    const updatePipeline = this.createSessionUpdatePipeline(
+      sessionId,
+      readOnly
+    );
     const translator: AcpSessionUpdateTranslator =
       new AcpSessionUpdateTranslator(
         async (event) => {
           // Encode before gating so encoder state (paragraph breaks) advances
           // even when a frame is dropped for a closed translator.
-          for (const frame of encoder.encode(event)) {
+          for (const frame of updatePipeline.encode(event)) {
             // A replay or notification still queued when its session or view
             // closed, or that an older view of a reopened child started, must
             // not reach the client.
             if (!this.isOpenTranslator(sessionId, translator)) continue;
             try {
-              await this.deliverV1Frame(sessionId, frame);
+              await frame.deliver();
             } catch (error) {
               logWarn(
                 frame.kind === 'retract_message'
@@ -1271,7 +1881,7 @@ export class AcpAgent {
                   : '[Daemon] ACP failed to send session update',
                 frame.kind === 'retract_message'
                   ? { cause: error }
-                  : { cause: error, type: frame.update.sessionUpdate }
+                  : { cause: error, type: frame.logType }
               );
             }
           }
@@ -1292,7 +1902,19 @@ export class AcpAgent {
             )?.taskInvocationId,
         }
       );
-    return { encoder, translator };
+    return { updatePipeline, translator };
+  }
+
+  private drainingSession(sessionId: string): AcpSession | undefined {
+    const entry = this.closing.get(sessionId);
+    return entry?.drains ? entry.session : undefined;
+  }
+
+  private isSessionDeliverable(session: AcpSession): boolean {
+    return (
+      this.sessions.get(session.sessionId) === session ||
+      this.drainingSession(session.sessionId) === session
+    );
   }
 
   private isOpenTranslator(
@@ -1301,12 +1923,14 @@ export class AcpAgent {
   ): boolean {
     return (
       this.sessions.get(sessionId)?.translator === translator ||
+      this.drainingSession(sessionId)?.translator === translator ||
       this.subagentViews.get(sessionId)?.translator === translator
     );
   }
 
   private sessionEpoch(sessionId: string): SessionEpoch {
     return {
+      auth: this.authGeneration,
       daemon: this.daemonGeneration,
       closes: this.sessionCloses.get(sessionId) ?? 0,
     };
@@ -1314,18 +1938,24 @@ export class AcpAgent {
 
   private isCurrentEpoch(epoch: SessionEpoch, sessionId: string): boolean {
     const current = this.sessionEpoch(sessionId);
-    return epoch.daemon === current.daemon && epoch.closes === current.closes;
+    return (
+      epoch.auth === current.auth &&
+      epoch.daemon === current.daemon &&
+      epoch.closes === current.closes
+    );
   }
 
   /**
-   * A session request that was waiting on the daemon when logout or
-   * session/close removed the session must not register it again: logout has
-   * stopped the controller, and the client has already closed the session.
-   * Logout and close dropped every registration from before them, so a
-   * registration present now belongs to a newer request and stays.
+   * A session request that was waiting on auth or the daemon when logout or
+   * session/close invalidated it must not register it again: logout has
+   * incremented authGeneration and stopped the controller, and the client has
+   * already closed the session.
    */
   private assertSessionEpoch(epoch: SessionEpoch, sessionId: string): void {
     if (this.isCurrentEpoch(epoch, sessionId)) return;
+    if (epoch.daemon === this.daemonGeneration) {
+      this.assertAuthGeneration(epoch.auth, undefined, { sessionId });
+    }
     throw RequestError.internalError(
       { sessionId },
       epoch.daemon === this.daemonGeneration
@@ -1336,26 +1966,13 @@ export class AcpAgent {
 
   private requireSession(sessionId: string): AcpSession {
     if (this.subagentViews.has(sessionId)) {
-      throw RequestError.invalidRequest(
-        { sessionId },
-        SUBAGENT_VIEW_READ_ONLY_MESSAGE
-      );
+      throw this.wire.subagentReadOnlyError(sessionId);
     }
     const session = this.sessions.get(sessionId);
     if (!session) {
-      throw RequestError.invalidParams(
-        { sessionId },
-        'Unknown session identifier'
-      );
+      throw this.wire.sessionNotFoundError(sessionId);
     }
     return session;
-  }
-
-  private sendSessionUpdate(
-    sessionId: string,
-    update: AcpSessionUpdate
-  ): Promise<void> {
-    return this.connection.notify('session/update', { sessionId, update });
   }
 
   private enqueueUpdate(
@@ -1374,7 +1991,8 @@ export class AcpAgent {
     sessionId,
     notification,
   }: DaemonSessionNotificationParams): void {
-    const session = this.sessions.get(sessionId);
+    const session =
+      this.sessions.get(sessionId) ?? this.drainingSession(sessionId);
     if (!session) {
       const view = this.subagentViews.get(sessionId);
       if (view) {
@@ -1385,9 +2003,25 @@ export class AcpAgent {
       return;
     }
 
+    if (
+      notification.type === SessionNotificationType.DROID_WORKING_STATE_CHANGED
+    ) {
+      this.handleWorkingStateChanged(session, notification.newState, {
+        synthetic: notification.synthetic,
+      });
+    }
+
+    const admittedPrompts = this.admitCreatedMessagePrompts(
+      session,
+      notification
+    );
+
     this.enqueueUpdate(session, () =>
       session.translator.handleNotification(notification)
     );
+    for (const prompt of admittedPrompts) {
+      prompt.admit();
+    }
 
     // The daemon announces a move by any client before it answers the one
     // that asked, and before the session reports a list in the new directory.
@@ -1421,7 +2055,7 @@ export class AcpAgent {
       session.usageTotals = usageTotals;
       if (
         committed ||
-        !session.turn ||
+        (!session.turn && !session.foreground.isActive) ||
         this.visibleCredits(session.factoryCredits) === undefined
       ) {
         this.enqueueUsageUpdate(session);
@@ -1462,7 +2096,8 @@ export class AcpAgent {
         .getSessionManager(sessionId)
         ?.getStore()
         .getCwd() ?? undefined;
-    const session = this.sessions.get(sessionId);
+    const session =
+      this.sessions.get(sessionId) ?? this.drainingSession(sessionId);
     if (session) {
       if (cwd) this.moveSession(session, cwd);
       this.receiveSettings(session, settings);
@@ -1535,20 +2170,34 @@ export class AcpAgent {
       if (!turn || !prompt) continue;
       turn.prompts.delete(requestId);
       session.endedTurns.set(requestId, turn);
-      prompt.settle(
-        turn.abort.signal.aborted
-          ? { stopReason: 'cancelled' }
-          : reason === undefined
-            ? RequestError.internalError(
-                { sessionId: session.sessionId },
-                'The prompt was not sent: the daemon discarded it before running it'
-              )
-            : this.promptResult(
-                session,
-                { message: reason, refused: false },
-                AgentTurnCompletionReason.Error
-              )
-      );
+      let result: PromptResponse | RequestError;
+      if (turn.abort.signal.aborted) {
+        result = { stopReason: 'cancelled' };
+      } else if (reason === undefined) {
+        result = RequestError.internalError(
+          { sessionId: session.sessionId },
+          'The prompt was not sent: the daemon discarded it before running it'
+        );
+      } else {
+        const built = resolveIntervalOutcome(
+          { message: reason, refused: false },
+          AgentTurnCompletionReason.Error
+        );
+        if (
+          built.agentText !== null &&
+          this.wire.terminalTextEligible({
+            intervalVisible: false,
+            promptsSettled: true,
+          })
+        ) {
+          const agentText = built.agentText;
+          this.enqueueUpdate(session, () =>
+            session.translator.sendAgentText(agentText)
+          );
+        }
+        result = projectIntervalResult(session.sessionId, built);
+      }
+      prompt.settle(result);
       this.detachBatchIfEmpty(session, turn);
     }
   }
@@ -1556,10 +2205,14 @@ export class AcpAgent {
   /**
    * One rule for when a batch stops owning the session: once it holds no
    * prompt, the next prompt starts a new batch, and a completion that names a
-   * turn in the old one can no longer reach it.
+   * turn in the old one can no longer reach it. Also clears any latched
+   * pre-start cancel once no prompt waits while the session is still idle.
    */
   private detachBatchIfEmpty(session: AcpSession, turn: PromptBatch): void {
     if (turn.prompts.size === 0 && session.turn === turn) session.turn = null;
+    session.foreground.syncWaitingPrompts(
+      this.waitingBatches(session).length > 0
+    );
   }
 
   /**
@@ -1585,22 +2238,150 @@ export class AcpAgent {
     return [...batches].filter((turn) => turn.prompts.size > 0);
   }
 
+  /**
+   * Matches a `CREATE_MESSAGE` notification to any waiting prompt whose
+   * message was just inserted into the conversation, promoting it to
+   * `Admitted`. A refusal notice is persisted under its own id with no
+   * request id, so it matches nothing here and settles from the hand-back.
+   */
+  private admitCreatedMessagePrompts(
+    session: AcpSession,
+    notification: DaemonNotification
+  ): TurnPrompt[] {
+    if (notification.type !== SessionNotificationType.CREATE_MESSAGE) {
+      return [];
+    }
+    const admitted = new Set<TurnPrompt>();
+    for (const id of [notification.message.id, notification.requestId]) {
+      const prompt =
+        id === undefined
+          ? undefined
+          : this.findBatch(session, id)?.prompts.get(id);
+      if (prompt && prompt.delivery !== PromptDelivery.Admitted) {
+        prompt.delivery = PromptDelivery.Admitted;
+        admitted.add(prompt);
+      }
+    }
+    return [...admitted];
+  }
+
+  private enqueueStateUpdate(
+    session: AcpSession,
+    update: AcpStateUpdate
+  ): void {
+    if (!this.isSessionDeliverable(session)) return;
+    this.enqueueUpdate(session, async () => {
+      if (!this.isSessionDeliverable(session)) return;
+      await this.wire.notifyStateUpdate(session.sessionId, update);
+    });
+  }
+
+  private clearIdleFallbackTimer(session: AcpSession): void {
+    if (session.idleFallbackTimer !== null) {
+      clearTimeout(session.idleFallbackTimer);
+      session.idleFallbackTimer = null;
+    }
+  }
+
+  private armIdleFallbackTimer(session: AcpSession): void {
+    if (session.idleFallbackTimer !== null) return;
+    const timer = setTimeout(() => {
+      if (session.idleFallbackTimer === timer) {
+        session.idleFallbackTimer = null;
+      }
+      if (!this.isSessionDeliverable(session) || !session.foreground.isActive) {
+        return;
+      }
+      this.finalizeInterval(session, session.foreground.inferIdleReason());
+    }, IDLE_COMPLETION_FALLBACK_MS);
+    timer.unref?.();
+    session.idleFallbackTimer = timer;
+  }
+
+  private handleWorkingStateChanged(
+    session: AcpSession,
+    newState: DroidWorkingState,
+    options?: { synthetic?: boolean }
+  ): void {
+    const transition = session.foreground.workingStateChanged(
+      newState,
+      options
+    );
+    switch (transition.kind) {
+      case 'updates':
+        if (newState !== DroidWorkingState.Idle && !options?.synthetic) {
+          this.clearIdleFallbackTimer(session);
+        }
+        for (const update of transition.updates) {
+          this.enqueueStateUpdate(session, update);
+        }
+        break;
+      case 'completes':
+        this.clearIdleFallbackTimer(session);
+        this.finalizeInterval(session, transition.reason);
+        break;
+      case 'idle_without_completion':
+        this.armIdleFallbackTimer(session);
+        break;
+      default:
+        break;
+    }
+  }
+
+  /**
+   * Finalizes the active foreground interval once, producing the single
+   * semantic `AcpIntervalResult` shared by v1 prompt settlement and v2
+   * `state_update: idle`, emitting any error/refusal text, flushing held usage,
+   * and enqueueing the terminal `idle` state update in FIFO order.
+   */
+  private finalizeInterval(
+    session: AcpSession,
+    reason: AgentTurnCompletionReason,
+    options: {
+      overrideCancelled?: boolean;
+      suppressAgentText?: boolean;
+      hadSettledPrompts?: boolean;
+    } = {}
+  ): AcpIntervalResult {
+    this.clearIdleFallbackTimer(session);
+    const { wasActive, idleUpdate, result } =
+      session.foreground.completeInterval(reason, {
+        overrideCancelled: options.overrideCancelled,
+      });
+    const emitAgentText =
+      !options.suppressAgentText &&
+      result.agentText !== null &&
+      this.wire.terminalTextEligible({
+        intervalVisible: wasActive,
+        promptsSettled: options.hadSettledPrompts ?? false,
+      });
+    if (emitAgentText) {
+      const agentText = result.agentText;
+      this.enqueueUpdate(session, () =>
+        session.translator.sendAgentText(agentText)
+      );
+    }
+    if (idleUpdate) {
+      // A call that never committed its spend still held its context size.
+      const closingEntry = this.closing.get(session.sessionId);
+      if (
+        this.sessions.get(session.sessionId) === session ||
+        (closingEntry?.session === session &&
+          closingEntry.drains &&
+          closingEntry.flushHeldUsage)
+      ) {
+        this.enqueueUsageUpdate(session);
+      }
+      this.enqueueStateUpdate(session, idleUpdate);
+    }
+    return result;
+  }
+
   private trackTurnCompletion(
     session: AcpSession,
     notification: DaemonNotification
   ): void {
     if (notification.type === SessionNotificationType.CREATE_MESSAGE) {
-      // The only report that the running turn took in a steering message is
-      // the message itself. A refusal notice about it is persisted under its
-      // own id and no request id, so it matches nothing here and the prompt it
-      // refuses settles from the hand-back instead.
-      for (const id of [notification.message.id, notification.requestId]) {
-        const prompt =
-          id === undefined
-            ? undefined
-            : this.findBatch(session, id)?.prompts.get(id);
-        if (prompt) prompt.delivery = PromptDelivery.Admitted;
-      }
       return;
     }
     if (
@@ -1611,52 +2392,103 @@ export class AcpAgent {
       return;
     }
     const classification = classifyChildSessionNotification(notification);
-    const turn = session.turn;
-    if (notification.type === SessionNotificationType.ERROR && turn) {
-      turn.outcome.message = notification.message;
-      turn.outcome.refused = isContentModerationError(
+    if (notification.type === SessionNotificationType.ERROR) {
+      const refused = isContentModerationError(
         notification.error ?? { message: notification.message }
       );
+      if (notification.unstarted) {
+        if (notification.turnId !== undefined) {
+          session.submissionErrors.set(notification.turnId, {
+            message: notification.message,
+            refused,
+          });
+        }
+        return;
+      }
+      session.foreground.recordError(notification.message, refused);
     }
     if (classification.kind !== ChildSessionNotificationKind.Terminal) return;
+    const isTurnCompleted =
+      notification.type === SessionNotificationType.AGENT_TURN_COMPLETED;
     this.settlePrompts(
       session,
       classification.processExit
         ? AgentTurnCompletionReason.ProcessExit
         : (classification.reason ?? AgentTurnCompletionReason.Error),
-      notification.type === SessionNotificationType.AGENT_TURN_COMPLETED
-        ? notification.turnId
-        : undefined
+      isTurnCompleted ? notification.turnId : undefined,
+      isTurnCompleted && notification.unstarted === true
     );
   }
 
   /**
-   * Ends the prompts whose turn reached `reason`. A completion names the
-   * message that started its turn: that prompt and the ones the turn folded
-   * into itself end, and the rest wait for the turn that runs them next. A
-   * report naming no turn ends every prompt the session waits on, as a close
-   * does. A completion naming a prompt that left the live batch goes to the
-   * batch it left: a cancelled prompt ends there, after the last update of
-   * its turn, and a handed-back prompt's turn reports late and ends nothing.
+   * Ends the prompts whose turn reached `reason` and finalizes the session's
+   * single foreground interval outcome. A completion marked `unstarted`
+   * settles only its named submission without touching an unrelated active
+   * foreground turn. A foreground turn completion names the message that
+   * started its turn: that prompt and the ones the turn folded into itself
+   * end, and the rest wait for the turn that runs them next. A report naming
+   * no turn ends every prompt the session waits on.
    */
   private settlePrompts(
     session: AcpSession,
     reason: AgentTurnCompletionReason,
-    endedTurnId?: string
+    endedTurnId?: string,
+    unstarted = false
   ): void {
+    if (unstarted) {
+      const submissionError =
+        endedTurnId !== undefined
+          ? session.submissionErrors.get(endedTurnId)
+          : undefined;
+      if (endedTurnId !== undefined) {
+        session.submissionErrors.delete(endedTurnId);
+      }
+      if (endedTurnId === undefined) return;
+      const turn = this.findBatch(session, endedTurnId);
+      session.endedTurns.delete(endedTurnId);
+      if (!turn?.prompts.has(endedTurnId)) return;
+      const built = resolveIntervalOutcome(
+        submissionError ?? { message: null, refused: false },
+        turn.abort.signal.aborted ? AgentTurnCompletionReason.Cancelled : reason
+      );
+      if (
+        built.agentText !== null &&
+        this.wire.terminalTextEligible({
+          intervalVisible: false,
+          promptsSettled: true,
+        })
+      ) {
+        const agentText = built.agentText;
+        this.enqueueUpdate(session, () =>
+          session.translator.sendAgentText(agentText)
+        );
+      }
+      this.endPromptsWithResult(
+        session,
+        turn,
+        projectIntervalResult(session.sessionId, built),
+        (id) => id === endedTurnId
+      );
+      return;
+    }
     if (endedTurnId === undefined) {
-      for (const turn of this.waitingBatches(session)) {
-        this.endPrompts(session, turn, reason, () => true);
+      const waiting = this.waitingBatches(session);
+      const result = this.finalizeInterval(session, reason, {
+        hadSettledPrompts: waiting.length > 0,
+      });
+      const v1Result = projectIntervalResult(session.sessionId, result);
+      for (const turn of waiting) {
+        const batchResult: PromptResponse | RequestError = turn.abort.signal
+          .aborted
+          ? { stopReason: 'cancelled' }
+          : v1Result;
+        this.endPromptsWithResult(session, turn, batchResult, () => true);
       }
       return;
     }
+    session.submissionErrors.delete(endedTurnId);
     const turn = this.findBatch(session, endedTurnId);
-    if (session.endedTurns.delete(endedTurnId) && session.turn) {
-      // That turn's ERROR carries no turn id, so it may have been read into
-      // the live batch's outcome; the outcome ends here rather than failing a
-      // prompt of the turn the live batch is actually running.
-      session.turn.outcome = { message: null, refused: false };
-    }
+    session.endedTurns.delete(endedTurnId);
     // Only a prompt refused as its own turn's opener is named by a report
     // after its hand-back, and the worker runs one queued message at a time,
     // so that report is the next turn report it sends. Once any turn reports,
@@ -1665,47 +2497,67 @@ export class AcpAgent {
       if (!left.prompts.has(id)) session.endedTurns.delete(id);
     }
     if (turn?.prompts.has(endedTurnId)) {
-      this.endPrompts(
+      const result = this.finalizeInterval(session, reason, {
+        overrideCancelled: turn.abort.signal.aborted,
+        hadSettledPrompts: true,
+      });
+      this.endPromptsWithResult(
         session,
         turn,
-        reason,
+        projectIntervalResult(session.sessionId, result),
         (id, prompt) =>
           id === endedTurnId || prompt.delivery === PromptDelivery.Admitted
       );
       return;
     }
-    if (turn) return;
+    if (turn) {
+      // Late completion of a handed-back prompt: clear the interval outcome
+      // (and close foreground state if active) without emitting duplicate
+      // error text or touching queued prompts in the next turn.
+      this.finalizeInterval(session, reason, { suppressAgentText: true });
+      return;
+    }
     // A turn no prompt started is running and may have folded prompts into
     // itself — a resumed turn or a background completion does — so the
     // prompts it admitted end with it.
-    for (const waiting of this.waitingBatches(session)) {
-      this.endPrompts(
+    const admittedBatches = this.waitingBatches(session).filter((waiting) =>
+      [...waiting.prompts.values()].some(
+        (prompt) => prompt.delivery === PromptDelivery.Admitted
+      )
+    );
+    const result = this.finalizeInterval(session, reason, {
+      overrideCancelled:
+        admittedBatches.length > 0 &&
+        admittedBatches.every((waiting) => waiting.abort.signal.aborted),
+      hadSettledPrompts: admittedBatches.length > 0,
+    });
+    const v1Result = projectIntervalResult(session.sessionId, result);
+    for (const waiting of admittedBatches) {
+      const batchResult: PromptResponse | RequestError = waiting.abort.signal
+        .aborted
+        ? { stopReason: 'cancelled' }
+        : v1Result;
+      this.endPromptsWithResult(
         session,
         waiting,
-        reason,
+        batchResult,
         (_, prompt) => prompt.delivery === PromptDelivery.Admitted
       );
     }
   }
 
   /**
-   * Ends the batch's prompts that `ends` picks, all with one response, so a
-   * failure is told once. A batch the client stopped waiting for ends
-   * cancelled, whatever ended its turn.
+   * Ends the batch's prompts that `ends` picks, all with one precomputed
+   * result, and detaches the batch when empty.
    */
-  private endPrompts(
+  private endPromptsWithResult(
     session: AcpSession,
     turn: PromptBatch,
-    reason: AgentTurnCompletionReason,
+    result: PromptResponse | RequestError,
     ends: (messageId: string, prompt: TurnPrompt) => boolean
   ): void {
     const ended = [...turn.prompts].filter(([id, prompt]) => ends(id, prompt));
     if (ended.length === 0) return;
-    const result = this.promptResult(
-      session,
-      turn.outcome,
-      turn.abort.signal.aborted ? AgentTurnCompletionReason.Cancelled : reason
-    );
     for (const [id, prompt] of ended) {
       turn.prompts.delete(id);
       session.endedTurns.delete(id);
@@ -1713,52 +2565,13 @@ export class AcpAgent {
     }
     if (turn.prompts.size === 0) {
       this.detachBatchIfEmpty(session, turn);
-      return;
     }
-    // The prompts that remain have not run the turn just told about, so the
-    // next turn starts with a clean outcome.
-    turn.outcome = { message: null, refused: false };
-  }
-
-  /** The response every prompt of the ended turn gets; a failure is told once. */
-  private promptResult(
-    session: AcpSession,
-    outcome: TurnOutcome,
-    reason: AgentTurnCompletionReason
-  ): PromptResponse | RequestError {
-    if (reason === AgentTurnCompletionReason.Cancelled) {
-      return { stopReason: 'cancelled' };
-    }
-    if (SUCCESSFUL_TURN_REASONS.has(reason)) {
-      return { stopReason: 'end_turn' };
-    }
-    // A recognized moderation error is a refusal whatever the turn's reason
-    // (a provider can block with HTTP 403, which reads as an auth failure).
-    // Other rejected requests (too large, invalid) remain errors. Droid has
-    // no source for max_tokens or max_turn_requests: the agent loop continues
-    // past truncated responses and has no per-turn request limit.
-    if (outcome.refused) {
-      this.enqueueUpdate(session, () =>
-        session.translator.sendAgentText(
-          getI18n().t('errors:agent.contentModeration')
-        )
-      );
-      return { stopReason: 'refusal' };
-    }
-    const message = outcome.message ?? `Agent turn ended: ${reason}`;
-    this.enqueueUpdate(session, () =>
-      session.translator.sendAgentText(`Error: ${message}`)
-    );
-    return RequestError.internalError(
-      { sessionId: session.sessionId, reason },
-      message
-    );
   }
 
   private failActiveTurns(message: string): void {
     for (const session of this.sessions.values()) {
       const turn = session.turn;
-      if (turn) turn.outcome.message ??= message;
+      session.foreground.recordErrorIfEmpty(message);
       this.settlePrompts(session, AgentTurnCompletionReason.ProcessExit);
       // Only after its prompts end: they would end cancelled from an aborted
       // batch, and the client did not cancel them.
@@ -1770,10 +2583,11 @@ export class AcpAgent {
    * Report how full the context window is. The size is the compaction limit
    * of the model the session sends to, which in spec mode is the spec model,
    * the limit the session compacts against. The session's Factory credits,
-   * as `/cost` shows them, go in `_meta.factory.credits` and only to users
-   * who may see credits. Sessions without credits (custom and BYOK models)
-   * send none. ACP `cost` stays unset: its currency must be an ISO 4217
-   * code, and credits are not money. When the viewer may not see the last
+   * as `/cost` shows them, are included only for users who may see credits;
+   * sessions without credits (custom and BYOK models) send none. On v1,
+   * credits go in `_meta.factory.credits` with `cost` unset (v1 required
+   * ISO 4217). On v2, credits go in `cost: { amount, currency: 'FSC' }`
+   * without `_meta.factory.credits`. When the viewer may not see the last
    * call's token counts, `used` is the meter's whole-percent ratio applied to
    * the same `size`, so used/size reads right without exposing the count,
    * and the ratio also goes in `_meta.factory.contextUsageRatio`.
@@ -1788,7 +2602,7 @@ export class AcpAgent {
   ): Promise<void> {
     // A turn that outlives session/close must not report into the closed
     // session, or into a reopened one under the same id.
-    if (this.sessions.get(session.sessionId) !== session) return;
+    if (!this.isSessionDeliverable(session)) return;
     if (contextTokens === null) return;
     const credits = this.visibleCredits(factoryCredits);
     const countsHidden = contextTokens === 0 && contextUsageRatio !== null;
@@ -1805,9 +2619,8 @@ export class AcpAgent {
     const usage = JSON.stringify(update);
     if (usage === session.sentUsage) return;
     session.sentUsage = usage;
-    await this.deliverV1Frames(
-      session.sessionId,
-      session.encoder.encode(update)
+    await this.deliverUpdateFrames(session.updatePipeline.encode(update), () =>
+      this.isSessionDeliverable(session)
     );
   }
 
@@ -1857,12 +2670,12 @@ export class AcpAgent {
     session.settings = next;
 
     if (next.autonomyMode !== previous.autonomyMode) {
-      await this.deliverV1Frames(
-        session.sessionId,
-        session.encoder.encode({
+      await this.deliverUpdateFrames(
+        session.updatePipeline.encode({
           type: 'session_settings',
           currentModeId: next.autonomyMode,
-        })
+        }),
+        () => this.isSessionDeliverable(session)
       );
     }
 
@@ -1879,12 +2692,12 @@ export class AcpAgent {
       // configuration, so a model change also refreshes the model-dependent
       // reasoning_effort options.
       const { configOptions } = await this.buildSessionState(session);
-      await this.deliverV1Frames(
-        session.sessionId,
-        session.encoder.encode({
+      await this.deliverUpdateFrames(
+        session.updatePipeline.encode({
           type: 'session_settings',
           configOptions,
-        })
+        }),
+        () => this.isSessionDeliverable(session)
       );
     }
 
@@ -1909,20 +2722,23 @@ export class AcpAgent {
 
     let outcome = ToolConfirmationOutcome.Cancel;
     // Read before the wait below, which can outlast the turn that asked.
-    const signal = this.turnSignal(session);
+    const signal = this.sessionDialogSignal(session);
     try {
       // The tool_call card must exist before the permission prompt refers to it.
       await session.updates;
       const toolUse = permission.toolUses.at(-1)?.toolUse;
-      if (toolUse) {
+      if (toolUse && !signal.aborted) {
         const options = mapOptionsToAcp(
           permission.options.filter(
             (option) => !isNewSessionOutcome(option.value)
           ),
           permission.toolUses.length
         );
-        const response = await this.connection.request(
-          'session/request_permission',
+        const summary = buildPermissionPromptSummary(
+          permission.toolUses,
+          session.cwd
+        );
+        const response = await this.wire.requestPermission(
           {
             sessionId: session.sessionId,
             // New-session handoff is TUI-only.
@@ -1939,8 +2755,12 @@ export class AcpAgent {
               name: toolUse.name,
               rawInput: toolUse.input,
             },
+            title: summary.title,
+            ...(summary.description !== undefined && {
+              description: summary.description,
+            }),
           },
-          { cancellationSignal: signal }
+          signal
         );
         outcome = permissionResponseToOutcome(
           response,
@@ -1948,10 +2768,12 @@ export class AcpAgent {
         );
       }
     } catch (error) {
-      logWarn('[Daemon] ACP permission request failed', {
-        cause: error,
-        sessionId: session.sessionId,
-      });
+      if (!signal.aborted) {
+        logWarn('[Daemon] ACP permission request failed', {
+          cause: error,
+          sessionId: session.sessionId,
+        });
+      }
     }
 
     try {
@@ -1981,22 +2803,23 @@ export class AcpAgent {
     if (request.blocking === false) return;
     const session = this.sessions.get(request.sessionId);
     if (!session) return;
-    const signal = this.turnSignal(session);
+    const signal = this.sessionDialogSignal(session);
     let result: Parameters<
       DaemonSessionController['respondToAskUser']
     >[0]['result'] = { cancelled: true, answers: [] };
-    if (this.clientCapabilities.elicitation?.form && !signal?.aborted) {
+    if (this.clientCapabilities.elicitation?.form && !signal.aborted) {
       try {
         await session.updates;
-        const response = await this.connection.request(
-          'elicitation/create',
-          buildAskUserElicitation(request),
-          { cancellationSignal: signal }
-        );
-        if (!signal?.aborted)
-          result = readAskUserElicitationResult(request, response);
+        if (!signal.aborted) {
+          const response = await this.wire.requestFormElicitation(
+            buildAskUserElicitation(request),
+            signal
+          );
+          if (!signal.aborted)
+            result = readAskUserElicitationResult(request, response);
+        }
       } catch (error) {
-        if (!signal?.aborted) {
+        if (!signal.aborted) {
           logWarn('[Daemon] ACP failed to collect AskUser answers', {
             errorName: error instanceof Error ? error.name : 'UnknownError',
             sessionId: request.sessionId,
@@ -2025,6 +2848,10 @@ export class AcpAgent {
   async initialize(request: InitializeRequest): Promise<InitializeResponse> {
     this.clientCapabilities = request.clientCapabilities ?? {};
     this.clientInfoLogFields = toClientInfoLogFields(request.clientInfo);
+    logInfo('[Daemon] ACP initialized', {
+      ...this.protocolLogFields(),
+      ...this.clientInfoLogFields,
+    });
 
     return {
       protocolVersion: PROTOCOL_VERSION,
@@ -2055,62 +2882,50 @@ export class AcpAgent {
           },
         },
       },
-      agentInfo: {
-        name: packageJson.name,
-        title: 'Factory Droid',
-        version: packageJson.version,
-      },
-      authMethods:
-        getRuntimeAuthConfig().deployment?.kind === 'customer-prem'
-          ? [
-              {
-                id: 'customer-prem',
-                name: getI18n().t('common:deploymentLogin.customer'),
-                description: customerLoginRequiredMessage(),
-              },
-            ]
-          : [
-              {
-                id: 'device-pairing',
-                name: 'Login',
-                description:
-                  'Authenticate with Factory using a device pairing code in your browser.',
-              },
-              {
-                id: 'factory-api-key',
-                name: 'Factory API Key',
-                description:
-                  'Authenticate using a Factory API key set in the FACTORY_API_KEY environment variable.',
-              },
-            ],
+      agentInfo: getAcpAgentInfo(),
+      authMethods: getAcpAuthMethodCatalog(),
     };
   }
 
-  async newSession(
-    params: NewSessionRequest,
-    context?: AcpRequestContext
-  ): Promise<NewSessionResponse> {
-    await this.ensureAuthenticated(context);
+  private async initializeAndRegisterSession(
+    params: {
+      cwd: string;
+      mcpServers?: ReadonlyArray<AcpMcpServerInput>;
+    },
+    authenticate: () => Promise<void>
+  ): Promise<{
+    controller: DaemonSessionController;
+    session: AcpSession;
+    epoch: SessionEpoch;
+  }> {
     const sessionId = uuidv4();
     const epoch = this.sessionEpoch(sessionId);
+    await authenticate();
+    this.assertSessionEpoch(epoch, sessionId);
     const controller = await this.ensureController();
+    this.assertSessionEpoch(epoch, sessionId);
+    // Convert MCP servers after authentication so unauthenticated v1 callers
+    // still receive -32000 before MCP transport validation runs.
+    const mcpServers = params.mcpServers?.map(convertAcpMcpServer);
 
     const sessionStateManager = controller.getSessionStateManager();
     sessionStateManager.markSessionLoading(sessionId, LOCAL_MACHINE_ID);
     let result: InitializeSessionResult;
     try {
+      const token = await getAuthTokenOrThrow(getRuntimeAuthConfig());
+      this.assertSessionEpoch(epoch, sessionId);
       result = await controller.initializeSession({
-        token: await getAuthTokenOrThrow(getRuntimeAuthConfig()),
+        token,
         machineId: LOCAL_MACHINE_ID,
         sessionId,
         cwd: params.cwd,
-        mcpServers: params.mcpServers?.map(convertAcpMcpServer),
+        mcpServers,
         sessionOriginHint: SessionOrigin.CliAcp,
         sessionSource: undefined,
       });
     } catch (error) {
       sessionStateManager.removeSession(sessionId);
-      throw toRequestError(error);
+      throw this.toRequestError(error);
     }
     this.assertSessionEpoch(epoch, result.sessionId);
 
@@ -2124,14 +2939,87 @@ export class AcpAgent {
     );
     logInfo('[Daemon] ACP created new session', {
       sessionId: session.sessionId,
-      count: params.mcpServers?.length ?? 0,
+      count: mcpServers?.length ?? 0,
+      ...this.protocolLogFields(),
       ...this.clientInfoLogFields,
     });
+    return { controller, session, epoch };
+  }
 
-    return this.prepareSession(controller, session, async () => ({
-      sessionId: session.sessionId,
-      ...(await this.buildSessionState(session)),
-    }));
+  async newSession(
+    params: {
+      cwd: string;
+      mcpServers?: ReadonlyArray<AcpMcpServerInput>;
+    },
+    context?: AcpRequestContext
+  ): Promise<NewSessionResponse> {
+    const { controller, session } = await this.initializeAndRegisterSession(
+      params,
+      () => this.ensureAuthenticated(context)
+    );
+
+    return this.prepareSession(
+      controller,
+      session,
+      async (availableCommands) => {
+        this.scheduleAvailableCommandsUpdate(session, availableCommands);
+        return {
+          sessionId: session.sessionId,
+          ...(await this.buildSessionState(session)),
+        };
+      }
+    );
+  }
+
+  /**
+   * Creates a session with explicit-only authentication and awaits the shared
+   * `prepareSession` coordinator's skills read so faces that return
+   * `availableCommands` inline consume the same setup lifecycle.
+   */
+  async createSessionWithCommands(params: {
+    cwd: string;
+    mcpServers?: ReadonlyArray<AcpMcpServerInput>;
+  }): Promise<NewSessionResponse & { availableCommands: AvailableCommand[] }> {
+    const { controller, session, epoch } =
+      await this.initializeAndRegisterSession(params, async () => {
+        const auth = await this.checkExistingAuth();
+        if (auth.status === 'authenticated') {
+          return;
+        }
+        if (auth.status === 'logged_out') {
+          throw RequestError.authRequired(
+            undefined,
+            'Logged out. Call auth/login to authenticate.'
+          );
+        }
+        if (auth.status === 'customer_prem_login_required') {
+          throw RequestError.authRequired(
+            undefined,
+            customerLoginRequiredMessage()
+          );
+        }
+        throw RequestError.authRequired(
+          undefined,
+          'Authentication required. Call auth/login to authenticate.'
+        );
+      });
+
+    return this.prepareSession(
+      controller,
+      session,
+      async (availableCommandsPromise) => {
+        const [state, availableCommands] = await Promise.all([
+          this.buildSessionState(session),
+          availableCommandsPromise,
+        ]);
+        this.assertSessionEpoch(epoch, session.sessionId);
+        return {
+          sessionId: session.sessionId,
+          ...state,
+          availableCommands: availableCommands ?? [],
+        };
+      }
+    );
   }
 
   async loadSession(
@@ -2140,16 +3028,18 @@ export class AcpAgent {
   ): Promise<LoadSessionResponse> {
     logInfo('[Daemon] ACP loadSession called', {
       sessionId: params.sessionId,
+      ...this.protocolLogFields(),
       ...this.clientInfoLogFields,
     });
+    const epoch = this.sessionEpoch(params.sessionId);
     await this.ensureAuthenticated(context);
+    this.assertSessionEpoch(epoch, params.sessionId);
     if (params.cwd) requireExistingCwd(params.cwd);
     const subagent = this.findSubagentViewInvocation(params.sessionId);
     if (subagent) {
       await this.openSubagentView(subagent, { replay: true });
       return {};
     }
-    const epoch = this.sessionEpoch(params.sessionId);
     const controller = await this.ensureController();
 
     let result: Awaited<ReturnType<DaemonSessionController['loadSession']>>;
@@ -2162,7 +3052,7 @@ export class AcpAgent {
         sessionSource: undefined,
       });
     } catch (error) {
-      throw toRequestError(error, params.sessionId);
+      throw this.toRequestError(error, params.sessionId);
     }
     this.assertSessionEpoch(epoch, params.sessionId);
 
@@ -2172,14 +3062,27 @@ export class AcpAgent {
       session,
       params.cwd
     ).then(() => this.readSessionHistory(controller, params.sessionId));
+    let closeUnblocked = false;
+    let unblockReplay = () => {};
+    const replayUnblocked = new Promise<void>((resolve) => {
+      unblockReplay = () => {
+        closeUnblocked = true;
+        resolve();
+      };
+    });
+    session.updateHoldReleases.add(unblockReplay);
     // The replay queues before any live notification the history read
     // overlaps, so those wait behind it and it skips the messages it sent.
     // A failed read rejects the load below instead.
     this.enqueueUpdate(session, () =>
-      history.then(
-        (messages) => session.translator.replay(messages),
-        () => {}
-      )
+      Promise.race([
+        history.then(
+          (messages) =>
+            closeUnblocked ? undefined : session.translator.replay(messages),
+          () => {}
+        ),
+        replayUnblocked,
+      ])
     );
     const replayed = session.updates;
     const releaseUpdates = this.holdUpdatesUntilResponse(session);
@@ -2194,12 +3097,17 @@ export class AcpAgent {
     } catch (error) {
       releaseUpdates();
       throw error;
+    } finally {
+      session.updateHoldReleases.delete(unblockReplay);
     }
 
     return this.prepareSession(
       controller,
       session,
-      () => this.buildSessionState(session),
+      (availableCommands) => {
+        this.scheduleAvailableCommandsUpdate(session, availableCommands);
+        return this.buildSessionState(session);
+      },
       releaseUpdates
     );
   }
@@ -2208,9 +3116,10 @@ export class AcpAgent {
     params: ResumeSessionRequest,
     context?: AcpRequestContext
   ): Promise<ResumeSessionResponse> {
-    await this.ensureAuthenticated(context);
-    if (params.cwd) requireExistingCwd(params.cwd);
     const epoch = this.sessionEpoch(params.sessionId);
+    await this.ensureAuthenticated(context);
+    this.assertSessionEpoch(epoch, params.sessionId);
+    if (params.cwd) requireExistingCwd(params.cwd);
     const controller = await this.ensureController();
 
     const subagent = this.findSubagentViewInvocation(params.sessionId);
@@ -2224,6 +3133,7 @@ export class AcpAgent {
     const respond = (session: AcpSession) => {
       logInfo('[Daemon] ACP resuming session (without message replay)', {
         sessionId: params.sessionId,
+        ...this.protocolLogFields(),
         ...this.clientInfoLogFields,
       });
       return this.buildSessionState(session);
@@ -2237,7 +3147,9 @@ export class AcpAgent {
         // A resume rebuilds the client's view, so unchanged usage is sent again.
         tracked.sentUsage = null;
         this.enqueueUsageUpdate(tracked);
-        return await respond(tracked);
+        const response = await respond(tracked);
+        tracked.published = true;
+        return response;
       } finally {
         releaseUpdates();
       }
@@ -2255,7 +3167,7 @@ export class AcpAgent {
         sessionSource: undefined,
       });
     } catch (error) {
-      throw toRequestError(error, params.sessionId);
+      throw this.toRequestError(error, params.sessionId);
     }
     this.assertSessionEpoch(epoch, params.sessionId);
     const session = this.loadedSession(params.sessionId, result);
@@ -2271,7 +3183,10 @@ export class AcpAgent {
     return this.prepareSession(
       controller,
       session,
-      () => respond(session),
+      (availableCommands) => {
+        this.scheduleAvailableCommandsUpdate(session, availableCommands);
+        return respond(session);
+      },
       releaseUpdates
     );
   }
@@ -2285,90 +3200,194 @@ export class AcpAgent {
     params: ForkSessionRequest,
     context?: AcpRequestContext
   ): Promise<ForkSessionResponse> {
+    const authGen = this.authGeneration;
     await this.ensureAuthenticated(context);
+    this.assertAuthGeneration(authGen);
     requireExistingCwd(params.cwd);
     const controller = await this.ensureController();
 
     const point = readAirForkPoint(params._meta);
-    let newSessionId: string;
+    // The fork is this process's before it exists; the core takes it over
+    // as it resumes it.
+    const newSessionId = uuidv4();
+    const forkHold = await holdSessionHost(newSessionId);
     try {
-      const boundary = resolveForkCopyBoundary(
-        point
-          ? await this.readSessionHistory(controller, params.sessionId)
-          : [],
-        point
-      );
-      newSessionId = await getSessionService().forkSession(
-        params.sessionId,
-        boundary,
-        getForkSessionTitle(params.sessionId),
-        params.sessionId,
-        'acp-fork',
-        // The ACP process serves many sessions, so the fork must not become
-        // the SessionService's current session.
-        { preserveCurrentSession: true, cwdOverride: params.cwd }
-      );
-    } catch (error) {
-      if (error instanceof TranscriptNotFoundError) {
-        throw RequestError.invalidParams(
-          { sessionId: params.sessionId },
-          'Unknown session identifier'
+      try {
+        const boundary = resolveForkCopyBoundary(
+          point
+            ? await this.readSessionHistory(controller, params.sessionId)
+            : [],
+          point
         );
+        await getSessionService().forkSession(
+          params.sessionId,
+          boundary,
+          getForkSessionTitle(params.sessionId),
+          params.sessionId,
+          'acp-fork',
+          // The ACP process serves many sessions, so the fork must not become
+          // the SessionService's current session.
+          {
+            sessionId: newSessionId,
+            preserveCurrentSession: true,
+            cwdOverride: params.cwd,
+          }
+        );
+      } catch (error) {
+        if (error instanceof TranscriptNotFoundError) {
+          throw RequestError.invalidParams(
+            { sessionId: params.sessionId },
+            'Unknown session identifier'
+          );
+        }
+        throw this.toRequestError(error, params.sessionId);
       }
-      throw toRequestError(error, params.sessionId);
-    }
-    logInfo('[Daemon] ACP forked session', {
-      sessionId: params.sessionId,
-      newSessionId,
-    });
+      logInfo('[Daemon] ACP forked session', {
+        sessionId: params.sessionId,
+        newSessionId,
+      });
 
-    const state = await this.resumeSession(
-      {
-        sessionId: newSessionId,
-        cwd: params.cwd,
-        mcpServers: params.mcpServers,
-      },
-      context
-    );
-    return { sessionId: newSessionId, ...state };
+      const state = await this.resumeSession(
+        {
+          sessionId: newSessionId,
+          cwd: params.cwd,
+          mcpServers: params.mcpServers,
+        },
+        context
+      );
+      return { sessionId: newSessionId, ...state };
+    } finally {
+      forkHold?.release();
+    }
   }
 
   /**
-   * Cancel the session's turn and close its daemon session. The transcript
-   * stays on disk, so the client can load or resume the session afterward.
+   * Remove the session from the open map immediately (so `this.sessions`
+   * strictly means open), register one `closing` record for concurrent callers
+   * and final foreground draining, finalize through `finalizeInterval` if the
+   * daemon did not report a completion, drain queued updates before resolving,
+   * and clear the `closing` record in one `finally`. The transcript stays on
+   * disk, so the client can load or resume the session afterward.
    */
+  private async closeTrackedSession(
+    session: AcpSession,
+    options?: { flushHeldUsage?: boolean }
+  ): Promise<void> {
+    const { sessionId } = session;
+    const drains = session.published;
+    const flushHeldUsage = drains && Boolean(options?.flushHeldUsage);
+    const closeEpoch = (this.sessionCloses.get(sessionId) ?? 0) + 1;
+    this.sessionCloses.set(sessionId, closeEpoch);
+    if (this.sessions.get(sessionId) === session) {
+      this.sessions.delete(sessionId);
+    }
+    this.closeSubagentViewsOf(sessionId);
+    const deferred = Promise.withResolvers<void>();
+    deferred.promise.catch(() => {});
+    const entry = {
+      session,
+      done: deferred.promise,
+      drains,
+      flushHeldUsage,
+    };
+    this.closing.set(sessionId, entry);
+    try {
+      try {
+        const controller = await this.ensureController();
+        await this.releaseSession(controller, session);
+      } catch (error) {
+        // Keep the session closable. After logout the daemon session is gone,
+        // and after a later load this registration has already been replaced.
+        if (this.closing.get(sessionId) === entry) {
+          this.closing.delete(sessionId);
+        }
+        const canRestore =
+          !this.sessions.has(sessionId) &&
+          (this.sessionCloses.get(sessionId) ?? 0) === closeEpoch;
+        if (canRestore) {
+          session.closeAbort = new AbortController();
+          this.sessions.set(sessionId, session);
+          if (session.foreground.isActive) {
+            this.finalizeInterval(
+              session,
+              AgentTurnCompletionReason.Cancelled,
+              {
+                overrideCancelled: true,
+                suppressAgentText: true,
+              }
+            );
+          }
+        }
+        deferred.reject(error);
+        throw error;
+      }
+      if (entry.drains && this.closing.get(sessionId) === entry) {
+        // Unblock any reload/resume response hold now that daemon close
+        // succeeded so queued updates drain without waiting on stale setup.
+        for (const releaseHold of [...session.updateHoldReleases]) {
+          releaseHold();
+        }
+        if (session.foreground.isActive) {
+          this.finalizeInterval(session, AgentTurnCompletionReason.Cancelled, {
+            overrideCancelled: true,
+            suppressAgentText: true,
+          });
+        } else if (entry.flushHeldUsage) {
+          this.enqueueUsageUpdate(session);
+        }
+        // Deliver held usage, any final updates, and the terminal idle update
+        // before resolving the close RPC.
+        await session.updates;
+      }
+      logInfo('[Daemon] ACP closed session', {
+        sessionId,
+        ...this.protocolLogFields(),
+      });
+      deferred.resolve();
+    } finally {
+      if (this.closing.get(sessionId) === entry) {
+        this.closing.delete(sessionId);
+      }
+    }
+  }
+
+  /**
+   * Executes one protocol-neutral session close step and returns its outcome
+   * so each protocol face maps subagent views, duplicate closes, and unknown
+   * sessions according to its own wire contract.
+   */
+  async closeSessionOutcome(
+    sessionId: string,
+    options?: { flushHeldUsage?: boolean }
+  ): Promise<CloseSessionOutcome> {
+    if (this.subagentViews.has(sessionId)) {
+      return { status: 'subagent_view' };
+    }
+    const session = this.sessions.get(sessionId);
+    if (session) {
+      await this.closeTrackedSession(session, options);
+      return { status: 'closed' };
+    }
+    const closing = this.closing.get(sessionId);
+    if (closing) {
+      return { status: 'closing', done: closing.done };
+    }
+    return { status: 'not_found' };
+  }
+
   async closeSession(
     params: CloseSessionRequest
   ): Promise<CloseSessionResponse> {
-    if (this.subagentViews.has(params.sessionId)) {
+    const outcome = await this.closeSessionOutcome(params.sessionId);
+    if (outcome.status === 'subagent_view') {
       // The parent's Task owns the child, so only the view closes.
       this.closeSubagentView(params.sessionId);
       return {};
     }
-    const session = this.requireSession(params.sessionId);
-    this.sessions.delete(params.sessionId);
-    this.sessionCloses.set(
-      params.sessionId,
-      (this.sessionCloses.get(params.sessionId) ?? 0) + 1
-    );
-    this.closeSubagentViewsOf(params.sessionId);
-    const epoch = this.sessionEpoch(params.sessionId);
-    try {
-      const controller = await this.ensureController();
-      await this.releaseSession(controller, session);
-    } catch (error) {
-      // Keep the session closable. After logout the daemon session is gone,
-      // and after a later load or close this registration is stale.
-      if (
-        this.isCurrentEpoch(epoch, params.sessionId) &&
-        !this.sessions.has(params.sessionId)
-      ) {
-        this.sessions.set(params.sessionId, session);
-      }
-      throw error;
+    if (outcome.status === 'closed') {
+      return {};
     }
-    logInfo('[Daemon] ACP closed session', { sessionId: params.sessionId });
-    return {};
+    throw this.wire.sessionNotFoundError(params.sessionId);
   }
 
   /**
@@ -2442,7 +3461,7 @@ export class AcpAgent {
         this.subagentViews.delete(sessionId);
         this.closeSubagentViewsOf(sessionId);
       }
-      throw toRequestError(error, sessionId);
+      throw this.toRequestError(error, sessionId);
     } finally {
       releaseUpdates();
     }
@@ -2500,12 +3519,48 @@ export class AcpAgent {
     controller: DaemonSessionController,
     session: AcpSession
   ): Promise<void> {
-    session.turn?.abort.abort();
-    this.settlePrompts(session, AgentTurnCompletionReason.Cancelled);
+    session.closeAbort.abort();
+    const turn = session.turn;
+    turn?.abort.abort();
+    // Latch pre-start cancellation only while prompts wait so closing an
+    // already-idle session cannot leave a stale latch if closeSession throws.
+    session.foreground.markCancelled({
+      latchIfIdle: this.waitingBatches(session).length > 0,
+    });
+    // Match cancel(): settle Pending prompts immediately (beforeDispatch will
+    // reject them), while keeping Sent prompts correlatable in endedTurns
+    // during closeSession so a CREATE_MESSAGE emitted while draining still
+    // answers the caller with its { messageId } receipt instead of -32800.
+    if (turn) {
+      session.turn = null;
+      for (const id of turn.prompts.keys()) {
+        session.endedTurns.set(id, turn);
+      }
+    }
+    for (const batch of this.waitingBatches(session)) {
+      this.endPromptsWithResult(
+        session,
+        batch,
+        { stopReason: 'cancelled' },
+        (_, prompt) => prompt.delivery === PromptDelivery.Pending
+      );
+    }
     try {
       await controller.closeSession(session.sessionId);
     } catch (error) {
-      throw toRequestError(error, session.sessionId);
+      throw this.toRequestError(error, session.sessionId);
+    } finally {
+      this.clearIdleFallbackTimer(session);
+      for (const batch of this.waitingBatches(session)) {
+        this.endPromptsWithResult(
+          session,
+          batch,
+          { stopReason: 'cancelled' },
+          () => true
+        );
+      }
+      session.endedTurns.clear();
+      session.submissionErrors.clear();
     }
   }
 
@@ -2543,7 +3598,9 @@ export class AcpAgent {
   private async prepareSession<T>(
     controller: DaemonSessionController,
     session: AcpSession,
-    respond: () => Promise<T>,
+    respond: (
+      availableCommands: Promise<AvailableCommand[] | null>
+    ) => Promise<T>,
     releaseUpdates = this.holdUpdatesUntilResponse(session)
   ): Promise<T> {
     // A loaded session restores the usage of its last model call.
@@ -2567,9 +3624,11 @@ export class AcpAgent {
       session.sentUsage = null;
       this.enqueueUsageUpdate(session);
     }
-    void this.sendAvailableCommandsUpdate(controller, session);
+    const availableCommands = this.readAvailableCommands(controller, session);
     try {
-      return await respond();
+      const response = await respond(availableCommands);
+      session.published = true;
+      return response;
     } finally {
       releaseUpdates();
     }
@@ -2582,42 +3641,65 @@ export class AcpAgent {
    */
   private holdUpdatesUntilResponse(target: {
     updates: Promise<void>;
+    updateHoldReleases?: Set<() => void>;
   }): () => void {
     let release = () => {};
+    let released = false;
     const responded = new Promise<void>((resolve) => {
       release = resolve;
     });
     target.updates = target.updates.then(() => responded);
-    // The SDK writes a handler's response in the microtasks after the
-    // handler settles, so a timer callback runs after the response is queued.
+    const releaseImmediately = () => {
+      if (released) return;
+      released = true;
+      target.updateHoldReleases?.delete(releaseImmediately);
+      release();
+    };
+    target.updateHoldReleases?.add(releaseImmediately);
     return () => {
+      if (released) return;
+      released = true;
+      target.updateHoldReleases?.delete(releaseImmediately);
+      // The SDK writes a handler's response in the microtasks after the
+      // handler settles, so a timer callback runs after the response is queued.
       setTimeout(release, 0);
     };
   }
 
-  private async sendAvailableCommandsUpdate(
+  private async readAvailableCommands(
     controller: DaemonSessionController,
     session: AcpSession
-  ): Promise<void> {
+  ): Promise<AvailableCommand[] | null> {
     try {
       const { skills } = await controller.listSkills(session.sessionId, {
         includeContent: false,
       });
-      this.enqueueUpdate(session, () =>
-        this.deliverV1Frames(
-          session.sessionId,
-          session.encoder.encode({
-            type: 'available_commands',
-            commands: buildAcpAvailableCommands(skills),
-          })
-        )
-      );
+      return buildAcpAvailableCommands(skills);
     } catch (error) {
-      logWarn('[Daemon] ACP failed to send available commands update', {
+      logWarn('[Daemon] ACP failed to list available commands', {
         cause: error,
         sessionId: session.sessionId,
       });
+      return null;
     }
+  }
+
+  private scheduleAvailableCommandsUpdate(
+    session: AcpSession,
+    availableCommands: Promise<AvailableCommand[] | null>
+  ): void {
+    void availableCommands.then((commands) => {
+      if (commands === null) return;
+      this.enqueueUpdate(session, () =>
+        this.deliverUpdateFrames(
+          session.updatePipeline.encode({
+            type: 'available_commands',
+            commands,
+          }),
+          () => this.isSessionDeliverable(session)
+        )
+      );
+    });
   }
 
   private async changeCwdIfNeeded(
@@ -2632,7 +3714,7 @@ export class AcpAgent {
         workingDirectory: cwd,
       });
     } catch (error) {
-      throw toRequestError(error, session.sessionId);
+      throw this.toRequestError(error, session.sessionId);
     }
     this.moveSession(session, cwd);
   }
@@ -2663,7 +3745,7 @@ export class AcpAgent {
     try {
       return { models: await controller.listModels(params) };
     } catch (error) {
-      throw toRequestError(error);
+      throw this.toRequestError(error);
     }
   }
 
@@ -2699,14 +3781,31 @@ export class AcpAgent {
   }
 
   async listSessions(
-    params: ListSessionsRequest
+    params: ListSessionsRequest,
+    options?: { excludeSubagents?: boolean; strictCursor?: boolean }
   ): Promise<ListSessionsResponse> {
-    const { sessions: page, nextCursor } =
-      await getSessionService().getSessionListPage({
-        currentCwd: params.cwd ?? undefined,
-        cursor: params.cursor ?? undefined,
-        pageSize: SESSION_LIST_PAGE_SIZE,
-      });
+    let page: Awaited<
+      ReturnType<ReturnType<typeof getSessionService>['getSessionListPage']>
+    >['sessions'];
+    let nextCursor: string | undefined;
+    try {
+      ({ sessions: page, nextCursor } =
+        await getSessionService().getSessionListPage({
+          currentCwd: params.cwd ?? undefined,
+          cursor: params.cursor ?? undefined,
+          pageSize: SESSION_LIST_PAGE_SIZE,
+          ...(options?.excludeSubagents && { excludeSubagents: true }),
+          ...(options?.strictCursor && { strictCursor: true }),
+        }));
+    } catch (error) {
+      if (error instanceof InvalidSessionListCursorError) {
+        throw RequestError.invalidParams(
+          { cursor: params.cursor },
+          'Invalid session list cursor'
+        );
+      }
+      throw error;
+    }
 
     const sessions: SessionInfo[] = page.map((s) => ({
       sessionId: s.id,
@@ -2722,6 +3821,7 @@ export class AcpAgent {
       size: SESSION_LIST_PAGE_SIZE,
       count: sessions.length,
       found: !!nextCursor,
+      ...this.protocolLogFields(),
     });
 
     return { sessions, nextCursor };
@@ -2731,12 +3831,14 @@ export class AcpAgent {
   // Turns
   // ==========================================================================
 
-  async prompt(
-    params: PromptRequest,
-    context?: Pick<AcpRequestContext, 'signal'>
-  ): Promise<PromptResponse> {
-    const session = this.requireSession(params.sessionId);
-    const messageId = uuidv4();
+  private registerPrompt(
+    session: AcpSession,
+    messageId: string = uuidv4()
+  ): {
+    turn: PromptBatch;
+    messageId: string;
+    prompt: TurnPrompt;
+  } {
     // A prompt sent while a turn runs steers it: the daemon folds the message
     // into that turn at its next step, or runs it as the following turn when
     // the running one ends first. Either way the prompt ends with the turn
@@ -2745,11 +3847,30 @@ export class AcpAgent {
     const { promise: settled, resolve: settle } = Promise.withResolvers<
       PromptResponse | RequestError
     >();
-    turn.prompts.set(messageId, {
+    const { promise: admitted, resolve: admit } = Promise.withResolvers<void>();
+    const prompt: TurnPrompt = {
       delivery: PromptDelivery.Pending,
       settle,
       settled,
-    });
+      admit,
+      admitted,
+    };
+    turn.prompts.set(messageId, prompt);
+    return { turn, messageId, prompt };
+  }
+
+  async prompt(
+    params: PromptRequest,
+    context?: Pick<AcpRequestContext, 'signal'>
+  ): Promise<PromptResponse> {
+    const session = this.requireSession(params.sessionId);
+    const { turn, messageId, prompt } = this.registerPrompt(session);
+    const promptInput: AcpPromptInput = {
+      sessionId: params.sessionId,
+      prompt: params.prompt.flatMap((block): AcpPromptContentBlock[] =>
+        block.type === 'audio' ? [] : [block]
+      ),
+    };
     // `$/cancel_request` for this prompt aborts the request signal; it stops
     // the session's turn the same way `session/cancel` does. A prompt leaves
     // the turn once it ends, so a late cancel of its request stops nothing.
@@ -2763,10 +3884,12 @@ export class AcpAgent {
     if (signal?.aborted) cancelOnAbort();
 
     try {
-      await this.sendPrompt(session, turn, messageId, params);
-      const result = await settled;
+      await this.sendPrompt(session, turn, messageId, promptInput);
+      const result = await prompt.settled;
       // A call that never committed its spend still held its context size.
-      this.enqueueUsageUpdate(session);
+      if (this.sessions.get(session.sessionId) === session) {
+        this.enqueueUsageUpdate(session);
+      }
       // Everything the turn produced reaches the client before the response.
       await session.updates;
       if (result instanceof RequestError) throw result;
@@ -2780,6 +3903,159 @@ export class AcpAgent {
     }
   }
 
+  private async dispatchPromptV2(
+    session: AcpSession,
+    params: AcpPromptInput,
+    messageId: string,
+    signal: AbortSignal | undefined
+  ): Promise<{ messageId: string }> {
+    if (signal?.aborted) {
+      throw RequestError.requestCancelled();
+    }
+    const { turn, prompt } = this.registerPrompt(session, messageId);
+    try {
+      const dispatched = await this.sendPrompt(
+        session,
+        turn,
+        messageId,
+        params,
+        { requestSignal: signal }
+      );
+      if (!dispatched) {
+        throw RequestError.requestCancelled();
+      }
+    } catch (error) {
+      turn.prompts.delete(messageId);
+      this.detachBatchIfEmpty(session, turn);
+      if (error instanceof RequestError) throw error;
+      const message = error instanceof Error ? error.message : 'Unknown error';
+      throw RequestError.internalError(
+        { sessionId: params.sessionId },
+        message
+      );
+    }
+
+    const insertion = await Promise.race([
+      prompt.admitted.then(() => ({ kind: 'admitted' as const })),
+      prompt.settled.then((result) => ({ kind: 'settled' as const, result })),
+    ]);
+    if (insertion.kind === 'admitted') {
+      return { messageId };
+    }
+    if (insertion.result instanceof RequestError) {
+      throw insertion.result;
+    }
+    if (insertion.result.stopReason === 'cancelled') {
+      throw RequestError.requestCancelled();
+    }
+    throw RequestError.internalError(
+      { sessionId: params.sessionId },
+      'The prompt was not inserted into the session'
+    );
+  }
+
+  /**
+   * Waits on a shared in-flight idempotent insertion. If one caller aborts
+   * while a peer with the same key still awaits the shared attempt, the
+   * attempt continues and both callers observe its actual outcome (returning
+   * `{ messageId }` if inserted rather than reporting `-32800` for an inserted
+   * prompt). The shared attempt is aborted only when the last caller aborts.
+   */
+  private waitForIdempotentCaller(
+    entry: Extract<IdempotencyEntry, { state: 'in_flight' }>,
+    signal: AbortSignal | undefined
+  ): Promise<{ messageId: string }> {
+    if (!signal) {
+      return entry.promise;
+    }
+    let detached = false;
+    const onAbort = (): void => {
+      if (detached) return;
+      detached = true;
+      entry.activeCallers -= 1;
+      if (entry.activeCallers === 0) {
+        entry.abort.abort();
+      }
+    };
+    if (signal.aborted) {
+      onAbort();
+    } else {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    return entry.promise.finally(() => {
+      detached = true;
+      signal.removeEventListener('abort', onAbort);
+    });
+  }
+
+  /**
+   * ACP v2 asynchronous `session/prompt`: returns `{ messageId }` once the
+   * user message is inserted into the conversation (`CREATE_MESSAGE`), then
+   * reports turn progress and completion via `state_update` notifications.
+   * Rejects with a JSON-RPC error if the message is rejected, discarded, or
+   * cancelled before insertion; never errors after insertion.
+   *
+   * When `params.idempotencyKey` is provided, sequential and concurrent retries
+   * within the live session return the original `{ messageId }` without
+   * inserting a second user message.
+   */
+  async promptV2(
+    params: AcpPromptInput,
+    context?: Pick<AcpRequestContext, 'signal'>
+  ): Promise<{ messageId: string }> {
+    const session = this.requireSession(params.sessionId);
+    const signal = context?.signal;
+    if (signal?.aborted) {
+      throw RequestError.requestCancelled();
+    }
+
+    const idempotencyKey = params.idempotencyKey;
+    if (idempotencyKey === undefined) {
+      return this.dispatchPromptV2(session, params, uuidv4(), signal);
+    }
+
+    const existing = session.idempotencyKeys.get(idempotencyKey);
+    if (existing?.state === 'admitted') {
+      return { messageId: existing.messageId };
+    }
+    if (existing?.state === 'in_flight') {
+      existing.activeCallers += 1;
+      return this.waitForIdempotentCaller(existing, signal);
+    }
+
+    const sharedAbort = new AbortController();
+    // Register and start dispatch synchronously so `session/cancel` sees this
+    // keyed prompt immediately without any async lookup gap.
+    const attemptPromise = this.dispatchPromptV2(
+      session,
+      params,
+      uuidv4(),
+      sharedAbort.signal
+    ).then((inserted) => {
+      session.idempotencyKeys.set(idempotencyKey, {
+        state: 'admitted',
+        messageId: inserted.messageId,
+      });
+      return inserted;
+    });
+
+    const entry: Extract<IdempotencyEntry, { state: 'in_flight' }> = {
+      state: 'in_flight',
+      promise: attemptPromise,
+      abort: sharedAbort,
+      activeCallers: 1,
+    };
+    session.idempotencyKeys.set(idempotencyKey, entry);
+
+    attemptPromise.catch(() => {
+      if (session.idempotencyKeys.get(idempotencyKey) === entry) {
+        session.idempotencyKeys.delete(idempotencyKey);
+      }
+    });
+
+    return this.waitForIdempotentCaller(entry, signal);
+  }
+
   /**
    * Send a prompt's message to the daemon, unless the prompt ended first. A
    * prompt sent during a cancel waits for that cancel to finish (see
@@ -2788,21 +4064,53 @@ export class AcpAgent {
    * other prompt. A send that fails ends the prompt, except one that already
    * ended, which keeps that result, and one a cancel holds, which ends
    * cancelled.
+   *
+   * Returns `true` when `addUserMessage` was dispatched to the daemon and
+   * `false` when the prompt was cancelled or ended before dispatch.
    */
   private async sendPrompt(
     session: AcpSession,
     turn: PromptBatch,
     messageId: string,
-    params: PromptRequest
-  ): Promise<void> {
+    params: AcpPromptInput,
+    options?: { requestSignal?: AbortSignal }
+  ): Promise<boolean> {
+    const requestSignal = options?.requestSignal;
+    let resolveRequestAborted = () => {};
+    const requestAborted = requestSignal
+      ? new Promise<void>((resolve) => {
+          resolveRequestAborted = resolve;
+        })
+      : undefined;
+    const onRequestAbort = (): void => {
+      resolveRequestAborted();
+    };
+    requestSignal?.addEventListener('abort', onRequestAbort, { once: true });
+    if (requestSignal?.aborted) onRequestAbort();
+
+    const abortBeforeDispatch = (): false => {
+      turn.prompts.delete(messageId);
+      this.detachBatchIfEmpty(session, turn);
+      return false;
+    };
+
     try {
       // The controller first: the wait below can end in a logout or dispose,
       // and a prompt that ended then must not start the daemon again.
       const controller = await this.ensureController();
       const prompt = turn.prompts.get(messageId);
-      if (!prompt) return;
-      await Promise.race([session.cancelPending, prompt.settled]);
-      if (!turn.prompts.has(messageId)) return;
+      if (!prompt) return false;
+      if (requestSignal?.aborted) return abortBeforeDispatch();
+      if (session.cancelPending) {
+        const waiters: Promise<unknown>[] = [
+          session.cancelPending,
+          prompt.settled,
+        ];
+        if (requestAborted) waiters.push(requestAborted);
+        await Promise.race(waiters);
+      }
+      if (!turn.prompts.has(messageId)) return false;
+      if (requestSignal?.aborted) return abortBeforeDispatch();
       const images = extractImagesFromPrompt(params);
       prompt.delivery = PromptDelivery.Sent;
       await controller.addUserMessage(
@@ -2812,95 +4120,144 @@ export class AcpAgent {
           text: formatPromptForExec(params) || 'Process request',
           ...(images.length > 0 && { images }),
         },
-        messageId
+        messageId,
+        {
+          beforeDispatch: () =>
+            this.sessions.get(session.sessionId) === session &&
+            turn.prompts.has(messageId) &&
+            !turn.abort.signal.aborted &&
+            !requestSignal?.aborted,
+        }
       );
+      return true;
     } catch (error) {
-      if (!turn.prompts.has(messageId)) return;
+      if (!turn.prompts.has(messageId)) return false;
       if (turn.abort.signal.aborted) {
         // The daemon never took the message, so no report will end it.
-        this.endPrompts(
+        this.endPromptsWithResult(
           session,
           turn,
-          AgentTurnCompletionReason.Cancelled,
+          { stopReason: 'cancelled' },
           (id) => id === messageId
         );
-        return;
+        return false;
       }
+      if (requestSignal?.aborted) return abortBeforeDispatch();
       if (error instanceof RequestError) throw error;
       const message = error instanceof Error ? error.message : 'Unknown error';
       throw RequestError.internalError(
         { sessionId: params.sessionId },
         message
       );
+    } finally {
+      requestSignal?.removeEventListener('abort', onRequestAbort);
     }
   }
 
   /**
-   * The signal that tells a dialog whether the client still waits for it: the
-   * cancelled batch's until its turn reports its end, otherwise the live
-   * batch's. No prompt is sent until a cancelled turn reports its end, so a
-   * dialog raised meanwhile is the cancelled turn's.
+   * The signal that tells a dialog whether the client still waits for it:
+   * combines the active or winding-down turn's abort signal, the active
+   * foreground interval's abort signal, and the session's close signal so
+   * dialogs raised during any turn or outside a turn cancel on cancel, close,
+   * logout, or dispose.
    */
-  private turnSignal(session: AcpSession): AbortSignal | undefined {
-    return (
+  private sessionDialogSignal(session: AcpSession): AbortSignal {
+    const signals: AbortSignal[] = [session.closeAbort.signal];
+    const turnSignal = (
       this.waitingBatches(session).find((turn) => turn.abort.signal.aborted) ??
       session.turn
     )?.abort.signal;
+    if (turnSignal) signals.push(turnSignal);
+    const foregroundSignal = session.foreground.abortSignal;
+    if (foregroundSignal) signals.push(foregroundSignal);
+    return signals.length === 1 ? signals[0]! : AbortSignal.any(signals);
   }
 
   private startTurn(session: AcpSession): PromptBatch {
     session.turn = {
       abort: new AbortController(),
-      outcome: { message: null, refused: false },
       prompts: new Map(),
     };
     return session.turn;
   }
 
-  async cancel(params: CancelNotification): Promise<void> {
-    const session = this.sessions.get(params.sessionId);
-    const turn = session?.turn;
-    if (!session || !turn) return;
-    // A cancelled batch never takes another prompt, whatever it still holds:
-    // a prompt sent now starts its own. What the batch still raises while
-    // winding down — a permission request, an AskUser form — is told it was
-    // cancelled through this signal.
-    turn.abort.abort();
-    session.turn = null;
-    // A prompt whose message was never sent has no turn to wait for.
-    this.endPrompts(
-      session,
-      turn,
-      AgentTurnCompletionReason.Cancelled,
-      (_, prompt) => prompt.delivery === PromptDelivery.Pending
-    );
-    if (turn.prompts.size === 0) return;
-    // The daemon reports on every prompt it was sent, after the last update of
-    // the turn that ran it, so that report is what ends a sent prompt.
-    const held = [...turn.prompts];
-    for (const [messageId] of held) session.endedTurns.set(messageId, turn);
+  private runSessionInterrupt(
+    session: AcpSession,
+    waiters: Promise<unknown>[],
+    drainUpdates = false
+  ): Promise<void> {
     // A failed interrupt is no proof the turn stopped, so the prompts keep
     // waiting for its report; a close, logout, dispose or process exit still
     // ends them.
     const interrupt = (async () => {
       try {
         const controller = await this.ensureController();
-        await controller.interruptSession(params.sessionId);
+        await controller.interruptSession(session.sessionId);
       } catch (error) {
         logWarn('[Daemon] ACP failed to cancel session', {
           cause: error,
-          sessionId: params.sessionId,
+          sessionId: session.sessionId,
         });
       }
     })();
-    const cancelled: Promise<void> = Promise.all([
-      interrupt,
-      ...held.map(([, prompt]) => prompt.settled),
-    ]).then(() => {
-      if (session.cancelPending === cancelled) session.cancelPending = null;
-    });
+    const cancelled: Promise<void> = Promise.all([interrupt, ...waiters])
+      .then(() => (drainUpdates ? session.updates : undefined))
+      .then(() => {
+        if (session.cancelPending === cancelled) session.cancelPending = null;
+      });
     session.cancelPending = cancelled;
-    await interrupt;
+    return interrupt;
+  }
+
+  async cancel(
+    params: CancelNotification,
+    options?: { drainUpdates?: boolean }
+  ): Promise<void> {
+    const drainUpdates = options?.drainUpdates ?? false;
+    const session = this.sessions.get(params.sessionId);
+    if (!session) return;
+    const turn = session.turn;
+    const foregroundSettled = session.foreground.settled;
+    if (!turn) {
+      if (!session.foreground.markCancelled()) return;
+      await this.runSessionInterrupt(
+        session,
+        foregroundSettled ? [foregroundSettled] : [],
+        drainUpdates
+      );
+      return;
+    }
+    // A cancelled batch never takes another prompt, whatever it still holds:
+    // a prompt sent now starts its own. What the batch still raises while
+    // winding down — a permission request, an AskUser form — is told it was
+    // cancelled through this signal.
+    turn.abort.abort();
+    session.turn = null;
+    const held: Array<[string, TurnPrompt]> = [];
+    for (const [messageId, prompt] of turn.prompts) {
+      if (prompt.delivery !== PromptDelivery.Pending) {
+        session.endedTurns.set(messageId, turn);
+        held.push([messageId, prompt]);
+      }
+    }
+    // A prompt whose message was never sent has no turn to wait for.
+    this.endPromptsWithResult(
+      session,
+      turn,
+      { stopReason: 'cancelled' },
+      (_, prompt) => prompt.delivery === PromptDelivery.Pending
+    );
+    const foregroundCancelled = session.foreground.markCancelled({
+      latchIfIdle: held.length > 0,
+    });
+    if (held.length === 0 && !foregroundCancelled) return;
+    const waiters: Promise<unknown>[] = held.map(
+      ([, prompt]) => prompt.settled
+    );
+    if (foregroundCancelled && foregroundSettled) {
+      waiters.push(foregroundSettled);
+    }
+    await this.runSessionInterrupt(session, waiters, drainUpdates);
   }
 
   // ==========================================================================
@@ -2932,7 +4289,7 @@ export class AcpAgent {
     try {
       await controller.updateSessionSettings(session.sessionId, update);
     } catch (error) {
-      throw toRequestError(error, session.sessionId);
+      throw this.toRequestError(error, session.sessionId);
     } finally {
       session.heldSettingsReports = null;
       // Held in the order the session's state took them: a load reply as
@@ -2978,22 +4335,39 @@ export class AcpAgent {
    * Apply a value for one of the advertised ACP config options
    * (https://agentclientprotocol.com/protocol/session-config-options).
    */
-  async setSessionConfigOption(
-    params: SetSessionConfigOptionRequest
-  ): Promise<SetSessionConfigOptionResponse> {
+  async setSessionConfigOption(params: {
+    sessionId: string;
+    configId: string;
+    value:
+      | SetSessionConfigOptionRequest['value']
+      | AcpConfigOptionValue
+      | (() => AcpConfigOptionValue);
+  }): Promise<SetSessionConfigOptionResponse> {
     const session = this.requireSession(params.sessionId);
+    const resolvedValue =
+      typeof params.value === 'function' ? params.value() : params.value;
     return this.enqueueSettingsRequest(session, async () => {
-      const { configId, value } = params;
-      // Every option this agent advertises is a select option.
-      if (typeof value !== 'string') {
-        throw RequestError.invalidParams(
-          { configId, value },
-          `Config option ${configId} takes a value ID`
-        );
-      }
+      const { configId } = params;
+      const typedValue: AcpConfigOptionValue =
+        typeof resolvedValue === 'object'
+          ? resolvedValue
+          : typeof resolvedValue === 'boolean'
+            ? { type: 'boolean', value: resolvedValue }
+            : { type: 'id', value: resolvedValue };
+
+      const requireIdValue = (): string => {
+        if (typedValue.type !== 'id') {
+          throw RequestError.invalidParams(
+            { configId, type: typedValue.type, value: typedValue.value },
+            `Config option ${configId} takes a value ID`
+          );
+        }
+        return typedValue.value;
+      };
 
       switch (configId) {
         case CONFIG_OPTION_REASONING_EFFORT: {
+          const value = requireIdValue();
           if (!isValidReasoningEffort(value)) {
             throw RequestError.invalidParams(
               { configId, value },
@@ -3007,6 +4381,7 @@ export class AcpAgent {
         }
 
         case CONFIG_OPTION_AUTONOMY_LEVEL: {
+          const value = requireIdValue();
           const modeId = requireAllowedAutonomyMode({
             modeId: value,
             errorParams: { configId, value },
@@ -3021,8 +4396,10 @@ export class AcpAgent {
         }
 
         case CONFIG_OPTION_MODEL: {
-          // The daemon re-clamps the reasoning effort for the new model and
-          // reports both, so the config options sent at the settle carry them.
+          const value = requireIdValue();
+          // The daemon reports the new model with the level the session shows
+          // on it (a held pick, or the model's default), so the config options
+          // sent at the settle carry both.
           await this.switchModel(session, {
             modelId: value,
             errorParams: { configId, value },

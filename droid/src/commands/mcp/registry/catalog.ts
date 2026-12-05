@@ -38,7 +38,7 @@ function countRawEntries(body: unknown): number | null {
 }
 
 /** Names the add path treats as the same server share a key. */
-function registryNameKey(name: string): string {
+export function registryNameKey(name: string): string {
   return normalizeServerName(name).toLowerCase();
 }
 
@@ -64,6 +64,7 @@ function toRegistryServer(
     categories: entry.categories,
     ...(entry.publisher && { publisher: entry.publisher }),
     ...(entry.docsUrl && { docsUrl: entry.docsUrl }),
+    ...(entry.featuredRank && { featuredRank: entry.featuredRank }),
   };
 }
 

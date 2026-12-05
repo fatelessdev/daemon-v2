@@ -1,4 +1,10 @@
-import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 
 import { NEW_ASK_USER_FORM } from '@/components/askUser/state';
 import type { AskUserFormState } from '@/components/askUser/types';
@@ -242,6 +248,26 @@ export function useQueuedAskUser({
   /** Skips the set on screen, leaving the other rounds pending. */
   const dismiss = () => completeSet([]);
 
+  const { bringUpIn } = typingGuards;
+  /**
+   * Wraps `openDroid`, which opens a droid by its session, to answer the form
+   * named `key` there: once the droid opens, that form takes keys at once
+   * when it shows, even when the person stopped picking meanwhile, as with
+   * Esc, since the droid ends up on screen all the same.
+   */
+  const answerWith = useCallback(
+    <Args extends [sessionId: string, ...rest: unknown[]]>(
+      openDroid: (...args: Args) => Promise<boolean>,
+      key: string
+    ) =>
+      async (...args: Args): Promise<boolean> => {
+        const opened = await openDroid(...args);
+        if (opened) bringUpIn(args[0], key);
+        return opened;
+      },
+    [bringUpIn]
+  );
+
   return {
     isShown,
     pendingSetCount: rounds.length,
@@ -257,7 +283,8 @@ export function useQueuedAskUser({
     updateFormStateFor,
     /** The first second of the form shown, by its tool call. */
     typingGuardFor: typingGuards.guardFor,
-    bringUpIn: typingGuards.bringUpIn,
+    bringUpIn,
+    answerWith,
     completeSet,
     open,
     close,

@@ -47,6 +47,7 @@ import type {
   AcpAgentChunkKind,
   AcpSessionUpdateEvent,
   AcpToolCallContentItem,
+  AcpUserMessageContentBlock,
 } from '@/acp/protocol/types';
 import {
   parseBackgroundTaskCompletionPrompt,
@@ -120,6 +121,8 @@ interface AgentChunk {
 interface MessageTraversal {
   id: string;
   held: Record<AcpAgentChunkKind, string>;
+  /** Visible chunk kinds already emitted under `id` during live streaming. */
+  emittedKinds?: Set<AcpAgentChunkKind>;
 }
 
 /**
@@ -382,7 +385,8 @@ export class AcpSessionUpdateTranslator {
         updatedAt: new Date().toISOString(),
       });
     } else if (
-      notification.type === SessionNotificationType.AGENT_TURN_COMPLETED ||
+      (notification.type === SessionNotificationType.AGENT_TURN_COMPLETED &&
+        !notification.unstarted) ||
       notification.type ===
         DaemonSpecificNotificationType.SESSION_PROCESS_EXITED
     ) {
@@ -425,6 +429,7 @@ export class AcpSessionUpdateTranslator {
       streamed = {
         id: messageId,
         held: { text: '', thought: '' },
+        emittedKinds: new Set<AcpAgentChunkKind>(),
         firstBlockIndex: blockIndex,
         blocks: [{ kind, text: textDelta }],
       };
@@ -441,10 +446,22 @@ export class AcpSessionUpdateTranslator {
     await this.sendAgentChunk(kind, textDelta, streamed);
   }
 
+  private async emitMessageRetracted(streamed: StreamedMessage): Promise<void> {
+    const kinds: AcpAgentChunkKind[] = [];
+    if (streamed.emittedKinds?.has('text')) kinds.push('text');
+    if (streamed.emittedKinds?.has('thought')) kinds.push('thought');
+    await this.send({
+      type: 'message_retracted',
+      messageId: streamed.id,
+      kinds,
+    });
+  }
+
   private async dropStreamedMessage(messageId: string): Promise<void> {
-    if (this.streamedMessages.delete(messageId)) {
-      await this.send({ type: 'message_retracted', messageId });
-    }
+    const streamed = this.streamedMessages.get(messageId);
+    if (!streamed) return;
+    this.streamedMessages.delete(messageId);
+    await this.emitMessageRetracted(streamed);
   }
 
   /**
@@ -466,7 +483,7 @@ export class AcpSessionUpdateTranslator {
     // The client appends this message's chunks to its own text, so text that
     // streamed before a block the commit renders first would read above it.
     if (this.commitLeadsWithOrderedUpdate(message.content)) {
-      await this.send({ type: 'message_retracted', messageId: message.id });
+      await this.emitMessageRetracted(streamed);
       return undefined;
     }
     const committed = message.content.flatMap(
@@ -484,7 +501,7 @@ export class AcpSessionUpdateTranslator {
         : match.text === block.text;
     });
     if (extendsStream) return streamed;
-    await this.send({ type: 'message_retracted', messageId: message.id });
+    await this.emitMessageRetracted(streamed);
     return undefined;
   }
 
@@ -536,6 +553,7 @@ export class AcpSessionUpdateTranslator {
   ): Promise<void> {
     const visible = this.consumeVisibleChunkText(kind, text, message);
     if (visible === undefined) return;
+    message?.emittedKinds?.add(kind);
     await this.send({
       type: 'agent_chunk',
       kind,
@@ -636,19 +654,32 @@ export class AcpSessionUpdateTranslator {
       isWorkstreamSetupMessage(message)
     )
       return;
-    const texts: string[] = [];
+    const content: AcpUserMessageContentBlock[] = [];
     for (const block of message.content) {
-      if (block.type !== MessageContentBlockType.Text) continue;
-      const visible = cleanMessage(block.text, { collapseWhitespace: false });
-      // A subagent's prompt shows only the assignment its parent wrote.
-      const text = extractTaskInvocationAssignment(visible)?.trim() ?? visible;
-      if (!text) continue;
-      texts.push(text);
+      if (block.type === MessageContentBlockType.Text) {
+        const visible = cleanMessage(block.text, { collapseWhitespace: false });
+        // A subagent's prompt shows only the assignment its parent wrote.
+        const text =
+          extractTaskInvocationAssignment(visible)?.trim() ?? visible;
+        if (!text) continue;
+        content.push({ type: 'text', text });
+      } else if (
+        block.type === MessageContentBlockType.Image &&
+        block.source.type === 'base64' &&
+        block.source.data &&
+        block.source.mediaType
+      ) {
+        content.push({
+          type: 'image',
+          data: block.source.data,
+          mimeType: block.source.mediaType,
+        });
+      }
     }
     await this.send({
       type: 'user_message',
       messageId: message.id,
-      texts,
+      content,
       replay,
     });
   }

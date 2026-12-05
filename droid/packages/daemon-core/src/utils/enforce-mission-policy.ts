@@ -17,17 +17,28 @@ import {
 
 import { refreshDaemonSettingsRead } from './settings-read';
 
+import type { DaemonUser, IAuthedDaemonConnection } from '../server/types';
+
 /**
  * Enforce the org's access policy before a session enters mission mode:
  * Workstream Access (`workstreamPolicy`) for a Missions 2.0 session, Mission
  * Access (`missionPolicy`) for a Missions 1.0 one, and block restricted
  * users.
  *
+ * Workstream Access lists people. On an act-as connection it checks the
+ * person driving it, not the service account the session runs as. A service
+ * account alone (an agent profile's computer, its API key, an automation)
+ * has no person to check, and neither does a connection the daemon opened on
+ * a session's behalf: an agent starting another keeps the identity it was
+ * derived from, but no person is acting.
+ *
  * @throws {MetaError} If the user is restricted from the session's kind
  */
 export async function enforceMissionPolicyForDaemon(
   interactionMode: DroidInteractionMode | undefined,
-  userId: string,
+  connection: Pick<IAuthedDaemonConnection, 'sourceSessionId'> & {
+    user: Pick<DaemonUser, 'userId' | 'principalKind' | 'operator'>;
+  },
   decompSessionType?: DecompSessionType,
   tags?: SessionTag[]
 ): Promise<void> {
@@ -37,6 +48,16 @@ export async function enforceMissionPolicyForDaemon(
     interactionMode === DroidInteractionMode.Mission ||
     isMissionSessionMetadata({ decompSessionType, tags });
   if (!isMissionEntry) {
+    return;
+  }
+  const { user, sourceSessionId } = connection;
+  const userId = !isWorkstream
+    ? user.userId
+    : sourceSessionId !== undefined
+      ? undefined
+      : (user.operator?.userId ??
+        (user.principalKind === 'service' ? undefined : user.userId));
+  if (userId === undefined) {
     return;
   }
 

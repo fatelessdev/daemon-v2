@@ -6,11 +6,11 @@ import {
   type ListConnectorToolsResponse,
   ListConnectorToolsResponseSchema,
   type ConnectorListItem,
-  type ConnectorTool,
   type ListConnectorToolsRequest,
 } from '@factory/common/api/connectors';
 import { fetch } from '@factory/droid-core/api/fetch';
 import { Metric, Metrics } from '@factory/logging';
+import { raceWithAbort } from '@factory/utils/function';
 
 import { getConnectorApiConfig } from '@/api/config';
 import { JSON_HEADERS } from '@/tools/executors/client/connectors/constants';
@@ -53,7 +53,10 @@ export async function requestConnectorToolsCatalog(
 
 /**
  * Fetch the connector tools available to the current user via the Merge Agent
- * Handler `tools/list` endpoint.
+ * Handler `tools/list` endpoint. Settles as soon as `signal` aborts or
+ * `timeoutMs` passes: the transport resolves the request's base URL and
+ * headers before it hands the signal to the network, so a request still being
+ * prepared would otherwise hold its caller past a cancellation or timeout.
  *
  * Throws on network/HTTP failure and {@link ConnectorToolsResponseError} on an
  * unexpected payload shape.
@@ -90,10 +93,9 @@ export async function fetchConnectorToolsCatalog(
       authenticatedOnly,
       ...(discoveryOnly ? { discoveryOnly } : {}),
     };
-    const catalog = await requestConnectorToolsCatalog(
-      body,
-      { signal: requestSignal },
-      api
+    const catalog = await raceWithAbort(
+      requestConnectorToolsCatalog(body, { signal: requestSignal }, api),
+      requestSignal
     );
     outcome = 'success';
     return catalog;
@@ -107,13 +109,6 @@ export async function fetchConnectorToolsCatalog(
       clearTimeout(timeoutId);
     }
   }
-}
-
-export async function fetchConnectorTools(
-  authenticatedOnly?: boolean,
-  options?: FetchConnectorToolsOptions
-): Promise<ConnectorTool[]> {
-  return (await fetchConnectorToolsCatalog(authenticatedOnly, options)).tools;
 }
 
 export async function fetchConnectorToolsRevision(

@@ -31,6 +31,7 @@ import {
 import { PERSONA_CONNECTOR_SLUGS } from '../api/connectors/constants';
 import { MAX_EVAL_TASK_CONCURRENCY } from '../api/evaluations/constants';
 import { ImageModelId } from '../api/image-models/enums';
+import { UserMcpServersPolicySchema } from '../api/mcp-servers/user/schemas';
 import { AuditSource } from '../api/organization/audit';
 import {
   OpenAiPspConsentRequestSchema,
@@ -1609,6 +1610,8 @@ const ManagedSettingsBaseSchema = z.object({
   hideDisabledModels: z.boolean().optional(),
   modelPolicy: ModelPolicySchema.optional(),
   mcpPolicy: McpPolicySchema.optional(),
+  /** Whether members can add and receive user servers (cloud). Unset is off. */
+  userMcpServersPolicy: UserMcpServersPolicySchema.optional(),
   missionPolicy: MissionPolicySchema.optional(),
   /** Narrows Workstreams (Missions 2.0) to chosen users; unset allows everyone. */
   workstreamPolicy: MissionPolicySchema.optional(),
@@ -1692,6 +1695,12 @@ const ManagedSettingsBaseSchema = z.object({
    * admits every run.
    */
   evaluationsMaxEstimatedRunCredits: z.number().int().positive().optional(),
+  /**
+   * When true, only org Owners and Managers can set, change, or remove a
+   * workstream's FSC limit. Unset or false lets everyone who can manage the
+   * workstream change it.
+   */
+  restrictWorkstreamLimitChangesToManagers: z.boolean().optional(),
   disableAutoUpdate: z.boolean().optional(),
   personaSettings: PersonaSettingsSchema.optional(),
   sessionRetentionDays: z
@@ -1824,6 +1833,11 @@ const ManagedSettingsReadBaseSchema = ManagedSettingsBaseSchema.extend({
     .nativeEnum(RoutedModelVisibilityPolicy)
     .optional()
     .catch(undefined),
+  // A policy this version cannot read, such as a `mode` stored before the
+  // switch, reads as off instead of failing the whole payload.
+  userMcpServersPolicy: UserMcpServersPolicySchema.optional().catch({
+    enabled: false,
+  }),
   // A cache mode from a newer release reads as unset (5-minute default).
   anthropicConversationCacheMode: z
     .nativeEnum(AnthropicConversationCacheMode)
@@ -2442,8 +2456,12 @@ export const GeneralSettingsSchema = ManagedSettingsReadBaseSchema.extend({
    */
   blockOnStartupLoad: z.boolean().optional(),
   /**
-   * User-level only: organization MCP servers the member turned off, by
-   * mcp.json name. Turning one off never copies it into mcp.json.
+   * User-level only: Factory-delivered MCP servers the member turned off on
+   * this device, by name, ignoring case. Organization MCP servers and the
+   * member's user servers (cloud) share the list, so turning one off never
+   * copies it into mcp.json. The trade-off of one list: an organization
+   * server that later takes the name of a turned-off user server (cloud)
+   * arrives turned off.
    */
   disabledOrgMcpServers: z.array(z.string()).optional(),
   diffMode: z.nativeEnum(DiffMode).optional(),

@@ -281,12 +281,18 @@ function canFillIn(draft: DraftEntry): boolean {
   );
 }
 
-function isListable(draft: DraftEntry): boolean {
+/** An archived droid, and one its tags exclude, list on no machine. */
+function canList({
+  archived,
+  tags,
+}: Pick<DraftEntry, 'archived' | 'tags'>): boolean {
   return (
-    !draft.archived &&
-    !isEmpty(draft) &&
-    getDroidEligibility({ tags: draft.tags }) !== DroidEligibility.Excluded
+    !archived && getDroidEligibility({ tags }) !== DroidEligibility.Excluded
   );
+}
+
+function isListable(draft: DraftEntry): boolean {
+  return canList(draft) && !isEmpty(draft);
 }
 
 /**
@@ -970,7 +976,8 @@ export class RemoteDroidCatalog {
    * `cursors` for the next page. Droids on this host, archived ones and
    * those the list would leave out are dropped. The listed droids are left
    * alone. A match on screen gets its latest message as a listed row does,
-   * through {@link requestPreviews}. Rejects when a list fails.
+   * through {@link requestPreviews}. Rejects when a list fails, and when
+   * `signal` aborts, holding no matches for a search dropped that way.
    */
   async search(
     query: string,
@@ -981,26 +988,23 @@ export class RemoteDroidCatalog {
       cursor === null
         ? Promise.resolve<BackendSessionPage>({ rows: [], nextCursor: null })
         : list.listPage(signal, cursor ?? null, query);
-    const [, sessions, leads] = await Promise.all([
-      // Bounded as the list's wait is: matches on machines the inventory
-      // hasn't loaded are dropped.
-      withTimeout(
-        this.host.ensureMachinesLoaded(),
-        DROIDS_VIEW_MACHINES_LOAD_WAIT_MS
-      ).catch((error: unknown) => {
-        if (!isTimeoutError(error)) throw error;
-        logWarn('[DroidsView] Searching droids before the machines loaded', {
-          timeout: DROIDS_VIEW_MACHINES_LOAD_WAIT_MS,
-        });
-      }),
+    const [sessions, leads] = await Promise.all([
       readPage(this.sessions, cursors?.sessions),
       readPage(this.missionLeads, cursors?.missionLeads),
     ]);
+    // A server that drops the query, or reads % and _ in it as wildcards,
+    // must not list unrelated sessions as matches.
+    const rows = [...sessions.rows, ...leads.rows].filter((row) =>
+      matchesDroidSearch(row, query)
+    );
+    // Matches on machines the inventory hasn't loaded or read by the end of
+    // the wait are dropped.
+    await this.waitForMachines(rows, 'search');
+    // A search dropped during that wait must not replace the matches of the
+    // one that superseded it.
+    signal.throwIfAborted();
     const resolveMachine = createRemoteMachineResolver(this.host.getMachines());
-    const droids = [...sessions.rows, ...leads.rows].flatMap((row) => {
-      // A server that drops the query, or reads % and _ in it as wildcards,
-      // must not list unrelated sessions as matches.
-      if (!matchesDroidSearch(row, query)) return [];
+    const droids = rows.flatMap((row) => {
       const machineId = resolveMachine(row);
       if (!machineId || this.archived.has(row.id)) return [];
       const draft = fromBackendRow(row, machineId);
@@ -1034,6 +1038,39 @@ export class RemoteDroidCatalog {
 
   private *loadedRows(): Generator<BackendSessionRow> {
     for (const list of this.backendLists) yield* list.rows.values();
+  }
+
+  /**
+   * Waits until the inventory has loaded and tried to read the computers
+   * these rows run on that its list leaves out, such as template computers.
+   * It asks about no row that lists on no machine: its read would hold the
+   * page for nothing. An empty row is asked about, as a daemon can report
+   * it working. Each page places its rows on the inventory's machines as it
+   * is applied.
+   * A row whose computer the inventory doesn't hold then is not listed, is
+   * not counted toward the droids a read stops at, and has no machine to
+   * dial for a run that changed. The wait is bounded because the computer
+   * list request has no timeout; the rows are kept and placed once the
+   * machines change.
+   */
+  private async waitForMachines(
+    rows: readonly BackendSessionRow[],
+    operation: 'search' | 'list' | 'list-older'
+  ): Promise<void> {
+    await withTimeout(
+      this.host.lookUpMachines(
+        rows.filter((row) =>
+          canList({ archived: Boolean(row.archivedAt), tags: row.tags })
+        )
+      ),
+      DROIDS_VIEW_MACHINES_LOAD_WAIT_MS
+    ).catch((error: unknown) => {
+      if (!isTimeoutError(error)) throw error;
+      logWarn('[DroidsView] Placing droids before the machines loaded', {
+        operation,
+        timeout: DROIDS_VIEW_MACHINES_LOAD_WAIT_MS,
+      });
+    });
   }
 
   /**
@@ -1077,6 +1114,13 @@ export class RemoteDroidCatalog {
           })),
         ];
       })
+    );
+    if (this.abort.signal.aborted || visit !== this.visit) return;
+    await this.waitForMachines(
+      reads.flatMap((read) =>
+        read.status === 'fulfilled' ? read.value.page.rows : []
+      ),
+      'list-older'
     );
     if (this.abort.signal.aborted || visit !== this.visit) return;
     let failure: unknown;
@@ -1283,7 +1327,8 @@ export class RemoteDroidCatalog {
    */
   private async runRefresh(): Promise<void> {
     const visit = this.visit;
-    const machinesLoaded = this.host.ensureMachinesLoaded();
+    // The inventory's first load starts now, beside the first page's read.
+    void this.host.ensureMachinesLoaded();
     const machineIds = [...this.listOnRefresh];
     this.listOnRefresh.clear();
     let pageRead = false;
@@ -1305,7 +1350,7 @@ export class RemoteDroidCatalog {
       }
       if (this.updateLoadState()) this.changes.notify();
     };
-    const backend = this.readBackendRows(machinesLoaded, () => {
+    const backend = this.readBackendRows(() => {
       pageRead = true;
       settleLoading();
     })
@@ -1406,10 +1451,7 @@ export class RemoteDroidCatalog {
    * droids are dialed as pages answer. Rejects when a page fails; the rows
    * of earlier reads stay.
    */
-  private async readBackendRows(
-    machinesLoaded: Promise<void>,
-    onFirstPage: () => void
-  ): Promise<void> {
+  private async readBackendRows(onFirstPage: () => void): Promise<void> {
     const lists = this.backendLists.map((list) => ({
       list,
       full: list.fullRead,
@@ -1427,7 +1469,7 @@ export class RemoteDroidCatalog {
     try {
       const reads = await Promise.allSettled(
         lists.map((read) =>
-          this.readBackendPages(read.list, machinesLoaded, read.full, answered)
+          this.readBackendPages(read.list, read.full, answered)
         )
       );
       if (this.abort.signal.aborted) return;
@@ -1450,13 +1492,9 @@ export class RemoteDroidCatalog {
 
   private async readBackendPages(
     list: BackendList,
-    machinesLoaded: Promise<void>,
     full: boolean,
     onFirstPage: () => void
   ): Promise<void> {
-    let resolveMachine:
-      | ReturnType<typeof createRemoteMachineResolver>
-      | undefined;
     const rows: BackendSessionRow[] = [];
     const pageLimit = full ? DROIDS_VIEW_BACKEND_SESSION_PAGE_LIMIT : 1;
     // On the first read every row would count as changed.
@@ -1466,23 +1504,13 @@ export class RemoteDroidCatalog {
     for (let pages = 1; pages <= pageLimit; pages += 1) {
       const page = await this.readPage(list, cursor);
       if (this.abort.signal.aborted) return;
-      if (!resolveMachine) {
-        // Rows are placed on the inventory's machines, so before its first
-        // load every row would be dropped and the view would read as empty.
-        // The wait is bounded because the computer list request has no
-        // timeout; rows are kept and placed once the machines change.
-        await withTimeout(
-          machinesLoaded,
-          DROIDS_VIEW_MACHINES_LOAD_WAIT_MS
-        ).catch((error: unknown) => {
-          if (!isTimeoutError(error)) throw error;
-          logWarn('[DroidsView] Listing droids before the machines loaded', {
-            timeout: DROIDS_VIEW_MACHINES_LOAD_WAIT_MS,
-          });
-        });
-        if (this.abort.signal.aborted) return;
-        resolveMachine = createRemoteMachineResolver(this.host.getMachines());
-      }
+      // A page that answers after the view closed is applied and asks for
+      // no computer.
+      if (this.holds > 0) await this.waitForMachines(page.rows, 'list');
+      if (this.abort.signal.aborted) return;
+      const resolveMachine = createRemoteMachineResolver(
+        this.host.getMachines()
+      );
       const changed = new Set<string>();
       for (const row of page.rows) {
         rows.push(row);
@@ -1923,6 +1951,7 @@ const getAdapterCatalog = scopedToOwner(
       getMachines: () => inventory.getState().machines,
       refreshMachines: () => inventory.reloadComputers(),
       ensureMachinesLoaded: () => inventory.ensureLoaded(),
+      lookUpMachines: (rows) => inventory.lookUpComputers(rows),
       subscribeMachines: (listener) => inventory.subscribe(listener),
       warmer: getRemoteSessionWarmer(),
       getConnectedDaemon: (machineId) =>

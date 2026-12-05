@@ -1,3 +1,6 @@
+import { CredentialRefusalReason } from '@factory/droid-sdk-core/protocol/shared';
+import { assertNever } from '@factory/utils/errors';
+
 import { getI18n } from '@/i18n';
 
 /**
@@ -60,4 +63,23 @@ export function expiredLoginMessage(): string {
     'authRejectedLogin',
     'Authentication failed. Your login session may have expired. Please log in again using /login.'
   );
+}
+
+/** Why a droid process will not run on its credential, in this process's language. */
+export function credentialRefusalMessage(
+  reason: CredentialRefusalReason
+): string {
+  switch (reason) {
+    case CredentialRefusalReason.ApiKeyRejected:
+      return invalidApiKeyMessage();
+    case CredentialRefusalReason.LoginRejected:
+      return expiredLoginMessage();
+    case CredentialRefusalReason.AccessDenied:
+      return appMessage(
+        'authAccessDenied',
+        "Factory denied access for this credential. An organization policy, such as an IP allowlist or your role, may be the cause. Contact your organization's administrator."
+      );
+    default:
+      return assertNever(reason);
+  }
 }

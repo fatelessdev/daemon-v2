@@ -191,6 +191,16 @@ export function hasUsableTextContent(content: ContentBlock[]): boolean {
   return content.some(isNonEmptyTextBlock);
 }
 
+/**
+ * A model copies the shape of its own earlier replies, so a NUL it once wrote
+ * comes back multiplied when replayed. Only the model's own text loses NUL: in
+ * tool output and tool-call arguments it can be data, such as
+ * `git ls-files -z` separators.
+ */
+export function withoutNul(text: string): string {
+  return text.replaceAll('\0', '');
+}
+
 export function isToolResultError(block: ToolResultErrorFields): boolean {
   return block.isError === true || block.is_error === true;
 }

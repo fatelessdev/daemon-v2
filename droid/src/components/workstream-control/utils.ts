@@ -84,6 +84,7 @@ import {
   WorkstreamControlKeyAction,
   WorkstreamFocus,
   WorkstreamLayoutKind,
+  WorkstreamLeftItemKind,
   WorkstreamMouseTarget,
   WorkstreamPullRequestClickKind,
   WorkstreamRunState,
@@ -92,7 +93,6 @@ import {
 } from '@/components/workstream-control/enums';
 import type {
   AnswerCardHosted,
-  LeadCommandAvailability,
   LeadQueueFit,
   PaneTabBarLayout,
   PaneTabPlacement,
@@ -107,6 +107,7 @@ import type {
   WorkstreamCommandTarget,
   WorkstreamFooterHint,
   WorkstreamLayout,
+  WorkstreamLeftItem,
   WorkstreamMouseHit,
   WorkstreamPaneSizes,
   WorkstreamPaneTab,
@@ -875,23 +876,24 @@ export function getLeadChatRowKeys(
  * by the scope the command declares (`SlashCommandSessionScope`): the
  * session's skills and prompt commands to it as typed, since it expands
  * them itself; commands acting on a session or this app run here through
- * the chat's handlers, against the tab's session, while `availability`
- * allows; /help to Workstream Control's own Help; commands replacing the
- * chat's conversation to this TUI's chat; commands only the main chat
- * runs refused; names no command here knows to it as a plain message.
+ * the chat's handlers, against the tab's session, unless a `remote`
+ * session doesn't take them; /help to Workstream Control's own Help;
+ * commands replacing the chat's conversation to this TUI's chat; commands
+ * only the main chat runs refused; names no command here knows to it as a
+ * plain message.
  * `commandText` leaves out the slash, as the command registry takes it.
  */
 export function getLeadSlashCommandRoute(
   commandText: string,
   skills: readonly SlashCommandPresentation[] | undefined,
-  availability: LeadCommandAvailability
+  remote: boolean
 ): LeadSlashCommandRoute {
   const name = extractSlashCommandName(commandText);
   if (!name) return LeadSlashCommandRoute.Text;
   if (skills?.some((skill) => skill.name.toLowerCase() === name)) {
     return LeadSlashCommandRoute.Expand;
   }
-  if (availability.remote && REMOTE_DROID_HIDDEN_COMMANDS.includes(name)) {
+  if (remote && REMOTE_DROID_HIDDEN_COMMANDS.includes(name)) {
     return LeadSlashCommandRoute.Unavailable;
   }
   if (commandRegistry.hasDeferredPromptResolver(commandText)) {
@@ -901,12 +903,7 @@ export function getLeadSlashCommandRoute(
   if (command === undefined) return LeadSlashCommandRoute.Text;
   switch (command.sessionScope) {
     case SlashCommandSessionScope.Session:
-      // This computer's settings pane also changes the session on screen.
-      return command.name === SlashCommandName.Settings &&
-        !availability.remote &&
-        !availability.onScreen
-        ? LeadSlashCommandRoute.Unavailable
-        : LeadSlashCommandRoute.Session;
+      return LeadSlashCommandRoute.Session;
     case SlashCommandSessionScope.App:
       // The chat's command list would close Workstream Control and its tabs,
       // and lists commands tabs refuse.
@@ -940,9 +937,10 @@ const WORKSTREAM_LEAVING_COMMANDS: readonly string[] = [
 ];
 
 /**
- * Whether a command `route` sends on closes Workstream Control, which drops
- * every tab's draft: those it hands to the chat, and the ones that open
- * another screen or a picker that leaves for one.
+ * Whether a command `route` sends on closes Workstream Control where the
+ * chat may leave the workstream, which ends every tab's draft: those it hands
+ * to the chat, and the ones that open another screen or a picker that
+ * leaves for one.
  */
 export function leavesWorkstreamControl(
   commandText: string,
@@ -962,13 +960,13 @@ export function leavesWorkstreamControl(
  */
 export function getLeadCommandUnavailableNotice(
   commandText: string,
-  availability: LeadCommandAvailability
+  remote: boolean
 ): string {
   const name = extractSlashCommandName(commandText) ?? '';
   const { t } = getI18n();
   if (
     name === SlashCommandName.RewindConversation &&
-    !(availability.remote && REMOTE_DROID_HIDDEN_COMMANDS.includes(name))
+    !(remote && REMOTE_DROID_HIDDEN_COMMANDS.includes(name))
   ) {
     return t('common:workstreamControl.rewindUnavailable', { command: name });
   }
@@ -1069,16 +1067,47 @@ export function getLeadCompactConfirmation(
 /** The commands the composer's menu leaves out: those it can't run. */
 export function getLeadHiddenCommands(
   skills: readonly SlashCommandPresentation[] | undefined,
-  availability: LeadCommandAvailability
+  remote: boolean
 ): string[] {
   return commandRegistry
     .getCommands()
     .map(({ command }) => command.name)
     .filter(
       (name) =>
-        getLeadSlashCommandRoute(name, skills, availability) ===
+        getLeadSlashCommandRoute(name, skills, remote) ===
         LeadSlashCommandRoute.Unavailable
     );
+}
+
+/**
+ * An item's left tab key, `task:TASK-34` or `file:docs/plan.md`, which no
+ * session id, the key of a chat's tab, takes the form of.
+ */
+export function getLeftItemKey({ kind, id }: WorkstreamLeftItem): string {
+  return `${kind}:${id}`;
+}
+
+/** The item a left tab key names; undefined for a chat's tab. */
+export function parseLeftItemKey(key: string): WorkstreamLeftItem | undefined {
+  const kind = Object.values(WorkstreamLeftItemKind).find((candidate) =>
+    key.startsWith(`${candidate}:`)
+  );
+  return kind ? { kind, id: key.slice(kind.length + 1) } : undefined;
+}
+
+/** An item's tab label: a task's id, or a file's name after ≡. */
+export function describeLeftItem({
+  kind,
+  id,
+}: WorkstreamLeftItem): Pick<WorkstreamPaneTab, 'icon' | 'label'> {
+  switch (kind) {
+    case WorkstreamLeftItemKind.Task:
+      return { label: id };
+    case WorkstreamLeftItemKind.File:
+      return { icon: '≡', label: id.slice(id.lastIndexOf('/') + 1) };
+    default:
+      return assertNever(kind);
+  }
 }
 
 /** A tab's columns with `label` in place of its own, a column of padding either side. */

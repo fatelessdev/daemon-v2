@@ -90,7 +90,8 @@ interface StartupTelemetrySettings {
    * `telemetry.enabled` from the user's `settings.json` /
    * `settings.local.json`, or `false` when the launch settings overlay
    * (`FACTORY_RUNTIME_SETTINGS_PATH`, from `--settings`, a parent CLI or the
-   * daemon) opts out.
+   * daemon) or the settings a launch above was handed
+   * (`FACTORY_LAUNCH_TELEMETRY_OFF`) opt out.
    */
   userEnabled: boolean | undefined;
 }
@@ -100,6 +101,25 @@ type ParseSettingsBytes = (bytes: Buffer) => { value: unknown; error?: string };
 /** User files load as UTF-8; only managed files are decoded by their BOM. */
 const parseUserSettingsBytes: ParseSettingsBytes = (bytes) =>
   parseJsoncText(bytes.toString('utf-8'));
+
+/** The file's bytes, or why there are none: it is missing, or cannot be read. */
+function readSettingsBytes(
+  filePath: string
+): Buffer | 'missing' | 'unreadable' {
+  try {
+    return readRegularFileBytesSync(filePath);
+  } catch (error) {
+    const code = getErrorCode(error);
+    if (code === 'ENOENT') return 'missing';
+    // Code only: the path can name a user's home directory.
+    logWarnOnce(
+      `startup-telemetry-read-${code ?? 'unknown'}`,
+      '[startupTelemetry] Failed to read a telemetry settings file',
+      { code }
+    );
+    return 'unreadable';
+  }
+}
 
 /**
  * The parsed object, or `null` for a missing, unreadable, or malformed file;
@@ -111,21 +131,8 @@ function readJsoncObject(
   filePath: string,
   parseBytes: ParseSettingsBytes
 ): Record<string, unknown> | null {
-  let bytes: Buffer;
-  try {
-    bytes = readRegularFileBytesSync(filePath);
-  } catch (error) {
-    const code = getErrorCode(error);
-    if (code !== 'ENOENT') {
-      // Code only: the path can name a user's home directory.
-      logWarnOnce(
-        `startup-telemetry-read-${code ?? 'unknown'}`,
-        '[startupTelemetry] Failed to read a telemetry settings file',
-        { code }
-      );
-    }
-    return null;
-  }
+  const bytes = readSettingsBytes(filePath);
+  if (typeof bytes === 'string') return null;
   const { value, error } = parseBytes(bytes);
   if (!error && isRecord(value)) return value;
   // No content or path: either can carry user data. The reason is only a
@@ -197,11 +204,58 @@ function readStartupOrgTelemetry(
   }
 }
 
-function readTelemetryEnabled(filePath: string): boolean | undefined {
-  const telemetry = UserTelemetryEnabledSchema.safeParse(
-    readJsoncObject(filePath, parseUserSettingsBytes)?.telemetry
-  );
+function telemetryEnabledIn(
+  settings: Record<string, unknown> | null
+): boolean | undefined {
+  const telemetry = UserTelemetryEnabledSchema.safeParse(settings?.telemetry);
   return telemetry.success ? telemetry.data.enabled : undefined;
+}
+
+function readTelemetryEnabled(filePath: string): boolean | undefined {
+  return telemetryEnabledIn(readJsoncObject(filePath, parseUserSettingsBytes));
+}
+
+function hasLaunchTelemetryOffEnv(): boolean {
+  return (
+    getProcessEnvironmentVariable(
+      EnvironmentVariable.FACTORY_LAUNCH_TELEMETRY_OFF
+    ) === '1'
+  );
+}
+
+const LAUNCH_PARSE_WARNING =
+  '[startupTelemetry] Treating a launch settings file that could not be parsed as an opt-out';
+
+/**
+ * Whether the settings this launch was handed turn telemetry off: an
+ * inherited opt-out marker from a launch above, or the document in this
+ * process's slot. A slot file that exists but cannot be read or parsed as an
+ * object counts as off: it may hold an opt-out, so the handoff fails closed.
+ * Unlike `readUserTelemetryEnabled`, this catches parser throws (e.g. stack
+ * overflow on deeply nested JSONC) so a child handoff never blocks spawning
+ * a child with its own settings, while startup consent still lets parser
+ * errors propagate as `unknown`.
+ */
+export function launchSettingsOff(): boolean {
+  if (hasLaunchTelemetryOffEnv()) return true;
+  const slot = getRuntimeSettingsPathFromEnv();
+  if (!slot) return false;
+  const bytes = readSettingsBytes(slot);
+  if (bytes === 'missing') return false;
+  if (bytes === 'unreadable') return true;
+  // No content or path in the warnings: either can carry user data.
+  try {
+    const { value, error } = parseUserSettingsBytes(bytes);
+    if (!error && isRecord(value)) return telemetryEnabledIn(value) === false;
+    logWarnOnce('startup-telemetry-launch-parse', LAUNCH_PARSE_WARNING, {
+      reason: error,
+    });
+  } catch (error) {
+    logWarnOnce('startup-telemetry-launch-parse', LAUNCH_PARSE_WARNING, {
+      reason: error instanceof Error ? error.name : typeof error,
+    });
+  }
+  return true;
 }
 
 function readUserTelemetryEnabled(): boolean | undefined {
@@ -212,10 +266,11 @@ function readUserTelemetryEnabled(): boolean | undefined {
     enabled = readTelemetryEnabled(path.join(userDir, fileName)) ?? enabled;
   }
   const overlayPath = getRuntimeSettingsPathFromEnv();
-  // The launch overlay can only opt out, so reading it without the daemon's
-  // sha256 authorization cannot release anything the user files withhold.
+  // The settings a launch is handed can only opt out, so reading them without
+  // the daemon's sha256 authorization cannot release anything the user files
+  // withhold.
   if (overlayPath && readTelemetryEnabled(overlayPath) === false) return false;
-  return enabled;
+  return hasLaunchTelemetryOffEnv() ? false : enabled;
 }
 
 /** Where this process's org settings come from, checking the system-managed file. */

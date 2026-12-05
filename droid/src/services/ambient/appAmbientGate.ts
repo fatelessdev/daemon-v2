@@ -26,7 +26,11 @@ import {
   type AmbientParticipant,
   type MultiplayerAmbientModeConfig,
 } from '@factory/utils/ambient';
-import { isAmbientModeOffForSession } from '@factory/utils/session';
+import {
+  getMissionV2SessionTagMetadata,
+  isAmbientModeOffForSession,
+  isMissionV2ToolMessagingOn,
+} from '@factory/utils/session';
 
 import { SESSION_OWNER_ID } from '@/services/ambient/constants';
 import type {
@@ -227,10 +231,11 @@ const RUN: AppAmbientGateResult = {
 /**
  * Ambient mode for app sessions. Decides only for a candidate message in a
  * conversation at least two people have typed in, while the `app` surface
- * is not off and the session's creator has not turned ambient mode off for
- * it. In shadow mode the decision runs in the background and the
- * message always runs; when on, a `silent` verdict holds it. Never throws,
- * and anything that stops the decision runs the message.
+ * is not off, the session's creator has not turned ambient mode off for
+ * it, and it is not an orchestrator that posts in threads. In shadow mode
+ * the decision runs in the background and the message always runs; when on,
+ * a `silent` verdict holds it. Never throws, and anything that stops the
+ * decision runs the message.
  */
 export async function evaluateAppAmbientGate(
   params: AppAmbientGateParams
@@ -240,6 +245,11 @@ export async function evaluateAppAmbientGate(
   if (
     mode === AmbientMode.Off ||
     isAmbientModeOffForSession(params.sessionTags) ||
+    // A held message's row and its Send request are made for one flat chat:
+    // among threads, Send's request would start a thread of its own.
+    isMissionV2ToolMessagingOn(
+      getMissionV2SessionTagMetadata(params.sessionTags)
+    ) ||
     !isAppAmbientCandidate(message)
   ) {
     return RUN;

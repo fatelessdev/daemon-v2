@@ -12,6 +12,7 @@ import {
 import { EnvironmentVariable, FactoryEnv } from '@factory/environment';
 import { DEFAULT_LOCALE } from '@factory/i18n';
 import { resolveDroidCommand } from '@factory/runtime/cli';
+import { launchSettingsOff } from '@factory/runtime/settings/startup-telemetry';
 import { escapeSkillTokens, unescapeSkillTokens } from '@factory/utils/skills';
 
 import { MODEL_CALL_TIMEOUT_MS } from '@/entrypoints/pull-request/generate/constants';
@@ -26,7 +27,7 @@ import type {
   ModelUsage,
 } from '@/entrypoints/pull-request/generate/types';
 import { getEnv } from '@/environment';
-import { ExecSummaryType } from '@/exec/enums';
+import { ExecErrorCode, ExecSummaryType } from '@/exec/enums';
 import { getI18n } from '@/i18n';
 import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 
@@ -65,11 +66,17 @@ interface RunDroidOptions {
    * arrive, keeping this process's stdout for its own result.
    */
   forwardOutput?: boolean;
+  /**
+   * The run's own `--settings` file. It takes the run's settings slot, so
+   * a telemetry opt-out in the settings this process was handed is handed
+   * on as the launch's answer.
+   */
+  settingsPath?: string;
 }
 
 export function runDroid(
   args: readonly string[],
-  { cwd, timeoutMs, resultFile, forwardOutput = false }: RunDroidOptions
+  { cwd, timeoutMs, resultFile, forwardOutput, settingsPath }: RunDroidOptions
 ): Promise<ExecOutput> {
   const { execPath, prefixArgs } = resolveDroidCommand(
     getEnv().env === FactoryEnv.Development
@@ -81,8 +88,12 @@ export function runDroid(
   } else {
     delete env[EnvironmentVariable.FACTORY_PULL_REQUEST_MANIFEST_RESULT_FILE];
   }
+  if (settingsPath && launchSettingsOff()) {
+    env[EnvironmentVariable.FACTORY_LAUNCH_TELEMETRY_OFF] = '1';
+  }
+  const settingsArgs = settingsPath ? ['--settings', settingsPath] : [];
   return new Promise((resolve, reject) => {
-    const child = spawn(execPath, [...prefixArgs, ...args], {
+    const child = spawn(execPath, [...prefixArgs, ...args, ...settingsArgs], {
       cwd,
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -132,15 +143,18 @@ function isNoPlanError(error: string): boolean {
   return body !== null && isNoActiveSubscription402Body(body);
 }
 
+const MODEL_UNAVAILABLE_ERROR_CODES = new Set<string>([
+  ExecErrorCode.InvalidModel,
+  ExecErrorCode.ModelPolicyBlocked,
+]);
+
 /**
- * Whether `droid exec` refused `model`, read from the messages it prints:
- * before starting a session, because policy blocks the model or no model has
- * that name, or, in text output, on its first request, with the no-plan 402
- * as the run's error. It initializes i18n without the saved or environment
- * language, so it prints in the default locale even when this process does
- * not.
+ * Fallback text matcher for older `droid exec` binaries or text-mode runs that
+ * do not emit a structured JSON `error_code` on model refusal. It initializes
+ * i18n without the saved or environment language, so it prints in the default
+ * locale even when this process does not.
  */
-export function refusedModel(
+function refusedModelFromText(
   { stdout, stderr }: Pick<ExecOutput, 'stdout' | 'stderr'>,
   model: string
 ): boolean {
@@ -168,6 +182,7 @@ export function refusedModel(
 const ExecResultSchema = z.object({
   type: z.literal(ExecSummaryType.Result),
   is_error: z.boolean(),
+  error_code: z.string().optional(),
   result: z.string(),
   session_id: z.string(),
   usage: z
@@ -201,6 +216,52 @@ function parseExecResult(stdout: string): ExecResult | undefined {
     if (result.success) return result.data;
   }
   return undefined;
+}
+
+/**
+ * Whether a structured `droid exec -o json` error summary indicates `model`
+ * itself is unavailable (unknown, policy-blocked, or no active Factory plan).
+ * Restricts `invalid_model` / `model_policy_blocked` to pre-session failures
+ * (`!result.session_id`) so an in-session refusal of a different model (such as
+ * a context-limit compaction fallback) does not trigger a walkthrough retry on
+ * the organization default.
+ */
+function isModelUnavailableExecResult(
+  result: ExecResult,
+  output: Pick<ExecOutput, 'stdout' | 'stderr'>,
+  model: string
+): boolean {
+  if (
+    !result.session_id &&
+    result.error_code !== undefined &&
+    MODEL_UNAVAILABLE_ERROR_CODES.has(result.error_code)
+  ) {
+    return true;
+  }
+  if (isNoPlanError(result.result)) {
+    return true;
+  }
+  return (
+    !result.session_id &&
+    result.error_code === undefined &&
+    refusedModelFromText(output, model)
+  );
+}
+
+/**
+ * Whether `droid exec` refused `model`, checking structured JSON `error_code`
+ * when present and falling back to the messages printed to stderr/stdout for
+ * text-mode runs or older CLI binaries.
+ */
+export function refusedModel(
+  output: Pick<ExecOutput, 'stdout' | 'stderr'>,
+  model: string
+): boolean {
+  const result = parseExecResult(output.stdout);
+  if (result?.is_error) {
+    return isModelUnavailableExecResult(result, output, model);
+  }
+  return refusedModelFromText(output, model);
 }
 
 function usageOf(usage: ExecResult['usage']): ModelUsage {
@@ -264,6 +325,7 @@ export class DroidExecSession implements ModelSession {
     }
     const name = `call${this.calls.length + 1}-${label}`;
     const promptFile = path.join(directory, `${name}.prompt.txt`);
+    const settingsPath = path.join(directory, 'settings.json');
     // `droid exec` runs a skill for each whitespace-bounded `/name` in its
     // prompt, and patches quote such text.
     await writeFile(promptFile, escapeSkillTokens(prompt));
@@ -280,13 +342,11 @@ export class DroidExecSession implements ModelSession {
         'read-cli',
         '--append-system-prompt-file',
         path.join(directory, 'system-prompt.md'),
-        '--settings',
-        path.join(directory, 'settings.json'),
         '-f',
         promptFile,
         ...(this.sessionId ? ['-s', this.sessionId] : []),
       ],
-      { cwd: path.join(directory, 'cwd'), timeoutMs }
+      { cwd: path.join(directory, 'cwd'), timeoutMs, settingsPath }
     );
     await writeFile(path.join(directory, `${name}.out.json`), output.stdout);
     if (output.stderr.trim()) {
@@ -307,14 +367,16 @@ export class DroidExecSession implements ModelSession {
         exitCode: output.exitCode,
       });
     }
-    this.sessionId = result.session_id;
+    if (result.session_id) {
+      this.sessionId = result.session_id;
+    }
     this.calls.push({
       label,
       durationMs: Date.now() - started,
       usage: usageOf(result.usage),
     });
     if (result.is_error) {
-      if (model && isNoPlanError(result.result)) {
+      if (model && isModelUnavailableExecResult(result, output, model)) {
         throw new ModelUnavailableError({ exitCode: output.exitCode });
       }
       throw new ModelCallError('droid exec reported an error result');

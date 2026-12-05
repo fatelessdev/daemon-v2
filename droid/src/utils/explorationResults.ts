@@ -18,6 +18,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/tools';
 import { assertNever } from '@factory/utils/errors';
 import { tryParseJson } from '@factory/utils/json';
+import { toolResultText } from '@factory/utils/messages';
 
 import { getI18n } from '@/i18n';
 import { readResultExtent } from '@/repl/ScriptRunPolicy';
@@ -272,34 +273,14 @@ function describeSearchCount({
 }
 
 /**
- * The whole lines of a search's text: none where it is `note`, the one its
- * kind of search writes when it found nothing. Where the text was cut, only
- * the lines before the cut, whose last may be partial. The tool ends its
- * text on its last line, so a final newline is a found line that is blank.
+ * How a search the model made lays out its text: one path per line, or one
+ * match or context line per line.
  */
-function resultLines(
-  result: string,
-  note: string
-): { lines: string[]; cut: boolean } {
-  if (result.trim() === note) return { lines: [], cut: false };
-  const cutAt = result.search(CUT_NOTICE_PATTERN);
-  return cutAt < 0
-    ? { lines: result.split('\n'), cut: false }
-    : { lines: result.slice(0, cutAt).split('\n').slice(0, -1), cut: true };
-}
-
-/**
- * The lines a content search with context found, without the `--` ripgrep
- * prints between groups, which a line limit can leave last. A bare found
- * line can be `--` itself, and its text can't tell the two apart, so it
- * gets no count. `isBare` is asked only where a `--` is found.
- */
-function countContextLines(
-  lines: readonly string[],
-  isBare: () => boolean
-): number | undefined {
-  if (!lines.includes('--')) return lines.length;
-  return isBare() ? undefined : lines.filter((line) => line !== '--').length;
+interface TextSearchShape {
+  files: boolean;
+  context: boolean;
+  /** The text it writes when it found nothing. */
+  note: string;
 }
 
 /**
@@ -360,6 +341,114 @@ function mayBeBare(
     : found.length === 0 || !allDirectoryLines;
 }
 
+function readTextSearchShape(
+  toolName: string,
+  input: Record<string, unknown>
+): TextSearchShape {
+  const files =
+    toolName === TOOL_LLM_ID_GLOB || input.output_mode !== 'content';
+  return {
+    files,
+    // A file search lists paths whatever context it asked for.
+    context:
+      !files &&
+      Boolean(input.context || input.context_before || input.context_after),
+    note: files ? NO_MATCHING_FILES_FOUND : NO_MATCHES_FOUND,
+  };
+}
+
+/**
+ * The whole lines of a search's text: none where it is `note`, the one its
+ * kind of search writes when it found nothing. Where the text was cut, only
+ * the lines before the cut, whose last may be partial, the notice the cut
+ * left, and the whole lines it kept after the notice, the output's end,
+ * whose first may be partial. The tool ends its text on its last line, so a
+ * final newline is a found line that is blank.
+ */
+function resultLines(
+  result: string,
+  note: string
+): { lines: string[]; cutNotice?: string; tail?: string[] } {
+  if (result.trim() === note) return { lines: [] };
+  const cut = CUT_NOTICE_PATTERN.exec(result);
+  if (!cut) return { lines: result.split('\n') };
+  return {
+    lines: result.slice(0, cut.index).split('\n').slice(0, -1),
+    cutNotice: cut[0].trim(),
+    tail: result
+      .slice(cut.index + cut[0].length)
+      .replace(/^\n\n/, '')
+      .split('\n')
+      .slice(1),
+  };
+}
+
+/**
+ * Which lines of a content search with context are the `--` ripgrep prints
+ * between groups, which a line limit can leave last. It prints none before
+ * the first group, so a first `--` is a found line. A later bare found line
+ * can be `--` itself, and its text can't tell the two apart, so where one is
+ * there its marks are not `known` and each bare `--` is taken as one.
+ * `isBare` is asked only where such a `--` is found.
+ */
+function findContextMarks(
+  lines: readonly string[],
+  isBare: () => boolean
+): { marks: boolean[]; known: boolean } {
+  const marks = lines.map((line, index) => index > 0 && line === '--');
+  return { marks, known: !marks.includes(true) || !isBare() };
+}
+
+/**
+ * What a search the model made found, read from the text it got: its found
+ * lines, which of them are the `--` marks between context groups and whether
+ * those are `known`, and where the text was cut its notice and the found
+ * lines it kept after it. Whether its found lines may be bare can ask the
+ * disk, so `isBare` decides that once, and only where the text can't tell.
+ */
+function readTextSearchHits(
+  toolName: string,
+  input: Record<string, unknown>,
+  result: string
+): {
+  lines: string[];
+  marks: boolean[];
+  known: boolean;
+  isBare: () => boolean;
+  listsFiles: boolean;
+  context: boolean;
+  cutNotice?: string;
+  tail: string[];
+} {
+  const {
+    files: listsFiles,
+    context,
+    note,
+  } = readTextSearchShape(toolName, input);
+  const found = (texts: string[]) =>
+    listsFiles ? texts.filter((line) => line.trim() !== '') : texts;
+  const { lines: head, cutNotice, tail = [] } = resultLines(result, note);
+  const lines = found(head);
+  let bare: boolean | undefined;
+  const isBare = () => {
+    bare ??= !listsFiles && mayBeBare(input, lines);
+    return bare;
+  };
+  const { marks, known } = context
+    ? findContextMarks(lines, isBare)
+    : { marks: lines.map(() => false), known: true };
+  return {
+    lines,
+    marks,
+    known,
+    isBare,
+    listsFiles,
+    context,
+    cutNotice,
+    tail: found(tail),
+  };
+}
+
 /**
  * What a search the model made found, from the text it got: one path per
  * line for a file search, one line per match, or per match and context line,
@@ -372,23 +461,16 @@ function describeTextSearchCount(
   result: string
 ): string | undefined {
   if (toolName === TOOL_LLM_ID_LS) return undefined;
-  const files =
-    toolName === TOOL_LLM_ID_GLOB || input.output_mode !== 'content';
-  const context = Boolean(
-    input.context || input.context_before || input.context_after
-  );
-  const { lines, cut } = resultLines(
-    result,
-    files ? NO_MATCHING_FILES_FOUND : NO_MATCHES_FOUND
-  );
-  const bare = () => !files && mayBeBare(input, lines);
+  const { lines, marks, known, isBare, listsFiles, context, cutNotice } =
+    readTextSearchHits(toolName, input, result);
+  const cut = cutNotice !== undefined;
   // A bare found line reading as the note that nothing was found can't be
   // told from it.
-  if (lines.length === 0 && bare()) return undefined;
-  if (files) {
+  if (lines.length === 0 && isBare()) return undefined;
+  if (listsFiles) {
     return countLabel(
       'common:missionControl.compactOutcome.files',
-      lines.filter((line) => line.trim() !== '').length,
+      lines.length,
       cut
     );
   }
@@ -400,11 +482,10 @@ function describeTextSearchCount(
     );
   }
   // A line count has no "at least" form, and a cut one is not the total.
-  if (cut) return undefined;
-  const count = countContextLines(lines, bare);
-  return count === undefined
-    ? undefined
-    : t('common:missionControl.compactOutcome.lines', { count });
+  if (cut || !known) return undefined;
+  return t('common:missionControl.compactOutcome.lines', {
+    count: marks.filter((mark) => !mark).length,
+  });
 }
 
 /**
@@ -434,11 +515,17 @@ function describeOutcome(tool: ToolExecution): string | undefined {
     // An image's result text is its note and placeholder, not file lines.
     const image = tool.images?.[0];
     if (image) return image.mimeType;
-    if (!result) return undefined;
+    // An empty file's Read completes with an empty result: 0 lines.
+    if (tool.result === undefined || tool.result === TOOL_RESULT_PENDING_MARKER)
+      return undefined;
     const isScriptOwned = tool.scriptExecution !== undefined;
     const mediaType = isScriptOwned ? undefined : readTextMediaType(result);
     if (mediaType) return mediaType;
-    const extent = readResultExtent(result, isScriptOwned);
+    const extent = readResultExtent(
+      result,
+      isScriptOwned,
+      tool.toolInput.limit
+    );
     if ('mediaType' in extent) return extent.mediaType;
     return extent.first !== undefined && extent.lines > 0
       ? t('common:missionControl.compactOutcome.lineRange', {
@@ -573,6 +660,41 @@ function listSearchValue(
 }
 
 /**
+ * A body's first `max` records, then how many more of its `total` it found,
+ * "…" where that count is not `exact`, or where it was cut, the notice the
+ * cut left.
+ */
+function withMoreCount(
+  lines: ToolRowSegment[],
+  {
+    total,
+    max,
+    cutNotice,
+    exact = true,
+  }: { total: number; max: number; cutNotice?: string; exact?: boolean }
+): ToolRowSegment[] {
+  const more = total - max;
+  if (more <= 0 && cutNotice === undefined) return lines;
+  return [
+    ...lines,
+    // A cut value's total is unknown, and its notice is the way to the whole
+    // of it, so the notice is drawn whole.
+    cutNotice === undefined
+      ? {
+          text: exact
+            ? t('common:missionControl.moreCount', { count: more })
+            : '…',
+          tone: ToolRowTone.Muted,
+        }
+      : {
+          text: sanitizeTerminalDisplayText(cutNotice),
+          tone: ToolRowTone.Muted,
+          wrap: true,
+        },
+  ];
+}
+
+/**
  * An opened Script search's body, as it found it: paths relative to the
  * working directory, a content search's records under their file, and a
  * listing's directories first. Unless `all`, at most
@@ -584,28 +706,9 @@ function describeSearchBody(
 ): ToolRowSegment[] {
   const max = all ? Infinity : SEARCH_BODY_MAX_RECORDS;
   const { total, lines } = listSearchValue(value, max);
-  const more = total - max;
-  if (cutNotice === undefined) {
-    return more <= 0
-      ? lines
-      : [
-          ...lines,
-          {
-            text: t('common:missionControl.moreCount', { count: more }),
-            tone: ToolRowTone.Muted,
-          },
-        ];
-  }
-  // A cut value's total is unknown, and its notice is the way to the whole
-  // of it, so the notice is drawn whole. Every record includes those the row
-  // kept after the cut.
   return [
-    ...lines,
-    {
-      text: sanitizeTerminalDisplayText(cutNotice),
-      tone: ToolRowTone.Muted,
-      wrap: true,
-    },
+    ...withMoreCount(lines, { total, max, cutNotice }),
+    // Every record includes the whole ones the row kept after its cut.
     ...(all && tail ? listSearchValue(tail, Infinity).lines : []),
   ];
 }
@@ -623,4 +726,96 @@ export function describeStoredSearchBody(
 ): ToolRowSegment[] | undefined {
   const stored = readStoredSearchValue(toolName, input, row);
   return stored && describeSearchBody(stored, all);
+}
+
+/**
+ * The body a successful Grep or Glob the model made opens to: the lines of
+ * the text it got, as they came, never read as JSON, with the `--` between
+ * their context groups. Unless `all`, at most `SEARCH_BODY_MAX_RECORDS`
+ * hits, then how many more, or "…" where one file's bare `--` lines leave
+ * that unknown. Where the text was cut, its notice, and with `all` the whole
+ * lines it kept after the notice. A found line wraps at the edge rather than
+ * losing its end. Undefined for a listing, whose text is the platform's own
+ * `ls`, and for a search that found nothing.
+ */
+export function describeTextSearchBody(
+  toolName: string,
+  input: Record<string, unknown>,
+  row: string,
+  { all = false }: { all?: boolean } = {}
+): ToolRowSegment[] | undefined {
+  if (toolName !== TOOL_LLM_ID_GREP && toolName !== TOOL_LLM_ID_GLOB) {
+    return undefined;
+  }
+  const { lines, marks, known, context, cutNotice, tail } = readTextSearchHits(
+    toolName,
+    input,
+    row
+  );
+  const max = all ? Infinity : SEARCH_BODY_MAX_RECORDS;
+  const drawn: ToolRowSegment[] = [];
+  let hits = 0;
+  // A `--` past the last drawn hit that may be found is at least one more.
+  let maybeMore = false;
+  lines.forEach((text, index) => {
+    if (marks[index]) {
+      if (hits > 0 && hits < max) {
+        drawn.push({ text, tone: ToolRowTone.Muted });
+      }
+      if (hits >= max && !known) maybeMore = true;
+      return;
+    }
+    hits++;
+    if (hits <= max) {
+      drawn.push({
+        text: sanitizeTerminalDisplayText(text),
+        tone: ToolRowTone.Text,
+        wrap: true,
+      });
+    }
+  });
+  // A cut can keep no whole line before it, and its notice still says where
+  // the whole output is.
+  if (hits === 0 && cutNotice === undefined) return undefined;
+  const body = withMoreCount(drawn, {
+    total: maybeMore ? Math.max(hits, max + 1) : hits,
+    max,
+    cutNotice,
+    exact: known,
+  });
+  if (!all) return body;
+  return [
+    ...body,
+    ...tail.map((text) =>
+      context && text === '--'
+        ? { text, tone: ToolRowTone.Muted }
+        : {
+            text: sanitizeTerminalDisplayText(text),
+            tone: ToolRowTone.Text,
+            wrap: true,
+          }
+    ),
+  ];
+}
+
+/**
+ * The body a successful Grep, Glob or LS call opens to, read from its
+ * result as the row's outcome reads it: the value its row stores where a
+ * Script made it, else the text the model got, listed only where the view
+ * sets `all`. Undefined where neither applies, so the view draws the text
+ * whole.
+ */
+export function describeSearchResultBody(
+  toolName: string,
+  input: Record<string, unknown>,
+  result: unknown,
+  { isScriptOwned, all }: { isScriptOwned?: boolean; all?: boolean }
+): ToolRowSegment[] | undefined {
+  // As the tool returned it: a blank match can start or end the text.
+  const text = toolResultText(result);
+  if (isScriptOwned)
+    return describeStoredSearchBody(toolName, input, text, { all });
+  return all === undefined
+    ? undefined
+    : describeTextSearchBody(toolName, input, text, { all });
 }

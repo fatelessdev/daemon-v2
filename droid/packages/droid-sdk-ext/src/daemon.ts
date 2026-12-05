@@ -4,7 +4,6 @@ import {
   DaemonSessionController,
   DroidEvent,
   IPC_DAEMON_URL,
-  logWarn,
   MultiSessionStateManager,
 } from '@factory/daemon-sdk';
 import {
@@ -13,9 +12,13 @@ import {
   DEFAULT_CONNECTION_CONFIG,
   MACHINE_TYPE_CONFIG,
 } from '@factory/daemon-sdk/session';
-import { PeerProtocolTooOldError } from '@factory/droid-sdk-core/errors';
+import {
+  DroidClientError,
+  PeerProtocolTooOldError,
+} from '@factory/droid-sdk-core/errors';
 import {
   ConnectionState,
+  DaemonObserveSessionRequestParamsSchema,
   isLoopbackHost,
   LOCAL_MACHINE_ID,
   MachineType,
@@ -23,23 +26,20 @@ import {
 } from '@factory/droid-sdk-core/protocol/daemon';
 import { ClientType } from '@factory/droid-sdk-core/protocol/shared';
 
-import { SDK_REQUEST_ATTRIBUTION } from './constants.js';
+import { REMOTE_DROID_TOO_OLD, SDK_REQUEST_ATTRIBUTION } from './constants.js';
 import { createDaemonResources } from './daemon-resource-adapters.js';
 import {
   bindSessionMessages,
   createSessionsResource,
   toDaemonSessionSummary,
   type AvailableSession,
+  type CreateSessionOptions,
   type SessionsResource,
 } from './daemon-sessions-resource.js';
 import { type AuthenticationError, ConnectionError } from './errors.js';
+import { Observation, type ObserverLink } from './session-observer.js';
 import {
-  cancelAskUserRequest,
-  cancelPermissionRequest,
-  type DroidSession,
-  type SessionLink,
-} from './session.js';
-import {
+  apiKeyAsSent,
   daemonAuthenticationError,
   droidTooOld,
   floorRefusal,
@@ -55,6 +55,7 @@ import {
 
 import type { DaemonResources, DistributiveOmit } from './daemon-resources.js';
 import type { HandlerOptions } from './handlers.js';
+import type { DroidSession, SessionLink } from './session.js';
 import type {
   FactoryDaemonConfig,
   FactoryDroidEvents,
@@ -91,11 +92,16 @@ export interface ConnectedDroid extends DaemonResources {
  * @internal
  */
 interface ConnectionLifetime {
-  /** Called with `true` when the first handle attaches and `false` when the last one detaches. */
+  /** Called with `true` when a handle or an observer takes the first session id, and `false` when the last held id is freed. */
   onSessionHandles?(attached: boolean): void;
   /** Called once, when the connection ends: `disconnect()`, or a close the controller will not recover from. */
   onDisconnect?(): void;
 }
+
+/** What holds a session's id on this connection: a handle, or an observer. */
+type HeldSession =
+  | { readonly kind: 'control'; readonly link: SessionLink }
+  | { readonly kind: 'observer'; readonly link: ObserverLink };
 
 class ConnectedDroidImpl implements Omit<
   ConnectedDroid,
@@ -103,46 +109,47 @@ class ConnectedDroidImpl implements Omit<
 > {
   readonly sessions: SessionsResource;
 
-  private readonly sessionHandles = new Map<string, SessionLink>();
+  // A #private field is not an own enumerable property, so it does not show
+  // as a member of the connection.
+  readonly #createWithMintedId: (
+    options: CreateSessionOptions
+  ) => Promise<DroidSession>;
+
+  /** At most one per id; only a `control` entry answers prompts. */
+  private readonly held = new Map<string, HeldSession>();
 
   private disconnected = false;
 
   /** Permissions being answered: the handle chosen on arrival keeps one until it settles, and a re-announcement widening its surfaces is not a new prompt. */
   private readonly openPermissionIds = new Set<string>();
 
+  // Only a handle answers. A request no handle here takes gets no answer from
+  // this connection, a Cancel included, and is not added to
+  // `openPermissionIds`, so a handle attached here later takes it when droid
+  // announces it again. Until some client answers, the turn waits: droid
+  // never times a request out.
   private readonly permissionHandler = (permission: PendingPermission) => {
     if (this.openPermissionIds.has(permission.requestId)) return;
-    this.openPermissionIds.add(permission.requestId);
-    const release = () => {
-      this.openPermissionIds.delete(permission.requestId);
-    };
     const session = this.getPermissionSession(permission);
-    if (session) {
-      void session.respondToPermission(permission).finally(release);
-      return;
-    }
-    void cancelPermissionRequest(this.controller, permission)
-      .catch(this.logFailedCancellation(permission))
-      .finally(release);
+    if (!session) return;
+    this.openPermissionIds.add(permission.requestId);
+    void session.respondToPermission(permission).finally(() => {
+      this.openPermissionIds.delete(permission.requestId);
+    });
   };
 
   private readonly askUserHandler = (request: PendingAskUserRequest) => {
-    const session = this.sessionHandles.get(request.sessionId);
-    if (session) {
-      void session.respondToAskUser(request);
-      return;
-    }
-    // A non-blocking (async) AskUser set stays pending for another client, as
-    // in respondToAskUser.
-    if (request.blocking === false) return;
-    void cancelAskUserRequest(this.controller, request).catch(
-      this.logFailedCancellation(request)
-    );
+    void this.controlHandle(request.sessionId)?.respondToAskUser(request);
   };
 
   private readonly sessionNotificationHandler: FactoryDroidEvents['sessionNotification'] =
-    ({ sessionId, notification }) => {
-      this.sessionHandles.get(sessionId)?.handleNotification(notification);
+    ({ sessionId, notification, observed }) => {
+      const held = this.held.get(sessionId);
+      // A marked frame is an observer's copy. An unmarked one goes to
+      // whichever holds the id: the connection also listens to each subagent
+      // its sessions start, and an observer of one hears it that way.
+      if (observed && held?.kind !== 'observer') return;
+      held?.link.handleNotification(notification);
     };
 
   private readonly disconnectedHandler = (
@@ -158,8 +165,8 @@ class ConnectedDroidImpl implements Omit<
       (failure?.retryable === false
         ? failure
         : new ConnectionClosedError(code, reason));
-    for (const [sessionId, session] of [...this.sessionHandles]) {
-      session.disconnect(
+    for (const [sessionId, { link }] of [...this.held]) {
+      link.disconnect(
         new ConnectionError(this.sessionEnded(sessionId), { cause })
       );
     }
@@ -175,31 +182,46 @@ class ConnectedDroidImpl implements Omit<
     cwd: (path: string) => string,
     private readonly refused: Refused
   ) {
-    this.sessions = createSessionsResource({
+    const { sessions, createWithMintedId } = createSessionsResource({
       controller,
       apiKey,
       defaultHandlers: handlers,
       cwd,
       registerSession: (session) => {
-        const { id } = session.handle;
-        if (this.sessionHandles.has(id)) {
-          throw new Error(`Session ${id} already has an attached handle`);
-        }
-        this.sessionHandles.set(id, session);
-        if (this.sessionHandles.size === 1) {
-          this.lifetime.onSessionHandles?.(true);
-        }
+        this.take(session.handle.id, { kind: 'control', link: session });
       },
       unregisterSession: (session) => {
-        const { id } = session.handle;
-        if (this.sessionHandles.get(id) !== session) return;
-        this.sessionHandles.delete(id);
-        if (this.sessionHandles.size === 0) {
-          this.lifetime.onSessionHandles?.(false);
+        this.free(session.handle.id, session);
+      },
+      observeSession: async (unchecked) => {
+        this.ensureConnected();
+        // Checked before the slot: a request that fails validation before
+        // send would read as a lost reply, and its release would fail the
+        // same way, so nothing would ever free the slot.
+        const sessionId =
+          DaemonObserveSessionRequestParamsSchema.shape.sessionId.parse(
+            unchecked
+          );
+        // A dial that fails before it opens emits no Disconnected, so a slot
+        // taken on it would never be freed.
+        const connectionId = controller.isFullyConnected()
+          ? controller.getConnectionId()
+          : null;
+        if (connectionId === null) {
+          throw new ConnectionError('The droid connection is not open.');
         }
+        const observation: Observation = new Observation(
+          sessionId,
+          connectionId,
+          { controller, free: () => this.free(sessionId, observation) }
+        );
+        this.take(sessionId, { kind: 'observer', link: observation });
+        return await observation.open();
       },
       ensureConnected: () => this.ensureConnected(),
     });
+    this.sessions = sessions;
+    this.#createWithMintedId = createWithMintedId;
     controller.on(DroidEvent.PermissionRequested, this.permissionHandler);
     controller.on(DroidEvent.AskUserRequested, this.askUserHandler);
     controller.on(
@@ -234,7 +256,9 @@ class ConnectedDroidImpl implements Omit<
       createDaemonResources(controller, () => droid.ensureConnected(), {
         start: async (options) => {
           droid.ensureConnected();
-          return await droid.sessions.create(toOrchestratorOptions(options));
+          return await droid.#createWithMintedId(
+            toOrchestratorOptions(options)
+          );
         },
         list: async ({ includeArchived } = {}) =>
           await droid.listWorkstreams(includeArchived),
@@ -254,8 +278,8 @@ class ConnectedDroidImpl implements Omit<
       this.sessionNotificationHandler
     );
     this.controller.off(ConnectionState.Disconnected, this.disconnectedHandler);
-    for (const session of [...this.sessionHandles.values()]) {
-      session.disconnect(new Error('Droid connection disconnected'));
+    for (const { link } of [...this.held.values()]) {
+      link.disconnect(new ConnectionError('Droid connection disconnected'));
     }
     const sessionStateManager = this.controller.getSessionStateManager();
     this.controller.destroy();
@@ -267,6 +291,29 @@ class ConnectedDroidImpl implements Omit<
     if (this.disconnected) {
       throw new Error('Droid connection is disconnected');
     }
+  }
+
+  private take(id: string, entry: HeldSession): void {
+    if (this.held.has(id)) {
+      throw new DroidClientError(
+        `Session ${id} is already attached on this connection`,
+        { sessionId: id }
+      );
+    }
+    this.held.set(id, entry);
+    if (this.held.size === 1) this.lifetime.onSessionHandles?.(true);
+  }
+
+  /** Frees `id` if `link` still holds it. */
+  private free(id: string, link: SessionLink | ObserverLink): void {
+    if (this.held.get(id)?.link !== link) return;
+    this.held.delete(id);
+    if (this.held.size === 0) this.lifetime.onSessionHandles?.(false);
+  }
+
+  private controlHandle(id: string): SessionLink | undefined {
+    const held = this.held.get(id);
+    return held?.kind === 'control' ? held.link : undefined;
   }
 
   private async listWorkstreams(
@@ -296,34 +343,20 @@ class ConnectedDroidImpl implements Omit<
     patch: WorkstreamSettingsUpdate
   ): Promise<WorkstreamSettings> {
     this.ensureConnected();
-    const session = this.sessionHandles.get(orchestrator.id);
+    const session = this.controlHandle(orchestrator.id);
     if (session?.handle !== orchestrator) {
       throw new ConnectionError('Session handle is detached.');
     }
     return await session.updateWorkstreamSettings(patch);
   }
 
-  /** No handle is attached to hear that the cancellation failed, so it is logged. */
-  private logFailedCancellation({
-    sessionId,
-    requestId,
-  }: Pick<PendingPermission, 'sessionId' | 'requestId'>): (
-    cause: unknown
-  ) => void {
-    return (cause) =>
-      logWarn(
-        '[SDK] Cancelling a prompt for a session with no attached handle failed',
-        { sessionId, requestId, cause }
-      );
-  }
-
   private getPermissionSession(
     permission: PendingPermission
   ): SessionLink | undefined {
-    const owner = this.sessionHandles.get(permission.sessionId);
+    const owner = this.controlHandle(permission.sessionId);
     if (owner) return owner;
     for (const sessionId of permission.associatedSessionIds) {
-      const associated = this.sessionHandles.get(sessionId);
+      const associated = this.controlHandle(sessionId);
       if (associated) return associated;
     }
     return undefined;
@@ -486,6 +519,7 @@ export async function connectToDaemon(
   options: ConnectToDaemonOptions
 ): Promise<ConnectedDroid> {
   try {
+    const { apiKey } = options.auth;
     return await connectDroid({
       machine: {
         machineId: LOCAL_MACHINE_ID,
@@ -497,11 +531,10 @@ export async function connectToDaemon(
           }
         },
       },
-      apiKey: options.auth.apiKey,
-      tooOld: {
-        droid: 'The droid connectToDaemon() reached',
-        update: 'Run `droid update` on the machine that droid runs on.',
-      },
+      // A blank key goes as given: droid refuses it, and onAuthenticationError
+      // hears that, where an empty one would fail before it is sent.
+      apiKey: apiKeyAsSent(apiKey) || apiKey,
+      tooOld: REMOTE_DROID_TOO_OLD,
       sessionEnded: remoteSessionEnded,
       reconnect: true,
       handlers: options,

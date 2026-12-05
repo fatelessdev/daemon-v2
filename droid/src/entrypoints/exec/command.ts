@@ -1,8 +1,14 @@
-import { Command, InvalidArgumentError, Option } from 'commander';
+import {
+  Command,
+  CommanderError,
+  InvalidArgumentError,
+  Option,
+} from 'commander';
 
 import { ToolExecutionMode } from '@factory/droid-sdk-core/protocol/shared';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 
+import { makeTuiOptions } from '@/entrypoints/tui/options';
 import {
   inheritedSettingsPath,
   makeSettingsOption,
@@ -269,4 +275,44 @@ export function makeCommand(): Command {
       );
       await run(prompt, options, bootstrap);
     });
+}
+
+/**
+ * Whether dispatch would run `argv` as exec speaking JSON-RPC on stdin and
+ * stdout, for a start refused before dispatch. Commander dispatches it here
+ * as it does there, on exec's own declaration and the root's TUI options
+ * (cli.ts), with an action that only records what exec's would be handed. So
+ * a command line Commander rejects (an unknown option, an excess argument,
+ * an option whose value is missing or refused) is no worker here either, nor
+ * is one it routes to another command, nor one that only prints exec's help.
+ *
+ * Dispatch refuses more than Commander does, and those command lines still
+ * read as a worker here: a `--cwd` that cannot be entered or a sandbox that
+ * cannot be applied (the root's dispatch hook), and whatever else exec's own
+ * validation rejects once its action runs (`assertValidOptions`: a prompt
+ * argument, conflicting flags). Deciding those takes the locale, settings or
+ * the sandbox, none of which a refused start may load.
+ */
+export function isStreamJsonRpcWorkerArgv(argv: readonly string[]): boolean {
+  let worker = false;
+  const exec = makeCommand().action((_prompt, options) => {
+    worker =
+      !options.help &&
+      options.inputFormat === 'stream-jsonrpc' &&
+      options.outputFormat === 'stream-jsonrpc';
+  });
+  const root = new Command().enablePositionalOptions().addCommand(exec);
+  for (const option of makeTuiOptions()) root.addOption(option);
+  for (const command of [root, exec]) {
+    command
+      .exitOverride()
+      .configureOutput({ writeOut: () => {}, writeErr: () => {} });
+  }
+  try {
+    root.parse(argv.slice(2), { from: 'user' });
+  } catch (error) {
+    // Dispatch ends on the same usage error or help text, before exec runs.
+    if (!(error instanceof CommanderError)) throw error;
+  }
+  return worker;
 }

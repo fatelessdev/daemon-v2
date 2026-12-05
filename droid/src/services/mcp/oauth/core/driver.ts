@@ -5,6 +5,7 @@ import {
 } from '@modelcontextprotocol/sdk/shared/auth-utils.js';
 
 import {
+  McpOAuthAuthorizationRequestAnswer,
   McpOAuthAuthorizationResponseIssuerFailure,
   McpOAuthGrantRefreshPhase,
   McpOAuthRefreshFailureReason,
@@ -13,6 +14,7 @@ import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { encodeDeliveryState, splitCallbackDelivery } from '@factory/utils/mcp';
 import {
+  authorizationRequestAnswer,
   authorizationResponseIssuerFailure,
   dynamicClientMetadata,
   exchangeAuthorizationCode,
@@ -353,6 +355,8 @@ export class McpOAuthDriver {
 
   private readonly vault?: McpVaultBinding;
 
+  private readonly assertLive: () => void;
+
   constructor({
     serverName,
     serverUrl,
@@ -378,8 +382,10 @@ export class McpOAuthDriver {
     isClientMetadataUrlRejected,
     onClientMetadataUrlRejected,
     vault,
+    assertLive = () => {},
   }: McpOAuthDriverOptions) {
     this.vault = vault;
+    this.assertLive = assertLive;
     this.serverName = serverName;
     this.serverUrl = serverUrl;
     this.storage = storage;
@@ -502,6 +508,11 @@ export class McpOAuthDriver {
   async authenticate({
     replaceClient = false,
   }: AuthenticateOAuthParams = {}): Promise<void> {
+    // Every local sign-in starts here. A server that only the vault may hold
+    // a credential for gets the guidance instead, before any listener,
+    // discovery, or registration.
+    this.assertLive();
+    this.vault?.checkLocalSignIn();
     // The redirect URI is fixed here, at the start of the flow: client
     // reuse, registration metadata, and the authorization request below all
     // read it, so the loopback listener must be bound before any of them.
@@ -576,7 +587,16 @@ export class McpOAuthDriver {
       if (!demotionReason) {
         throw error;
       }
-      this.markClientMetadataUrlRejected();
+      // A refused URL client is demoted only once a fallback client exists:
+      // without one (no registration endpoint, no stored client) the
+      // demotion would strand later connects in this process on a
+      // registration that cannot succeed. The local flag alone steers
+      // resolveClientInformation away from the URL client meanwhile.
+      if (demotionReason === 'cimd_client_rejected') {
+        this.clientMetadataUrlRejected = true;
+      } else {
+        this.markClientMetadataUrlRejected();
+      }
       logWarn(CIMD_DEMOTION_LOG_MESSAGES[demotionReason], {
         name: this.serverName,
         url: getUrlOrigin(this.serverUrl),
@@ -602,11 +622,17 @@ export class McpOAuthDriver {
           }
         );
       }
-      clientInformation = await this.resolveClientInformation({
-        authorizationServerIssuer,
-        discovery,
-        replaceClient,
-      });
+      try {
+        clientInformation = await this.resolveClientInformation({
+          authorizationServerIssuer,
+          discovery,
+          replaceClient,
+        });
+      } catch (fallbackError) {
+        this.clientMetadataUrlRejected = false;
+        throw fallbackError;
+      }
+      this.markClientMetadataUrlRejected();
       exchanged = await this.authorizeAndExchange({
         authorizationServerIssuer,
         issuerIdentifier,
@@ -620,6 +646,8 @@ export class McpOAuthDriver {
 
     let didWrite = false;
     try {
+      // The storage revision check below does not see a replaced connection.
+      this.assertLive();
       didWrite = await this.storage.overwriteServerCredentialIfCurrent({
         credential: {
           serverName: this.serverName,
@@ -719,13 +747,13 @@ export class McpOAuthDriver {
       });
     }
 
-    const pendingCode = this.waitForAuthorizationCode(
-      state,
-      await this.authorizationResponseIssuerValidator({
-        discovery,
-        expectedIssuer: issuerIdentifier,
-      })
-    );
+    const validateIssuer = await this.authorizationResponseIssuerValidator({
+      discovery,
+      expectedIssuer: issuerIdentifier,
+    });
+    // No prompt for a connection replaced while the sign-in started.
+    this.assertLive();
+    const pendingCode = this.waitForAuthorizationCode(state, validateIssuer);
     try {
       this.notifyAuthorizationRequired({
         authorizationUrl,
@@ -736,6 +764,10 @@ export class McpOAuthDriver {
           discovery.authServerMetadata?.registration_endpoint !== undefined,
       });
       const code = await pendingCode;
+      // The callback wait can outlast the connection that started it, and
+      // a code exchanged for a replaced connection mints a grant no
+      // connection may hold.
+      this.assertLive();
       this.onAuthorizationReceived?.();
       const exchanged = await exchangeAuthorizationCode({
         authorizationServerIssuer,
@@ -835,6 +867,7 @@ export class McpOAuthDriver {
   async refreshCredential(
     credential?: McpOAuthServerCredential
   ): Promise<boolean> {
+    this.assertLive();
     const candidate = credential ?? (await this.readMatchingCredential());
     if (!candidate?.tokens?.refresh_token) {
       return false;
@@ -894,8 +927,30 @@ export class McpOAuthDriver {
     input: Parameters<FetchLike>[0],
     init?: Parameters<FetchLike>[1]
   ): Promise<Response> {
+    const response = await this.sendWithCredential(input, init);
+    const challenged =
+      response.status === 401 ||
+      (response.status >= 400 && response.headers.has('www-authenticate'));
+    if (!challenged || !this.vault) return response;
+    // A kept 401, or a challenge such as a 403 insufficient_scope, would lead
+    // to a sign-in on this device, which a vault-only server never gets: only
+    // its connection in the Factory account can meet the challenge.
+    try {
+      this.vault.checkLocalSignIn();
+    } catch (error) {
+      await response.body?.cancel();
+      throw error;
+    }
+    return response;
+  }
+
+  private async sendWithCredential(
+    input: Parameters<FetchLike>[0],
+    init?: Parameters<FetchLike>[1]
+  ): Promise<Response> {
     const gatedFetch = this.buildSandboxedFetch('oauth transport');
     const sent = await this.pickCredential(input);
+    this.assertLive();
     const response = await gatedFetch(input, withBearer(init, sent));
     if (response.status !== 401) return response;
 
@@ -908,6 +963,7 @@ export class McpOAuthDriver {
     }
     if (!next) return response;
     await response.body?.cancel();
+    this.assertLive();
     const retry = await gatedFetch(input, withBearer(init, next));
     if (retry.status === 401 && 'lease' in next && this.vault) {
       try {
@@ -922,16 +978,20 @@ export class McpOAuthDriver {
 
   /**
    * The credential of one request, chosen once: a usable local grant for the
-   * exact server URL, else a vault token for a request to the server's
-   * origin, else the local grant if any. The store key holds the exact
-   * server URL, so a grant for another URL never counts, and reading it
-   * makes no network call. A vault token never reaches the local grant
-   * store or its refresh.
+   * exact server URL, else the vault's lease for a request to the server's
+   * origin (a token, or none for a vault-only server), else the local grant
+   * if any. The store key holds the exact server URL, so a grant for another
+   * URL never counts, and reading it makes no network call. A vault token
+   * never reaches the local grant store or its refresh, and a vault-only
+   * server never gets the local grant: a server of the same name and URL
+   * signed in here before leaves one that must not stand in for the vault.
    */
   private async pickCredential(
     input: Parameters<FetchLike>[0]
   ): Promise<McpRequestCredential> {
-    const stored = await this.readMatchingCredential();
+    this.assertLive();
+    const found = await this.readMatchingCredential();
+    const stored = found?.tokens && this.vault?.vaultOnly ? undefined : found;
     if (
       this.vault &&
       !hasUsableLocalToken(stored) &&
@@ -965,7 +1025,11 @@ export class McpOAuthDriver {
   private async recover(
     sent: McpRequestCredential
   ): Promise<McpRequestCredential | undefined> {
+    this.assertLive();
     if ('lease' in sent) {
+      // A request without a token has nothing the vault could replace; its
+      // 401 ends in fetchWithCredential with the guidance.
+      if (!sent.lease.accessToken) return undefined;
       const lease = await this.vault?.refused(sent.lease);
       return lease ? { lease } : undefined;
     }
@@ -998,49 +1062,31 @@ export class McpOAuthDriver {
   }
 
   /**
-   * Probes the authorization endpoint with a redirect-suppressed GET before
-   * sending the user's browser there. A valid request yields a redirect or a
-   * rendered login page; a non-429 4xx means the authorization server
-   * rejected the request outright (e.g. `Unknown client` for a CIMD URL
-   * client ID), which it cannot deliver to the redirect URI of an unknown
-   * client.
-   *
-   * A 500 from a DCR-capable authorization server also reports `false`.
-   * Canva returns this before any user interaction for Factory's CIMD URL
-   * client, while still advertising DCR as the standards-compliant fallback.
-   * Rate limits, gateway/service-unavailable 5xx responses, timeouts, and
-   * network failures are inconclusive and must not demote CIMD: a fallback
-   * here registers a DCR client that sticks around, so an over-eager trigger
-   * would quietly invalidate CIMD for the server and mask transient or
-   * legitimate failures that should surface to the user instead. The probe
-   * runs before the authorization-callback timeout exists, so it carries its
-   * own bound; a stalled connection aborts into the catch and keeps CIMD.
+   * Probes the authorization endpoint before sending the user's browser
+   * there; {@link authorizationRequestAnswer} owns which answers refuse the
+   * client. An inconclusive answer keeps CIMD: a fallback registers a DCR
+   * client that sticks around. The probe runs before the
+   * authorization-callback timeout exists, so it carries its own bound.
    */
   private async authorizationUrlAccepted(
     authorizationUrl: URL,
     discovery: OAuthDiscoveryResult
   ): Promise<boolean> {
-    try {
-      const response = await this.buildSandboxedFetch(
-        'oauth authorization preflight'
-      )(authorizationUrl, {
-        redirect: 'manual',
-        signal: AbortSignal.timeout(AUTHORIZE_PREFLIGHT_TIMEOUT_MS),
-      });
-      await response.body?.cancel();
-      if (response.status >= 400 && response.status < 500) {
-        return response.status === 429;
-      }
-      if (
-        response.status === 500 &&
+    const { answer, transportFailure } = await authorizationRequestAnswer({
+      authorizationUrl,
+      fetchFn: this.buildSandboxedFetch('oauth authorization preflight'),
+      registrationAvailable: Boolean(
         discovery.authServerMetadata?.registration_endpoint
-      ) {
-        return false;
-      }
-      return true;
-    } catch {
-      return true;
+      ),
+      signal: AbortSignal.timeout(AUTHORIZE_PREFLIGHT_TIMEOUT_MS),
+    });
+    if (transportFailure) {
+      logInfo('MCP OAuth authorization preflight got no response', {
+        name: this.serverName,
+        reason: transportFailure,
+      });
     }
+    return answer !== McpOAuthAuthorizationRequestAnswer.Refused;
   }
 
   /**

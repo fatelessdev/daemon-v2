@@ -94,9 +94,10 @@ export const AutomationEntrySchema = z.object({
    */
   machineId: z.string().optional(),
   /**
-   * `hostId` of the machine whose daemon last synced this automation's files
-   * (backend-merged entries only; see the v0 Automation schema). Lets clients
-   * detect that the current machine owns an orphaned doc's files.
+   * `hostId` of the machine that owns this local automation and is the only
+   * one to run it (backend-merged entries only; see the v0 Automation
+   * schema). Lets clients detect that the current machine owns an orphaned
+   * doc's files.
    */
   hostId: z.string().optional(),
   /** Software Factory workstream id (memory/state.json), when the automation was created by a workstream. */

@@ -1,45 +1,48 @@
 import { Box, type DOMElement, measureElement, Text } from 'ink';
 import { memo, useContext, useLayoutEffect, useRef } from 'react';
 
+import { ToolExecutionLifecyclePhase } from '@factory/droid-sdk-core/protocol/droid';
 import { assertNever } from '@factory/utils/errors';
 
 import { AskedQuestionMessage } from '@/components/askUser/AskUserContext';
 import { AssociatedHooksSummary } from '@/components/AssociatedHooksSummary';
 import { ASSISTANT_MESSAGE_INSET } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
+import {
+  renderDetailedTool,
+  renderDetailedUnit,
+} from '@/components/DetailedTranscriptUnit';
 import { MessageItem } from '@/components/MessageItem';
 import {
   CompactTranscriptRows,
   OpenCompactToolRow,
 } from '@/components/mission-control/views/CompactTranscriptEntries';
 import { MouseRowSourceUnit } from '@/components/mouse/MouseRowSources';
-import {
-  renderDetailedTool,
-  renderDetailedUnit,
-} from '@/components/StaticDetailedTranscriptPanel';
 import { MissionToolsMissionContext } from '@/components/tools/implementations/MissionAgentTools';
 import { ToolRowLineText, ToolRunLineText } from '@/components/ToolSummaryRow';
+import {
+  FOLDED_FOLD_MARK,
+  OPEN_FOLD_MARK,
+  TOOL_OUTPUT_PREVIEW_LINES,
+} from '@/components/transcript-rows/constants';
 import {
   LeadChatRowKind,
   LeadChatUnitKind,
 } from '@/components/transcript-rows/enums';
 import type {
+  LeadChatApprovals,
   LeadChatDrawnRowsHandler,
   LeadChatSegment,
   LeadChatUnit,
 } from '@/components/transcript-rows/types';
-import { getLeadChatNewerLabel } from '@/components/transcript-rows/utils';
+import { getLeadChatNewerRule } from '@/components/transcript-rows/utils';
 import { useRepaintOnThemeChange } from '@/hooks/useRepaintOnThemeChange';
 import { getI18n } from '@/i18n';
 import { getSettingsService } from '@/services/SettingsService';
-import { getThemeEngine } from '@/theme/ThemeEngine';
-import { displayWidth } from '@/utils/displayWidth';
+import { TOOL_RESULT_INDENT } from '@/utils/constants';
+import { isAwaitingReview } from '@/utils/toolOutputGrouping';
 import { isLiveToolExecutionForTranscript } from '@/utils/transcriptLiveness';
 import { renderTranscriptUnit } from '@/utils/transcriptRenderPlan';
-
-// The mark a row that a click opens or folds starts with.
-const FOLDED_FOLD_MARK = '▸';
-const OPEN_FOLD_MARK = '▾';
 
 /** A row's ▸ or ▾ where a click opens or folds it. */
 function foldMarkOf(unit: {
@@ -51,14 +54,21 @@ function foldMarkOf(unit: {
 }
 
 /** What a unit of the lead chat draws, whole. */
-function LeadChatUnitBody({
+export function LeadChatUnitBody({
   unit,
   width,
   awaitingApproval,
+  printed = false,
 }: {
   unit: LeadChatUnit;
   width: number;
-  awaitingApproval: boolean;
+  awaitingApproval: LeadChatApprovals;
+  /**
+   * Drawn into the printed Ctrl+O Detailed view, which lists every call: a
+   * search's list stays capped, and a command keeps Execute's own last
+   * lines, as a printed row neither opens further nor scrolls.
+   */
+  printed?: boolean;
 }) {
   const t = getI18n().t;
   // The main chat's units inset their text as they do there.
@@ -91,6 +101,10 @@ function LeadChatUnitBody({
       );
     case LeadChatUnitKind.ToolDetail: {
       const running = isLiveToolExecutionForTranscript(unit.tool);
+      const awaiting =
+        typeof awaitingApproval === 'boolean'
+          ? awaitingApproval
+          : isAwaitingReview(unit.tool, awaitingApproval);
       const indent = unit.indent ?? 0;
       const innerWidth = Math.max(1, width - indent);
       return (
@@ -109,22 +123,41 @@ function LeadChatUnitBody({
             hideHeader: true,
             showInputOnlyResult: unit.mainChat,
             showHeaderInput: unit.showInput,
-            // An opened call is its whole output; only Ctrl+O Detailed,
-            // which lists every call, caps a search's list.
-            listAllResults: true,
+            // Shown all, it draws every line, not Execute's own last 200.
+            outputLineLimit: printed
+              ? undefined
+              : unit.cutOutputLines === undefined
+                ? Number.POSITIVE_INFINITY
+                : TOOL_OUTPUT_PREVIEW_LINES,
+            listAllResults: !printed,
           })}
+          {/* Last before the after-hooks, where a click on it is read. */}
+          {unit.cutOutputLines === undefined ? null : (
+            <Box marginLeft={TOOL_RESULT_INDENT}>
+              <Text color={COLORS.text.muted} wrap="truncate-end">
+                {`${FOLDED_FOLD_MARK} ${t(
+                  'common:toolDisplay.execute.showAllLines',
+                  { count: unit.cutOutputLines }
+                )}`}
+              </Text>
+            </Box>
+          )}
           {unit.hooks ? (
             <AssociatedHooksSummary
               hooks={unit.hooks.after}
               contentWidth={contentWidth}
             />
           ) : null}
+          {/* A queued call has not started, as when its batch waits on another call's approval. */}
           {running ? (
             <Text color={COLORS.text.muted} wrap="truncate-end">
               {`  ${
-                awaitingApproval
+                awaiting
                   ? t('common:workstreamControl.toolAwaitingApproval')
-                  : t('common:workstreamControl.toolRunning')
+                  : unit.tool.executionPhase ===
+                      ToolExecutionLifecyclePhase.Queued
+                    ? t('common:workstreamControl.toolQueued')
+                    : t('common:workstreamControl.toolRunning')
               }`}
             </Text>
           ) : null}
@@ -236,7 +269,7 @@ function LeadChatUnitContent({
 }: {
   unit: LeadChatUnit;
   width: number;
-  awaitingApproval: boolean;
+  awaitingApproval: LeadChatApprovals;
 }) {
   const body = (
     <LeadChatUnitBody
@@ -318,7 +351,7 @@ function LeadChatUnitRows({
 }: {
   segment: LeadChatSegment;
   width: number;
-  awaitingApproval: boolean;
+  awaitingApproval: LeadChatApprovals;
   onDrawnRows: LeadChatDrawnRowsHandler;
 }) {
   const ref = useRef<DOMElement>(null);
@@ -395,7 +428,7 @@ export const LeadChatSegmentRows = memo(
   }: {
     segment: LeadChatSegment;
     width: number;
-    awaitingApproval: boolean;
+    awaitingApproval: LeadChatApprovals;
     /** Changes when settings what it draws reads, such as Show hook output, do. */
     repaintKey?: number;
     onDrawnRows: LeadChatDrawnRowsHandler;
@@ -444,16 +477,13 @@ export function NewerLinesNotice({
   count: number;
 }) {
   useRepaintOnThemeChange();
-  const label = ` ${getLeadChatNewerLabel(count)} `;
-  const colors = getThemeEngine().getMcColors();
+  const { label, before, after } = getLeadChatNewerRule(width, count);
   return (
     <Box width={width} height={1} flexShrink={0} overflow="hidden">
       <Text wrap="truncate">
-        <Text color={colors.border}>
-          {'─'.repeat(Math.max(0, width - displayWidth(label) - 1))}
-        </Text>
-        <Text color={colors.tertiary}>{label}</Text>
-        <Text color={colors.border}>─</Text>
+        <Text color={COLORS.border}>{'─'.repeat(before)}</Text>
+        <Text color={COLORS.text.muted}>{` ${label} `}</Text>
+        <Text color={COLORS.border}>{'─'.repeat(after)}</Text>
       </Text>
     </Box>
   );

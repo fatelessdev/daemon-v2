@@ -10,7 +10,11 @@ import {
   stripWrappingQuotes,
   wordHasUnprovenSpelling,
 } from './normalizeExecutableToken';
-import { splitCommands } from './splitCommands';
+import {
+  shellSyntaxIndices,
+  shellSyntaxMask,
+  splitCommands,
+} from './splitCommands';
 import { CommandSegment } from './types';
 
 /**
@@ -19,36 +23,18 @@ import { CommandSegment } from './types';
  * returned tokens (callers decide whether to strip them).
  */
 export function tokenizeRespectingQuotes(segment: string): string[] {
+  const syntax = shellSyntaxMask(segment);
   const words: string[] = [];
   let current = '';
-  let inSingleQuotes = false;
-  let inDoubleQuotes = false;
-  let i = 0;
 
-  while (i < segment.length) {
+  for (let i = 0; i < segment.length; i++) {
     const char = segment.charAt(i);
-
-    if (char === '\\' && i < segment.length - 1) {
-      current += char + segment[i + 1];
-      i += 2;
-      continue;
-    }
-
-    if (char === "'" && !inDoubleQuotes) {
-      inSingleQuotes = !inSingleQuotes;
-      current += char;
-    } else if (char === '"' && !inSingleQuotes) {
-      inDoubleQuotes = !inDoubleQuotes;
-      current += char;
-    } else if (/\s/.test(char) && !inSingleQuotes && !inDoubleQuotes) {
-      if (current) {
-        words.push(current);
-        current = '';
-      }
+    if (syntax[i] && /\s/.test(char)) {
+      if (current) words.push(current);
+      current = '';
     } else {
       current += char;
     }
-    i++;
   }
 
   if (current) {
@@ -59,39 +45,17 @@ export function tokenizeRespectingQuotes(segment: string): string[] {
 }
 
 /**
- * Index of the first character at or after `from` that `matches` and that the
- * shell would read as syntax rather than literal text, or -1 when the token
- * has none. Quoted and backslash-escaped characters are literal.
+ * Find the next matching syntax character, or -1. `from` is zero or a known
+ * unquoted boundary just past the operator or literal target already read.
  */
 export function findUnquotedIndex(
   word: string,
   from: number,
   matches: (char: string) => boolean
 ): number {
-  let inSingleQuotes = false;
-  let inDoubleQuotes = false;
-
-  for (let i = from; i < word.length; i++) {
-    const char = word.charAt(i);
-
-    if (char === '\\' && i + 1 < word.length) {
-      i++;
-      continue;
-    }
-
-    if (char === "'" && !inDoubleQuotes) {
-      inSingleQuotes = !inSingleQuotes;
-      continue;
-    }
-
-    if (char === '"' && !inSingleQuotes) {
-      inDoubleQuotes = !inDoubleQuotes;
-      continue;
-    }
-
-    if (!inSingleQuotes && !inDoubleQuotes && matches(char)) return i;
+  for (const i of shellSyntaxIndices(word, from)) {
+    if (matches(word.charAt(i))) return i;
   }
-
   return -1;
 }
 

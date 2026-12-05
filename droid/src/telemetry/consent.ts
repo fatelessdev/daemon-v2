@@ -41,3 +41,24 @@ export function announceAuthChange(
   manager.notifyAuthRefreshed();
   return fromBackend;
 }
+
+/**
+ * Re-reads consent against `manager`'s org policy: once it has loaded
+ * authoritatively, its `telemetry` block (`{}` when it sets none) replaces
+ * the startup read of the org level. Read from the manager's authority
+ * snapshot rather than the org level `SettingsService` caches, which can
+ * lag a late authoritative load.
+ */
+export function refreshFactoryTelemetryConsentFrom(
+  manager: Pick<
+    SettingsManager,
+    'isOrgPolicyAuthoritative' | 'getOrgAuthoritySnapshot'
+  >
+): void {
+  refreshFactoryTelemetryConsent(
+    manager.isOrgPolicyAuthoritative()
+      ? (manager.getOrgAuthoritySnapshot().orgSettings?.general?.telemetry ??
+          {})
+      : undefined
+  );
+}

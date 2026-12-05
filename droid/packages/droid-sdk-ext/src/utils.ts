@@ -8,6 +8,8 @@ import {
   PeerProtocolTooOldError,
   ProtocolError,
 } from '@factory/droid-sdk-core/errors';
+import { DaemonInitializeSessionToolListConflictDataSchema } from '@factory/droid-sdk-core/protocol/daemon';
+import { SETTINGS_UPDATED_STATED_FIELDS } from '@factory/droid-sdk-core/protocol/droid';
 import {
   JsonRpcErrorCode,
   PeerProtocolTooOldErrorDataSchema,
@@ -18,14 +20,24 @@ import {
   type SessionSettings,
 } from '@factory/droid-sdk-core/sessions';
 
-import { SDK_TAG, SDK_VERSION } from './constants.js';
+import {
+  DROID_INSTALL_URL,
+  SDK_MINIMUM_DROID_VERSION,
+  SDK_TAG,
+  SDK_VERSION,
+} from './constants.js';
 import { AuthenticationError, ConnectionError } from './errors.js';
-import { ToolSelectionOverridesSchema } from './schemas/sdk-local/schema.js';
+import {
+  ToolSelectionOverridesSchema,
+  type SettingsUpdatedPayload,
+} from './schemas/sdk-local/schema.js';
 
+import type { UpdateSessionSettingsOptions } from './daemon-resources.js';
 import type {
   CreateSessionOptions,
   ResumeSessionOptions,
 } from './daemon-sessions-resource.js';
+import type { ListToolsOptions } from './session.js';
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
 
 export function isRecord(value: unknown): value is Record<string, unknown> {
@@ -48,7 +60,23 @@ export function mergeSessionSettings(
   return SessionSettingsSchema.parse(merged);
 }
 
-type SessionOptions = Partial<CreateSessionOptions> & ResumeSessionOptions;
+/**
+ * The settings of a `SETTINGS_UPDATED` notification as a patch for
+ * `mergeSessionSettings`, with each stated setting it leaves out cleared.
+ * @internal
+ */
+export function settingsUpdatePatch(
+  update: SettingsUpdatedPayload
+): Record<string, unknown> {
+  const patch: Record<string, unknown> = withoutUndefined({ ...update });
+  for (const name of SETTINGS_UPDATED_STATED_FIELDS) patch[name] ??= null;
+  return patch;
+}
+
+type SessionOptions = Omit<
+  Partial<CreateSessionOptions> & ResumeSessionOptions,
+  MovedOption
+>;
 
 /**
  * Removes the properties of `value` that are undefined, and returns it.
@@ -62,28 +90,81 @@ export function withoutUndefined<T extends object>(value: T): T {
 }
 
 /**
+ * A Factory API key as droid and Factory compare it: without the whitespace
+ * around it, which droid drops from its own key. Whitespace inside it is left
+ * unchanged. A missing key becomes an empty one.
+ * @internal
+ */
+export function apiKeyAsSent(apiKey: string | undefined): string {
+  return (apiKey ?? '').trim();
+}
+
+const TO_CONFIGURE =
+  'Pass it to configure() before the first createSession(), resumeSession(), run(), listSessions() or listModels()';
+
+/**
+ * The options 0.11 took on each call to choose the droid that call ran on and
+ * how it reached it, each with where it went. 0.12 chooses the droid once for
+ * the process, so a call that still gave one would run on another droid, key
+ * or binary than it named. The other removed options (`observability`,
+ * `machineId` and `sessionSource`) choose none of those and are ignored.
+ */
+const MOVED_OPTIONS = {
+  apiKey: `apiKey is no longer an option of a local call, which uses the key of the droid it runs on. ${TO_CONFIGURE}, to startDaemon(), or to connectToDaemon() as auth.apiKey. createSession() and run() still take it with environment, for the Computer they launch.`,
+  execPath: `execPath is no longer an option of a call: it chooses the droid this process starts. ${TO_CONFIGURE}, or to startDaemon(). A Computer runs its own droid.`,
+  env: `env is no longer an option of a call: it is the environment of the droid this process starts. ${TO_CONFIGURE}, or to startDaemon(). A Computer runs its own droid.`,
+  execArgs:
+    'execArgs is no longer an option: a session takes the `--settings` file as runtimeSettingsPath; import from @factory/droid-sdk/exec to keep starting droid exec with execArgs.',
+  transport:
+    "transport is no longer an option: a call reaches its droid over the connection the SDK opens, to the droid the shorthands share, one startDaemon() starts, one connectToDaemon() attaches to, or a Computer's. Import from @factory/droid-sdk/exec to keep using a transport of your own.",
+};
+
+/** An option 0.11 took on each call and 0.12 refuses there. */
+export type MovedOption = keyof typeof MOVED_OPTIONS;
+
+/** Types every moved option so that no call can give it a value. */
+export type WithoutMovedOptions = { [Option in MovedOption]?: never };
+
+/**
+ * Throws when `options` gives a moved option a value, except `taken`, which
+ * the call uses itself. The types refuse them, but a JavaScript caller can
+ * still pass one, and it would otherwise be dropped without a word. The error
+ * names the option and never its value, which can be an API key.
+ * @internal
+ */
+export function refuseMovedOptions(options: object, taken?: MovedOption): void {
+  for (const [option, moved] of Object.entries(MOVED_OPTIONS)) {
+    if (option !== taken && Reflect.get(options, option) !== undefined) {
+      throw new DroidClientError(moved, { option });
+    }
+  }
+}
+
+/**
+ * `restrictToolIds` as a create and a settings update take it: absent, or a
+ * list of at least one tool. The refusal names the option.
+ */
+function readAllowOnlyList(restrictToolIds: string[] | undefined) {
+  return ToolSelectionOverridesSchema.pick({ restrictToolIds: true }).parse({
+    restrictToolIds,
+  }).restrictToolIds;
+}
+
+/**
  * The options of `sessions.create()` and `sessions.resume()` that `options`
  * gives, each read by name, once. Object rest and spread copy own enumerable
  * properties only, so they drop an option that a getter or a prototype defines.
- * `execArgs` and an empty `restrictToolIds` are refused here, before anything
- * starts or is allocated.
+ * A moved option other than `taken` and an empty `restrictToolIds` are refused
+ * here, before anything starts or is allocated.
  */
 export function readSessionOptions<T extends SessionOptions>(
-  options: T
+  options: T,
+  taken?: MovedOption
 ): { [Name in keyof SessionOptions]-?: T[Name] } {
-  // Gone from the type, but a JavaScript caller can still pass it, and its
-  // `--settings` file would otherwise be dropped without a word.
-  if ((options as { execArgs?: unknown }).execArgs !== undefined) {
-    throw new DroidClientError(
-      'execArgs is no longer an option: pass the `--settings` file as runtimeSettingsPath, or import from @factory/droid-sdk/exec to keep starting droid exec with execArgs.',
-      { option: 'execArgs' }
-    );
-  }
+  refuseMovedOptions(options, taken);
   // Sending the list would refuse an empty one too, but only after an
   // environment session has launched its Computer.
-  const { restrictToolIds } = ToolSelectionOverridesSchema.pick({
-    restrictToolIds: true,
-  }).parse({ restrictToolIds: options.restrictToolIds });
+  const restrictToolIds = readAllowOnlyList(options.restrictToolIds);
   return withoutUndefined({
     abortSignal: options.abortSignal,
     askUserHandler: options.askUserHandler,
@@ -100,6 +181,7 @@ export function readSessionOptions<T extends SessionOptions>(
     modelId: options.modelId,
     nonBlockingAskUserHandler: options.nonBlockingAskUserHandler,
     permissionHandler: options.permissionHandler,
+    preloadToolIds: options.preloadToolIds,
     privacyLevel: options.privacyLevel,
     reasoningEffort: options.reasoningEffort,
     restrictToolIds,
@@ -108,11 +190,57 @@ export function readSessionOptions<T extends SessionOptions>(
     specModeModelId: options.specModeModelId,
     specModeReasoningEffort: options.specModeReasoningEffort,
     structuredOutputFormat: options.structuredOutputFormat,
+    subagentsInheritSystemPrompt: options.subagentsInheritSystemPrompt,
     systemPrompt: options.systemPrompt,
     tags: options.tags,
     title: options.title,
     worktree: options.worktree,
   } satisfies Record<keyof SessionOptions, unknown>);
+}
+
+/**
+ * The settings `updateSettings()` sends for `options`, each read by name,
+ * once, as `readSessionOptions` reads a create's. An allow-only list is read
+ * as a create reads it, so an empty one is refused here, before anything is
+ * sent: Droid takes an empty list to mean "unrestricted", which a caller asks
+ * for with `null`.
+ * @internal
+ */
+export function readSettingsUpdate(options: UpdateSessionSettingsOptions) {
+  const list = options.restrictToolIds;
+  const restrictToolIds = list === null ? [] : readAllowOnlyList(list);
+  return withoutUndefined({
+    autonomyLevel: options.autonomyLevel,
+    compactionThresholdCheckEnabled: options.compactionThresholdCheckEnabled,
+    disabledToolIds: options.disabledToolIds,
+    interactionMode: options.interactionMode,
+    missionSettings: options.missionSettings,
+    modelId: options.modelId,
+    reasoningEffort: options.reasoningEffort,
+    restrictToolIds,
+    specModeModelId: options.specModeModelId,
+    specModeReasoningEffort: options.specModeReasoningEffort,
+    tags: options.tags,
+  } satisfies Record<keyof UpdateSessionSettingsOptions, unknown>);
+}
+
+/**
+ * The options `listTools()` sends for `options`, each read by name, once.
+ * @internal
+ */
+export function readListToolsOptions(options: ListToolsOptions) {
+  return withoutUndefined({
+    autonomyLevel: options.autonomyLevel,
+    depth: options.depth,
+    disabledToolIds: options.disabledToolIds,
+    includeSchemas: options.includeSchemas,
+    interactionMode: options.interactionMode,
+    modelId: options.modelId,
+    restrictToolIds: options.restrictToolIds,
+    skipPermissionsUnsafe: options.skipPermissionsUnsafe,
+    specModeModelId: options.specModeModelId,
+    toolIds: options.toolIds,
+  } satisfies Record<keyof ListToolsOptions, unknown>);
 }
 
 /**
@@ -136,13 +264,81 @@ export function restrictToolIdsMismatch(
   ) {
     return undefined;
   }
+  return restrictToolIdsError(requested, applied);
+}
+
+/**
+ * The one error for a session whose tools are not known to be limited to
+ * the restrictToolIds a create named, whether the session reports another
+ * list or the daemon refused to join it. `applied` is undefined when no
+ * list was reported, so all the error can say is that the list could not be
+ * verified.
+ */
+function restrictToolIdsError(
+  requested: readonly string[],
+  applied: readonly string[] | undefined,
+  cause?: unknown
+): ProtocolError {
   return new ProtocolError(
-    'The session does not report the restrictToolIds it was created with, so its tools are not known to be limited to them.',
+    applied === undefined
+      ? 'Could not verify that the session runs with the restrictToolIds this create named, so its tools are not known to be limited to them.'
+      : 'The session does not run with the restrictToolIds this create named, so its tools are not known to be limited to them.',
     {
       option: 'restrictToolIds',
       requestedToolIds: requested,
       appliedToolIds: applied,
+      ...(cause !== undefined && { cause }),
     }
+  );
+}
+
+/**
+ * The daemon's refusal of a create that would join a running session whose
+ * tools go beyond the restrictToolIds it named, as the `ProtocolError` that
+ * {@link restrictToolIdsMismatch} raises, caused by the refusal. Any other
+ * failure returns `undefined`.
+ * @internal
+ */
+export function restrictToolIdsRefusal(
+  error: unknown
+): ProtocolError | undefined {
+  if (
+    !(error instanceof JsonRpcRequestError) ||
+    error.error.code !== JsonRpcErrorCode.CONFLICT
+  ) {
+    return undefined;
+  }
+  const refusal = DaemonInitializeSessionToolListConflictDataSchema.safeParse(
+    error.error.data
+  );
+  if (!refusal.success || refusal.data.option !== 'restrictToolIds') {
+    return undefined;
+  }
+  return restrictToolIdsError(
+    refusal.data.requestedToolIds,
+    refusal.data.appliedToolIds,
+    error
+  );
+}
+
+/**
+ * The error for a session that does not report the
+ * `subagentsInheritSystemPrompt` a create asked for, and nothing for one that
+ * does or for a create that named no choice. A session reports nothing for
+ * the default. A create that joins an open of its session already in progress
+ * gets the session that open started, under that open's choice.
+ * @internal
+ */
+export function subagentsInheritSystemPromptMismatch(
+  requested: boolean | undefined,
+  applied: boolean | undefined
+): ProtocolError | undefined {
+  if (requested === undefined || requested === (applied ?? false)) {
+    return undefined;
+  }
+  return new ProtocolError(
+    'The session does not report the subagentsInheritSystemPrompt this create asked for, so its Task subagents do not follow that choice.',
+    { option: 'subagentsInheritSystemPrompt', requested, applied }
   );
 }
 
@@ -160,21 +356,20 @@ export interface TooOldDroid {
 
 /**
  * The error for a droid that reports a protocol below what this SDK needs,
- * or none, in the words of whoever knows what that droid is.
+ * or none, in the words of whoever knows what that droid is. It names the
+ * droid release to install; the protocols stay in its metadata, since
+ * `droid --version` prints a release, not a protocol.
  * @internal
  */
 export function droidTooOld(
   refusal: PeerProtocolTooOldError,
   { droid, update }: TooOldDroid
 ): ConnectionError {
-  const reported =
-    refusal.peerProtocolVersion === undefined
-      ? 'it reports no protocol'
-      : `it reports protocol ${refusal.peerProtocolVersion}`;
   return new ConnectionError(
-    `${droid} is too old for this SDK: ${reported}, and @factory/droid-sdk ${SDK_VERSION} needs ${refusal.minimumProtocolVersion} or newer. ${update}`,
+    `${droid} is too old for @factory/droid-sdk ${SDK_VERSION}, which needs droid ${SDK_MINIMUM_DROID_VERSION} or newer. ${update}`,
     {
       cause: refusal,
+      minimumDroidVersion: SDK_MINIMUM_DROID_VERSION,
       minimumFactoryProtocolVersion: refusal.minimumProtocolVersion,
       peerFactoryProtocolVersion: refusal.peerProtocolVersion,
     }
@@ -207,8 +402,7 @@ export function floorRefusal(error: JsonRpcError): ConnectionError | undefined {
     ),
     {
       droid: `The droid that would serve this session${droidPath ? ` (\`${droidPath}\`)` : ''}`,
-      update:
-        "Update droid on the daemon's machine, or point that daemon at a newer one with --droid-path, FACTORY_DROID_BINARY or PATH. A droid that is already running keeps its version until its session is closed.",
+      update: `Update droid on the daemon's machine (${DROID_INSTALL_URL}), or point that daemon at a newer one with --droid-path, FACTORY_DROID_BINARY or PATH. A droid that is already running keeps its version until its session is closed.`,
     }
   );
 }

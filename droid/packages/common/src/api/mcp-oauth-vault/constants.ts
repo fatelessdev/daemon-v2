@@ -16,6 +16,13 @@ export const MCP_OAUTH_VAULT_REDIRECT_URI_MAX_LENGTH = 2048;
  */
 export const MCP_OAUTH_VAULT_STATE_PREFIX = 'vault.';
 
+/**
+ * Query a client sends to have the vault server list include the member's
+ * user servers (cloud). Clients from before `origin` omit it, so they still
+ * get only organization servers and never show a user server as one.
+ */
+export const MCP_OAUTH_VAULT_INCLUDE_PERSONAL_QUERY = 'includePersonal=true';
+
 /** Longest client ID an organization OAuth client accepts. */
 export const MCP_OAUTH_CLIENT_ID_MAX_LENGTH = 2048;
 

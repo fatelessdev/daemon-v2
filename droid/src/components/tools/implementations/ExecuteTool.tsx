@@ -87,6 +87,13 @@ export const ExecuteTool: ToolComponent & {
     }));
   },
 
+  getOutputLineCount(props: ToolDisplayOverrideProps): number | undefined {
+    const resultText = toolResultDisplayText(props.result);
+    return resultText.trim() === ''
+      ? undefined
+      : getTextLineWindow(filterExitCodeZeroFromDisplay(resultText)).totalLines;
+  },
+
   getHeaderParts(
     input: Record<string, unknown>,
     partsWidth: number,
@@ -220,7 +227,12 @@ export const ExecuteTool: ToolComponent & {
     );
   },
 
-  renderDetailedView({ result, isError, progressUpdates }: ToolComponentProps) {
+  renderDetailedView({
+    result,
+    isError,
+    progressUpdates,
+    outputLineLimit,
+  }: ToolComponentProps) {
     const resultText = toolResultDisplayText(result);
 
     // Show streaming updates if no final result yet
@@ -267,6 +279,18 @@ export const ExecuteTool: ToolComponent & {
 
     // Filter out exit code 0 from UI display (keep in message history for LLM)
     const filteredText = filterExitCodeZeroFromDisplay(resultText);
+
+    if (outputLineLimit !== undefined) {
+      return (
+        <MouseRowSourceText
+          text={
+            getTextLineWindow(filteredText, { maxLines: outputLineLimit })
+              .displayText
+          }
+          color={isError ? COLORS.error : COLORS.text.primary}
+        />
+      );
+    }
 
     if (isError) {
       return (

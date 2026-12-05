@@ -3,6 +3,11 @@ import { Box, Text } from 'ink';
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 
+import {
+  getTruncatedItemsCount,
+  isOmittedLinesMarker,
+} from '@factory/utils/text';
+
 import { getThemedColors } from '@/components/chat/themedColors';
 import { wrapStyledTextToPhysicalRows } from '@/components/chat/wrapText';
 import { useLanguageFromFilePath } from '@/hooks/useLanguageFromFilePath';
@@ -147,6 +152,56 @@ interface ChangeBlock {
 }
 
 /**
+ * The runs of `diffLines` that are contiguous in the file: split at each
+ * marker for lines the diff leaves out, and wherever line numbers skip.
+ */
+function splitContiguousRuns(diffLines: readonly DiffLine[]): DiffLine[][] {
+  const runs: DiffLine[][] = [];
+  let run: DiffLine[] = [];
+  let lastOld: number | undefined;
+  let lastNew: number | undefined;
+  const endRun = () => {
+    if (run.length > 0) runs.push(run);
+    run = [];
+    lastOld = undefined;
+    lastNew = undefined;
+  };
+  for (const line of diffLines) {
+    if (isOmittedLinesMarker(line)) {
+      endRun();
+      continue;
+    }
+    const old = line.type === 'added' ? undefined : line.lineNumber?.old;
+    const next = line.type === 'removed' ? undefined : line.lineNumber?.new;
+    if (
+      (old !== undefined && lastOld !== undefined && old !== lastOld + 1) ||
+      (next !== undefined && lastNew !== undefined && next !== lastNew + 1)
+    ) {
+      endRun();
+    }
+    run.push(line);
+    lastOld = old ?? lastOld;
+    lastNew = next ?? lastNew;
+  }
+  endRun();
+  return runs;
+}
+
+/** A hunk of contiguous `lines`, its ranges read from their numbers. */
+function toChangeBlock(lines: DiffLine[]): ChangeBlock {
+  const oldLines = lines.filter((line) => line.type !== 'added');
+  const newLines = lines.filter((line) => line.type !== 'removed');
+  return {
+    oldStart:
+      oldLines.find((line) => line.lineNumber?.old)?.lineNumber?.old ?? 1,
+    oldCount: oldLines.filter((line) => line.lineNumber?.old).length,
+    newStart:
+      newLines.find((line) => line.lineNumber?.new)?.lineNumber?.new ?? 1,
+    newCount: newLines.filter((line) => line.lineNumber?.new).length,
+    lines,
+  };
+}
+/**
  * Renders a traditional unified diff format like git diff
  * Shows line range headers and uses simple text colors
  */
@@ -160,130 +215,59 @@ export function UnifiedDiffRenderer({
 
   const language = useLanguageFromFilePath(filePath);
 
-  // Group changes into blocks with context
+  // Hunks of changes with up to three lines of context each, as git draws
+  // them. A hunk never spans lines the diff leaves out, so its range and
+  // context stay those of contiguous file lines.
   const changeBlocks = useMemo(() => {
+    const contextSize = 3;
     const blocks: ChangeBlock[] = [];
-    let currentBlock: ChangeBlock | null = null;
-    const contextSize = 3; // Number of context lines before/after changes
-
-    // Helper to finalize a block and add it to blocks array
-    const finalizeBlock = () => {
-      if (currentBlock && currentBlock.lines.length > 0) {
-        blocks.push(currentBlock);
-      }
-    };
-
-    // Helper to start a new block
-    const startNewBlock = (line: DiffLine) => {
-      // Find the first line with a line number to use as the start
-      const oldStart = line.lineNumber?.old || 1;
-      const newStart = line.lineNumber?.new || 1;
-
-      currentBlock = {
-        oldStart,
-        oldCount: 0,
-        newStart,
-        newCount: 0,
-        lines: [],
+    for (const run of splitContiguousRuns(diffLines)) {
+      const changed = run.flatMap((line, index) =>
+        line.type === 'unchanged' ? [] : [index]
+      );
+      let hunk: { start: number; end: number } | undefined;
+      const pushHunk = () => {
+        if (hunk)
+          blocks.push(toChangeBlock(run.slice(hunk.start, hunk.end + 1)));
       };
-    };
+      for (const index of changed) {
+        const start = Math.max(0, index - contextSize);
+        const end = Math.min(run.length - 1, index + contextSize);
+        // Context that meets or overlaps the previous hunk's joins it.
+        if (hunk && start <= hunk.end + 1) {
+          hunk.end = end;
+        } else {
+          pushHunk();
+          hunk = { start, end };
+        }
+      }
+      pushHunk();
+    }
 
-    // First pass: identify change regions (added/removed lines)
-    const changeRegions: { start: number; end: number }[] = [];
-    let currentRegionStart = -1;
-
-    diffLines.forEach((line, i) => {
-      // Separator lines belong to no change region
-      if (!line.lineNumber && line.content.includes('unchanged lines')) {
+    // A diff cut short ends with a marker saying how many lines it dropped.
+    // It belongs to no hunk, so it follows the last hunk drawn before it.
+    const position = new Map(diffLines.map((line, index) => [line, index]));
+    diffLines.forEach((line, index) => {
+      if (
+        !isOmittedLinesMarker(line) ||
+        getTruncatedItemsCount(line.content) === undefined
+      ) {
         return;
       }
-
-      if (line.type === 'added' || line.type === 'removed') {
-        if (currentRegionStart === -1) {
-          currentRegionStart = i;
-        }
-      } else if (currentRegionStart !== -1) {
-        changeRegions.push({ start: currentRegionStart, end: i - 1 });
-        currentRegionStart = -1;
-      }
+      const before = blocks.findLast(
+        (block) => (position.get(block.lines.at(-1)!) ?? -1) < index
+      );
+      if (before) before.lines.push(line);
+      else blocks[0]?.lines.unshift(line);
     });
 
-    // Handle the last region if it exists
-    if (currentRegionStart !== -1) {
-      changeRegions.push({
-        start: currentRegionStart,
-        end: diffLines.length - 1,
-      });
-    }
-
-    // Second pass: create blocks with context. When there are no change
-    // regions the diff has no edits, so no blocks are produced and the
-    // renderer shows the no-changes state instead of a fabricated hunk.
-    if (changeRegions.length > 0) {
-      // Process each change region with context
-      changeRegions.forEach((region, _regionIndex) => {
-        const contextStart = Math.max(0, region.start - contextSize);
-        const contextEnd = Math.min(
-          diffLines.length - 1,
-          region.end + contextSize
-        );
-
-        // Always create a new block for each change region
-        finalizeBlock();
-
-        // Find the first line with a line number to use as the start
-        let firstLineWithNumber = contextStart;
-        while (firstLineWithNumber <= contextEnd) {
-          const line = diffLines[firstLineWithNumber];
-          if (line.lineNumber?.old || line.lineNumber?.new) {
-            break;
-          }
-          firstLineWithNumber++;
-        }
-
-        // If we found a line with a number, use it as the start
-        if (firstLineWithNumber <= contextEnd) {
-          startNewBlock(diffLines[firstLineWithNumber]);
-        } else {
-          // Fallback to the context start
-          startNewBlock(diffLines[contextStart]);
-        }
-
-        // Add lines to the current block
-        for (let i = contextStart; i <= contextEnd; i++) {
-          const line = diffLines[i];
-
-          // Skip separator lines
-          if (!line.lineNumber && line.content.includes('unchanged lines')) {
-            continue;
-          }
-
-          currentBlock!.lines.push(line);
-
-          // Update line counts
-          if (line.type === 'unchanged' || line.type === 'removed') {
-            if (line.lineNumber?.old) currentBlock!.oldCount++;
-          }
-
-          if (line.type === 'unchanged' || line.type === 'added') {
-            if (line.lineNumber?.new) currentBlock!.newCount++;
-          }
-        }
-      });
-    }
-
-    finalizeBlock();
-
-    // Pre-compute keys for performance optimization
-    const blocksWithKeys = blocks.map((block, blockIndex) => ({
+    return blocks.map((block, blockIndex) => ({
       ...block,
       blockKey: `unified-block-${blockIndex}`,
       lineKeys: block.lines.map(
         (_, lineIndex) => `unified-line-${blockIndex}-${lineIndex}`
       ),
     }));
-
-    return blocksWithKeys;
   }, [diffLines]);
 
   if (changeBlocks.length === 0) {

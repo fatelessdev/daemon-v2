@@ -16,6 +16,10 @@ interface UsePromptStashParams {
 /** A send's stash, waiting for that send to settle before it comes back. */
 interface PendingRestore {
   parkedId: number;
+  /** Set while only a pulled prompt in the composer stands in the way */
+  retry?: () => void;
+  /** Set once a pulled prompt is seen in the composer, until it empties */
+  pulled?: boolean;
 }
 
 interface RestoreWatch {
@@ -37,7 +41,10 @@ function finishRestore(store: ComposerStore, pending: PendingRestore): void {
 }
 
 // Text in the composer while a stash waits on this conversation's shelf
-// means the user moved on: it stays parked.
+// means the user moved on: it stays parked. A pulled prompt is not typing
+// until the user changes it. Once the composer is empty again, the restore
+// goes on only if taking the pull back emptied it, as when the queue refuses
+// the pull; sending or deleting the prompt ends it.
 function watchRestore(store: ComposerStore, pending: PendingRestore): void {
   const existing = restoreWatches.get(store);
   if (existing) {
@@ -47,11 +54,26 @@ function watchRestore(store: ComposerStore, pending: PendingRestore): void {
   const watch: RestoreWatch = { pending: new Set([pending]), unsubscribe() {} };
   restoreWatches.set(store, watch);
   watch.unsubscribe = store.subscribe(() => {
-    if (isComposerDraftEmpty(store.getState().active)) return;
-    for (const waiting of watch.pending) {
-      if (store.parkedInPlaceOf(waiting.parkedId) !== undefined) {
-        finishRestore(store, waiting);
+    const empty = isComposerDraftEmpty(store.getState().active);
+    const onlyPulled = store.holdsOnlyPulled();
+    if (!empty && onlyPulled) {
+      for (const waiting of watch.pending) {
+        if (store.parkedInPlaceOf(waiting.parkedId) !== undefined) {
+          waiting.pulled = true;
+        }
       }
+      return;
+    }
+    for (const waiting of watch.pending) {
+      if (store.parkedInPlaceOf(waiting.parkedId) === undefined) continue;
+      if (!empty || ((waiting.retry || waiting.pulled) && !onlyPulled)) {
+        finishRestore(store, waiting);
+        continue;
+      }
+      waiting.pulled = false;
+      const { retry } = waiting;
+      waiting.retry = undefined;
+      retry?.();
     }
   });
 }
@@ -85,6 +107,23 @@ export function usePromptStash({ composerStore }: UsePromptStashParams): {
   }, []);
 
   const promptStash = useMemo<PromptStashController>(() => {
+    const announceParked = () => {
+      showNotice(getI18n().t('common:chatInput.draftStashed'));
+    };
+    // A blank draft parked only for a paste still loading leaves the shelf
+    // if the paste brings nothing, so it is announced once the paste keeps it.
+    const announceParkedOnceKept = () => {
+      const parked = composerStore.getState().shelf.at(-1);
+      if (!parked || !isComposerDraftEmpty(parked)) {
+        announceParked();
+        return;
+      }
+      composerStore.whenLoaded(parked.id, () => {
+        if (composerStore.getState().shelf.some(({ id }) => id === parked.id)) {
+          announceParked();
+        }
+      });
+    };
     const unpark = (announce: boolean): boolean => {
       if (!composerStore.unpark()) {
         return false;
@@ -106,7 +145,7 @@ export function usePromptStash({ composerStore }: UsePromptStashParams): {
         if (!settings.getHasUsedPromptStash()) {
           settings.setHasUsedPromptStash(true);
         }
-        showNotice(getI18n().t('common:chatInput.draftStashed'));
+        announceParked();
         return true;
       },
       startSend: () => {
@@ -142,16 +181,20 @@ export function usePromptStash({ composerStore }: UsePromptStashParams): {
               )?.id ?? composerStore.parkedInPlaceOf(parkedId);
             const stash = shelf.findIndex(({ id }) => id === stashId);
             const above = shelf.slice(stash + 1);
-            if (
-              stash === -1 ||
-              !isComposerDraftEmpty(active) ||
-              !above.every(isComposerDraftEmpty)
-            ) {
+            if (stash === -1 || !above.every(isComposerDraftEmpty)) {
               stop();
               return;
             }
-            const top = above.at(-1);
-            if (top) composerStore.whenLoaded(top.id, restore);
+            if (!isComposerDraftEmpty(active)) {
+              if (composerStore.holdsOnlyPulled()) pending.retry = restore;
+              else stop();
+              return;
+            }
+            // An empty draft on the shelf is parked only for a paste, and is
+            // the stash once that lands with text.
+            const top = above.at(-1) ?? shelf[stash];
+            if (isComposerDraftEmpty(top))
+              composerStore.whenLoaded(top.id, restore);
             else if (unpark(true)) stop();
             else composerStore.whenLoaded(active.id, restore);
           };
@@ -168,7 +211,7 @@ export function usePromptStash({ composerStore }: UsePromptStashParams): {
           isBashMode: false,
         });
         if (parkedOccupant) {
-          showNotice(getI18n().t('common:chatInput.draftStashed'));
+          announceParkedOnceKept();
         }
       },
       offerTip: (clearedText) => {
@@ -182,6 +225,7 @@ export function usePromptStash({ composerStore }: UsePromptStashParams): {
         tipShownRef.current = true;
         showNotice(getI18n().t('common:chatInput.stashTip'));
       },
+      announceParked: announceParkedOnceKept,
     };
   }, [composerStore, showNotice]);
 

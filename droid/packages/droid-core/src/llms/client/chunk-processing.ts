@@ -897,6 +897,9 @@ export function processAnthropicChunk(
       const messageUsage = event.message?.usage;
       if (!messageUsage) break;
       state.usage.inputTokens = messageUsage.input_tokens ?? 0;
+      // What a stream cut before its message_delta was billed; the delta's
+      // cumulative count replaces it.
+      state.usage.outputTokens = messageUsage.output_tokens ?? 0;
       state.usage.cacheCreationInputTokens =
         messageUsage.cache_creation_input_tokens || 0;
       state.usage.cacheReadInputTokens =
@@ -1144,6 +1147,7 @@ export function processAnthropicChunk(
         ).output_tokens_details?.thinking_tokens;
         if (typeof thinkingTokens === 'number') {
           state.usage.thinkingTokens = thinkingTokens;
+          state.thinkingTokensReported = true;
         }
         readFactoryProxyUsage(event.usage, state, options);
       }
@@ -1304,30 +1308,61 @@ function readFunctionCallNamespace(item: {
     : undefined;
 }
 
+/**
+ * Splits an inclusive OpenAI input total into the client's disjoint buckets.
+ * A cache count that is negative or not finite is logged and counted as
+ * zero: kept as reported, the buckets would no longer add up to the total,
+ * which is what readers of the usage take their sum to be.
+ */
+function applyInclusiveInputUsage(
+  state: StreamingState,
+  inclusiveInputTokens: number,
+  reported: Pick<
+    StreamingState['usage'],
+    'cacheReadInputTokens' | 'cacheCreationInputTokens'
+  >
+): void {
+  for (const field of [
+    'cacheReadInputTokens',
+    'cacheCreationInputTokens',
+  ] as const) {
+    const count = reported[field];
+    const valid = Number.isFinite(count) && count >= 0;
+    if (!valid) {
+      logError('[LLM] Provider reported an invalid cache token count', {
+        before: `${field}=${count}`,
+      });
+    }
+    state.usage[field] = valid ? count : 0;
+  }
+  state.usage.inputTokens = Math.max(
+    0,
+    inclusiveInputTokens -
+      state.usage.cacheReadInputTokens -
+      state.usage.cacheCreationInputTokens
+  );
+}
+
 /** Split inclusive OpenAI counts into the client's disjoint input buckets. */
 export function applyOpenAIResponseUsage(
   usage: OpenAIResponseTokenUsage,
   state: StreamingState
 ): void {
-  const rawInputTokens = usage.input_tokens || 0;
   const inputDetails = usage.input_tokens_details;
   state.usage.outputTokens = usage.output_tokens || 0;
   // Cache writes and reads are included in the reported input total.
-  state.usage.cacheCreationInputTokens =
-    inputDetails?.cache_write_tokens ||
-    inputDetails?.cache_creation_input_tokens ||
-    0;
-  state.usage.cacheReadInputTokens = inputDetails?.cached_tokens || 0;
-  state.usage.inputTokens = Math.max(
-    0,
-    rawInputTokens -
-      state.usage.cacheReadInputTokens -
-      state.usage.cacheCreationInputTokens
-  );
+  applyInclusiveInputUsage(state, usage.input_tokens || 0, {
+    cacheCreationInputTokens:
+      inputDetails?.cache_write_tokens ||
+      inputDetails?.cache_creation_input_tokens ||
+      0,
+    cacheReadInputTokens: inputDetails?.cached_tokens || 0,
+  });
   const finalThinking =
     usage.output_tokens_details?.reasoning_tokens ?? usage.reasoning_tokens;
   if (typeof finalThinking === 'number') {
     state.usage.thinkingTokens = finalThinking;
+    state.thinkingTokensReported = true;
   }
 }
 
@@ -2219,6 +2254,45 @@ function finalizeOpenAIChatToolCalls(
   completeOpenAIChatToolUseBlocks(state);
 }
 
+function isReportedTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+type ParsedFireworksCachedPromptTokens = {
+  present: boolean;
+  count: number;
+  strictCount: number | undefined;
+};
+
+function parseFireworksCachedPromptTokens(
+  headers: Headers | undefined
+): ParsedFireworksCachedPromptTokens {
+  const raw = headers?.get('fireworks-cached-prompt-tokens');
+  if (!raw) {
+    return { present: false, count: 0, strictCount: undefined };
+  }
+  const numeric = Number(raw);
+  const count = Number.isSafeInteger(numeric) && numeric > 0 ? numeric : 0;
+  const trimmed = raw.trim();
+  const strictCandidate =
+    trimmed && /^\d+$/.test(trimmed) ? Number(trimmed) : undefined;
+  const strictCount =
+    strictCandidate !== undefined && isReportedTokenCount(strictCandidate)
+      ? strictCandidate
+      : undefined;
+  return { present: true, count, strictCount };
+}
+
+/**
+ * The cached prompt tokens Fireworks counts in a response header, or 0 when
+ * the header is absent or malformed.
+ */
+export function fireworksCachedPromptTokens(
+  headers: Headers | undefined
+): number {
+  return parseFireworksCachedPromptTokens(headers).count;
+}
+
 /**
  * Processes an OpenAI Chat Completions streaming chunk and updates state
  * @param chunk - The OpenAI chat completion chunk
@@ -2267,32 +2341,59 @@ export function processOpenAIChatChunk(
     chunk.usage ?? choices?.find((choice) => choice?.usage)?.usage;
   if (usage) {
     const promptDetails = usage.prompt_tokens_details;
-    state.usage.cacheCreationInputTokens =
-      promptDetails?.cache_write_tokens || 0;
-    state.usage.cacheReadInputTokens =
-      promptDetails?.cached_tokens ||
-      usage.prompt_cache_hit_tokens ||
-      usage.cached_tokens ||
-      0;
+    const cacheReadCounts = [
+      promptDetails?.cached_tokens,
+      usage.prompt_cache_hit_tokens,
+      usage.cached_tokens,
+    ];
+    const cachedTokens = cacheReadCounts.find(Boolean);
+    const fireworksCached = !cachedTokens
+      ? parseFireworksCachedPromptTokens(responseHeaders)
+      : undefined;
     // Check for Fireworks cached token header if not in chunk usage
-    if (!state.usage.cacheReadInputTokens && responseHeaders) {
-      const fireworksCachedTokens = responseHeaders.get(
-        'fireworks-cached-prompt-tokens'
-      );
-      if (fireworksCachedTokens) {
-        state.usage.cacheReadInputTokens = Number(fireworksCachedTokens);
-      }
-    }
-    state.usage.inputTokens = Math.max(
-      0,
-      (usage.prompt_tokens || 0) -
-        state.usage.cacheReadInputTokens -
-        state.usage.cacheCreationInputTokens
+    applyInclusiveInputUsage(state, usage.prompt_tokens || 0, {
+      cacheCreationInputTokens: promptDetails?.cache_write_tokens || 0,
+      cacheReadInputTokens: cachedTokens || fireworksCached?.count || 0,
+    });
+
+    const prompt = usage.prompt_tokens;
+    const positiveCacheReadCounts = cacheReadCounts.filter(
+      (count): count is number => isReportedTokenCount(count) && count > 0
     );
+    const hasConflictingCacheReadAliases =
+      new Set(positiveCacheReadCounts).size > 1;
+    const cached =
+      fireworksCached?.strictCount !== undefined
+        ? fireworksCached.strictCount
+        : (cachedTokens ?? cacheReadCounts.find((count) => count != null));
+    const cacheWrite = promptDetails?.cache_write_tokens;
+    // Cumulative or partial snapshots are not additive. Never combine a
+    // prompt total from one usage frame with a cache count from another.
+    if (!isReportedTokenCount(prompt)) {
+      state.chatUsageObservation = 'prompt_unavailable';
+    } else if (
+      (cached !== undefined && !isReportedTokenCount(cached)) ||
+      (fireworksCached?.present && cached === undefined)
+    ) {
+      state.chatUsageObservation = 'cache_read_invalid';
+    } else if (cached === undefined) {
+      state.chatUsageObservation = 'cache_read_unavailable';
+    } else if (cacheWrite != null && !isReportedTokenCount(cacheWrite)) {
+      state.chatUsageObservation = 'cache_write_invalid';
+    } else {
+      const write = cacheWrite ?? 0;
+      state.chatUsageObservation =
+        prompt > 0 &&
+        !hasConflictingCacheReadAliases &&
+        cached + write <= prompt
+          ? 'comparable'
+          : 'incomparable';
+    }
     state.usage.outputTokens = usage.completion_tokens || 0;
     const reasoningTokens = usage.completion_tokens_details?.reasoning_tokens;
     if (typeof reasoningTokens === 'number') {
       state.usage.thinkingTokens = reasoningTokens;
+      state.thinkingTokensReported = true;
     }
     readFactoryProxyUsage(usage, state, options);
 

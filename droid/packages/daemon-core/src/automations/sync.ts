@@ -801,6 +801,7 @@ function failedSyncResult(errors: string[]): SyncResult {
     deleted: [],
     adopted: [],
     paused: [],
+    ownedByAnotherHost: [],
     oversized: [],
     skipped: [],
     targetSessions: {},
@@ -939,6 +940,12 @@ export async function syncAutomationsToBackend(
       adopted: result.adopted ?? [],
       paused: result.paused ?? [],
       resumed: result.resumed ?? [],
+      // Read like the customer answer even from a hosted one, so a value the
+      // daemon cannot read names no automation instead of failing the sync.
+      ownedByAnotherHost:
+        AutomationSyncResponseSchema.shape.ownedByAnotherHost
+          .catch(undefined)
+          .parse(result.ownedByAnotherHost) ?? [],
       organizationPauseEpochs:
         AutomationSyncOrganizationPauseEpochsSchema.parse(
           result.organizationPauseEpochs

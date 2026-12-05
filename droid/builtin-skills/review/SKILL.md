@@ -121,7 +121,7 @@ Before flagging an issue:
 - Suggestions to "add guards" or "be safer" without a concrete failure path
 - Pinning Droid Action (`Factory-AI/droid-action`) to a specific version, tag, or commit SHA, or not using its latest version. Only report this if you see a very serious exploitable vulnerability.
 
-**Naming, message wording, log-call shape, or file-organization findings are reportable when the deviation is from a documented convention** (e.g. `docs/error-handling.md`, `docs/file-organization.md`, area-level `AGENTS.md`, JSDoc on the changed type/function) **or from a clear sibling-file pattern**. Cite the convention or sibling when reporting these.
+**Naming, message wording, log-call shape, or file-organization findings are reportable when the deviation is from a documented convention** (e.g. `REVIEW.md`, `docs/error-handling.md`, `docs/file-organization.md`, area-level `AGENTS.md`, JSDoc on the changed type/function) **or from a clear sibling-file pattern**. Cite the convention or sibling when reporting these.
 
 ### Priority Levels and Confidence
 
@@ -203,7 +203,7 @@ Before reviewing, triage the PR to enable parallel review:
 
 Guidelines for grouping:
 
-- Aim for 3-6 groups to balance parallelism with context coherence
+- Scale the number of groups with the size of the change: one group for a change under about 300 changed lines, two or three groups up to about 1,500 lines, and 3-6 groups beyond that. Extra groups on a small change repeat the same reading without finding more.
 - Keep related files together so reviewers have full context
 - Each group should be reviewable independently
 
@@ -220,9 +220,9 @@ For each group, invoke the Task tool with:
 - `description`: Brief label (e.g., "Review auth module")
 - `prompt`: Must include ALL of the following:
   1. The full review methodology from the `<!-- BEGIN_SHARED_METHODOLOGY -->` section above (Review Focus, Bug Patterns, Systematic Analysis Patterns, Analysis Discipline, Reporting Gate, Priority Levels, Finding Format, Deduplication)
-  2. The PR context (repo, PR number, base/head refs)
-  3. The list of assigned files and their relevant diff sections
-  4. A workflow telling the subagent to: (a) read each assigned file in full, (b) read related files (imports, types, callers) as needed, (c) analyze changes against all bug patterns, (d) verify each finding against actual code before including it
+  2. The PR context (repo, PR number, base/head refs) and any applicable root `REVIEW.md` rules (such as exclusions or extra checks for those files; subdirectory `REVIEW.md` files load automatically as the subagent reads files in those subtrees)
+  3. The list of assigned files and their relevant diff sections (honoring any file/path exclusions in `REVIEW.md`)
+  4. A workflow telling the subagent to: (a) read each assigned file in full, (b) read related files (imports, types, callers) as needed, (c) analyze changes against all bug patterns and loaded `REVIEW.md` checks, (d) verify each finding against actual code before including it
   5. Instructions to return a JSON array of findings in this format:
      ```json
      [
@@ -256,7 +256,7 @@ The validator independently re-examines each candidate against the diff and code
 Apply the same Reporting Gate as above, plus reject if ANY of these are true:
 
 - It's speculative / "might" without a concrete trigger
-- It's subjective stylistic preference **and the candidate does not cite a documented convention or sibling-file pattern**. Findings that cite `docs/error-handling.md`, `docs/file-organization.md`, area-level `AGENTS.md`, or a sibling-file pattern are convention violations and pass this gate.
+- It's subjective stylistic preference **and the candidate does not cite a documented convention or sibling-file pattern**. Findings that cite `REVIEW.md`, `docs/error-handling.md`, `docs/file-organization.md`, area-level `AGENTS.md`, or a sibling-file pattern are convention violations and pass this gate.
 - It's not anchored to a valid changed line
 - It's already reported (dedupe against existing comments)
 - The anchor (path/side/line/startLine) would need to change to make the suggestion work
@@ -269,6 +269,7 @@ Apply the same Reporting Gate as above, plus reject if ANY of these are true:
 - **P0 findings**: Approve if the trigger path checks out. These should be definite crashes/exploits.
 - **P1 findings**: Approve if you can verify the logic error or security issue is real.
 - **P2 findings**: Reject by default. Only approve if ALL of these are true: (1) you can independently verify the bug exists, (2) the bug has a concrete trigger a user or caller could realistically hit, and (3) the finding is NOT about edge cases, defensive coding, or style. When in doubt about a P2, reject it.
+- **`REVIEW.md` calibration**: When repository `REVIEW.md` guidelines are loaded (root `REVIEW.md` below and/or subdirectory `REVIEW.md` loaded automatically as files are read), apply all guideline layers additively, map their severity guidance onto `[P0]`–`[P3]`, honor any nit/comment caps or suppression rules, and verify evidence in actual code. On direct conflict, follow this precedence (highest first): (1) non-negotiable runtime/tool safety and finding/anchor format invariants, (2) nearest ancestor subdirectory `REVIEW.md`, (3) repo-wide `review-guidelines` skill, (4) root `REVIEW.md`, (5) default shared methodology.
 
 #### Strict deduplication
 

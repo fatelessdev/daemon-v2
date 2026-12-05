@@ -260,31 +260,28 @@ function loadedTranscriptHasDeliveredQueuedMessage(params: {
   });
 }
 
-export async function reconcileQueuedMessagesAfterLoad(params: {
-  daemonClient: IDaemonClient;
+/**
+ * Replaces the session's daemon-held queue with what the load reports, and
+ * returns the entries the daemon no longer holds, for
+ * {@link resubmitQueuedMessages} to send again.
+ */
+export function reconcileQueuedMessagesAfterLoad(params: {
   result: LoadSessionResult;
   sessionId: string;
-  sessionManager: SessionStateManager | undefined;
+  sessionManager: SessionStateManager;
   // Captured when `result` arrived. Marks added later come from a close newer
   // than this snapshot, so `result` cannot tell whether the daemon drained
   // those entries.
   transportInterruptedRequestIds: ReadonlySet<string>;
   transportClosedSinceResult: boolean;
-  // The load's liveness check: no resubmit result or failure outlives its end.
-  live: <T>(value: T) => T;
-}): Promise<void> {
+}): QueuedUserMessageState[] {
   const {
-    daemonClient,
     result,
     sessionId,
     sessionManager,
     transportInterruptedRequestIds,
     transportClosedSinceResult,
-    live,
   } = params;
-  if (!sessionManager) {
-    return;
-  }
 
   const previousDaemonQueuedMessages = sessionManager
     .getQueuedMessages()
@@ -375,10 +372,9 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
   if (transportClosedSinceResult) {
     // The daemon may drain these during the newer outage, which `result`
     // predates, so leave them for the next load to reconcile. A failed
-    // resubmit below turns its entry local, so the mark no longer applies.
+    // resubmit turns its entry local, so the mark no longer applies.
     sessionManager.markDaemonQueuedMessagesTransportInterrupted();
   }
-
   if (restoredDaemonQueuedMessages.length > 0) {
     logInfo('[Daemon] Restored queued messages on load', {
       sessionId,
@@ -386,9 +382,23 @@ export async function reconcileQueuedMessagesAfterLoad(params: {
     });
   }
 
+  return messagesToResubmit;
+}
+
+/** Sends again the queued messages a load found the daemon no longer holds. */
+export async function resubmitQueuedMessages(params: {
+  daemonClient: IDaemonClient;
+  sessionId: string;
+  sessionManager: SessionStateManager;
+  queuedMessages: QueuedUserMessageState[];
+  // The load's liveness check: no resubmit result or failure outlives its end.
+  live: <T>(value: T) => T;
+}): Promise<void> {
+  const { daemonClient, sessionId, sessionManager, queuedMessages, live } =
+    params;
   const failedResubmits: QueuedUserMessageState[] = [];
 
-  for (const { requestId } of messagesToResubmit) {
+  for (const { requestId } of queuedMessages) {
     // A send awaits, and meanwhile a delete, a Stop or the stored prompt can
     // end or pause a later entry, so each send takes what the queue holds now.
     const queuedMessage = sessionManager.getQueuedMessage(requestId);

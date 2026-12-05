@@ -4,6 +4,7 @@ import { AssociatedHooksSummary } from '@/components/AssociatedHooksSummary';
 import { ABORT_NOTICE_DISPLAY_TEXT } from '@/components/chat/constants';
 import { COLORS } from '@/components/chat/themedColors';
 import { NeverRunRowKind, ToolHeaderState } from '@/components/enums';
+import { getHookStopText } from '@/components/toolHeaderState';
 import type { ToolCallPresentation } from '@/components/tools/registry/types';
 import { ToolHeader } from '@/components/tools/ToolHeader';
 import { ProfiledRegion } from '@/profiling/ProfiledRegion';
@@ -55,8 +56,12 @@ export function ToolDisplayShell({
     animate,
     neverRunRow,
   } = presentation;
-  const shouldRenderAbortNotice =
-    neverRunRow?.kind === NeverRunRowKind.Interrupted;
+  const notice =
+    neverRunRow?.kind === NeverRunRowKind.Interrupted
+      ? ABORT_NOTICE_DISPLAY_TEXT
+      : neverRunRow?.kind === NeverRunRowKind.HookStop
+        ? `⎿ ${getHookStopText(neverRunRow.reason, 'notice')}`
+        : undefined;
   const headerWidth = getToolDisplayHeaderWidth(contentWidth);
 
   return (
@@ -94,17 +99,15 @@ export function ToolDisplayShell({
             />
           )}
           {!hideHeader && preview}
-          {(shouldRenderAbortNotice ||
+          {(notice !== undefined ||
             (children != null && children !== false)) && (
             <Box
               flexDirection="column"
               marginLeft={TOOL_RESULT_INDENT - SHELL_MARGIN_LEFT}
               marginTop={0}
             >
-              {shouldRenderAbortNotice ? (
-                <Text color={COLORS.text.muted}>
-                  {ABORT_NOTICE_DISPLAY_TEXT}
-                </Text>
+              {notice !== undefined ? (
+                <Text color={COLORS.text.muted}>{notice}</Text>
               ) : (
                 children
               )}

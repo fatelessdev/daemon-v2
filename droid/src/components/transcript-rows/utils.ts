@@ -1,6 +1,5 @@
 import { ToolOutputDisplay } from '@factory/common/cli';
 import { MissionV2SessionKind } from '@factory/common/session';
-import { DiffMode } from '@factory/common/settings';
 import { hasJsonRenderTags } from '@factory/utils/jsonRender';
 import { toolResultDisplayText } from '@factory/utils/messages';
 
@@ -17,6 +16,7 @@ import {
   drawsHookMessage,
   drawsHookSummary,
   drawsRowlessCall,
+  shouldHideHookMessageFromUserViews,
 } from '@/components/hookDisplayUtils';
 import type {
   CompactTranscriptOptions,
@@ -50,12 +50,19 @@ import {
 } from '@/components/renderMarkdown';
 import { getFileChangePresentation } from '@/components/tools/file-change/utils';
 import { withoutAgentProfileConnectLinks } from '@/components/tools/implementations/ConnectAppTool';
-import { getMissionMessageHeading } from '@/components/tools/implementations/MissionAgentTools';
+import {
+  getMissionMessageBody,
+  getMissionMessageHeading,
+} from '@/components/tools/implementations/MissionAgentTools';
 import {
   drawsToolResultAsJsonList,
   drawsToolResultAsWritten,
+  getToolOutputLineCount,
 } from '@/components/tools/registry';
-import { TRANSCRIPT_PROMPT_PREVIEW_ROWS } from '@/components/transcript-rows/constants';
+import {
+  TOOL_OUTPUT_PREVIEW_LINES,
+  TRANSCRIPT_PROMPT_PREVIEW_ROWS,
+} from '@/components/transcript-rows/constants';
 import {
   LeadChatMode,
   LeadChatRowKind,
@@ -70,12 +77,14 @@ import {
 import type {
   LeadChatAskedQuestion,
   LeadChatClickedFold,
+  LeadChatGrowingUnit,
   LeadChatMeasure,
   LeadChatMeasureCache,
   LeadChatPromptFold,
   LeadChatRow,
   LeadChatSegment,
   LeadChatSource,
+  LeadChatToolGrouping,
   LeadChatUnit,
   TranscriptFolds,
   TranscriptKeys,
@@ -93,6 +102,7 @@ import { getI18n } from '@/i18n';
 import {
   formatChordLabelForKeyHint,
   getKeyboardChords,
+  terminalSendsTranscriptPagingKeys,
 } from '@/keyboard/keyboardChords';
 import { getSettingsService } from '@/services/SettingsService';
 import type {
@@ -100,7 +110,16 @@ import type {
   AssociatedHooksByPlacement,
   ToolExecution,
 } from '@/types/types';
-import { displayWidth, getWrappedTextRowCount } from '@/utils/displayWidth';
+import {
+  DIFF_LINE_SIGNS,
+  MISSION_MESSAGE_PREVIEW_ROWS,
+} from '@/utils/constants';
+import {
+  displayWidth,
+  getCenteredRuleDashes,
+  getWrappedTextRowCount,
+} from '@/utils/displayWidth';
+import { canUseMouseReporting } from '@/utils/interactiveTerminalState';
 import { parseMarkdown } from '@/utils/markdown/parser';
 import { getThemedMarkdownConfig } from '@/utils/markdown/themedConfig';
 import type { ParsedMarkdown } from '@/utils/markdown/types';
@@ -121,12 +140,15 @@ import {
 } from '@/utils/transcriptLiveness';
 import {
   buildAskUserContextUnits,
+  buildAssociatedHooksUnit,
   buildTranscriptRenderUnits,
+  collectAssociatedHooks,
   filterUserVisibleTranscriptItems,
+  isGrowingGroupUnit,
   keepsFullTranscriptRow,
 } from '@/utils/transcriptRenderPlan';
 import { prepareDisplayLine } from '@/utils/truncate';
-import type { TranscriptRenderUnit } from '@/utils/types';
+import type { ImageScope, TranscriptRenderUnit } from '@/utils/types';
 
 import type { ShellSearchDialect } from '@factory/utils/shell';
 /** Not thinking, a hook or a notice, which the folded chat draws as scrollback does, if at all. */
@@ -236,11 +258,17 @@ export function measureLeadChatMessageRows(
   const content =
     getUserMessageImagesMarker(message.images?.length ?? 0) +
     message.content.trimEnd();
-  // A message another session sent draws under a heading naming it.
+  // A message another session sent draws its markdown under a heading
+  // naming it, as its bubble lays them out.
   if (message.sender) {
+    const textWidth = Math.max(1, width - USER_BUBBLE_INSET);
+    const body = getMissionMessageBody(content, textWidth, parse);
     return (
       getMissionHeadingRows(message.sender, width) +
-      getWrappedTextRowCount(content, Math.max(1, width - USER_BUBBLE_INSET))
+      body.rows +
+      (body.truncationNotice === undefined
+        ? 0
+        : getWrappedTextRowCount(body.truncationNotice, textWidth))
     );
   }
   // The bubble's text ends with a space, which can wrap to a row of its own.
@@ -374,24 +402,74 @@ function getChatUnitSignature(unit: TranscriptRenderUnit): string {
   }
 }
 
-/** A guess at an opened tool call's rows below its call row. */
-export function estimateToolResultRows(tool: ToolExecution): number {
+/** A guess at an opened tool call's rows below its call row, its output cut to `cutOutputLines`. */
+export function estimateToolResultRows(
+  tool: ToolExecution,
+  cutOutputLines?: number
+): number {
+  if (cutOutputLines !== undefined) return TOOL_OUTPUT_PREVIEW_LINES + 1;
   const result = tool.detailedContent || tool.result;
   return result ? 1 + Math.min(200, result.split('\n').length) : 0;
+}
+
+const TOOL_OUTPUT_FOLD_SUFFIX = ':output';
+
+/** What a click on the row under an opened call's cut output opens: all of it. */
+function getToolOutputFoldId(toolId: string): string {
+  return `${toolId}${TOOL_OUTPUT_FOLD_SUFFIX}`;
+}
+
+function isToolOutputFoldId(id: string): boolean {
+  return id.endsWith(TOOL_OUTPUT_FOLD_SUFFIX);
+}
+
+/**
+ * The lines of an opened call's output where it draws only the first
+ * TOOL_OUTPUT_PREVIEW_LINES, and under them a row a click shows them all
+ * on, until that click opens {@link getToolOutputFoldId}. A running call
+ * draws its newest lines instead, uncut.
+ */
+export function getCutOutputLines(
+  tool: ToolExecution,
+  openIds: Pick<ReadonlySet<string>, 'has'>,
+  shellSearchDialect: ShellSearchDialect
+): number | undefined {
+  if (
+    isLiveToolExecutionForTranscript(tool) ||
+    openIds.has(getToolOutputFoldId(tool.id))
+  ) {
+    return undefined;
+  }
+  const lines = getToolOutputLineCount(tool, shellSearchDialect);
+  return lines !== undefined && lines > TOOL_OUTPUT_PREVIEW_LINES
+    ? lines
+    : undefined;
+}
+
+/** The row of an opened call's `unitRows` that shows all its cut output. */
+function getToolOutputFoldRow(
+  unit: Extract<LeadChatUnit, { kind: LeadChatUnitKind.ToolDetail }>,
+  unitRows: number
+): number | undefined {
+  return unit.cutOutputLines === undefined
+    ? undefined
+    : unitRows - 1 - getAssociatedHooksSummaryRows(unit.hooks?.after);
 }
 
 /** A guess at an opened tool call's rows, its wrapped call row first, until it is drawn. */
 function estimateToolDetailRows(
   tool: ToolExecution,
   header: CompactTranscriptRow,
-  width: number
+  width: number,
+  cutOutputLines: number | undefined
 ): number {
   const headerWidth = header.parts.reduce(
     (total, part) => total + displayWidth(part.text),
     0
   );
   return (
-    Math.ceil(headerWidth / Math.max(1, width)) + estimateToolResultRows(tool)
+    Math.ceil(headerWidth / Math.max(1, width)) +
+    estimateToolResultRows(tool, cutOutputLines)
   );
 }
 
@@ -515,6 +593,43 @@ export function getUncutToolRows(
 }
 
 /**
+ * Text of `bodyRows` past `limit` previews its first `limit` rows below the
+ * unit's `leadingRows`, which the preview's rows count and the hidden ones don't.
+ */
+function foldPastPreview(
+  bodyRows: number,
+  {
+    limit,
+    leadingRows,
+    open,
+  }: { limit: number; leadingRows: number; open: boolean }
+): LeadChatPromptFold | undefined {
+  if (bodyRows <= limit) return undefined;
+  return {
+    previewRows: leadingRows + limit,
+    hiddenRows: bodyRows - limit,
+    open,
+  };
+}
+
+/**
+ * A message another session sent, in the main chat, that runs past the rows
+ * scrollback previews under its heading, which then ends on a row to open
+ * or fold it.
+ */
+function getSenderFold(
+  sender: NonNullable<HistoryMessage['sender']>,
+  { textRows, width, open }: { textRows: number; width: number; open: boolean }
+): LeadChatPromptFold | undefined {
+  const headingRows = getMissionHeadingRows(sender, width);
+  return foldPastPreview(textRows - headingRows, {
+    limit: MISSION_MESSAGE_PREVIEW_ROWS,
+    leadingRows: headingRows,
+    open,
+  });
+}
+
+/**
  * A prompt the user sent (not an agent's message, nor a notice) that runs
  * past the preview's rows, which then ends on a row to open or fold it.
  * `leadingRows` are the unit's rows above its text.
@@ -530,16 +645,15 @@ function getPromptFold(
   if (
     message.role !== MessageRole.User ||
     message.sender !== undefined ||
-    isAbortNoticeMessage(message) ||
-    textRows <= TRANSCRIPT_PROMPT_PREVIEW_ROWS
+    isAbortNoticeMessage(message)
   ) {
     return undefined;
   }
-  return {
-    previewRows: leadingRows + TRANSCRIPT_PROMPT_PREVIEW_ROWS,
-    hiddenRows: textRows - TRANSCRIPT_PROMPT_PREVIEW_ROWS,
+  return foldPastPreview(textRows, {
+    limit: TRANSCRIPT_PROMPT_PREVIEW_ROWS,
+    leadingRows,
     open,
-  };
+  });
 }
 
 /** A unit's rows and signature with its prompt folded or opened, and the row that toggles it. */
@@ -622,6 +736,7 @@ function buildToolUnit(
     gapBefore,
     width,
     mainChat,
+    cutOutputLines,
   }: {
     rows: readonly CompactTranscriptRow[];
     header: CompactTranscriptRow | undefined;
@@ -629,6 +744,7 @@ function buildToolUnit(
     gapBefore: boolean;
     width: number;
     mainChat: boolean;
+    cutOutputLines: number | undefined;
   }
 ): LeadChatUnit {
   // An open call keeps its folded row's key, so a click that opens or folds
@@ -639,14 +755,20 @@ function buildToolUnit(
     ? {
         kind: LeadChatUnitKind.ToolDetail,
         key,
-        signature: `${getToolContentSignature(tool)}\u0000${getToolRowsSignature([header])}${hooksSignature}`,
+        signature: `${getToolContentSignature(tool)}\u0000${getToolRowsSignature([header])}${hooksSignature}\u0000${cutOutputLines ?? ''}`,
         gapBefore,
-        estimatedRows: estimateToolDetailRows(tool, header, width),
+        estimatedRows: estimateToolDetailRows(
+          tool,
+          header,
+          width,
+          cutOutputLines
+        ),
         tool,
         header,
         headerRows: getToolDetailHeaderRows(header, width),
         ...(hooks ? { hooks } : {}),
         ...(mainChat ? { mainChat: true } : {}),
+        ...(cutOutputLines === undefined ? {} : { cutOutputLines }),
       }
     : {
         kind: LeadChatUnitKind.Tool,
@@ -662,8 +784,10 @@ function buildToolUnit(
 
 /**
  * A message drawn on rows of its own, `item` as the transcript holds it; a
- * long prompt shows its first rows until `expandedIds` has it, and an
- * agent's message only its heading.
+ * long prompt shows its first rows until `expandedIds` has it. With
+ * `previewsSenders`, a message another session sent shows its heading and
+ * first rows; otherwise an agent's message shows only its heading, and any
+ * other sender's draws `whole`.
  */
 function buildMessageUnit(
   item: HistoryMessage,
@@ -674,17 +798,37 @@ function buildMessageUnit(
     measure,
     expandedIds,
     whole,
+    previewsSenders,
   }: {
     gapBefore: boolean;
     width: number;
     measure: LeadChatMeasure;
     expandedIds: Pick<ReadonlySet<string>, 'has'>;
     whole: boolean;
+    previewsSenders: boolean;
   }
 ): LeadChatUnit {
   const key = getMessageUnitKey(message);
   const signature = getMessageSignature(message);
   const rows = Math.max(1, measure(message, key, signature));
+  if (previewsSenders && message.sender) {
+    return withPromptFold(
+      {
+        kind: LeadChatUnitKind.Message,
+        key,
+        signature,
+        gapBefore,
+        estimatedRows: rows,
+        message,
+        whole: true,
+      },
+      getSenderFold(message.sender, {
+        textRows: rows,
+        width,
+        open: expandedIds.has(message.id),
+      })
+    );
+  }
   if (message.sender?.kind === MissionV2SessionKind.Agent) {
     const open = expandedIds.has(message.id);
     const headingRows = getMissionHeadingRows(message.sender, width);
@@ -731,7 +875,7 @@ function toFoldedChatUnit(
     indent = 0,
     key = `${LeadChatMode.Chat}:${unit.unitId}`,
   }: {
-    measure: LeadChatMeasure;
+    measure?: LeadChatMeasure;
     hookRowsShown: boolean | undefined;
     indent?: number;
     key?: string;
@@ -745,10 +889,258 @@ function toFoldedChatUnit(
     // unit.
     signature: `${getChatUnitSignature(unit)}\u0002${hookRowsShown ? 1 : 0}${indent ? `\u0000${indent}` : ''}`,
     gapBefore: false,
-    estimatedRows: estimateChatUnitRows(unit, false, measure),
+    estimatedRows: measure ? estimateChatUnitRows(unit, false, measure) : 0,
     unit,
     ...(indent ? { indent } : {}),
   };
+}
+
+/**
+ * The main chat's units of `items`, planned as its chat view plans them, and
+ * `groupTools` set up to draw their groups and run lines into `units`, with
+ * what an open run lists drawn as the main chat draws it. `measure` estimates
+ * each chat unit's rows for a view that scrolls; a printed one passes none.
+ */
+export function planMainChatUnits({
+  items,
+  includeHeader,
+  toolOutputMode,
+  groupTools,
+  units,
+  expandedIds,
+  measure,
+  showThinking,
+  hookRowsShown,
+  quietHooks = false,
+  scriptRows = false,
+  images,
+  shellSearchDialect,
+  pushToolUnit,
+}: {
+  items: readonly (HistoryMessage | ToolExecution)[];
+  includeHeader: boolean;
+  toolOutputMode: ToolOutputDisplay | undefined;
+  groupTools: LeadChatToolGrouping | undefined;
+  units: LeadChatUnit[];
+  expandedIds: Pick<ReadonlySet<string>, 'has'>;
+  measure: LeadChatMeasure | undefined;
+  showThinking: boolean;
+  hookRowsShown: boolean | undefined;
+  /** Keeps the hooks the chat hides but the user may see, for a detailed transcript. */
+  quietHooks?: boolean;
+  /** Script steps as rows of their own, for a view no row opens in as they form. */
+  scriptRows?: boolean;
+  /** Where the chat's images are read; absent, its rows claim none. */
+  images?: ImageScope;
+  shellSearchDialect: ShellSearchDialect;
+  /** Draws a call as the surface folds it, for the calls the grouping's `ownsRow` claims. */
+  pushToolUnit?: (tool: ToolExecution) => void;
+}): {
+  chatUnits: TranscriptRenderUnit[];
+  pushChatUnit: (
+    unit: TranscriptRenderUnit,
+    options?: { indent?: number; key?: string }
+  ) => void;
+  drawGroup:
+    | ((unit: LeadChatGrowingUnit, isFirst: boolean) => void)
+    | undefined;
+} {
+  const view = { kind: 'chat', showThinking, quietHooks } as const;
+  const pushChatUnit = (
+    unit: TranscriptRenderUnit,
+    { indent = 0, key }: { indent?: number; key?: string } = {}
+  ) => {
+    const chatUnit = toFoldedChatUnit(unit, {
+      measure,
+      hookRowsShown,
+      indent,
+      key,
+    });
+    if (chatUnit) units.push(chatUnit);
+  };
+  const chatUnits = buildTranscriptRenderUnits(
+    filterMainChatMessages([...items]),
+    {
+      includeHeader,
+      reskin: true,
+      view,
+      images,
+      toolOutputMode,
+      hookRowsShown,
+      scriptRows,
+      shellSearchDialect,
+    }
+  );
+  const pushChatUnits = (
+    messages: readonly (HistoryMessage | ToolExecution)[],
+    indent: number
+  ) => {
+    for (const unit of buildTranscriptRenderUnits([...messages], {
+      includeHeader: false,
+      reskin: true,
+      view,
+      hookRowsShown,
+      shellSearchDialect,
+    })) {
+      pushChatUnit(unit, { indent });
+    }
+  };
+  const drawGroup = groupTools?.(chatUnits, {
+    units,
+    expandedIds,
+    hookRowsShown,
+    shellSearchDialect,
+    pushToolUnit,
+    pushChatUnits,
+  });
+  return { chatUnits, pushChatUnit, drawGroup };
+}
+
+/**
+ * A Concise or Minimal group's drawn units, `drawn`, as a detailed transcript
+ * opens them, each hook of a call the group lists, `calls`, printed whole
+ * where the transcript's plan, `placements`, puts it: above the row of an
+ * opened call it ran before, under the call's output when it ran after, and
+ * above or under the whole group for a call that doesn't open. Hooks the chat
+ * hides but the user may see print too, and the group's rows leave out their
+ * summary of them.
+ */
+export function withGroupHookDetails(
+  drawn: readonly LeadChatUnit[],
+  {
+    key,
+    calls,
+    placements,
+    measure,
+  }: {
+    key: string;
+    calls: readonly (HistoryMessage | ToolExecution)[];
+    placements: ReadonlyMap<string, AssociatedHooksByPlacement>;
+    measure: LeadChatMeasure | undefined;
+  }
+): LeadChatUnit[] {
+  const shown = (hooks: readonly AssociatedHookExecution[]) =>
+    hooks.filter((hook) => !shouldHideHookMessageFromUserViews(hook));
+  const placed = new Map<string, AssociatedHooksByPlacement>();
+  for (const call of calls) {
+    const hooks = isToolExecution(call) ? placements.get(call.id) : undefined;
+    if (hooks) {
+      placed.set(call.id, {
+        before: shown(hooks.before),
+        after: shown(hooks.after),
+      });
+    }
+  }
+  const before = drawn.map((): AssociatedHookExecution[] => []);
+  const after = drawn.map((): AssociatedHookExecution[] => []);
+  drawn.forEach((unit, index) => {
+    if (unit.kind !== LeadChatUnitKind.ToolDetail) return;
+    const hooks = placed.get(unit.tool.id);
+    if (!hooks) return;
+    placed.delete(unit.tool.id);
+    // An opened call's output follows the row that names it.
+    before[Math.max(0, index - 1)]!.push(...hooks.before);
+    after[index]!.push(...hooks.after);
+  });
+  const hookUnit = (
+    suffix: string,
+    hooks: AssociatedHookExecution[]
+  ): LeadChatUnit[] => {
+    const unit = buildAssociatedHooksUnit(hooks);
+    return unit
+      ? [
+          {
+            kind: LeadChatUnitKind.DetailedUnit,
+            key: `${key}:hooks-${suffix}`,
+            signature: getChatUnitSignature(unit),
+            gapBefore: false,
+            estimatedRows: measure
+              ? estimateChatUnitRows(unit, true, measure)
+              : 0,
+            unit,
+          },
+        ]
+      : [];
+  };
+  const rest = [...placed.values()];
+  return [
+    ...hookUnit(
+      'before',
+      rest.flatMap((hooks) => hooks.before)
+    ),
+    ...drawn.flatMap((unit, index) => [
+      ...hookUnit(`before:${index}`, before[index]!),
+      unit.kind === LeadChatUnitKind.ToolGroup ? { ...unit, hooks: [] } : unit,
+      ...hookUnit(`after:${index}`, after[index]!),
+    ]),
+    ...hookUnit(
+      'after',
+      rest.flatMap((hooks) => hooks.after)
+    ),
+  ];
+}
+
+/**
+ * A Concise or Minimal main chat's detailed transcript units: planned as the
+ * chat plans them, its groups and run lines opened as `source.groupTools`
+ * opens them with their hooks printed whole, and each other unit as `toUnit`
+ * draws it, if at all.
+ */
+function planDetailedGroupedUnits(
+  items: readonly (HistoryMessage | ToolExecution)[],
+  {
+    source,
+    expandedIds,
+    measure,
+    showThinking,
+    hookRowsShown,
+    shellSearchDialect,
+    toUnit,
+  }: {
+    source: Extract<LeadChatSource, { kind: LeadChatSourceKind.Main }>;
+    expandedIds: Pick<ReadonlySet<string>, 'has'>;
+    measure: LeadChatMeasure;
+    showThinking: boolean;
+    hookRowsShown: boolean | undefined;
+    shellSearchDialect: ShellSearchDialect;
+    toUnit: (unit: TranscriptRenderUnit) => LeadChatUnit | undefined;
+  }
+): LeadChatUnit[] {
+  const units: LeadChatUnit[] = [];
+  const groupUnits: LeadChatUnit[] = [];
+  const { chatUnits, drawGroup } = planMainChatUnits({
+    items,
+    includeHeader: false,
+    toolOutputMode: source.toolOutputMode,
+    groupTools: source.groupTools,
+    units: groupUnits,
+    expandedIds,
+    measure,
+    showThinking,
+    hookRowsShown,
+    quietHooks: true,
+    shellSearchDialect,
+  });
+  const placements = collectAssociatedHooks(
+    filterMainChatMessages([...items])
+  ).byToolId;
+  for (const unit of chatUnits) {
+    if (isGrowingGroupUnit(unit)) {
+      drawGroup?.(unit, units.length === 0);
+      units.push(
+        ...withGroupHookDetails(groupUnits.splice(0), {
+          key: unit.unitId,
+          calls: unit.items,
+          placements,
+          measure,
+        })
+      );
+    } else {
+      const drawn = toUnit(unit);
+      if (drawn) units.push(drawn);
+    }
+  }
+  return units;
 }
 
 /**
@@ -782,21 +1174,7 @@ function buildFoldedMainChatUnits({
   hookRowsShown: boolean | undefined;
   shellSearchDialect: ShellSearchDialect;
 }): LeadChatUnit[] {
-  const showThinking = getSettingsService().getShowThinkingInMainView();
-  const view = { kind: 'chat', showThinking } as const;
   const units: LeadChatUnit[] = [];
-  const pushChatUnit = (
-    unit: TranscriptRenderUnit,
-    { indent = 0, key }: { indent?: number; key?: string } = {}
-  ) => {
-    const chatUnit = toFoldedChatUnit(unit, {
-      measure,
-      hookRowsShown,
-      indent,
-      key,
-    });
-    if (chatUnit) units.push(chatUnit);
-  };
   const pushToolUnit = (
     tool: ToolExecution,
     hooks: AssociatedHooksByPlacement | undefined
@@ -815,38 +1193,24 @@ function buildFoldedMainChatUnits({
         gapBefore: units.length > 0,
         width,
         mainChat: true,
+        cutOutputLines: header
+          ? getCutOutputLines(tool, expandedIds, shellSearchDialect)
+          : undefined,
       })
     );
   };
-  const chatUnits = buildTranscriptRenderUnits(
-    filterMainChatMessages([...source.items]),
-    {
-      includeHeader: source.header ?? true,
-      reskin: true,
-      view,
-      toolOutputMode: source.toolOutputMode,
-      hookRowsShown,
-      scriptRows: false,
-      shellSearchDialect,
-    }
-  );
-  const drawGroup = source.groupTools?.(chatUnits, {
+  const { chatUnits, pushChatUnit, drawGroup } = planMainChatUnits({
+    items: source.items,
+    includeHeader: source.header ?? true,
+    toolOutputMode: source.toolOutputMode,
+    groupTools: source.groupTools,
     units,
     expandedIds,
+    measure,
+    showThinking: getSettingsService().getShowThinkingInMainView(),
     hookRowsShown,
     shellSearchDialect,
     pushToolUnit: (tool) => pushToolUnit(tool, undefined),
-    pushChatUnits: (messages, indent) => {
-      for (const unit of buildTranscriptRenderUnits([...messages], {
-        includeHeader: false,
-        reskin: true,
-        view,
-        hookRowsShown,
-        shellSearchDialect,
-      })) {
-        pushChatUnit(unit, { indent });
-      }
-    },
   });
   for (const unit of chatUnits) {
     switch (unit.kind) {
@@ -868,7 +1232,8 @@ function buildFoldedMainChatUnits({
         if (!isToolExecution(item)) {
           if (isFoldedChatMessage(item)) {
             // The main chat draws a user message's images and who sent it
-            // itself, and the orchestrator's message to an agent whole.
+            // itself, and the orchestrator's message to an agent whole unless
+            // it previews it.
             const message =
               item.role === MessageRole.User ? item : toLeadChatMessage(item);
             units.push(
@@ -878,6 +1243,7 @@ function buildFoldedMainChatUnits({
                 measure,
                 expandedIds,
                 whole: message.sender !== undefined,
+                previewsSenders: source.previewsSenders === true,
               })
             );
           } else {
@@ -972,61 +1338,70 @@ export function buildLeadChatUnits({
       : buildUiMessages([...source.messages]);
   if (mode !== LeadChatMode.Folded) {
     const detailed = mode === LeadChatMode.Detailed;
-    const units: LeadChatUnit[] = buildLanedTranscriptUnits(
-      detailed
-        ? items.filter(
-            (item) => !isToolExecution(item) || item.id !== asked?.toolCallId
-          )
-        : filterMainChatMessages(items),
-      {
-        includeHeader: false,
-        reskin: true,
-        view: detailed
-          ? { kind: 'detailed' }
-          : {
-              kind: 'chat',
-              showThinking: getSettingsService().getShowThinkingInMainView(),
-            },
-        hookRowsShown,
-        shellSearchDialect,
-      }
-    )
+    const showThinking = getSettingsService().getShowThinkingInMainView();
+    const transcriptItems = detailed
+      ? items.filter(
+          (item) => !isToolExecution(item) || item.id !== asked?.toolCallId
+        )
+      : filterMainChatMessages(items);
+    const drawsUnit = (unit: TranscriptRenderUnit) =>
       // A proposal's body draws only in the main chat's printed history.
-      .filter(
-        (unit) =>
-          unit.kind !== 'header' &&
-          unit.kind !== 'proposal-body' &&
-          !isHiddenHookRow(unit, hookRowsShown) &&
-          // The detailed transcript draws every call.
-          (detailed || !isEmptyRowlessCall(unit, hookRowsShown))
-      )
-      .map((unit) => {
-        const estimatedRows = estimateChatUnitRows(unit, detailed, measure);
-        const chatUnit: LeadChatUnit = {
-          kind: detailed
-            ? LeadChatUnitKind.DetailedUnit
-            : LeadChatUnitKind.ChatUnit,
-          key: `${mode}:${unit.unitId}`,
-          // Hook rows read the setting as they draw, so a toggle redraws
-          // every unit.
-          signature: `${getChatUnitSignature(unit)}\u0002${hookRowsShown ? 1 : 0}`,
-          gapBefore: false,
-          estimatedRows,
-          unit,
-        };
-        // The detailed transcript shows prompts whole; the chat's unit draws
-        // one under a blank row.
-        return detailed || unit.kind !== 'item' || isToolExecution(unit.item)
-          ? chatUnit
-          : withPromptFold(
-              chatUnit,
-              getPromptFold(unit.item, {
-                textRows: estimatedRows - 1,
-                leadingRows: 1,
-                open: expandedIds.has(unit.item.id),
-              })
-            );
-      });
+      unit.kind !== 'header' &&
+      unit.kind !== 'proposal-body' &&
+      !isHiddenHookRow(unit, hookRowsShown) &&
+      // The detailed transcript draws every call.
+      (detailed || !isEmptyRowlessCall(unit, hookRowsShown));
+    const toUnit = (unit: TranscriptRenderUnit): LeadChatUnit => {
+      const estimatedRows = estimateChatUnitRows(unit, detailed, measure);
+      const chatUnit: LeadChatUnit = {
+        kind: detailed
+          ? LeadChatUnitKind.DetailedUnit
+          : LeadChatUnitKind.ChatUnit,
+        key: `${mode}:${unit.unitId}`,
+        // Hook rows read the setting as they draw, so a toggle redraws
+        // every unit.
+        signature: `${getChatUnitSignature(unit)}\u0002${hookRowsShown ? 1 : 0}`,
+        gapBefore: false,
+        estimatedRows,
+        unit,
+      };
+      // The detailed transcript shows prompts whole; the chat's unit draws
+      // one under a blank row.
+      return detailed || unit.kind !== 'item' || isToolExecution(unit.item)
+        ? chatUnit
+        : withPromptFold(
+            chatUnit,
+            getPromptFold(unit.item, {
+              textRows: estimatedRows - 1,
+              leadingRows: 1,
+              open: expandedIds.has(unit.item.id),
+            })
+          );
+    };
+    // A Concise or Minimal chat's detailed transcript keeps its groups, each
+    // opened to its calls and each call with a body to it.
+    const units: LeadChatUnit[] =
+      detailed && source.kind === LeadChatSourceKind.Main && source.groupTools
+        ? planDetailedGroupedUnits(transcriptItems, {
+            source,
+            expandedIds,
+            measure,
+            showThinking,
+            hookRowsShown,
+            shellSearchDialect,
+            toUnit: (unit) => (drawsUnit(unit) ? toUnit(unit) : undefined),
+          })
+        : buildLanedTranscriptUnits(transcriptItems, {
+            includeHeader: false,
+            reskin: true,
+            view: detailed
+              ? { kind: 'detailed' }
+              : { kind: 'chat', showThinking },
+            hookRowsShown,
+            shellSearchDialect,
+          })
+            .filter(drawsUnit)
+            .map(toUnit);
     if (detailed && asked) {
       const { options } = asked.question;
       units.push({
@@ -1070,17 +1445,19 @@ export function buildLeadChatUnits({
       }
       const rows = getToolRows(item);
       if (rows.length === 0) continue;
+      const open = expandedIds.has(item.id);
       units.push(
         buildToolUnit(item, {
           rows,
-          header: expandedIds.has(item.id)
-            ? (getToolRows(item, true)[0] ?? rows[0])
-            : undefined,
+          header: open ? (getToolRows(item, true)[0] ?? rows[0]) : undefined,
           hooks: undefined,
           // As in the main chat, each call is set apart.
           gapBefore: previous !== undefined,
           width,
           mainChat: false,
+          cutOutputLines: open
+            ? getCutOutputLines(item, expandedIds, shellSearchDialect)
+            : undefined,
         })
       );
       continue;
@@ -1112,6 +1489,7 @@ export function buildLeadChatUnits({
         measure,
         expandedIds,
         whole: false,
+        previewsSenders: false,
       })
     );
   }
@@ -1153,6 +1531,8 @@ interface LeadChatToolOutputRows {
   tool: ToolExecution;
   from: number;
   to: number;
+  /** The lines of its output it draws, from the first, where it cuts them. */
+  lines?: number;
 }
 
 /**
@@ -1184,12 +1564,25 @@ function getLeadChatRowRoles(rows: readonly LeadChatRow[]): {
       continue;
     }
     ends.add(rows[end - 1]!.key);
+    // The row that opens or folds a long message is none of its text.
+    if (
+      ('fold' in unit && unit.fold) ||
+      (unit.kind === LeadChatUnitKind.Message && unit.collapse?.open)
+    ) {
+      built.set(rows[end - 1]!.key, MouseSelectionRowRole.Decoration);
+    }
     if (unit.kind !== LeadChatUnitKind.ToolDetail) {
       index = end;
       continue;
     }
     const unitRows = rows[end - 1]!.row + 1;
-    const tail = isLiveToolExecutionForTranscript(unit.tool) ? 1 : 0;
+    const outputFoldRow = getToolOutputFoldRow(unit, unitRows);
+    const tail =
+      outputFoldRow !== undefined
+        ? unitRows - outputFoldRow
+        : isLiveToolExecutionForTranscript(unit.tool)
+          ? 1
+          : 0;
     const headerRows = unit.headerRows ?? 0;
     const outputStart =
       headerRows + getAssociatedHooksSummaryRows(unit.hooks?.before);
@@ -1214,6 +1607,9 @@ function getLeadChatRowRoles(rows: readonly LeadChatRow[]): {
         tool: unit.tool,
         from: headerRows,
         to: unitRows - tail,
+        ...(outputFoldRow === undefined
+          ? {}
+          : { lines: TOOL_OUTPUT_PREVIEW_LINES }),
       });
     }
     for (let at = index; at < end; at++) {
@@ -1244,8 +1640,6 @@ function getLeadChatRowRoles(rows: readonly LeadChatRow[]): {
   }
   return { roles: built, outputs, ends };
 }
-
-const DIFF_LINE_SIGNS = { added: '+', removed: '-', unchanged: ' ' } as const;
 
 /**
  * The lines an opened call draws as its output, as a copy reads them: a
@@ -1470,9 +1864,9 @@ const LEAD_CHAT_MAX_LEADING_ROWS = 2;
  * How a copy reads each row by key, drawn `width` columns wide, from the
  * rows `getRows` gives for it: at least its whole unit's, as a row's unit
  * says how it reads. An opened call's row and the row saying it runs are
- * decoration, its output's first row may start with the `↳` its renderer
- * draws, and the output of a call drawn as written is literal where no
- * layout reads it. An output row reads as the line `rowSources` records it
+ * decoration, as is the row that opens or folds a long message. A call's
+ * output's first row may start with the `↳` its renderer draws, and the
+ * output of a call drawn as written is literal where no layout reads it. An output row reads as the line `rowSources` records it
  * drawing where its cells draw that, else by aligning the output's lines to
  * the rows' cells. An assistant's message reads by how its markdown lays out,
  * on each row whose cells draw what that layout says; others read as drawn.
@@ -1583,12 +1977,10 @@ export function getLeadChatRowCopy(
         aligned = {
           layouts: alignMouseCopyRows(
             drawn,
-            getToolCopyLines(output.tool),
+            getToolCopyLines(output.tool).slice(0, output.lines),
             region,
-            {
-              drawsSigns:
-                getSettingsService().getDiffMode() === DiffMode.Unified,
-            }
+            // An opened call's diff draws its signs in either diff mode.
+            { drawsSigns: true }
           ),
           drawn: drawn.map((rowCells) => rowCells !== undefined),
         };
@@ -1733,7 +2125,8 @@ function getLeadChatRowAt(
  */
 function getFoldAt(
   rows: readonly LeadChatRow[],
-  index: number
+  index: number,
+  rowsOf: (unit: LeadChatUnit) => number
 ): Pick<LeadChatClickedFold, 'id' | 'open' | 'linksWin'> | undefined {
   const row = rows[index];
   if (row?.kind !== LeadChatRowKind.Unit) return undefined;
@@ -1744,10 +2137,15 @@ function getFoldAt(
   switch (unit.kind) {
     case LeadChatUnitKind.Tool:
       return { id: unit.tool.id, open: false };
-    case LeadChatUnitKind.ToolDetail:
-      return row.row < (unit.headerRows ?? 0)
-        ? { id: unit.tool.id, open: true, linksWin: true }
+    case LeadChatUnitKind.ToolDetail: {
+      if (row.row < (unit.headerRows ?? 0)) {
+        return { id: unit.tool.id, open: true, linksWin: true };
+      }
+      // Counted from the unit's own rows: `rows` can stop above its last.
+      return row.row === getToolOutputFoldRow(unit, Math.max(1, rowsOf(unit)))
+        ? { id: getToolOutputFoldId(unit.tool.id), open: false }
         : undefined;
+    }
     case LeadChatUnitKind.ToolGroup:
     case LeadChatUnitKind.ToolGroupItem:
       return unit.foldId === undefined
@@ -1776,14 +2174,19 @@ export function getLeadChatClickedFold(
   rows: readonly LeadChatRow[],
   window: TranscriptWindow,
   chatRows: number,
-  paneRow: number
+  paneRow: number,
+  rowsOf: (unit: LeadChatUnit) => number
 ): LeadChatClickedFold | undefined {
   const clicked = getLeadChatRowAt(rows, window, chatRows, paneRow);
   if (!clicked) return undefined;
   const clickedIndex = window.start + clicked.windowRow;
-  const fold = getFoldAt(rows, clickedIndex);
+  const fold = getFoldAt(rows, clickedIndex, rowsOf);
   if (fold === undefined) return undefined;
-  const anchorKey = `${clicked.row.unit.key}:0`;
+  // Showing all of a call's output keeps the clicked row, where the rest
+  // starts, on its line; the call row may be above the window.
+  const anchorKey = isToolOutputFoldId(fold.id)
+    ? clicked.row.key
+    : `${clicked.row.unit.key}:0`;
   const anchorIndex = rows.findIndex((row) => row.key === anchorKey);
   return {
     ...fold,
@@ -1800,26 +2203,47 @@ export function getLeadChatFoldRows(
   rows: readonly LeadChatRow[],
   window: TranscriptWindow,
   chatRows: number,
-  id: string
+  id: string,
+  rowsOf: (unit: LeadChatUnit) => number
 ): number[] {
   const top = getLeadChatWindowTop(window, chatRows);
   const foldRows: number[] = [];
   for (let index = window.start; index < window.end; index++) {
-    if (getFoldAt(rows, index)?.id === id) {
+    if (getFoldAt(rows, index, rowsOf)?.id === id) {
       foldRows.push(top + index - window.start);
     }
   }
   return foldRows;
 }
 
-/** What the rule marking a scrolled chat says while `count` rows sit below it. */
+/**
+ * What the rule marking a scrolled chat says while `count` rows sit below it.
+ * Where the terminal cannot send the jump keys, it points at the click
+ * instead, if the mouse reports clicks.
+ */
 export function getLeadChatNewerLabel(count: number): string {
-  return getI18n().t('common:workstreamControl.newerLines', {
+  const i18n = getI18n();
+  return i18n.t('common:workstreamControl.newerLines', {
     count,
-    key: formatChordLabelForKeyHint(
-      getKeyboardChords().transcriptJumpNewest.label
-    ),
+    key:
+      !terminalSendsTranscriptPagingKeys() && canUseMouseReporting()
+        ? i18n.t('common:workstreamControl.newerLinesClick')
+        : formatChordLabelForKeyHint(
+            getKeyboardChords().transcriptJumpNewest.label
+          ),
   });
+}
+
+/**
+ * The newer-lines rule centered across `width` columns: its label, and how
+ * many dashes draw before and after it, a space apart from the label.
+ */
+export function getLeadChatNewerRule(
+  width: number,
+  count: number
+): { label: string; before: number; after: number } {
+  const label = getLeadChatNewerLabel(count);
+  return { label, ...getCenteredRuleDashes(width, label) };
 }
 
 /**
@@ -1948,27 +2372,48 @@ function getTranscriptDetailLevel(toolOutputMode: ToolOutputDisplay): number {
     : 1;
 }
 
+/** Folds that open every group and each call with a body, as a detailed transcript draws them. */
+export function getOpenTranscriptFolds(
+  toolOutputMode: ToolOutputDisplay
+): TranscriptFolds {
+  return {
+    level: getTranscriptDetailLevel(toolOutputMode),
+    clicked: new Map(),
+  };
+}
+
+/** Whether a Ctrl+O from `level` opens a level more, not folds them all. */
+export function ctrlOOpensLevel(
+  level: number,
+  toolOutputMode: ToolOutputDisplay
+): boolean {
+  return level < getTranscriptDetailLevel(toolOutputMode);
+}
+
 /** The folds after a Ctrl+O, which opens a level more or, at the last, folds all. */
 export function cycleTranscriptFolds(
   folds: TranscriptFolds,
   toolOutputMode: ToolOutputDisplay
 ): TranscriptFolds {
   return {
-    level:
-      folds.level < getTranscriptDetailLevel(toolOutputMode)
-        ? folds.level + 1
-        : 0,
+    level: ctrlOOpensLevel(folds.level, toolOutputMode) ? folds.level + 1 : 0,
     clicked: new Map(),
   };
 }
 
-/** The tool calls and long prompts the folds open, by id. */
+/**
+ * The tool calls and long prompts the folds open, by id. Ctrl+O's last
+ * level opens every call to all its output, which a click on a call opens
+ * cut, so the keyboard reaches every line too.
+ */
 export function getTranscriptOpenIds(
   folds: TranscriptFolds,
   toolOutputMode: ToolOutputDisplay
 ): Pick<ReadonlySet<string>, 'has'> {
   const level = getTranscriptDetailLevel(toolOutputMode);
-  return { has: (id) => folds.clicked.get(id) ?? folds.level >= level };
+  return {
+    has: (id) => folds.clicked.get(id) ?? folds.level >= level,
+  };
 }
 
 function isUserItem(item: HistoryMessage | ToolExecution): boolean {

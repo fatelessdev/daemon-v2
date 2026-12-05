@@ -466,6 +466,7 @@ export const AutomationSyncResponseSchema = z.object({
   ).optional(),
   paused: readableListSchema(z.string()).optional(),
   resumed: readableListSchema(z.string()).optional(),
+  ownedByAnotherHost: readableListSchema(z.string()).optional(),
   oversized: readableListSchema(z.string()).optional(),
   chainSources: readableListSchema(z.string()).optional(),
   targetSessions: z

@@ -10,6 +10,7 @@ import { logInfo, logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { buildSharedSessionRunPrompt } from '@factory/utils/automations';
 
+import { readSessionLimitRefusal } from '../droid/droid-registry';
 import {
   describeRunRecordFailure,
   readAutomationState,
@@ -336,11 +337,16 @@ export class SharedSessionDelivery {
         cause: error,
       });
       // Only a session this daemon cannot find is unavailable, which the
-      // backend pauses the automation on. Any other load failure (a timeout,
-      // a worker that died starting) is one the next run may well get past.
-      return error instanceof SessionNotFoundError
-        ? 'target_session_unavailable'
-        : 'target_session_delivery_failed';
+      // backend pauses the automation on. A load this daemon refused at its
+      // session limit is its own class. Any other load failure (a timeout, a
+      // worker that died starting) is one the next run may well get past.
+      if (error instanceof SessionNotFoundError) {
+        return 'target_session_unavailable';
+      }
+      if (readSessionLimitRefusal(error)) {
+        return 'daemon_session_limit';
+      }
+      return 'target_session_delivery_failed';
     }
 
     try {

@@ -9,10 +9,14 @@ import { stripWholeProcessSandboxBridgeEnv } from '@/sandbox/env';
 
 /**
  * Runs `droid <subcommand>` in a process of its own that outlives this one:
- * detached and unreferenced, with no stdio, from the home directory. Callers
- * attach their own `error` listener; a spawn failure is reported only there.
+ * detached and unreferenced, with no stdio, from the home directory, in
+ * `env`. Callers attach their own `error` listener; a spawn failure is
+ * reported only there.
  */
-export function spawnDetachedDroid(subcommand: string): ChildProcess {
+export function spawnDetachedDroid(
+  subcommand: string,
+  env: NodeJS.ProcessEnv = process.env
+): ChildProcess {
   const { execPath, prefixArgs } = resolveDroidCommand(
     getEnv().env === FactoryEnv.Development
   );
@@ -21,7 +25,7 @@ export function spawnDetachedDroid(subcommand: string): ChildProcess {
     stdio: 'ignore',
     windowsHide: true,
     cwd: os.homedir(),
-    env: stripWholeProcessSandboxBridgeEnv({ ...process.env }),
+    env: stripWholeProcessSandboxBridgeEnv({ ...env }),
   });
   child.unref();
   return child;

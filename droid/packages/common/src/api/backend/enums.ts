@@ -36,6 +36,7 @@ export enum BackendRoute {
   ConnectedModelProviders = 'connected-model-providers',
   McpCatalog = 'mcp-catalog',
   McpOAuthVaultToken = 'mcp-oauth-vault-token',
+  UserMcpServersList = 'user-mcp-servers-list',
   CreateSession = 'create-session',
   ListSessions = 'list-sessions',
   ListArchivedSessions = 'list-archived-sessions',

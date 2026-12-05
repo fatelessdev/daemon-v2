@@ -553,6 +553,8 @@ export const ReadDocCommentThreadRefSchema = DocCommentThreadRefSchema.extend({
     DocRefSchema,
     UnknownKindVariantSchema,
     unknownKindVariant
+  ).describe(
+    'The `unknown` form records a doc reference that could not be read, such as one whose `kind` a newer client added; `reportedKind` is the `kind` it carried.'
   ),
 });
 
@@ -633,10 +635,11 @@ export const FactoryDroidMessageSchema = z.object({
       'Marks a notice the harness wrote into the conversation, such as a provider error or a skill activation. The role is unchanged by it, so readers that predate the marker still show its text.'
     )
     .catch(undefined),
+  // A kind this reader does not know reads as absent.
   noticeKind: tolerantPinnedOptional(
     z.nativeEnum(SystemNoticeKind).optional()
   ).describe(
-    'On a system notice: what it reports; more values may be added, and a reader treats one it does not know as absent. Readers that hide system notices show the reasoning_effort_disabled kind, because it explains why the reasoning level in use differs from the one selected.'
+    'On a system notice: what it reports. More values may be added; treat a value you do not know as unknown. A client that hides system notices should still show the reasoning_effort_disabled kind, because it explains why the reasoning level in use differs from the one selected.'
   ),
   reasoningEffortStepDown: tolerantPinnedOptional(
     z
@@ -651,7 +654,7 @@ export const FactoryDroidMessageSchema = z.object({
       })
       .optional()
   ).describe(
-    'On a reasoning_effort_disabled notice: the model, the selected reasoning level the organization disabled, and the level that ran instead. Absent on notices written before the field existed. A level the reader does not know reads as absent.'
+    'On a reasoning_effort_disabled notice: the model, the selected reasoning level the organization disabled, and the level that ran instead. Absent on notices written before the field existed.'
   ),
   hookRowId: z
     .string()

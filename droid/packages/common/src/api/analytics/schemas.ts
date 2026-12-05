@@ -641,6 +641,12 @@ export const ToolUsageUserSchema = UsersSummarySchema.pick({
   avatar_url: true,
   principal_kind: true,
 }).extend({
+  /**
+   * The agent profile a service account stands for, when it is one people
+   * can pick. Absent for a person and for any other service account, and
+   * from an older backend.
+   */
+  agent_profile_id: z.string().optional(),
   invocations: z.number().nonnegative(),
   item_count: z.number().int().nonnegative(),
   /** Top items by invocations; invocations and item_count include all items. */

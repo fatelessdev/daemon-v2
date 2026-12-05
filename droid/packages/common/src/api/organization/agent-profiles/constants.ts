@@ -1,3 +1,5 @@
+import { WorkosMembershipRole } from '../../../organization/enums';
+
 /**
  * Id of the org's built-in default agent profile. Serves every delegation
  * surface (Slack, Linear, Jira, Teams).
@@ -60,6 +62,11 @@ export const AGENT_PROFILE_DELEGATION_APP_SEARCH_PARAM = 'delegationApp';
 
 /** Groups one profile's access can list. */
 export const AGENT_PROFILE_ACCESS_GROUPS_MAX = 50;
+
+/** Organization roles an access list can name, with labels for server refusals. */
+export const AGENT_PROFILE_ACCESS_ROLES = [
+  { id: WorkosMembershipRole.Owner, name: 'Owners' },
+] as const;
 
 /** Individual users one profile's access can list. */
 export const AGENT_PROFILE_ACCESS_USERS_MAX = 200;

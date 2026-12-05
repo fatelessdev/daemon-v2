@@ -58,6 +58,18 @@ export enum PullRequestDiffUnavailableReason {
   ProviderError = 'provider_error',
 }
 
+/** How far the requesting user may act on a pull request in Code Review. */
+export enum PullRequestViewerAccess {
+  /**
+   * Their own provider connection can read the pull request, but they are not
+   * shown to belong to its repository, so they cannot act on it or generate
+   * walkthroughs.
+   */
+  ReadOnly = 'read_only',
+  /** They belong to the repository. */
+  Full = 'full',
+}
+
 /**
  * Why pull-request validation data cannot be served. The client treats these
  * as expected states and falls back to the provider page.
@@ -564,6 +576,8 @@ export enum PullRequestActionUnavailableReason {
   UnsupportedProvider = 'unsupported_provider',
   StaleRevision = 'stale_revision',
   ProviderRejected = 'provider_rejected',
+  /** The user can read the pull request but has read-only access to it. */
+  ReadOnly = 'read_only',
 }
 
 /**

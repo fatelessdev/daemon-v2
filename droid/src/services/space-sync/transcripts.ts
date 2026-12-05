@@ -11,6 +11,7 @@ import { ContextApiError } from '@factory/droid-sdk-ext/node';
 import { logWarn } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
+import { withoutMovedSessionAuthor } from '@factory/utils/session';
 
 import {
   hasErrorCode,
@@ -406,6 +407,35 @@ function publishedBytes(
   return bytes;
 }
 
+/**
+ * At least the bytes the server holds for records 1 through `to`, published
+ * before this run, counted from local records. A move may since have
+ * attributed an owner message the server holds without its author, so such a
+ * record counts as the larger of the two. The author lengthens it, unless it
+ * pushes the record past the record limit, which would now publish it as a
+ * short `omitted_record`.
+ */
+function heldBytesThrough(
+  records: readonly string[],
+  first: number,
+  to: number
+): number {
+  let bytes = 0;
+  for (let index = 0; index < to; index += 1) {
+    const record = records[index - first] ?? '';
+    const published = publishableDroidRecord(record, index + 1);
+    const unattributed =
+      published === record ? undefined : withoutMovedSessionAuthor(record);
+    bytes += Math.max(
+      recordBytes(published),
+      unattributed === undefined
+        ? 0
+        : recordBytes(publishableDroidRecord(unattributed, index + 1))
+    );
+  }
+  return bytes;
+}
+
 function transcriptSyncNote(
   state: TranscriptSyncState,
   reason: TranscriptSyncReason,
@@ -692,7 +722,7 @@ export class TranscriptPublisher {
       const heldBytes =
         known?.bytes ??
         (first + records.length >= start
-          ? publishedBytes(records, first, 0, start)
+          ? heldBytesThrough(records, first, start)
           : 0);
       // The copy ends with a line saying it stopped, in room kept for it,
       // before the server would refuse the next record for good.
@@ -716,7 +746,7 @@ export class TranscriptPublisher {
         }
         room -= size;
       }
-      const batches = planRecordBatches(
+      let batches = planRecordBatches(
         records,
         first,
         publishedSequence,
@@ -724,11 +754,34 @@ export class TranscriptPublisher {
       );
       let lastSequence = publishedSequence;
       let sent = 0;
-      for (const batch of batches) {
+      for (let index = 0; index < batches.length; index += 1) {
         if (!mayContinue()) break;
-        lastSequence = BigInt(
-          (await this.api.appendSession(sessionId, batch)).lastSequence
-        );
+        let appended: { lastSequence: string };
+        try {
+          appended = await this.api.appendSession(sessionId, batches[index]);
+        } catch (error) {
+          // The last published record may be an owner message a move has
+          // since attributed; resend it as published. The shorter record can
+          // move the first batch's boundary, so the rest follows the new plan.
+          const unattributed =
+            index === 0 && start > 0 && hasErrorCode(error, 'sequence_conflict')
+              ? withoutMovedSessionAuthor(records[start - 1 - first] ?? '')
+              : undefined;
+          if (unattributed === undefined) throw error;
+          batches = planRecordBatches(
+            records,
+            first,
+            publishedSequence,
+            (record, sequence) =>
+              publishableDroidRecord(
+                sequence === start ? unattributed : record,
+                sequence
+              )
+          );
+          if (!mayContinue()) break;
+          appended = await this.api.appendSession(sessionId, batches[0]);
+        }
+        lastSequence = BigInt(appended.lastSequence);
         sent += 1;
       }
       const bytes =

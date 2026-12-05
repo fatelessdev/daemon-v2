@@ -7,9 +7,9 @@ import { MetaError } from '@factory/logging/errors';
 import {
   acquireFileLock,
   FileLockTimeoutError,
-  isProcessAlive,
   releaseFileLock,
 } from '@factory/runtime/file-lock';
+import { isProcessAlive } from '@factory/runtime/host';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { isErrnoException } from '@factory/utils/errors';
 

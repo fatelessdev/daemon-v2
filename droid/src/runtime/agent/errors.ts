@@ -70,6 +70,28 @@ export class DiskAdmissionRefusedError extends MetaError {
 }
 
 /**
+ * Refuses a session start whose launch requires the organization's policy
+ * when this worker's settings could not confirm and apply it. This worker
+ * has started none of the session's work, so the caller may repeat the same
+ * request; a credential the policy request rejected has to be fixed first.
+ */
+export class OrgPolicyUnconfirmedError extends MetaError {
+  constructor(
+    readonly credentialRejected: boolean,
+    cause?: unknown
+  ) {
+    super(
+      credentialRejected
+        ? 'The organization settings request rejected this credential, so the session was not started. If you authenticate with an API key, replace it where you configure it (for example auth.apiKey in the SDK or FACTORY_API_KEY); if you sign in, sign in again; then retry.'
+        : `Organization settings could not be confirmed and applied (${JsonRpcInternalErrorReason.OrgPolicyUnconfirmed}), so the session was not started. Retry opening the session.`,
+      { cause }
+    );
+    Object.setPrototypeOf(this, OrgPolicyUnconfirmedError.prototype);
+    this.name = 'OrgPolicyUnconfirmedError';
+  }
+}
+
+/**
  * Raised by work that outlives its agent. It names its scope so a process
  * handler can attribute it even when the runtime drops the async context.
  */

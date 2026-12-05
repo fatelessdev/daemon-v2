@@ -8,6 +8,22 @@ import {
   MissionMachineUnavailableReason,
   MissionMessageDeliveryFailureReason,
 } from '@/services/mission-v2/enums';
+import type { MissionRosterFound } from '@/services/mission-v2/types';
+
+/**
+ * A roster listing that failed after it found its sources, which it reports
+ * with the failure: its owner relists on a timer only for a roster the
+ * backend serves, which pushes nothing.
+ */
+export class MissionRosterListingError extends MetaError {
+  constructor(
+    readonly found: MissionRosterFound,
+    cause: unknown
+  ) {
+    super('Mission roster listing failed', { cause });
+    Object.setPrototypeOf(this, MissionRosterListingError.prototype);
+  }
+}
 
 /**
  * A mission tool failure with feedback for the model. User-chosen labels stay

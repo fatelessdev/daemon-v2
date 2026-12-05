@@ -10,13 +10,13 @@ import {
   SessionSummaryEventSchema,
   type SessionSummaryEvent,
 } from '@factory/common/session/summary';
+import { readSessionEventTimestampMs } from '@factory/droid-sdk-core/protocol/session';
 import { logInfo, logWarnOnce } from '@factory/logging';
 import { MetaError } from '@factory/logging/errors';
 import { assertNever, getErrorCode } from '@factory/utils/errors';
 import {
   deriveSessionListingFallbackTitle,
   isSessionListingPlaceholderTitle,
-  projectSessionListingEventTimestamp,
   projectSessionListingMessage,
 } from '@factory/utils/messages';
 import { promisePool } from '@factory/utils/promise';
@@ -898,7 +898,7 @@ async function readTranscript({
       });
     }
     titleText ??= projected?.visibleUserText;
-    const timestampMs = projectSessionListingEventTimestamp(event);
+    const timestampMs = readSessionEventTimestampMs(event);
     if (timestampMs !== undefined) {
       firstEventAtMs ??= timestampMs;
       // A session's recency is its newest message, as the cloud's is, even
@@ -1775,6 +1775,72 @@ async function refreshFile(
 }
 
 /**
+ * Besides a path the caller names, the copies of one session a pass weighs:
+ * the root layout's copy and the copy the row was read from.
+ */
+function sessionCopyPaths(
+  sessionsDir: string,
+  sessionId: string,
+  stored: StoredState
+): string[] {
+  return ['', stored.projectKey].flatMap((projectKey) => {
+    if (projectKey === undefined) return [];
+    const paths = sessionFilePathsForProjectKey({
+      sessionsDir,
+      projectKey,
+      sessionId,
+    });
+    return paths ? [paths.transcriptPath] : [];
+  });
+}
+
+/**
+ * {@link refreshSessionFile}, which resumes at the row's stored offset when
+ * the transcript grew. `fromStart` reads it from its first line instead, for
+ * a transcript its writer replaced whole: resuming is right only for an
+ * append, and a replaced file read that way keeps the old recency.
+ */
+async function readSessionFileIntoRow(
+  driver: SqliteDriver,
+  sessionsDir: string,
+  transcriptPath: string,
+  mode: { options: RefreshOptions; skipIfMoved: boolean; fromStart: boolean }
+): Promise<boolean> {
+  const { options, skipIfMoved } = mode;
+  if (path.extname(transcriptPath) !== '.jsonl') return true;
+  const sessionId = path.basename(transcriptPath, '.jsonl');
+  const stored =
+    readStoredStates(driver, sessionId).get(sessionId) ?? EMPTY_STATE;
+  const file = await discoverSessionFile(
+    sessionsDir,
+    [transcriptPath, ...sessionCopyPaths(sessionsDir, sessionId, stored)],
+    new Map([[sessionId, stored]])
+  );
+  if (file === undefined) return true;
+  const buildsProjection = buildsSearchProjection(driver, options);
+  const next = mode.fromStart
+    ? { ...RESTART_PLAN }
+    : plan(file, stored, buildsProjection);
+  if (!planReadsAnything(next)) return true;
+  try {
+    const outcome = await refreshFile({
+      driver,
+      file,
+      stored,
+      plan: next,
+      busyTimeoutMs: MUTATION_BUSY_TIMEOUT_MS,
+      buildsProjection,
+      skipIfMoved,
+    });
+    return outcome.moved !== true;
+  } catch (error) {
+    const skippedReason = skippedSessionFileReason(error);
+    if (skippedReason === undefined) throw error;
+    logWarnOnce(...skippedFileWarning(file, skippedReason));
+    return true;
+  }
+}
+/**
  * Bring one session's row up to date with its files: the per-file half of a
  * refresh, for a writer that changed a transcript or settings file without the
  * facts a mutation write carries (the daemon's rename, archive and settings
@@ -1802,45 +1868,59 @@ export async function refreshSessionFile(
   options: RefreshOptions = BUILDS_SEARCH_PROJECTION,
   skipIfMoved = false
 ): Promise<boolean> {
+  return readSessionFileIntoRow(driver, sessionsDir, transcriptPath, {
+    options,
+    skipIfMoved,
+    fromStart: false,
+  });
+}
+
+/**
+ * Forget what one session's row was read from after the writer that owns its
+ * files deleted them or replaced them whole, such as the external importer
+ * removing a session it wrote, which would otherwise stay listed until the
+ * next full pass, or writing a newer copy of one. The row goes only when no
+ * copy a pass weighs is left and the row is still as read; with a copy left,
+ * that copy is read from its first line, since the row's stored offsets
+ * belong to the files that went. False when a write landed on the row
+ * meanwhile, for the caller to try again.
+ */
+export async function forgetSessionFile(
+  driver: SqliteDriver,
+  sessionsDir: string,
+  transcriptPath: string,
+  options: RefreshOptions = BUILDS_SEARCH_PROJECTION
+): Promise<boolean> {
   if (path.extname(transcriptPath) !== '.jsonl') return true;
   const sessionId = path.basename(transcriptPath, '.jsonl');
-  const stored =
-    readStoredStates(driver, sessionId).get(sessionId) ?? EMPTY_STATE;
-  const copies = ['', stored.projectKey].flatMap((projectKey) => {
-    if (projectKey === undefined) return [];
-    const paths = sessionFilePathsForProjectKey({
-      sessionsDir,
-      projectKey,
-      sessionId,
-    });
-    return paths ? [paths.transcriptPath] : [];
-  });
+  const stored = readStoredStates(driver, sessionId).get(sessionId);
   const file = await discoverSessionFile(
     sessionsDir,
-    [transcriptPath, ...copies],
-    new Map([[sessionId, stored]])
+    [
+      transcriptPath,
+      ...sessionCopyPaths(sessionsDir, sessionId, stored ?? EMPTY_STATE),
+    ],
+    new Map([[sessionId, stored ?? EMPTY_STATE]])
   );
-  if (file === undefined) return true;
-  const buildsProjection = buildsSearchProjection(driver, options);
-  const next = plan(file, stored, buildsProjection);
-  if (!planReadsAnything(next)) return true;
-  try {
-    const outcome = await refreshFile({
-      driver,
-      file,
-      stored,
-      plan: next,
-      busyTimeoutMs: MUTATION_BUSY_TIMEOUT_MS,
-      buildsProjection,
-      skipIfMoved,
+  if (file !== undefined) {
+    return readSessionFileIntoRow(driver, sessionsDir, transcriptPath, {
+      options,
+      skipIfMoved: true,
+      fromStart: true,
     });
-    return outcome.moved !== true;
-  } catch (error) {
-    const skippedReason = skippedSessionFileReason(error);
-    if (skippedReason === undefined) throw error;
-    logWarnOnce(...skippedFileWarning(file, skippedReason));
-    return true;
   }
+  if (stored === undefined) return true;
+  let moved = false;
+  driver.withBusyTimeout(MUTATION_BUSY_TIMEOUT_MS, () =>
+    driver.transaction(() => {
+      if (!isRowAsStored(driver, sessionId, stored)) {
+        moved = true;
+        return;
+      }
+      driver.run('DELETE FROM sessions WHERE session_id = ?', [sessionId]);
+    }, WRITE_AFTER_CHECK)
+  );
+  return !moved;
 }
 
 const NO_REFRESH_READS: SessionIndexRefreshReads = {

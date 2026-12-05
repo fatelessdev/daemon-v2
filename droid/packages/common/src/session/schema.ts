@@ -10,9 +10,10 @@ import {
   BTW_FORK_PRIOR_EXCHANGE_ANSWER_MAX_CHARS,
   BTW_FORK_PRIOR_EXCHANGE_QUESTION_MAX_CHARS,
   BTW_FORK_PRIOR_EXCHANGES_MAX_COUNT,
+  DAEMON_SESSION_IN_USE_REASON,
   DAEMON_SESSION_LIMIT_REASON,
 } from './constants';
-import { MissionAgentAttentionKind } from './enums';
+import { MissionAgentAttentionKind, SessionHostKind } from './enums';
 
 /**
  * Persisted transcript message identifier. User and assistant ids are UUIDs,
@@ -227,3 +228,31 @@ export const DaemonSessionLimitRefusalSchema = z.object({
   reason: z.literal(DAEMON_SESSION_LIMIT_REASON),
   limit: z.number(),
 });
+
+/**
+ * The process that hosts a session. A kind this version does not know is a
+ * host of a later version and reads as `Unknown`, as its hold's label does.
+ * `pid` is null when the holder's record cannot be read.
+ */
+const SessionHolderSchema = z.object({
+  kind: z.nativeEnum(SessionHostKind).catch(SessionHostKind.Unknown),
+  pid: z.number().int().positive().nullable(),
+});
+
+export type SessionHolder = z.infer<typeof SessionHolderSchema>;
+
+/**
+ * `data` of the JSON-RPC `CONFLICT` error that refuses a session another
+ * process on this machine hosts. Every host builds the error through this
+ * schema, and every client that explains the refusal recognizes it through
+ * the same one.
+ */
+export const DaemonSessionInUseRefusalSchema = z.object({
+  reason: z.literal(DAEMON_SESSION_IN_USE_REASON),
+  sessionId: z.string(),
+  holder: SessionHolderSchema,
+});
+
+export type DaemonSessionInUseRefusal = z.infer<
+  typeof DaemonSessionInUseRefusalSchema
+>;

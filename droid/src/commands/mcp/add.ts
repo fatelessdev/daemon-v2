@@ -3,6 +3,7 @@ import shellQuote from 'shell-quote';
 import { McpServerConfig } from '@factory/common/settings';
 import { SettingsLevel } from '@factory/droid-sdk-core/protocol/settings';
 import { logException, logInfo } from '@factory/logging';
+import { SettingsOrigin } from '@factory/runtime/settings';
 
 import { AddCommandOptions, McpCommandResult } from '@/commands/mcp/types';
 import { waitForOrgSettings } from '@/commands/mcp/utils';
@@ -65,7 +66,11 @@ export async function handleAddCommand(
         error: t('commands:mcp.add.nameUsedByOrg', { name: owner.name }),
       };
     }
-    const existingServer = owner ? existingServers[owner.name] : undefined;
+    // A local entry replaces a user server (cloud) with its name.
+    const existingServer =
+      owner && owner.origin !== SettingsOrigin.UserCloud
+        ? existingServers[owner.name]
+        : undefined;
     if (existingServer) {
       let configDetails = '';
       if (existingServer.type === 'http' || existingServer.type === 'sse') {

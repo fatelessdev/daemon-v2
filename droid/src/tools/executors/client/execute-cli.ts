@@ -12,6 +12,7 @@ import {
 } from '@factory/droid-core/tools/types';
 import { MODEL_RESULT_BUDGET_BYTES } from '@factory/droid-core/tools/utils/constants';
 import { boundFile } from '@factory/droid-core/tools/utils/large-output';
+import { SandboxOperationType } from '@factory/droid-sdk-core/protocol/droid';
 import {
   SessionOrigin,
   SessionPlatform,
@@ -54,7 +55,11 @@ import {
 import { backgroundProcessTracker } from '@/services/BackgroundProcessTracker';
 import { TOOL_EXECUTION_HEARTBEAT_INTERVAL_MS } from '@/services/constants';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
-import { ProcessExitReason } from '@/services/enums';
+import {
+  BackgroundExecuteStoppedBy,
+  ProcessExitReason,
+  UpdateStop,
+} from '@/services/enums';
 import { getExecuteShellSearchDialect } from '@/services/ExecRuntimeConfigService';
 import { isSingleTurnHostSession } from '@/services/mission/sessionTags';
 import {
@@ -67,11 +72,12 @@ import { getSessionService } from '@/services/SessionService';
 import { getSpaceSyncService } from '@/services/space-sync/SpaceSyncService';
 import { getTerminalService } from '@/services/TerminalService';
 import type { TerminalExitStatus } from '@/services/TerminalService/types';
-import type { BackgroundExitStatus } from '@/services/types';
+import type { BackgroundExecuteOutcome } from '@/services/types';
 import { CustomerMetrics } from '@/telemetry/customer/CustomerMetrics';
 import { AttributeName, MetricName } from '@/telemetry/customer/enums';
 import { buildSessionCommandEnv } from '@/tools/executors/client/sessionCommandEnv';
-import { runPreExecutionHooks } from '@/tools/executors/client/shell/command-hooks';
+import { reviewGitOperations } from '@/tools/executors/client/shell/command-hooks';
+import { findShieldBypass } from '@/tools/executors/client/shell/git-scope-planner';
 import {
   detectInteractiveWaitFromOutput,
   detectPreflightInteractiveCommand,
@@ -79,6 +85,11 @@ import {
   formatInteractiveWaitMessage,
 } from '@/tools/executors/client/shell/non-interactive-command-guard';
 import { ShellExecutor } from '@/tools/executors/client/shell/shell-executor';
+import {
+  describeShieldDenials,
+  openShieldMailbox,
+} from '@/tools/executors/client/shell/shield-hooks';
+import type { ShieldMailbox } from '@/tools/executors/client/shell/types';
 import { trackGitOperations } from '@/tools/executors/client/trackGitOperations';
 import { getToolSessionTags } from '@/tools/executors/client/utils/protectedWritePath';
 import {
@@ -118,6 +129,44 @@ const AGENT_BROWSER_FOREGROUND_TIMEOUT_SECONDS = 10 * 60;
 // seconds; refused in a Fusion helper session.
 const SUBAGENT_MAX_EXECUTE_TIMEOUT_SECONDS = 60 * 60;
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
+/**
+ * Routes the command's commits and pushes through Droid-Shield's Git hooks,
+ * or returns undefined when Shield does not review this command.
+ */
+async function openCommandShield(
+  dependencies: CliClientToolDependencies,
+  command: string,
+  background: boolean
+): Promise<ShieldMailbox | undefined> {
+  if (!dependencies.droidShieldEnabled) return undefined;
+  // Background execution is reviewed only when Shield 2.0 is enabled.
+  if (background && !(await getFlag(FactoryFeatureFlags.DroidShield20))) {
+    return undefined;
+  }
+  const bypass = findShieldBypass(command);
+  if (bypass) {
+    throw new MetaError(
+      `Droid-Shield reviews commits and pushes in Git hooks, which ${bypass} would skip, so the command has been blocked. Run it without that option, or run it yourself outside Droid.`,
+      { reason: bypass }
+    );
+  }
+  const sandbox = getSandboxService();
+  return await openShieldMailbox(
+    (scopes, signal) =>
+      reviewGitOperations(
+        scopes,
+        {
+          fullCommand: command,
+          toolCallId: dependencies.toolCallId,
+          sessionId: dependencies.sessionId,
+          requestPermissionFn: dependencies.requestPermissionFn,
+        },
+        signal
+      ),
+    (location) => !sandbox.checkFileAccess(location, SandboxOperationType.Read)
+  );
+}
 
 /**
  * The names of every variable the command is given, each once: the entries
@@ -309,6 +358,27 @@ interface ResultFrame {
   failure: boolean;
   /** A search command's exit 1 that reads as "no matches" when the output is blank. */
   noMatchesCandidate: boolean;
+}
+
+/** How a command ended, which decides the text around its output. */
+interface CommandEnd {
+  command: string;
+  result: TerminalExitStatus;
+  /** Given for a command killed at its deadline. */
+  timedOut?: { timeout: number; timeoutCap: number };
+  autoStoppedMessage: string | null;
+  /** What the sandbox or Droid-Shield denied while the command ran, a note each. */
+  denials: readonly string[];
+}
+
+/** A background command as its launch left it. */
+interface BackgroundLaunch {
+  pid: number | null;
+  outputFile?: string;
+  /** The command ended within the launch. */
+  isComplete?: boolean;
+  startedAtMs: number;
+  outcome: BackgroundExecuteOutcome;
 }
 
 type ExecuteResult = string | ExecuteCliResult | ToolStreamingUpdate;
@@ -632,23 +702,12 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       }
 
       // Execute in background
+      let bgShield: ShieldMailbox | undefined;
+      let launched = false;
       try {
         const cwd = dependencies.workingDirectoryFullPath;
-        const extracted = sessionConfigService.getExtractedCommands(command);
-        await runPreExecutionHooks(
-          extracted,
-          {
-            cwd,
-            droidShieldEnabled: dependencies.droidShieldEnabled,
-            sessionId: dependencies.sessionId,
-          },
-          {
-            fullCommand: command,
-            toolCallId: dependencies.toolCallId,
-            requestPermissionFn: dependencies.requestPermissionFn,
-            isBackground: true,
-          }
-        );
+        bgShield = await openCommandShield(dependencies, command, true);
+        const bgEnv = [...sessionEnv, ...(bgShield?.env ?? [])];
 
         const bgSandboxService = getSandboxService();
         // Daemon (Hackbot ADR-0003): bubblewrap replaces SRT and its proxy;
@@ -667,29 +726,54 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
               commandEnvNames(
                 bgSandboxService,
                 bgSandboxed,
-                sessionEnv.map(({ name }) => name)
+                bgEnv.map(({ name }) => name)
               )
             );
 
-        let backgroundExitStatus: BackgroundExitStatus = { kind: 'unknown' };
+        // Decided once, before the launch: the mark in the command's row, its
+        // completion watcher and the promise in its launch text are one
+        // decision. The launching session's tags are read here too: a read
+        // that fails once the command runs would leave it tracked with no
+        // completion watcher. A Script's call has them in its captured context;
+        // a call dispatch named no session for has only the current session's.
+        const owedTo =
+          getFlag(FactoryFeatureFlags.ExecuteBackgroundCompletionWake) &&
+          dependencies.sessionId &&
+          dependencies.toolCallId
+            ? {
+                sessionId: dependencies.sessionId,
+                toolUseId: dependencies.toolCallId,
+                singleTurnHost: isSingleTurnHostSession(
+                  dependencies.sessionExecutionContext
+                    ? dependencies.sessionExecutionContext.sessionTags
+                    : dependencies.sessionId === 'unknown'
+                      ? getSessionService().getCurrentSessionTags()
+                      : getSessionService().getSessionTags(
+                          dependencies.sessionId
+                        )
+                ),
+              }
+            : undefined;
         const result = await this.executeBackgroundCommand(
           bgCommand,
           command,
           cwd,
           // As in the foreground: commands that default to the session see
           // it, and droid commands refuse to run outside the tool.
-          sessionEnv,
-          (code, signal) => {
-            backgroundExitStatus = signal
-              ? { kind: 'signal', signal }
-              : code !== null
-                ? { kind: 'code', code }
-                : { kind: 'unknown' };
-          },
+          bgEnv,
+          bgShield,
           dependencies.sessionId,
           dependencies.toolCallId,
-          bgSandboxed
+          bgSandboxed,
+          // With the completion wake on, the session is owed the completion
+          // if an update of Droid stops the command. Not a Task child or a
+          // missions worker: its caller reads only its one turn, so nobody
+          // reads a turn that a later load starts.
+          owedTo && !owedTo.singleTurnHost
+            ? UpdateStop.OwesCompletion
+            : undefined
         );
+        launched = true;
         // The command is the tool's own input and must not reach telemetry;
         // `filePath` is a generated temp path.
         logInfo('[Tool] Background process started', {
@@ -703,101 +787,59 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
           : '';
         const pidInfo = result.pid ? `PID: ${result.pid}` : 'PID: unknown';
 
-        // A command that finished during launch returns its result inline;
-        // only a still-running command needs a completion watcher.
+        // A command that finished during launch returns its result inline, as
+        // a foreground command does; only a still-running command needs a
+        // completion watcher.
         if (result.isComplete) {
-          const exitCode = result.exitCode === undefined ? 0 : result.exitCode;
-          const completionText = `Background process completed (${pidInfo})\nCommand: ${command}${outputFileInfo}\nStatus: ${exitCode === 0 ? 'Completed successfully' : `Exited with code ${exitCode}${result.signal ? ` (${result.signal})` : ''}`}`;
-          if (!dependencies.programmaticExecution) {
-            if (exitCode !== 0) {
-              throw new MetaError(
-                `Background process exited immediately (code: ${exitCode}, signal: ${result.signal ?? null})`,
-                { path: result.outputFile }
-              );
-            }
-            yield {
-              type: DraftToolFeedbackType.Result,
-              isError: false,
-              value: completionText,
-            };
-            return;
+          const { exit, denials } = result.outcome;
+          const log = result.outputFile;
+          if (!log) {
+            throw new MetaError(
+              'Background command ended without an output file',
+              { pid: result.pid ?? undefined }
+            );
           }
-          const exit = {
-            exitCode,
-            pid: result.pid ?? undefined,
-            ...(result.signal ? { signal: result.signal } : {}),
+          const status: TerminalExitStatus = {
+            exitCode: exit.kind === 'code' ? exit.code : null,
+            signal: exit.kind === 'signal' ? exit.signal : null,
           };
-          const { outputFile } = result;
-          const captured = outputFile
-            ? await boundFile(outputFile, REPL_RESULT_MAX_BYTES, outputFile)
+          const captured = dependencies.programmaticExecution
+            ? await boundFile(log, REPL_RESULT_MAX_BYTES, log)
             : undefined;
-          const programValue: ExecuteCliResult =
-            outputFile && captured
-              ? await programOutput(
-                  { ...exit, outputFile },
-                  { path: outputFile, bytes: captured.totalBytes },
-                  async () => ({
-                    text: captured.cutBytes === 0 ? captured.text : undefined,
-                    bytes: captured.totalBytes,
-                  })
-                )
-              : { ...exit, output: '' };
-          const userOutput = outputFile
-            ? (
-                await boundFile(
-                  outputFile,
-                  Math.max(
-                    0,
-                    MODEL_RESULT_BUDGET_BYTES -
-                      Buffer.byteLength(completionText) -
-                      2
-                  ),
-                  outputFile
-                )
-              ).text
-            : '';
-          yield ExecuteCliExecutor.composeResult({
-            frame: {
-              before: `${completionText}\n\n`,
-              after: '',
-              emptyBody: '',
-              isError: false,
-              errorType: ToolExecutionErrorType.InvalidParameterLLMError,
-              failure: exitCode !== 0,
-              noMatchesCandidate: false,
+          const completed = await ExecuteCliExecutor.completedResult(
+            {
+              command,
+              result: status,
+              autoStoppedMessage: null,
+              denials: [describeShieldDenials(denials)].filter(Boolean),
             },
-            output: userOutput,
-            hints: '',
-            programValue,
-          });
+            log,
+            captured && [
+              {
+                exitCode: status.exitCode,
+                pid: result.pid ?? undefined,
+                ...(status.signal ? { signal: status.signal } : {}),
+                outputFile: log,
+              },
+              { path: log, bytes: captured.totalBytes },
+              async () => ({
+                text: captured.cutBytes === 0 ? captured.text : undefined,
+                bytes: captured.totalBytes,
+              }),
+            ]
+          );
+          yield completed.feedback;
           return;
         }
 
-        const parentSessionId = dependencies.sessionId;
-        const toolCallId = dependencies.toolCallId;
-        const backgroundCompletionWakeEnabled = getFlag(
-          FactoryFeatureFlags.ExecuteBackgroundCompletionWake
-        );
-        const willDeliverBackgroundCompletionWake = Boolean(
-          backgroundCompletionWakeEnabled &&
-          result.pid &&
-          parentSessionId &&
-          toolCallId
-        );
-        if (
-          willDeliverBackgroundCompletionWake &&
-          result.pid &&
-          parentSessionId &&
-          toolCallId
-        ) {
+        if (owedTo && result.pid) {
           const pid = result.pid;
+          const { sessionId: parentSessionId, toolUseId: toolCallId } = owedTo;
           // A session read as one turn (a Task child) holds that turn open for this completion and consumes it
           // there; see createSingleTurnOwedExecuteContinuation.
           const asSystemReminder =
             dependencies.programmaticExecution === true ||
-            isSingleTurnHostSession(
-              getSessionService().getCurrentSessionTags()
-            );
+            owedTo.singleTurnHost;
           const owedCommand = {
             sessionId: parentSessionId,
             toolUseId: toolCallId,
@@ -811,10 +853,14 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
                 client: getTuiDaemonAdapter(),
                 parentSessionId,
                 toolCallId,
-                summary: parameters.summary,
+                summary: String(parameters.summary),
                 outputFile: result.outputFile,
-                exitStatus: backgroundExitStatus,
-                stoppedByUser: reason === ProcessExitReason.Killed,
+                exitStatus: result.outcome.exit,
+                denialNote: describeShieldDenials(result.outcome.denials),
+                stoppedBy:
+                  reason === ProcessExitReason.Killed
+                    ? BackgroundExecuteStoppedBy.User
+                    : BackgroundExecuteStoppedBy.Process,
                 asSystemReminder,
                 admit: () =>
                   backgroundProcessTracker.isCompletionOwed(
@@ -854,13 +900,18 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
 
         // Shutdown stops only registered commands, and a command whose PID was
         // missed is never registered, so its launch makes no lifetime claim.
+        // Nothing would end its review either, so it has none.
         const lifetime = result.pid
           ? ` The command ${describeBackgroundLifetime({ plural: false })}.`
           : '';
+        const unreviewed =
+          bgShield && !result.pid
+            ? ' Droid-Shield does not review its commits and pushes.'
+            : '';
         const launchText = `Background process started (${pidInfo})\nCommand: ${command}${outputFileInfo}\nStatus: Running in background${warning}\n\n${
-          willDeliverBackgroundCompletionWake
+          owedTo && result.pid
             ? `The command's result will be delivered automatically when it finishes.${lifetime}`
-            : `Note:${lifetime} Use 'ps' or 'kill' commands to manage.`
+            : `Note:${lifetime}${unreviewed} Use 'ps' or 'kill' commands to manage.`
         }`;
         yield {
           type: DraftToolFeedbackType.Result,
@@ -879,37 +930,28 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       } catch (error) {
         const errorMessage =
           error instanceof Error ? error.message : 'Unknown error';
-        const outputFile =
-          error instanceof MetaError ? error.metadata?.path : undefined;
-        const outputFileInfo = outputFile ? `\nOutput: ${outputFile}` : '';
+        let failure = `Error executing command: ${errorMessage}`;
+        if (!launched) {
+          void bgShield?.close();
+          const outputFile =
+            error instanceof MetaError ? error.metadata?.path : undefined;
+          failure = `Failed to start background process: ${errorMessage}${outputFile ? `\nOutput: ${outputFile}` : ''}`;
+        }
         yield {
           type: DraftToolFeedbackType.Result,
           isError: true,
           errorType: ToolExecutionErrorType.ToolInternalError,
-          llmError: `Failed to start background process: ${errorMessage}${outputFileInfo}`,
-          userError: `Failed to start background process: ${errorMessage}${outputFileInfo}`,
+          llmError: failure,
+          userError: failure,
         };
         return;
       }
     }
 
     const cwd = dependencies.workingDirectoryFullPath;
+    let shield: ShieldMailbox | undefined;
     try {
-      // Run pre-exec hooks (e.g., secret scanning for git commit/push)
-      const extracted = sessionConfigService.getExtractedCommands(command);
-      await runPreExecutionHooks(
-        extracted,
-        {
-          cwd,
-          droidShieldEnabled: dependencies.droidShieldEnabled,
-          sessionId: dependencies.sessionId,
-        },
-        {
-          fullCommand: command,
-          toolCallId: dependencies.toolCallId,
-          requestPermissionFn: dependencies.requestPermissionFn,
-        }
-      );
+      shield = await openCommandShield(dependencies, command, false);
 
       const sandboxService = getSandboxService();
       // Daemon (Hackbot ADR-0003): as for background commands above.
@@ -922,6 +964,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       const sessionCommandEnv: CommandEnvEntry[] = [
         ...Object.entries(proxyEnv).map(([name, value]) => ({ name, value })),
         ...sessionEnv,
+        ...(shield?.env ?? []),
       ];
       // A side chat's git reads run with config-driven programs, optional
       // locks, and lazy fetches off; the card and transcript keep the model's
@@ -992,6 +1035,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
         cwd,
         programmaticExecution: dependencies.programmaticExecution,
         sessionId: dependencies.sessionId,
+        shield,
       })) {
         yield feedback;
       }
@@ -1009,6 +1053,8 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
         llmError: fullErrorMessage,
         userError: fullErrorMessage,
       };
+    } finally {
+      await shield?.close();
     }
   }
 
@@ -1017,18 +1063,19 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
     commandAsWritten: string,
     cwd: string,
     env: CommandEnvEntry[],
-    onExit: (code: number | null, signal: string | null) => void,
+    shield: ShieldMailbox | undefined,
     agentSessionId?: string,
     toolUseId?: string,
-    sandboxed?: boolean
-  ): Promise<{
-    pid: number | null;
-    outputFile?: string;
-    isComplete?: boolean;
-    exitCode?: number | null;
-    signal?: string;
-    startedAtMs: number;
-  }> {
+    sandboxed?: boolean,
+    updateStop?: UpdateStop.OwesCompletion
+  ): Promise<BackgroundLaunch> {
+    const outcome: BackgroundExecuteOutcome = {
+      exit: { kind: 'unknown' },
+      // Read when asked: the review adds to it for as long as the command runs.
+      get denials() {
+        return shield?.denials ?? [];
+      },
+    };
     const result = await ShellExecutor.execute(
       {
         command,
@@ -1044,7 +1091,13 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       },
       {
         onProcessOutput: () => {}, // No-op for background processes
-        onProcessExit: (_pid, code, signal) => onExit(code, signal),
+        onProcessExit: (_pid, code, signal) => {
+          outcome.exit = signal
+            ? { kind: 'signal', signal }
+            : code !== null
+              ? { kind: 'code', code }
+              : { kind: 'unknown' };
+        },
         onProcessStart: () => {}, // No-op for background processes
       }
     );
@@ -1052,27 +1105,36 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
     // A Windows launch whose line was not captured has no PID; ShellExecutor
     // has already logged it, and there is nothing to own.
     if (result.pid && !result.isComplete) {
-      const sessionId = getSessionService().getCurrentSessionId() || undefined;
+      const { release } = result;
       backgroundProcessTracker.registerProcess({
         pid: result.pid,
         command: commandAsWritten,
         cwd,
-        sessionId,
+        sessionId: agentSessionId,
         outputFile: result.outputFile,
         toolUseId,
         startedAtMs: result.startedAt,
         startToken: result.startToken,
-        release: result.release,
+        // The command's Git hooks reach Droid for as long as its PID is
+        // tracked. The shell's exit cannot end the review: on Windows that
+        // shell is the launcher, which exits while the command runs.
+        release: () => {
+          release?.();
+          void shield?.close();
+        },
+        updateStop,
       });
+    } else {
+      // Nothing reports the end of a command that is not tracked.
+      await shield?.close();
     }
 
     return {
       pid: result.pid,
       outputFile: result.outputFile,
       isComplete: result.isComplete,
-      exitCode: result.exitCode,
-      signal: result.signal,
       startedAtMs: result.startedAt ?? Date.now(),
+      outcome,
     };
   }
 
@@ -1088,6 +1150,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
     cwd,
     programmaticExecution,
     sessionId,
+    shield,
   }: {
     /** What the shell runs: the model's command with the session environment sourced ahead of it. */
     command: string;
@@ -1103,6 +1166,8 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
     cwd?: string;
     programmaticExecution?: true;
     sessionId?: string;
+    /** Holds the command inside its Git hooks while Droid-Shield reviews. */
+    shield?: ShieldMailbox;
   }): AsyncGenerator<DraftToolFeedback<ExecuteResult, ToolStreamingUpdate>> {
     const terminalService = getTerminalService();
 
@@ -1178,16 +1243,21 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       // Gaps between observations that are far larger than the poll cadence
       // can only come from suspension or a stalled event loop, so each
       // observation contributes at most MAX_OBSERVED_GAP_MS to the budget.
+      // A Droid-Shield review holding the command in a Git hook is not the
+      // command's time either, as it was not when Shield reviewed before the
+      // command started.
       const MAX_OBSERVED_GAP_MS = 2_500;
       let accountedElapsedMs = 0;
       let lastObservedAt = Date.now();
       const recordObservedRunTime = (): void => {
         const now = Date.now();
-        // Clamp below at 0 because the e2e clock harness can move Date backward.
-        accountedElapsedMs += Math.min(
-          Math.max(now - lastObservedAt, 0),
-          MAX_OBSERVED_GAP_MS
-        );
+        if (!shield?.holding) {
+          // Clamp below at 0 because the e2e clock harness can move Date backward.
+          accountedElapsedMs += Math.min(
+            Math.max(now - lastObservedAt, 0),
+            MAX_OBSERVED_GAP_MS
+          );
+        }
         lastObservedAt = now;
       };
       const armTimeout = (delayMs: number): void => {
@@ -1382,90 +1452,53 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       // otherwise a timed-out command's denial is dropped, or picked up by
       // another Execute running at the same time.
       const deniedDomains = consumeDeniedDomains();
-      const exitResult = result;
-      const frameFor = (hasOutput: boolean) =>
-        ExecuteCliExecutor.resultFrame({
+      const completed = await ExecuteCliExecutor.completedResult(
+        {
           command: commandAsWritten,
-          hasTimedOut,
-          timeout,
-          timeoutCap,
-          result: exitResult,
+          result,
+          ...(hasTimedOut ? { timedOut: { timeout, timeoutCap } } : {}),
           autoStoppedMessage,
-          hasOutput,
-          sandboxDenialNote:
+          denials: [
             deniedDomains.length > 0
-              ? `\n\nSandbox: network access was denied to: ${deniedDomains.join(', ')}`
+              ? `Sandbox: network access was denied to: ${deniedDomains.join(', ')}`
               : '',
-        });
-
-      // The frame around the output comes out of the output's budget, as does
-      // the envelope an error is stored under, so the direct result is within
-      // MODEL_RESULT_BUDGET_BYTES as composed and is never cut a second time
-      // downstream. The budget is reserved for the frame that carries output:
-      // `hasOutput` only adds the separator before the body and changes
-      // neither `isError` nor `failure`, so a body that fits beside that
-      // frame fits beside the no-output frame too. The frame composed with
-      // the body is then chosen from the snapshot that supplied the body,
-      // never from an earlier size of the log.
-      const budgetFrame = frameFor(true);
-      const boundLog = (hintBytes: number) =>
-        boundFile(
-          log.path,
-          MODEL_RESULT_BUDGET_BYTES -
-            Buffer.byteLength(budgetFrame.before) -
-            Buffer.byteLength(budgetFrame.after) -
-            (budgetFrame.isError || budgetFrame.failure
-              ? Buffer.byteLength(toolResultErrorMessage(''))
-              : 0) -
-            hintBytes,
-          log.path
-        );
-      let bounded = await boundLog(0);
-      let hints = '';
-      if (budgetFrame.failure) {
-        hints = ExecuteCliExecutor.failureHints(commandAsWritten, bounded.text);
-        if (hints) bounded = await boundLog(Buffer.byteLength(hints));
-      }
-      const frame = frameFor(bounded.totalBytes > 0);
-      output = bounded.text;
-      keepOutputFile = bounded.cutBytes > 0;
+            describeShieldDenials(shield?.denials ?? []),
+          ].filter(Boolean),
+        },
+        log.path,
+        programmaticExecution
+          ? [
+              // A program reads the deadline as one more way the process
+              // ended, with the output captured before the kill; a rejection
+              // would discard that output along with every sibling in
+              // Promise.all.
+              hasTimedOut
+                ? { exitCode: null, signal: 'TIMEOUT' }
+                : {
+                    exitCode: result.exitCode ?? null,
+                    ...(result.signal ? { signal: result.signal } : {}),
+                    ...(stoppedProcesses > 0 ? { stoppedProcesses } : {}),
+                  },
+              log,
+              async () => {
+                const whole = await terminalService.getOutput(terminalId);
+                return { text: whole.output, bytes: whole.bytes };
+              },
+            ]
+          : undefined
+      );
+      output = completed.output;
+      keepOutputFile = completed.keepLog;
       if (!hasTimedOut && !autoStoppedMessage && result.exitCode === 0) {
         // Track git operations for customer telemetry
         void trackGitOperations(
           commandAsWritten,
           output,
-          result.exitCode,
           sessionId,
           cwd ?? getAgentWorkingDirectory()
         );
       }
-
-      let programValue: ExecuteCliResult | undefined;
-      if (programmaticExecution) {
-        // A program reads the deadline as one more way the process ended,
-        // with the output captured before the kill; a rejection would
-        // discard that output along with every sibling in Promise.all.
-        const exit = hasTimedOut
-          ? { exitCode: null, signal: 'TIMEOUT' }
-          : {
-              exitCode: result.exitCode ?? null,
-              ...(result.signal ? { signal: result.signal } : {}),
-              ...(stoppedProcesses > 0 ? { stoppedProcesses } : {}),
-            };
-        programValue = await programOutput(exit, log, async () => {
-          const whole = await terminalService.getOutput(terminalId);
-          return { text: whole.output, bytes: whole.bytes };
-        });
-        // The program Reads the file in slices, so it outlives the terminal.
-        if ('outputBytes' in programValue) keepOutputFile = true;
-      }
-
-      finalFeedback = ExecuteCliExecutor.composeResult({
-        frame,
-        output,
-        hints,
-        programValue,
-      });
+      finalFeedback = completed.feedback;
     } finally {
       cancelTimeout();
       await terminalService.release(terminalId, { keepOutputFile });
@@ -1475,23 +1508,75 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
   }
 
   /**
+   * The result of a command that has ended, with its output read from the
+   * log at `logPath`. `program` is what `programOutput` takes, given for a
+   * program caller.
+   */
+  private static async completedResult(
+    end: CommandEnd,
+    logPath: string,
+    program: Parameters<typeof programOutput> | undefined
+  ): Promise<{
+    feedback: DraftToolFeedback<ExecuteResult, ToolStreamingUpdate>;
+    /** The command's output as the direct result shows it. */
+    output: string;
+    /** Whether the result leaves output for its reader to find in the log. */
+    keepLog: boolean;
+  }> {
+    // The frame around the output comes out of the output's budget, as does
+    // the envelope an error is stored under, so the direct result is within
+    // MODEL_RESULT_BUDGET_BYTES as composed and is never cut a second time
+    // downstream. The budget is reserved for the frame that carries output:
+    // `hasOutput` only adds the separator before the body and changes
+    // neither `isError` nor `failure`, so a body that fits beside that
+    // frame fits beside the no-output frame too. The frame composed with
+    // the body is then chosen from the snapshot that supplied the body,
+    // never from an earlier size of the log.
+    const budgetFrame = ExecuteCliExecutor.resultFrame(end, true);
+    const boundLog = (hintBytes: number) =>
+      boundFile(
+        logPath,
+        MODEL_RESULT_BUDGET_BYTES -
+          Buffer.byteLength(budgetFrame.before) -
+          Buffer.byteLength(budgetFrame.after) -
+          (budgetFrame.isError || budgetFrame.failure
+            ? Buffer.byteLength(toolResultErrorMessage(''))
+            : 0) -
+          hintBytes,
+        logPath
+      );
+    let bounded = await boundLog(0);
+    let hints = '';
+    if (budgetFrame.failure) {
+      hints = ExecuteCliExecutor.failureHints(end.command, bounded.text);
+      if (hints) bounded = await boundLog(Buffer.byteLength(hints));
+    }
+    const programValue = program && (await programOutput(...program));
+    return {
+      feedback: ExecuteCliExecutor.composeResult({
+        frame: ExecuteCliExecutor.resultFrame(end, bounded.totalBytes > 0),
+        output: bounded.text,
+        hints,
+        programValue,
+      }),
+      output: bounded.text,
+      // A program handed the file Reads it in slices.
+      keepLog:
+        bounded.cutBytes > 0 ||
+        (programValue !== undefined && 'outputBytes' in programValue),
+    };
+  }
+
+  /**
    * The text around a command's output in the model-facing result, decided
    * before the output is read so its bytes can come out of the budget.
    */
-  private static resultFrame(params: {
-    command: string;
-    hasTimedOut: boolean;
-    timeout: number;
-    timeoutCap: number;
-    result: TerminalExitStatus;
-    autoStoppedMessage: string | null;
-    hasOutput: boolean;
-    sandboxDenialNote: string;
-  }): ResultFrame {
-    const { result, hasOutput, sandboxDenialNote } = params;
+  private static resultFrame(end: CommandEnd, hasOutput: boolean): ResultFrame {
+    const { result, timedOut } = end;
+    const denialNote = end.denials.map((note) => `\n\n${note}`).join('');
     // A denial is policy, not a process outcome, so it stays an error for
-    // the program caller too.
-    const denied = sandboxDenialNote !== '';
+    // the program caller too, and an exit status of 0 does not hide it.
+    const denied = denialNote !== '';
     const base = {
       emptyBody: '',
       isError: denied,
@@ -1499,28 +1584,28 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       failure: false,
       noMatchesCandidate: false,
     };
-    if (params.hasTimedOut) {
+    if (timedOut) {
       // A killed command did not finish, so a direct call reports an error;
       // a program caller still reads it as data with signal TIMEOUT.
       return {
         ...base,
-        before: `Command timed out after ${params.timeout} seconds${params.timeout >= params.timeoutCap ? ` and was killed; ${EXECUTE_TIMEOUT_LONGER_JOBS}.` : ' and was killed. Consider increasing the timeout or using fireAndForget: true for long-running commands.'}${hasOutput ? '\n\nPartial output before timeout:\n' : ''}`,
-        after: sandboxDenialNote,
+        before: `Command timed out after ${timedOut.timeout} seconds${timedOut.timeout >= timedOut.timeoutCap ? ` and was killed; ${EXECUTE_TIMEOUT_LONGER_JOBS}.` : ' and was killed. Consider increasing the timeout or using fireAndForget: true for long-running commands.'}${hasOutput ? '\n\nPartial output before timeout:\n' : ''}`,
+        after: denialNote,
         failure: true,
       };
     }
     // Always append exit code for transparency
-    const after = `${sandboxDenialNote}${
+    const after = `${denialNote}${
       result.exitCode !== null
         ? `\n\n[Process exited with code ${result.exitCode}]`
         : ''
     }`;
-    if (params.autoStoppedMessage) {
+    if (end.autoStoppedMessage) {
       return {
         ...base,
         before: hasOutput
-          ? `${params.autoStoppedMessage}\n`
-          : params.autoStoppedMessage,
+          ? `${end.autoStoppedMessage}\n`
+          : end.autoStoppedMessage,
         after,
         isError: true,
         errorType: ToolExecutionErrorType.InvalidParameterLLMError,
@@ -1531,7 +1616,9 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
         ...base,
         before: '',
         after,
-        emptyBody: 'Command completed successfully',
+        emptyBody: denied
+          ? 'Command produced no output'
+          : 'Command completed successfully',
       };
     }
     if (result.signal === 'SIGPIPE' || result.exitCode === 141) {
@@ -1562,7 +1649,7 @@ export class ExecuteCliExecutor implements ClientToolExecutor<
       noMatchesCandidate:
         result.exitCode === 1 &&
         resolveShellSearchDisplayOverride({
-          command: params.command,
+          command: end.command,
           resultText: `Command failed (exit code: 1)\n\n[Process exited with code 1]`,
           isError: true,
           dialect: getExecuteShellSearchDialect(),

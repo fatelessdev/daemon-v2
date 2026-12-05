@@ -34,13 +34,16 @@ import chalk from 'chalk';
 import {
   ExecInputFormat as InputFormat,
   ExecOutputFormat as OutputFormat,
+  JsonRpcErrorCode,
 } from '@factory/droid-sdk-core/protocol/shared';
 import { logException, logInfo, logWarn } from '@factory/logging';
+import { AuthenticationError } from '@factory/logging/errors';
 import { Metric } from '@factory/logging/metrics/enums';
 import { StartupPhase } from '@factory/logging/tracing/startup';
 import {
   ExecProviderDiscoveryStatus,
   isRequiredRuntimeSettingsOverlayError,
+  SettingsManager as RuntimeSettingsManager,
   startPeriodicConnectedModelProvidersRefresh,
   syncConnectedModelProviderAvailableModelsForExec,
   syncConnectedModelProvidersForExec,
@@ -88,6 +91,8 @@ import {
 } from '@/utils/terminalWriteErrors';
 import { resolveActiveSessionModel } from '@/utils/modelResolution';
 import { initI18n } from '@/i18n';
+import { credentialRefusalMessage } from '@/i18n/authMessages';
+import { credentialRefusalReason } from '@/commands/authHelpers';
 import { getExecRuntimeConfig } from '@/services/ExecRuntimeConfigService';
 import { createSandboxAskCallback } from '@/sandbox/SandboxPermissionPrompt';
 import { getSandboxService } from '@/services/SandboxService';
@@ -108,6 +113,7 @@ import { loadCliDotenv } from '@/utils/cliDotenv';
 import type { StartupBootstrap } from '@/entrypoints/bootstrap/types';
 import type { ExecCommandOptions } from '@/commands/types';
 import type { SessionTag } from '@factory/droid-sdk-core/protocol/session';
+import type { CredentialRefusalErrorData } from '@factory/droid-sdk-core/protocol/shared';
 
 const HOST_IDENTITY_REGISTRATION_DRAIN_TIMEOUT_MS = 1_000;
 const CONNECTOR_CATALOG_STARTUP_WAIT_MS = 2_500;
@@ -242,12 +248,21 @@ process.on('unhandledRejection', (reason) => {
   void handleCriticalError(reason, 'Unhandled promise rejection');
 });
 
+/**
+ * A reader that went away ends the run quietly, unless the run already chose
+ * to fail: whoever chose that still has it to report, and ends the run.
+ */
+function exitOnBrokenTerminal(): void {
+  if (process.exitCode) return;
+  void shutdownCoordinator.requestExit({
+    reason: ShutdownReason.Other,
+    exitCode: 0,
+  });
+}
+
 process.stdout.on('error', (err: NodeJS.ErrnoException) => {
   if (isBrokenTerminalWriteError(err)) {
-    void shutdownCoordinator.requestExit({
-      reason: ShutdownReason.Other,
-      exitCode: 0,
-    });
+    exitOnBrokenTerminal();
     return;
   }
   void handleCriticalError(err, 'process.stdout error');
@@ -257,10 +272,7 @@ process.stderr.on('error', (err: NodeJS.ErrnoException) => {
   // carries the result, so it gets no such pass.
   if (isDiskFullErrno(err)) return;
   if (isBrokenTerminalWriteError(err)) {
-    void shutdownCoordinator.requestExit({
-      reason: ShutdownReason.Other,
-      exitCode: 0,
-    });
+    exitOnBrokenTerminal();
     return;
   }
   process.exit(1);
@@ -388,8 +400,9 @@ export async function run(
     // airgapped. Joined before execution readiness below.
     const catalog = startCatalogPreparation(bootstrap, { entrypoint: 'exec' });
 
-    // This process's own identity is a diagnostic here; the handler owns
-    // user-facing auth errors once it runs.
+    // A credential Factory refused ends a non-ACP run below; otherwise this
+    // process's own identity is a diagnostic here, and the handler owns its
+    // user-facing auth errors.
     const identity = await runBlockingStartupPhase(
       StartupPhase.ApiKeyValidation,
       () => bootstrap.identity
@@ -414,6 +427,107 @@ export async function run(
           ? { statusCode: identity.outcome.statusCode }
           : { cause: identity.outcome.cause }),
       });
+    }
+
+    // Commander already parsed the flags in index.ts. They are validated once,
+    // here, before anything acts on them, the credential refusal below
+    // included: an invocation that was always going to be rejected opens no
+    // wire, spawns no server and creates no worktree (its cleanup preserves
+    // the branch). The imports are deferred to keep the tool registry and
+    // model catalog off the run module's import graph.
+    const { collectTags } = await import('@/entrypoints/exec/parseTagFlag');
+    const { normalizeToolSelectionOptions } =
+      await import('@/commands/resolveToolSelection');
+    const {
+      assertValidOptions,
+      assertNoPromptInStreamingInput,
+      resolveModelOptions,
+    } = await import('@/entrypoints/exec/assertValidOptions');
+    const options = normalizeToolSelectionOptions({
+      ...execOptions,
+      tag: (execOptions.tag ?? []).reduce<SessionTag[]>(
+        (acc, raw) => collectTags(raw, acc),
+        []
+      ),
+    });
+    // `--workstream` is admitted by a gate, read once flags have committed
+    // rather than from a disk snapshot still being refreshed.
+    if (options.workstream) {
+      await bootstrap.featureFlags;
+      await waitForFeatureFlagsRefresh();
+    }
+    // A rejected invocation is the user's input: it is reported as its own
+    // message and no exception is logged. The startup still ended without
+    // reaching ready, so its trace closes as failed rather than being left
+    // to the shutdown backstop.
+    const rejectInvocation = async (error: unknown): Promise<void> => {
+      writeStderr(chalk.red(formatStartupError(error)));
+      markStartupFailed(error);
+      await exitWithCode(1);
+    };
+    try {
+      await assertValidOptions(options);
+      assertNoPromptInStreamingInput(execPrompt, options);
+    } catch (error) {
+      await rejectInvocation(error);
+      return;
+    }
+
+    // The ACP host process does not exit here: exiting cannot give an ACP
+    // client the protocol's auth-required error. Of its sessions, only one
+    // it runs in a worker process is refused, when that worker starts; one
+    // it hosts in-process has no exec start. `--list-tools` starts no session
+    // either: the handler prints the catalog and returns.
+    const reason =
+      identity.status === 'rejected' &&
+      !servesSessionList &&
+      !execOptions.listTools &&
+      'statusCode' in identity.outcome
+        ? credentialRefusalReason(
+            identity.credential,
+            identity.outcome.statusCode
+          )
+        : undefined;
+    if (reason) {
+      // A reader with no catalog of its own shows the refusal as sent, so it
+      // is written in the user's language: the one saved in the user's
+      // settings, then the locale environment. Settings are not loaded yet.
+      const { initI18nFromLocalSettings } =
+        await import('@/i18n/localeDetection');
+      await initI18nFromLocalSettings();
+      const refusal = credentialRefusalMessage(reason);
+      const error = new AuthenticationError(refusal);
+      markStartupFailed(error);
+      // Published before the refusal is written: a client that reads only
+      // stdout may have closed stderr, and that failed write must not end
+      // the run before its first request is answered.
+      shutdownCoordinator.publishExitCode(1);
+      // Print the refusal as a failed run in the run's output format, so a
+      // caller that parses stdout (json, stream-json) reads it there. One-shot
+      // stream-jsonrpc has no frame for a run that never started, so it gets
+      // only the stderr line, as every other startup failure does. The
+      // printer reads the structured formats' `auth_error` code off the error.
+      const { printErrorOutput } =
+        await import('@/exec/streamJsonEventHelpers');
+      printErrorOutput(
+        execOptions.outputFormat,
+        '',
+        Date.now(),
+        error,
+        refusal
+      );
+      if (execOptions.inputFormat === InputFormat.StreamJsonrpc) {
+        const { refuseFirstRequest } = await import('@/exec/wire/StdioWire');
+        await refuseFirstRequest({
+          code: JsonRpcErrorCode.AUTHENTICATION_ERROR,
+          // `message` is for a reader with no catalog of its own; `reason`
+          // is what a client with one renders from.
+          message: refusal,
+          data: { reason } satisfies CredentialRefusalErrorData,
+        });
+      }
+      await exitWithCode(1);
+      return;
     }
 
     // Join only the stable local host identity. Auth-scoped registration may
@@ -514,11 +628,13 @@ export async function run(
         });
       }
       // A protocol client keeps the process up for as long as it is
-      // connected, so its models are rechecked like a daemon's.
+      // connected, so its models and user servers (cloud) are rechecked like
+      // a daemon's.
       if (servesProtocol) {
-        startPeriodicConnectedModelProvidersRefresh(
-          async () => await refreshAvailableModels(true)
-        );
+        startPeriodicConnectedModelProvidersRefresh(async () => {
+          await RuntimeSettingsManager.getInstance().refreshUserCloudMcpServers();
+          await refreshAvailableModels(true);
+        });
       }
       getSessionService().initializeAutonomyFromGlobalDefaults();
       // Warmup and foreground hooks must capture the same environment and
@@ -591,51 +707,17 @@ export async function run(
       execOptions.inputFormat === InputFormat.StreamJsonrpc &&
       finalCwdKnownAtBootstrap;
 
-    // Commander already parsed the flags in index.ts. They are validated once,
-    // here, before anything acts on them: an invocation that was always going
-    // to be rejected spawns no server and creates no worktree (its cleanup
-    // preserves the branch). The model flags resolve in place against the
-    // run directory's settings (custom models, model policy), so only a run
-    // that stays put resolves them here; the handler resolves them for
-    // `--worktree` once it has moved and rescoped. The imports
-    // are deferred to keep the tool registry and model catalog off the run
-    // module's import graph.
-    const { collectTags } = await import('@/entrypoints/exec/parseTagFlag');
-    const { normalizeToolSelectionOptions } =
-      await import('@/commands/resolveToolSelection');
-    const {
-      assertValidOptions,
-      assertNoPromptInStreamingInput,
-      resolveModelOptions,
-    } = await import('@/entrypoints/exec/assertValidOptions');
-    const options = normalizeToolSelectionOptions({
-      ...execOptions,
-      tag: (execOptions.tag ?? []).reduce<SessionTag[]>(
-        (acc, raw) => collectTags(raw, acc),
-        []
-      ),
-    });
-    // `--workstream` is admitted by a gate, read once flags have committed
-    // rather than from a disk snapshot still being refreshed.
-    if (options.workstream) {
-      await bootstrap.featureFlags;
-      await waitForFeatureFlagsRefresh();
-    }
-    try {
-      await assertValidOptions(options);
-      assertNoPromptInStreamingInput(execPrompt, options);
-      if (finalCwdKnownAtBootstrap) {
+    // The model flags resolve in place against the run directory's settings
+    // (custom models, model policy), loaded above, so only a run that stays
+    // put resolves them here; the handler resolves them for `--worktree` once
+    // it has moved and rescoped.
+    if (finalCwdKnownAtBootstrap) {
+      try {
         await resolveModelOptions(options);
+      } catch (error) {
+        await rejectInvocation(error);
+        return;
       }
-    } catch (error) {
-      // A refused invocation is the user's input: it is reported as its own
-      // message and no exception is logged. The startup still ended without
-      // reaching ready, so its trace closes as failed rather than being left
-      // to the shutdown backstop.
-      writeStderr(chalk.red(formatStartupError(error)));
-      markStartupFailed(error);
-      await exitWithCode(1);
-      return;
     }
 
     // A run that stays put holds its directory for its whole life from

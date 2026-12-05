@@ -152,8 +152,8 @@ export enum SpanName {
    * One step that can hold a session load in the CLI, discriminated by
    * factory.cli.session_load.phase (closed SessionLoadPhase set), the same
    * pattern as CLI_STARTUP_PHASE. A child of the span that was active when
-   * the step began, CLI_RPC_REQUEST for a worker's load_session, and never a
-   * parent itself. A load with no active span records none.
+   * the step began (CLI_RPC_REQUEST for either worker session load method),
+   * and never a parent itself. A load with no active span records none.
    */
   CLI_SESSION_LOAD_PHASE = 'cli.session_load.phase',
   CLI_SEND_NOTIFICATION = 'cli.send_notification',
@@ -236,8 +236,6 @@ export enum SpanName {
   SCM_REQUEST = 'scm.request',
   /** Decides whether a user may read one pull request by URL. */
   PULL_REQUEST_ACCESS_CHECK = 'pull_request.access_check',
-  /** Filters one page of a Code Review list to repositories the member can access. */
-  PULL_REQUEST_LIST_ACCESS_FILTER = 'pull_request.list_access_filter',
   /** Resolves the identity behind one request's bearer credential. */
   ROUTE_IDENTITY_RESOLVE = 'route_identity.resolve',
   /**
@@ -420,14 +418,14 @@ export enum LlmProxyPhase {
 }
 
 /**
- * Steps the daemon records as phases while it handles an `add_user_message`
- * or a `load_session`, one value per kind of step.
+ * Steps the daemon records as phases while handling `add_user_message`,
+ * `load_session` or `load_session_page`, one value per kind of step.
  */
 export enum DaemonRpcPhase {
   /**
    * Waits for the session's admission decision on the request, which can wait
    * on the earlier request's admission and on its own access check. Recorded
-   * only for load_session and add_user_message.
+   * only for load_session, load_session_page and add_user_message.
    */
   Admission = 'admission',
   /**
@@ -471,8 +469,9 @@ export enum DaemonRpcPhase {
 /**
  * Steps that can hold a session load in the CLI, one value per kind of step.
  * `SessionController.loadSession` records `transcript`, `settings`,
- * `session_start_hooks` and `mission_state` under whatever span is active;
- * the worker's `load_session` handler records the rest.
+ * `session_start_hooks` and `mission_state` under whatever span is active.
+ * The worker's load handlers record the rest, including the final mission
+ * read for a page.
  */
 export enum SessionLoadPhase {
   /** Waits for an initialize_session of the same session to settle. */
@@ -492,8 +491,8 @@ export enum SessionLoadPhase {
   SessionStartHooks = 'session_start_hooks',
   /**
    * Reads an orchestrator's mission state, and again after reconciling a
-   * stale one. A read can include a token-usage lookup for each of the
-   * mission's worker sessions.
+   * stale one or before publishing a page. A read can include a token-usage
+   * lookup for each of the mission's worker sessions.
    */
   MissionState = 'mission_state',
   /** Waits for the tool catalog. */
@@ -514,7 +513,7 @@ export enum SessionLoadPhase {
   TurnOutcome = 'turn_outcome',
   /** Reads the message reactions of the worker's current session. */
   MessageReactions = 'message_reactions',
-  /** Assembles the reply, which clones every message it returns. */
+  /** Assembles the session state for a reply or page, cloning its messages. */
   Reply = 'reply',
 }
 
@@ -748,7 +747,7 @@ export enum SpanAttribute {
   FACTORY_DAEMON_TRANSPORT = 'factory.daemon.transport',
   /** True when client→daemon application traffic requires the pinned secure channel. */
   FACTORY_DAEMON_TRANSPORT_SECURE = 'factory.daemon.transport_secure',
-  /** How `daemon.load_session` obtained a worker: `reused` | `started`. */
+  /** How a daemon load obtained a worker: `reused` | `started`. */
   FACTORY_DAEMON_LOAD_SESSION_WORKER = 'factory.daemon.load_session.worker',
   /** Closed DaemonRpcPhase value on a DAEMON_RPC_PHASE span. */
   FACTORY_DAEMON_RPC_PHASE = 'factory.daemon.rpc.phase',
@@ -920,22 +919,16 @@ export enum SpanAttribute {
   FACTORY_PULL_REQUEST_ACCESS_CACHED = 'factory.pull_request.access.cached',
   /** What a pull-request access check required: `view` or `member`. */
   FACTORY_PULL_REQUEST_ACCESS_NEED = 'factory.pull_request.access.need',
-  /** How far the principal's access reached: `none`, `public_read` or `member`. */
+  /** How far the principal's access reached: `none`, `read` or `member`. */
   FACTORY_PULL_REQUEST_ACCESS_LEVEL = 'factory.pull_request.access.level',
   /** What established the access, when it reached past `none`. */
   FACTORY_PULL_REQUEST_ACCESS_PROOF = 'factory.pull_request.access.proof',
   /** Why the principal had no access. */
   FACTORY_PULL_REQUEST_ACCESS_DENIAL_REASON = 'factory.pull_request.access.denial_reason',
-  /** The access the principal's own read of the pull request proves without listing their repositories. */
-  FACTORY_PULL_REQUEST_ACCESS_OWN_READ_LEVEL = 'factory.pull_request.access.own_read_level',
   /** Repository visibility the provider reported: `public`, `internal` or `private`. */
   FACTORY_SCM_REPOSITORY_VISIBILITY = 'factory.scm.repository.visibility',
   /** The reading credential's own permission on the repository, as the provider reported it. */
   FACTORY_SCM_REPOSITORY_PERMISSION = 'factory.scm.repository.permission',
-  /** Repositories behind the rows a pull-request list access filter decided. */
-  FACTORY_PULL_REQUEST_ACCESS_REPOSITORY_COUNT = 'factory.pull_request.access.repository_count',
-  /** Of those repositories, how many the filter listed the member's repositories to decide. */
-  FACTORY_PULL_REQUEST_ACCESS_LISTED_COUNT = 'factory.pull_request.access.listed_count',
   /**
    * What the identity cache held when the request asked: `hit` (a settled
    * identity) or `inflight` (a pending load). `miss` when the request ran a

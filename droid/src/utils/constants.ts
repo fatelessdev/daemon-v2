@@ -1,3 +1,7 @@
+import {
+  SYSTEM_REMINDER_END,
+  SYSTEM_REMINDER_START,
+} from '@factory/droid-sdk-core/protocol/droid';
 import { EnvironmentVariable } from '@factory/environment/constants';
 import { WORKLOAD_CGROUP_OVERRIDE_JOIN } from '@factory/runtime/shell/constants';
 
@@ -27,6 +31,12 @@ export const PRODUCTION_BUNDLE_DEFINES = {
   'process.env.NODE_ENV': JSON.stringify('production'),
   'process.env.DEV': JSON.stringify('false'),
 } as const;
+
+/**
+ * Precedes a refreshed environment block while an earlier one is still in
+ * view, whose header says it ran at session start.
+ */
+export const ENVIRONMENT_REFRESH_NOTICE = `${SYSTEM_REMINDER_START}The environment changed; the snapshot below replaces the earlier one.${SYSTEM_REMINDER_END}`;
 
 /** How ripgrep is run by `executeRipgrep`; the Grep notices name the buffer by this size. */
 export const RIPGREP_DEFAULTS = {
@@ -198,11 +208,34 @@ export const SHUTDOWN_HOOK_PRIORITY = {
   ThemeRestore: 55,
   GhosttyProgress: 60,
   ProgramStatus: 60,
+  // Before the daemon adapter's close (`Default`): an exiting worker sends
+  // the Task completions it is still delivering to the daemon, which
+  // redelivers them to the session's next worker.
+  TaskCompletionHandoff: 90,
   Default: 100,
   // After the daemon adapter's close, whose workers would otherwise still
   // hold a checkout the run created and keep it from being removed.
   WorktreeCleanup: 110,
+  // Last, since it only waits: a send to a custom model's own endpoint
+  // reports its usage as each attempt ends, and the hooks above stop the
+  // turns whose sends it waits for.
+  CustomModelUsageFlush: 120,
 } as const;
+
+/**
+ * How long an exiting process, or a closing session, waits for the custom
+ * model usage still in flight: each send to a custom model's own endpoint,
+ * and each usage report on its way to the backend. A session's close is
+ * answered only after the wait. The wait is for each report to be sent once
+ * and answered, not for the backend to keep it: a report the backend
+ * refuses, or that fails on the network, is logged and not sent again, and
+ * one still unanswered when the wait ends is left behind. Every other exit
+ * delivers on best effort, bounded by whatever ends the process: a host that
+ * closes the worker's transport instead kills it after its own, shorter
+ * grace, an exit on a schedule stops waiting on its hooks when teardown
+ * ends, and no hook runs for a process that is killed outright.
+ */
+export const CUSTOM_MODEL_USAGE_FLUSH_TIMEOUT_MS = 5_000;
 
 /**
  * Maximum time shutdown will wait after cancelling a non-critical background
@@ -389,6 +422,9 @@ export const TOOL_SUMMARY_ROW_INDENT = 3;
 /** Latest calls a live Concise group previews under its header. */
 export const TOOL_SUMMARY_PREVIEW_ROWS = 7;
 
+/** Body rows a message another session sent previews under its heading. */
+export const MISSION_MESSAGE_PREVIEW_ROWS = 8;
+
 /** Columns the tool name takes in a Concise group's preview rows. */
 export const TOOL_SUMMARY_PREVIEW_TAG_WIDTH = 10;
 
@@ -407,6 +443,13 @@ export const TOOL_SUMMARY_RUN_MAX_ITEMS = 100;
  * layout for the whole TUI (CLI-1198).
  */
 export const DETAILED_VIEW_MAX_LINES = 200;
+
+/** The sign each diff line is drawn and copied with. */
+export const DIFF_LINE_SIGNS = {
+  added: '+',
+  removed: '-',
+  unchanged: ' ',
+} as const;
 
 /**
  * UTF-16 units of one result the Detailed transcript shows. Line caps alone

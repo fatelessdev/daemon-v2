@@ -7,7 +7,7 @@ import {
   TaskInvocationStatus,
 } from '@factory/droid-sdk-core/protocol/droid';
 import { logInfo, logWarn } from '@factory/logging';
-import { isProcessAlive } from '@factory/runtime/file-lock';
+import { isProcessAlive } from '@factory/runtime/host';
 import {
   SessionPathReadError,
   SessionTranscriptDeadlineError,
@@ -668,28 +668,29 @@ export class TaskInvocationOutcomeService {
     if (!reason) {
       return null;
     }
+    const base = {
+      type: receipt.type,
+      turnId: receipt.turnId,
+      reason,
+      ...(reason === AgentTurnCompletionReason.ModelUsageExhausted &&
+        receipt.usageLimit !== undefined && { usageLimit: receipt.usageLimit }),
+    };
     switch (receipt.resultKind) {
       case 'structured':
         return {
-          type: 'agent_turn_outcome',
-          turnId: receipt.turnId,
-          reason,
+          ...base,
           resultKind: AgentTurnResultKind.Structured,
           result: receipt.result,
           schemaFingerprint: receipt.schemaFingerprint,
         };
       case 'text':
         return {
-          type: 'agent_turn_outcome',
-          turnId: receipt.turnId,
-          reason,
+          ...base,
           resultKind: AgentTurnResultKind.Text,
         };
       case 'null':
         return {
-          type: 'agent_turn_outcome',
-          turnId: receipt.turnId,
-          reason,
+          ...base,
           resultKind: AgentTurnResultKind.Null,
         };
       default:

@@ -21,6 +21,62 @@ export function isValidLocalhostPort(port: number): boolean {
   return Number.isInteger(port) && port >= 1 && port <= 65535;
 }
 
+/* A port alone, after an optional colon, or a loopback address with its
+   port, as copied from a terminal or the address bar. A path, query or
+   fragment may follow the port, each from its own first character. */
+const TYPED_LOCALHOST_PORT_PATTERN =
+  /^(?::?(\d{1,5})|(?:https?:\/\/)?(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):(\d{1,5})(?:[/?#]\S*)?)$/i;
+
+/**
+ * The port someone typed or pasted to name a localhost port: `3000`,
+ * `:3000`, or a loopback address such as `localhost:3000`,
+ * `http://127.0.0.1:3000/`, `http://localhost:3000?tab=1` or `[::1]:3000`.
+ * Undefined for anything else, and for a port outside 1-65535.
+ */
+export function parseTypedLocalhostPort(text: string): number | undefined {
+  const match = TYPED_LOCALHOST_PORT_PATTERN.exec(text.trim());
+  if (!match) return undefined;
+  const port = Number(match[1] ?? match[2]);
+  return isValidLocalhostPort(port) ? port : undefined;
+}
+
+// The default ports of services no browser can talk to: remote shells, mail,
+// directories, databases, caches and message brokers, and 5901, where a
+// computer's own VNC server listens. Its noVNC page, on another port, is a
+// web page.
+const NON_WEB_PORTS: ReadonlySet<number> = new Set([
+  21, 22, 23, 25, 53, 110, 111, 143, 389, 465, 587, 636, 993, 995, 1433, 1521,
+  1883, 2049, 2181, 3306, 4222, 5432, 5672, 5901, 6379, 6432, 9042, 9092, 11211,
+  27017, 33060,
+]);
+const NON_WEB_PROCESS_NAMES: ReadonlySet<string> = new Set([
+  'mariadbd',
+  'memcached',
+  'mongod',
+  'mysqld',
+  'postgres',
+  'redis-server',
+  'rpcbind',
+  'sshd',
+  'xtigervnc',
+  'xvnc',
+]);
+
+/**
+ * Whether a localhost port is worth opening in a browser. False for a port
+ * that is the default of a database, cache, broker, mail server, remote
+ * shell or VNC server, and for one whose listening program, when known, is
+ * such a server.
+ * Any other port may serve a page: only connecting to it could say.
+ */
+export function isLikelyWebPort(port: number, processName?: string): boolean {
+  const name = processName?.trim().toLowerCase();
+  return (
+    !NON_WEB_PORTS.has(port) &&
+    (name === undefined || !NON_WEB_PROCESS_NAMES.has(name))
+  );
+}
+
 /**
  * Whether `text` is clipboard text to sync between this device and a
  * computer's desktop, in either direction: a non-empty string within the

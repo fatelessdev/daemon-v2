@@ -1,3 +1,5 @@
+import { SESSION_INIT_TIMEOUT as PROTOCOL_SESSION_INIT_TIMEOUT } from '@factory/droid-sdk-core/protocol/droid';
+
 /**
  * Default timeout values for DroidClient
  */
@@ -5,10 +7,7 @@
 // Standard timeout for quick request/response operations (30 seconds)
 export const DEFAULT_REQUEST_TIMEOUT = 30000;
 
-// Extended timeout for session initialization (120 seconds)
-// Session initialization involves spawning CLI process, loading modules, and setting up services
-// which can take longer on cold starts, especially in CI environments
-export const SESSION_INIT_TIMEOUT = 120000;
+export const SESSION_INIT_TIMEOUT = PROTOCOL_SESSION_INIT_TIMEOUT;
 
 // Extended timeout for session compaction (4 minutes)
 // Compaction involves LLM summarization of the entire conversation which

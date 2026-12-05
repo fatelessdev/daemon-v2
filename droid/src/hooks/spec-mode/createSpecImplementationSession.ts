@@ -11,28 +11,23 @@ import type {
 import {
   getSessionController,
   toSessionServiceInitialSettings,
-  type SessionSettings,
 } from '@/controllers/SessionController';
 import { getSessionService } from '@/services/SessionService';
 import type { ToolRestrictions } from '@/services/types';
 import { generateUUID } from '@/utils/uuid';
 
-function buildSpecHandoffSessionSettings(
-  autonomyLevel: AutonomyLevel
-): Partial<SessionSettings> {
+function buildSpecHandoffSessionSettings(autonomyLevel: AutonomyLevel) {
   const sessionService = getSessionService();
   return {
     interactionMode: DroidInteractionMode.Auto,
     autonomyLevel,
     modelId: sessionService.getModel(),
-    reasoningEffort: sessionService.getRequestedReasoningEffort(),
-    ...(sessionService.hasSpecModeModel()
-      ? {
-          specModeModelId: sessionService.getSpecModeModel(),
-          specModeReasoningEffort:
-            sessionService.getRequestedSpecModeReasoningEffort(),
-        }
-      : {}),
+    reasoningEffort: sessionService.getReasoningEffortToCopy() ?? null,
+    ...(sessionService.hasSpecModeModel() && {
+      specModeModelId: sessionService.getSpecModeModel(),
+      specModeReasoningEffort:
+        sessionService.getReasoningEffortToCopy('spec') ?? null,
+    }),
     // Fusion is dormant while planning in Spec mode; the implementation
     // session leaves Spec, so the stored selection comes back there.
     ...(sessionService.getFusion() && { fusion: true }),

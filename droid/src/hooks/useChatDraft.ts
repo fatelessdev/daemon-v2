@@ -10,17 +10,23 @@ import type { ChatInputApi } from '@/components/chat/types';
 import type { ConversationDraft } from '@/components/droids-view/types';
 import {
   createComposerStore,
+  emptyComposerDraft,
+  isComposerDraftEmpty,
   selectComposerAttachments,
   selectComposerTextEmpty,
   useComposerDraftField,
 } from '@/hooks/composerStore';
-import type { ComposerStore, RestorablePrompt } from '@/hooks/types';
+import type {
+  ComposerDraft,
+  ComposerState,
+  ComposerStore,
+  RestorablePrompt,
+} from '@/hooks/types';
 import { usePromptStash } from '@/hooks/usePromptStash';
 import { getTuiDaemonAdapter } from '@/services/daemon/TuiDaemonAdapter';
 import type { ChatDraftAttachments } from '@/types/types';
 import {
   createEmptyChatDraftAttachments,
-  hasChatDraftAttachments,
   prependPromptToChatDraft,
   prependPromptToComposerStore,
 } from '@/utils/chatDraftAttachments';
@@ -30,6 +36,33 @@ import {
 } from '@/utils/queuedPromptContent';
 
 import type { DiscardedQueuedMessage } from '@factory/droid-sdk-core/protocol/droid';
+
+/**
+ * Keeps `active` as the draft for `sessionId`, a conversation off screen,
+ * parking the one kept for it before, then `parked`.
+ */
+function keepConversationDraft(
+  conversationDrafts: Map<string, ConversationDraft>,
+  sessionId: string,
+  active: ComposerDraft,
+  parked: readonly ComposerDraft[] = []
+) {
+  const saved = conversationDrafts.get(sessionId);
+  const occupant = saved?.active;
+  const parksOccupant =
+    occupant !== undefined && !isComposerDraftEmpty(occupant);
+  conversationDrafts.set(sessionId, {
+    active,
+    shelf: [
+      ...(saved?.shelf ?? []),
+      ...(parksOccupant ? [occupant] : []),
+      ...parked,
+    ],
+  });
+}
+
+const isHandedBack = (draft: ComposerDraft) =>
+  draft.handedBackFrom !== undefined;
 
 interface UseChatDraftParams {
   initialDraft?: string;
@@ -82,47 +115,20 @@ export function useChatDraft({
 
   // A Workstream tab's composer can show this chat's session. It names the
   // requests it sends here, so a prompt handed back for one goes to that
-  // tab's draft; the tab lets go when it drops the draft.
-  const handBackStoresRef = useRef(new Map<string, ComposerStore>());
+  // tab's draft; the tab lets go when it drops the draft. `onParked` hears
+  // when a prompt coming back parks what the draft held.
+  const handBackStoresRef = useRef(
+    new Map<string, { store: ComposerStore; onParked?: () => void }>()
+  );
   const routeHandBack = useCallback(
-    (requestId: string, store: ComposerStore) => {
+    (requestId: string, store: ComposerStore, onParked?: () => void) => {
       const stores = handBackStoresRef.current;
-      stores.set(requestId, store);
+      stores.set(requestId, { store, onParked });
       return () => {
-        if (stores.get(requestId) === store) {
+        if (stores.get(requestId)?.store === store) {
           stores.delete(requestId);
         }
       };
-    },
-    []
-  );
-
-  // A tab's draft a prompt came back to, by the session the prompt left.
-  // The queue kept the prompt until then, so the chat keeps the draft for
-  // that session when the tab drops it, until the tab sends or clears it.
-  const handedBackDraftsRef = useRef(
-    new Map<ComposerStore, { sessionId: string; forget: () => void }>()
-  );
-  const holdHandedBackDraft = useCallback(
-    (store: ComposerStore, sessionId: string) => {
-      const held = handedBackDraftsRef.current;
-      if (held.has(store)) return;
-      const unsubscribe = store.subscribe(() => {
-        const { active } = store.getState();
-        if (
-          active.text.trim() === '' &&
-          !hasChatDraftAttachments(active.attachments)
-        ) {
-          held.get(store)?.forget();
-        }
-      });
-      held.set(store, {
-        sessionId,
-        forget: () => {
-          unsubscribe();
-          held.delete(store);
-        },
-      });
     },
     []
   );
@@ -157,8 +163,8 @@ export function useChatDraft({
 
   // A prompt the queue still holds under its request id comes back whole;
   // one this client never held comes back as the text the notice carries.
-  // The prompts one notice hands back are joined in queue order and come
-  // back as the stash hands back a refused prompt: the composer's draft,
+  // The prompts one notice hands back to a draft are joined in queue order
+  // and come back as the stash hands back a refused prompt: the draft,
   // which may be one the stash restored when the prompt was taken, is
   // parked rather than merged with them. For a session the chat isn't
   // showing, only the prompts a tab's draft routed come back, to that draft.
@@ -177,15 +183,22 @@ export function useChatDraft({
             .getSessionStateManager()
             .getSessionManager(sessionId)
         : undefined;
-      let handedBack = {
+      const nothing = () => ({
         text: '',
         attachments: createEmptyChatDraftAttachments(),
-      };
+      });
+      let handedBack = nothing();
+      const toSenders = new Map<ComposerStore, typeof handedBack>();
+      const onParkedOf = new Map<ComposerStore, () => void>();
       for (const { requestId, text } of messages.toReversed()) {
-        const senderStore =
+        const route =
           requestId === undefined
             ? undefined
             : handBackStoresRef.current.get(requestId);
+        const senderStore = route?.store;
+        if (senderStore && route.onParked) {
+          onParkedOf.set(senderStore, route.onParked);
+        }
         if (!inChat && !senderStore) {
           continue;
         }
@@ -213,33 +226,48 @@ export function useChatDraft({
           }
         }
         if (senderStore) {
-          prependPromptToComposerStore(senderStore, prompt);
-          if (sessionId && !isQueuedPromptContentEmpty(prompt)) {
-            holdHandedBackDraft(senderStore, sessionId);
-          }
+          toSenders.set(
+            senderStore,
+            prependPromptToChatDraft(
+              toSenders.get(senderStore) ?? nothing(),
+              prompt
+            )
+          );
         } else {
           handedBack = prependPromptToChatDraft(handedBack, prompt);
         }
       }
-      if (
-        isQueuedPromptContentEmpty({
-          text: handedBack.text,
-          images: handedBack.attachments.images,
-        })
-      ) {
+      const isEmpty = ({ text, attachments }: typeof handedBack) =>
+        isQueuedPromptContentEmpty({ text, images: attachments.images });
+      // The queue kept these prompts until now, so the chat takes back the
+      // drafts they land in if the tab drops them unsent.
+      for (const [senderStore, { text, attachments }] of toSenders) {
+        if (isEmpty({ text, attachments })) continue;
+        const parked = senderStore.present({
+          text,
+          cursor: text.length,
+          pastes: new Map(),
+          attachments,
+          isBashMode: false,
+          handedBackFrom: sessionId,
+        });
+        if (parked) onParkedOf.get(senderStore)?.();
+      }
+      if (isEmpty(handedBack)) {
         return;
       }
       restoredQueuedHeadTextRef.current = handedBack.text.trim() || null;
       promptStash.handBack(handedBack);
     },
-    [holdHandedBackDraft, promptStash, setQueuedReviewActive]
+    [promptStash, setQueuedReviewActive]
   );
 
   /**
-   * Moves the draft a prompt was handed back to in `store`, a Workstream
-   * tab's, to the chat's draft for that prompt's session: the composer's,
-   * parking what it holds, while `shownSessionId` is on screen, else the one
-   * kept for it. A draft with no hand-back, or sent or cleared since, stays.
+   * Moves the drafts prompts were handed back to in `store`, a Workstream
+   * tab's, parked or not, to the chat's draft for their session: the
+   * composer's while `shownSessionId` is on screen, else the one kept for it.
+   * The one the tab shows comes first, and the rest are parked behind it in
+   * the order the stash would bring them back. The tab's own drafts stay.
    */
   const keepHandedBackDraft = useCallback(
     (
@@ -252,28 +280,67 @@ export function useChatDraft({
         shownSessionId: string | null;
       }
     ) => {
-      const held = handedBackDraftsRef.current.get(store);
-      if (!held) return;
-      held.forget();
-      const { active } = store.getState();
-      store.load(undefined);
-      if (held.sessionId === shownSessionId) {
-        restoredQueuedHeadTextRef.current = active.text.trim() || null;
-        promptStash.handBack(active);
+      const { active, shelf } = store.getState();
+      const [first, ...rest] = [active, ...shelf.toReversed()].filter(
+        isHandedBack
+      );
+      const sessionId = first?.handedBackFrom;
+      if (!sessionId) return;
+      store.load({
+        active: isHandedBack(active) ? emptyComposerDraft() : active,
+        shelf: shelf.filter((draft) => !isHandedBack(draft)),
+      });
+      const parked = rest
+        .toReversed()
+        .map((draft) => ({ ...draft, handedBackFrom: undefined }));
+      if (sessionId === shownSessionId) {
+        for (const draft of parked) composerStore.present(draft);
+        restoredQueuedHeadTextRef.current = first.text.trim() || null;
+        promptStash.handBack(first);
         return;
       }
-      const saved = conversationDrafts.get(held.sessionId);
-      const occupant = saved?.active;
-      const parksOccupant =
-        occupant !== undefined &&
-        (occupant.text.trim() !== '' ||
-          hasChatDraftAttachments(occupant.attachments));
-      conversationDrafts.set(held.sessionId, {
-        active,
-        shelf: [...(saved?.shelf ?? []), ...(parksOccupant ? [occupant] : [])],
-      });
+      keepConversationDraft(
+        conversationDrafts,
+        sessionId,
+        { ...first, handedBackFrom: undefined },
+        parked
+      );
     },
-    [promptStash]
+    [composerStore, promptStash]
+  );
+
+  /**
+   * Keeps the drafts of a Workstream tab that will not open again, parked
+   * ones included, as the chat's for `sessionId`: the composer's, parking
+   * what it holds, while that session is on screen, else the one kept for
+   * it. The one the tab shows comes first, and the rest are parked behind it
+   * in the order the stash would bring them back.
+   */
+  const keepTabDraft = useCallback(
+    (
+      sessionId: string,
+      { active, shelf }: ComposerState,
+      {
+        conversationDrafts,
+        shownSessionId,
+      }: {
+        conversationDrafts: Map<string, ConversationDraft>;
+        shownSessionId: string | null;
+      }
+    ) => {
+      const [first, ...rest] = [active, ...shelf.toReversed()].filter(
+        (draft) => !isComposerDraftEmpty(draft)
+      );
+      if (!first) return;
+      const parked = rest.toReversed();
+      if (sessionId === shownSessionId) {
+        for (const draft of parked) composerStore.present(draft);
+        promptStash.handBack(first);
+        return;
+      }
+      keepConversationDraft(conversationDrafts, sessionId, first, parked);
+    },
+    [composerStore, promptStash]
   );
 
   /**
@@ -350,6 +417,7 @@ export function useChatDraft({
     restoreDiscardedQueuedMessages,
     routeHandBack,
     keepHandedBackDraft,
+    keepTabDraft,
     saveConversationDraft,
     restoreConversationDraft,
     runWithChatDraftSetAside,

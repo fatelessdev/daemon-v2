@@ -282,6 +282,37 @@ export function isConnectionLossError(error: unknown): boolean {
   );
 }
 
+/**
+ * True when the relay signalled the computer is unreachable, regardless
+ * of which connect phase it surfaced in (WS handshake, relay-auth, or
+ * in-flight RPC). `ComputerOffline` and `ComputerDisconnected` are
+ * equivalent here — the user's machine isn't there.
+ */
+export function isComputerOfflineError(e: unknown): boolean {
+  if (
+    e instanceof ConnectionClosedError &&
+    (e.closeCode === RelayCloseCode.ComputerOffline ||
+      e.closeCode === RelayCloseCode.ComputerDisconnected)
+  ) {
+    return true;
+  }
+  if (
+    e instanceof WebSocketConnectionError &&
+    (e.closeCode === RelayCloseCode.ComputerOffline ||
+      e.closeCode === RelayCloseCode.ComputerDisconnected)
+  ) {
+    return true;
+  }
+  if (
+    e instanceof RelayConnectionError &&
+    (e.reason === ConnectionFailureReason.ComputerOffline ||
+      e.reason === ConnectionFailureReason.ComputerDisconnected)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 // ---------------------------------------------------------------------------
 // Close-code classification
 // ---------------------------------------------------------------------------

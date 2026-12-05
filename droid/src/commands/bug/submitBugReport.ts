@@ -80,12 +80,13 @@ export async function submitBugReport(
     throw new MetaError('Session file not found');
   }
 
-  const { missionId, relatedSessions } = await getBugReportRelatedSessions(
-    currentSessionId,
-    sessionFilePath,
-    sessionSettingsPath,
-    sessionService.getDecompMissionId()
-  );
+  const { missionId, relatedSessions, workstream } =
+    await getBugReportRelatedSessions(
+      currentSessionId,
+      sessionFilePath,
+      sessionSettingsPath,
+      sessionService.getDecompMissionId()
+    );
 
   const {
     droidLogPath,
@@ -120,7 +121,8 @@ export async function submitBugReport(
     clientLogs,
     relatedSessions,
     missionId,
-    tuiLogs
+    tuiLogs,
+    workstream
   );
 
   logInfo('[bug] Created zip buffer (standalone submit)', {

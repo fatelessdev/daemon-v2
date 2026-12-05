@@ -46,18 +46,26 @@ const SystemPromptContentSchema = z.string().regex(/\S/, {
   message: 'System prompt content must not be empty',
 });
 
-/** Custom behavioral prompt configuration captured for a session. */
+const DROID_PRESET = { type: 'preset', preset: 'droid' } as const;
+
+/**
+ * Custom behavioral prompt configuration captured for a session. The object
+ * form always reads as the Droid preset: readers overwrite `type` and
+ * `preset`, so they accept `append` alone, while writers send both because
+ * the public REST contract requires them. The preprocess wraps only the object
+ * form, so the schema stays a union whose `.options` SDK readers can enumerate.
+ */
 export const SystemPromptConfigSchema = z.union([
   SystemPromptContentSchema,
   z.preprocess(
     (value) =>
       value && typeof value === 'object' && !Array.isArray(value)
-        ? { ...value, type: 'preset', preset: 'droid' }
+        ? { ...value, ...DROID_PRESET }
         : value,
     z
       .object({
-        type: z.literal('preset'),
-        preset: z.literal('droid'),
+        type: z.literal(DROID_PRESET.type),
+        preset: z.literal(DROID_PRESET.preset),
         append: SystemPromptContentSchema,
       })
       .strict()

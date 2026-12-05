@@ -290,7 +290,7 @@ function createDiffScanner(options?: SecretScanOptions): {
     if (hunkLine.kind !== 'add') return;
     const sourceLines = () => window.map((line) => line.content);
 
-    const match = findSecrets(hunkLine.content).find(
+    const match = findSecrets(hunkLine.content, { purpose: 'git' }).find(
       ({ blocking }) => blocking
     );
     if (match) {
@@ -498,7 +498,7 @@ async function getGitDiffArgs(
   // file or directory in cwd shares a revision's name (`src/main/` beside
   // `main`, or `head/` beside HEAD on a case-insensitive filesystem).
   if (operation.kind === 'commit') {
-    const paths = ['--', ...(operation.paths ?? []), ...excluded];
+    const paths = ['--', ...excluded];
     const mergeHead = (
       await execGit({
         args: ['rev-parse', '--verify', '--quiet', 'MERGE_HEAD'],
@@ -528,14 +528,20 @@ async function getGitDiffArgs(
   return [
     'log',
     '--no-show-signature',
+    // Only patches are scanned. Don't spend the deadline rendering commit
+    // messages or local notes (which Git shows with its default format).
+    '--format=',
     '-p',
     '--cc',
+    // A conservative read must include roots even with log.showRoot=false.
+    ...(operation.includePublishedHistory ? ['--root'] : []),
     // A pathspec otherwise prunes side-branch commits a merge leaves out.
     ...(excluded.length > 0 ? ['--full-history'] : []),
     ...STABLE_DIFF_ARGS,
     operation.sourceRef,
-    '--not',
-    remotesArg(operation),
+    ...(operation.includePublishedHistory
+      ? []
+      : ['--not', remotesArg(operation)]),
     '--',
     ...excluded,
   ];
@@ -655,6 +661,7 @@ async function baseCommits(
   cwd: string,
   execGit: GitExecutor
 ): Promise<string[]> {
+  if (operation.kind === 'push' && operation.includePublishedHistory) return [];
   const args =
     operation.kind === 'commit'
       ? [

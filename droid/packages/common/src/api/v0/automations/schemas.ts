@@ -633,12 +633,13 @@ export const AutomationSchema = z.object({
   passUpstreamContext: z.boolean().optional(),
   machineId: z.string().optional(),
   /**
-   * `hostId` of the machine whose daemon last synced this automation's
-   * on-disk files. Stamped by /api/automations/sync for pure-local
-   * automations (machineId LOCAL_MACHINE_ID, no computerId) so clients can
-   * tell whether the current machine owns the files even when they are no
-   * longer present (orphaned docs). Best-effort identity: absent for docs
-   * whose files never synced after this field shipped.
+   * `hostId` of the machine that owns this pure-local automation (machineId
+   * LOCAL_MACHINE_ID) and is the only one to run it: the first machine whose
+   * daemon synced its on-disk files, or for one that delivers into a local
+   * session, that session's machine. Lets clients tell whether the current
+   * machine owns the files even when they are no longer present (orphaned
+   * docs). Absent for docs whose files never synced after this field
+   * shipped.
    */
   hostId: z.string().optional(),
   /**
@@ -1626,13 +1627,17 @@ export const AutomationRunAlertSchema = z.object({
    * when unknown so a reason added by a newer backend cannot make the whole
    * alert list unparseable for older clients.
    */
-  failureReason: z.preprocess(
-    (val) =>
-      AUTOMATION_RUN_FAILURE_REASONS.some((reason) => reason === val)
-        ? val
-        : undefined,
-    z.enum(AUTOMATION_RUN_FAILURE_REASONS).optional()
-  ),
+  failureReason: z
+    .preprocess(
+      (val) =>
+        AUTOMATION_RUN_FAILURE_REASONS.some((reason) => reason === val)
+          ? val
+          : undefined,
+      z.enum(AUTOMATION_RUN_FAILURE_REASONS).optional()
+    )
+    .describe(
+      'Machine-readable failure classification. More values may be added; treat a value you do not know as unknown.'
+    ),
   /**
    * Human-readable failure detail, e.g. the final agent error message. This
    * is user-generated content: forward it to the client but never log it.
@@ -2083,6 +2088,13 @@ export const RecordRunDeliveryRequestSchema = z
      * than pausing the automation.
      */
     targetSessionGone: z.literal(true).optional(),
+    /**
+     * Stable `hostId` of the machine whose daemon ran the run. Only the
+     * machine that owns the automation reports its runs, so a report that
+     * names another machine is refused. Absent from daemons that predate
+     * the field.
+     */
+    hostId: z.string().min(1).max(128).optional(),
   })
   // Not strict: a newer daemon may add fields, and an older backend
   // rejecting the whole report would lose the run from history.

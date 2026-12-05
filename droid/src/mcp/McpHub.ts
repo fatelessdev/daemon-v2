@@ -92,8 +92,15 @@ import {
 } from '@/mcp/utils';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
 import { prepareToolChildProcessEnv } from '@/sandbox/env';
+import {
+  isSameMcpServerConfig,
+  keepsUserConnection,
+} from '@/services/mcp/connectionIdentity';
 import { computeMcpServerIdentity } from '@/services/mcp/mcpServerIdentity';
-import type { McpAuthCompletedInfo } from '@/services/mcp/types';
+import type {
+  McpAuthCompletedInfo,
+  McpConnectionIdentity,
+} from '@/services/mcp/types';
 
 import type { McpServerConfig } from '@factory/common/settings';
 import type {
@@ -241,6 +248,14 @@ export class McpHub {
   private userMcpConfigs: Record<string, McpServerConfig> =
     createNullPrototypeRecord();
 
+  /**
+   * The identity each user server's connections are built under, by server
+   * name. A server handed another identity is replaced like one whose
+   * config changes.
+   */
+  private userConnectionIdentities: Record<string, McpConnectionIdentity> =
+    createNullPrototypeRecord();
+
   /** Track the clients and transports for running servers. */
   private servers: Record<string, McpSubserver> = createNullPrototypeRecord();
 
@@ -359,6 +374,7 @@ export class McpHub {
   constructor({
     systemMcpConfigs = {},
     userMcpConfigs = {},
+    userConnectionIdentities = {},
     logger,
     clientInfo,
     getOAuthDriver,
@@ -375,6 +391,7 @@ export class McpHub {
   }: {
     systemMcpConfigs?: Record<string, McpServerConfig>;
     userMcpConfigs?: Record<string, McpServerConfig>;
+    userConnectionIdentities?: Record<string, McpConnectionIdentity>;
     logger?: ILogger;
     clientInfo?: Implementation;
     getOAuthDriver?: GetOAuthDriver;
@@ -398,6 +415,9 @@ export class McpHub {
   }) {
     this.systemMcpConfigs = canonicalizeMcpServerNameMap(systemMcpConfigs);
     this.userMcpConfigs = canonicalizeMcpServerNameMap(userMcpConfigs);
+    this.userConnectionIdentities = canonicalizeMcpServerNameMap(
+      userConnectionIdentities
+    );
     this.logger = logger;
     this.catalog = catalog;
     this.clientInfo = clientInfo;
@@ -436,9 +456,10 @@ export class McpHub {
 
   /** Update the user MCP configurations. Reloads the servers. */
   async setUserMcpConfigs(
-    newConfigs: Record<string, McpServerConfig>
+    newConfigs: Record<string, McpServerConfig>,
+    identities: Record<string, McpConnectionIdentity> = {}
   ): Promise<McpReloadResult> {
-    this.setUserMcpConfigsWithoutReload(newConfigs);
+    this.setUserMcpConfigsWithoutReload(newConfigs, identities);
     return await this.reloadServers();
   }
 
@@ -499,13 +520,15 @@ export class McpHub {
 
   /** Update the user MCP configurations without reloading servers. */
   setUserMcpConfigsWithoutReload(
-    newConfigs: Record<string, McpServerConfig>
+    newConfigs: Record<string, McpServerConfig>,
+    identities: Record<string, McpConnectionIdentity> = {}
   ): void {
+    this.userConnectionIdentities = canonicalizeMcpServerNameMap(identities);
     const canonical = canonicalizeMcpServerNameMap(newConfigs);
     for (const [name, config] of Object.entries(canonical)) {
       // Settings hydration replaces sibling objects too. Preserve authority
       // only for the exact configuration the restart owner considers unchanged.
-      if (_.isEqual(config, this.userMcpConfigs[name])) {
+      if (isSameMcpServerConfig(config, this.userMcpConfigs[name])) {
         canonical[name] = this.userMcpConfigs[name];
       } else {
         // A caller reusing an old input object must not revive an old approval.
@@ -519,7 +542,8 @@ export class McpHub {
    * Reload MCP servers based on the current configuration.
    *
    * If `force` is true, all servers will be reloaded regardless of their current state.
-   * Otherwise, only servers with changed configurations will be reloaded.
+   * Otherwise, only servers with changed configurations or connection
+   * identities will be reloaded.
    *
    * Stops currently running servers that are no longer part of the configuration.
    *
@@ -559,14 +583,14 @@ export class McpHub {
     // Calculate the servers that need to be stopped. Unless `force` is true, these are servers
     // that are no longer part of the configuration or servers with updated configs
     const serversToStop = Object.entries(this.servers).filter(
-      ([serverName, { config }]) => {
+      ([serverName, { config, identity }]) => {
         if (opts?.force) {
           return true;
         }
 
         if (
           serverName in this.systemMcpConfigs &&
-          _.isEqual(config, this.systemMcpConfigs[serverName])
+          isSameMcpServerConfig(config, this.systemMcpConfigs[serverName])
         ) {
           // Existing system server that hasn't been updated
           unchangedServers.add(serverName);
@@ -574,8 +598,12 @@ export class McpHub {
         }
 
         if (
-          serverName in this.userMcpConfigs &&
-          _.isEqual(config, this.userMcpConfigs[serverName])
+          keepsUserConnection(
+            serverName,
+            { config, identity },
+            this.userMcpConfigs,
+            this.userConnectionIdentities
+          )
         ) {
           // Existing user server that hasn't been updated
           unchangedServers.add(serverName);
@@ -1133,6 +1161,10 @@ export class McpHub {
         }
       }
 
+      // Read with no await before the OAuth driver is requested, so a remote
+      // connection records the identity its driver is built under.
+      const identity = this.userConnectionIdentities[name];
+
       // Initialize client based on transport type
       let client: McpClient;
       let transport: Transport;
@@ -1248,6 +1280,7 @@ export class McpHub {
       this.servers[name] = {
         name,
         config,
+        identity,
         client,
         transport,
         eraNegotiation,

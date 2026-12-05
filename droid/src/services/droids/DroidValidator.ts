@@ -39,7 +39,7 @@ import { getReadOnlyModeToolIds } from '@/exec/tool-groups';
 import {
   formatMcpSelector,
   isMcpSelector,
-  parseMcpSelector,
+  parseMcpToolSelector,
   selectMcpTools,
 } from '@/mcp/utils';
 import { getTuiModelConfig } from '@/models/config';
@@ -432,12 +432,10 @@ export class DroidValidator {
       if (!isMcpSelector(value)) {
         return namedBy.get(value);
       }
-      const selector = parseMcpSelector(value);
-      return selector?.toolName === undefined
-        ? undefined
-        : namedBy.get(
-            formatMcpSelector(selector.serverName, selector.toolName)
-          );
+      const selector = parseMcpToolSelector(value);
+      return selector
+        ? namedBy.get(formatMcpSelector(selector.serverName, selector.toolName))
+        : undefined;
     };
 
     let requested: string[] = [];
@@ -665,6 +663,21 @@ export class DroidValidator {
     return grantedToolIds.filter((id) => {
       const tool = registry.getTool(id);
       return tool !== undefined && expandedTools.includes(droidToolName(tool));
+    });
+  }
+
+  /**
+   * A subagent's `enabledToolIds` without the ids
+   * {@link getListedGrantedToolIds} added for it: the tools its droid lists,
+   * from which a resume derives its grants again.
+   */
+  static withoutListedGrantedToolIds(enabledToolIds: string[]): string[] {
+    const registry = getTUIToolRegistry();
+    return enabledToolIds.filter((id) => {
+      const tool = registry.getTool(id);
+      if (tool === undefined) return true;
+      const name = droidToolName(tool);
+      return name === id || !enabledToolIds.includes(name);
     });
   }
 

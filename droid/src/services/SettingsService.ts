@@ -201,10 +201,7 @@ import {
   getRuntimeAuthConfig,
 } from '@/environment';
 import { getAvailableModels } from '@/models/availabilityCore';
-import {
-  calculateNextReasoningEffortForConfig,
-  resolveTuiModelConfig,
-} from '@/models/tuiModelConfig';
+import { resolveTuiModelConfig } from '@/models/tuiModelConfig';
 import {
   bindAgentRuntimeScope,
   getAgentProcessHost,
@@ -236,7 +233,7 @@ import type {
 } from '@/services/types';
 import {
   endOrgTelemetryPermission,
-  refreshFactoryTelemetryConsent,
+  refreshFactoryTelemetryConsentFrom,
   suspendFactoryTelemetryConsent,
 } from '@/telemetry/consent';
 import { MODEL_SLOT_EFFORT_KEYS } from '@/utils/constants';
@@ -1329,7 +1326,7 @@ export class SettingsService implements SettingsLike {
     // below so the older resolution cannot overwrite the refresh.
     const onSettingsChanged = AsyncResource.bind(() => {
       if (!this.isCurrent()) return;
-      this.refreshTelemetryConsent();
+      refreshFactoryTelemetryConsentFrom(this.settingsManager);
       if (!this.initialized) {
         this.settingsChangedDuringInit = true;
         return;
@@ -1360,7 +1357,7 @@ export class SettingsService implements SettingsLike {
       // A clean cold org load commits without a settings-changed event, so
       // telemetry consent held for a missing org snapshot settles on the
       // authority transition itself.
-      this.refreshTelemetryConsent();
+      refreshFactoryTelemetryConsentFrom(this.settingsManager);
     });
     manager.on('settings-changed', onSettingsChanged);
     manager.on('org-authority-changed', onOrgAuthorityChanged);
@@ -1380,7 +1377,8 @@ export class SettingsService implements SettingsLike {
     void run.then(
       () => {
         this.initializeInFlight = null;
-        if (this.isCurrent()) this.refreshTelemetryConsent();
+        if (this.isCurrent())
+          refreshFactoryTelemetryConsentFrom(this.settingsManager);
       },
       () => {
         this.initializeInFlight = null;
@@ -1467,6 +1465,16 @@ export class SettingsService implements SettingsLike {
         (candidate) => candidate.id === customModel.id
       )
     )?.origin;
+  }
+
+  /**
+   * Whether the organization's settings provide this custom model, so every
+   * machine signed in to the organization has it, not only this one. Web
+   * settings read the same organization rows, so both agree on which models
+   * agents on other machines inherit.
+   */
+  public isOrganizationModel(modelId: string): boolean {
+    return this.getModelSource(modelId) === SettingsOrigin.OrgRemote;
   }
 
   /**
@@ -1596,6 +1604,14 @@ export class SettingsService implements SettingsLike {
           ? 'current'
           : 'behind',
     });
+  }
+
+  /**
+   * Turn join for the member's user servers (cloud); see
+   * `SettingsManager.waitForUserCloudMcpServers`. Never rejects.
+   */
+  public waitForUserCloudMcpServers(): Promise<boolean> {
+    return this.settingsManager.waitForUserCloudMcpServers();
   }
 
   /**
@@ -1749,7 +1765,7 @@ export class SettingsService implements SettingsLike {
     // Notify subscribers so UI reflects the new org-managed values
     this.notifyEffectiveSettingsListeners(previous);
 
-    this.refreshTelemetryConsent();
+    refreshFactoryTelemetryConsentFrom(this.settingsManager);
 
     // Reinitialize sandbox to apply new org sandbox policies
     try {
@@ -2522,6 +2538,12 @@ export class SettingsService implements SettingsLike {
         updates
       ).filter((fact) => fact.value !== undefined),
     ];
+    this.overlayUserLevelGeneral({
+      sessionDefaultSettings: {
+        ...this.getUserGeneralSettings()?.sessionDefaultSettings,
+        ...updates,
+      },
+    });
     this.updateSettings(
       { general: { sessionDefaultSettings: updates } },
       { origin, facts }
@@ -3552,21 +3574,13 @@ export class SettingsService implements SettingsLike {
       });
     }
     const effortKey = MODEL_SLOT_EFFORT_KEYS[slot];
-    const config = this.getTuiModelCapabilityConfig(model);
-    const currentEffort =
-      this.settings.general?.sessionDefaultSettings?.[effortKey];
     const updates: Partial<SessionDefaultSettings> = { [slot]: model };
     if (slot === 'model') updates.fusion = undefined;
     if (reasoningEffort !== undefined)
       updates[effortKey] = clampReasoningEffortForConfig(
-        config,
+        this.getTuiModelCapabilityConfig(model),
         reasoningEffort
       );
-    else if (
-      !currentEffort ||
-      !(config.supportedReasoningEfforts || []).includes(currentEffort)
-    )
-      updates[effortKey] = config.defaultReasoningEffort;
     this.updateModelDefaults(updates, origin, {
       [slot]: model,
       ...(reasoningEffort !== undefined
@@ -3610,6 +3624,45 @@ export class SettingsService implements SettingsLike {
     return effort;
   }
 
+  /**
+   * The main slot's level a person configured at a settings level, which a
+   * new session saves as its own. Undefined when only a built-in or dynamic
+   * default supplies one: a session then saves none and runs its model's
+   * default.
+   */
+  public getConfiguredReasoningEffort(
+    record?: (fact: SettingsProvenanceFact) => void
+  ): ReasoningEffort | undefined {
+    return this.getConfiguredSessionDefaultEffort('reasoningEffort', record);
+  }
+
+  /** The Spec slot's {@link getConfiguredReasoningEffort}. */
+  public getConfiguredSpecModeReasoningEffort(
+    record?: (fact: SettingsProvenanceFact) => void
+  ): ReasoningEffort | undefined {
+    return this.getConfiguredSessionDefaultEffort(
+      'specModeReasoningEffort',
+      record
+    );
+  }
+
+  private getConfiguredSessionDefaultEffort(
+    key: 'reasoningEffort' | 'specModeReasoningEffort',
+    record?: (fact: SettingsProvenanceFact) => void
+  ): ReasoningEffort | undefined {
+    const entry = this.getSessionDefaultSettingWinningEntry(key);
+    if (
+      !entry ||
+      entry.level === SettingsLevel.Dynamic ||
+      entry.level === SettingsLevel.BuiltIn
+    ) {
+      return undefined;
+    }
+    const effort = entry.settings.general?.sessionDefaultSettings?.[key];
+    record?.(this.modelDefaultFact(key, effort));
+    return effort;
+  }
+
   public setReasoningEffort(
     reasoningEffort: ReasoningEffort,
     { origin }: SettingsModelChangeOptions
@@ -3622,20 +3675,6 @@ export class SettingsService implements SettingsLike {
     this.updateModelDefaults({ reasoningEffort: clamped }, origin, {
       reasoningEffort,
     });
-  }
-
-  public cycleReasoningEffort(): ReasoningEffort {
-    const currentModel = this.getModel();
-    const currentEffort = this.getReasoningEffort();
-    const nextEffort = calculateNextReasoningEffortForConfig(
-      this.getTuiModelConfig(currentModel),
-      currentEffort
-    );
-
-    this.setReasoningEffort(nextEffort, {
-      origin: SettingsModelChangeOrigin.EffortCycle,
-    });
-    return nextEffort;
   }
 
   /**
@@ -4401,21 +4440,6 @@ export class SettingsService implements SettingsLike {
     );
   }
 
-  public cycleSpecModeReasoningEffort(): ReasoningEffort {
-    const specModel = this.getSpecModeModel();
-    const currentEffort = this.getSpecModeReasoningEffort();
-    const nextEffort = calculateNextReasoningEffortForConfig(
-      this.getTuiModelConfig(specModel),
-      currentEffort
-    );
-
-    this.updateModelDefaults(
-      { specModeReasoningEffort: nextEffort },
-      SettingsModelChangeOrigin.EffortCycle
-    );
-    return nextEffort;
-  }
-
   // ---------------------------------------------------------------------------
   // Command Allowlist/Denylist
   // ---------------------------------------------------------------------------
@@ -4943,22 +4967,6 @@ export class SettingsService implements SettingsLike {
     }
     const settings = this.orgSettings.general?.telemetry;
     return { settings, source: this.orgSettingsSource };
-  }
-
-  /**
-   * Once the org policy has loaded authoritatively, its `telemetry` block
-   * (`{}` when it sets none) replaces the startup read of the org level.
-   * Read from the manager's authority snapshot rather than this service's
-   * cached org level, which can lag a late authoritative load.
-   */
-  private refreshTelemetryConsent(): void {
-    const manager = this.settingsManager;
-    refreshFactoryTelemetryConsent(
-      manager.isOrgPolicyAuthoritative()
-        ? (manager.getOrgAuthoritySnapshot().orgSettings?.general?.telemetry ??
-            {})
-        : undefined
-    );
   }
 
   /**
@@ -5900,6 +5908,26 @@ export class SettingsService implements SettingsLike {
       this.resolvedOrgAuthorityVersion ===
         this.settingsManager.getOrgAuthoritySnapshot().version
     );
+  }
+
+  /**
+   * Asks once more, for a session about to start, for org policy a failed
+   * load left without authority (see the manager's
+   * askOrgPolicyForSessionStart), then applies here, before the session
+   * reads it, any authoritative policy this service has not resolved yet:
+   * the ask's own answer, or one another load committed meanwhile.
+   * Resolves whether it ran a load (see the manager's).
+   */
+  public async askOrgPolicyForSessionStart(): Promise<boolean> {
+    const manager = this.settingsManager;
+    const asked = await manager.askOrgPolicyForSessionStart();
+    if (
+      manager.isOrgPolicyAuthoritative() &&
+      !this.isOrgPolicyAuthoritative()
+    ) {
+      await this.waitForOrgSettingsApplied();
+    }
+    return asked;
   }
 
   /**

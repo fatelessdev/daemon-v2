@@ -197,6 +197,10 @@ export const MISSION_AGENT_TURN_FAILED_MESSAGE_ID_PREFIX =
 export const MISSION_AGENT_TURN_FAILED_NOTICE_LEAD =
   'Automatic notice: my last turn failed before I finished, because ';
 
+/** Why a workstream orchestrator or agent refuses a request for Spec mode. */
+export const SPEC_MODE_REFUSED_MESSAGE =
+  "A workstream orchestrator or agent can't enter Spec mode.";
+
 /** The ids that are a thread's, as the refusal of a `threadId` that is none lists them. */
 export const CHAT_THREAD_ID_SOURCES =
   "a message's thread= value, a threadId an earlier call returned, or the messageId of a top-level post you made";

@@ -16,14 +16,16 @@ import { getLiveRemoteSessionStore } from '@/services/droids-view/LiveRemoteSess
 import type { Droid, LiveRemoteSession } from '@/services/droids-view/types';
 import { getMachineInventory } from '@/services/machines/MachineInventory';
 import { getRoutableMachines } from '@/services/machines/utils';
-import { listMissionAgentTargets } from '@/services/mission-v2/agents';
+import {
+  listMissionAgentTargets,
+  readMissionStorageMode,
+} from '@/services/mission-v2/agents';
 import {
   MISSION_AGENT_READ_CONCURRENCY,
   MISSION_LEAD_AGENTS_RELIST_GAP_MS,
 } from '@/services/mission-v2/constants';
 import { MissionStorageMode } from '@/services/mission-v2/enums';
 import { getMissionLocalComputerId } from '@/services/mission-v2/machines';
-import { getMissionStorageMode } from '@/services/mission-v2/mode';
 import {
   asPaused,
   buildMissionAgentDroids,
@@ -373,7 +375,7 @@ export const getListedMissionAgents = scopedToOwner(
         // Only the lead's own daemon lists a mission that stays on one
         // machine without Cloud Sync, and listing it could wake that machine.
         !registered &&
-        getMissionStorageMode(identity) ===
+        readMissionStorageMode(identity) ===
           MissionStorageMode.SyncOffSingleMachine &&
         machineId !== LOCAL_MACHINE_ID
           ? null

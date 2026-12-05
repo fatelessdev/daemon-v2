@@ -29,6 +29,7 @@ import { registerCommand as registerDatasetCmd } from '@/entrypoints/dataset/com
 import { makeCommand as makeDoctorCmd } from '@/entrypoints/doctor/command';
 import { makeCommand as makeExecCmd } from '@/entrypoints/exec/command';
 import { makeCommand as makeExitCourierCmd } from '@/entrypoints/exit-courier/command';
+import { registerCommand as registerImportCmd } from '@/entrypoints/import/command';
 import { makeCommand as makeMcpCmd } from '@/entrypoints/mcp/command';
 import { makeCommand as makePluginCmd } from '@/entrypoints/plugin/command';
 import { makeCommand as makePullRequestCmd } from '@/entrypoints/pull-request/command';
@@ -309,7 +310,10 @@ function anchorLaunchValue(
   if (typeof parsed !== 'string') return parsed;
   const launchPath = read(parsed);
   if (launchPath === undefined) return parsed;
-  const resolved = path.resolve(launchPath);
+  const resolved =
+    typeof launchPath === 'string'
+      ? path.resolve(launchPath)
+      : launchPath.prefix + path.resolve(launchPath.path);
   const token = argv[index]!;
   argv[index] = token.slice(0, token.length - typed.length) + resolved;
   return resolved;
@@ -318,7 +322,9 @@ function anchorLaunchValue(
 /**
  * Anchors every path `command` read for one of its options marked with
  * `markLaunchPath`, in the parsed option and in its argv token. Anchor the
- * last occurrence of the value Commander kept, or every variadic value.
+ * last occurrence of the value Commander kept, or every value of a variadic
+ * option or of a repeatable one, whose parser collects each occurrence into
+ * the array it keeps.
  */
 function anchorLaunchPaths(
   argv: string[],
@@ -329,20 +335,25 @@ function anchorLaunchPaths(
     const reader = launchPathReader(option);
     if (reader === undefined) continue;
     const parsed: unknown = command.getOptionValue(option.attributeName());
+    const many = option.variadic || Array.isArray(parsed);
     const read = values.filter(
-      (value) =>
-        value.option === option && (option.variadic || value.typed === parsed)
+      (value) => value.option === option && (many || value.typed === parsed)
     );
-    const kept = option.variadic ? read : read.slice(-1);
+    const kept = many ? read : read.slice(-1);
     if (kept.length === 0) continue;
-    const paths: unknown[] =
-      option.variadic && Array.isArray(parsed) ? parsed : [parsed];
+    const collected: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+    // A collected array ends with the values typed, after any default.
+    const paths = many
+      ? collected.slice(Math.max(0, collected.length - kept.length))
+      : [parsed];
     const anchored = kept.map((value, position) =>
       anchorLaunchValue(argv, reader, paths[position], value)
     );
     command.setOptionValueWithSource(
       option.attributeName(),
-      option.variadic ? anchored : anchored[0],
+      many
+        ? [...collected.slice(0, collected.length - paths.length), ...anchored]
+        : anchored[0],
       'cli'
     );
   }
@@ -487,6 +498,7 @@ program.addCommand(makeDoctorCmd());
 registerDroidCommandGroups(program);
 registerDatasetCmd(program);
 registerSpaceCmd(program);
+registerImportCmd(program);
 registerAutomationCmd(program);
 program.addCommand(makePullRequestCmd(), { hidden: true });
 program.addCommand(makeWikiReadCmd(), { hidden: true });
@@ -512,21 +524,6 @@ export async function runCli(): Promise<void> {
   // `process.exit` directly and do not. Entrypoints load the coordinator
   // lazily, so the router arms tracking ahead of any command output.
   trackStdioWrites();
-
-  // These callbacks were persisted in user hooks and external Git AI config.
-  // Keep them inert: the default command would interpret them as a TUI prompt.
-  // This does not restore collection, installation, or upload behavior.
-  if (
-    process.argv[2] === 'git-ai-checkpoint-hook' ||
-    process.argv[2] === 'push-git-ai-notes'
-  ) {
-    if (!process.stdin.isTTY) {
-      for await (const _chunk of process.stdin) {
-        // Drain without buffering so piped hook payloads do not hit EPIPE.
-      }
-    }
-    return;
-  }
 
   const recorder = getStartupTraceRecorder();
   const dispatchId = recorder.beginOperation({

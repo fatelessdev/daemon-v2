@@ -4,7 +4,7 @@ import os from 'os';
 import path from 'path';
 
 import { Box, Text, colorize, type CellPainter } from 'ink';
-import { useContext, useState } from 'react';
+import { useContext, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -623,7 +623,17 @@ function BatchToolConfirmation({
     (hasExitSpecMode && tools.length === 1) ||
     (hasSandboxViolation && tools.length === 1);
 
+  // The first answer is the one sent: the queue and the card drop a later
+  // one while it is on its way, and a failed send draws the form anew. The
+  // highlight moves to it, so the retry offers the option that was sent.
+  const answeredRef = useRef(false);
   const handleConfirm = async (outcome: ToolConfirmationOutcome) => {
+    if (!answeredRef.current) {
+      answeredRef.current = true;
+      if (options.some((option) => option.value === outcome)) {
+        setHighlight(outcome);
+      }
+    }
     if (openedDiffPaths.length > 0 && ideClient?.isConnected()) {
       openedDiffPaths.forEach((filePath) => {
         ideClient.closeDiff(filePath).catch((error) => {
@@ -650,6 +660,9 @@ function BatchToolConfirmation({
     rowKey: (option) => option.value,
     anchorKey: highlight,
     onIndexChange: (index) => {
+      // Once answered, the form may still be drawn while the answer is sent;
+      // the highlight stays on the answer, which a failed send brings back.
+      if (answeredRef.current) return;
       setHighlight(options[index]?.value);
     },
     onSelect: confirmOption,
@@ -744,6 +757,7 @@ function BatchToolConfirmation({
         onCancel={handleMissionCancel}
         isFocused={isFocused}
         width={width}
+        draft={draft}
       />
     );
   }

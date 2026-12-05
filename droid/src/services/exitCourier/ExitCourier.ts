@@ -46,7 +46,11 @@ import type {
   ExitCourierReport,
   ExitEnvelope,
 } from '@/services/exitCourier/types';
-import { waitForFactoryTelemetryConsent } from '@/telemetry/consent';
+import {
+  getFactoryTelemetryConsent,
+  refreshFactoryTelemetryConsentFrom,
+  waitForFactoryTelemetryConsent,
+} from '@/telemetry/consent';
 import {
   getMetricsUrl,
   getTracesUrl,
@@ -195,9 +199,150 @@ async function deliverHttp(
 }
 
 /**
+ * This process's settings manager, once it has loaded the org policy as for
+ * a starting process or `deadlineMs` has passed.
+ */
+async function hydrateOrgPolicy(deadlineMs: number): Promise<SettingsManager> {
+  const manager = SettingsManager.getInstance();
+  const timeoutMs = Math.max(0, deadlineMs - Date.now());
+  try {
+    await withTimeout(manager.waitForOrgSettingsHydration(), timeoutMs);
+  } catch (error) {
+    if (!isTimeoutError(error)) throw error;
+    logWarn(
+      '[ExitCourier] Org policy did not load by the run deadline; telemetry waiting on it is not sent',
+      { timeout: timeoutMs }
+    );
+  }
+  return manager;
+}
+
+/**
+ * Whether the org policy `manager` holds settles consent for the lines a
+ * run admitted under `organizationId`: it loaded authoritatively, and its
+ * source says it can be that organization's. An API answer names the
+ * organization it was scoped to, which the load read after admission did,
+ * so it shows a login that changed in between; a configured policy (system
+ * managed file, local file, custom URL) is the process's own, whoever is
+ * signed in. A policy with no named source settles nothing: it is an API
+ * answer the load could not scope, which can be another organization's, a
+ * signed-out process's empty policy, or a document whose path names no one
+ * file. Lines admitted under no organization settle from any authoritative
+ * policy.
+ */
+function settlesConsentFor(
+  manager: SettingsManager,
+  organizationId: string | null
+): boolean {
+  if (!manager.isOrgPolicyAuthoritative()) return false;
+  if (organizationId === null) return true;
+  const source = manager.getOrgAuthoritySnapshot().orgSettingsSource;
+  if (source === null) return false;
+  switch (source.kind) {
+    case 'api':
+      return source.identity.orgId === organizationId;
+    case 'system-managed':
+    case 'local-path':
+    case 'custom-url':
+      return true;
+    default:
+      return assertNever(source);
+  }
+}
+
+/**
+ * The consent lines admitted under `organizationId` go out on. `admitted`
+ * is the answer admission waited for. One the startup inputs left unknown
+ * is settled from the org policy `orgPolicy` loads, as a session settles
+ * it, and from nothing else: a policy that did not load by the run's
+ * deadline, or that cannot be that organization's, settles nothing.
+ */
+async function settleFactoryTelemetryConsent(
+  admitted: FactoryTelemetryConsent,
+  organizationId: string | null,
+  orgPolicy: () => Promise<SettingsManager>
+): Promise<FactoryTelemetryConsent> {
+  if (admitted !== FactoryTelemetryConsent.Unknown) return admitted;
+  const manager = await orgPolicy();
+  // Only the policy loaded here settles consent. A refresh without one
+  // re-reads the startup inputs, whose cached snapshot is confirmed for
+  // whoever the process is by then. No await between this check and the
+  // refresh: both read one commit.
+  if (!settlesConsentFor(manager, organizationId)) return admitted;
+  refreshFactoryTelemetryConsentFrom(manager);
+  return getFactoryTelemetryConsent();
+}
+
+/**
+ * Delivers the Factory telemetry one run admitted, all sealed under the
+ * one organization admission read; admission already dropped what its
+ * consent answer denies. Lines go out only once consent allows them
+ * (`settleFactoryTelemetryConsent`), and are dropped once it denies them.
+ * Still unknown then, they are requeued unsent: a policy that failed to
+ * load, missed the deadline, or is another organization's says nothing
+ * about them, so a later run that reads theirs decides. A line consent
+ * allows is requeued too when where it goes cannot be resolved, as when
+ * its credential cannot be read: a later run can, and the rest of this
+ * one goes on.
+ */
+async function deliverFactoryTelemetry(
+  envelopes: readonly HttpEnvelope[],
+  admitted: FactoryTelemetryConsent,
+  orgPolicy: () => Promise<SettingsManager>,
+  deadlineMs: number
+): Promise<{ envelope: HttpEnvelope; outcome: ExitDeliveryOutcome }[]> {
+  const [first] = envelopes;
+  if (first === undefined) return [];
+  const consent = settleFactoryTelemetryConsent(
+    admitted,
+    first.organizationId,
+    orgPolicy
+  );
+  return Promise.all(
+    envelopes.map(async (envelope) => {
+      // Each line's credential lookup starts beside the policy wait, not
+      // after it, so a login that replaces the admitted one while the policy
+      // loads is not the one it starts from. That is no snapshot of the
+      // admitted login: a token refresh the lookup runs can still adopt a
+      // replacing one. Only a line consent allows waits on its lookup, and
+      // on no other line's. A lookup's failure is never the run's: a line
+      // that is not sent needs no credential, and one consent allows waits
+      // for a run that can read its own.
+      const target = resolveDestination(envelope.destination);
+      void target.catch(() => undefined);
+      const settled = await consent;
+      switch (settled) {
+        case FactoryTelemetryConsent.Allowed:
+          return {
+            envelope,
+            outcome: await target.then(
+              (resolved) => deliverHttp(envelope, resolved, deadlineMs),
+              (error: unknown) => {
+                // The kind only: a failed credential read can name what it
+                // read.
+                logWarn(
+                  '[ExitCourier] Could not resolve a Factory destination; its line is not sent',
+                  { reason: getErrorKind(error), state: envelope.destination }
+                );
+                return ExitDeliveryOutcome.Requeued;
+              }
+            ),
+          };
+        case FactoryTelemetryConsent.Denied:
+          return { envelope, outcome: ExitDeliveryOutcome.Dropped };
+        case FactoryTelemetryConsent.Unknown:
+          return { envelope, outcome: ExitDeliveryOutcome.Requeued };
+        default:
+          return assertNever(settled);
+      }
+    })
+  );
+}
+
+/**
  * Delivers the customer telemetry one run admitted, on this process's org
- * policy as its settings manager loads it for a starting process, asked for
- * only when there is some to deliver. The collector is the one
+ * policy as `orgPolicy` loads it for a starting process, asked for only
+ * when there is some to deliver. The collector is the one
  * `resolveCustomerExportSink` answers for that policy. A line goes there
  * only when it was sealed under the source that configures it; any other
  * is dropped, as all are when there is none, counted in one warning.
@@ -207,18 +352,11 @@ async function deliverHttp(
  */
 async function deliverCustomerTelemetry(
   envelopes: readonly CustomerEnvelope[],
+  orgPolicy: () => Promise<SettingsManager>,
   deadlineMs: number
 ): Promise<{ envelope: CustomerEnvelope; outcome: ExitDeliveryOutcome }[]> {
   if (envelopes.length === 0) return [];
-  const manager = SettingsManager.getInstance();
-  try {
-    await withTimeout(
-      manager.waitForOrgSettingsHydration(),
-      Math.max(0, deadlineMs - Date.now())
-    );
-  } catch (error) {
-    if (!isTimeoutError(error)) throw error;
-  }
+  const manager = await orgPolicy();
   const { orgSettings, orgSettingsSource } = manager.getOrgAuthoritySnapshot();
   const telemetry = orgSettings?.general?.telemetry;
   const source = resolveCustomerSinkSource(telemetry, orgSettingsSource);
@@ -338,30 +476,42 @@ function lineBytes(envelope: ExitEnvelope): number {
   return Buffer.byteLength(JSON.stringify(envelope)) + 1;
 }
 
+function isFactoryRequeueable(item: Requeueable): boolean {
+  return 'envelope' in item && isFactoryTelemetry(item.envelope);
+}
+
 /**
- * The newest of `items` whose spool, as `writeSealedSpool` writes it, fits
- * the requeue budget. An HTTP envelope is charged its line. A cloud sync
- * write is charged its JSON, plus the comma before it when its envelope
- * already holds a kept write, or else the line of its envelope with no
- * writes.
+ * What of `items` fits the requeue budget, as `writeSealedSpool` writes it.
+ * Customer telemetry and cloud sync writes take the budget first, the
+ * newest of them that fit; Factory telemetry fills what they leave, its
+ * newest that fit. Factory telemetry can wait out most of a run on the org
+ * policy and then fail to send, so it never displaces other work. An HTTP
+ * envelope is charged its line. A cloud sync write is charged its JSON,
+ * plus the comma before it when its envelope already holds a kept write, or
+ * else the line of its envelope with no writes.
  */
 function withinRequeueBudget(items: readonly Requeueable[]): Set<Requeueable> {
   const kept = new Set<Requeueable>();
   const opened = new Set<CloudSyncEnvelope>();
   let bytes = 0;
-  for (const item of [...items].sort(
+  const newestFirst = [...items].sort(
     (a, b) => createdAtOf(b) - createdAtOf(a)
-  )) {
-    if ('envelope' in item) {
-      bytes += lineBytes(item.envelope);
-    } else {
-      bytes +=
-        Buffer.byteLength(JSON.stringify(item.request)) +
-        (opened.has(item.into) ? 1 : lineBytes({ ...item.into, requests: [] }));
-      opened.add(item.into);
+  );
+  for (const factory of [false, true]) {
+    for (const item of newestFirst) {
+      if (isFactoryRequeueable(item) !== factory) continue;
+      const cost =
+        'envelope' in item
+          ? lineBytes(item.envelope)
+          : Buffer.byteLength(JSON.stringify(item.request)) +
+            (opened.has(item.into)
+              ? 1
+              : lineBytes({ ...item.into, requests: [] }));
+      if (bytes + cost > EXIT_SPOOL_REQUEUE_MAX_BYTES) break;
+      bytes += cost;
+      kept.add(item);
+      if (!('envelope' in item)) opened.add(item.into);
     }
-    if (bytes > EXIT_SPOOL_REQUEUE_MAX_BYTES) break;
-    kept.add(item);
   }
   return kept;
 }
@@ -562,8 +712,11 @@ async function readDeliveryOrganizationId(
  * Factory telemetry is dropped once telemetry consent is denied, and on
  * customer-prem deployments regardless of consent. It was
  * sealed while consent allowed it, but a telemetry-only spool waits for the
- * next session's courier, so an opt-out made in between still applies. It is
- * delivered while the answer is still unknown when the courier stops waiting.
+ * next session's courier, so an opt-out made in between still applies. An
+ * answer still unknown when the courier stops waiting is settled from the
+ * org policy the courier loads: the lines go out if it allows them, are
+ * dropped if it denies them, and are held for the next courier while it
+ * settles nothing (`deliverFactoryTelemetry`).
  */
 export async function deliverExitSpools(deadlineMs: number): Promise<void> {
   const nowMs = Date.now();
@@ -596,9 +749,10 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
     await Promise.all([
       readDeliveryOrganizationId(config),
       getActiveOrganizationId(config),
+      // Unknown when there is no Factory telemetry: nothing asked.
       envelopes.some(isFactoryTelemetry)
         ? waitForFactoryTelemetryConsent()
-        : undefined,
+        : FactoryTelemetryConsent.Unknown,
     ]);
   const http: HttpEnvelope[] = [];
   const customer: CustomerEnvelope[] = [];
@@ -682,18 +836,16 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
       whoami: merged.whoami,
     });
   }
+  // Both telemetry legs share one policy wait, so a run the deadline cuts
+  // short reports that once.
+  let orgPolicyLoad: Promise<SettingsManager> | undefined;
+  const orgPolicy = () => {
+    orgPolicyLoad ??= hydrateOrgPolicy(deadlineMs);
+    return orgPolicyLoad;
+  };
   const [httpResults, customerResults, replayed] = await Promise.all([
-    Promise.all(
-      http.map(async (envelope) => ({
-        envelope,
-        outcome: await deliverHttp(
-          envelope,
-          await resolveDestination(envelope.destination),
-          deadlineMs
-        ),
-      }))
-    ),
-    deliverCustomerTelemetry(customer, deadlineMs),
+    deliverFactoryTelemetry(http, factoryConsent, orgPolicy, deadlineMs),
+    deliverCustomerTelemetry(customer, orgPolicy, deadlineMs),
     merged.requests.length > 0
       ? getCloudSyncService().replay(
           merged.requests,

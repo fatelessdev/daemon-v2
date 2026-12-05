@@ -712,7 +712,14 @@ export function assembleRequestHistory(params: {
       lastSummary?.skillsListingText
     )
   );
-  return history.map((message) =>
-    projectMessageAttribution(message, { includeUserMessageIds, chatThreadOf })
+  // The summary attached above leads the history and is rebuilt each request
+  // under a time-based id, so an id header on it would break the cached
+  // prefix. Retained messages keep theirs, whatever their id looks like.
+  return history.map((message, index) =>
+    projectMessageAttribution(message, {
+      includeUserMessageIds:
+        includeUserMessageIds && !(lastSummary && index === 0),
+      chatThreadOf,
+    })
   );
 }

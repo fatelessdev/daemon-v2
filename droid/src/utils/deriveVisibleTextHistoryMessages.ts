@@ -1,3 +1,4 @@
+import { isBashResultMessage } from '@factory/daemon-sdk';
 import {
   FactoryDroidMessage,
   MessageContentBlockType,
@@ -77,9 +78,11 @@ export function deriveVisibleTextHistoryMessages(
     id: `${msg.id}-img-${i}`,
     filename: `Image ${i + 1}`,
   }));
+  // A bash-mode result's tags are its command's own output, not hidden context.
+  const filterHiddenTags = !isBashResultMessage(msg);
   const texts = msg.content.flatMap((block) =>
     block.type === MessageContentBlockType.Text &&
-    !shouldFilterTextBlock(block.text)
+    !(filterHiddenTags && shouldFilterTextBlock(block.text))
       ? [block.text]
       : []
   );

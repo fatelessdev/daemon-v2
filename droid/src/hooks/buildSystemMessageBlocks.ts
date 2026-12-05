@@ -28,6 +28,7 @@ import {
 } from '@factory/utils/llm';
 import {
   getMissionV2SessionTagMetadata,
+  hasExecSessionTag,
   isInMissionV2Session,
   isMissionV2LedgerOn,
 } from '@factory/utils/session';
@@ -39,8 +40,8 @@ import { isSearchSessionsToolEnabled } from '@/feature-flags/service';
 import {
   ANTHROPIC_PROSE_GUIDANCE,
   ASK_USER_GUIDANCE,
+  BOUNDED_VALIDATION_REMINDER,
   CLAUDE_PROGRESS_UPDATE_CADENCE_GUIDANCE,
-  EXEC_COMMUNICATION_GUIDANCE,
   IMPLEMENTATION_AND_VALIDATION_GUIDANCE,
   PARALLEL_TOOL_CALL_GUIDANCE,
   PROGRESS_NOTE_GUIDANCE,
@@ -172,6 +173,33 @@ export function resolveSystemPromptOverride({
 }
 
 /**
+ * Resolves parent prompt text to append to a Task subagent's prompt from a
+ * session's settings, reading prompt and opt-in toggle together so callers
+ * cannot supply one without the other. Preset appends always apply; a
+ * replacement string applies only when opted in and non-blank (guards
+ * unvalidated `.settings.json` reads).
+ */
+export function resolveSubagentSystemPromptAppend(
+  session: {
+    getSystemPrompt(): SystemPromptConfig | undefined;
+    getSubagentsInheritSystemPrompt(): boolean | undefined;
+  } = getSessionService()
+): string | undefined {
+  const systemPrompt = session.getSystemPrompt();
+  if (typeof systemPrompt === 'object') {
+    return systemPrompt.append;
+  }
+  if (
+    typeof systemPrompt === 'string' &&
+    session.getSubagentsInheritSystemPrompt() === true &&
+    /\S/.test(systemPrompt)
+  ) {
+    return systemPrompt;
+  }
+  return undefined;
+}
+
+/**
  * Session-scoped variant of {@link resolveSystemPromptOverride}: reads the
  * persisted custom prompt and the CLI `--append-system-prompt` flag itself so
  * call sites only supply the runtime base and cannot forget either input.
@@ -236,24 +264,15 @@ export function buildSystemMessageBlocks({
     systemPromptOverride ?? getSystemPrompt(),
     missionIdentity
   );
-  const systemPrompt = usesClaudeProgressUpdateCadence(
-    modelConfig?.provider,
-    modelProvider
-  )
-    ? baseSystemPrompt.includes(PROGRESS_NOTE_GUIDANCE)
+  const systemPrompt =
+    !hasExecSessionTag(sessionTags) &&
+    usesClaudeProgressUpdateCadence(modelConfig?.provider, modelProvider) &&
+    baseSystemPrompt.includes(PROGRESS_NOTE_GUIDANCE)
       ? baseSystemPrompt.replace(
           PROGRESS_NOTE_GUIDANCE,
           CLAUDE_PROGRESS_UPDATE_CADENCE_GUIDANCE
         )
-      : // Only the built-in exec section, so replacement prompts stay as written.
-        baseSystemPrompt.replace(
-          EXEC_COMMUNICATION_GUIDANCE,
-          EXEC_COMMUNICATION_GUIDANCE.replace(
-            '- Name what a tool accomplished, not the tool.',
-            `${CLAUDE_PROGRESS_UPDATE_CADENCE_GUIDANCE}\n- Name what a tool accomplished, not the tool.`
-          )
-        )
-    : baseSystemPrompt;
+      : baseSystemPrompt;
 
   const systemMessageBlocks: (TextBlock & CacheLabel)[] = [
     {
@@ -289,13 +308,7 @@ export function buildSystemMessageBlocks({
     const sideChatSourceId = isSideChatSession()
       ? sessionService.getBtwSourceSessionId()
       : undefined;
-    // An agent's own session title describes its assignment, not the mission.
-    // Remote orchestrator titles may be unavailable in the local session store.
-    // An orchestrator hears its own title through a reminder instead.
-    const missionTitle =
-      missionIdentity.kind === MissionV2SessionKind.Agent
-        ? sessionService.getSessionTitle(missionIdentity.missionId)
-        : undefined;
+    const topLevelAgent = isTopLevelSessionAgent(missionIdentity, sessionTags);
     const machinesBaseline = isMissionV2Lead(missionIdentity)
       ? sessionService.getMissionMachinesPromptBaseline()
       : undefined;
@@ -303,7 +316,6 @@ export function buildSystemMessageBlocks({
       ? getLocalMachineName()
       : undefined;
     const roleGuidanceOptions = {
-        missionTitle: missionTitle ?? undefined,
         machinesBaseline,
         localMachineName,
         searchSessions: isSearchSessionsToolEnabled(),
@@ -321,7 +333,7 @@ export function buildSystemMessageBlocks({
           ) &&
           getTUIToolRegistry().getToolByLlmId(DROID_TOOL_NAMES.CreateAutomation)
             ?.id === createAutomationCliTool.id,
-        topLevelAgent: isTopLevelSessionAgent(missionIdentity, sessionTags),
+        topLevelAgent,
       };
     pushBlock(
       getHackbotRoleGuidance(missionIdentity, roleGuidanceOptions) ??
@@ -330,7 +342,8 @@ export function buildSystemMessageBlocks({
     const ownSessionId = sideChatSourceId ?? sessionId ?? undefined;
     sessionIdentity = getMissionV2AgentSessionIdentity(
       missionIdentity,
-      ownSessionId
+      ownSessionId,
+      { topLevelAgent }
     );
     evidenceGuidance = ownSessionId
       ? getMissionV2EvidenceGuidance(missionIdentity, {
@@ -397,6 +410,12 @@ export function buildSystemMessageBlocks({
 
   if (promptReminders.has(ModelSystemPromptReminder.AstraAutonomy)) {
     pushBlock(ASTRA_AUTONOMY_REMINDER);
+  }
+  if (
+    missionIdentity?.kind !== MissionV2SessionKind.Orchestrator &&
+    promptReminders.has(ModelSystemPromptReminder.BoundedValidation)
+  ) {
+    pushBlock(BOUNDED_VALIDATION_REMINDER);
   }
   if (promptReminders.has(ModelSystemPromptReminder.SolTask)) {
     pushBlock(SOL_TASK_REMINDER);

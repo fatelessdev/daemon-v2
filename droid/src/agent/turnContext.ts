@@ -184,6 +184,13 @@ export function setCurrentSessionTagsSource(
   currentSessionTagsSource = source;
 }
 
+/** Reads the current session's live tags registered by SessionService. */
+export function getCurrentSessionTagsFromSource():
+  | readonly SessionTag[]
+  | undefined {
+  return currentSessionTagsSource?.();
+}
+
 /**
  * Whether a call made now belongs to a /btw side chat: the open turn's
  * captured flag, or the current session's tags, so a tag dropped mid-turn

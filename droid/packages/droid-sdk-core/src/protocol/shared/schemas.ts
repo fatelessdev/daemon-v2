@@ -8,6 +8,7 @@ import {
 } from './constants';
 import {
   ClientType,
+  CredentialRefusalReason,
   DaemonAuthenticateFailureReason,
   DroidInteractionMode,
   ExecOutputFormat,
@@ -106,10 +107,13 @@ export function isForwardCompatibleEnumFailure(error: z.ZodError): boolean {
 }
 
 /**
- * Keep required protocol arrays required while dropping entries that contain
- * only enum values unknown to this SDK version. Other malformed entries stay
- * in the input so the required array rejects and the caller's invalid-response
- * handling can observe the producer error.
+ * Keep required protocol arrays required while dropping entries whose only
+ * problems are what {@link isForwardCompatibleEnumFailure} accepts: enum values
+ * unknown to this SDK version, and union discriminators that are missing or
+ * unknown. Other malformed entries stay in the input, so the array fails and
+ * the producer error reaches the caller's invalid-response handling unless an
+ * enclosing fallback such as {@link tolerantPinnedOptional} reads the array as
+ * absent.
  */
 export function filterInvalidArrayEntries<T extends z.ZodTypeAny>(
   itemSchema: T,
@@ -469,6 +473,17 @@ export const DaemonAuthenticateErrorDataSchema = z.object({
 export const InternalErrorDataSchema = z.object({
   reason: z.nativeEnum(JsonRpcInternalErrorReason),
 });
+
+/**
+ * `error.data` on the `AUTHENTICATION_ERROR` of a droid process that refused
+ * its startup credential. A reason this reader does not know reads as none.
+ */
+export const CredentialRefusalErrorDataSchema = wireRole(
+  z.object({
+    reason: z.nativeEnum(CredentialRefusalReason).optional().catch(undefined),
+  }),
+  'read'
+);
 
 export const JsonRpcErrorSchema = z.object({
   code: z.nativeEnum(JsonRpcErrorCode),
