@@ -580,9 +580,17 @@ function main() {
 
   // Modules first, folder barrels last: a barrel re-exports what the modules
   // in its folder (recovered or generated) export, and never defines a value.
+  // Among modules, an enums module first: Factory declares enums there, and
+  // a value defined in a barrel beside it can close an import cycle (1.0.0's
+  // legacy-model-upgrades.ts defined LegacyModelUpgradeSlot, which upgrades.ts
+  // read through ./enums before the barrel had run).
   const isFolderTarget = (t: Target) => existsSync(t.path) && statSync(t.path).isDirectory();
+  const isEnums = (t: Target) => /(^|[\\/])enums(\.ts)?$/.test(t.path);
   const ordered = [...targets.values()].sort(
-    (x, y) => Number(isFolderTarget(x)) - Number(isFolderTarget(y)) || x.path.localeCompare(y.path),
+    (x, y) =>
+      Number(isFolderTarget(x)) - Number(isFolderTarget(y)) ||
+      Number(isEnums(y)) - Number(isEnums(x)) ||
+      x.path.localeCompare(y.path),
   );
   for (const target of ordered) {
     const out = outputFile(target);
@@ -1006,6 +1014,12 @@ function recoverInlined(
       const label = `${name}.${member}`;
       const override = overrides[label];
       out.set(member, override ? overrideLiteral(override, label, report) : literals.get(`${member}=${pick(values, label, member)}`)!);
+    }
+    // A member whose every use the alignment could not read (none voted) is
+    // added from its override, read from the release by hand.
+    for (const [label, entry] of Object.entries(overrides)) {
+      const member = label.startsWith(`${name}.`) ? label.slice(name.length + 1) : undefined;
+      if (member && !out.has(member)) out.set(member, overrideLiteral(entry, label, report));
     }
     // Two members reading one value means one use was folded away by the
     // release build (`arch === 'arm64' ? A.Arm64 : A.X64` became "x64") or

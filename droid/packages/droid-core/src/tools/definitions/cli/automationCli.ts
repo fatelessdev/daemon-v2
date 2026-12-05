@@ -11,6 +11,7 @@ import {
   AutomationRunOutcomeSetToolInputSchema,
   AutomationRunToolInputSchema,
   AutomationTemplatesListToolInputSchema,
+  REMOTE_RUN_TARGETS,
 } from '@factory/droid-sdk-core/protocol/droid';
 import {
   DROID_TOOL_NAMES,

@@ -138,6 +138,8 @@ async function readLocally(
       toolCallId: dependencies.toolCallId,
       toolName: 'FetchUrl',
       toolInput: parameters,
+      // Droid 1.27.0: the permission prompt is cancelled with the call.
+      abortSignal: dependencies.abortSignal,
       requestPermissionFn: dependencies.requestPermissionFn,
     });
     if (denial) {

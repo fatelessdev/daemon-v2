@@ -305,6 +305,7 @@ async function startMissionAgentSession({
   targetLabel,
   unattended,
   sessionId,
+  launch,
   progress,
 }: {
   identity: MissionV2LeadTagMetadata;

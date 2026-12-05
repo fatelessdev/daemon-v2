@@ -1,0 +1,38 @@
+{
+  "LegacyModelUpgradeSlot.Session": {
+    "value": "session",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.MissionOrchestrator": {
+    "value": "missionOrchestrator",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.MissionWorker": {
+    "value": "missionWorker",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.MissionValidator": {
+    "value": "missionValidator",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.SubagentLight": {
+    "value": "subagentLight",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.SubagentMedium": {
+    "value": "subagentMedium",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.SubagentHeavy": {
+    "value": "subagentHeavy",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.Compaction": {
+    "value": "compaction",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  },
+  "LegacyModelUpgradeSlot.DroidCore": {
+    "value": "droidCore",
+    "evidence": "extracted/1.27.0/bun/chunk-aj1h2hb4.js: SLOT_DEFINITIONS (upgrades.ts:87-140) in source order"
+  }
+}

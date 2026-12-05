@@ -714,6 +714,7 @@ const otherSettingsAbsent = {
   tagPatch: z.never().optional(),
   compactionTokenLimit: z.never().optional(),
   compactionThresholdCheckEnabled: z.never().optional(),
+  toolExecutionMode: z.never().optional(),
   additionalToolIds: z.never().optional(),
   enabledToolIds: z.never().optional(),
   disabledToolIds: z.never().optional(),

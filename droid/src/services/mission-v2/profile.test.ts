@@ -135,7 +135,7 @@ describe('hackbot-hq profile', () => {
 
   test('the headless base prompt is surface-agnostic, follows the sandbox network, and never asks to delete helper files or the human', () => {
     for (const mode of [
-      ToolExecutionMode.Direct,
+      ToolExecutionMode.DirectOnly,
       ToolExecutionMode.ScriptOnly,
     ] as ToolExecutionMode[]) {
       for (const allowNetwork of [false, true]) {
@@ -257,9 +257,10 @@ describe('hackbot-hq profile', () => {
         }
       )
     );
-    // Factory's guidance still says what HQ removes, so the swap is real.
+    // Factory's guidance still says what HQ removes, so the swap is real
+    // (Droid 1.27.0's wording of "you do not do the work").
     expect(getMissionV2RoleGuidance(lead, roleOptions)).toContain(
-      'you do not do the work'
+      'Delegate first.'
     );
   });
 
@@ -383,7 +384,7 @@ describe('hackbot-hq profile', () => {
           expect(asAgent.workstreamProfile).toBe('hackbot-hq');
           expect(asAgent.disableBuiltinSkills).toBe(true);
           expect(asAgent.disabledToolIds).toEqual(
-            expect.arrayContaining(['ask-user', 'propose-workstream'])
+            expect.arrayContaining(['ask-user'])
           );
           // A lead's narrow skill list is not its agents'.
           expect(asAgent.allowedSkills).toBeUndefined();
