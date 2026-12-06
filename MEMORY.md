@@ -64,6 +64,8 @@ Rules for this file (the user, 2026-11-10):
 - [zgx-window-errors](#zgx-window-errors): The installed zgx Daemon logs nothing; launch Daemon.exe with stderr redirected to see Luau and plugin errors. Text from data containing `{name}` throws
 - [build-env-linux](#build-env-linux): This machine is Linux now (2026-12): mbx 1.32 shim on PATH, both Daemon targets mbx-managed, bun 1.4.5 builds Droid natively (from Factory's Linux binary), the Linux install routine
 - [answer-before-acting](#answer-before-acting): When the user's message holds questions, answer them in text first, then run commands or edit files (2026-12-05)
+- [niri-blur-race](#niri-blur-race): niri 26.04 (8ed0da4) keeps a window's old blur when the change arrives while a frame is in flight; Settings → Glass picks hit it, a relaunch applies them
+- [droid-update-2026-12](#droid-update-2026-12): The Droid 1.28.0 update, merged into daemon/droid 2026-12-05 before the user's in-app try (their call); the user confirmed the thread choices in deviation 256
 
 ## pwsh7-audit-gate
 
@@ -796,7 +798,7 @@ Live suite model: `custom:opencode-go-deepseek-v4.1-flash` at low effort (the us
 
 **Install routine (Linux):** merge upstream; `LUAU_CXXFLAGS=-DNDEBUG cargo build --release --locked -p zeron`; `(cd apps/zgx && cargo build --release --locked --features daemon)`; `scripts/install-daemon-linux.sh` (installs into `~/.local/opt/daemon/<version>`, `current` link, `~/.local/bin/daemon` launcher, desktop entry).
 
-Known zgx test failures on Linux that aren't merge damage: `a_beta_build_manages_zeron_app_s_engine` (a macOS bundle path). Also failing on `8d18ac7a6` (checked 2026-12-05 in a clean worktree, so not the 1.27.0 update's): `activity_cost_tests::a_reply_made_from_its_patches_is_the_reply_built_whole`, `transcript_scroll_tests::a_synced_chat_scrolled_up_from_its_end_passes_through_every_message`, `reload::a_reload_keeps_the_project_editor_open`. Run zgx tests with `--no-fail-fast`: the first failing binary otherwise hides the rest. In `zeron-harness --lib`, `install::tests::each_script_is_piped_to_the_shell_it_requires` fails on `8d18ac7a6` too ("Droid", left "sh"; checked 2026-12-05 in a clean worktree).
+Known zgx test failures on Linux that aren't merge damage: `a_beta_build_manages_zeron_app_s_engine` (a macOS bundle path). Also failing on `8d18ac7a6` (checked 2026-12-05 in a clean worktree, so not the 1.27.0 update's): `activity_cost_tests::a_reply_made_from_its_patches_is_the_reply_built_whole`, `transcript_scroll_tests::a_synced_chat_scrolled_up_from_its_end_passes_through_every_message`, `reload::a_reload_keeps_the_project_editor_open`. Run zgx tests with `--no-fail-fast`: the first failing binary otherwise hides the rest. In `zeron-harness --lib`, `install::tests::each_script_is_piped_to_the_shell_it_requires` fails on `8d18ac7a6` too ("Droid", left "sh"; checked 2026-12-05 in a clean worktree). Since the 0.3.24 merge also `the_newest_known_version_is_the_engine_s_or_a_later_check` (expects a 0.2.x build).
 
 **Why:** the user's builds and installs now happen here, and mbx changes where build output lives.
 **How to apply:** build through the shim; check `mbx doctor` if a build looks cold; follow the routine above for installs.
@@ -810,3 +812,31 @@ On 2026-12-05, during the Droid 1.27.0 update, the user replied to five open que
 **Why:** the user reads the reply, not the tool calls; a turn that opens with commands leaves their questions unanswered while things change under them.
 
 **How to apply:** when a message asks something, the turn's first output is the answer. Reads needed to answer it are fine; edits, runs and commits wait until the answer is written, unless the message is only a go-ahead. Questions go in plain text (the user can't see AskUserQuestion dialogs). Related: [[decide-from-code-dont-ask]].
+
+## niri-blur-race
+
+*project*
+
+2026-12-04, found while checking Settings → Appearance → Glass → Clear (`apps/zgx/src/window_glass.rs`). On this machine's niri 26.04 (8ed0da4), a blur change made while one of the window's frames is still held by niri's dmabuf blocker is lost. niri keeps showing the old blur until the window's next blur request.
+
+The mechanism: niri's `handlers/background_effect.rs` sets `pending_dirty` when the request arrives. Its post-commit hook then spends that flag on the first commit niri applies, which is the older, held frame. smithay (ff5fa7df `compositor/transaction.rs`) applies held commits in order, so the commit that carries the change applies afterwards with no flag left, and `get_cached_blur_region` keeps the stale region.
+
+Evidence (`WAYLAND_DEBUG=1`): Daemon sent `get_background_effect` + `set_blur_region` about 50 µs after a frame commit, followed by more commits, and the glass stayed sharp, including after a resize. The same requests sent while the window was idle (`zgx inspect set window.glass_blur`) applied every time. A Settings click always sends its request right after a frame, so it hit the race 4 times out of 4. The value saved at launch applies correctly.
+
+**Why:** this looks like Daemon's bug and isn't. The client's requests are right; the fix belongs in niri (for example, clear `pending_dirty` only once the applied `blur_region` matches the pending one).
+**How to apply:** when glass or blur doesn't follow a change on niri, check with `WAYLAND_DEBUG=1` and a screenshot sharpness score (variance of the Laplacian) before touching Daemon. Hyprland and KWin don't use this code.
+
+## droid-update-2026-12
+
+*project*
+
+2026-12-05, the Droid update work in the worktree `/home/fate1ess/Projects/daemon-droid-1.27` (branch `droid-1.27`, plan in the session's plan file "there-was-a-new-eager-octopus"). The user's answers that day:
+- Import Droid **1.28.0** (the version bundled with Factory's desktop app 1.28.0) on top of 1.27.0: yes.
+- S7: install the result over the user's Daemon app: yes ("install" given).
+- Build MessageUser threads (desktop 1.28.0's thread UI): yes.
+- The notice for a session's **own** doc requests (deviation 253 (2)): the user didn't know what it was and left it; Claude kept it, because Factory has no UI for it and the request would otherwise reach nobody.
+
+**Why:** these were the open questions blocking the update; asking them again wastes the user's time.
+**How to apply:** proceed with the 1.28.0 import, MessageUser threads and the install without asking again; explain a question in plain words before asking it (the user couldn't tell what "the lead's own doc requests" meant).
+
+Later the same day the user said to merge `droid-1.27` into `daemon/droid` now and try it in the app afterwards (an exception to [[commit-after-in-app-test]] for this update), to remove the timing-test leftovers, and to delete the `daemon-tsc-base` worktree. Merged as a fast-forward to 3726d434a. The user then confirmed deviation 256's thread choices: thread in a panel tab, waiting questions answered in the question box, reply box closes after sending ("cool"); for quote-reply they pointed at Daemon's own select-and-quote (which fills the chat's message box, not the thread's). The user also wondered whether MessageUser threads fit a single user; Factory ships them for one person talking to their lead, so they stay.
