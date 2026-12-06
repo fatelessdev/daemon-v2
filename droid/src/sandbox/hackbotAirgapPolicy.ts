@@ -12,6 +12,8 @@ import { MissionV2SessionKind } from '@factory/common/session';
 import { loopCommandNames } from '@factory/droid-core/tools/definitions/cli/constants';
 import { droidCommandToolNames } from '@factory/droid-core/tools/definitions/cli/droidCli';
 import { expandTilde } from '@factory/runtime/shell/path-expansion';
+import { getFactoryDirName } from '@factory/utils/environment';
+import { scriptLogPathSegment } from '@factory/utils/messages';
 
 export const HACKBOT_AIRGAP_PROFILE = 'hackbot-airgap';
 
@@ -161,7 +163,30 @@ export type AirgapAccess = 'read' | 'write';
 /** The folders an airgapped session may reach. */
 export type AirgapScope = Pick<HbSandbox, 'readOnlyRoots' | 'writableRoots'> & {
   cwd: string;
+  sessionId?: string;
 };
+
+/** Host-written tool/Script overflow logs under `.factory/artifacts` this session may read. */
+export function airgapArtifactReadRoots(
+  home: string = os.homedir(),
+  sessionId?: string
+): string[] {
+  const dirNames = new Set<string>(['.factory']);
+  try {
+    dirNames.add(getFactoryDirName());
+  } catch {
+    // Pure policy helpers may be called before an app composition root calls createEnvironment().
+  }
+  const roots: string[] = [];
+  for (const dirName of dirNames) {
+    const artifactsDir = path.join(home, dirName, 'artifacts');
+    roots.push(path.join(artifactsDir, 'tool-outputs'));
+    if (sessionId) {
+      roots.push(path.join(artifactsDir, 'scripts', scriptLogPathSegment(sessionId)));
+    }
+  }
+  return roots;
+}
 
 function hasRoots(scope: Pick<HbSandbox, 'readOnlyRoots' | 'writableRoots'> | undefined): boolean {
   return (scope?.readOnlyRoots?.length ?? 0) + (scope?.writableRoots?.length ?? 0) > 0;
@@ -338,30 +363,46 @@ export function airgapPathDenial(
 ): string | null {
   const real = realTarget(expandTilde(target));
   let root: string | undefined;
-  if (hasRoots(scope)) {
+  let artifactReadRoot = false;
+  if (access === 'read') {
+    const matchedArtifactRoot = airgapArtifactReadRoots(home, scope.sessionId)
+      .map(realTarget)
+      .find((dir) => isWithin(real, dir));
+    if (matchedArtifactRoot !== undefined) {
+      root = matchedArtifactRoot;
+      artifactReadRoot = true;
+    }
+  }
+  const outsideHint = (baseDir: string | undefined): string =>
+    isWithin(real, realTarget('/tmp')) && (!baseDir || !isWithin(baseDir, realTarget('/tmp')))
+      ? ' (use your writable notes/scratch directory instead of /tmp, which is ephemeral inside commands)'
+      : '';
+  if (root === undefined && hasRoots(scope)) {
     const writable = (scope.writableRoots ?? []).map(realTarget);
     const readOnly = (scope.readOnlyRoots ?? []).map(realTarget);
     root = writable.find((dir) => isWithin(real, dir));
     if (root === undefined) {
       const readOnlyRoot = readOnly.find((dir) => isWithin(real, dir));
       if (readOnlyRoot === undefined) {
-        return `${real} is outside this run's folders`;
+        return `${real} is outside this run's folders${outsideHint(writable[0] ?? scope.cwd)}`;
       }
       if (access === 'write') {
         return `${real} is in a read-only target (${readOnlyRoot})`;
       }
       root = readOnlyRoot;
     }
-  } else {
+  } else if (root === undefined) {
     root = realTarget(scope.cwd);
     if (!isWithin(real, root)) {
-      return `${real} is outside this run's folder ${root}`;
+      return `${real} is outside this run's folder ${root}${outsideHint(root)}`;
     }
   }
-  for (const relative of DENY_HOME_ROOTS) {
-    const denied = realTarget(path.join(home, relative));
-    if (isWithin(real, denied) && !isWithin(root, denied)) {
-      return `${real} is under ${denied}`;
+  if (!artifactReadRoot) {
+    for (const relative of DENY_HOME_ROOTS) {
+      const denied = realTarget(path.join(home, relative));
+      if (isWithin(real, denied) && !isWithin(root, denied)) {
+        return `${real} is under ${denied}`;
+      }
     }
   }
   const credential = path

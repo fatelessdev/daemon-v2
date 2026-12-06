@@ -58,6 +58,17 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
     }
     // Budget from docs/specs/templates/tool-schemas.md: strictly <= 1,000 tokens (<= 4,000 chars)
     expect(turn1Chars).toBeLessThanOrEqual(4000);
+    const stateProps = (core[0]!.inputSchema as unknown as { properties?: Record<string, { enum?: string[] }> }).properties;
+    expect(stateProps?.collection?.enum).toEqual([
+      'routes',
+      'graphql_ops',
+      'flags',
+      'sinks',
+      'flows',
+      'objects',
+      'unknowns',
+      'hypotheses',
+    ]);
   });
 
   test('deferred partition hides Tier-2 tools behind ToolSearch until loaded', () => {
@@ -137,6 +148,12 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
     expect(
       buildGatewayPayload('hb-state', { op: 'obs_list', filter: '/api/', limit: 10 }, auth)
     ).toMatchObject({ op: 'obs_list', filter: '/api/', limit: 10 });
+    expect(
+      buildGatewayPayload('hb-state', { op: 'session_set', actor: 'user_a', cookies: { session: 'tok_a' } }, auth)
+    ).toMatchObject({ op: 'session_set', actor: 'user_a', cookies: { session: 'tok_a' } });
+    expect(
+      buildGatewayPayload('hb-state', { op: 'session_check', actor: 'user_a' }, auth)
+    ).toMatchObject({ op: 'session_check', actor: 'user_a' });
     expect(
       buildGatewayPayload('hb-finding', { op: 'verdict_set', candidate_id: 3 }, auth)
     ).toMatchObject({ op: 'verdict', candidate_id: 3 });

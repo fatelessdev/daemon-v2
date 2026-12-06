@@ -230,7 +230,11 @@ export function checkHackbotAirgapViolations(
     const denial = airgapPathDenial(
       target.path,
       target.operations.includes(SandboxOperationType.Write) ? 'write' : 'read',
-      { cwd, ...getSessionService().getHbSandbox() }
+      {
+        cwd,
+        ...getSessionService().getHbSandbox(),
+        sessionId: getSessionService().getCurrentSessionId() ?? undefined,
+      }
     );
     if (denial) {
       violations.push(

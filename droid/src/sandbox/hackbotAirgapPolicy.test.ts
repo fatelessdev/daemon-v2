@@ -405,4 +405,49 @@ describe('hackbot-airgap', () => {
     expect(offlineEnv.HTTP_PROXY).toBeUndefined();
     expect(offlineEnv.SSL_CERT_FILE).toBeUndefined();
   });
+
+  test('airgapped Read reaches own Script logs and scrubbed tool-outputs while keeping .factory secrets, writes, and other sessions denied', () => {
+    const scope = { cwd, writableRoots: [cwd], sessionId: 'sess-own-1' };
+    const ownScriptDir = path.join(home, '.factory', 'artifacts', 'scripts', 'sess-own-1');
+    const otherScriptDir = path.join(home, '.factory', 'artifacts', 'scripts', 'sess-other-2');
+    const toolOutputsDir = path.join(home, '.factory', 'artifacts', 'tool-outputs');
+    for (const dir of [ownScriptDir, otherScriptDir, toolOutputsDir]) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const ownLog = path.join(ownScriptDir, 'toolu_1.log');
+    const otherLog = path.join(otherScriptDir, 'toolu_2.log');
+    const toolOut = path.join(toolOutputsDir, 'execute-cli-123.log');
+    const authJson = path.join(home, '.factory', 'auth.json');
+    fs.writeFileSync(ownLog, 'ok');
+    fs.writeFileSync(otherLog, 'secret');
+    fs.writeFileSync(toolOut, 'out');
+    fs.writeFileSync(authJson, '{}');
+    fs.symlinkSync(authJson, path.join(ownScriptDir, 'leak.json'));
+
+    expect(airgapPathDenial(ownLog, 'read', scope, home)).toBeNull();
+    expect(airgapPathDenial(toolOut, 'read', scope, home)).toBeNull();
+    expect(airgapPathDenial(ownLog, 'write', scope, home)).not.toBeNull();
+    expect(airgapPathDenial(otherLog, 'read', scope, home)).not.toBeNull();
+    expect(airgapPathDenial(authJson, 'read', scope, home)).not.toBeNull();
+    expect(airgapPathDenial(path.join(ownScriptDir, 'leak.json'), 'read', scope, home)).not.toBeNull();
+    expect(
+      airgapPathDenial(
+        '/tmp/poc.py',
+        'read',
+        { cwd: '/work/run1', writableRoots: ['/work/run1'], sessionId: 'sess-own-1' },
+        '/home/auditor'
+      )
+    ).toContain('ephemeral');
+
+    const bwrapArgv = buildAirgapBwrapArgv({
+      cwd,
+      command: ['true'],
+      capToken: undefined,
+      home,
+      hbSandbox: { writableRoots: [cwd] },
+      session: { id: 'sess-own-1', title: 'test' },
+    });
+    expect(mounted(bwrapArgv, '--ro-bind-try', ownScriptDir)).toBe(false);
+    expect(mounted(bwrapArgv, '--ro-bind-try', toolOutputsDir)).toBe(false);
+  });
 });
