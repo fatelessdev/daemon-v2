@@ -53,4 +53,7 @@ function M.pick(tint: string, solid: string): () -> string
 	end
 end
 
+-- Daemon: Settings → Appearance → Glass's Clear (ds/window_glass).
+require("@self/window_glass").follow(M)
+
 return M

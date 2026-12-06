@@ -1345,9 +1345,12 @@
         "description": "Links, the working dot, find highlights, @files, list markers, quotes and inline code use your accent color."
       },
       "glass": {
-        "label": "Frosted glass",
-        "terms": "glass translucent opaque transparency blur vibrancy material",
-        "description": "The desktop shows through the window. Off, it's solid."
+        "label": "Glass",
+        "terms": "glass translucent opaque transparency blur vibrancy material frosted clear",
+        "description": "How the desktop shows through the window: blurred, clear behind the tint, or not at all.",
+        "frosted": "Frosted",
+        "clear": "Clear",
+        "opaque": "Opaque"
       },
       "font_default": "Default ({name})",
       "font_search": "Search fonts",

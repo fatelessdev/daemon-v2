@@ -1345,9 +1345,12 @@
         "description": "链接、工作中的圆点、查找高亮、@ 文件、列表标记、引用和行内代码使用强调色。"
       },
       "glass": {
-        "label": "毛玻璃",
-        "terms": "玻璃 半透明 不透明 透明 模糊 材质 glass translucent opaque transparency blur vibrancy material",
-        "description": "透过窗口显示桌面。关闭时窗口不透明。"
+        "label": "玻璃",
+        "terms": "玻璃 半透明 不透明 透明 模糊 材质 磨砂 清透 glass translucent opaque transparency blur vibrancy material frosted clear",
+        "description": "桌面如何透过窗口显示：模糊、在色调后清晰显示，或不显示。",
+        "frosted": "磨砂",
+        "clear": "清透",
+        "opaque": "不透明"
       },
       "font_default": "默认（{name}）",
       "font_search": "搜索字体",

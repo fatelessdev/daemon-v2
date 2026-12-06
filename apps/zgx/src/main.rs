@@ -56,6 +56,7 @@ mod terminal;
 mod tool_details;
 mod themes;
 mod transparency;
+mod window_glass;
 mod visuals;
 #[cfg(test)]
 mod audit_shots;
@@ -654,6 +655,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
     mermaid::install(&host);
     haptics::install(&host);
     if entry != "intro.luau" {
+        window_glass::install(cx, &host);
         auth::install(cx, &host);
         agents::install(&host);
         mcp::install(&host);

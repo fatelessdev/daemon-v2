@@ -1,7 +1,7 @@
 -- Settings → Appearance: how Zeron looks on this Mac, the shell's own look (screens/shell/appearance: the scheme, which setup chose too; a new chat's wallpaper an
 
 local ds = require("@ds")
-local material = require("@ds/material")
+local window_glass = require("@ds/window_glass")
 local math_ = require("@ds/math")
 local appearance = require("@app/screens/shell/appearance")
 local chat_wallpaper = require("@app/screens/shell/chat_wallpaper")
@@ -335,7 +335,16 @@ function M.view(): Node
 				row("glass", {
 					label = ui.t("settings.appearance.glass.label"),
 					description = ui.t("settings.appearance.glass.description"),
-					control = ds.Switch { value = material.frosted, label = ui.t("settings.appearance.glass.label") },
+					-- Daemon: Zeron's Frosted switch as three looks, Clear added (ds/window_glass).
+					control = ds.Segmented {
+						value = window_glass.mode,
+						label = ui.t("settings.appearance.glass.label"),
+						options = {
+							{ value = "frosted", label = ui.t("settings.appearance.glass.frosted") },
+							{ value = "clear", label = ui.t("settings.appearance.glass.clear") },
+							{ value = "opaque", label = ui.t("settings.appearance.glass.opaque") },
+						} :: any,
+					},
 				}),
 				row("accented", {
 					label = ui.t("settings.appearance.accented.label"),
