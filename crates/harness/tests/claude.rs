@@ -2544,7 +2544,7 @@ async fn a_warm_start_launched_otherwise_is_never_used() {
         ("model", |r| r.model = Some("claude-other".into())),
         ("effort", |r| r.reasoning = Some(zeron_proto::ReasoningLevel::High)),
         ("context window", |r| {
-            r.model_options.insert("contextWindow".into(), "200k".into());
+            r.model_options.insert("contextWindow".into(), "400k".into());
         }),
         ("fast", |r| {
             r.model_options.insert("fastMode".into(), true.into());

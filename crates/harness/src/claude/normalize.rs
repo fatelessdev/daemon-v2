@@ -535,6 +535,8 @@ pub(crate) struct Normalizer {
     pending_limit: Option<String>,
     limit_shown: bool,
     retry_noticed: bool,
+    /// The window to show when the chosen one is smaller than the model's.
+    pub(crate) window_cap: Option<u64>,
 }
 
 impl Normalizer {
@@ -556,6 +558,7 @@ impl Normalizer {
             pending_limit: None,
             limit_shown: false,
             retry_noticed: false,
+            window_cap: None,
         }
     }
 
@@ -1255,7 +1258,8 @@ impl Normalizer {
                 let window = model_usage
                     .and_then(|entry| entry.get("contextWindow"))
                     .and_then(Value::as_u64)
-                    .filter(|n| *n > 0);
+                    .filter(|n| *n > 0)
+                    .map(|n| self.window_cap.map_or(n, |cap| n.min(cap)));
                 if let Some(id) = &f.session_id {
                     self.session_id = Some(id.clone());
                 }

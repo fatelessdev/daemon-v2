@@ -171,14 +171,14 @@ fn option(name: &str) -> Option<ModelOption> {
         select(
             "contextWindow",
             "Context Window",
-            [("200k", "200K"), ("1m", "1M")],
+            [("400k", "400K"), ("1m", "1M")],
             default,
         )
     };
     Some(match name {
         "fastMode" => toggle("fastMode", "Fast Mode"),
         "thinking" => toggle("thinking", "Thinking"),
-        "contextWindow" => window("200k"),
+        "contextWindow" => window("400k"),
         "contextWindow1m" => window("1m"),
         _ => return None,
     })

@@ -236,7 +236,7 @@ fn model_arg(request: &RunRequest) -> Option<String> {
         .model_options
         .get("contextWindow")
         .and_then(Value::as_str)
-        == Some("1m");
+        .is_some_and(|window| matches!(window, "1m" | "400k"));
     Some(if one_m {
         format!("{model}[1m]")
     } else {
@@ -244,12 +244,15 @@ fn model_arg(request: &RunRequest) -> Option<String> {
     })
 }
 
-fn caps_context_at_200k(request: &RunRequest) -> bool {
+/// The 400K choice: the 1M model, compacting at 400K. Claude Code still
+/// reports the model's 1M window, so the normalizer caps what it shows.
+pub(crate) fn context_cap(request: &RunRequest) -> Option<u64> {
     request
         .model_options
         .get("contextWindow")
         .and_then(Value::as_str)
-        .is_some_and(|window| window.eq_ignore_ascii_case("200k"))
+        .is_some_and(|window| window.eq_ignore_ascii_case("400k"))
+        .then_some(400_000)
 }
 
 fn flag_settings(request: &RunRequest) -> Value {
@@ -480,8 +483,8 @@ impl ClaudeHarness {
         crate::compose_child_path(&mut cmd, exe);
         cmd.env("CLAUDE_CODE_FORWARD_SUBAGENT_TEXT", "1");
         cmd.env("CLAUDE_CODE_DISABLE_TERMINAL_TITLE", "1");
-        if caps_context_at_200k(request) {
-            cmd.env("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1");
+        if let Some(cap) = context_cap(request) {
+            cmd.env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", cap.to_string());
         }
         crate::apply_run_env(&mut cmd, &request.env);
         cmd.args(Self::launch_args(request));
@@ -822,7 +825,7 @@ impl Harness for ClaudeHarness {
     fn same_runtime(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.cwd == next.cwd
             && Self::launch_args(live) == Self::launch_args(next)
-            && caps_context_at_200k(live) == caps_context_at_200k(next)
+            && context_cap(live) == context_cap(next)
             && access(live) == access(next)
             && live.system_instructions == next.system_instructions
             && live.disable_native_subagents == next.disable_native_subagents
@@ -830,7 +833,7 @@ impl Harness for ClaudeHarness {
     fn reconfigures_in_place(&self, live: &RunRequest, next: &RunRequest) -> bool {
         live.cwd == next.cwd
             && live.auto_approve == next.auto_approve
-            && caps_context_at_200k(live) == caps_context_at_200k(next)
+            && context_cap(live) == context_cap(next)
             && strictness(permission_mode(next)) <= strictness(permission_mode(live))
     }
     fn access_modes(&self) -> &[AccessMode] {
@@ -1034,7 +1037,7 @@ fn launches_alike(warm: &RunRequest, request: &RunRequest) -> bool {
     warm.cwd == request.cwd
         && warm.resume == request.resume
         && warm.env == request.env
-        && caps_context_at_200k(warm) == caps_context_at_200k(request)
+        && context_cap(warm) == context_cap(request)
         && ClaudeHarness::launch_args(warm) == ClaudeHarness::launch_args(request)
         && mcp_servers_config(warm.mcp.as_ref(), &warm.extra_mcp)
             == mcp_servers_config(request.mcp.as_ref(), &request.extra_mcp)
@@ -1081,7 +1084,7 @@ impl ClaudeHarness {
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
         let exe = self.resolve_executable()?;
         let mut notice = None;
-        let normalizer = match request.resume.clone() {
+        let mut normalizer = match request.resume.clone() {
             Some(session_id) => {
                 let (normalizer, transcript) =
                     Normalizer::for_resume(&config_root(&request.env), &session_id).await;
@@ -1098,6 +1101,7 @@ impl ClaudeHarness {
             }
             None => Normalizer::new(),
         };
+        normalizer.window_cap = context_cap(&request);
         let warmed = warm.is_some();
         let Runtime {
             child,
@@ -2519,22 +2523,20 @@ mod access_tests {
     }
 
     #[test]
-    fn the_200k_choice_limits_the_window_through_the_cli() {
-        let chosen = with_options("claude-opus-5-5", json!({"contextWindow": "200k"}));
+    fn the_400k_choice_compacts_the_1m_model_at_400k() {
+        let chosen = with_options("claude-opus-5-5", json!({"contextWindow": "400k"}));
         let unset = with_options("claude-opus-5-5", json!({}));
-        assert!(caps_context_at_200k(&chosen));
-        assert!(!caps_context_at_200k(&unset));
+        assert_eq!(context_cap(&chosen), Some(400_000));
+        assert_eq!(model_arg(&chosen).as_deref(), Some("claude-opus-5-5[1m]"));
+        assert_eq!(context_cap(&unset), None);
         assert!(catalog::static_models().iter().any(|m| m.id == "claude-opus-5-5"
             && m.options
                 .iter()
                 .any(|o| o.id == "contextWindow" && o.default_choice == "1m")));
         let one_m = with_options("claude-opus-5-5", json!({"contextWindow": "1m"}));
-        assert!(!caps_context_at_200k(&one_m));
+        assert_eq!(context_cap(&one_m), None);
         assert_eq!(model_arg(&one_m).as_deref(), Some("claude-opus-5-5[1m]"));
-        assert!(!caps_context_at_200k(&with_options(
-            "claude-haiku-4-5",
-            json!({})
-        )));
+        assert_eq!(context_cap(&with_options("claude-haiku-4-5", json!({}))), None);
         let harness = ClaudeHarness::default();
         assert!(!harness.same_runtime(&chosen, &one_m));
         assert!(!harness.reconfigures_in_place(&chosen, &one_m));
@@ -2545,10 +2547,10 @@ mod access_tests {
             let cmd = ClaudeHarness::build_command(std::path::Path::new("claude"), r, false);
             cmd.as_std()
                 .get_envs()
-                .find(|(k, _)| *k == "CLAUDE_CODE_DISABLE_1M_CONTEXT")
+                .find(|(k, _)| *k == "CLAUDE_CODE_AUTO_COMPACT_WINDOW")
                 .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
         };
-        assert_eq!(env_of(&chosen).as_deref(), Some("1"));
+        assert_eq!(env_of(&chosen).as_deref(), Some("400000"));
         assert_eq!(env_of(&one_m), None);
         assert_eq!(env_of(&unset), None);
     }

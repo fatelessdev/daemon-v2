@@ -80,8 +80,21 @@ pub(crate) fn context_window() -> ModelOption {
     }
 }
 
+/// Claude Code's own window choice: 400K runs the 1M model with
+/// auto-compaction at 400K (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`); 1M is the
+/// full window. The user chose 400K over Claude Code's 200K (2026-12-05).
 fn native_1m_context_window() -> ModelOption {
     ModelOption {
+        choices: vec![
+            ModelOptionChoice {
+                id: "400k".into(),
+                label: "400K".into(),
+            },
+            ModelOptionChoice {
+                id: "1m".into(),
+                label: "1M".into(),
+            },
+        ],
         default_choice: "1m".into(),
         ..context_window()
     }
