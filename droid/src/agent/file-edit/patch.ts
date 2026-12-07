@@ -7,7 +7,7 @@ import {
 import { processApplyPatch } from '@factory/droid-core/tools/utils/apply-patch';
 import { FileOperation } from '@factory/droid-core/tools/utils/enums';
 import { logInfo } from '@factory/logging';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 
 import type { DecidedFile, Destination } from '@/agent/file-edit/types';
 import {
@@ -43,7 +43,7 @@ export function computeHunk(
     patchText: hunk.hunkText,
     fileContentRecord: hasOriginal ? { [hunk.filePath]: originalContent } : {},
     matchingContentRecord: hasOriginal
-      ? { [hunk.filePath]: scrubSecrets(originalContent) }
+      ? { [hunk.filePath]: scrubToolOutputForSession(originalContent) }
       : undefined,
     includeDiff: false,
   });

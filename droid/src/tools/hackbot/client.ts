@@ -126,7 +126,7 @@ export function buildGatewayPayload(
       gatewayOp = 'race';
       break;
     case 'hb-oob-canary':
-      gatewayOp = clean.op === 'poll' ? 'oob_poll' : 'oob_new';
+      gatewayOp = clean.op === 'poll' ? 'oob_poll' : clean.op === 'list' ? 'oob_list' : 'oob_new';
       delete clean.op;
       break;
     case 'hb-js-decompile':

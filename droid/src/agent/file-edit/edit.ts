@@ -7,7 +7,7 @@ import {
 import { FileEditChange } from '@factory/droid-core/tools/utils/types';
 import { TOOL_LLM_ID_EDIT } from '@factory/droid-sdk-core/protocol/tools';
 import { MetaError } from '@factory/logging';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 
 import { FileDiffFormat, FileEditFailureKind } from '@/agent/file-edit/enums';
 import type {
@@ -82,7 +82,7 @@ export async function prepareEdit(params: {
   // The model's view of the file is filtered through scrubSecrets, so
   // oldStr may contain `*` runs that aren't on disk. Match against the
   // scrubbed view; splice into the original.
-  const matchingContent = scrubSecrets(oldContent);
+  const matchingContent = scrubToolOutputForSession(oldContent);
 
   if (changedSinceRead) {
     // Checked before any replacement is built. A span the scrubber masked

@@ -42,7 +42,7 @@ import {
 } from '@factory/droid-sdk-core/protocol/sessionV2';
 import { logWarn } from '@factory/logging';
 import { ToolAbortError } from '@factory/logging/errors';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 
 import {
   normalizeMacScreenshotPath,
@@ -627,7 +627,7 @@ export class ReadCliExecutor implements ClientToolExecutor<
                 limit,
                 { programmaticExecution: dependencies.programmaticExecution }
               );
-              const scrubbed = scrubSecrets(before);
+              const scrubbed = scrubToolOutputForSession(before);
 
               yield {
                 type: DraftToolFeedbackType.Result,
@@ -663,7 +663,7 @@ export class ReadCliExecutor implements ClientToolExecutor<
                   data: buffer.toString('base64'),
                   name: baseName,
                   ...(extracted.status === 'ok'
-                    ? { parsedData: scrubSecrets(extracted.text) }
+                    ? { parsedData: scrubToolOutputForSession(extracted.text) }
                     : {}),
                   path: resolvedFilePath,
                 },
@@ -696,7 +696,7 @@ export class ReadCliExecutor implements ClientToolExecutor<
               limit,
               { programmaticExecution: dependencies.programmaticExecution }
             );
-            const scrubbed = scrubSecrets(before);
+            const scrubbed = scrubToolOutputForSession(before);
 
             yield {
               type: DraftToolFeedbackType.Result,
@@ -894,7 +894,7 @@ export class ReadCliExecutor implements ClientToolExecutor<
         // character and newline, so offsets and line counts are unchanged.
         const scrubbed = maskWhole
           ? unscrubbed.replace(/[^\n]/g, '*')
-          : scrubSecrets(unscrubbed);
+          : scrubToolOutputForSession(unscrubbed);
         const outline = wantsOutline
           ? outlineFileLines(scrubbed, resolvedFilePath)
           : null;

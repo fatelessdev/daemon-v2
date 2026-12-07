@@ -5,7 +5,7 @@ import {
 import { taskCliTool } from '@factory/droid-core/tools/definitions/cli/taskCli';
 import { AgentTurnCompletionReason } from '@factory/droid-sdk-core/protocol/droid';
 import { escapeSystemTags } from '@factory/utils/messages';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 import { buildTaskCompletionTurnMessageId } from '@factory/utils/session';
 
 import { COMMITTED_CALL_SETTLE_MS } from '@/repl/constants';
@@ -50,7 +50,7 @@ function statusLine(text: string): string {
     .replace(/ {2,}/gu, ' ')
     .trim();
   const graphemes: string[] = [];
-  const safe = escapeSystemTags(scrubSecrets(line));
+  const safe = escapeSystemTags(scrubToolOutputForSession(line));
   for (const { segment } of getGraphemeSegmenter().segment(safe)) {
     if (graphemes.length === STATUS_MAX_GRAPHEMES) break;
     graphemes.push(segment);

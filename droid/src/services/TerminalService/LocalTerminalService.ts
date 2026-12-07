@@ -19,7 +19,7 @@ import { getFactoryDirName } from '@factory/utils/environment';
 import { assertNever } from '@factory/utils/errors';
 import { getErrorCode } from '@factory/utils/errors/errorCode';
 import { formatShellCommand } from '@factory/utils/git';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 import { invokesBareRipgrep, NON_INTERACTIVE_ENV } from '@factory/utils/shell';
 
 import {
@@ -1483,7 +1483,7 @@ export class LocalTerminalService implements ITerminalService {
 
     let scrubbed = text;
     try {
-      scrubbed = scrubSecrets(text);
+      scrubbed = scrubToolOutputForSession(text);
     } catch {
       // best-effort scrubbing only
     }
@@ -1506,7 +1506,7 @@ export class LocalTerminalService implements ITerminalService {
       'utf-8'
     );
     try {
-      text = scrubSecrets(text);
+      text = scrubToolOutputForSession(text);
     } catch {
       // best-effort scrubbing only
     }

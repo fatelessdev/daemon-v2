@@ -62,7 +62,7 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
     expect(stateProps?.collection?.enum).toEqual([
       'routes',
       'graphql_ops',
-      'flags',
+      'feature_flags',
       'sinks',
       'flows',
       'objects',
@@ -175,6 +175,15 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
     expect(
       buildGatewayPayload('hb-oob-canary', { op: 'new', label: 'ssrf' }, auth)
     ).toMatchObject({ op: 'oob_new', label: 'ssrf' });
+    expect(
+      buildGatewayPayload('hb-oob-canary', { op: 'list' }, auth)
+    ).toMatchObject({ op: 'oob_list' });
+    expect(
+      buildGatewayPayload('hb-oob-canary', { op: 'poll', probe_id: 'oob_1', wait_seconds: 10 }, auth)
+    ).toMatchObject({ op: 'oob_poll', probe_id: 'oob_1', wait_seconds: 10 });
+    expect(
+      buildGatewayPayload('hb-state', { op: 'session_import', actor: 'user_a', flow_id: 'flow_1' }, auth)
+    ).toMatchObject({ op: 'session_import', actor: 'user_a', flow_id: 'flow_1' });
     expect(
       buildGatewayPayload('hb-js-decompile', { op: 'js_decompile' }, auth)
     ).toMatchObject({ op: 'js_decompile' });

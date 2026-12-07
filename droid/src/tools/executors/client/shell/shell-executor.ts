@@ -13,7 +13,7 @@ import {
   wrapWorkloadCommand,
 } from '@factory/runtime/shell';
 import { getFactoryDirName } from '@factory/utils/environment';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 import { invokesBareRipgrep, NON_INTERACTIVE_ENV } from '@factory/utils/shell';
 
 import { CallToolCaller } from '@/mcp/enums';
@@ -936,7 +936,7 @@ export class ShellExecutor {
     try {
       const latestLinesJoined = processInfo.secretScrubbingWindow.join('\n');
       const linesToScrub = latestLinesJoined + strData;
-      const scrubbedLines = scrubSecrets(linesToScrub);
+      const scrubbedLines = scrubToolOutputForSession(linesToScrub);
 
       if (processInfo.combinedOutput.length >= latestLinesJoined.length) {
         processInfo.combinedOutput =

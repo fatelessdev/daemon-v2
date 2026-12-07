@@ -30,6 +30,8 @@ import {
 } from '@factory/droid-sdk-core/protocol/droid';
 import { expandTilde } from '@factory/runtime/shell/path-expansion';
 
+import { scrubSecrets } from '@factory/utils/secretScrubber';
+
 import { HookEventName } from '@/hooks/enums';
 import {
   airgapPathDenial,
@@ -61,6 +63,20 @@ export function isHackbotAirgapSession(
   sessionService: SessionProfileSource = getSessionService()
 ): boolean {
   return sessionService.getSandboxProfile() === HACKBOT_AIRGAP_PROFILE;
+}
+
+/**
+ * Scrub model-visible tool outputs for normal coding sessions, while preserving
+ * raw target tokens/JWTs/cookies/keys inside `hackbot-airgap` sessions where
+ * bubblewrap already isolates operator `$HOME` secrets. Telemetry and bug-report
+ * scrubbing remain untouched.
+ */
+export function scrubToolOutputForSession(
+  text: string,
+  sessionService: SessionProfileSource = getSessionService()
+): string {
+  if (isHackbotAirgapSession(sessionService)) return text;
+  return scrubSecrets(text);
 }
 
 /**

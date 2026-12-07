@@ -4,7 +4,7 @@ import path from 'node:path';
 import { logWarn } from '@factory/logging';
 import { pruneScriptLogs } from '@factory/runtime/cli';
 import { scriptLogPathSegment } from '@factory/utils/messages';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 
 import { REPL_SCRIPT_LOG_MAX_BYTES } from '@/repl/constants';
 import type { ScriptLogReference } from '@/repl/types';
@@ -32,7 +32,7 @@ export function logSectionText(section: {
   heading: string;
   body: string;
 }): string {
-  return scrubSecrets(`${section.heading}\n${section.body}\n\n`);
+  return scrubToolOutputForSession(`${section.heading}\n${section.body}\n\n`);
 }
 
 /**

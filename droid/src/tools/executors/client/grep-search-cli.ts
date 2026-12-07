@@ -21,7 +21,7 @@ import {
 import { logWarn } from '@factory/logging';
 import { ToolAbortError } from '@factory/logging/errors';
 import { assertNever } from '@factory/utils/errors';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 
 import { isInSideChat } from '@/agent/turnContext';
 import { getSandboxService } from '@/services/SandboxService';
@@ -137,7 +137,7 @@ function renderContentLines(
  * record's own newlines are not splits.
  */
 function scrubRecords(texts: string[]): string[] {
-  const scrubbed = scrubSecrets(texts.join('\n'));
+  const scrubbed = scrubToolOutputForSession(texts.join('\n'));
   let offset = 0;
   return texts.map((text) => {
     const result = scrubbed.slice(offset, offset + text.length);
@@ -394,7 +394,7 @@ export class GrepSearchCliExecutor implements ClientToolExecutor<
         const texts = scrubRecords(records.map((record) => record.text));
         const shown = records.slice(0, headLimit).map((record, index) => ({
           ...record,
-          path: scrubSecrets(record.path),
+          path: scrubToolOutputForSession(record.path),
           text: texts[index]!,
         }));
         const format = {

@@ -12,7 +12,7 @@ import {
 import { TOOL_LLM_ID_READ } from '@factory/droid-sdk-core/protocol/tools';
 import { MetaError, ToolAbortError } from '@factory/logging/errors';
 import { toolResultText } from '@factory/utils/messages';
-import { scrubSecrets } from '@factory/utils/secretScrubber';
+import { scrubToolOutputForSession } from '@/sandbox/hackbotAirgap';
 
 import { boundedRow } from '@/agent/toolOutcome';
 import { formatPostToolUseFeedback } from '@/agent/tools';
@@ -104,7 +104,7 @@ export function launchedInFusionContext(
 }
 
 export function errorMessage(error: unknown): string {
-  return scrubSecrets(error instanceof Error ? error.message : String(error));
+  return scrubToolOutputForSession(error instanceof Error ? error.message : String(error));
 }
 
 /** The text a refused call's row shows in place of the message the program catches, if the refusal gave one. */
@@ -118,7 +118,7 @@ function rowErrorMessage(error: unknown): string | undefined {
   ) {
     return undefined;
   }
-  return scrubSecrets(error.userMessage);
+  return scrubToolOutputForSession(error.userMessage);
 }
 
 export function isToolAbortError(error: unknown): boolean {
