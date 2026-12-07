@@ -437,7 +437,7 @@ describe('hackbot-airgap', () => {
         { cwd: '/work/run1', writableRoots: ['/work/run1'], sessionId: 'sess-own-1' },
         '/home/auditor'
       )
-    ).toContain('ephemeral');
+    ).toContain('<notes>/.tmp');
 
     const bwrapArgv = buildAirgapBwrapArgv({
       cwd,
@@ -449,5 +449,11 @@ describe('hackbot-airgap', () => {
     });
     expect(mounted(bwrapArgv, '--ro-bind-try', ownScriptDir)).toBe(false);
     expect(mounted(bwrapArgv, '--ro-bind-try', toolOutputsDir)).toBe(false);
+    // Writable existing cwd persists shell /tmp in private <cwd>/.tmp across Execute calls (never host /tmp!)
+    const expectedTmp = path.join(path.resolve(cwd), '.tmp');
+    expect(fs.existsSync(expectedTmp)).toBe(true);
+    expect(mounted(bwrapArgv, '--bind', '/tmp')).toBe(true);
+    expect(mounted(bwrapArgv, '--tmpfs', '/tmp')).toBe(false);
+    expect(bwrapArgv[bwrapArgv.indexOf('--bind') + 1]).toBe(expectedTmp);
   });
 });

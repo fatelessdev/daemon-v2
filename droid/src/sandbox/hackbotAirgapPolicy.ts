@@ -375,7 +375,7 @@ export function airgapPathDenial(
   }
   const outsideHint = (baseDir: string | undefined): string =>
     isWithin(real, realTarget('/tmp')) && (!baseDir || !isWithin(baseDir, realTarget('/tmp')))
-      ? ' (use your writable notes/scratch directory instead of /tmp, which is ephemeral inside commands)'
+      ? ' (host /tmp is blocked for file tools; use your writable notes/scratch directory for Read/Write — shell /tmp maps to <notes>/.tmp)'
       : '';
   if (root === undefined && hasRoots(scope)) {
     const writable = (scope.writableRoots ?? []).map(realTarget);
@@ -546,6 +546,14 @@ export function buildAirgapBwrapArgv({
   session?: AirgapSessionIdentity;
 }): string[] {
   const allowNetwork = hbSandbox?.allowNetwork === true;
+  const cwdWritable =
+    !hasRoots(hbSandbox) ||
+    (hbSandbox?.writableRoots ?? []).some((dir) => isWithin(path.resolve(cwd), path.resolve(dir)));
+  let sandboxTmpDir: string | undefined;
+  if (cwdWritable && fs.existsSync(cwd)) {
+    sandboxTmpDir = path.join(path.resolve(cwd), '.tmp');
+    fs.mkdirSync(sandboxTmpDir, { recursive: true });
+  }
   const argv = [
     // The scope gives Hackbot's build runner one cgroup per command to cap;
     // systemd-run execs bubblewrap in place, so --die-with-parent still
@@ -574,8 +582,7 @@ export function buildAirgapBwrapArgv({
     '/proc',
     '--dev',
     '/dev',
-    '--tmpfs',
-    '/tmp',
+    ...(sandboxTmpDir ? ['--bind', sandboxTmpDir, '/tmp'] : ['--tmpfs', '/tmp']),
   ];
   for (const dir of SYSTEM_RO_BINDS) argv.push('--ro-bind-try', dir, dir);
   if (allowNetwork) {
