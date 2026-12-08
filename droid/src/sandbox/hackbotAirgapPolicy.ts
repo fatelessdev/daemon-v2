@@ -470,6 +470,7 @@ export function airgapEnvironment(
     ['PATH', SANDBOX_PATH],
     ['HOME', '/tmp'],
     ['CURL_HOME', '/tmp'],
+    ['PYTHONUNBUFFERED', '1'],
     ['HB_SOCKET', socketPath || HB_SOCKET_PATH],
     ...optional('HB_CAP_TOKEN', capToken),
     ...optional('HB_SURFACE', surface),

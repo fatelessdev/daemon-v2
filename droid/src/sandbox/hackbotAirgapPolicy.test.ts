@@ -270,6 +270,7 @@ describe('hackbot-airgap', () => {
     }
     expect(env.CARGO_HOME).toBe('/opt/hb-cache/cargo');
     expect(env.HOME).toBe('/tmp');
+    expect(env.PYTHONUNBUFFERED).toBe('1');
     const pathDirs = env.PATH.split(':');
     expect(pathDirs[0]).toBe('/opt/hb-tools/bin');
     expect(pathDirs.indexOf('/usr/bin')).toBeLessThan(pathDirs.indexOf('/opt/hb-cache/cargo/bin'));
