@@ -67,7 +67,7 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
       'flows',
       'objects',
       'unknowns',
-      'hypotheses',
+      'forms',
     ]);
   });
 
@@ -155,17 +155,14 @@ describe('Hackbot v8 native hb_* Droid tools', () => {
       buildGatewayPayload('hb-state', { op: 'session_check', actor: 'user_a' }, auth)
     ).toMatchObject({ op: 'session_check', actor: 'user_a' });
     expect(
-      buildGatewayPayload('hb-state', { op: 'graph_summary' }, auth)
-    ).toMatchObject({ op: 'graph_summary' });
-    expect(
-      buildGatewayPayload('hb-state', { op: 'prim_add', kind: 'authz', summary: 'x', gives: ['y'] }, auth)
-    ).toMatchObject({ op: 'prim_add', kind: 'authz', summary: 'x', gives: ['y'] });
-    expect(
-      buildGatewayPayload('hb-state', { op: 'hyp_add', subsystem: 'auth', claim: 'z', priority: 0.9 }, auth)
-    ).toMatchObject({ op: 'hyp_add', subsystem: 'auth', claim: 'z', priority: 0.9 });
+      buildGatewayPayload('hb-state', { op: 'evidence_index', collection: 'forms' }, auth)
+    ).toMatchObject({ op: 'evidence_index', collection: 'forms' });
     expect(
       buildGatewayPayload('hb-finding', { op: 'verdict_set', candidate_id: 3 }, auth)
     ).toMatchObject({ op: 'verdict', candidate_id: 3 });
+    expect(
+      buildGatewayPayload('hb-sweep-authz-fk-workflow', { op: 'autorize', from_actor: 'user_a', as_actor: 'user_b' }, auth)
+    ).toMatchObject({ op: 'sweep', kind: 'autorize', from_actor: 'user_a', as_actor: 'user_b' });
     expect(
       buildGatewayPayload('hb-sweep-authz-fk-workflow', { op: 'fk_graft', flow_id: 'f1' }, auth)
     ).toMatchObject({ op: 'sweep', kind: 'fk_graft', flow_id: 'f1' });
