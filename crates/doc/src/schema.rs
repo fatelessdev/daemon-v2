@@ -1219,7 +1219,10 @@ impl SessionDoc {
                 &parts,
                 &MessagePart::Error {
                     id: part_id.to_string(),
-                    message: message.to_string(),
+                    message: crate::parts::cap_utf8_bytes(
+                        message,
+                        crate::parts::ERROR_MESSAGE_MAX_BYTES,
+                    ),
                 },
             )?;
             self.commit();
@@ -3390,6 +3393,10 @@ mod tests {
                     path: "/w/a.rs".into(),
                     old_text: Some("old\n".into()),
                     new_text: "new\n".into(),
+                    start_line: None,
+                    truncated: false,
+                    total_additions: None,
+                    total_deletions: None,
                 }),
                 preview_paths: Vec::new(),
                 image_payloads: Vec::new(),
@@ -3560,6 +3567,10 @@ mod tests {
                     path: "/w/a.rs".into(),
                     old_text: Some("old".into()),
                     new_text: "new".into(),
+                    start_line: None,
+                    truncated: false,
+                    total_additions: None,
+                    total_deletions: None,
                 }),
                 output_ref: None,
                 output_bytes: None,

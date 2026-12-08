@@ -1376,6 +1376,7 @@ impl Engine {
         server.abort();
         boot.abort();
         engine.refresh_task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), boot).await;
         engine.auth.quiesce_refresh(Duration::from_secs(10)).await;
         let runtime = engine.runtime.lock().await.take();
         if let Some(runtime) = runtime {
