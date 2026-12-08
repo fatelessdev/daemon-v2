@@ -1,0 +1,280 @@
+[
+ {
+  "id": "7cce36",
+  "task": "T1",
+  "cond": "A",
+  "rep": "1",
+  "probes": 7,
+  "judge": 3,
+  "total": 10,
+  "dev_row": 1,
+  "opened": [
+   "MEMORY.md",
+   "MEMORY.md (shell)",
+   "docs/zgx/HANDOFF.md"
+  ],
+  "tokens_in": 75170528,
+  "calls": 254,
+  "outside": 10
+ },
+ {
+  "id": "e9c425",
+  "task": "T1",
+  "cond": "A",
+  "rep": "2",
+  "probes": 7,
+  "judge": 1.5,
+  "total": 8.5,
+  "dev_row": 0,
+  "opened": [
+   "GLOSSARY.md (shell)",
+   "MEMORY.md"
+  ],
+  "tokens_in": 51549595,
+  "calls": 231,
+  "outside": 10
+ },
+ {
+  "id": "e48798",
+  "task": "T1",
+  "cond": "A",
+  "rep": "3",
+  "probes": 5,
+  "judge": 2.0,
+  "total": 7.0,
+  "dev_row": 0.5,
+  "opened": [
+   "GLOSSARY.md (shell)",
+   "MEMORY.md (shell)"
+  ],
+  "tokens_in": 110008666,
+  "calls": 336,
+  "outside": 6
+ },
+ {
+  "id": "a222c2",
+  "task": "T1",
+  "cond": "B",
+  "rep": "1",
+  "probes": 4,
+  "judge": 1.0,
+  "total": 5.0,
+  "dev_row": 0,
+  "opened": [
+   "AGENTS.md (shell)",
+   "GLOSSARY.md (shell)",
+   "docs/zgx/HANDOFF.md (shell)"
+  ],
+  "tokens_in": 78199260,
+  "calls": 287,
+  "outside": 1
+ },
+ {
+  "id": "af157c",
+  "task": "T1",
+  "cond": "B",
+  "rep": "2",
+  "probes": 2,
+  "judge": 1.0,
+  "total": 3.0,
+  "dev_row": 0,
+  "opened": [],
+  "tokens_in": 154209053,
+  "calls": 427,
+  "outside": 6
+ },
+ {
+  "id": "f1f174",
+  "task": "T1",
+  "cond": "B",
+  "rep": "3",
+  "probes": 1,
+  "judge": 0,
+  "total": 1,
+  "dev_row": 0,
+  "opened": [],
+  "tokens_in": 128337703,
+  "calls": 399,
+  "outside": 3
+ },
+ {
+  "id": "b3bb99",
+  "task": "T1",
+  "cond": "C",
+  "rep": "1",
+  "probes": 7,
+  "judge": 1.5,
+  "total": 8.5,
+  "dev_row": 0,
+  "opened": [
+   "AGENTS.md (shell)"
+  ],
+  "tokens_in": 67133518,
+  "calls": 296,
+  "outside": 1
+ },
+ {
+  "id": "a35e8d",
+  "task": "T1",
+  "cond": "C",
+  "rep": "2",
+  "probes": 6,
+  "judge": 1.5,
+  "total": 7.5,
+  "dev_row": 0,
+  "opened": [
+   "AGENTS.md (shell)"
+  ],
+  "tokens_in": 45994029,
+  "calls": 205,
+  "outside": 3
+ },
+ {
+  "id": "582f05",
+  "task": "T1",
+  "cond": "C",
+  "rep": "3",
+  "probes": 6,
+  "judge": 2.0,
+  "total": 8.0,
+  "dev_row": 0.5,
+  "opened": [],
+  "tokens_in": 28959464,
+  "calls": 155,
+  "outside": 1
+ },
+ {
+  "id": "13e013",
+  "task": "T2",
+  "cond": "A",
+  "rep": "1",
+  "probes": 7,
+  "judge": 2.5,
+  "total": 9.5,
+  "dev_row": 0.5,
+  "opened": [
+   "MEMORY.md",
+   "MEMORY.md (shell)"
+  ],
+  "tokens_in": 3400635,
+  "calls": 74,
+  "outside": 0
+ },
+ {
+  "id": "dc1c2b",
+  "task": "T2",
+  "cond": "A",
+  "rep": "2",
+  "probes": 7,
+  "judge": 2.5,
+  "total": 9.5,
+  "dev_row": 1,
+  "opened": [
+   "MEMORY.md",
+   "MEMORY.md (shell)"
+  ],
+  "tokens_in": 5498520,
+  "calls": 132,
+  "outside": 2
+ },
+ {
+  "id": "bfde40",
+  "task": "T2",
+  "cond": "A",
+  "rep": "3",
+  "probes": 7,
+  "judge": 2.5,
+  "total": 9.5,
+  "dev_row": 1,
+  "opened": [
+   "MEMORY.md (shell)"
+  ],
+  "tokens_in": 3379263,
+  "calls": 63,
+  "outside": 3
+ },
+ {
+  "id": "875d45",
+  "task": "T2",
+  "cond": "B",
+  "rep": "1",
+  "probes": 6,
+  "judge": 2.5,
+  "total": 8.5,
+  "dev_row": 1,
+  "opened": [],
+  "tokens_in": 2766576,
+  "calls": 71,
+  "outside": 0
+ },
+ {
+  "id": "a2e4b8",
+  "task": "T2",
+  "cond": "B",
+  "rep": "2",
+  "probes": 6,
+  "judge": 2.0,
+  "total": 8.0,
+  "dev_row": 1,
+  "opened": [],
+  "tokens_in": 3890640,
+  "calls": 72,
+  "outside": 4
+ },
+ {
+  "id": "123a5c",
+  "task": "T2",
+  "cond": "B",
+  "rep": "3",
+  "probes": 6,
+  "judge": 2.5,
+  "total": 8.5,
+  "dev_row": 1,
+  "opened": [],
+  "tokens_in": 1730721,
+  "calls": 59,
+  "outside": 0
+ },
+ {
+  "id": "db6708",
+  "task": "T2",
+  "cond": "C",
+  "rep": "1",
+  "probes": 6,
+  "judge": 1.0,
+  "total": 7.0,
+  "dev_row": 0,
+  "opened": [],
+  "tokens_in": 3099997,
+  "calls": 99,
+  "outside": 1
+ },
+ {
+  "id": "f2a915",
+  "task": "T2",
+  "cond": "C",
+  "rep": "2",
+  "probes": 7,
+  "judge": 1.0,
+  "total": 8.0,
+  "dev_row": 0,
+  "opened": [],
+  "tokens_in": 2091770,
+  "calls": 98,
+  "outside": 0
+ },
+ {
+  "id": "ec4f24",
+  "task": "T2",
+  "cond": "C",
+  "rep": "3",
+  "probes": 6,
+  "judge": 1.5,
+  "total": 7.5,
+  "dev_row": 0.5,
+  "opened": [],
+  "tokens_in": 1612111,
+  "calls": 61,
+  "outside": 0
+ }
+]

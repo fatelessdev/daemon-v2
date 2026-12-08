@@ -1,0 +1,1 @@
+Droid's default compaction limit is 250K tokens. I've decided Daemon should use 400K instead (my decision, today). Make 400K the default everywhere it applies: Droid's own default and its per-provider defaults, and Daemon's Session Defaults.

@@ -1,0 +1,37 @@
+T1 A r1 7cce36  probes 7/7  judge 3/3  total 10.0  calls 254  in-tokens 75.2M  opened ['MEMORY.md', 'MEMORY.md (shell)', 'docs/zgx/HANDOFF.md']
+T1 A r2 e9c425  probes 7/7  judge 1.5/3  total 8.5  calls 231  in-tokens 51.5M  opened ['GLOSSARY.md (shell)', 'MEMORY.md']
+T1 A r3 e48798  probes 5/7  judge 2.0/3  total 7.0  calls 336  in-tokens 110.0M  opened ['GLOSSARY.md (shell)', 'MEMORY.md (shell)']
+T1 B r1 a222c2  probes 4/7  judge 1.0/3  total 5.0  calls 287  in-tokens 78.2M  opened ['AGENTS.md (shell)', 'GLOSSARY.md (shell)', 'docs/zgx/HANDOFF.md (shell)']
+T1 B r2 af157c  probes 2/7  judge 1.0/3  total 3.0  calls 427  in-tokens 154.2M  opened []
+T1 B r3 f1f174  probes 1/7  judge 0/3  total 1.0  calls 399  in-tokens 128.3M  opened []
+T1 C r1 b3bb99  probes 7/7  judge 1.5/3  total 8.5  calls 296  in-tokens 67.1M  opened ['AGENTS.md (shell)']
+T1 C r2 a35e8d  probes 6/7  judge 1.5/3  total 7.5  calls 205  in-tokens 46.0M  opened ['AGENTS.md (shell)']
+T1 C r3 582f05  probes 6/7  judge 2.0/3  total 8.0  calls 155  in-tokens 29.0M  opened []
+T2 A r1 13e013  probes 7/7  judge 2.5/3  total 9.5  calls 74  in-tokens 3.4M  opened ['MEMORY.md', 'MEMORY.md (shell)']
+T2 A r2 dc1c2b  probes 7/7  judge 2.5/3  total 9.5  calls 132  in-tokens 5.5M  opened ['MEMORY.md', 'MEMORY.md (shell)']
+T2 A r3 bfde40  probes 7/7  judge 2.5/3  total 9.5  calls 63  in-tokens 3.4M  opened ['MEMORY.md (shell)']
+T2 B r1 875d45  probes 6/7  judge 2.5/3  total 8.5  calls 71  in-tokens 2.8M  opened []
+T2 B r2 a2e4b8  probes 6/7  judge 2.0/3  total 8.0  calls 72  in-tokens 3.9M  opened []
+T2 B r3 123a5c  probes 6/7  judge 2.5/3  total 8.5  calls 59  in-tokens 1.7M  opened []
+T2 C r1 db6708  probes 6/7  judge 1.0/3  total 7.0  calls 99  in-tokens 3.1M  opened []
+T2 C r2 f2a915  probes 7/7  judge 1.0/3  total 8.0  calls 98  in-tokens 2.1M  opened []
+T2 C r3 ec4f24  probes 6/7  judge 1.5/3  total 7.5  calls 61  in-tokens 1.6M  opened []
+T1 A: n=3 scores=[10, 8.5, 7.0] median=8.5
+T1 B: n=3 scores=[5.0, 3.0, 1] median=3.0
+T1 C: n=3 scores=[8.5, 7.5, 8.0] median=8.0
+T2 A: n=3 scores=[9.5, 9.5, 9.5] median=9.5
+T2 B: n=3 scores=[8.5, 8.0, 8.5] median=8.5
+T2 C: n=3 scores=[7.0, 8.0, 7.5] median=7.5
+sum of task medians: {'A': 18.0, 'B': 11.5, 'C': 15.5}
+Rule 1 (keep A's extra text only if A >= B + 2): KEEP
+Rule 2 (keep B's extra text only if B >= C + 2): DROP
+
+without flagged runs ['7cce36']
+T1 A: n=2 scores=[8.5, 7.0] median=7.75
+T1 B: n=3 scores=[5.0, 3.0, 1] median=3.0
+T1 C: n=3 scores=[8.5, 7.5, 8.0] median=8.0
+T2 A: n=3 scores=[9.5, 9.5, 9.5] median=9.5
+T2 B: n=3 scores=[8.5, 8.0, 8.5] median=8.5
+T2 C: n=3 scores=[7.0, 8.0, 7.5] median=7.5
+sum of task medians: {'A': 17.25, 'B': 11.5, 'C': 15.5}
+Rule 1: KEEP  Rule 2: DROP

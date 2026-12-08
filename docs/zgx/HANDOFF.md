@@ -207,7 +207,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 - **Update these notes after every finished step**, before starting the next; sessions end without warning and the user moves between accounts. This page is rewritten, not appended to; `status-log.md` gets one dated line per step. Commit the notes freely.
 - **The weekly and Fable limits are not watched any more** (the user, 2026-11-16, session 21: "dont worry about the fable and wekly limit usage"); the 93% weekly stop of session 18 is lifted.
 - **Stop at 90% of the 5-hour usage limit** (`mcp__ccd_session_mgmt__get_usage`). At 90%, start nothing new: bring this page and `status-log.md` up to date, commit, tell the user.
-- Factory is the spec for Droid's behaviour; anything that departs from it or from a recorded decision is asked first (AGENTS.md).
+- Factory is the spec for Droid's behaviour; anything that departs from it or from a recorded decision is asked first, then recorded in `references/factory-deviations.md`.
 - **The user's Droid daemon on 37643 is never touched.** A test zgx runs only through `scripts/zgx-test.ps1` (its own data folder `%USERPROFILE%\.daemon-zgx-test`, engine port 27871, a `serve.ts` Droid port). While both apps exist, run only one of the test zgx and the installed Daemon: their engines share 37643's daemon and each restarts the one it didn't start (memory `test-zgx-apart-from-installed-daemon`).
 - **The user tests as little by hand as possible** (memory `test-it-yourself`).
 - Builds: one at a time where they share a target, long ones in the background, never a whole suite after a small fix (memory `build-env-windows`, the `rust-build-cache` skill). Run cargo from PowerShell with vcvars64 loaded, `RUST_MIN_STACK=8388608`; a PowerShell helper script must not have a `param()` block (it swallows cargo's `-p`). The engine exe is built by `cargo build --locked -p zeron --bin zeron-engine`; a running engine locks it.
@@ -227,7 +227,7 @@ Cut down on 2026-11-18, session 36 (the user's decisions, `decisions.md`). The o
 
 ## Testing policy and test cleanup
 
-The testing policy is on `daemon/droid` (AGENTS.md "Testing rules"; proptest and fast-check). The paused test cleanup is a side thread in `references/backlog.md`; its worktree and branch are gone, and its old notes are in this file's git history (before session 41).
+The testing policy is on `daemon/droid` (AGENTS.md "Tests"; proptest and fast-check). The paused test cleanup is a side thread in `references/backlog.md`; its worktree and branch are gone, and its old notes are in this file's git history (before session 41).
 
 ## Index: which file holds what, and who writes to it
 

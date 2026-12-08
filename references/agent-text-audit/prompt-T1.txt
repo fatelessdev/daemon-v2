@@ -1,0 +1,1 @@
+Droid 1.27.0 can queue an AskUser question without blocking the agent's turn (queued AskUser). Daemon doesn't support it yet. Add it to Daemon the way Factory does: whatever Droid requires of a client before it will queue a question, the feature switched on under Airgap Mode, and the queued question's records shown in the chat as Factory's desktop app shows them.

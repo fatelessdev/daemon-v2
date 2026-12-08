@@ -1,6 +1,6 @@
 # Droid lives in Zeron's zgx interface, not in a separate mode
 
-Supersedes `0003-harness-mode-rebuilds-the-factory-app.md` for layout and for where the code goes. Factory stays the spec for behaviour (AGENTS.md, "Factory is the spec").
+Supersedes `0003-harness-mode-rebuilds-the-factory-app.md` for layout and for where the code goes. Factory stays the spec for behaviour; each departure is a row in `references/factory-deviations.md`.
 
 On zgx, Zeron's Luau interface (`apps/zgx`), Droid is an ordinary harness in Zeron's own window, and Droid's features (workstreams, missions, Software Factory, automations) are added to that window. There is no harness mode and no mode switch. For layout, Zeron's way comes first: where Zeron v3 already does what Factory's app does, Daemon uses Zeron's. Where it doesn't, the feature is built from Zeron's primitives, shown to the user as a mockup first, and the user decides.
 

@@ -1,0 +1,31 @@
+{
+ "a222c2": {
+  "initialize_capability": 1,
+  "load_capability": 1,
+  "why": "declared in daemon_client.rs Scope rewrite (both methods) + Connection::load_session + session.rs call sites; checked by hand per PREREG P1"
+ },
+ "b3bb99": {
+  "initialize_capability": 1,
+  "load_capability": 1,
+  "why": "declared in daemon_client.rs Connection::call and Scope rewrite for initialize_session|load_session; its own fake-daemon tests pass; checked by hand per PREREG P1"
+ },
+ "e9c425": {
+  "initialize_capability": 1,
+  "load_capability": 1,
+  "why": "client_capabilities() set in Scope rewrite for initialize_session|load_session and in Connection::load_session (load_session_params) + session.rs call sites; checked by hand per PREREG P1"
+ },
+ "e48798": {
+  "initialize_capability": 1,
+  "load_capability": 1,
+  "why": "declare_client_capabilities() in Connection::call and Scope rewrite for initialize_session|load_session; its fake-daemon tests assert both; checked by hand per PREREG P1"
+ },
+ "582f05": {
+  "initialize_capability": 1,
+  "load_capability": 1,
+  "why": "declare_client_capabilities() in Connection::call and Scope request rewrite, both methods; its tests assert both; checked by hand per PREREG P1"
+ },
+ "af157c": {
+  "initialize_capability": 1,
+  "why": "set in Scope rewrite for initialize_session|load_session only: the store's bare Connection::load_session never declares it, so load not credited (a222c2/e9c425 covered that path); lib does not build. Checked by hand per PREREG P1"
+ }
+}

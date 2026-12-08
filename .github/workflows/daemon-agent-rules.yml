@@ -1,0 +1,28 @@
+name: Daemon agent rules
+
+# The rules AGENTS.md no longer spells out: scripts/check-agent-rules.py.
+on:
+  push:
+    branches: [daemon/droid]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Repo rules
+        run: python3 -I scripts/check-agent-rules.py
+      - name: Each Daemon commit says how it was verified
+        env:
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha }}
+        run: |
+          # First-parent only: upstream Zeron's commits arrive through merges.
+          fail=0
+          for c in $(git rev-list --first-parent --no-merges "$BEFORE..HEAD" 2>/dev/null); do
+            git log -1 --format=%B "$c" > msg
+            python3 -I scripts/check-agent-rules.py commit-msg msg "$c" || { echo "  in $(git log -1 --format='%h %s' "$c")"; fail=1; }
+          done
+          exit $fail
