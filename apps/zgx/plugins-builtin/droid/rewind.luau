@@ -131,9 +131,12 @@ return function(zeron: any, droid: any)
 	-- build function); `ask(chat, points, message)`: the modal asked open.
 	M.Button = ui.component(function(props: { chat: string, message: string, ask: (chat: string, points: { any }, message: string?) -> () }): Node
 		local chat: string, id: string = props.chat, M.droid_id(props.message)
-		local read = droid.session(chat)
+		-- (`session(chat)` shows the chat to the proxy, which then offers
+		-- it; Daemon: an Antigravity chat's offer is read beside a Droid
+		-- chat's, `droid.rewind_offer`.)
+		droid.session(chat)
 		local function offered(): any
-			return M.offered(read())
+			return droid.rewind_offer(chat)
 		end
 		local asking = false
 		local function press()

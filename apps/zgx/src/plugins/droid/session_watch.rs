@@ -130,6 +130,9 @@ struct Watched<W> {
     /// Daemon: whether the chat is a mission's agent (copy_markdown.rs), as
     /// of the window's chats.
     agent: bool,
+    /// Daemon: whether the chat is an Antigravity chat offered Rewind
+    /// (rewind.rs `antigravity`), as of the window's chats.
+    antigravity: bool,
     /// The loops with an action on its way (Factory's `pendingLoopIds`,
     /// loops.rs `busy_of`).
     busy: BTreeSet<String>,
@@ -190,6 +193,7 @@ impl<W, E> Sessions<W, E> {
                 events: Vec::new(),
                 rewind: false,
                 agent: false,
+                antigravity: false,
                 busy: BTreeSet::new(),
                 again: Again::new(),
             });
@@ -198,6 +202,7 @@ impl<W, E> Sessions<W, E> {
                 w.target = target_of(chats, here, chat);
                 w.rewind = super::rewind::offered(chats, chat);
                 w.agent = super::copy_markdown::mission_agent(chats, chat);
+                w.antigravity = super::rewind::antigravity(chats, here, chat);
                 out.tries.extend(self.try_for(chat));
             }
             return out;
@@ -207,7 +212,7 @@ impl<W, E> Sessions<W, E> {
         out.publish = self.words.forget(plugin, chat);
         if w.plugins.is_empty() {
             let w = self.chats.remove(chat).expect("held");
-            out.publish |= w.target.is_some() && w.state.is_some();
+            out.publish |= (w.target.is_some() && w.state.is_some()) || w.antigravity;
             out.let_go.extend(w.watch);
             out.unfollow = self.chats.is_empty();
         }
@@ -225,6 +230,11 @@ impl<W, E> Sessions<W, E> {
         for (chat, w) in &mut self.chats {
             let offered = super::rewind::offered(chats, chat);
             let agent = super::copy_markdown::mission_agent(chats, chat);
+            let antigravity = super::rewind::antigravity(chats, here, chat);
+            if w.antigravity != antigravity {
+                w.antigravity = antigravity;
+                out.publish = true;
+            }
             if w.rewind != offered || w.agent != agent {
                 w.rewind = offered;
                 w.agent = agent;
@@ -357,6 +367,14 @@ impl<W, E> Sessions<W, E> {
             }
         }
         Json::Object(out)
+    }
+
+    /// Daemon: `rewinds`, each shown Antigravity chat offered Rewind, as a
+    /// Droid chat's `rewind`: `{ idle = true }`, the engine refusing while
+    /// Antigravity works (its answer told as the modal's failure).
+    pub fn rewinds(&self) -> Json {
+        let offered = self.chats.iter().filter(|(_, w)| w.antigravity);
+        Json::Object(offered.map(|(chat, _)| (chat.clone(), json!({ "idle": true }))).collect())
     }
 
     /// Every plugin showing a chat.

@@ -90,7 +90,14 @@
 --                         chat's session rewound to just before `message`
 --                         (Droid's id) into a fork, a chat made on it, the
 --                         pin moved there, the old chat archived; a promise
---                         of `{ chat }`, the new chat (rewind.luau)
+--                         of `{ chat }`, the new chat (rewind.luau).
+--                         Daemon: on an Antigravity chat, the engine cuts
+--                         Antigravity's conversation in place instead
+--                         (crates/engine/src/antigravity_rewind.rs)
+--   droid.rewind_offer(chat)  in a build function: what chat `chat` is
+--                         offered of Rewind, `{ idle }`, or nil: a Droid
+--                         chat's `session(chat).rewind`, else an Antigravity
+--                         chat's (`rewinds`, session_watch.rs)
 --
 --   droid.progress(workstream)  in a build function: `workstream` a
 --                         Ledger workstream's row `id` (its lead's session),
@@ -955,6 +962,15 @@ return function(id: string): any
 
 	function M.create_skill(chat: string, description: string): any
 		return ask("create_skill", { chat = chat, description = description })
+	end
+
+	function M.rewind_offer(chat: string): any
+		local heard_now = heard:get() or {}
+		local now = (heard_now.sessions or {})[chat]
+		if type(now) == "table" and type(now.rewind) == "table" then
+			return now.rewind
+		end
+		return (heard_now.rewinds or {})[chat]
 	end
 
 	function M.rewind(chat: string, message: string): any

@@ -3785,6 +3785,44 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "outcome": outcome }))
             }
+            methods::ANTIGRAVITY_REWIND_POINTS => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    chat_id: String,
+                }
+                let p: Params = parse_params(params)?;
+                let (_, file) = crate::antigravity_rewind::source(&self.workspace, &self.doc_host, &p.chat_id).map_err(RpcError::Failed)?;
+                if self.sessions.turn_in_flight(&p.chat_id) || self.sessions.holds_background_work(&p.chat_id) {
+                    return Err(RpcError::Failed("Wait for Antigravity to finish before rewinding.".into()));
+                }
+                let handle = self.doc_host.open(&p.chat_id).map_err(|e| RpcError::Failed(e.to_string()))?;
+                let entries = handle.doc().read_entries().map_err(|e| RpcError::Failed(e.to_string()))?;
+                let points = crate::antigravity_rewind::points(&entries, &file).map_err(RpcError::Failed)?;
+                RpcReply::value(&points)
+            }
+            methods::REWIND_ANTIGRAVITY_CHAT => {
+                #[derive(Deserialize)]
+                #[serde(rename_all = "camelCase")]
+                struct Params {
+                    chat_id: String,
+                    new_chat_id: String,
+                    message_id: String,
+                }
+                let p: Params = parse_params(params)?;
+                let (source, file) = crate::antigravity_rewind::source(&self.workspace, &self.doc_host, &p.chat_id).map_err(RpcError::Failed)?;
+                if self.sessions.turn_in_flight(&p.chat_id) || self.sessions.holds_background_work(&p.chat_id) {
+                    return Err(RpcError::Failed("Wait for Antigravity to finish before rewinding.".into()));
+                }
+                // (Its Antigravity process holds the conversation as it is:
+                // stopped before the cut, so the next turn loads it cut.)
+                self.sessions.terminate(&p.chat_id).await.map_err(|e| RpcError::Failed(e.to_string()))?;
+                let handle = self.doc_host.open(&p.chat_id).map_err(|e| RpcError::Failed(e.to_string()))?;
+                let entries = handle.doc().read_entries().map_err(|e| RpcError::Failed(e.to_string()))?;
+                let chat = crate::antigravity_rewind::rewind(&self.workspace, &self.doc_host, &source, &file, &entries, &p.message_id, &p.new_chat_id)
+                    .map_err(RpcError::Failed)?;
+                RpcReply::value(&chat)
+            }
             methods::FORK_SIDE_CHAT => {
                 #[derive(Deserialize)]
                 #[serde(rename_all = "camelCase")]

@@ -650,6 +650,7 @@ impl<S, W, E> Proxy<S, W, E> {
             "workstreams": rows,
             "automations": automations,
             "sessions": self.sessions.published(),
+            "rewinds": self.sessions.rewinds(),
             "progress": progress,
             "tasks": self.tasks.published(self.listing.as_ref(), &self.folders, |w| self.task_sessions(w, chrono::Utc::now().timestamp_millis())),
             "reviews": self.reviews.published(&crate::droid_spec::reviews()),
@@ -1127,7 +1128,7 @@ mod tests {
         let chats = json!([chat("c-new", "d", None, json!({ "title": "Fresh", "config": v2() }))]);
         assert!(proxy.chats_read(Some("d"), &chats));
         assert!(!proxy.chats_read(Some("d"), &chats), "nothing moved");
-        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null, "mission_chats": {}, "mission_workers": {}, "hackbot_chats": {}, "tasks": {} }), "no read answered yet");
+        assert_eq!(proxy.published(), json!({ "workstreams": null, "automations": null, "sessions": {}, "rewinds": {}, "progress": {}, "reviews": {}, "files": {}, "roster": {}, "launches": {}, "mission": {}, "missions": null, "mission_chats": {}, "mission_workers": {}, "hackbot_chats": {}, "tasks": {} }), "no read answered yet");
         assert_eq!(list(&mut proxy, None), automations::Landed::Done { again: false });
         assert_eq!(ids(&proxy.published()["workstreams"]), ["c-new"]);
         // Listed, then a failed read: what was listed stays.

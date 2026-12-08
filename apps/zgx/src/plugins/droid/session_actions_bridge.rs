@@ -44,6 +44,12 @@ impl Bridge {
     /// A session op a plugin asked, answered.
     pub(super) async fn droid_session_op(op: Op) -> Result<Json, String> {
         match op {
+            // Daemon: an Antigravity chat's Rewind, answered by the engine
+            // (crates/engine/src/antigravity_rewind.rs).
+            Op::Act { chat, action } if action["kind"] == "rewindPoints" && antigravity(&chat) => {
+                call(ANTIGRAVITY_REWIND_POINTS, json!({ "chatId": chat })).await
+            }
+            Op::Rewind { chat, message } if antigravity(&chat) => rewind_antigravity_chat(&chat, &message).await.map(|new| json!({ "chat": new })),
             Op::Act { chat, action } => {
                 let params = crate::sessions::with_chats(|here, chats| super::spec::session_action(chats, here, &chat, action)).ok_or("No Droid session")?;
                 call(DROID_SESSION_ACTION, params).await
@@ -124,6 +130,27 @@ async fn create_skill_chat(chat: &str, description: &str) -> Result<String, Stri
     let home = device.is_none().then(|| std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()).flatten();
     let text = create_skill::first_message(description, home.as_deref(), &skills);
     act(&fork, &DroidSessionAction::StartSkillCreation { text }).await?;
+    Ok(new)
+}
+
+/// Whether chat `chat` is an Antigravity chat offered Rewind (rewind.rs).
+fn antigravity(chat: &str) -> bool {
+    crate::sessions::with_chats(|here, chats| super::rewind::antigravity(chats, here, chat))
+}
+
+const ANTIGRAVITY_REWIND_POINTS: &str = "AntigravityRewindPoints";
+const REWIND_ANTIGRAVITY_CHAT: &str = "RewindAntigravityChat";
+
+/// Daemon: Antigravity chat `chat` rewound to just before the person's
+/// message `message` (Droid's modal, `LZd`'s shape): the engine stops its
+/// run, cuts Antigravity's conversation in place and makes the new chat on
+/// it; then, as a Droid rewind, the source archived with `force` and its
+/// pin moved. The new chat's id.
+async fn rewind_antigravity_chat(chat: &str, message: &str) -> Result<String, String> {
+    let new = crate::sessions::new_id();
+    call(REWIND_ANTIGRAVITY_CHAT, json!({ "chatId": chat, "newChatId": new, "messageId": message })).await?;
+    call(super::automations::MUTATE, json!({ "op": "setChatArchived", "chatId": chat, "archived": true, "force": true })).await?;
+    crate::sessions::move_pin(chat, &new);
     Ok(new)
 }
 

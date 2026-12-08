@@ -330,6 +330,16 @@ pub mod methods {
     /// `{chatId, sessionId, cwd}` → `{}`: a new Droid chat runs on an
     /// existing Droid session (a `/handoff`'s). Routed to the chat's host.
     pub const BIND_DROID_SESSION: &str = "BindDroidSession";
+    /// Daemon: `{chatId}` → `[{messageId, text}]`, newest first: what an
+    /// Antigravity chat on this device can be rewound to (its person's
+    /// messages found in Antigravity's conversation).
+    pub const ANTIGRAVITY_REWIND_POINTS: &str = "AntigravityRewindPoints";
+    /// Daemon: `{chatId, newChatId, messageId}` → `Chat`: an idle
+    /// Antigravity chat on this device rewound to just before that message:
+    /// its run stopped, Antigravity's conversation backed up and cut in
+    /// place (same id, so the prompt cache holds), and chat `newChatId`
+    /// made on it with the messages before. The caller archives the source.
+    pub const REWIND_ANTIGRAVITY_CHAT: &str = "RewindAntigravityChat";
     /// `{targetDeviceId?, cwd, title, config, worktree?: {baseBranch?,
     /// promptSlug}}` → `{sessionId, cwd, branch?}`: New Workstream's Start.
     /// The lead's Droid session is initialized at once, Droid's daemon

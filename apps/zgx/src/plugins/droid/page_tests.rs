@@ -1510,6 +1510,12 @@ fn rewind_offers_factorys_button_and_modal() {
     app.hover("\"Second question\"");
     assert!(app.wait_until(|a| a.tree().contains("Sep 8, 4:12 PM")) && app.find(button).is_none(), "{}", app.tree());
 
+    // Daemon: an Antigravity chat, with no Droid session, offered through
+    // `rewinds` (session_watch.rs): the same button.
+    publish(&app, json!({ "sessions": {}, "rewinds": { "chat-a": { "idle": true } } }));
+    app.hover("\"First question\"");
+    assert!(app.wait_until(|a| a.find(button).is_some()), "{}", app.tree());
+
     // Offered: on a person's message, beside Copy; never on a reply.
     publish(&app, json!({ "sessions": { "chat-a": { "rewind": { "idle": false } }, "c-fork": {} } }));
     app.hover("\"An answer.\"");

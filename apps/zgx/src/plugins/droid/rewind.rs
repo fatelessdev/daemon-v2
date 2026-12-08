@@ -30,6 +30,21 @@ pub fn offered(chats: &Json, chat: &str) -> bool {
     !child && !mission
 }
 
+/// Daemon: whether chat `chat` is an Antigravity chat offered Rewind (Droid's
+/// button and modal, answered by the engine's `AntigravityRewindPoints` and
+/// `RewindAntigravityChat`): offered as a Droid chat is, it has an
+/// Antigravity conversation, and runs on this device `here`, where that
+/// conversation's file is.
+pub fn antigravity(chats: &Json, here: Option<&str>, chat: &str) -> bool {
+    let Some(c) = chats.as_array().and_then(|all| all.iter().find(|c| c["id"].as_str() == Some(chat))) else {
+        return false;
+    };
+    c["config"]["harness"].as_str() == Some(zeron_proto::HarnessId::Antigravity.as_str())
+        && c["harnessSessionId"].as_str().is_some_and(|s| !s.is_empty())
+        && here.is_some_and(|here| c["deviceId"].as_str() == Some(here))
+        && offered(chats, chat)
+}
+
 /// The fork's title (`LZd`: `sessionTitleMap[id] ?? backendSessionTitle ??
 /// "Untitled"`).
 pub fn fork_title(source: &Json) -> String {
