@@ -389,6 +389,7 @@ describe('hackbot-airgap', () => {
     expect(env.NO_PROXY).toBe('');
     expect(env.SSL_CERT_FILE).toBe('/work/shared/proxy-ca-bundle.pem');
     expect(env.CURL_CA_BUNDLE).toBe('/work/shared/proxy-ca-bundle.pem');
+    expect(env.CURL_HOME).toBe('/tmp');
     expect(env.REQUESTS_CA_BUNDLE).toBe('/work/shared/proxy-ca-bundle.pem');
     expect(env.NODE_EXTRA_CA_CERTS).toBe('/work/shared/proxy-ca-bundle.pem');
     expect(env.HB_SOCKET).toBe('/tmp/custom-hb.sock');

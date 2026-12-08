@@ -469,6 +469,7 @@ export function airgapEnvironment(
   return [
     ['PATH', SANDBOX_PATH],
     ['HOME', '/tmp'],
+    ['CURL_HOME', '/tmp'],
     ['HB_SOCKET', socketPath || HB_SOCKET_PATH],
     ...optional('HB_CAP_TOKEN', capToken),
     ...optional('HB_SURFACE', surface),
@@ -553,6 +554,11 @@ export function buildAirgapBwrapArgv({
   if (cwdWritable && fs.existsSync(cwd)) {
     sandboxTmpDir = path.join(path.resolve(cwd), '.tmp');
     fs.mkdirSync(sandboxTmpDir, { recursive: true });
+    // Disable curl URL globbing globally so query params like `?a[0]=1` never fail with exit code 3.
+    const curlrcPath = path.join(sandboxTmpDir, '.curlrc');
+    if (!fs.existsSync(curlrcPath)) {
+      fs.writeFileSync(curlrcPath, 'globoff\n', 'utf8');
+    }
   }
   const argv = [
     // The scope gives Hackbot's build runner one cgroup per command to cap;

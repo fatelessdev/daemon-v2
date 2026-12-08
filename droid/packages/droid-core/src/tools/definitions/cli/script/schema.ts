@@ -92,11 +92,43 @@ export const scriptCliLlmSchema = z
   .strict('Script input has one field, `script`: the call text');
 
 /**
- * Execution accepts exactly the model-facing input and decodes the call text
- * into the canonical object, so every input passes through the parser's size
- * limit and name rule.
+ * Recover unambiguous model key-alias slips on Script tool calls without
+ * widening the advertised JSON schema (`scriptCliLlmSchema`):
+ * - If `script` is a non-empty string alongside stray dummy keys (`command`,
+ *   `code`, `content`), keep `{ script }`.
+ * - If `script` is absent and `command` or `code` carries a non-empty string
+ *   without Execute/Create-specific keys (`riskLevel`, `file_path`), promote
+ *   it to `{ script }`.
+ * Genuine wrong-tool payloads (e.g. Execute `{command, riskLevel}` or Create
+ * `{file_path, content}`) pass through untouched so validation rejects them.
  */
-export const scriptCliSchema = scriptCliLlmSchema.transform(
+export function normalizeScriptToolInput(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return raw;
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj.script === 'string' && obj.script.trim().length > 0) {
+    return { script: obj.script };
+  }
+  if (obj.script === undefined && !('riskLevel' in obj) && !('file_path' in obj)) {
+    if (typeof obj.command === 'string' && obj.command.trim().length > 0) {
+      return { script: obj.command };
+    }
+    if (typeof obj.code === 'string' && obj.code.trim().length > 0) {
+      return { script: obj.code };
+    }
+  }
+  return raw;
+}
+
+/**
+ * Execution normalizes unambiguous alias slips before validating against the
+ * model-facing schema and decoding the call text into the canonical object,
+ * so every input passes through the parser's size limit and name rule.
+ */
+export const scriptCliSchema = z
+  .preprocess(normalizeScriptToolInput, scriptCliLlmSchema)
+  .transform(
   ({ script }, context): DecodedScriptCall => {
     // Every issue is fatal so zod adds no unrelated errors to the
     // model-facing message.

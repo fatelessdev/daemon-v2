@@ -3,6 +3,7 @@ import {
   type GenericToolExecutionOutput,
 } from '@factory/common/session';
 import {
+  normalizeScriptToolInput,
   SCRIPT_OBSERVATION_WINDOW_MS,
   scriptCliSchema,
   waitForScriptCliSchema,
@@ -209,12 +210,17 @@ export async function refuseScriptCallBeforePrompt(
   parameters: Record<string, unknown>,
   bindings: readonly ScriptBinding[]
 ): Promise<string | undefined> {
-  const input = scriptCliSchema.safeParse(parameters);
-  if (!input.success || typeof parameters.script !== 'string') return;
+  const normalized = normalizeScriptToolInput(parameters);
+  const input = scriptCliSchema.safeParse(normalized);
+  const scriptText =
+    normalized && typeof normalized === 'object' && 'script' in normalized
+      ? (normalized as { script?: unknown }).script
+      : undefined;
+  if (!input.success || typeof scriptText !== 'string') return;
   try {
     const captured = captureSessionExecutionContext(dependencies);
     return await refuseScriptBeforePrompt({
-      text: parameters.script,
+      text: scriptText,
       sessionId: getParentSessionId(captured),
       bindings,
       dependencies: captured,

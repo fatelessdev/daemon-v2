@@ -16,7 +16,10 @@ import {
   StartWorkstreamInputSchema,
 } from '@factory/droid-core/tools/definitions';
 import { isDroidCommandTool } from '@factory/droid-core/tools/definitions/cli';
-import { scriptCliLlmSchema } from '@factory/droid-core/tools/definitions/cli/script';
+import {
+  normalizeScriptToolInput,
+  scriptCliLlmSchema,
+} from '@factory/droid-core/tools/definitions/cli/script';
 import { parseRiskLevel } from '@factory/droid-core/tools/utils';
 import { splitPatchHunks } from '@factory/droid-core/tools/utils/apply-patch';
 import {
@@ -951,7 +954,9 @@ async function getScriptCallSiteConfirmations(
 ): Promise<ScriptCallSiteConfirmation[] | undefined> {
   // Dispatch denies a call that does not decode before asking for
   // confirmation, and the oracle decodes the text itself.
-  const parsed = scriptCliLlmSchema.safeParse(toolInput);
+  const parsed = scriptCliLlmSchema.safeParse(
+    normalizeScriptToolInput(toolInput)
+  );
   const sessionId = getSessionService().getCurrentSessionId();
   const bindings = options?.scriptBindings;
   if (!parsed.success || !sessionId || !bindings) return undefined;
