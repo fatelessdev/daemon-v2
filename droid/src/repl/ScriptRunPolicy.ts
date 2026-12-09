@@ -823,6 +823,184 @@ const REMINDER_CONTENT_BUDGET_BYTES =
  * program passed through unfiltered) and the reminders its nested results
  * carried for the model.
  */
+export interface NestedFailureRecord {
+  handle?: string;
+  callName: string;
+  kind: 'error' | 'exit' | 'incomplete';
+  detail: string;
+}
+
+const MAX_NESTED_FAILURES = 20;
+const MAX_NESTED_FAILURE_DETAIL_CHARS = 180;
+const MAX_JSON_SCAN_CHARS = 65_536;
+
+function conciseDetail(raw: string): string {
+  const first = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  const text = first ?? raw.trim();
+  return truncateString(text, MAX_NESTED_FAILURE_DETAIL_CHARS);
+}
+
+function inspectStructuredIncomplete(
+  text: string
+): { reason: string } | undefined {
+  if (
+    text.length === 0 ||
+    text.length > MAX_JSON_SCAN_CHARS ||
+    !(
+      text.includes('"stopped_reason"') ||
+      text.includes('"incomplete"') ||
+      text.includes('"ok":false') ||
+      text.includes('"ok": false')
+    )
+  ) {
+    return undefined;
+  }
+  const candidates: string[] = [text.trim()];
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0 && candidates.length < 6; i -= 1) {
+    const trimmed = lines[i]?.trim();
+    if (trimmed && trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      candidates.push(trimmed);
+    }
+  }
+  for (const candidate of candidates) {
+    if (!candidate.startsWith('{')) continue;
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (!isRecord(parsed)) continue;
+      if (typeof parsed.stopped_reason === 'string' && parsed.stopped_reason) {
+        const warn =
+          typeof parsed.warning === 'string' && parsed.warning
+            ? ` (${parsed.warning})`
+            : '';
+        return { reason: `stopped_reason=${parsed.stopped_reason}${warn}` };
+      }
+      if (parsed.incomplete === true) {
+        const warn =
+          typeof parsed.warning === 'string' && parsed.warning
+            ? parsed.warning
+            : 'incomplete result';
+        return { reason: warn };
+      }
+      if (parsed.ok === false) {
+        const err =
+          typeof parsed.error === 'string' && parsed.error
+            ? parsed.error
+            : 'ok: false';
+        return { reason: `ok:false (${err})` };
+      }
+    } catch {
+      // Ignore non-JSON output lines.
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Detect nested tool errors, timeouts, non-zero Execute exits, or structured
+ * incomplete/rate-limited JSON payloads that user Script JS could otherwise
+ * swallow when formatting or ignoring rejected promises.
+ */
+export function detectNestedCallFailure(call: {
+  toolName: string;
+  input: Readonly<Record<string, unknown>>;
+  handle?: string;
+  isError?: boolean;
+  value?: unknown;
+  errorText?: string;
+}): NestedFailureRecord | undefined {
+  const callName = retainedResultName({
+    toolName: call.toolName,
+    label: truncateString(
+      retainedResultLabel(call.toolName, call.input),
+      RETAINED_LABEL_MAX_CHARS
+    ),
+  });
+  if (call.isError) {
+    const raw =
+      (typeof call.errorText === 'string' && call.errorText.trim()) ||
+      (typeof call.value === 'string' && call.value.trim()) ||
+      (call.value !== undefined ? plainText(call.value) : 'tool error');
+    return {
+      ...(call.handle ? { handle: call.handle } : {}),
+      callName,
+      kind: 'error',
+      detail: conciseDetail(raw),
+    };
+  }
+  if (isRecord(call.value)) {
+    if (
+      typeof call.value.exitCode === 'number' &&
+      call.value.exitCode !== 0
+    ) {
+      const outStr =
+        typeof call.value.output === 'string' ? call.value.output : '';
+      const structured = inspectStructuredIncomplete(outStr);
+      const extra = structured
+        ? ` · ${structured.reason}`
+        : outStr.trim()
+          ? ` · ${conciseDetail(outStr)}`
+          : '';
+      return {
+        ...(call.handle ? { handle: call.handle } : {}),
+        callName,
+        kind: 'exit',
+        detail: truncateString(
+          `exit ${call.value.exitCode}${extra}`,
+          MAX_NESTED_FAILURE_DETAIL_CHARS
+        ),
+      };
+    }
+    if (typeof call.value.stopped_reason === 'string' && call.value.stopped_reason) {
+      return {
+        ...(call.handle ? { handle: call.handle } : {}),
+        callName,
+        kind: 'incomplete',
+        detail: conciseDetail(`stopped_reason=${call.value.stopped_reason}`),
+      };
+    }
+    if (call.value.incomplete === true) {
+      const warn =
+        typeof call.value.warning === 'string' && call.value.warning
+          ? call.value.warning
+          : 'incomplete result';
+      return {
+        ...(call.handle ? { handle: call.handle } : {}),
+        callName,
+        kind: 'incomplete',
+        detail: conciseDetail(warn),
+      };
+    }
+    if (call.value.ok === false) {
+      const err =
+        typeof call.value.error === 'string' && call.value.error
+          ? call.value.error
+          : 'ok: false';
+      return {
+        ...(call.handle ? { handle: call.handle } : {}),
+        callName,
+        kind: 'incomplete',
+        detail: conciseDetail(`ok:false (${err})`),
+      };
+    }
+    if (typeof call.value.output === 'string') {
+      const structured = inspectStructuredIncomplete(call.value.output);
+      if (structured) {
+        return {
+          ...(call.handle ? { handle: call.handle } : {}),
+          callName,
+          kind: 'incomplete',
+          detail: conciseDetail(structured.reason),
+        };
+      }
+    }
+  }
+  return undefined;
+}
+
 export class ScriptRunTally {
   private calls = 0;
 
@@ -831,6 +1009,10 @@ export class ScriptRunTally {
   private echoedBytes = 0;
 
   private lastCall: Pick<RetainedCall, 'toolName' | 'label'> | undefined;
+
+  private readonly nestedFailures: NestedFailureRecord[] = [];
+
+  private omittedNestedFailures = 0;
 
   /** Each distinct escaped reminder body, with capped call names and total call count, in arrival order. */
   private readonly reminders = new Map<
@@ -858,11 +1040,48 @@ export class ScriptRunTally {
   settled(call: {
     toolName: string;
     input: Readonly<Record<string, unknown>>;
+    handle?: string;
+    isError?: boolean;
+    value?: unknown;
+    errorText?: string;
   }): void {
     this.calls += 1;
     this.lastCall = {
       toolName: call.toolName,
       label: retainedResultLabel(call.toolName, call.input),
+    };
+    const failure = detectNestedCallFailure(call);
+    if (failure) {
+      if (this.nestedFailures.length < MAX_NESTED_FAILURES) {
+        this.nestedFailures.push(failure);
+      } else {
+        this.omittedNestedFailures += 1;
+      }
+    }
+  }
+
+  /**
+   * Mandatory host-owned warning entry when any nested call timed out, errored,
+   * exited non-zero, or returned an incomplete/rate-limited payload, so user JS
+   * cannot silently drop or mask failures. Undefined when every nested call succeeded.
+   */
+  nestedFailuresEntry():
+    | Extract<ReplOutputContent, { type: 'text' }>
+    | undefined {
+    if (this.nestedFailures.length === 0) return undefined;
+    const total = this.nestedFailures.length + this.omittedNestedFailures;
+    const lines = this.nestedFailures.map((f) => {
+      const prefix = f.handle ? `${f.handle} ${f.callName}` : f.callName;
+      return `- [${f.kind}] ${escapeUserMessageSystemTags(prefix)}: ${escapeUserMessageSystemTags(f.detail)}`;
+    });
+    if (this.omittedNestedFailures > 0) {
+      lines.push(
+        `- (+${this.omittedNestedFailures} more nested failure${this.omittedNestedFailures === 1 ? '' : 's'})`
+      );
+    }
+    return {
+      type: 'text',
+      text: `[INCOMPLETE / NESTED CALL FAILURES (${total}) — do NOT treat omitted output as empty or negative proof]\n${lines.join('\n')}`,
     };
   }
 

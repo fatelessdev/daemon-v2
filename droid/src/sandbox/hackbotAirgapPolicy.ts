@@ -17,16 +17,6 @@ import { scriptLogPathSegment } from '@factory/utils/messages';
 
 export const HACKBOT_AIRGAP_PROFILE = 'hackbot-airgap';
 
-/** The 6 live native Hackbot v8 gateway tools (2 core + 4 deferred). */
-export const HACKBOT_NATIVE_TOOL_IDS: readonly string[] = [
-  'hb-state',
-  'hb-finding',
-  'hb-sweep-authz-fk-workflow',
-  'hb-race-burst',
-  'hb-oob-canary',
-  'hb-js-decompile',
-];
-
 /** The base tier every airgapped session may use. */
 export const AIRGAP_BASE_TOOL_IDS: readonly string[] = [
   'read-cli',
@@ -44,9 +34,6 @@ export const AIRGAP_BASE_TOOL_IDS: readonly string[] = [
   // Deferred tool search & structured JSON verdicts (gated per role via restrictToolIds).
   'tool-search-cli',
   'structured-output-cli',
-  // Native Hackbot v8 tools (only active when sandboxProfile === 'hackbot-airgap',
-  // narrowed per role via restrictToolIds; omitted for Variant 01 CLI / code roles).
-  ...HACKBOT_NATIVE_TOOL_IDS,
   // Searched from the daemon host, never from inside bubblewrap; FetchUrl
   // stays out, so no page body reaches an airgapped run.
   'web_search',

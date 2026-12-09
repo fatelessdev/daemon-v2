@@ -52,6 +52,7 @@ import { getSettingsService } from '@/services/SettingsService';
 import { ENVIRONMENT_REFRESH_NOTICE } from '@/utils/constants';
 import { SessionPathRole } from '@/utils/enums';
 import { escapeUserMessageSystemTags } from '@/utils/escapeUserMessageSystemTags';
+import { isHackbotAirgapSession } from '@/sandbox/hackbotAirgap';
 import {
   getGuidelinesInfo,
   getDesignGuidelinesInfo,
@@ -1369,14 +1370,22 @@ export async function getSystemInfo(
   options: { forceRefresh?: boolean } = {}
 ): Promise<SystemInfo> {
   const cwd = getAgentWorkingDirectory();
-  if (!options.forceRefresh) {
-    const prefetched = getSystemInfoPrefetch(cwd);
-    if (prefetched) return prefetched.promise;
+  const info =
+    !options.forceRefresh && getSystemInfoPrefetch(cwd)
+      ? await getSystemInfoPrefetch(cwd)!.promise
+      : await collectSystemInfo(cwd);
+  if (isHackbotAirgapSession()) {
+    return {
+      ...info,
+      guidelinesInfo: [],
+      designGuidelinesInfo: [],
+    };
   }
-  return collectSystemInfo(cwd);
+  return info;
 }
 
 async function readPersonalInstructions(): Promise<string | undefined> {
+  if (isHackbotAirgapSession()) return undefined;
   return formatPersonalInstructions(await getPersonalGuidelinesInfo());
 }
 
@@ -1390,6 +1399,7 @@ async function readPersonalInstructions(): Promise<string | undefined> {
 export function resolveSessionPersonalInstructions(
   sessionId: string | null | undefined
 ): Promise<string | undefined> {
+  if (isHackbotAirgapSession()) return Promise.resolve(undefined);
   if (!sessionId) return readPersonalInstructions();
   const snapshots = getSystemInfoRuntimeState().personalInstructions;
   let snapshot = snapshots.get(sessionId);

@@ -155,7 +155,6 @@ import { ToolSearchCliExecutor } from '@/tools/executors/client/tool-search-cli'
 import { WebSearchExecutor } from '@/tools/executors/client/web-search';
 import { SkillExecutor } from '@/tools/executors/SkillExecutor';
 import { initializeTaskToolManager } from '@/tools/managers/taskToolManager';
-import { registerHackbotNativeTools } from '@/tools/hackbot';
 import { getTUIToolRegistry, registerBuiltinTuiTool } from '@/tools/registry';
 
 interface TuiToolsState {
@@ -598,10 +597,6 @@ registerBuiltinTuiTool({
   tool: dismissHandoffItemsTool,
   executorFactory: () => new DismissHandoffItemsExecutor(),
 });
-
-// Daemon (Hackbot v8): 8 native gateway tools (4 core + 4 deferred), gated by
-// `isHackbotAirgapSession()` so non-Hackbot sessions see zero `hb_*` tools.
-registerHackbotNativeTools();
 
 async function hydrateTuiTools(
   state: TuiToolsState,

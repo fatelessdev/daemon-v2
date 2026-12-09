@@ -749,10 +749,13 @@ export class NestedCalls {
     entry: RetainedEntry | undefined
   ): ReplToolReply {
     const settled = { toolName: call.name, input: result.input };
+    const errorText = result.isError
+      ? (result.direct.modelText ?? toolResultText(result.direct.content))
+      : undefined;
     if (result.isError) {
       params.handle.tasks.refuse(
         { toolUseId: call.id, ...settled },
-        result.direct.modelText ?? toolResultText(result.direct.content)
+        errorText ?? ''
       );
     }
     return {
@@ -767,7 +770,13 @@ export class NestedCalls {
             isError: result.isError,
           });
         }
-        params.handle.tally.settled(settled);
+        params.handle.tally.settled({
+          ...settled,
+          ...(entry?.handle ? { handle: entry.handle } : {}),
+          isError: result.isError,
+          value: result.value,
+          ...(errorText !== undefined ? { errorText } : {}),
+        });
       },
     };
   }

@@ -3603,6 +3603,7 @@ export class ScriptRuns {
     await handle.log.settled();
     await this.enqueueOutputAdmission(handle, async () => {
       const reminders = handle.tally.remindersEntry();
+      const nestedFailures = handle.tally.nestedFailuresEntry();
       await mutateReplRunState(this.rootDir, identity, (current) => {
         if (
           !isActiveScriptRunState(current) ||
@@ -3623,7 +3624,7 @@ export class ScriptRuns {
                 ).length,
               })
             : undefined;
-        const entries = [reminders?.entry, closingLine].filter(
+        const entries = [reminders?.entry, nestedFailures, closingLine].filter(
           (entry) => entry !== undefined
         );
         if (entries.length === 0) return current;

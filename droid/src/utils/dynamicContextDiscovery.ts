@@ -34,6 +34,8 @@ import { isTimeoutError, withTimeout } from '@factory/utils/function';
 import { scrubSecrets } from '@factory/utils/secretScrubber';
 import { isStandaloneSystemReminderText } from '@factory/utils/session';
 
+import { isHackbotAirgapSession } from '@/sandbox/hackbotAirgap';
+
 import { getCurrentSessionTagsFromSource } from '@/agent/turnContext';
 import { getI18n } from '@/i18n';
 import {
@@ -1013,6 +1015,7 @@ export class DynamicContextDiscovery {
     scope: DiscoveryTrustScope,
     generation: number
   ): Promise<DiscoveredGuideline[]> {
+    if (isHackbotAirgapSession()) return [];
     const results: DiscoveredGuideline[] = [];
     // Track coding (AGENTS.md) and review (REVIEW.md) budgets separately so
     // large parent REVIEW.md files never crowd out deeper AGENTS.md rules.

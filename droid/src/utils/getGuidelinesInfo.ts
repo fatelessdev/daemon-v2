@@ -2,6 +2,7 @@ import path from 'path';
 
 import { logWarn } from '@factory/logging';
 
+import { isHackbotAirgapSession } from '@/sandbox/hackbotAirgap';
 import {
   formatSkippedGuidelineNote,
   wrapGuidelineContent,
@@ -101,6 +102,7 @@ function getBudgetedGuidelineBlocks(
 export async function getGuidelinesInfo(
   currentFolder: string
 ): Promise<CommandBlock[]> {
+  if (isHackbotAirgapSession()) return [];
   const { guidelines, skipped } = await scanAgentsMdGuidelines({
     startPath: currentFolder,
     surface: GuidelineSurface.Project,
@@ -121,6 +123,7 @@ export async function getGuidelinesInfo(
 export async function getDesignGuidelinesInfo(
   currentFolder: string
 ): Promise<CommandBlock[]> {
+  if (isHackbotAirgapSession()) return [];
   const { guidelines, skipped } = await scanDesignMdGuidelines({
     startPath: currentFolder,
     surface: GuidelineSurface.Project,
@@ -139,6 +142,7 @@ export async function getDesignGuidelinesInfo(
  * walks project directories, so there is no loaded state to seed.
  */
 export async function getPersonalGuidelinesInfo(): Promise<CommandBlock[]> {
+  if (isHackbotAirgapSession()) return [];
   const options = { surface: GuidelineSurface.Personal };
   const [coding, design] = await Promise.all([
     scanAgentsMdGuidelines(options),
