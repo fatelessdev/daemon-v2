@@ -265,12 +265,34 @@ impl Runner {
                     self.emit(AgentEvent::Error { message }).await?;
                 }
             }
-            "queued_messages_discarded" => {
+            "queued_message_handed_back" => {
                 if let Some(request) = n["requestId"].as_str() {
                     self.deliveries.remove(request);
                 }
                 self.steer_lost().await?;
             }
+            "queued_messages_discarded" => match super::super::store::drained_request_ids(n) {
+                super::super::store::DrainedIds::Empty => {}
+                super::super::store::DrainedIds::Listed(ids) => {
+                    for id in ids {
+                        self.deliveries.remove(id);
+                    }
+                    self.steer_lost().await?;
+                }
+                super::super::store::DrainedIds::Absent => {
+                    if let Some(messages) = n.get("messages").and_then(Value::as_array) {
+                        for message in messages {
+                            if let Some(request) = message["requestId"].as_str() {
+                                self.deliveries.remove(request);
+                            }
+                        }
+                    }
+                    if let Some(request) = n["requestId"].as_str() {
+                        self.deliveries.remove(request);
+                    }
+                    self.steer_lost().await?;
+                }
+            },
             // The daemon unloaded the session (`session_inactivity`,
             // `session_process_exited`, `session_closed`,
             // `session_unsubscribed`; the desktop app marks it not loaded).

@@ -279,3 +279,181 @@ proptest::proptest! {
         proptest::prop_assert_eq!(held.len(), calls, "every call shows");
     }
 }
+
+#[derive(Debug, Clone)]
+struct QueuedSpec {
+    end_of_loop: bool,
+    has_images: bool,
+    paused: bool,
+}
+
+fn queued_spec() -> impl proptest::strategy::Strategy<Value = QueuedSpec> {
+    use proptest::prelude::*;
+    (any::<bool>(), any::<bool>(), any::<bool>())
+        .prop_map(|(end_of_loop, has_images, paused)| QueuedSpec { end_of_loop, has_images, paused })
+}
+
+fn queued_from_spec(id: String, spec: &QueuedSpec) -> QueuedMessage {
+    QueuedMessage {
+        request_id: id.clone(),
+        text: format!("text-{id}"),
+        image_paths: if spec.has_images { vec!["a.png".into()] } else { vec![] },
+        placement: if spec.end_of_loop { "end_of_loop".into() } else { "end_of_turn".into() },
+        paused: spec.paused,
+    }
+}
+
+proptest::proptest! {
+    #[test]
+    fn single_handback_isolates_queue(
+        specs in proptest::collection::vec(queued_spec(), 1..10),
+        target_idx in proptest::option::of(0..10usize),
+        has_text in proptest::bool::ANY,
+    ) {
+        let mut store = store();
+        let initial: Vec<QueuedMessage> = specs
+            .iter()
+            .enumerate()
+            .map(|(i, spec)| queued_from_spec(format!("req-{i}"), spec))
+            .collect();
+        for msg in &initial {
+            store.queue(msg.clone());
+        }
+
+        let target_id = match target_idx {
+            Some(idx) => format!("req-{}", idx % initial.len()),
+            None => "unknown-req".into(),
+        };
+        let text = if has_text { format!("returned-{target_id}") } else { String::new() };
+
+        // Emit Droid 1.28.0's paired hand-back notifications (buildQueuedMessageHandBackNotices).
+        store.notification(&json!({
+            "type": "queued_message_handed_back",
+            "requestId": target_id,
+            "text": text,
+            "message": "hook veto",
+        }));
+        store.notification(&json!({
+            "type": "queued_messages_discarded",
+            "requestId": target_id,
+            "text": text,
+            "drainedRequestIds": [],
+            "messages": [],
+        }));
+
+        let expected: Vec<QueuedMessage> = initial
+            .into_iter()
+            .filter_map(|mut msg| {
+                if msg.request_id != target_id {
+                    return Some(msg);
+                }
+                if msg.image_paths.is_empty() {
+                    return None;
+                }
+                msg.paused = true;
+                Some(msg)
+            })
+            .collect();
+        proptest::prop_assert_eq!(&store.state().queued_messages, &expected);
+
+        if has_text {
+            proptest::prop_assert_eq!(
+                store.state().returned_draft.as_ref(),
+                Some(&ReturnedDraft { revision: 1, text })
+            );
+        } else {
+            proptest::prop_assert_eq!(store.state().returned_draft.as_ref(), None);
+        }
+    }
+
+    #[test]
+    fn stop_drain_scopes_to_drained_ids(
+        entries in proptest::collection::vec((queued_spec(), proptest::bool::ANY), 1..10),
+        force_drain_idx in 0..10usize,
+    ) {
+        let mut store = store();
+        let mut initial = Vec::with_capacity(entries.len());
+        let mut drained_ids = Vec::new();
+        let mut steering_msgs = Vec::new();
+        let forced = force_drain_idx % entries.len();
+
+        for (i, (spec, mut drained)) in entries.into_iter().enumerate() {
+            if i == forced {
+                drained = true;
+            }
+            let id = format!("req-{i}");
+            let msg = queued_from_spec(id.clone(), &spec);
+            store.queue(msg.clone());
+            if drained {
+                drained_ids.push(id.clone());
+                if !spec.paused && !spec.end_of_loop {
+                    steering_msgs.push(json!({"requestId": id, "text": msg.text}));
+                }
+            }
+            initial.push((msg, drained));
+        }
+
+        let joined_text = steering_msgs
+            .iter()
+            .filter_map(|m| m["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut notice = json!({
+            "type": "queued_messages_discarded",
+            "drainedRequestIds": drained_ids,
+            "messages": steering_msgs,
+            "text": joined_text,
+        });
+        if steering_msgs.len() == 1
+            && let Some(id) = steering_msgs[0]["requestId"].as_str()
+        {
+            notice["requestId"] = json!(id);
+        }
+        store.notification(&notice);
+
+        let expected: Vec<QueuedMessage> = initial
+            .into_iter()
+            .filter_map(|(mut msg, drained)| {
+                if msg.paused || !drained {
+                    return Some(msg);
+                }
+                if msg.placement != "end_of_loop" && msg.image_paths.is_empty() {
+                    return None;
+                }
+                msg.paused = true;
+                Some(msg)
+            })
+            .collect();
+        proptest::prop_assert_eq!(&store.state().queued_messages, &expected);
+
+        if joined_text.is_empty() {
+            proptest::prop_assert_eq!(store.state().returned_draft.as_ref(), None);
+        } else {
+            proptest::prop_assert_eq!(
+                store.state().returned_draft.as_ref(),
+                Some(&ReturnedDraft { revision: 1, text: joined_text })
+            );
+        }
+    }
+}
+
+#[test]
+fn malformed_drained_request_ids_falls_back_to_legacy_pause() {
+    let mut store = store();
+    store.queue(waiting("steer", "end_of_turn", 0));
+    store.queue(waiting("wait", "end_of_loop", 0));
+    store.notification(&json!({
+        "type": "queued_messages_discarded",
+        "drainedRequestIds": [123],
+        "text": "steer",
+    }));
+    let left: Vec<(&str, bool)> = store
+        .state()
+        .queued_messages
+        .iter()
+        .map(|m| (m.request_id.as_str(), m.paused))
+        .collect();
+    assert_eq!(left, [("wait", true)]);
+    let draft = store.state().returned_draft.clone().unwrap();
+    assert_eq!((draft.revision, draft.text.as_str()), (1, "steer"));
+}
