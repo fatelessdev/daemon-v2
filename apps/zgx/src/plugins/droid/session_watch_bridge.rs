@@ -159,7 +159,7 @@ impl Bridge {
     }
 
     /// The window's `chat.turn_word`, from the plugins that may say it.
-    fn droid_turn_words(&self) {
+    pub(super) fn droid_turn_words(&self) {
         let words = self.droid.borrow().sessions.words(|p| self.item(p).is_some_and(|i| i.may("droid")));
         // (Set with no borrow held: the turn foot's effects run at once.)
         self.host.shared(TURN_WORD, json_value(&json!({}))).set(json_value(&words));

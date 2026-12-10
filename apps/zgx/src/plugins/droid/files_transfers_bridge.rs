@@ -179,7 +179,7 @@ impl Bridge {
 
     /// The + menu's pickers ("Upload files…", "Upload folder…").
     async fn droid_pick(&self, pick: Pick) -> Option<Vec<PathBuf>> {
-        let dialogs = self.dialogs.clone();
+        let dialogs = self.dialogs.clone()?;
         let chosen = match pick {
             Pick::Files => dialogs.open_files(zgx_desktop::FileDialogOptions::new("Upload files")).await,
             Pick::Folder => dialogs.open_folders(zgx_desktop::FileDialogOptions::new("Upload folder")).await,

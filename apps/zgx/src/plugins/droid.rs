@@ -540,6 +540,22 @@ impl<S, W, E> Default for Proxy<S, W, E> {
     }
 }
 
+/// Handles and state changes returned by `Proxy::forget_plugin`, so the
+/// caller can drop all `Watch` and `Effect` handles outside any `RefCell`
+/// borrow.
+pub struct Forgotten<W, E> {
+    pub watches: Vec<W>,
+    pub effects: Vec<E>,
+    pub words_changed: bool,
+    pub changed: bool,
+}
+
+impl<W, E> Default for Forgotten<W, E> {
+    fn default() -> Self {
+        Self { watches: Vec::new(), effects: Vec::new(), words_changed: false, changed: false }
+    }
+}
+
 impl<S, W, E> Proxy<S, W, E> {
     /// A read of the listing wanted: the try to start now, or none with one
     /// on its way. With one on its way, one more is wanted after it, and
@@ -741,6 +757,91 @@ impl<S, W, E> Proxy<S, W, E> {
             .chain(self.missions.showing())
             .chain(&self.missions_page.watching)
             .collect()
+    }
+
+    /// Every plugin that holds any Droid watch, turn word, or shared state.
+    pub fn known_plugins(&self) -> BTreeSet<String> {
+        self.showing()
+            .into_iter()
+            .chain(self.sessions.word_plugins())
+            .chain(self.shared.keys())
+            .cloned()
+            .collect()
+    }
+
+    /// Remove plugin `plugin` from all 10 Droid watch and state holders,
+    /// abandon orphaned file transfers, reconcile shared folder readers,
+    /// `agent_requests`, `mission_follow`, and broadcast watch state, and
+    /// return all dropped `Watch` and `Effect` handles for release outside
+    /// any `RefCell` borrow.
+    pub fn forget_plugin(&mut self, plugin: &str) -> Forgotten<W, E> {
+        let mut out = Forgotten::default();
+
+        out.changed |= self.watching.remove(plugin);
+
+        if self.automations.watching.remove(plugin) {
+            out.changed = true;
+            if self.automations.watching.is_empty() {
+                out.effects.extend(std::mem::take(&mut self.automations.following));
+            }
+        }
+
+        let (session_watches, session_effects, words_changed, sessions_changed) = self.sessions.forget_plugin(plugin);
+        out.watches.extend(session_watches);
+        out.effects.extend(session_effects);
+        out.words_changed |= words_changed;
+        out.changed |= sessions_changed;
+
+        out.changed |= self.reports.forget_plugin(plugin);
+        out.changed |= self.tasks.forget_plugin(plugin);
+        out.changed |= self.reviews.watching.remove(plugin);
+
+        let (emptied_files, files_changed) = self.files.forget_plugin(plugin);
+        out.changed |= files_changed;
+        for workstream in emptied_files {
+            self.transfers.abandon(&workstream);
+        }
+
+        let (roster_watches, roster_changed) = self.roster.forget_plugin(plugin);
+        out.watches.extend(roster_watches);
+        out.changed |= roster_changed;
+
+        let (mission_watches, missions_changed) = self.missions.forget_plugin(plugin);
+        out.watches.extend(mission_watches);
+        out.changed |= missions_changed;
+
+        if self.missions_page.watching.remove(plugin) {
+            out.changed = true;
+            if self.missions_page.watching.is_empty() {
+                out.effects.extend(std::mem::take(&mut self.missions_page.following));
+            }
+        }
+
+        // Reconcile shared folder readers (drops any readers no longer wanted).
+        let _ = self.read_progress();
+        let _ = self.read_tasks();
+        let _ = self.read_files();
+
+        // Reconcile per-agent doc request watches.
+        let wanted_requests = self.agent_requests_wanted();
+        let moved_requests = self.agent_requests.want(wanted_requests);
+        out.watches.extend(moved_requests.let_go);
+        out.changed |= moved_requests.publish;
+
+        // Reconcile mission chat follow effects.
+        if self.missions_page.watching.is_empty() && self.missions.chats().next().is_none() {
+            out.effects.extend(std::mem::take(&mut self.mission_follow));
+        }
+
+        // Drop the shared broadcast watch and follow effects when no watchers remain.
+        if !self.held() {
+            out.watches.extend(self.watch.take());
+            self.stale();
+            self.retry.heard();
+            out.effects.extend(std::mem::take(&mut self.following));
+        }
+
+        out
     }
 
     /// Plugin `plugin` showing workstream `workstream`'s Migration tab, or
@@ -1295,5 +1396,131 @@ mod tests {
         }
         assert_eq!(proxy.published()["workstreams"][1]["team"], "idle", "a2's live status kept");
         assert!(proxy.live.len() <= MAX_LIVE);
+    }
+
+    #[test]
+    fn forget_plugin_clears_all_surfaces_drops_handles_and_abandons_transfers() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        #[derive(Debug)]
+        struct DropHandle(Rc<Cell<usize>>);
+        impl DropHandle {
+            fn new(live: &Rc<Cell<usize>>) -> Self {
+                live.set(live.get() + 1);
+                Self(live.clone())
+            }
+        }
+        impl Drop for DropHandle {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() - 1);
+            }
+        }
+
+        let live = Rc::new(Cell::new(0));
+        let mut proxy: Proxy<(), DropHandle, DropHandle> = Proxy::default();
+
+        // Populate a listing and chats so session/progress/tasks/files/roster/mission watches attach.
+        let sample = json!([{
+            "sessionId": "lead-a",
+            "spaceId": "sp-1",
+            "workstreamProfile": "ledger",
+            "agents": [{ "sessionId": "a1", "title": "Agent 1" }]
+        }]);
+        let ticket = proxy.read_wanted().unwrap();
+        proxy.read_answered(ticket, Some(sample));
+        let chats = json!([
+            {
+                "id": "chat-1",
+                "deviceId": "here",
+                "harnessSessionId": "s-1",
+                "config": { "harness": zeron_proto::DROID_SLUG }
+            },
+            {
+                "id": "mission-1",
+                "deviceId": "here",
+                "harnessSessionId": "m-1",
+                "config": { "harness": zeron_proto::DROID_SLUG, "mission": true }
+            }
+        ]);
+        proxy.chats_read(Some("here"), &chats);
+
+        // 1. Workstreams watch + shared broadcast watch + follow effects
+        proxy.watching.insert("droid".into());
+        proxy.watch = Some(DropHandle::new(&live));
+        proxy.following.push(DropHandle::new(&live));
+
+        // 2. Automations watch + follow effect
+        proxy.automations.watching.insert("droid".into());
+        proxy.automations.following.push(DropHandle::new(&live));
+
+        // 3. Session watch + turn word + follow effect
+        let moved = proxy.sessions.show("droid", "chat-1", true, Some("here"), &chats);
+        let t = moved.tries[0].ticket;
+        assert!(proxy.sessions.started("chat-1", t, DropHandle::new(&live)).is_none());
+        proxy.sessions.following.push(DropHandle::new(&live));
+        assert!(proxy.sessions.say("droid", "chat-1", Some(json!({ "text": "Working...", "spinner": true }))));
+
+        // 4. Progress report watch
+        let _ = proxy.show_progress("droid", "lead-a", true);
+
+        // 5. Tasks watch
+        let _ = proxy.show_tasks("droid", "lead-a", true);
+
+        // 6. Reviews watch
+        proxy.reviews.watching.insert("droid".into());
+
+        // 7. Files watch + active download transfer
+        proxy.files.show("droid", "lead-a", true);
+        let _ = proxy.read_files();
+        let dl_run = proxy.transfers.start_download("lead-a", None);
+        assert!(proxy.transfers.download_current("lead-a", dl_run));
+
+        // 8. Roster watch + agent_requests watch
+        let r = proxy.roster.show("droid", "lead-a", true, Some("chat-1"));
+        if let Some(rt) = r.tries.first() {
+            assert!(proxy.roster.started("lead-a", rt.ticket, DropHandle::new(&live)).is_none());
+        }
+        let wanted = proxy.agent_requests_wanted();
+        let ar = proxy.agent_requests.want(wanted);
+        for t in ar.tries {
+            assert!(proxy.agent_requests.started(&t.session, t.ticket, DropHandle::new(&live)).is_none());
+        }
+
+        // 9. Missions watch + mission_follow effect
+        let m = proxy.missions.show("droid", "mission-1", true);
+        if let Some(mt) = m.tries.first() {
+            assert!(proxy.missions.started("mission-1", mt.ticket, DropHandle::new(&live)).is_none());
+        }
+        proxy.mission_follow.push(DropHandle::new(&live));
+
+        // 10. Missions page watch + follow effect
+        proxy.missions_page.watching.insert("droid".into());
+        proxy.missions_page.following.push(DropHandle::new(&live));
+
+        assert!(live.get() >= 7, "expected live watches and effects before forget: {}", live.get());
+        assert!(proxy.showing().contains(&"droid".to_string()));
+        assert!(proxy.held());
+
+        // Forget the plugin and drop all returned handles outside any borrow.
+        let forgotten = proxy.forget_plugin("droid");
+        assert!(forgotten.changed);
+        assert!(forgotten.words_changed);
+        assert!(proxy.showing().is_empty(), "all 10 surfaces must be cleared: {:?}", proxy.showing());
+        assert!(!proxy.held(), "proxy must no longer be held");
+        assert_eq!(proxy.sessions.words(|_| true), json!({}), "turn words must be cleared");
+        assert!(
+            !proxy.transfers.download_current("lead-a", dl_run),
+            "orphaned download transfer must be abandoned"
+        );
+        assert!(proxy.watch.is_none());
+        assert!(proxy.following.is_empty());
+        assert!(proxy.automations.following.is_empty());
+        assert!(proxy.sessions.following.is_empty());
+        assert!(proxy.missions_page.following.is_empty());
+        assert!(proxy.mission_follow.is_empty());
+
+        drop(forgotten);
+        assert_eq!(live.get(), 0, "every Watch and Effect handle must be dropped");
     }
 }

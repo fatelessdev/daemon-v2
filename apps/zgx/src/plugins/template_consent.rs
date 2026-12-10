@@ -133,7 +133,8 @@ pub fn review(bridge: &Rc<Bridge>, pending: &str) {
     let last: Last = Rc::default();
     let weak = Rc::downgrade(bridge);
     let (names, slot, gen_, last_) = (pending_cell.clone(), shown_cell.clone(), generation.clone(), last.clone());
-    let window = bridge.windows.open(options(), move |cx| {
+    let Some(windows) = bridge.windows.as_ref() else { return };
+    let window = windows.open(options(), move |cx| {
         let Some(bridge) = weak.upgrade() else { return };
         let host = host(cx, &bridge, names.clone(), slot.clone(), gen_.clone(), last_.clone());
         crate::serve_sheet(cx, host, "template_consent.luau", crate::dev::switch("ZERON_ZGX_TEMPLATE_REVIEW").is_some());

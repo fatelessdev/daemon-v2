@@ -367,8 +367,12 @@ return function(id: string): any
 			showing += 1
 			soon()
 			pcall(ui.on_cleanup, function()
-				showing -= 1
-				soon()
+				showing = math.max(0, showing - 1)
+				if showing == 0 then
+					tell()
+				else
+					soon()
+				end
 			end)
 		end
 	end
@@ -409,8 +413,13 @@ return function(id: string): any
 		per_chat[chat] = (per_chat[chat] or 0) + 1
 		soon_chat(chat)
 		pcall(ui.on_cleanup, function()
-			per_chat[chat] = (per_chat[chat] or 1) - 1
-			soon_chat(chat)
+			local next_count = math.max(0, (per_chat[chat] or 1) - 1)
+			per_chat[chat] = next_count
+			if next_count == 0 then
+				tell_chat(chat)
+			else
+				soon_chat(chat)
+			end
 		end)
 		return function(): any
 			return ((heard:get() or {}).sessions or {})[chat]
@@ -448,13 +457,18 @@ return function(id: string): any
 				end
 			end)
 		end
-		local function shown(team: string?, by: number)
+		local function shown(team: string?, by: number, sync_zero: boolean?)
 			if team == nil or team == "" then
 				return
 			end
-			count[team] = (count[team] or 0) + by
-			asking[team] = true
-			soon(team)
+			local next_count = math.max(0, (count[team] or 0) + by)
+			count[team] = next_count
+			if sync_zero and next_count == 0 then
+				tell(team)
+			else
+				asking[team] = true
+				soon(team)
+			end
 		end
 		return function(workstream: string | () -> string?): () -> string?
 			local current: string? = nil
@@ -479,7 +493,7 @@ return function(id: string): any
 				shown(current, 1)
 			end
 			pcall(ui.on_cleanup, function()
-				shown(current, -1)
+				shown(current, -1, true)
 				current = nil
 			end)
 			return function(): string?

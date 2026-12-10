@@ -124,6 +124,27 @@ impl<W> Missions<W> {
         out
     }
 
+    /// Remove plugin `plugin` from every shown mission, returning dropped
+    /// watches for missions no plugin shows anymore.
+    pub fn forget_plugin(&mut self, plugin: &str) -> (Vec<W>, bool) {
+        let mut let_go = Vec::new();
+        let mut removed_any = false;
+        let chats: Vec<String> = self.shown.keys().cloned().collect();
+        for chat in chats {
+            let empty = if let Some(s) = self.shown.get_mut(&chat) {
+                removed_any |= s.plugins.remove(plugin);
+                s.plugins.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                let s = self.shown.remove(&chat).expect("held");
+                let_go.extend(s.watch);
+            }
+        }
+        (let_go, removed_any)
+    }
+
     /// Try `ticket` started: held, or handed back to be dropped.
     pub fn started(&mut self, chat: &str, ticket: u64, watch: W) -> Option<W> {
         match self.shown.get_mut(chat) {

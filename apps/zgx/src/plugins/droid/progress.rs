@@ -62,6 +62,16 @@ impl Reports {
         }
     }
 
+    /// Remove plugin `plugin` from every shown workstream's Migration tab.
+    pub fn forget_plugin(&mut self, plugin: &str) -> bool {
+        let mut removed = false;
+        self.showing.retain(|_, plugins| {
+            removed |= plugins.remove(plugin);
+            !plugins.is_empty()
+        });
+        removed
+    }
+
     /// The folders to read: each shown Ledger workstream's (its listing's
     /// `spaceId`), at the shown pace.
     pub fn wanted(&self, listing: Option<&Json>) -> HashMap<String, Pace> {

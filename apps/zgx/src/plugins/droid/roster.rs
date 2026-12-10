@@ -544,6 +544,27 @@ impl<W> Rosters<W> {
         out
     }
 
+    /// Remove plugin `plugin` from every shown roster, returning dropped
+    /// watches for workstreams no plugin shows anymore.
+    pub fn forget_plugin(&mut self, plugin: &str) -> (Vec<W>, bool) {
+        let mut let_go = Vec::new();
+        let mut removed_any = false;
+        let workstreams: Vec<String> = self.shown.keys().cloned().collect();
+        for workstream in workstreams {
+            let empty = if let Some(s) = self.shown.get_mut(&workstream) {
+                removed_any |= s.plugins.remove(plugin);
+                s.plugins.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                let s = self.shown.remove(&workstream).expect("held");
+                let_go.extend(s.watch);
+            }
+        }
+        (let_go, removed_any)
+    }
+
     /// The window's chats read again: a shown workstream whose lead's chat
     /// is now another (or now known) watches it instead.
     pub fn chats_read(&mut self, chat_of: impl Fn(&str) -> Option<String>) -> Watches<W> {
