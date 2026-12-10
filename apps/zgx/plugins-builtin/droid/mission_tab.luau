@@ -195,7 +195,7 @@ return function(zeron: any, droid: any)
 	end)
 
 	local function failed(err: any)
-		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
+		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err), { tone = "danger" })
 	end
 
 	-- A worker (its session) of orchestrator chat `chat` opened (Factory's
@@ -213,7 +213,7 @@ return function(zeron: any, droid: any)
 				zeron.open(if beside then { session = answer.chat, beside = chat } else { session = answer.chat })
 			end
 		end, function(err: any)
-			zeron.toast(zeron.s("mission.open_failed", { err = if type(err) == "table" and err.message then tostring(err.message) else tostring(err) }))
+			zeron.toast(zeron.s("mission.open_failed", { err = if type(err) == "table" and err.message then tostring(err.message) else tostring(err) }), { tone = "danger" })
 		end)
 	end
 

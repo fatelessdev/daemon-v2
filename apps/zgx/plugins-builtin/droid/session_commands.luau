@@ -83,7 +83,7 @@ return function(zeron: any, droid: any)
 			zeron.toast(zeron.s("session_commands.compressed", { n = tonumber(e.removed) or 0 }))
 		elseif e.kind == "failed" then
 			local title = zeron.s(if e.name == "handoff" then "session_commands.handoff_failed" else "session_commands.compress_failed")
-			zeron.toast(`{title}: {tostring(e.error or "")}`)
+			zeron.toast(`{title}: {tostring(e.error or "")}`, { tone = "danger" })
 		elseif e.kind == "handoff" and type(e.chat) == "string" then
 			zeron.open({ session = e.chat })
 		elseif e.kind == "create_skill" then
@@ -123,7 +123,7 @@ return function(zeron: any, droid: any)
 		copying = true
 		local function failed(said: string)
 			local title = zeron.s("session_commands.copy_markdown_failed")
-			zeron.toast(if said ~= "" then `{title}: {said}` else title)
+			zeron.toast(if said ~= "" then `{title}: {said}` else title, { tone = "danger" })
 		end
 		droid.session_act(chat, { kind = "markdown" }):after(function(answer: any)
 			copying = false

@@ -342,7 +342,7 @@ impl Choice {
         let verdict = mode.map(|to| match self.mode_change(l, to) {
             Verdict::Allowed => json!({ "ok": true }),
             Verdict::Refused => json!({ "ok": false }),
-            Verdict::Toast(words) => json!({ "ok": false, "toast": words }),
+            Verdict::Toast(words) => json!({ "ok": false, "toast": words, "tone": "danger" }),
             Verdict::GoThere(conflict) => json!({ "ok": false, "goThere": conflict }),
         });
         json!({

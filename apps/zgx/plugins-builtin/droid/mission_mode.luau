@@ -82,7 +82,7 @@ return function(zeron: any, droid: any)
 			asking:set({ folder = folder, gate = gate, model = model })
 			open:set(true)
 		end, function(err: any)
-			zeron.toast(zeron.s("mission.mode.failed", { why = zeron.reason(err) }))
+			zeron.toast(zeron.s("mission.mode.failed", { why = zeron.reason(err) }), { tone = "danger" })
 		end)
 	end
 
@@ -99,7 +99,7 @@ return function(zeron: any, droid: any)
 				zeron.open({ session = sent.chat })
 			end
 		end, function(err: any)
-			zeron.toast(zeron.s("mission.readiness.failed", { why = zeron.reason(err) }))
+			zeron.toast(zeron.s("mission.readiness.failed", { why = zeron.reason(err) }), { tone = "danger" })
 		end)
 	end
 
@@ -141,7 +141,7 @@ return function(zeron: any, droid: any)
 						end, function(err: any)
 							picking = false
 							wanted:set(false)
-							zeron.toast(zeron.s("mission.mode.failed", { why = zeron.reason(err) }))
+							zeron.toast(zeron.s("mission.mode.failed", { why = zeron.reason(err) }), { tone = "danger" })
 						end)
 					end
 					return

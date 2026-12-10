@@ -252,13 +252,14 @@ return function(zeron, droid, parts)
 
 		-- A refusal said: a toast, with "Go there" when Daemon holds a chat
 		-- in the worktree that has the branch (5.30 Q7).
-		local function say(words: string, chat: string?)
+		local function say(words: string, chat: string?, tone: string?, title: string?)
 			local opts: { [string]: any } = {
-				tone = "danger",
-				title = zeron.s("new_workstream.failed_switch"),
+				tone = tone or "danger",
+				title = title,
 			}
 			if type(chat) == "string" then
-				opts.action = { label = zeron.s("new_workstream.go_there"), open = { session = chat } }
+				opts.label = zeron.s("new_workstream.go_there")
+				opts.open = { session = chat }
 			end
 			zeron.toast(words, opts)
 		end
@@ -282,11 +283,11 @@ return function(zeron, droid, parts)
 					resolving_open:set(true)
 				elseif r.checkedOut then
 					if type(r.toast) == "string" then
-						zeron.toast(r.toast, { tone = "warning" })
+						zeron.toast(r.toast, { tone = r.tone or "warning" })
 					end
 					load(p, false)
 				elseif type(r.toast) == "string" then
-					say(r.toast, r.goThere)
+					say(r.toast, r.goThere, r.tone, if r.tone == "danger" then zeron.s("new_workstream.failed_switch") else nil)
 				end
 			end, function(err: any)
 				switching:set(false)
@@ -324,7 +325,7 @@ return function(zeron, droid, parts)
 				else
 					mode_shown:set(mode:peek())
 					if type(verdict.toast) == "string" then
-						say(verdict.toast, verdict.goThere)
+						say(verdict.toast, verdict.goThere, verdict.tone)
 					end
 				end
 			end, function(err: any)

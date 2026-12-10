@@ -295,8 +295,7 @@
       "toast_warnings": "工作树已删除，但有警告：{warnings}",
       "toast_kept": "工作树已保留：其中有未提交的更改。请提交或储藏这些更改，或使用 git worktree remove --force 删除它。",
       "toast_not_removed": "无法删除工作树。请使用 git worktree remove 手动删除。",
-      "failed": "无法删除工作树：{err}",
-      "failed_title": "无法删除工作树"
+      "failed": "无法删除工作树"
     }
   },
   "threads": {

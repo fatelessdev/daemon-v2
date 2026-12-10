@@ -120,7 +120,7 @@ return function(zeron, droid, parts)
 				end, function(err: any)
 					deleting(t.path, false)
 					M.done:set(M.done:peek() + 1)
-					zeron.toast(parts.reason(err), { tone = "danger", title = zeron.s("wt.del.failed_title") })
+					zeron.toast(parts.reason(err), { tone = "danger", title = zeron.s("wt.del.failed") })
 				end)
 			end
 

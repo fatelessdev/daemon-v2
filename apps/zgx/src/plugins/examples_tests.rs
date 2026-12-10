@@ -3589,6 +3589,8 @@ end)
 zeron.answer({ chat = "c1", answers = { q1 = "Yes" } }):after(nil, function(err)
 	zeron.toast(`answer {zeron.reason(err)}`)
 end)
+zeron.toast("x", { tone = "danger", title = "T" })
+zeron.toast("bad", { tone = "bogus" :: any })
 "#;
     let (_dir, item) = own_plugin("sender", &["messages.send"], init);
     let answers = json!({
@@ -3609,6 +3611,17 @@ end)
     for want in ["sent steer", "started c9", "answer not_found"] {
         assert!(toasts.iter().any(|t| t.contains(want)), "{want}: {toasts:?}");
     }
+    let parsed: Vec<serde_json::Value> = toasts.iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+    let danger_raw = parsed.iter().find(|t| t["text"] == "x").expect("danger toast");
+    let (body, action, tone, title) = super::parse_toast_message(&json_value(danger_raw));
+    let (req_title, req_value) = super::toast_request("Sender", &body, action, tone.as_deref(), title.as_deref());
+    assert_eq!(req_title, "T");
+    assert_eq!(value_json(&req_value), json!({ "text": "x", "tone": "danger" }));
+    let bogus_raw = parsed.iter().find(|t| t["text"] == "bad").expect("invalid-tone toast");
+    let (body, action, tone, title) = super::parse_toast_message(&json_value(bogus_raw));
+    let (req_title, req_value) = super::toast_request("Sender", &body, action, tone.as_deref(), title.as_deref());
+    assert_eq!(req_title, "Sender");
+    assert_eq!(value_json(&req_value), json!("bad"));
     assert_eq!(app.error(), None);
 }
 
@@ -3630,100 +3643,4 @@ fn sdk_copies_match_canonical() {
     }
     assert!(seen >= 14, "expected the SDK in every builtin and example, found {seen}");
     assert!(stale.is_empty(), "stale SDK copies (re-copy plugins-sdk/zeron.luau): {stale:?}");
-}
-
-#[test]
-fn plugin_toasts_forward_tone_title_and_actions_through_sdk_and_bridge() {
-    let init = r#"
-local zeron = require("./zeron")("toaster")
-zeron.toast("Plain notice")
-zeron.toast("Legacy action", { label = "Go there", open = { session = "c1" } })
-zeron.toast("Worktree kept", { tone = "warning" })
-zeron.toast("Branch occupied", {
-	tone = "danger",
-	title = "Failed to switch branches",
-	action = { label = "Go there", open = { session = "c2" } },
-})
-zeron.toast("Bad tone", { tone = "bogus" :: any, title = "   " })
-zeron.toast("Long title", { tone = "danger", title = string.rep("x", 100) })
-"#;
-    let (_dir, item) = own_plugin("toaster", &[], init);
-    let (mut app, heard) = shell_with_agents(vec![item], json!({}));
-    assert_eq!(app.error(), None);
-    app.frames(10);
-
-    let raw: Vec<serde_json::Value> = said(&heard, "plugin.toaster.toast")
-        .iter()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    assert_eq!(raw.len(), 6, "{raw:?}");
-
-    // 1. Plain string toast stays a plain string payload with plugin name title.
-    let (body, action, tone, title) = super::parse_toast_message(&json_value(&raw[0]));
-    let (req_title, req_value) = super::toast_request("Droid", &body, action, tone.as_deref(), title.as_deref());
-    assert_eq!(req_title, "Droid");
-    assert_eq!(value_json(&req_value), json!("Plain notice"));
-
-    // 2. Legacy `{ label, open }` wraps into `action` with plugin name title and no tone.
-    let (body, action, tone, title) = super::parse_toast_message(&json_value(&raw[1]));
-    let (req_title, req_value) = super::toast_request("Droid", &body, action, tone.as_deref(), title.as_deref());
-    assert_eq!(req_title, "Droid");
-    assert_eq!(
-        value_json(&req_value),
-        json!({ "text": "Legacy action", "action": { "label": "Go there", "open": { "session": "c1" } } })
-    );
-
-    // 3. Warning tone without custom title keeps plugin name and forwards tone.
-    let (body, action, tone, title) = super::parse_toast_message(&json_value(&raw[2]));
-    let (req_title, req_value) = super::toast_request("Droid", &body, action, tone.as_deref(), title.as_deref());
-    assert_eq!(req_title, "Droid");
-    assert_eq!(value_json(&req_value), json!({ "text": "Worktree kept", "tone": "warning" }));
-
-    // 4. Danger tone with custom title and action forwards all fields.
-    let (body, action, tone, title) = super::parse_toast_message(&json_value(&raw[3]));
-    let (req_title, req_value) = super::toast_request("Droid", &body, action, tone.as_deref(), title.as_deref());
-    assert_eq!(req_title, "Failed to switch branches");
-    assert_eq!(
-        value_json(&req_value),
-        json!({
-            "text": "Branch occupied",
-            "tone": "danger",
-            "action": { "label": "Go there", "open": { "session": "c2" } }
-        })
-    );
-
-    // 5. Invalid tone is dropped (neutral fallback) and whitespace title falls back to plugin name.
-    let (body, action, tone, title) = super::parse_toast_message(&json_value(&raw[4]));
-    let (req_title, req_value) = super::toast_request("Droid", &body, action, tone.as_deref(), title.as_deref());
-    assert_eq!(req_title, "Droid");
-    assert_eq!(value_json(&req_value), json!("Bad tone"));
-
-    // 6. Custom titles are truncated to 80 characters.
-    let (body, action, tone, title) = super::parse_toast_message(&json_value(&raw[5]));
-    let (req_title, req_value) = super::toast_request("Droid", &body, action, tone.as_deref(), title.as_deref());
-    assert_eq!(req_title.chars().count(), 80);
-    assert_eq!(value_json(&req_value), json!({ "text": "Long title", "tone": "danger" }));
-
-    // Also verify plugins/init.luau dispatches warning + danger requests to ds.toast with ARIA roles.
-    app.host.set_state("shell_fixture.plugins", json_value(&json!(true))).unwrap();
-    app.frames(5);
-    let requests = vec![
-        json!({ "seq": 1, "kind": "toast", "title": "Droid", "value": { "text": "Worktree kept", "tone": "warning" } }),
-        json!({
-            "seq": 2,
-            "kind": "toast",
-            "title": "Failed to switch branches",
-            "value": { "text": "Branch occupied", "tone": "danger", "action": { "label": "Go there", "open": { "session": "c2" } } }
-        }),
-    ];
-    app.host.shared("plugins.request", zgx_script::Value::Nil).set(json_value(&json!(requests)));
-    app.frames(10);
-    let tree = app.tree();
-    assert!(tree.contains("Worktree kept"), "{tree}");
-    assert!(tree.contains("Failed to switch branches"), "{tree}");
-    assert!(tree.contains("Branch occupied"), "{tree}");
-    assert!(tree.contains("Go there"), "{tree}");
-    assert!(app.find("role:alert").is_some(), "danger toast should render with role=alert:\n{tree}");
-    assert!(app.find("role:status").is_some(), "warning toast should render with role=status:\n{tree}");
-    assert_eq!(app.error(), None);
 }

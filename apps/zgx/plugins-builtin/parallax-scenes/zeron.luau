@@ -101,8 +101,7 @@
 --   zeron.draft_of(session)
 --                        a promise of another chat's draft, as `draft()`
 --                        says it, read once ("" a new chat's)     ("draft")
---   zeron.toast(text)    a short note at the window's foot   (always)
---   zeron.toast(text, { label, open })  with a button that opens a place (Daemon, T1)
+--   zeron.toast(text, opts?)  a short note at the window's foot; opts = { tone?, title?, label?, open? } (always; opts Daemon, T1)
 --   zeron.notify { title, body?, session? }  a notification, as Zeron's
 --                        own (Settings → Notifications)     ("notifications")
 --   zeron.open_url(url)  a web link, where you open links (Settings →
@@ -1280,15 +1279,13 @@ return function(id: string): any
 		return ui.call(`{prefix}.draft_of`, session)
 	end
 
-	-- (Daemon, hook T1: optional `tone`, `title`, and `action = { label, open }`
-	-- — or legacy `{ label, open }` directly — a button that opens a place as
-	-- `M.open` does: New Workstream's "Go there".)
+	-- (Daemon, hook T1: optional `tone`, `title`, and `{ label, open }` for
+	-- a button that opens a place as `M.open` does: New Workstream's "Go there".)
 	function M.toast(
 		text: string,
 		opts: {
 			tone: ("neutral" | "info" | "success" | "warning" | "danger")?,
 			title: string?,
-			action: { label: string, open: any }?,
 			label: string?,
 			open: any?,
 		}?
@@ -1301,12 +1298,8 @@ return function(id: string): any
 			if opts.title ~= nil then
 				payload.title = opts.title
 			end
-			local action = opts.action
-			if action == nil and opts.label ~= nil and opts.open ~= nil then
-				action = { label = opts.label, open = opts.open }
-			end
-			if action ~= nil then
-				payload.action = action
+			if opts.label ~= nil and opts.open ~= nil then
+				payload.action = { label = opts.label, open = opts.open }
 			end
 			ui.invoke(`{prefix}.toast`, payload)
 		else

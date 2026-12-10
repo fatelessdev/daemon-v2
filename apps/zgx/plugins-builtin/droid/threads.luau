@@ -411,7 +411,7 @@ return function(zeron: any, droid: any)
 			end, function(why: any)
 				sending:set(false)
 				draft:set(text)
-				zeron.toast(if type(why) == "table" and why.message then tostring(why.message) else tostring(why))
+				zeron.toast(if type(why) == "table" and why.message then tostring(why.message) else tostring(why), { tone = "danger" })
 			end)
 		end
 		local function card(e: any, new_line: boolean): Node

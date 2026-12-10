@@ -89,7 +89,7 @@ impl Switch {
     pub fn answer(&self, reply: Result<Json, String>, chats: &Json) -> Json {
         let reply = match reply {
             Ok(r) => r,
-            Err(why) => return json!({ "toast": format!("{FAILED}: {why}") }),
+            Err(why) => return json!({ "toast": if why.is_empty() { FAILED } else { &why }, "tone": "danger" }),
         };
         if let Some(f) = reply.get("failure").filter(|f| !f.is_null()) {
             return refusal(f, chats);
@@ -107,6 +107,7 @@ impl Switch {
                 let mut a = json!({ "checkedOut": r["currentBranch"].as_str().unwrap_or(&self.branch) });
                 if let Some(pull) = r["pullFailure"].as_str().filter(|p| !p.is_empty()) {
                     a["toast"] = json!(pull);
+                    a["tone"] = json!("warning");
                 }
                 a
             }
@@ -128,15 +129,15 @@ fn refusal(f: &Json, chats: &Json) -> Json {
     let data = if f["data"].is_null() { String::new() } else { f["data"].to_string() };
     let text = format!("{message} {data}");
     match failure_words(&text) {
-        Some(words) => json!({ "toast": words }),
-        None => json!({ "toast": format!("{FAILED}: {message}") }),
+        Some(words) => json!({ "toast": words, "tone": "danger" }),
+        None => json!({ "toast": if message.is_empty() { FAILED } else { message }, "tone": "danger" }),
     }
 }
 
 /// The occupied toast, "Go there" naming the chat it opens, if Daemon holds
 /// one there (5.30 Q7).
 pub fn occupied(conflict: &Json, chats: &Json) -> Json {
-    let mut a = json!({ "toast": OCCUPIED });
+    let mut a = json!({ "toast": OCCUPIED, "tone": "warning" });
     if let Some(chat) = go_there(conflict, chats) {
         a["goThere"] = json!(chat);
     }

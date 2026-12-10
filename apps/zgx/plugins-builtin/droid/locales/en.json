@@ -1114,8 +1114,7 @@
       "toast_warnings": "Worktree deleted with warnings: {warnings}",
       "toast_kept": "Worktree was kept: it holds uncommitted changes. Commit or stash them, or remove it with git worktree remove --force.",
       "toast_not_removed": "Worktree could not be removed. Remove it manually with git worktree remove.",
-      "failed": "Failed to delete worktree: {err}",
-      "failed_title": "Failed to delete worktree"
+      "failed": "Failed to delete worktree"
     }
   },
   "tasks": {
