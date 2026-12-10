@@ -215,8 +215,27 @@ pub fn take_app_command(port: u16, session: &str, seq: u64) -> Option<AppCommand
     found
 }
 
-/// The ports whose connection a feeder already follows.
-static FED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+/// The ports whose connection a feeder already follows, by connection id.
+static FED: std::sync::LazyLock<Mutex<HashMap<u16, u64>>> = std::sync::LazyLock::new(Default::default);
+
+/// Drop every watched session on `port`, keeping what a stop paused so it
+/// outlives the connection. Callers holding `FED` preserve the lock order
+/// `FED` -> `WATCHED` -> `KEPT_PAUSED`.
+fn forget_port(port: u16) {
+    let registry = registry();
+    let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = KEPT_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+    watched.retain(|key, entry| {
+        if key.0 != port {
+            return true;
+        }
+        let paused = entry.store.paused();
+        if !paused.is_empty() {
+            kept.insert(key.clone(), paused);
+        }
+        false
+    });
+}
 
 fn registry() -> Arc<Registry> {
     WATCHED.get_or_init(Default::default).clone()
@@ -595,12 +614,15 @@ pub async fn remove_queued(port: u16, session: &str, request_id: &str) -> Result
 /// watched stores, once per port; a dropped connection's feeder ends, and
 /// the next watch starts one on the new connection.
 pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
+    let id = connection.id();
     {
         let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
-        if fed.contains(&port) {
+        if fed.get(&port).is_some_and(|&current| current >= id) {
             return;
         }
-        fed.push(port);
+        if fed.insert(port, id).is_some() {
+            forget_port(port);
+        }
     }
     let mut events = connection.events();
     let registry = registry();
@@ -655,22 +677,14 @@ pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-        FED.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != port);
-        // The connection is gone: what was watched loads again on the next
-        // watch, from the daemon as it is then. What a stop paused is the
-        // app's own and outlives the connection, as Factory's store does.
-        let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
-        let mut kept = KEPT_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
-        watched.retain(|key, entry| {
-            if key.0 != port {
-                return true;
-            }
-            let paused = entry.store.paused();
-            if !paused.is_empty() {
-                kept.insert(key.clone(), paused);
-            }
-            false
-        });
+        let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
+        if fed.get(&port).copied() == Some(id) {
+            fed.remove(&port);
+            // The connection is gone: what was watched loads again on the next
+            // watch, from the daemon as it is then. What a stop paused is the
+            // app's own and outlives the connection, as Factory's store does.
+            forget_port(port);
+        }
     });
 }
 

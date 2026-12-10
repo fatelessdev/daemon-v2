@@ -89,8 +89,10 @@ struct Routes {
 }
 
 static SCOPES: AtomicU64 = AtomicU64::new(1);
+static CONNECTIONS: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct Connection {
+    id: u64,
     writer: mpsc::UnboundedSender<Value>,
     next_id: Arc<AtomicU64>,
     routes: Arc<Mutex<Routes>>,
@@ -131,6 +133,10 @@ impl Connection {
         // session.
         super::store::feed(port, &connection);
         Ok(connection)
+    }
+
+    pub(super) fn id(&self) -> u64 {
+        self.id
     }
 
     pub fn is_closed(&self) -> bool {
@@ -191,6 +197,7 @@ impl Connection {
             }
         });
         let connection = Self {
+            id: CONNECTIONS.fetch_add(1, Ordering::Relaxed),
             writer,
             next_id: Arc::new(AtomicU64::new(1)),
             routes,
@@ -213,14 +220,14 @@ impl Connection {
     /// Call a daemon method that no session owns (listing automations,
     /// sessions, models) and wait for its answer.
     pub async fn call(&self, method: &str, params: Value) -> Result<Result<Value, Failure>, HarnessError> {
-        let id = self.id();
+        let id = self.fresh_id();
         self.call_as(&id, method, params).await
     }
 
     /// A request id of this connection's, for a call whose id matters before
     /// it goes (a message names its request when it enters the conversation).
     pub fn fresh_id(&self) -> String {
-        self.id()
+        format!("zeron-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     /// Answer a request the daemon sent about `session`, as the desktop app
@@ -242,7 +249,7 @@ impl Connection {
     /// [`Self::call`] with its own time limit, for a call Factory gives
     /// longer (`initializeSession`'s worktree, R:861380).
     pub async fn call_for(&self, method: &str, params: Value, budget: Duration) -> Result<Result<Value, Failure>, HarnessError> {
-        let id = self.id();
+        let id = self.fresh_id();
         self.call_within(&id, method, params, budget).await
     }
 
@@ -307,10 +314,6 @@ impl Connection {
             primary: Mutex::new(None),
         });
         (Client::new(self.writer.clone(), self.next_id.clone(), scope), rx)
-    }
-
-    fn id(&self) -> String {
-        format!("zeron-{}", self.next_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn send(&self, frame: Value) -> Result<(), HarnessError> {

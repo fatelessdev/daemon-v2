@@ -151,8 +151,9 @@ async fn within(what: &str, mut done: impl FnMut() -> bool) {
 /// `DroidReconnect.tla`'s trace on the code before: the socket closes
 /// while a chat is open, and the chat keeps following the dead
 /// connection (`CloseSignal`); once watched again, it shows what Droid
-/// asks on the new one (`Rewatch`).
-#[tokio::test]
+/// asks on the new one (`Rewatch`), even when the old feeder is still
+/// stalled in `apply` as the new connection opens.
+#[tokio::test(flavor = "multi_thread")]
 async fn a_closed_connection_closes_the_chats_watch_and_the_next_shows_the_ask() {
     let (port, close_first) = droppable_daemon().await;
     let watch = watch_thread(port, "s").await.unwrap();
@@ -166,6 +167,60 @@ async fn a_closed_connection_closes_the_chats_watch_and_the_next_shows_the_ask()
     })
     .await;
     assert!(!again.closed());
+
+    // Reconnect while connection 1's feeder is stalled in `apply` on `registry()`.
+    let (port, close_first) = scripted_daemon(|nth, id| {
+        if nth == 1 {
+            vec![
+                state_note("idle"),
+                json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}}),
+            ]
+        } else {
+            vec![
+                json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}}),
+                json!({"type": "request", "id": "ask-2", "method": "daemon.ask_user", "params": {
+                    "sessionId": "s2", "toolCallId": "t2",
+                    "questions": [{"index": 0, "topic": "Deploy", "question": "Deploy now?", "options": ["Yes", "No"]}],
+                }}),
+            ]
+        }
+    })
+    .await;
+    let watch1 = watch_thread(port, "s").await.unwrap();
+    let conn1 = super::super::daemon_client::Connection::shared(port).await.unwrap();
+
+    // Hold `registry()`'s lock so connection 1's feeder blocks in `apply`.
+    let (locked_tx, locked_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let holder = tokio::task::spawn_blocking(move || {
+        let reg = registry();
+        let _guard = reg.lock().unwrap();
+        let _ = locked_tx.send(());
+        let _ = release_rx.recv();
+    });
+    locked_rx.await.unwrap();
+
+    // Send a frame on connection 1 (notification precedes response, so it is
+    // already queued for feeder 1 before `load_session` returns), then close it.
+    conn1.load_session("s").await.unwrap().unwrap();
+    close_first.notify_one();
+    within("connection 1 closes", || conn1.is_closed()).await;
+
+    // Open connection 2 and watch a second session while feeder 1 is still stalled.
+    let watch2 = tokio::spawn(watch_thread(port, "s2"));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // Release `registry()` so both feeder 1's exit and connection 2's watch proceed.
+    let _ = release_tx.send(());
+    holder.await.unwrap();
+
+    let watch2 = watch2.await.unwrap().unwrap();
+    within("connection 1's watch closes", || watch1.closed()).await;
+    within("connection 2's ask_user is held", || {
+        thread_view(port, "s2").is_some_and(|view| !view.asked.is_empty())
+    })
+    .await;
+    assert!(!watch2.closed(), "old feeder must not wipe the new connection's watch");
 }
 
 /// `DroidLoadRace.tla`'s trace: Droid re-sends its question to the new
