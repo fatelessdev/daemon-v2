@@ -21,14 +21,18 @@
 -- - Empty: "Loading tasks", "No tasks yet" with its words, "No tasks match
 --   “{query}”" (search) or "No tasks match these filters".
 --
--- Not yet here (deviation 255): the Filter menu, Sort and direction, the
--- task view pane and the experiments block.
+-- Not yet here (deviation 255): the task view pane and the experiments block.
 --
 --   local Tasks = require("./tasks_tab")(zeron, droid, Agents)
 --   Tasks.KIND, Tasks.offered(workstream), Tasks.tab(panel, chat), Tasks.View { chat }
 
 local Text = require("@ds/text")
 local Icon = require("@ds/icon")
+local Button = require("@ds/button")
+local IconButton = require("@ds/icon_button").IconButton
+local Dropdown = require("@ds/dropdown")
+local Menu = require("@ds/menu")
+local Glass = require("@ds/glass")
 local ListRow = require("@ds/list_row").ListRow
 local EmptyState = require("@ds/empty_state")
 local SearchField = require("@ds/search_field")
@@ -108,6 +112,8 @@ return function(zeron: any, droid: any, Agents: any)
 			local query = ui.use_state("")
 			local layout = ui.use_state("list")
 			local open_rows = ui.use_state({} :: { [string]: boolean })
+			local filter_open = ui.use_state(false)
+			local sort_state = ui.use_state("updated" :: string?)
 			-- (What the person changes goes to the proxy, which lays it out:
 			-- once a change, as each answer publishes again and the
 			-- workstreams read here move with it.)
@@ -125,6 +131,81 @@ return function(zeron: any, droid: any, Agents: any)
 			ui.effect(function()
 				send("layout", layout:get())
 			end)
+
+			local function ready(): boolean
+				local t = now()
+				return type(t) == "table" and t.state == "ready"
+			end
+
+			local function has_in(list: { string }?, value: string): boolean
+				if type(list) ~= "table" then
+					return false
+				end
+				for _, item in list do
+					if item == value then
+						return true
+					end
+				end
+				return false
+			end
+
+			local function filter_count(): number
+				local t = now()
+				if type(t) ~= "table" or type(t.ui) ~= "table" then
+					return 0
+				end
+				return #(t.ui.statuses or {}) + #(t.ui.agents or {})
+			end
+
+			local function is_descending(): boolean
+				local t = now()
+				if type(t) == "table" and type(t.ui) == "table" and type(t.ui.descending) == "boolean" then
+					return t.ui.descending
+				end
+				return true
+			end
+
+			ui.effect(function()
+				local t = now()
+				local s = if type(t) == "table" and type(t.ui) == "table" and type(t.ui.sort) == "string" then t.ui.sort else "updated"
+				if sort_state:peek() ~= s then
+					sort_state:set(s)
+				end
+				if not ready() and filter_open:peek() then
+					filter_open:set(false)
+				end
+			end)
+
+			local function toggle_filter(field: "statuses" | "agents", value: string)
+				if field == "statuses" and value == "waiting_on_you" then
+					return
+				end
+				local ws, t = workstream(), now()
+				if not (ws and t and t.ui) then
+					return
+				end
+				local next_list: { string } = {}
+				local found = false
+				for _, item in t.ui[field] or {} do
+					if item == value then
+						found = true
+					elseif field ~= "statuses" or item ~= "waiting_on_you" then
+						table.insert(next_list, item)
+					end
+				end
+				if not found then
+					table.insert(next_list, value)
+				end
+				droid.tasks_view(ws, { [field] = next_list }):after(function() end, function() end)
+			end
+
+			local function clear_filters()
+				local ws = workstream()
+				if not ws then
+					return
+				end
+				droid.tasks_view(ws, { statuses = {}, agents = {} }):after(function() end, function() end)
+			end
 
 			local function open_link(l: any)
 				local ws = workstream()
@@ -304,6 +385,192 @@ return function(zeron: any, droid: any, Agents: any)
 				return table.concat(out, "\n")
 			end
 
+			local function filter_key(): string
+				local t = now()
+				if type(t) ~= "table" or t.state ~= "ready" then
+					return "unavailable"
+				end
+				local out = { "ready" }
+				for _, s in t.statuses or {} do
+					table.insert(out, `s:{s.value}:{tostring(s.count)}:{tostring(has_in(t.ui and t.ui.statuses, s.value))}`)
+				end
+				for _, a in t.agents or {} do
+					table.insert(out, `a:{a.value}:{tostring(a.label or "")}:{tostring(a.count)}:{tostring(has_in(t.ui and t.ui.agents, a.value))}`)
+				end
+				return table.concat(out, "\n")
+			end
+
+			local filter_btn = Button {
+				id = "droid-tasks-filter",
+				tone = "secondary",
+				size = "sm",
+				shrink = 0,
+				gap = "$space.1",
+				label = zeron.s("tasks.filter.label"),
+				disabled = function(): boolean
+					return not ready()
+				end,
+				on_click = function()
+					if ready() then
+						filter_open:set(not filter_open:peek())
+					end
+				end,
+				Icon { name = "tuning", size = 14 },
+				ui.text { zeron.s("tasks.filter.label") },
+				ui.show(function(): boolean
+					return filter_count() > 0
+				end, ui.text {
+					function(): string
+						return tostring(filter_count())
+					end,
+					color = "$text.secondary",
+				}),
+			}
+
+			local filter_control = ui.popover(Glass.style({
+				open = filter_open,
+				anchor = filter_btn,
+				label = zeron.s("tasks.filter.label"),
+				placement = { side = "bottom", align = "start", offset = 4 },
+				w = 240,
+				p = 0,
+				gap = 0,
+				build = function(): Node
+					return ui.presence(filter_key, function(): Node
+						local t = now()
+						if type(t) ~= "table" or t.state ~= "ready" then
+							return ui.column {}
+						end
+						local status_rows: { Node } = {}
+						for _, s in t.statuses or {} do
+							if s.value ~= "waiting_on_you" then
+								local value = s.value
+								table.insert(status_rows, Menu.Row {
+									id = `droid-tasks-filter-status-{value}`,
+									bare = true,
+									label = zeron.s(`tasks.group.{value}`),
+									checked = function(): boolean
+										local cur = now()
+										return type(cur) == "table" and type(cur.ui) == "table" and has_in(cur.ui.statuses, value)
+									end,
+									trail = { Text { tostring(s.count or 0), style = "caption", tone = "tertiary" } },
+									on_click = function()
+										toggle_filter("statuses", value)
+									end,
+								})
+							end
+						end
+						local agent_rows: { Node } = {}
+						for _, a in t.agents or {} do
+							local value = a.value
+							local agent_label = if value == "_none" then zeron.s("tasks.filter.unassigned") else tostring(a.label or value)
+							table.insert(agent_rows, Menu.Row {
+								id = `droid-tasks-filter-agent-{value}`,
+								bare = true,
+								label = agent_label,
+								checked = function(): boolean
+									local cur = now()
+									return type(cur) == "table" and type(cur.ui) == "table" and has_in(cur.ui.agents, value)
+								end,
+								trail = { Text { tostring(a.count or 0), style = "caption", tone = "tertiary" } },
+								on_click = function()
+									toggle_filter("agents", value)
+								end,
+							})
+						end
+						local sections: { Node } = {}
+						if #status_rows > 0 then
+							table.insert(sections, Menu.Group {
+								heading = zeron.s("tasks.filter.status"),
+								table.unpack(status_rows),
+							})
+						end
+						if #agent_rows > 0 then
+							if #sections > 0 then
+								table.insert(sections, Menu.Rule())
+							end
+							table.insert(sections, Menu.Group {
+								heading = zeron.s("tasks.filter.agent"),
+								table.unpack(agent_rows),
+							})
+						end
+						if filter_count() > 0 then
+							if #sections > 0 then
+								table.insert(sections, Menu.Rule())
+							end
+							table.insert(sections, Menu.Group {
+								Menu.Row {
+									id = "droid-tasks-filter-clear",
+									icon = "close",
+									label = zeron.s("tasks.filter.clear"),
+									on_click = function()
+										clear_filters()
+									end,
+								},
+							})
+						end
+						return ui.column {
+							id = "droid-tasks-filter-menu",
+							w_full = true,
+							gap = 0,
+							table.unpack(sections),
+						}
+					end, { w_full = true })
+				end,
+			}, "menu"))
+
+			local sort_items = {
+				{ value = "updated", label = zeron.s("tasks.sort.updated"), icon = "clock-circle" },
+				{ value = "created", label = zeron.s("tasks.sort.created"), icon = "calendar" },
+			}
+			local sort_control = ui.row {
+				shrink = 0,
+				gap = "$space.1",
+				items = "center",
+				ui.div {
+					id = "droid-tasks-sort",
+					shrink = 0,
+					Dropdown {
+						value = sort_state,
+						tone = "filled",
+						search = false,
+						width = 160,
+						placement = { side = "bottom", align = "start", offset = 4 },
+						label = zeron.s("tasks.sort.label"),
+						heading = function(): string
+							return zeron.s("tasks.sort.label")
+						end,
+						items = sort_items,
+						on_choose = function(v: string)
+							local ws = workstream()
+							if ws then
+								droid.tasks_view(ws, { sort = v }):after(function() end, function() end)
+							end
+						end,
+					},
+				},
+				IconButton {
+					id = "droid-tasks-sort-dir",
+					size = "sm",
+					icon = function(): Icon.Name
+						return if is_descending() then "arrow-down" else "arrow-up"
+					end,
+					label = function(): string
+						return zeron.s(if is_descending() then "tasks.sort.descending" else "tasks.sort.ascending")
+					end,
+					disabled = function(): boolean
+						return not ready()
+					end,
+					on_click = function()
+						local ws, t = workstream(), now()
+						if not (ws and t and t.ui) then
+							return
+						end
+						droid.tasks_view(ws, { descending = not is_descending() }):after(function() end, function() end)
+					end,
+				},
+			}
+
 			return ui.column {
 				id = "droid-tasks",
 				w_full = true,
@@ -320,6 +587,8 @@ return function(zeron: any, droid: any, Agents: any)
 						grow = 1,
 						SearchField { value = query, placeholder = zeron.s("tasks.search.placeholder"), name = zeron.s("tasks.search.placeholder"), size = "sm", w_full = true },
 					},
+					filter_control,
+					sort_control,
 					Segmented {
 						id = "droid-tasks-layout",
 						label = zeron.s("tasks.layout.label"),

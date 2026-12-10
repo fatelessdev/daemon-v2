@@ -638,10 +638,14 @@ fn a_workstreams_tasks_are_offered_and_laid_out_as_factorys_tasks_tab() {
     // Some: the row, its letter, its click and its key.
     *play.tasks.borrow_mut() = Some(vec![
         task("TASK-1", "Write the parser", "in_progress", "2026-12-05T10:00:00Z", json!({
+            "created_at": "2026-12-05T09:00:00Z",
             "notes": "Parse the ledger's lines",
             "links": [{ "document": { "path": "notes/plan.md" } }, { "pr_url": "https://github.com/o/r/pull/12" }],
         })),
-        task("TASK-2", "Ship the docs", "in_progress", "2026-12-05T11:00:00Z", json!({})),
+        task("TASK-2", "Ship the docs", "in_progress", "2026-12-05T11:00:00Z", json!({
+            "created_at": "2026-12-05T07:00:00Z",
+            "links": [{ "session_id": "agent-1" }],
+        })),
         task("TASK-3", "Review the API", "in_review", "2026-12-05T09:00:00Z", json!({})),
         task("TASK-4", "Old cleanup", "done", "2026-12-05T08:30:00Z", json!({})),
         task("TASK-5", "Polish the UI", "Polish the UI: blocked on design", "2026-12-05T08:40:00Z", json!({})),
@@ -709,6 +713,85 @@ fn a_workstreams_tasks_are_offered_and_laid_out_as_factorys_tasks_tab() {
     pump(&mut app, &play);
     assert!(app.wait_until(|a| a.tree().contains("\"Review the API\"")), "{}", app.tree());
     ok(&app, &told, "searched");
+
+    // Filter popover: status and agent (including Unassigned / _none), empty filter state, and Clear filters.
+    app.click("#droid-tasks-filter");
+    assert!(app.wait_until(|a| a.find("#droid-tasks-filter-menu").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("\"Status\"") && tree.contains("\"Agent\"") && tree.contains("\"Unassigned\""), "{tree}");
+    assert!(app.find("#droid-tasks-filter-status-waiting_on_you").is_none(), "never offer waiting_on_you: {tree}");
+    assert!(app.find("#droid-tasks-filter-clear").is_none(), "clear hidden with no active filters: {tree}");
+
+    // Filter by status = in_progress: only TASK-1 and TASK-2 remain.
+    app.click("#droid-tasks-filter-status-in_progress");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| !a.tree().contains("\"Review the API\"") && a.tree().contains("\"Ship the docs\"")), "{}", app.tree());
+    assert!(app.find("#droid-tasks-filter-clear").is_some(), "clear shown once a filter is active: {}", app.tree());
+
+    // Combine with agent = _none (Unassigned): only TASK-1 remains (TASK-2 is assigned to agent-1).
+    app.click("#droid-tasks-filter-agent-_none");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| !a.tree().contains("\"Ship the docs\"") && a.tree().contains("\"Write the parser\"")), "{}", app.tree());
+    assert_eq!(asked(&told, "tasks_view").last().unwrap()["agents"], json!(["_none"]));
+
+    // Switch to agent-1 + status in_review (no matching task -> "No tasks match these filters").
+    app.click("#droid-tasks-filter-status-in_progress");
+    pump(&mut app, &play);
+    app.click("#droid-tasks-filter-status-in_review");
+    pump(&mut app, &play);
+    app.click("#droid-tasks-filter-agent-_none");
+    pump(&mut app, &play);
+    app.click("#droid-tasks-filter-agent-agent-1");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("No tasks match these filters")), "{}", app.tree());
+
+    // Clear filters: resets both statuses and agents, all tasks return.
+    app.click("#droid-tasks-filter-clear");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("\"Review the API\"") && a.tree().contains("\"Ship the docs\"")), "{}", app.tree());
+    assert!(app.find("#droid-tasks-filter-clear").is_none(), "clear hidden after reset: {}", app.tree());
+    app.click("#droid-tasks-filter");
+    assert!(app.wait_until(|a| a.tree().lines().any(|l| l.contains("#droid-tasks-filter-menu") && l.contains("hidden"))), "{}", app.tree());
+    ok(&app, &told, "filtered");
+
+    // Sort controls: switch to Created, then toggle direction, then back to Updated descending.
+    // By updated desc: Ship the docs (11:00) before Write the parser (10:00).
+    // By created desc: Write the parser (09:00) before Ship the docs (07:00).
+    app.click("role:button \"Sort\"");
+    assert!(app.wait_until(|a| a.tree().contains("\"Created\"")), "{}", app.tree());
+    app.click("role:option \"Created\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| {
+        let t = a.tree();
+        t.find("\"Write the parser\"").zip(t.find("\"Ship the docs\"")).is_some_and(|(w, s)| w < s)
+    }), "{}", app.tree());
+    assert_eq!(asked(&told, "tasks_view").last().unwrap()["sort"], json!("created"));
+
+    // Toggle direction to ascending: Ship the docs (07:00) before Write the parser (09:00).
+    app.click("#droid-tasks-sort-dir");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| {
+        let t = a.tree();
+        t.find("\"Ship the docs\"").zip(t.find("\"Write the parser\"")).is_some_and(|(s, w)| s < w)
+    }), "{}", app.tree());
+    assert_eq!(asked(&told, "tasks_view").last().unwrap()["descending"], json!(false));
+
+    // Switch back to Updated (still ascending: Write the parser 10:00 before Ship the docs 11:00), then descending.
+    app.click("role:button \"Sort\"");
+    assert!(app.wait_until(|a| a.tree().contains("\"Updated\"")), "{}", app.tree());
+    app.click("role:option \"Updated\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| {
+        let t = a.tree();
+        t.find("\"Write the parser\"").zip(t.find("\"Ship the docs\"")).is_some_and(|(w, s)| w < s)
+    }), "{}", app.tree());
+    app.click("#droid-tasks-sort-dir");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| {
+        let t = a.tree();
+        t.find("\"Ship the docs\"").zip(t.find("\"Write the parser\"")).is_some_and(|(s, w)| s < w)
+    }), "{}", app.tree());
+    ok(&app, &told, "sorted");
 
     // The Board: its columns in order, Other among them, an empty one's words.
     app.click("role:radio \"Board\"");
