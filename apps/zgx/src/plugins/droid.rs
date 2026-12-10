@@ -858,9 +858,20 @@ const MAX_LIVE: usize = 1000;
 /// and every session of its team, the lead's first (`sessions`).
 pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &HashMap<String, &'static str>) -> Json {
     let mut rows: Vec<(Option<i64>, Option<&str>, Json)> = Vec::new();
+    let mut seen_sessions: HashSet<&str> = HashSet::new();
+    let mut seen_chats: HashSet<&str> = HashSet::new();
     for w in listing.as_array().into_iter().flatten() {
         let lead = w["sessionId"].as_str().unwrap_or_default();
-        let chat = chats.iter().find(|c| Some(c.device.as_str()) == here && c.session.as_deref() == Some(lead));
+        let chat = chats
+            .iter()
+            .filter(|c| Some(c.device.as_str()) == here && c.session.as_deref() == Some(lead))
+            .min_by_key(|c| c.archived);
+        if !lead.is_empty() {
+            seen_sessions.insert(lead);
+        }
+        if let Some(c) = chat {
+            seen_chats.insert(c.id.as_str());
+        }
         if w["archived"].as_bool() == Some(true) || chat.is_some_and(|c| c.archived) {
             continue;
         }
@@ -888,7 +899,7 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
         rows.push((w["updatedAt"].as_str().and_then(millis), chat.map(|c| c.id.as_str()), row));
     }
     for c in chats.iter().filter(|c| c.lead && !c.archived) {
-        if rows.iter().any(|(_, chat, _)| *chat == Some(c.id.as_str())) {
+        if seen_chats.contains(c.id.as_str()) || c.session.as_deref().is_some_and(|s| seen_sessions.contains(s)) {
             continue;
         }
         let row = json!({
@@ -1295,5 +1306,26 @@ mod tests {
         }
         assert_eq!(proxy.published()["workstreams"][1]["team"], "idle", "a2's live status kept");
         assert!(proxy.live.len() <= MAX_LIVE);
+    }
+
+    #[test]
+    fn archived_listings_never_reemit_ghost_rows_and_active_chats_win_over_archived_duplicates() {
+        let chats = json!([
+            // Archived listing lead-c still has unarchived lead chats here and elsewhere: no ghost rows.
+            chat("c-c-here", "d", Some("lead-c"), json!({ "config": v2(), "title": "Ghost here" })),
+            chat("c-c-far", "far", Some("lead-c"), json!({ "config": v2(), "title": "Ghost far" })),
+            // Active listing lead-a has an archived chat before its active chat on this device.
+            chat("c-a-old", "d", Some("lead-a"), json!({ "config": v2(), "archived": true, "title": "Old parser" })),
+            chat("c-a-new", "d", Some("lead-a"), json!({ "config": v2(), "title": "Active parser" })),
+            // Active listing lead-b is archived locally on this device while another device still has an unarchived chat.
+            chat("c-b-old", "d", Some("lead-b"), json!({ "config": v2(), "archived": true })),
+            chat("c-b-far", "far", Some("lead-b"), json!({ "config": v2(), "title": "Far ghost" })),
+        ]);
+        let rows = rows(&listing(), &chats);
+        assert_eq!(ids(&rows), ["lead-a"], "lead-c and locally-archived lead-b must not re-appear as ghost rows");
+        assert_eq!(rows[0]["chat"], "c-a-new");
+        assert_eq!(rows[0]["title"], "Active parser");
+        assert_eq!(rows[0]["agents"], 2, "must not degrade into a Loop 2 stub row");
+        assert_eq!(rows[0]["team"], "working");
     }
 }

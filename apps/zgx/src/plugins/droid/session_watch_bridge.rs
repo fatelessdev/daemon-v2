@@ -60,6 +60,7 @@ impl Bridge {
         for t in tries {
             self.droid_session_start(t);
         }
+        self.droid_agent_requests();
         if publish {
             self.droid_publish();
             self.droid_turn_words();

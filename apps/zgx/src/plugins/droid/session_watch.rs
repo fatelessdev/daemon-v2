@@ -358,6 +358,21 @@ impl<W, E> Sessions<W, E> {
         self.chats.get(chat).and_then(|w| w.state.as_ref()).map_or(&[], |s| s.attention_requests.as_slice())
     }
 
+    /// Whether any shown chat is already watching `target`.
+    pub fn watches(&self, target: &Target) -> bool {
+        self.chats.values().any(|w| w.target.as_ref() == Some(target))
+    }
+
+    /// Pending doc requests (`attentionRequests`) for a shown chat watching
+    /// `target`, as its session last said them.
+    pub fn attention_for(&self, target: &Target) -> &[zeron_proto::droid_session::AttentionRequest] {
+        self.chats
+            .values()
+            .filter(|w| w.target.as_ref() == Some(target))
+            .find_map(|w| w.state.as_ref())
+            .map_or(&[], |s| s.attention_requests.as_slice())
+    }
+
     /// `sessions`: each shown Droid chat whose session has said something.
     pub fn published(&self) -> Json {
         let mut out = Map::new();
