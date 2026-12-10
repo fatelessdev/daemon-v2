@@ -8846,13 +8846,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "zeron-scene"
-version = "0.3.26"
-dependencies = [
- "tiny-skia",
-]
-
-[[package]]
 name = "zeron-sync"
 version = "0.3.26"
 dependencies = [

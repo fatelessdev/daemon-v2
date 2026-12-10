@@ -18,9 +18,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeron_proto::automation::AutomationRunSpec;
 
-/// Droid's automation file names (`packages/common/src/automations/constants.ts`).
-const HEARTBEAT: &str = "HEARTBEAT.md";
-const VISUAL: &str = "VISUAL.html";
 /// The factory home's folder name (`yN()`).
 const FACTORY_DIR: &str = ".factory";
 

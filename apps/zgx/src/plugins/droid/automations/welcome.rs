@@ -3,8 +3,7 @@
 //! The second card lists the triggers Daemon supports (brief §7: Scheduled
 //! for now; the rest when connectors land, `references/backlog.md`).
 //!
-//! Copied from the GPUI app's `crates/ui/src/automations/welcome.rs` (that copy goes
-//! in phase 5), only its imports changed, for the Droid proxy (droid.rs).
+//! Moved from the retired GPUI app (`git show b81032c7:crates/ui/src/automations/welcome.rs`).
 use std::path::Path;
 
 /// Factory's mark (`oSd`, `factory:automations:welcome-seen:v1`), kept as a

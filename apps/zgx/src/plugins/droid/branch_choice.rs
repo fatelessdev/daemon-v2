@@ -217,18 +217,6 @@ impl Choice {
         })
     }
 
-    /// Turning the worktree on or off starts the pick over (`L`,
-    /// `n.clearSelection()`).
-    pub fn set_worktree(&mut self, on: bool) {
-        if on != self.worktree {
-            self.worktree = on;
-            self.base = None;
-            self.base_from_origin = false;
-            self.new_branch = None;
-            self.mode = BranchMode::Copy;
-        }
-    }
-
     /// The worktree's base (`ge`): the pick, else for a worktree folder its
     /// checkout, else the repository's default branch (Q3).
     pub fn base(&self, l: &Listing) -> Option<String> {

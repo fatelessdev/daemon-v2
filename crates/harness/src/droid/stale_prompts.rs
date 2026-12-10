@@ -8,6 +8,10 @@
 //! `stop-while-asking.ts`). What it does is leave
 //! `waiting_for_tool_confirmation`, and this rule reads that.
 
+use std::collections::HashMap;
+
+use serde_json::Value;
+
 /// What a prompt is, as far as the rule cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Prompt {
@@ -146,6 +150,132 @@ impl Surface {
             .map(|o| o.id)
             .collect()
     }
+}
+
+/// What a client keeps beside an open prompt says whether it still counts.
+pub(super) trait Counts {
+    /// Whether the prompt is still open; it is until it settles.
+    fn counts(&self, _prompt: Option<Prompt>) -> bool {
+        true
+    }
+}
+
+/// One prompt a client keeps open.
+struct Tracked<T> {
+    /// The session that asked.
+    session: String,
+    prompt: Option<Prompt>,
+    restored: bool,
+    /// A permission's surfaces ([`surfaces_of`]).
+    surfaces: Vec<String>,
+    value: T,
+}
+
+/// A client's open prompts across the sessions it hears, each with what the
+/// client keeps for it (`T`), and the rule's memory of each session: the
+/// desktop app's pending prompt handlers with its `sessionStateManager`
+/// marks. Prompts open as Droid asks them and settle as Droid's frames say
+/// ([`Self::settle`]).
+pub(super) struct OpenPrompts<T> {
+    open: HashMap<String, Tracked<T>>,
+    sessions: HashMap<String, Surface>,
+}
+
+impl<T> Default for OpenPrompts<T> {
+    fn default() -> Self {
+        Self { open: HashMap::new(), sessions: HashMap::new() }
+    }
+}
+
+impl<T: Counts> OpenPrompts<T> {
+    /// A load makes `session` active again (`markSessionActive`, R:103313).
+    pub(super) fn loaded(&mut self, session: &str) {
+        self.sessions.entry(session.to_owned()).or_default().loaded();
+    }
+
+    /// `session` asks request `id` with Droid's `params`. It asks, so it's
+    /// loaded (R:103313); a permission marks every surface it meets
+    /// concurrent (`markConcurrentPermissionSurfaces`, on arrival, R:102187).
+    pub(super) fn open(&mut self, id: String, session: String, prompt: Option<Prompt>, params: &Value, restored: bool, value: T) {
+        self.loaded(&session);
+        let surfaces = surfaces_of(prompt, &session, params);
+        self.open.insert(id, Tracked { session, prompt, restored, surfaces, value });
+        let permissions: Vec<&[String]> = self.open.values().map(|t| t.surfaces.as_slice()).collect();
+        for surface in concurrent_surfaces(&permissions) {
+            self.sessions.entry(surface).or_default().mark_concurrent();
+        }
+    }
+
+    /// `session`'s frame `n`: the prompts it settles leave, and their values
+    /// come back. Droid names them (`permission_resolved`,
+    /// `ask_user_resolved`), or the session's working state moved
+    /// ([`Surface::settled`]); an unloaded session keeps its prompts.
+    pub(super) fn settle(&mut self, session: &str, n: &Value) -> Vec<T> {
+        let settled: Vec<String> = match n["type"].as_str().unwrap_or_default() {
+            "permission_resolved" | "ask_user_resolved" => return self.remove(session, &resolved_requests(n)),
+            "droid_working_state_changed" => {
+                self.open.retain(|_, t| t.value.counts(t.prompt));
+                let open: Vec<Open> = self
+                    .open
+                    .iter()
+                    .filter(|(_, t)| t.session == session)
+                    .filter_map(|(id, t)| Some(Open { id, prompt: t.prompt?, restored: t.restored }))
+                    .collect();
+                let relayed_here =
+                    self.open.values().filter(|t| t.session != session && t.surfaces.iter().any(|s| s == session)).count();
+                let new_state = n["newState"].as_str().unwrap_or_default();
+                let surface = self.sessions.entry(session.to_owned()).or_default();
+                surface.settled(new_state, &open, relayed_here).into_iter().map(str::to_owned).collect()
+            }
+            "session_inactivity" | "session_process_exited" => {
+                self.sessions.entry(session.to_owned()).or_default().went_inactive();
+                return Vec::new();
+            }
+            _ => return Vec::new(),
+        };
+        settled.iter().filter_map(|id| self.open.remove(id)).map(|t| t.value).collect()
+    }
+
+    /// Droid settled `ids`: they leave, and each session they surfaced on
+    /// with nothing left open follows the rule again
+    /// (`clearDrainedConcurrentPromptMarkers`, R:101687).
+    fn remove(&mut self, session: &str, ids: &[String]) -> Vec<T> {
+        let mut touched = vec![session.to_owned()];
+        let mut values = Vec::new();
+        for id in ids {
+            if let Some(t) = self.open.remove(id) {
+                touched.extend(t.surfaces);
+                values.push(t.value);
+            }
+        }
+        for surface in touched {
+            let pending =
+                self.open.values().any(|t| t.value.counts(t.prompt) && (t.session == surface || t.surfaces.contains(&surface)));
+            if !pending {
+                self.sessions.entry(surface).or_default().drained();
+            }
+        }
+        values
+    }
+
+    /// Every prompt `session` asked leaves, as its turn's end settles them;
+    /// no session's marks move.
+    pub(super) fn take_session(&mut self, session: &str) -> Vec<T> {
+        let ids: Vec<String> = self.open.iter().filter(|(_, t)| t.session == session).map(|(id, _)| id.clone()).collect();
+        ids.iter().filter_map(|id| self.open.remove(id)).map(|t| t.value).collect()
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &T> {
+        self.open.values().map(|t| &t.value)
+    }
+}
+
+/// The requests a settling frame names: `permission_resolved {requestId}`,
+/// `ask_user_resolved {requestIds}`.
+pub(super) fn resolved_requests(n: &Value) -> Vec<String> {
+    let one = n["requestId"].as_str();
+    let many = n["requestIds"].as_array().into_iter().flatten().filter_map(Value::as_str);
+    one.into_iter().chain(many).map(str::to_owned).collect()
 }
 
 #[cfg(test)]

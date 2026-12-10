@@ -4,8 +4,7 @@
 //! per trigger Daemon supports). The rest wait for connectors
 //! (`references/backlog.md`).
 //!
-//! Copied from the GPUI app's `crates/ui/src/automations/templates.rs` (that copy goes
-//! in phase 5), only its imports changed, for the Droid proxy (droid.rs).
+//! Moved from the retired GPUI app (`git show b81032c7:crates/ui/src/automations/templates.rs`).
 
 /// A template the gallery shows and the wizard starts from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

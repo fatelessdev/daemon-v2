@@ -3,8 +3,7 @@
 //! and dots, the detail chip, the overview's last run and success rate, the
 //! events' wording, and the workstream tab's run stats. No drawing here.
 //!
-//! Copied from the GPUI app's `crates/ui/src/automations/model.rs` (that copy goes
-//! in phase 5), only its imports changed, for the Droid proxy (droid.rs).
+//! Moved from the retired GPUI app (`git show b81032c7:crates/ui/src/automations/model.rs`).
 use std::collections::HashMap;
 
 use chrono::{DateTime, Datelike, Duration, TimeZone, Timelike, Utc};

@@ -14,7 +14,7 @@ edge/public/
 .agents
 .claude
 CLAUDE.md
-/scripts/**/__pycache__/
+__pycache__/
 .dev.vars
 .dev.vars.*
 .alchemy/

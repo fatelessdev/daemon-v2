@@ -117,17 +117,6 @@ fn context_window(default: &str) -> ModelOption {
     )
 }
 
-/// Claude Code's window choice: 400K (the 1M model compacting at 400K) or
-/// 1M, as the harness's own catalog offers it (the user, 2026-12-05).
-fn claude_context_window(default: &str) -> ModelOption {
-    option(
-        "contextWindow",
-        "Context Window",
-        &[("400k", "400K"), ("1m", "1M")],
-        default,
-    )
-}
-
 const FULL_LADDER: &[&str] = &[
     "low",
     "medium",
@@ -166,7 +155,6 @@ pub fn harness_label(id: &str) -> String {
         "antigravity" => "Antigravity",
         "muse" => "Muse Code",
         "mock" => "Mock",
-        zeron_proto::DROID_SLUG => "Droid",
         other => return other.to_owned(),
     }
     .to_owned()
@@ -339,29 +327,20 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 vec![],
             ),
         ],
-        // Droid's models are the user's own settings: until its catalog
-        // arrives, the session uses whatever model Droid is set to.
-        zeron_proto::DROID_SLUG => vec![model(
-            "default",
-            "Droid default",
-            "The model Droid's settings choose",
-            &[],
-            vec![],
-        )],
         _ => vec![
             model(
                 "claude-opus-5-5",
                 "Opus 5.5",
                 "Best for everyday, complex tasks",
                 FULL_LADDER,
-                vec![claude_context_window("400k"), toggle("fastMode", "Fast Mode")],
+                vec![context_window("200k"), toggle("fastMode", "Fast Mode")],
             ),
             model(
                 "claude-fable-5-1",
                 "Fable 5.1",
                 "Most intelligent model for building agents",
                 FULL_LADDER,
-                vec![claude_context_window("400k")],
+                vec![context_window("200k")],
             ),
             model(
                 "claude-sonnet-5-5",
@@ -382,7 +361,7 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 "Fable 5",
                 "Previous generation Fable",
                 FULL_LADDER,
-                vec![claude_context_window("400k")],
+                vec![context_window("200k")],
             ),
             model(
                 "claude-opus-5",
@@ -403,7 +382,7 @@ pub fn fallback_models(harness: &str) -> Vec<ModelInfo> {
                 "Sonnet 5",
                 "Previous generation Sonnet",
                 CLAUDE_XHIGH,
-                vec![claude_context_window("400k")],
+                vec![context_window("200k")],
             ),
             model(
                 "claude-haiku-4-5",

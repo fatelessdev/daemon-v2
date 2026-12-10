@@ -17,7 +17,7 @@ pub(crate) async fn watch(params: serde_json::Value) -> Result<BoxStream<'static
     let SessionParams { session_id } = zeron_rpc::parse_params(params)?;
     let rx = zeron_harness::droid::watch_session(&session_id)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
+        .map_err(failed)?;
     Ok(futures::stream::unfold((rx, true), |(mut rx, first)| async move {
         if !first {
             rx.changed().await.ok()?;
@@ -33,7 +33,7 @@ pub(crate) async fn watch(params: serde_json::Value) -> Result<BoxStream<'static
 pub(crate) async fn working_states() -> Result<BoxStream<'static, serde_json::Value>, RpcError> {
     let changes = zeron_harness::droid::working_states()
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
+        .map_err(failed)?;
     Ok(changes.filter_map(|change| async move { serde_json::to_value(change).ok() }).boxed())
 }
 
@@ -42,7 +42,7 @@ pub(crate) async fn defaults(patch: Option<serde_json::Value>) -> Result<serde_j
     let Some(patch) = patch else {
         let mut read = zeron_harness::droid::session_defaults()
             .await
-            .map_err(|e| RpcError::Failed(e.to_string()))?;
+            .map_err(failed)?;
         // Daemon (Hackbot HQ): the host this engine and its Droid daemon run
         // on, so New Workstream can refuse Hackbot HQ off Linux (bubblewrap
         // airgap) even when the workstream starts on a remote device. Read
@@ -58,7 +58,7 @@ pub(crate) async fn defaults(patch: Option<serde_json::Value>) -> Result<serde_j
     };
     zeron_harness::droid::update_session_defaults(patch)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))
+        .map_err(failed)
 }
 
 /// Whether this engine keeps Droid's worktree folder in step with Zeron's:
@@ -115,9 +115,10 @@ async fn run(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
         action: DroidSessionAction,
     }
     let Params { session_id, action } = zeron_rpc::parse_params(params)?;
+    use zeron_harness::droid;
     let done = match action {
         DroidSessionAction::TakeAppCommand { seq } => {
-            let taken = zeron_harness::droid::take_app_command(&session_id, seq);
+            let taken = droid::take_app_command(&session_id, seq);
             // A compaction in place left the session idle with no
             // working-state broadcast, as `Compact` below.
             if taken.as_ref().is_some_and(|c| c.name == "compress" && c.error.is_none()) {
@@ -125,41 +126,22 @@ async fn run(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
             }
             Ok(taken.map(|taken| serde_json::to_value(taken).unwrap_or_default()).unwrap_or(serde_json::Value::Null))
         }
-        DroidSessionAction::PrepareSkillCreation => zeron_harness::droid::prepare_skill_creation(&session_id)
-            .await
-            .map(|files| serde_json::json!(files)),
-        DroidSessionAction::StartSkillCreation { text } => zeron_harness::droid::start_skill_creation(&session_id, &text)
-            .await
-            .map(|()| serde_json::json!({})),
-        DroidSessionAction::ReplyInThread { text, reply_to } => zeron_harness::droid::reply_in_thread(&session_id, &text, &reply_to)
-            .await
-            .map(|()| serde_json::json!({})),
+        DroidSessionAction::PrepareSkillCreation => droid::prepare_skill_creation(&session_id).await.map(|files| serde_json::json!(files)),
+        DroidSessionAction::StartSkillCreation { text } => empty(droid::start_skill_creation(&session_id, &text).await),
+        DroidSessionAction::ReplyInThread { text, reply_to } => empty(droid::reply_in_thread(&session_id, &text, &reply_to).await),
         DroidSessionAction::ChangeDirectory { .. } => {
             return Err(RpcError::BadParams("changing a session's folder needs its chat".into()));
         }
-        DroidSessionAction::ApplyWorkstreamModels { model, reasoning, agent_model, agent_reasoning } => {
-            zeron_harness::droid::apply_workstream_models(
-                &session_id,
-                model.as_deref(),
-                reasoning,
-                agent_model.as_deref(),
-                agent_reasoning.as_deref(),
-            )
-            .await
-            .map(|()| serde_json::json!({}))
-        }
-        DroidSessionAction::SetWorkstreamSymbol { symbol } => {
-            zeron_harness::droid::set_workstream_symbol(&session_id, &symbol)
-                .await
-                .map(|()| serde_json::json!({}))
-        }
+        DroidSessionAction::ApplyWorkstreamModels { model, reasoning, agent_model, agent_reasoning } => empty(
+            droid::apply_workstream_models(&session_id, model.as_deref(), reasoning, agent_model.as_deref(), agent_reasoning.as_deref())
+                .await,
+        ),
+        DroidSessionAction::SetWorkstreamSymbol { symbol } => empty(droid::set_workstream_symbol(&session_id, &symbol).await),
         DroidSessionAction::KillBackgroundProcess { process_id } => {
-            zeron_harness::droid::kill_background_process(&session_id, &process_id)
-                .await
-                .map(|()| serde_json::json!({}))
+            empty(droid::kill_background_process(&session_id, &process_id).await)
         }
         DroidSessionAction::Compact { instructions, handoff } => {
-            let done = zeron_harness::droid::compact_session(&session_id, instructions.as_deref(), handoff).await;
+            let done = droid::compact_session(&session_id, instructions.as_deref(), handoff).await;
             // Compacting in place rewrites the session with no working-state
             // broadcast (`handleCompactSession`); a handoff writes only the
             // new session, which its new chat follows.
@@ -168,61 +150,42 @@ async fn run(params: serde_json::Value) -> Result<serde_json::Value, RpcError> {
             }
             done
         }
-        DroidSessionAction::ContextBreakdown => zeron_harness::droid::context_breakdown(&session_id).await,
-        DroidSessionAction::PauseLoop { cron_id } => loop_done(
-            zeron_harness::droid::update_session_loop(&session_id, &cron_id, Some("paused")).await,
-        ),
-        DroidSessionAction::ResumeLoop { cron_id } => loop_done(
-            zeron_harness::droid::update_session_loop(&session_id, &cron_id, Some("active")).await,
-        ),
-        DroidSessionAction::StopLoop { cron_id } => {
-            loop_done(zeron_harness::droid::update_session_loop(&session_id, &cron_id, None).await)
+        DroidSessionAction::ContextBreakdown => droid::context_breakdown(&session_id).await,
+        DroidSessionAction::PauseLoop { cron_id } => empty(droid::update_session_loop(&session_id, &cron_id, Some("paused")).await),
+        DroidSessionAction::ResumeLoop { cron_id } => empty(droid::update_session_loop(&session_id, &cron_id, Some("active")).await),
+        DroidSessionAction::StopLoop { cron_id } => empty(droid::update_session_loop(&session_id, &cron_id, None).await),
+        DroidSessionAction::ClearAttention { request_id } => empty(droid::clear_attention_request(&session_id, &request_id).await),
+        DroidSessionAction::Markdown => droid::session_markdown(&session_id).await.map(|markdown| serde_json::json!({ "markdown": markdown })),
+        DroidSessionAction::RewindPoints => {
+            droid::rewind_points(&session_id).await.map(|points| serde_json::to_value(points).unwrap_or_default())
         }
-        DroidSessionAction::ClearAttention { request_id } => {
-            loop_done(zeron_harness::droid::clear_attention_request(&session_id, &request_id).await)
-        }
-        DroidSessionAction::Markdown => zeron_harness::droid::session_markdown(&session_id)
-            .await
-            .map(|markdown| serde_json::json!({ "markdown": markdown })),
-        DroidSessionAction::RewindPoints => zeron_harness::droid::rewind_points(&session_id)
-            .await
-            .map(|points| serde_json::to_value(points).unwrap_or_default()),
-        DroidSessionAction::Rewind { message_id, fork_title } => {
-            zeron_harness::droid::rewind(&session_id, &message_id, &fork_title)
-                .await
-                .map(|id| serde_json::json!({ "newSessionId": id }))
-        }
-        DroidSessionAction::Fork { title } => zeron_harness::droid::fork_session(&session_id, Some(&title))
+        DroidSessionAction::Rewind { message_id, fork_title } => droid::rewind(&session_id, &message_id, &fork_title)
             .await
             .map(|id| serde_json::json!({ "newSessionId": id })),
-        DroidSessionAction::TakeSpecHandoff => Ok(serde_json::json!(zeron_harness::droid::take_spec_handoff(&session_id))),
-        DroidSessionAction::Skills => zeron_harness::droid::skill_files(&session_id)
-            .await
-            .map(|files| serde_json::json!(files)),
+        DroidSessionAction::Fork { title } => {
+            droid::fork_session(&session_id, Some(&title)).await.map(|id| serde_json::json!({ "newSessionId": id }))
+        }
+        DroidSessionAction::TakeSpecHandoff => Ok(serde_json::json!(droid::take_spec_handoff(&session_id))),
+        DroidSessionAction::Skills => droid::skill_files(&session_id).await.map(|files| serde_json::json!(files)),
         DroidSessionAction::QueueMessage { text, image_paths, wait_for_turn_end } => {
-            zeron_harness::droid::queue_message(&session_id, &text, &image_paths, wait_for_turn_end)
+            droid::queue_message(&session_id, &text, &image_paths, wait_for_turn_end)
                 .await
                 .map(|id| serde_json::json!({ "requestId": id }))
         }
-        DroidSessionAction::SendQueuedNow { request_id } => {
-            zeron_harness::droid::send_queued_now(&session_id, &request_id)
-                .await
-                .map(|()| serde_json::json!({}))
-        }
-        DroidSessionAction::WorkspaceFile { file_path } => {
-            zeron_harness::droid::workspace_file(&session_id, &file_path).await
-        }
-        DroidSessionAction::RemoveQueued { request_id } => {
-            zeron_harness::droid::remove_queued(&session_id, &request_id)
-                .await
-                .map(|()| serde_json::json!({}))
-        }
+        DroidSessionAction::SendQueuedNow { request_id } => empty(droid::send_queued_now(&session_id, &request_id).await),
+        DroidSessionAction::WorkspaceFile { file_path } => droid::workspace_file(&session_id, &file_path).await,
+        DroidSessionAction::RemoveQueued { request_id } => empty(droid::remove_queued(&session_id, &request_id).await),
     };
-    done.map_err(|e| RpcError::Failed(e.to_string()))
+    done.map_err(failed)
 }
 
-fn loop_done(done: Result<(), zeron_harness::HarnessError>) -> Result<serde_json::Value, zeron_harness::HarnessError> {
+/// A call that answers nothing, answered with `{}`.
+fn empty(done: Result<(), zeron_harness::HarnessError>) -> Result<serde_json::Value, zeron_harness::HarnessError> {
     done.map(|()| serde_json::json!({}))
+}
+
+fn failed(error: impl std::fmt::Display) -> RpcError {
+    RpcError::Failed(error.to_string())
 }
 
 /// `SearchDroidSessions`: Droid's search over its sessions.
@@ -234,8 +197,8 @@ pub(crate) async fn search(params: serde_json::Value) -> Result<serde_json::Valu
     let Params { query } = zeron_rpc::parse_params(params)?;
     let hits = zeron_harness::droid::search_sessions(&query)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
-    serde_json::to_value(hits).map_err(|e| RpcError::Failed(e.to_string()))
+        .map_err(failed)?;
+    serde_json::to_value(hits).map_err(failed)
 }
 
 /// `/cwd` (`DroidSessionAction::ChangeDirectory`): the session moves on
@@ -262,10 +225,10 @@ pub(crate) async fn change_directory(
     let chat_id = chat_id.ok_or_else(|| RpcError::BadParams("chatId is required".into()))?;
     let resolved = zeron_harness::droid::change_working_directory(&session_id, &working_directory)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
+        .map_err(failed)?;
     workspace
         .set_chat_cwd(&chat_id, &resolved)
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
+        .map_err(failed)?;
     sessions.move_harness_session(&chat_id, &session_id, &resolved, zeron_proto::HarnessId::Droid);
     Ok(Some(serde_json::json!({ "resolvedPath": resolved })))
 }
@@ -386,7 +349,7 @@ pub(crate) async fn launch_workstream(params: serde_json::Value) -> Result<serde
     };
     let lead = zeron_harness::droid::launch_workstream(&launch)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
+        .map_err(failed)?;
     Ok(serde_json::json!({
         "sessionId": lead.session_id,
         "cwd": lead.cwd,
@@ -404,7 +367,7 @@ pub(crate) async fn check_folder(params: serde_json::Value) -> Result<serde_json
     let Params { path } = zeron_rpc::parse_params(params)?;
     let check = zeron_harness::droid::check_folder(&path)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
+        .map_err(failed)?;
     Ok(serde_json::json!({
         "error": check.error,
         "isGitRepository": check.is_git_repository,
@@ -426,11 +389,11 @@ pub(crate) async fn daemon_call(params: serde_json::Value) -> Result<serde_json:
     }
     let Params { method, params, answered } = zeron_rpc::parse_params(params)?;
     if answered {
-        return zeron_harness::droid::daemon_call_answered(&method, params).await.map_err(|e| RpcError::Failed(e.to_string()));
+        return zeron_harness::droid::daemon_call_answered(&method, params).await.map_err(failed);
     }
     zeron_harness::droid::daemon_call(&method, params)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))
+        .map_err(failed)
 }
 
 /// `ListSharedFiles`: a workstream's shared folder, capped as the Files tab
@@ -450,8 +413,8 @@ pub(crate) async fn list_shared_files(params: serde_json::Value) -> Result<serde
     let listing = folder
         .list(&space_id, cap)
         .await
-        .map_err(|e| RpcError::Failed(zeron_harness::HarnessError::from(e).to_string()))?;
-    serde_json::to_value(listing).map_err(|e| RpcError::Failed(e.to_string()))
+        .map_err(|e| failed(zeron_harness::HarnessError::from(e)))?;
+    serde_json::to_value(listing).map_err(failed)
 }
 
 /// `ReadSharedFile`: one shared-folder file with its contents.
@@ -473,7 +436,7 @@ pub(crate) async fn read_shared_file(params: serde_json::Value) -> Result<serde_
             "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
         })),
         Err(SharedFolderError::NotFound) => Ok(serde_json::json!({"notFound": true})),
-        Err(e) => Err(RpcError::Failed(zeron_harness::HarnessError::from(e).to_string())),
+        Err(e) => Err(failed(zeron_harness::HarnessError::from(e))),
     }
 }
 
@@ -489,7 +452,7 @@ pub(crate) async fn find_shared_file(params: serde_json::Value) -> Result<serde_
     let document = zeron_harness::droid::SharedFolder::local()
         .find(&p.space_id, &p.path)
         .await
-        .map_err(|e| RpcError::Failed(zeron_harness::HarnessError::from(e).to_string()))?;
+        .map_err(|e| failed(zeron_harness::HarnessError::from(e)))?;
     Ok(serde_json::json!({ "document": document }))
 }
 
@@ -517,7 +480,7 @@ pub(crate) async fn add_shared_file(params: serde_json::Value) -> Result<serde_j
         (None, Some(content_type), Some(encoded)) => {
             let bytes = base64::engine::general_purpose::STANDARD
                 .decode(encoded)
-                .map_err(|e| RpcError::Failed(e.to_string()))?;
+                .map_err(failed)?;
             folder.add_binary(&p.space_id, &p.path, &content_type, bytes, p.replace.as_ref()).await
         }
         _ => return Err(RpcError::Failed("Neither text nor a file to add".into())),
@@ -533,6 +496,6 @@ pub(crate) async fn cwd(params: serde_json::Value) -> Result<serde_json::Value, 
     let SessionParams { session_id } = zeron_rpc::parse_params(params)?;
     let cwd = zeron_harness::droid::session_cwd(&session_id)
         .await
-        .map_err(|e| RpcError::Failed(e.to_string()))?;
+        .map_err(failed)?;
     Ok(serde_json::json!({ "cwd": cwd }))
 }

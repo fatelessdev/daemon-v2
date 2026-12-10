@@ -16,7 +16,7 @@ Part of the zgx move's notes; the index and the handoff prompt are in `docs/zgx/
 ### Answered 2026-11-14 (second round)
 
 - **Q5 Vehicle: decided.** Plugins first, extended where needed; template for layout and chat rendering; in-place edits last (4.1). This supersedes section 4's "official Daemon template" recommendation and ledger row 1.
-- **Q4 Extras: decided.** Drop the lagoon scene (`crates/scene/lagoon.rs`, `ui/theme_scene.rs`). Keep the chat wallpaper option: zgx has its own (`settings/wallpaper.luau`, `#new-chat-background`, the `wallpaper` plugin setting), so check whether zgx's already covers Daemon's before porting anything. Extra themes: the user isn't sure Daemon added any; R12 shrinks to checking `crates/theme/src/builtins` and `browser/inline_page.rs`.
+- **Q4 Extras: decided.** Keep the chat wallpaper option: zgx has its own (`settings/wallpaper.luau`, `#new-chat-background`, the `wallpaper` plugin setting), so check whether zgx's already covers Daemon's before porting anything. Extra themes: the user isn't sure Daemon added any; R12 shrinks to checking `crates/theme/src/builtins` and `browser/inline_page.rs`.
 - **Q6 Sign-in: confirmed.** No Zeron account; Daemon goes straight to the local profile, no intro or sign-in screen.
 
 ### Answered 2026-11-14 (session 5)

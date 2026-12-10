@@ -73,12 +73,6 @@ impl ChatThreadIndex {
         self.threads.insert(id.to_owned(), (thread, false));
         Placement::Unresolved
     }
-
-    /// The thread `id` is in: its root, or for an unresolved message the
-    /// first message of its unresolved chain.
-    pub fn thread_of(&self, id: &str) -> Option<&str> {
-        self.threads.get(id).map(|(thread, _)| thread.as_str())
-    }
 }
 
 /// A message of the session, as [`place`] reads it.
@@ -206,281 +200,230 @@ pub(super) fn automation_prompt(text: &str) -> Option<(String, String)> {
     Some((name, after.trim_start_matches(['\r', '\n']).to_owned()))
 }
 
-/// A thread as it is built (`threadsByRootId`'s values): its entries in the
-/// order they came.
-#[derive(Default)]
-struct Building {
-    entries: Vec<ThreadEntry>,
-}
-
 /// `bye`: the chat's messages as a MessageUser chat shows them.
 /// `result(call)` is the call's result, if one came; `unloaded` when the
 /// session's earlier messages aren't held, so a reply whose root isn't here
 /// opens that thread without it (`unloadedThreads`).
 pub fn place(messages: &[Message], result: &dyn Fn(&str) -> Option<Outcome>, unloaded: bool) -> Placed {
-    // Calls a reply can't join while their own thread is unknown
-    // (`threadlessIds`): in an unloaded window, every call but a post's.
-    let mut threadless: HashSet<String> = HashSet::new();
-    if unloaded {
-        for message in messages {
-            if let Kind::Assistant { blocks } = message.kind {
-                for block in blocks.iter().filter(|b| string(b, "type") == "tool_use") {
-                    if string(block, "name") != MESSAGE_USER {
-                        threadless.insert(string(block, "id").to_owned());
-                    }
-                }
-            }
+    let mut placer = Placer::new(messages, unloaded);
+    for message in messages {
+        match &message.kind {
+            Kind::Person { reply_to, text, automation } => placer.person(message, reply_to, text, *automation),
+            Kind::Assistant { blocks } => placer.assistant(message, blocks, result),
+            Kind::Other => {}
         }
     }
-    let mut index = ChatThreadIndex::default();
-    let mut roots: Vec<String> = Vec::new();
-    let mut root_entries: HashMap<String, ThreadEntry> = HashMap::new();
-    let mut root_of: HashMap<String, String> = HashMap::new();
-    let mut threads: HashMap<String, Building> = HashMap::new();
-    let mut unloaded_roots: HashSet<String> = HashSet::new();
-    let mut placed = Placed::default();
+    placer.finish()
+}
 
-    // `p`: in an unloaded window, an unresolved reply joins the thread of an
-    // id it answers that's in one, else opens a thread for the first id.
-    let widen = |id: &str,
-                 answers: &[String],
-                 placement: Placement,
-                 threadless: &mut HashSet<String>,
-                 root_of: &HashMap<String, String>,
-                 threads: &mut HashMap<String, Building>,
-                 unloaded_roots: &mut HashSet<String>,
-                 roots: &mut Vec<String>|
-     -> Placement {
+/// A thread entry as `bye` makes one: not waiting, from no automation.
+fn entry(id: &str, created_at: i64, from_user: bool, kind: &str, text: String) -> ThreadEntry {
+    ThreadEntry { id: id.to_owned(), from_user, text, created_at, automation: None, kind: kind.into(), waiting: false }
+}
+
+/// `bye`'s working state while it walks the chat.
+struct Placer {
+    unloaded: bool,
+    index: ChatThreadIndex,
+    /// Calls a reply can't join while their own thread is unknown
+    /// (`threadlessIds`).
+    threadless: HashSet<String>,
+    /// Thread roots, in the order each was placed.
+    roots: Vec<String>,
+    root_entries: HashMap<String, ThreadEntry>,
+    /// Each moved entry's root.
+    root_of: HashMap<String, String>,
+    /// Each thread's entries in the order they came (`threadsByRootId`).
+    threads: HashMap<String, Vec<ThreadEntry>>,
+    /// Threads an unloaded window opened before (or without) their root.
+    unloaded_roots: HashSet<String>,
+    placed: Placed,
+}
+
+impl Placer {
+    /// In an unloaded window, every call but a post's starts threadless.
+    fn new(messages: &[Message], unloaded: bool) -> Self {
+        let threadless = messages
+            .iter()
+            .filter(|_| unloaded)
+            .filter_map(|message| match message.kind {
+                Kind::Assistant { blocks } => Some(blocks),
+                _ => None,
+            })
+            .flatten()
+            .filter(|b| string(b, "type") == "tool_use" && string(b, "name") != MESSAGE_USER)
+            .map(|b| string(b, "id").to_owned())
+            .collect();
+        Self {
+            unloaded,
+            index: ChatThreadIndex::default(),
+            threadless,
+            roots: Vec::new(),
+            root_entries: HashMap::new(),
+            root_of: HashMap::new(),
+            threads: HashMap::new(),
+            unloaded_roots: HashSet::new(),
+            placed: Placed::default(),
+        }
+    }
+
+    /// `p`: in an unloaded window, an unresolved reply joins the thread of an
+    /// id it answers that's in one, else opens a thread for the first id.
+    fn widen(&mut self, id: &str, answers: &[String], placement: Placement) -> Placement {
         let Some(first) = answers.first() else {
             return placement;
         };
-        if !unloaded || placement != Placement::Unresolved {
+        if !self.unloaded || placement != Placement::Unresolved {
             return placement;
         }
-        let joined = answers.iter().find(|a| root_of.contains_key(*a) && !threadless.contains(*a));
-        if joined.is_none() && answers.iter().any(|a| threadless.contains(a)) {
-            threadless.insert(id.to_owned());
+        let joined = answers.iter().find(|a| self.root_of.contains_key(*a) && !self.threadless.contains(*a));
+        if joined.is_none() && answers.iter().any(|a| self.threadless.contains(a)) {
+            self.threadless.insert(id.to_owned());
             return placement;
         }
         let quoted = joined.unwrap_or(first).clone();
-        let root = root_of.get(&quoted).cloned().unwrap_or_else(|| quoted.clone());
-        if !threads.contains_key(&root) {
-            threads.insert(root.clone(), Building::default());
-            unloaded_roots.insert(root.clone());
-            roots.push(root.clone());
+        let root = self.root_of.get(&quoted).cloned().unwrap_or_else(|| quoted.clone());
+        if !self.threads.contains_key(&root) {
+            self.threads.insert(root.clone(), Vec::new());
+            self.unloaded_roots.insert(root.clone());
+            self.roots.push(root.clone());
         }
         Placement::Reply { root, quoted }
-    };
+    }
 
-    for message in messages {
-        match &message.kind {
-            Kind::Person { reply_to, text, automation } => {
-                let parsed = automation_prompt(text);
-                let entry = ThreadEntry {
-                    id: message.id.to_owned(),
-                    from_user: true,
-                    text: parsed.as_ref().map_or_else(|| text.clone(), |(_, prompt)| prompt.clone()),
-                    created_at: message.created_at,
-                    automation: parsed.map(|(name, _)| name).or_else(|| automation.then(String::new)),
-                    kind: "reply".into(),
-                    waiting: false,
-                };
-                let placement = index.place(message.id, reply_to);
-                match widen(
-                    message.id,
-                    reply_to,
-                    placement,
-                    &mut threadless,
-                    &root_of,
-                    &mut threads,
-                    &mut unloaded_roots,
-                    &mut roots,
-                ) {
-                    Placement::Root => {
-                        open_root(message.id, entry, &mut roots, &mut root_entries, &mut threads, &mut unloaded_roots);
-                    }
-                    Placement::Reply { root, .. } => {
-                        root_of.insert(message.id.to_owned(), root.clone());
-                        placed.moved.insert(message.id.to_owned());
-                        threads.entry(root).or_default().entries.push(entry);
-                    }
-                    Placement::Unresolved | Placement::Duplicate => {}
-                }
-            }
-            Kind::Other => {}
-            Kind::Assistant { blocks } => {
-                // What moves into a thread, in the order of its blocks.
-                let mut moving: Vec<(String, ThreadEntry)> = Vec::new();
-                for block in blocks.iter().filter(|b| string(b, "type") == "tool_use") {
-                    let (id, name, input) = (string(block, "id"), string(block, "name"), &block["input"]);
-                    let outcome = result(id);
-                    match name {
-                        ASK_USER => {
-                            // `eSl`: no question when the call failed or its
-                            // questions were already pending elsewhere; a
-                            // failed one still sits in the thread it named.
-                            let quoted = match &outcome {
-                                Some((true, _)) => thread_input(input),
-                                Some((false, text)) if already_pending(text) => None,
-                                _ => thread_input(input),
-                            };
-                            let Some(quoted) = quoted else { continue };
-                            let placement = index.place(id, std::slice::from_ref(&quoted));
-                            let placement = widen(
-                                id,
-                                std::slice::from_ref(&quoted),
-                                placement,
-                                &mut threadless,
-                                &root_of,
-                                &mut threads,
-                                &mut unloaded_roots,
-                                &mut roots,
-                            );
-                            if let Placement::Reply { root, .. } = placement {
-                                moving.push((
-                                    root,
-                                    ThreadEntry {
-                                        id: id.to_owned(),
-                                        from_user: false,
-                                        text: first_question(input),
-                                        created_at: message.created_at,
-                                        automation: None,
-                                        kind: "question".into(),
-                                        waiting: outcome.is_none(),
-                                    },
-                                ));
-                            }
-                        }
-                        REQUEST_ATTENTION => {
-                            // `e5l`: a request stands once its result names
-                            // the doc; placed without widening (`r.place`).
-                            let Some((false, text)) = &outcome else { continue };
-                            let Some(quoted) = thread_input(input).filter(|_| attention_path(text)) else {
-                                continue;
-                            };
-                            if let Placement::Reply { root, .. } = index.place(id, &[quoted]) {
-                                moving.push((
-                                    root,
-                                    ThreadEntry {
-                                        id: id.to_owned(),
-                                        from_user: false,
-                                        text: string(input, "note").trim().to_owned(),
-                                        created_at: message.created_at,
-                                        automation: None,
-                                        kind: "request".into(),
-                                        waiting: false,
-                                    },
-                                ));
-                            }
-                        }
-                        MESSAGE_USER => {
-                            // `OWs`: a failed call posted nothing.
-                            if matches!(outcome, Some((true, _))) {
-                                placed.dropped.insert(id.to_owned());
-                                continue;
-                            }
-                            let quoted = thread_input(input);
-                            let thread = outcome.as_ref().and_then(|(_, text)| result_thread(text)).or(quoted);
-                            let text = string(input, "text").to_owned();
-                            let answers: Vec<String> = thread.iter().cloned().collect();
-                            let placement = match &outcome {
-                                // A post still on its way may have posted
-                                // nothing yet, so nothing can answer it: it
-                                // joins a thread only if that one is known
-                                // (`m`).
-                                None => {
-                                    threadless.insert(id.to_owned());
-                                    let root = thread
-                                        .as_ref()
-                                        .filter(|t| !threadless.contains(*t))
-                                        .and_then(|t| root_of.get(t).cloned().or_else(|| threads.contains_key(t).then(|| t.clone())));
-                                    let placement = match (root, &thread) {
-                                        (Some(root), Some(t)) => Placement::Reply { root, quoted: t.clone() },
-                                        _ => Placement::Unresolved,
-                                    };
-                                    widen(
-                                        id,
-                                        &answers,
-                                        placement,
-                                        &mut threadless,
-                                        &root_of,
-                                        &mut threads,
-                                        &mut unloaded_roots,
-                                        &mut roots,
-                                    )
-                                }
-                                Some(_) => {
-                                    let placement = index.place(id, &answers);
-                                    widen(
-                                        id,
-                                        &answers,
-                                        placement,
-                                        &mut threadless,
-                                        &root_of,
-                                        &mut threads,
-                                        &mut unloaded_roots,
-                                        &mut roots,
-                                    )
-                                }
-                            };
-                            let entry = ThreadEntry {
-                                id: id.to_owned(),
-                                from_user: false,
-                                text: text.clone(),
-                                created_at: message.created_at,
-                                automation: None,
-                                kind: "reply".into(),
-                                waiting: false,
-                            };
-                            match placement {
-                                Placement::Reply { root, .. } => moving.push((root, entry)),
-                                Placement::Root => {
-                                    open_root(id, entry, &mut roots, &mut root_entries, &mut threads, &mut unloaded_roots);
-                                    placed.posts.insert(id.to_owned(), text);
-                                }
-                                Placement::Unresolved | Placement::Duplicate => {
-                                    placed.posts.insert(id.to_owned(), text);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                for (root, entry) in moving {
-                    threadless.remove(&entry.id);
-                    root_of.insert(entry.id.clone(), root.clone());
-                    placed.moved.insert(entry.id.clone());
-                    threads.entry(root).or_default().entries.push(entry);
-                }
-            }
+    /// `r.place`, widened ([`Self::widen`]).
+    fn place_widened(&mut self, id: &str, answers: &[String]) -> Placement {
+        let placement = self.index.place(id, answers);
+        self.widen(id, answers, placement)
+    }
+
+    /// `g`: a root's thread, keeping what an unloaded window had already put
+    /// in it before the root came.
+    fn open_root(&mut self, entry: ThreadEntry) {
+        if !self.unloaded_roots.remove(&entry.id) {
+            self.roots.push(entry.id.clone());
+        }
+        self.threads.entry(entry.id.clone()).or_default();
+        self.root_entries.insert(entry.id.clone(), entry);
+    }
+
+    /// `entry` leaves the main list for `root`'s thread.
+    fn join(&mut self, root: String, entry: ThreadEntry) {
+        self.root_of.insert(entry.id.clone(), root.clone());
+        self.placed.moved.insert(entry.id.clone());
+        self.threads.entry(root).or_default().push(entry);
+    }
+
+    /// A person's message: a root, a reply in its thread, or nowhere.
+    fn person(&mut self, message: &Message, reply_to: &[String], text: &str, automation: bool) {
+        let parsed = automation_prompt(text);
+        let entry = ThreadEntry {
+            automation: parsed.as_ref().map(|(name, _)| name.clone()).or_else(|| automation.then(String::new)),
+            ..entry(message.id, message.created_at, true, "reply", parsed.map_or_else(|| text.to_owned(), |(_, prompt)| prompt))
+        };
+        match self.place_widened(message.id, reply_to) {
+            Placement::Root => self.open_root(entry),
+            Placement::Reply { root, .. } => self.join(root, entry),
+            Placement::Unresolved | Placement::Duplicate => {}
         }
     }
-    placed.threads = roots
-        .into_iter()
-        .map(|root| ChatThread {
-            root: (!unloaded_roots.contains(&root)).then(|| root_entries.get(&root).cloned()).flatten(),
-            entries: threads.remove(&root).map(|b| b.entries).unwrap_or_default(),
-            root_id: root,
-        })
-        .collect();
-    placed
-}
 
-/// `g`: a root's thread, keeping what an unloaded window had already put
-/// in it before the root came.
-fn open_root(
-    id: &str,
-    entry: ThreadEntry,
-    roots: &mut Vec<String>,
-    root_entries: &mut HashMap<String, ThreadEntry>,
-    threads: &mut HashMap<String, Building>,
-    unloaded_roots: &mut HashSet<String>,
-) {
-    if !unloaded_roots.remove(id) {
-        roots.push(id.to_owned());
+    /// The lead's message: its MessageUser posts, AskUser questions and
+    /// RequestAttention requests, moved into their threads in block order
+    /// once the whole message is read.
+    fn assistant(&mut self, message: &Message, blocks: &[Value], result: &dyn Fn(&str) -> Option<Outcome>) {
+        let mut moving: Vec<(String, ThreadEntry)> = Vec::new();
+        for block in blocks.iter().filter(|b| string(b, "type") == "tool_use") {
+            let (id, input) = (string(block, "id"), &block["input"]);
+            let outcome = result(id);
+            let moved = match string(block, "name") {
+                ASK_USER => self.ask_user(id, input, outcome.as_ref()),
+                REQUEST_ATTENTION => self.request_attention(id, input, outcome.as_ref()),
+                MESSAGE_USER => self.message_user(id, message.created_at, input, outcome.as_ref()),
+                _ => None,
+            };
+            if let Some((root, kind, text, waiting)) = moved {
+                moving.push((root, ThreadEntry { waiting, ..entry(id, message.created_at, false, kind, text) }));
+            }
+        }
+        for (root, entry) in moving {
+            self.threadless.remove(&entry.id);
+            self.join(root, entry);
+        }
     }
-    root_entries.insert(id.to_owned(), entry);
-    threads.entry(id.to_owned()).or_default();
+
+    /// `eSl`: no question when its questions were already pending elsewhere;
+    /// a failed one still sits in the thread it named.
+    fn ask_user(&mut self, id: &str, input: &Value, outcome: Option<&Outcome>) -> Option<(String, &'static str, String, bool)> {
+        let quoted = thread_input(input).filter(|_| !matches!(outcome, Some((false, text)) if already_pending(text)))?;
+        let Placement::Reply { root, .. } = self.place_widened(id, std::slice::from_ref(&quoted)) else {
+            return None;
+        };
+        Some((root, "question", first_question(input), outcome.is_none()))
+    }
+
+    /// `e5l`: a request stands once its result names the doc; placed without
+    /// widening (`r.place`).
+    fn request_attention(&mut self, id: &str, input: &Value, outcome: Option<&Outcome>) -> Option<(String, &'static str, String, bool)> {
+        let Some((false, text)) = outcome else { return None };
+        let quoted = thread_input(input).filter(|_| attention_path(text))?;
+        let Placement::Reply { root, .. } = self.index.place(id, &[quoted]) else {
+            return None;
+        };
+        Some((root, "request", string(input, "note").trim().to_owned(), false))
+    }
+
+    /// `OWs`: a post opens a thread, joins one, or stays in the main list; a
+    /// failed one posted nothing.
+    fn message_user(
+        &mut self,
+        id: &str,
+        created_at: i64,
+        input: &Value,
+        outcome: Option<&Outcome>,
+    ) -> Option<(String, &'static str, String, bool)> {
+        if matches!(outcome, Some((true, _))) {
+            self.placed.dropped.insert(id.to_owned());
+            return None;
+        }
+        let thread = outcome.and_then(|(_, text)| result_thread(text)).or_else(|| thread_input(input));
+        let text = string(input, "text").to_owned();
+        let answers: Vec<String> = thread.iter().cloned().collect();
+        let placement = if outcome.is_some() {
+            self.place_widened(id, &answers)
+        } else {
+            // A post still on its way may have posted nothing yet, so nothing
+            // can answer it: it joins a thread only if that one is known (`m`).
+            self.threadless.insert(id.to_owned());
+            let root = thread.as_ref().filter(|t| !self.threadless.contains(*t)).and_then(|t| {
+                self.root_of.get(t).cloned().or_else(|| self.threads.contains_key(t).then(|| t.clone()))
+            });
+            let placement = match (root, thread) {
+                (Some(root), Some(quoted)) => Placement::Reply { root, quoted },
+                _ => Placement::Unresolved,
+            };
+            self.widen(id, &answers, placement)
+        };
+        match placement {
+            Placement::Reply { root, .. } => return Some((root, "reply", text, false)),
+            Placement::Root => self.open_root(entry(id, created_at, false, "reply", text.clone())),
+            Placement::Unresolved | Placement::Duplicate => {}
+        }
+        self.placed.posts.insert(id.to_owned(), text);
+        None
+    }
+
+    fn finish(mut self) -> Placed {
+        self.placed.threads = std::mem::take(&mut self.roots)
+            .into_iter()
+            .map(|root| ChatThread {
+                root: (!self.unloaded_roots.contains(&root)).then(|| self.root_entries.get(&root).cloned()).flatten(),
+                entries: self.threads.remove(&root).unwrap_or_default(),
+                root_id: root,
+            })
+            .collect();
+        self.placed
+    }
 }
 
 #[cfg(test)]

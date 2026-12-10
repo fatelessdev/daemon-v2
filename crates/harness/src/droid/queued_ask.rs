@@ -110,27 +110,37 @@ pub(super) fn card(message_id: &str, text: &str) -> Option<zeron_doc::MessagePar
     if entries.is_empty() {
         return None;
     }
-    let questions = entries
-        .iter()
-        .enumerate()
-        .map(|(ix, (question, _))| UserInputQuestion {
-            id: (ix + 1).to_string(),
-            header: String::new(),
-            question: question.clone(),
-            options: Vec::new(),
-            multi_select: false,
-            prefill: None,
-            multiline: false,
-            note: None,
-        })
-        .collect();
-    let answers = entries
-        .iter()
-        .enumerate()
-        .map(|(ix, (_, answer))| UserInputAnswer { question_id: (ix + 1).to_string(), labels: answer.iter().cloned().collect() })
-        .collect();
     let id = format!("queued@{message_id}");
-    Some(zeron_doc::MessagePart::Input { id: id.clone(), request_id: id, questions, resolved: true, answers: Some(answers) })
+    Some(answered_input(id.clone(), id, entries.into_iter().map(|(question, answer)| (question, answer.into_iter().collect()))))
+}
+
+/// A resolved `Input` part, as Zeron's answered question card draws it: each
+/// question numbered from 1 and answered by its labels. Both of Factory's
+/// answered-ask readings (`fRi` here, `TGa` in [`super::thread`]) end in it.
+pub(super) fn answered_input(
+    id: String,
+    request_id: String,
+    pairs: impl IntoIterator<Item = (String, Vec<String>)>,
+) -> zeron_doc::MessagePart {
+    let (questions, answers) = pairs
+        .into_iter()
+        .enumerate()
+        .map(|(ix, (question, labels))| {
+            let id = (ix + 1).to_string();
+            let asked = UserInputQuestion {
+                id: id.clone(),
+                header: String::new(),
+                question,
+                options: Vec::new(),
+                multi_select: false,
+                prefill: None,
+                multiline: false,
+                note: None,
+            };
+            (asked, UserInputAnswer { question_id: id, labels })
+        })
+        .unzip();
+    zeron_doc::MessagePart::Input { id, request_id, questions, resolved: true, answers: Some(answers) }
 }
 
 #[cfg(test)]
