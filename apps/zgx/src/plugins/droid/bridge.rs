@@ -7,7 +7,7 @@
 //! (which calls `droid_expose` once per plugin, beside its GitHub).
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::{rc::Rc, time::Duration};
 
 use serde_json::{Value as Json, json};
@@ -443,7 +443,8 @@ impl Bridge {
 /// file").
 pub(super) fn host_pictures(host: &ScriptHost, published: &mut Json) {
     thread_local! {
-        static LENT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+        static LENT: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
+        static LOGGED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
     let Some(files) = published.get_mut("files").and_then(Json::as_object_mut) else { return };
     for tab in files.values_mut() {
@@ -452,21 +453,33 @@ pub(super) fn host_pictures(host: &ScriptHost, published: &mut Json) {
         let picture = doc["content_type"].as_str().is_some_and(|t| t.starts_with("image/"));
         let Some(file) = doc["file"].as_str().filter(|_| picture).map(str::to_owned) else { continue };
         let key = format!("droid-file-{}", std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        let lent = LENT.with_borrow(|lent| lent.contains(&key))
-            || match std::fs::read(&file)
-                .map_err(|e| format!("read failed: {e}"))
-                .and_then(|b| zgx_gpu::assets::decode_image(&b).map_err(|e| format!("decode failed: {e}")))
-            {
-                Ok(image) => {
-                    host.image(&key, Some(image));
-                    LENT.with_borrow_mut(|lent| lent.insert(key.clone()));
-                    true
-                }
+        let lent = match LENT.with_borrow(|lent| lent.get(&key).copied()) {
+            Some(ok) => ok,
+            None => match std::fs::read(&file) {
                 Err(e) => {
-                    eprintln!("zeron-zgx: plugins: shared picture {file}: {e}");
+                    if LOGGED.with_borrow_mut(|logged| logged.insert(key.clone())) {
+                        eprintln!("zeron-zgx: plugins: shared picture {file}: read failed: {e}");
+                    }
                     false
                 }
-            };
+                Ok(bytes) => {
+                    let ok = match zgx_gpu::assets::decode_image(&bytes) {
+                        Ok(image) => {
+                            host.image(&key, Some(image));
+                            true
+                        }
+                        Err(e) => {
+                            if LOGGED.with_borrow_mut(|logged| logged.insert(key.clone())) {
+                                eprintln!("zeron-zgx: plugins: shared picture {file}: decode failed: {e}");
+                            }
+                            false
+                        }
+                    };
+                    LENT.with_borrow_mut(|lent| lent.insert(key.clone(), ok));
+                    ok
+                }
+            },
+        };
         if lent {
             doc["image"] = json!(format!("host:{key}"));
         }
