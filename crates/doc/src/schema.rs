@@ -1839,6 +1839,7 @@ pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<Sessi
 /// fields in place.
 pub struct SegmentWriter<'a> {
     doc: &'a SessionDoc,
+    entry_id: String,
     entry_index: usize,
     written: Vec<MessagePart>,
     created_at: i64,
@@ -1872,6 +1873,7 @@ impl<'a> SegmentWriter<'a> {
         doc.commit();
         Ok(Self {
             doc,
+            entry_id: entry_id.into(),
             entry_index,
             written: Vec::new(),
             created_at,
@@ -1886,17 +1888,61 @@ impl<'a> SegmentWriter<'a> {
     }
 
     pub fn resume(doc: &'a SessionDoc, entry_index: usize, written: Vec<MessagePart>) -> Self {
-        let created_at = match doc.doc.get_list("messages").get(entry_index) {
+        let (entry_id, created_at) = match doc.doc.get_list("messages").get(entry_index) {
             Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => {
-                match map.get("createdAt") {
+                let entry_id = match map.get("id") {
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                        s.as_str().to_owned()
+                    }
+                    _ => String::new(),
+                };
+                let created_at = match map.get("createdAt") {
                     Some(loro::ValueOrContainer::Value(LoroValue::I64(ms))) => ms,
                     _ => 0,
-                }
+                };
+                (entry_id, created_at)
             }
-            _ => 0,
+            _ => (String::new(), 0),
         };
         Self {
             doc,
+            entry_id,
+            entry_index,
+            written,
+            created_at,
+            duration_from: created_at,
+        }
+    }
+
+    pub fn resume_by_id(
+        doc: &'a SessionDoc,
+        entry_id: &str,
+        written: Vec<MessagePart>,
+    ) -> Self {
+        let messages = doc.doc.get_list("messages");
+        let mut entry_index = messages.len();
+        let mut created_at = 0;
+        if !entry_id.is_empty() {
+            for idx in (0..messages.len()).rev() {
+                if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+                    messages.get(idx)
+                    && matches!(
+                        map.get("id"),
+                        Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == entry_id
+                    )
+                {
+                    entry_index = idx;
+                    created_at = match map.get("createdAt") {
+                        Some(loro::ValueOrContainer::Value(LoroValue::I64(ms))) => ms,
+                        _ => 0,
+                    };
+                    break;
+                }
+            }
+        }
+        Self {
+            doc,
+            entry_id: entry_id.into(),
             entry_index,
             written,
             created_at,
@@ -1908,15 +1954,36 @@ impl<'a> SegmentWriter<'a> {
         (self.entry_index, self.written)
     }
 
-    fn entry_map(&self) -> Result<LoroMap, DocError> {
-        let messages = self.doc.doc.get_list("messages");
-        match messages.get(self.entry_index) {
-            Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => Ok(map),
-            _ => Err(DocError::Schema("streaming entry map missing".into())),
+    fn entry_map(&mut self) -> Result<LoroMap, DocError> {
+        if self.entry_id.is_empty() {
+            return Err(DocError::Schema("streaming entry map missing".into()));
         }
+        let messages = self.doc.doc.get_list("messages");
+        if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+            messages.get(self.entry_index)
+            && matches!(
+                map.get("id"),
+                Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == self.entry_id
+            )
+        {
+            return Ok(map);
+        }
+        for idx in (0..messages.len()).rev() {
+            if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+                messages.get(idx)
+                && matches!(
+                    map.get("id"),
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == self.entry_id
+                )
+            {
+                self.entry_index = idx;
+                return Ok(map);
+            }
+        }
+        Err(DocError::Schema("streaming entry map missing".into()))
     }
 
-    fn parts_list(&self) -> Result<LoroList, DocError> {
+    fn parts_list(&mut self) -> Result<LoroList, DocError> {
         match self.entry_map()?.get("parts") {
             Some(loro::ValueOrContainer::Container(loro::Container::List(list))) => Ok(list),
             _ => Err(DocError::Schema(
@@ -3775,3 +3842,237 @@ mod context_usage_tests {
         assert_eq!(rebuilt.context_usage(), None);
     }
 }
+
+#[cfg(test)]
+mod segment_writer_entry_id_tests {
+    use super::*;
+    use crate::fold_event_into_parts;
+    use proptest::prelude::*;
+    use zeron_proto::AgentEvent;
+
+    fn sample_entry(id: &str, role: MessageRole, text: &str, duration_ms: Option<i64>) -> SessionMessageEntry {
+        SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text {
+                id: format!("t-{id}"),
+                text: text.into(),
+            }],
+            created_at: 100,
+            device_id: "dev".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms,
+        }
+    }
+
+    #[test]
+    fn writer_targets_entry_id_across_shifts_and_keeps_unrelated_entries_unmodified() {
+        // Invariants:
+        // - writer_targets_entry_id_across_shifts
+        // - unrelated_entries_unmodified_on_shift
+        let doc = SessionDoc::init("shift-chat").unwrap();
+        let u1 = sample_entry("u1", MessageRole::User, "prompt", None);
+        doc.push_message(&u1).unwrap();
+
+        // Prepare a remote peer that forks from the same doc before the live segment begins
+        // and inserts a message at index 0 (shifting later entries on import).
+        let remote = SessionDoc::from_doc(LoroDoc::new());
+        remote.doc().import(&doc.export_snapshot().unwrap()).unwrap();
+        let remote_prior = sample_entry("remote-0", MessageRole::Assistant, "remote-early", Some(777));
+        remote.insert_message_before_last(1, &remote_prior).unwrap();
+        let remote_update = remote.doc().export(ExportMode::updates(&doc.doc().oplog_vv())).unwrap();
+
+        // Begin streaming at index 1.
+        let mut writer = SegmentWriter::begin(&doc, "live-1", "dev", 200).unwrap();
+        let mut folded = Vec::new();
+        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "hel".into() });
+        writer.sync(&folded).unwrap();
+
+        // 1) Local mid-list insert before the live entry shifts live-1 from 1 -> 2.
+        let inserted = sample_entry("mid-1", MessageRole::Assistant, "inserted-before-live", Some(420));
+        doc.insert_message_before_last(1, &inserted).unwrap();
+
+        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "lo ".into() });
+        writer.sync(&folded).unwrap();
+
+        // 2) Remote CRDT import inserts before existing messages, shifting live-1 again.
+        doc.doc().import(&remote_update).unwrap();
+
+        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "world".into() });
+        let (final_index, _written) = writer
+            .finish_returning_state(&folded, MessageStatus::Complete)
+            .unwrap();
+
+        let entries = doc.read_entries().unwrap();
+        let live_pos = entries.iter().position(|e| e.id == "live-1").expect("live-1 present");
+        assert_eq!(final_index, live_pos, "finish_returning_state returns updated entry_index");
+
+        // writer_targets_entry_id_across_shifts: live-1 has full streamed text and left Streaming.
+        let live = &entries[live_pos];
+        assert_eq!(live.status, Some(MessageStatus::Complete));
+        assert_eq!(live.parts, folded);
+
+        // unrelated_entries_unmodified_on_shift: earlier/inserted entries keep exact parts, status, durationMs.
+        let mid = entries.iter().find(|e| e.id == "mid-1").expect("mid-1 present");
+        assert_eq!(mid.parts, inserted.parts);
+        assert_eq!(mid.status, inserted.status);
+        assert_eq!(mid.duration_ms, inserted.duration_ms);
+
+        let rem = entries.iter().find(|e| e.id == "remote-0").expect("remote-0 present");
+        assert_eq!(rem.parts, remote_prior.parts);
+        assert_eq!(rem.status, remote_prior.status);
+        assert_eq!(rem.duration_ms, remote_prior.duration_ms);
+
+        let u1_after = entries.iter().find(|e| e.id == "u1").expect("u1 present");
+        assert_eq!(u1_after.parts, u1.parts);
+        assert_eq!(u1_after.status, u1.status);
+        assert_eq!(u1_after.duration_ms, u1.duration_ms);
+    }
+
+    #[test]
+    fn resumed_writer_targets_entry_id_across_shifts_and_rejects_missing_entries() {
+        // Invariant: resumed_writer_targets_entry_id_across_shifts
+        let doc = SessionDoc::init("resume-shift-chat").unwrap();
+        let u1 = sample_entry("u1", MessageRole::User, "prompt", None);
+        doc.push_message(&u1).unwrap();
+
+        let mut writer = SegmentWriter::begin(&doc, "resumed-1", "dev", 200).unwrap();
+        let mut folded = Vec::new();
+        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "part-a ".into() });
+        writer.sync(&folded).unwrap();
+        let (_initial_index, written) = writer.into_state();
+
+        // Mid-list insert shifts resumed-1 from index 1 -> index 2.
+        let inserted = sample_entry("mid-ins", MessageRole::Assistant, "prior", Some(123));
+        doc.insert_message_before_last(1, &inserted).unwrap();
+
+        // Resume by stable entry_id, shift again before finishing, and verify only resumed-1 mutates.
+        let resumed = SegmentWriter::resume_by_id(&doc, "resumed-1", written);
+        let inserted2 = sample_entry("mid-ins-2", MessageRole::Assistant, "prior-2", Some(456));
+        doc.insert_message_before_last(1, &inserted2).unwrap();
+
+        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "part-b".into() });
+        let (final_index, _) = resumed
+            .finish_returning_state(&folded, MessageStatus::Complete)
+            .unwrap();
+
+        let entries = doc.read_entries().unwrap();
+        let target_pos = entries.iter().position(|e| e.id == "resumed-1").unwrap();
+        assert_eq!(final_index, target_pos);
+        assert_eq!(entries[target_pos].parts, folded);
+        assert_eq!(entries[target_pos].status, Some(MessageStatus::Complete));
+
+        for expected in [&u1, &inserted, &inserted2] {
+            let actual = entries.iter().find(|e| e.id == expected.id).unwrap();
+            assert_eq!(actual.parts, expected.parts);
+            assert_eq!(actual.status, expected.status);
+            assert_eq!(actual.duration_ms, expected.duration_ms);
+        }
+
+        // Edge case: absent entry_id returns DocError::Schema("streaming entry map missing").
+        let missing_err = SegmentWriter::resume_by_id(&doc, "does-not-exist", Vec::new())
+            .sync(&folded)
+            .unwrap_err();
+        assert!(matches!(
+            missing_err,
+            DocError::Schema(ref msg) if msg == "streaming entry map missing"
+        ));
+
+        // Edge case: out-of-bounds legacy resume returns the same schema error without mutating entries.
+        let oob_err = SegmentWriter::resume(&doc, 999, Vec::new())
+            .sync(&folded)
+            .unwrap_err();
+        assert!(matches!(
+            oob_err,
+            DocError::Schema(ref msg) if msg == "streaming entry map missing"
+        ));
+        assert_eq!(doc.read_entries().unwrap(), entries);
+    }
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        SyncDelta(String),
+        InsertBeforeLive { id: String, body: String, duration: i64 },
+        PushAfterLive { id: String, body: String, duration: i64 },
+    }
+
+    fn step_strategy() -> impl Strategy<Value = Step> {
+        prop_oneof![
+            "[a-z]{1,6}".prop_map(Step::SyncDelta),
+            ("[a-z]{2,5}", "[a-z]{1,8}", 1i64..5000i64).prop_map(|(id, body, duration)| {
+                Step::InsertBeforeLive { id, body, duration }
+            }),
+            ("[a-z]{2,5}", "[a-z]{1,8}", 1i64..5000i64).prop_map(|(id, body, duration)| {
+                Step::PushAfterLive { id, body, duration }
+            }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn prop_segment_writer_preserves_invariants_across_random_inserts(
+            steps in proptest::collection::vec(step_strategy(), 1..15)
+        ) {
+            let doc = SessionDoc::init("prop-shift").unwrap();
+            let seed = sample_entry("seed-0", MessageRole::User, "start", None);
+            doc.push_message(&seed).unwrap();
+
+            let mut expected_others: Vec<SessionMessageEntry> = vec![seed];
+            let mut writer = SegmentWriter::begin(&doc, "live-seg", "dev", 100).unwrap();
+            let mut folded = Vec::new();
+            let mut seq = 0usize;
+
+            for step in steps {
+                seq += 1;
+                match step {
+                    Step::SyncDelta(delta) => {
+                        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: delta });
+                        writer.sync(&folded).unwrap();
+                    }
+                    Step::InsertBeforeLive { id, body, duration } => {
+                        let entry = sample_entry(
+                            &format!("ins-{seq}-{id}"),
+                            MessageRole::Assistant,
+                            &body,
+                            Some(duration),
+                        );
+                        let entries_now = doc.read_entries().unwrap();
+                        let live_idx = entries_now.iter().position(|e| e.id == "live-seg").unwrap();
+                        let from_end = entries_now.len() - live_idx;
+                        doc.insert_message_before_last(from_end, &entry).unwrap();
+                        expected_others.push(entry);
+                    }
+                    Step::PushAfterLive { id, body, duration } => {
+                        let entry = sample_entry(
+                            &format!("push-{seq}-{id}"),
+                            MessageRole::User,
+                            &body,
+                            Some(duration),
+                        );
+                        doc.push_message(&entry).unwrap();
+                        expected_others.push(entry);
+                    }
+                }
+            }
+
+            let (final_index, _) = writer
+                .finish_returning_state(&folded, MessageStatus::Complete)
+                .unwrap();
+
+            let entries = doc.read_entries().unwrap();
+            let live_pos = entries.iter().position(|e| e.id == "live-seg").unwrap();
+            prop_assert_eq!(final_index, live_pos);
+            prop_assert_eq!(&entries[live_pos].parts, &folded);
+            prop_assert_eq!(entries[live_pos].status, Some(MessageStatus::Complete));
+
+            for other in &expected_others {
+                let actual = entries.iter().find(|e| e.id == other.id).unwrap();
+                prop_assert_eq!(&actual.parts, &other.parts);
+                prop_assert_eq!(actual.status, other.status);
+                prop_assert_eq!(actual.duration_ms, other.duration_ms);
+            }
+        }
+    }
+}
+

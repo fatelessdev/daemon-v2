@@ -8571,6 +8571,7 @@ version = "0.3.26"
 dependencies = [
  "chrono",
  "loro",
+ "proptest",
  "serde",
  "serde_json",
  "sha2",
