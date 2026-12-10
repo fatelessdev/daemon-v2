@@ -21,7 +21,7 @@ fn an_unwatched_session_is_kept_while_it_holds_a_paused_message() {
         });
         let (tx, _) = tokio_watch::channel(store.state().clone());
         let (revisions, _) = tokio_watch::channel(0);
-        Watched { store, tx, revisions, load: Default::default(), touched }
+        Watched { store, tx, revisions, generation: 1, load: Default::default(), touched }
     };
     let mut watched_now = registry.lock().unwrap();
     watched_now.insert((1, "held".into()), watched(true, 0));
@@ -44,7 +44,7 @@ fn a_watched_working_or_loading_session_is_never_evicted() {
         let store = store();
         let (tx, _) = tokio_watch::channel(store.state().clone());
         let (revisions, _) = tokio_watch::channel(0);
-        Watched { store, tx, revisions, load: Default::default(), touched }
+        Watched { store, tx, revisions, generation: 1, load: Default::default(), touched }
     };
     let mut watched: HashMap<(u16, String), Watched> = HashMap::new();
     let shown = entry(0);
@@ -228,6 +228,11 @@ fn state_note(state: &str) -> Value {
     }}})
 }
 
+fn apply_current(port: u16, frame: &Value) {
+    let generation = FED.lock().unwrap()[&port];
+    apply(&registry(), port, generation, frame);
+}
+
 fn ask_frame(id: &str) -> Value {
     json!({"type": "request", "id": id, "method": "daemon.ask_user", "params": {
         "sessionId": "s", "toolCallId": id, "questions": [{"index": 0, "topic": "Deploy", "question": "Deploy now?", "options": ["Yes", "No"]}],
@@ -251,9 +256,9 @@ async fn a_question_settled_elsewhere_closes_when_the_session_moves_on() {
     let _watch = watch_thread(port, "s").await.unwrap();
     within("the question shows", || thread_view(port, "s").is_some_and(|view| !view.asked.is_empty())).await;
     // The session keeps waiting: the card stays.
-    apply(&registry(), port, &state_note("waiting_for_tool_confirmation"));
+    apply_current(port, &state_note("waiting_for_tool_confirmation"));
     assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
-    apply(&registry(), port, &state_note("streaming_assistant_message"));
+    apply_current(port, &state_note("streaming_assistant_message"));
     assert!(thread_view(port, "s").unwrap().asked.is_empty(), "the card outlives the question");
 }
 
@@ -271,7 +276,7 @@ async fn two_questions_open_stay_when_the_session_moves_on() {
     .await;
     let _watch = watch_thread(port, "s").await.unwrap();
     within("both show", || thread_view(port, "s").is_some_and(|view| view.asked.len() == 2)).await;
-    apply(&registry(), port, &state_note("streaming_assistant_message"));
+    apply_current(port, &state_note("streaming_assistant_message"));
     assert_eq!(thread_view(port, "s").unwrap().asked.len(), 2);
 }
 
@@ -290,9 +295,9 @@ async fn a_loaded_question_survives_its_tool_still_executing() {
     .await;
     let _watch = watch_thread(port, "s").await.unwrap();
     assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
-    apply(&registry(), port, &state_note("executing_tool"));
+    apply_current(port, &state_note("executing_tool"));
     assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
-    apply(&registry(), port, &state_note("streaming_assistant_message"));
+    apply_current(port, &state_note("streaming_assistant_message"));
     assert!(thread_view(port, "s").unwrap().asked.is_empty());
 }
 
@@ -317,7 +322,7 @@ async fn the_last_watch_dropping_keeps_the_session_cached() {
     drop(first);
     drop(second);
     assert!(thread_view(port, "s").is_some(), "nobody watches it, and it was dropped");
-    apply(&registry(), port, &state_note("idle"));
+    apply_current(port, &state_note("idle"));
     assert!(thread_view(port, "s").is_some(), "its next frame dropped it");
 }
 
@@ -388,8 +393,7 @@ async fn a_cached_session_the_daemon_let_go_loads_again() {
     drop(watch_thread(port, "s").await.unwrap());
     drop(watch_thread(port, "s").await.unwrap());
     assert_eq!(loads(), 1, "a cached session loaded again");
-    apply(
-        &registry(),
+    apply_current(
         port,
         &json!({"type": "notification", "method": "daemon.session_notification", "params": {"sessionId": "s", "notification": {"type": "session_inactivity"}}}),
     );
@@ -413,7 +417,7 @@ async fn an_inactive_sessions_question_waits_for_its_next_load() {
     let _watch = watch_thread(port, "s").await.unwrap();
     within("the question shows", || thread_view(port, "s").is_some_and(|view| !view.asked.is_empty())).await;
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    apply(&registry(), port, &state_note("idle"));
+    apply_current(port, &state_note("idle"));
     assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
 }
 
@@ -430,4 +434,82 @@ fn an_app_commands_outcome_is_taken_once_when_it_has_finished() {
     assert_eq!(take_app_command(port, session, seq + 1), None, "another number");
     assert_eq!(take_app_command(port, session, seq), Some(done));
     assert_eq!(take_app_command(port, session, seq), None, "taken once");
+}
+
+/// Reconnecting and watching a new session immediately on disconnect — before
+/// the old feeder has exited — must attach a live feeder for the new
+/// connection, deliver live notifications and `daemon.ask_user` prompts, keep
+/// the new session alive when the old feeder exits, and preserve paused
+/// messages from the old session in `KEPT_PAUSED`.
+#[tokio::test]
+async fn reconnecting_before_old_feeder_exits_keeps_new_session_and_paused_messages() {
+    let (port, close_first) = scripted_daemon(|nth, id| {
+        if nth == 1 {
+            vec![json!({"type": "response", "id": id, "result": {"messages": [], "settings": {}}})]
+        } else {
+            vec![
+                json!({"type": "response", "id": id, "result": {
+                    "messages": [],
+                    "settings": {},
+                    "workingState": "streaming_assistant_message",
+                }}),
+                json!({"type": "notification", "method": "daemon.session_notification", "params": {
+                    "sessionId": "s2",
+                    "notification": {"type": "droid_working_state_changed", "newState": "idle"},
+                }}),
+                json!({"type": "request", "id": "ask-2", "method": "daemon.ask_user", "params": {
+                    "sessionId": "s2",
+                    "toolCallId": "t2",
+                    "questions": [{"index": 0, "topic": "Deploy", "question": "Ship it?", "options": ["Yes", "No"]}],
+                }}),
+            ]
+        }
+    })
+    .await;
+
+    let watch1 = watch_thread(port, "s1").await.unwrap();
+    let _conn1 = super::super::daemon_client::Connection::shared(port).await.unwrap();
+    registry()
+        .lock()
+        .unwrap()
+        .get_mut(&(port, "s1".to_owned()))
+        .unwrap()
+        .store
+        .state
+        .queued_messages
+        .push(QueuedMessage {
+            request_id: "paused-1".into(),
+            text: "keep me".into(),
+            image_paths: vec![],
+            placement: "end_of_turn".into(),
+            paused: true,
+        });
+
+    // Force Connection::shared(port) to open a new connection while conn1's
+    // feeder is still alive (the exact reconnect-before-old-feeder-exits race).
+    super::super::daemon_client::Connection::forget_shared(port).await;
+
+    // Immediately reconnect and watch a new session on the same port.
+    let watch2 = watch_thread(port, "s2").await.unwrap();
+
+    // Now close the old connection so the old feeder runs its exit cleanup.
+    close_first.notify_one();
+    drop(_conn1);
+
+    // Let any old feeder exit cleanup run to completion.
+    within("old session watch closes", || watch1.closed()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    assert!(!watch2.closed(), "old feeder must not evict the new connection's session");
+    within("new session receives live notification and ask_user prompt", || {
+        thread_view(port, "s2").is_some_and(|view| !view.working && !view.asked.is_empty())
+    })
+    .await;
+
+    // Paused messages from s1 must have been preserved in KEPT_PAUSED.
+    let kept = KEPT_PAUSED.lock().unwrap().get(&(port, "s1".to_owned())).cloned();
+    assert!(
+        kept.as_ref().is_some_and(|msgs| msgs.len() == 1 && msgs[0].request_id == "paused-1"),
+        "paused message from old session should survive in KEPT_PAUSED, got {kept:?}"
+    );
 }

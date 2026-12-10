@@ -89,8 +89,10 @@ struct Routes {
 }
 
 static SCOPES: AtomicU64 = AtomicU64::new(1);
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
 pub(super) struct Connection {
+    generation: u64,
     writer: mpsc::UnboundedSender<Value>,
     next_id: Arc<AtomicU64>,
     routes: Arc<Mutex<Routes>>,
@@ -133,8 +135,19 @@ impl Connection {
         Ok(connection)
     }
 
+    #[cfg(test)]
+    pub(super) async fn forget_shared(port: u16) {
+        if let Some(shared) = SHARED.lock().await.as_mut() {
+            shared.remove(&port);
+        }
+    }
+
+    pub(super) fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Open and authenticate a connection to the daemon on `port`.
@@ -150,16 +163,14 @@ impl Connection {
         let (broadcast, _) = broadcast::channel(1024);
         let events = Arc::new(Mutex::new(Some(broadcast.clone())));
         let closed = Arc::new(AtomicBool::new(false));
-        tokio::spawn({
-            let closed = closed.clone();
-            async move {
-                while let Some(frame) = outgoing.recv().await {
-                    if sink.send(Message::text(frame.to_string())).await.is_err() {
-                        break;
-                    }
+        let (writer_done_tx, mut writer_done_rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            while let Some(frame) = outgoing.recv().await {
+                if sink.send(Message::text(frame.to_string())).await.is_err() {
+                    break;
                 }
-                closed.store(true, Ordering::Relaxed);
             }
+            let _ = writer_done_tx.send(());
         });
         tokio::spawn({
             let routes = routes.clone();
@@ -167,7 +178,14 @@ impl Connection {
             let events = broadcast;
             let closed = closed.clone();
             async move {
-                while let Some(message) = stream.next().await {
+                loop {
+                    let message = tokio::select! {
+                        _ = &mut writer_done_rx => break,
+                        message = stream.next() => match message {
+                            Some(message) => message,
+                            None => break,
+                        },
+                    };
                     let text = match message {
                         Ok(Message::Text(text)) => text.to_string(),
                         Ok(Message::Binary(bytes)) => String::from_utf8_lossy(&bytes).into_owned(),
@@ -183,14 +201,16 @@ impl Connection {
                         ),
                     }
                 }
-                closed.store(true, Ordering::Relaxed);
-                hang_up(&routes);
-                // The broadcast's last sender goes: its followers end now.
+                // The broadcast's last sender goes first: its followers observe
+                // closure before `closed` becomes true or callers wake up.
                 drop(events);
                 slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                closed.store(true, Ordering::Release);
+                hang_up(&routes);
             }
         });
         let connection = Self {
+            generation: GENERATIONS.fetch_add(1, Ordering::Relaxed),
             writer,
             next_id: Arc::new(AtomicU64::new(1)),
             routes,
@@ -686,6 +706,72 @@ pub(crate) mod tests {
             {"sessionId": "b-1", "tags": tag("agent", "other")},
         ]});
         assert_eq!(lead_agents(&listing, "lead"), vec![("a-1".to_owned(), "Keeper".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn writer_exit_closes_events_before_waking_callers() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hold_server = Arc::new(tokio::sync::Notify::new());
+        let server_done = hold_server.clone();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(text))) = socket.next().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(frame["method"], "daemon.authenticate");
+                let reply = json!({
+                    "type": "response",
+                    "id": frame["id"],
+                    "result": {"userId": "airgapped-user", "orgId": "airgapped-org"},
+                });
+                socket.send(Message::text(reply.to_string())).await.unwrap();
+            }
+            // Keep the WebSocket open and silent so only the client writer exits.
+            server_done.notified().await;
+            drop(socket);
+        });
+
+        let connection = Connection::connect(port).await.unwrap();
+        let mut events = connection.events();
+        // Dropping the connection closes `outgoing`, taking the writer exit path
+        // while the server keeps the socket open.
+        drop(connection);
+        let closed = tokio::time::timeout(Duration::from_secs(2), events.recv()).await;
+        hold_server.notify_one();
+        assert!(
+            matches!(closed, Ok(Err(broadcast::error::RecvError::Closed))),
+            "events channel must close when writer exits, got {closed:?}"
+        );
+
+        // On disconnect, callers woken by `hang_up` must observe `events()`
+        // already closed and `is_closed() == true` (`CloseBeforeWake`).
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(text))) = socket.next().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                let reply = json!({
+                    "type": "response",
+                    "id": frame["id"],
+                    "result": {"userId": "airgapped-user", "orgId": "airgapped-org"},
+                });
+                socket.send(Message::text(reply.to_string())).await.unwrap();
+            }
+            // Drop socket as soon as the next frame arrives.
+            let _ = socket.next().await;
+            drop(socket);
+        });
+        let connection = Connection::connect(port).await.unwrap();
+        let mut events = connection.events();
+        assert!(connection.call("daemon.ping", json!({})).await.is_err());
+        assert!(connection.is_closed());
+        assert!(
+            matches!(events.try_recv(), Err(broadcast::error::TryRecvError::Closed)),
+            "events channel must already be closed when callers wake on disconnect"
+        );
     }
 
 }

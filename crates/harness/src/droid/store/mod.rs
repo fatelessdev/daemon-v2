@@ -41,6 +41,8 @@ struct Watched {
     store: Store,
     tx: tokio_watch::Sender<DroidSessionState>,
     revisions: tokio_watch::Sender<u64>,
+    /// The [`super::daemon_client::Connection::generation`] that owns this entry.
+    generation: u64,
     /// Held by whoever is loading the session, so it loads once however many
     /// watch it at the same moment: only the first answer has a
     /// [`LoadWindow`], and a later one would put its older snapshot back.
@@ -215,8 +217,30 @@ pub fn take_app_command(port: u16, session: &str, seq: u64) -> Option<AppCommand
     found
 }
 
-/// The ports whose connection a feeder already follows.
-static FED: Mutex<Vec<u16>> = Mutex::new(Vec::new());
+/// The ports whose connection a feeder already follows, by active connection generation.
+static FED: std::sync::LazyLock<Mutex<HashMap<u16, u64>>> = std::sync::LazyLock::new(Default::default);
+
+fn is_active_feeder(port: u16, generation: u64) -> bool {
+    FED.lock().unwrap_or_else(|e| e.into_inner()).get(&port).copied() == Some(generation)
+}
+
+/// Evict `WATCHED` entries on `port` matching `should_evict`, preserving their
+/// paused messages in `KEPT_PAUSED`. Callers holding `FED` preserve the strict
+/// lock order `FED` -> `WATCHED` -> `KEPT_PAUSED`.
+fn evict_port_entries(registry: &Registry, port: u16, mut should_evict: impl FnMut(&Watched) -> bool) {
+    let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
+    let mut kept = KEPT_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
+    watched.retain(|key, entry| {
+        if key.0 != port || !should_evict(entry) {
+            return true;
+        }
+        let paused = entry.store.paused();
+        if !paused.is_empty() {
+            kept.insert(key.clone(), paused);
+        }
+        false
+    });
+}
 
 fn registry() -> Arc<Registry> {
     WATCHED.get_or_init(Default::default).clone()
@@ -229,8 +253,13 @@ pub async fn watch(
 ) -> Result<tokio_watch::Receiver<DroidSessionState>, HarnessError> {
     let connection = super::daemon_client::Connection::shared(port).await?;
     feed(port, &connection);
+    let generation = connection.generation();
     let key = (port, session.to_owned());
     let rx = {
+        let fed = FED.lock().unwrap_or_else(|e| e.into_inner());
+        if fed.get(&port).copied() != Some(generation) {
+            return Err(HarnessError::Protocol("Factory daemon disconnected".into()));
+        }
         let registry = registry();
         let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
         let entry = watched.entry(key.clone()).or_insert_with(|| {
@@ -243,7 +272,7 @@ pub async fn watch(
             }
             let (tx, _) = tokio_watch::channel(store.state().clone());
             let (revisions, _) = tokio_watch::channel(0);
-            Watched { store, tx, revisions, load: Default::default(), touched: 0 }
+            Watched { store, tx, revisions, generation, load: Default::default(), touched: 0 }
         });
         entry.touched = touch();
         let rx = entry.tx.subscribe();
@@ -260,6 +289,9 @@ pub async fn watch(
         let registry = registry();
         let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
         match watched.get_mut(&key) {
+            Some(entry) if entry.generation != generation => {
+                return Err(HarnessError::Protocol("Factory daemon disconnected".into()));
+            }
             // Someone else loaded it while this waited.
             Some(entry) if entry.store.current() => return Ok(rx),
             // A cached session the daemon let go loads again: what comes
@@ -267,31 +299,39 @@ pub async fn watch(
             Some(entry) => {
                 entry.store.loading.get_or_insert_with(LoadWindow::default);
             }
-            None => {}
+            None => {
+                return Err(HarnessError::Protocol("Factory daemon disconnected".into()));
+            }
         }
     }
     let loaded = connection.load_session(session).await?;
     let older = {
         let registry = registry();
         let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
-        let mut older = false;
-        if let Some(entry) = watched.get_mut(&key) {
-            match loaded {
-                Ok(result) => {
-                    older = result["hasOlderMessages"] == true;
-                    entry.store.loaded(&result);
-                    entry.touched = touch();
-                }
-                Err(failure) => {
-                    return Err(HarnessError::Protocol(format!(
-                        "Factory daemon: {}",
-                        failure.message
-                    )));
-                }
+        let older = match watched.get_mut(&key) {
+            Some(entry) if entry.generation == generation => {
+                let older = match loaded {
+                    Ok(result) => {
+                        let older = result["hasOlderMessages"] == true;
+                        entry.store.loaded(&result);
+                        entry.touched = touch();
+                        older
+                    }
+                    Err(failure) => {
+                        return Err(HarnessError::Protocol(format!(
+                            "Factory daemon: {}",
+                            failure.message
+                        )));
+                    }
+                };
+                entry.tx.send_replace(entry.store.state().clone());
+                entry.publish_revision();
+                older
             }
-            entry.tx.send_replace(entry.store.state().clone());
-            entry.publish_revision();
-        }
+            _ => {
+                return Err(HarnessError::Protocol("Factory daemon disconnected".into()));
+            }
+        };
         evict_if_needed(&mut watched, port);
         older
     };
@@ -592,37 +632,48 @@ pub async fn remove_queued(port: u16, session: &str, request_id: &str) -> Result
 }
 
 /// Follow `connection`'s broadcast of session notifications into the
-/// watched stores, once per port; a dropped connection's feeder ends, and
-/// the next watch starts one on the new connection.
+/// watched stores, once per connection generation on `port`; a dropped or
+/// superseded connection's feeder ends without disturbing a newer generation.
 pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>) {
+    let generation = connection.generation();
+    let registry = registry();
     {
         let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
-        if fed.contains(&port) {
+        if fed.get(&port).is_some_and(|&active| active >= generation) {
             return;
         }
-        fed.push(port);
+        fed.insert(port, generation);
+        // Evict any older generation's entries on this port while preserving
+        // their paused messages in `KEPT_PAUSED` (lock order: FED -> WATCHED -> KEPT_PAUSED).
+        evict_port_entries(&registry, port, |entry| entry.generation < generation);
     }
     let mut events = connection.events();
-    let registry = registry();
     tokio::spawn(async move {
         loop {
-            match events.recv().await {
+            if !is_active_feeder(port, generation) {
+                break;
+            }
+            let event = events.recv().await;
+            if !is_active_feeder(port, generation) {
+                break;
+            }
+            match event {
                 Ok(frame) if frame["method"] == "daemon.cron.state_changed" => {
                     let sessions: Vec<String> = registry
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .keys()
-                        .filter(|(p, _)| *p == port)
-                        .map(|(_, session)| session.clone())
+                        .iter()
+                        .filter(|((p, _), entry)| *p == port && entry.generation == generation)
+                        .map(|((_, session), _)| session.clone())
                         .collect();
                     for session in sessions {
                         tokio::spawn(async move { refresh_loops(port, &session).await });
                     }
                 }
                 Ok(frame) if frame["type"] == "request" && ASKING.iter().any(|m| frame["method"] == *m) => {
-                    take_request(port, &frame);
+                    take_request(port, generation, &frame);
                 }
-                Ok(frame) => apply(&registry, port, &frame),
+                Ok(frame) => apply(&registry, port, generation, &frame),
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(missed)) => {
                     tracing::warn!(target: "zeron_harness::droid", missed, "session store fell behind the daemon");
                     // The frames it missed are gone, and one of them may be
@@ -634,7 +685,9 @@ pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>
                         let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
                         watched
                             .iter_mut()
-                            .filter(|((p, _), entry)| *p == port && entry.store.current())
+                            .filter(|((p, _), entry)| {
+                                *p == port && entry.generation == generation && entry.store.current()
+                            })
                             .filter_map(|((_, session), entry)| {
                                 entry.store.stale = true;
                                 (entry.tx.receiver_count() > 0).then(|| {
@@ -655,22 +708,16 @@ pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
             }
         }
-        FED.lock().unwrap_or_else(|e| e.into_inner()).retain(|p| *p != port);
-        // The connection is gone: what was watched loads again on the next
-        // watch, from the daemon as it is then. What a stop paused is the
-        // app's own and outlives the connection, as Factory's store does.
-        let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
-        let mut kept = KEPT_PAUSED.lock().unwrap_or_else(|e| e.into_inner());
-        watched.retain(|key, entry| {
-            if key.0 != port {
-                return true;
-            }
-            let paused = entry.store.paused();
-            if !paused.is_empty() {
-                kept.insert(key.clone(), paused);
-            }
-            false
-        });
+        // Strict lock order: FED -> WATCHED -> KEPT_PAUSED.
+        let mut fed = FED.lock().unwrap_or_else(|e| e.into_inner());
+        if fed.get(&port).copied() == Some(generation) {
+            fed.remove(&port);
+        }
+        // The connection is gone: what was watched on this generation loads
+        // again on the next watch, from the daemon as it is then. What a stop
+        // paused is the app's own and outlives the connection, as Factory's
+        // store does.
+        evict_port_entries(&registry, port, |entry| entry.generation == generation);
     });
 }
 
@@ -678,7 +725,7 @@ pub(super) fn feed(port: u16, connection: &Arc<super::daemon_client::Connection>
 /// the session (an agent's chat, "View Agent"), opening the store if nobody
 /// does yet, so it waits there until answered. The daemon doesn't send it
 /// again on this connection; a later load names it too.
-fn take_request(port: u16, frame: &Value) {
+fn take_request(port: u16, generation: u64, frame: &Value) {
     let params = &frame["params"];
     let (Some(id), Some(session), Some(method)) =
         (frame["id"].as_str(), params["sessionId"].as_str(), frame["method"].as_str())
@@ -688,23 +735,29 @@ fn take_request(port: u16, frame: &Value) {
     let Some(held) = Held::of(session, id, method, params) else {
         return;
     };
-    if hold(&registry(), port, session, held.clone()) {
+    if hold(&registry(), port, generation, session, held.clone()) {
+        return;
+    }
+    if !is_active_feeder(port, generation) {
         return;
     }
     let session = session.to_owned();
     tokio::spawn(async move {
         if let Ok(state) = watch(port, &session).await {
-            hold(&registry(), port, &session, held);
+            hold(&registry(), port, generation, &session, held);
             drop(state);
         }
     });
 }
 
-fn hold(registry: &Registry, port: u16, session: &str, held: Held) -> bool {
+fn hold(registry: &Registry, port: u16, generation: u64, session: &str, held: Held) -> bool {
     let mut watched = registry.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = watched.get_mut(&(port, session.to_owned())) else {
         return false;
     };
+    if entry.generation != generation {
+        return true;
+    }
     let asked = &mut entry.store.asked;
     asked.retain(|h| h.id != held.id);
     asked.push(held);
@@ -786,7 +839,7 @@ pub async fn answer(
     Ok(true)
 }
 
-fn apply(registry: &Registry, port: u16, frame: &Value) {
+fn apply(registry: &Registry, port: u16, generation: u64, frame: &Value) {
     if frame["method"] != "daemon.session_notification" {
         return;
     }
@@ -798,7 +851,7 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
     let key = (port, session.to_owned());
     // A cached session nobody watches follows its frames too, so it's
     // current when shown again ([`evict_if_needed`] decides when it goes).
-    if !watched.contains_key(&key) {
+    if !watched.get(&key).is_some_and(|entry| entry.generation == generation) {
         return;
     }
     let notification = &params["notification"];
@@ -807,7 +860,7 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
         // a permission another session holds that surfaces on this one.
         let relayed_here = watched
             .iter()
-            .filter(|((p, s), _)| *p == port && s != session)
+            .filter(|((p, s), entry)| *p == port && s != session && entry.generation == generation)
             .flat_map(|(_, other)| &other.store.asked)
             .filter(|held| held.surfaces.iter().any(|id| id == session))
             .count();
