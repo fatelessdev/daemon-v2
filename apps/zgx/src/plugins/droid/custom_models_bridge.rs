@@ -161,7 +161,7 @@ impl Bridge {
     /// The allowance read every `go_usage::POLL` while the window lives
     /// (GPUI's ring's poll); once, however many plugins have a Droid.
     pub(super) fn droid_go_usage(self: &Rc<Self>) {
-        if ACCOUNTS.with(|a| a.borrow().is_some()) {
+        if std::mem::replace(&mut self.droid.borrow_mut().go_poll_started, true) {
             return;
         }
         let shared = self.host.shared(go_usage::ACCOUNTS, json_value(&json!({})));
