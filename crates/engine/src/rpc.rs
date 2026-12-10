@@ -4162,7 +4162,10 @@ impl RpcService for EngineRpc {
                     .chat(&p.chat_id)
                     .ok()
                     .flatten()
-                    .filter(crate::droid_transcript::is_droid_chat);
+                    .filter(|chat| {
+                        crate::droid_transcript::is_droid_chat(chat)
+                            && chat.device_id == self.doc_host.device_id()
+                    });
                 let was_droid = droid.is_some();
                 let bare_session = p.chat_id.starts_with(crate::droid_transcript::SESSION_PREFIX);
                 let session = p.chat_id.strip_prefix(crate::droid_transcript::SESSION_PREFIX);
@@ -4204,7 +4207,7 @@ impl RpcService for EngineRpc {
                         &self.workspace,
                         move |chat| {
                             let handle = doc_host.open(&chat.id).ok()?;
-                            Some(if crate::droid_transcript::is_droid_chat(chat) {
+                            Some(if crate::droid_transcript::is_droid_chat(chat) && chat.device_id == doc_host.device_id() {
                                 crate::droid_transcript::watch(chat, &handle, workspace.clone(), uploads.clone())
                             } else {
                                 doc_messages_stream(handle.watch_messages(), handle.doc_arc(), options)

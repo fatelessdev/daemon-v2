@@ -346,7 +346,7 @@ fn fold_turns(items: Vec<Item>, view: &ThreadView, device: &str) -> Vec<SessionM
     entries
 }
 
-/// Whether `chat` reads its transcript from Droid's daemon.
+/// Whether `chat` is a Droid chat.
 pub(crate) fn is_droid_chat(chat: &Chat) -> bool {
     chat.config.as_ref().is_some_and(|c| c.harness == HarnessId::Droid)
 }
@@ -654,6 +654,7 @@ pub(crate) fn following_provider(
     use futures::StreamExt as _;
     struct Following<P> {
         chat_id: String,
+        device: String,
         droid: bool,
         stream: BoxStream<'static, serde_json::Value>,
         chats: tokio_watch::Receiver<Vec<Chat>>,
@@ -663,13 +664,22 @@ pub(crate) fn following_provider(
         look: bool,
         pick: P,
     }
-    let following = Following { chat_id, droid, stream: first, chats: workspace.watch_chats(), settled: false, look: true, pick };
+    let following = Following {
+        chat_id,
+        device: workspace.device_id().to_owned(),
+        droid,
+        stream: first,
+        chats: workspace.watch_chats(),
+        settled: false,
+        look: true,
+        pick,
+    };
     futures::stream::unfold(following, |mut f| async move {
         loop {
             if std::mem::take(&mut f.look) {
                 let chat = f.chats.borrow_and_update().iter().find(|chat| chat.id == f.chat_id).cloned();
                 if let Some(chat) = chat
-                    && provider_changed(f.droid, &chat)
+                    && provider_changed(f.droid, &chat, &f.device)
                     && let Some(next) = (f.pick)(&chat)
                 {
                     f.droid = !f.droid;
@@ -688,10 +698,10 @@ pub(crate) fn following_provider(
     .boxed()
 }
 
-/// Whether a watch picked for a chat that was (or wasn't) a Droid chat now
-/// shows the wrong transcript.
-fn provider_changed(droid: bool, chat: &Chat) -> bool {
-    is_droid_chat(chat) != droid
+/// Whether a watch picked for a chat that was (or wasn't) a local Droid chat
+/// now shows the wrong transcript.
+fn provider_changed(droid: bool, chat: &Chat, device: &str) -> bool {
+    (is_droid_chat(chat) && chat.device_id == device) != droid
 }
 
 fn stream(

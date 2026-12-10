@@ -2989,3 +2989,168 @@ async fn per_provider_accounts_are_managed_on_the_device_that_runs_the_agent() {
         assert!(!holds(&dirs.path().join(a), KEY), "A kept a copy of the key in {a}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_droid_chat_uses_doc_stream() {
+    let dirs = tempfile::tempdir().expect("tempdir");
+    let core_a = assemble(&dirs.path().join("a"), "device-a");
+
+    let chat_id = "chat-remote-droid";
+    core_a
+        .workspace
+        .create_chat(
+            chat_id,
+            None,
+            Some("device-b"),
+            Some(zeron_proto::ChatConfig {
+                harness: HarnessId::Droid,
+                model: None,
+                reasoning: None,
+                model_options: serde_json::Map::new(),
+                sandbox: SandboxLevel::WorkspaceWrite,
+                access: Default::default(),
+                plan: false,
+            }),
+            Some("/tmp/remote-project".into()),
+        )
+        .expect("create remote droid chat on A");
+    core_a
+        .workspace
+        .set_chat_harness_session(
+            chat_id,
+            "remote-droid-session-1",
+            "/tmp/remote-project",
+            Some(HarnessId::Droid),
+        );
+
+    let handle_a = core_a.doc_host.open(chat_id).expect("open synced chat doc on A");
+    handle_a
+        .write_user_message("u-1", "hello remote droid", 1_000)
+        .expect("write user message");
+    handle_a
+        .doc()
+        .push_message(&zeron_doc::SessionMessageEntry {
+            id: "droid-msg:a-1".into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![
+                zeron_doc::MessagePart::Text {
+                    id: "t0@a-1".into(),
+                    text: "reply from device-b".into(),
+                },
+                zeron_doc::MessagePart::Tool {
+                    id: "tool-1@a-1".into(),
+                    call: zeron_proto::ToolCall::ReadFile {
+                        path: "src/main.rs".into(),
+                    },
+                    is_error: false,
+                    resolved: true,
+                    output: Some("fn main() {}".into()),
+                    diff: None,
+                    preview_paths: Vec::new(),
+                    output_ref: None,
+                    output_bytes: None,
+                    diff_ref: None,
+                    diff_stats: None,
+                    subagent_ref: None,
+                    subagent_status: None,
+                    subagent_tail: None,
+                    exit_code: None,
+                    output_truncated: false,
+                    output_lines: None,
+                    review: None,
+                    chats: Vec::new(),
+                    privacy_suppressed: false,
+                    execution_key: None,
+                },
+            ],
+            created_at: 2_000,
+            device_id: "device-b".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })
+        .expect("push mirrored droid reply");
+
+    let client = zeron_rpc::memory_client(core_a.rpc_service());
+    let mut stream = client
+        .subscribe_scoped(
+            methods::WATCH_DOC_MESSAGES,
+            serde_json::json!({ "chatId": chat_id }),
+        )
+        .await
+        .expect("local WatchDocMessages on non-host device-a");
+
+    let initial = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+        .await
+        .expect("initial reset frame before timeout")
+        .expect("stream alive");
+    let update: zeron_doc::TranscriptUpdate =
+        serde_json::from_value(initial).expect("decode initial TranscriptUpdate");
+    let reset_entries = match update.frame {
+        zeron_doc::TranscriptFrame::Reset { reset } => reset,
+        other => panic!("expected initial Reset frame, got {other:?}"),
+    };
+    let ids: Vec<&str> = reset_entries.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["u-1", "droid-msg:a-1"],
+        "non-host desktop must receive mirrored droid-msg:* entries on initial reset frame"
+    );
+    assert_eq!(
+        reset_entries[1].parts.len(),
+        2,
+        "mirrored reply text and tool call must both be preserved"
+    );
+    assert!(
+        zeron_harness::droid::thread_view("remote-droid-session-1").is_none(),
+        "non-host desktop must not start a local Droid daemon watch for a remote chat"
+    );
+
+    // Metadata updates for the remote Droid chat must keep device-a on the CRDT doc stream
+    // so subsequent mirrored updates continue to stream instead of switching to droid_transcript::watch.
+    core_a
+        .workspace
+        .rename_chat(chat_id, "Updated remote Droid title")
+        .expect("rename remote droid chat");
+    core_a.workspace.set_chat_harness_session(
+        chat_id,
+        "remote-droid-session-2",
+        "/tmp/remote-project",
+        Some(HarnessId::Droid),
+    );
+    handle_a
+        .doc()
+        .push_message(&zeron_doc::SessionMessageEntry {
+            id: "droid-msg:a-2".into(),
+            role: zeron_doc::MessageRole::Assistant,
+            parts: vec![zeron_doc::MessagePart::Text {
+                id: "t0@a-2".into(),
+                text: "follow-up from device-b".into(),
+            }],
+            created_at: 3_000,
+            device_id: "device-b".into(),
+            status: Some(zeron_doc::MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })
+        .expect("push second mirrored droid reply");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let item = tokio::time::timeout_at(deadline, stream.recv())
+            .await
+            .expect("second mirrored reply before timeout")
+            .expect("stream alive");
+        if item.to_string().contains("droid-msg:a-2") {
+            break;
+        }
+    }
+    assert!(
+        zeron_harness::droid::thread_view("remote-droid-session-2").is_none(),
+        "metadata updates must not switch non-host desktop into a local Droid daemon watch"
+    );
+
+    drop(stream);
+    core_a.shutdown().await;
+}
+
