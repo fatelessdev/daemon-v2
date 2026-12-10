@@ -34,6 +34,7 @@ impl Runner {
                 session: Some(session),
                 notification,
             } if self.agent_children.contains_key(&session) => {
+                self.note_watched_frame(&session, &notification);
                 self.settle_marks(&session, &notification).await;
                 Ok(())
             }
@@ -43,6 +44,7 @@ impl Runner {
                 session: Some(session),
                 notification,
             } if session != self.session && self.watched.contains_key(&session) => {
+                self.note_watched_frame(&session, &notification);
                 if self.agents.contains(&session) {
                     self.settle_marks(&session, &notification).await;
                     // A Task subagent of the agent: Droid sends its requests
@@ -129,6 +131,20 @@ impl Runner {
             (Pending::Child(child), Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", %child, code = failure.code, "loading a subagent: {}", failure.message);
             }
+            (Pending::Watched { session, agent }, Ok(loaded)) => {
+                self.watched_loaded(&session, agent, &loaded).await?;
+            }
+            (Pending::Watched { session, .. }, Err(failure)) => {
+                self.watched_loading.remove(&session);
+                tracing::warn!(target: "zeron_harness::droid", %session, code = failure.code, "loading a watched session: {}", failure.message);
+            }
+            (Pending::AgentChild { child, agent }, Ok(loaded)) => {
+                self.agent_child_loaded(&child, &agent, &loaded);
+            }
+            (Pending::AgentChild { child, .. }, Err(failure)) => {
+                self.watched_loading.remove(&child);
+                tracing::warn!(target: "zeron_harness::droid", %child, code = failure.code, "loading an agent subagent: {}", failure.message);
+            }
             (Pending::Agents(_), Err(failure)) => {
                 tracing::warn!(target: "zeron_harness::droid", code = failure.code, "listing the lead's agents: {}", failure.message);
             }
@@ -156,11 +172,174 @@ impl Runner {
         Ok(())
     }
 
+    /// Record live notifications that arrive for a watched session or agent
+    /// child while its `load_session` is in flight so the delayed load payload
+    /// never resurrects settled prompts or overwrites newer live state.
+    fn note_watched_frame(&mut self, session: &str, n: &Value) {
+        let Some(window) = self.watched_loading.get_mut(session) else {
+            return;
+        };
+        match string(n, "type") {
+            "permission_resolved" | "ask_user_resolved" => {
+                window
+                    .settled
+                    .extend(super::super::stale_prompts::resolved_requests(n));
+            }
+            "droid_working_state_changed" => {
+                window.work_moved = true;
+            }
+            "settings_updated" => {
+                window.model_moved = true;
+            }
+            "session_token_usage_changed" => {
+                window.usage_moved = true;
+            }
+            "session_inactivity" | "session_process_exited" => {
+                window.went_inactive = true;
+            }
+            "agent_turn_completed" => {
+                window.turn_ended = true;
+                window.work_moved = true;
+            }
+            _ => {}
+        }
+    }
+
+    /// Hydrate a watched agent's or worker's `load_session` response:
+    /// runtime metadata (`WorkerActivity`, `WorkerModel`, `TokenUsage`),
+    /// pending prompts, and active Task subagents for workstream agents.
+    async fn watched_loaded(
+        &mut self,
+        session: &str,
+        agent: bool,
+        loaded: &Value,
+    ) -> Result<(), HarnessError> {
+        let window = self.watched_loading.remove(session).unwrap_or_default();
+        if !window.went_inactive {
+            if agent {
+                self.marks.loaded(session);
+            } else {
+                self.asking.loaded(session);
+            }
+        }
+        for event in Mission::worker_loaded(session, loaded) {
+            let skip = match &event {
+                AgentEvent::Mission {
+                    update: MissionUpdate::WorkerActivity { .. },
+                } => window.work_moved,
+                AgentEvent::Mission {
+                    update: MissionUpdate::WorkerModel { .. },
+                } => window.model_moved,
+                AgentEvent::Mission {
+                    update: MissionUpdate::TokenUsage { .. },
+                } => window.usage_moved,
+                _ => false,
+            };
+            if !skip {
+                self.emit(event).await?;
+            }
+        }
+        if !window.turn_ended {
+            const PENDING: [(&str, &str); 3] = [
+                ("pendingPermissions", "daemon.request_permission"),
+                ("pendingAskUserRequests", "daemon.ask_user"),
+                ("pendingPickOptionsRequests", "daemon.pick_options"),
+            ];
+            let title = self.watched.get(session).cloned().unwrap_or_default();
+            for (key, method) in PENDING {
+                for request in loaded[key].as_array().into_iter().flatten() {
+                    let Some(request_id) =
+                        request["requestId"].as_str().filter(|id| !id.is_empty())
+                    else {
+                        continue;
+                    };
+                    let own = request["sessionId"].as_str().is_none_or(|s| s == session);
+                    if !own || window.settled.contains(request_id) {
+                        continue;
+                    }
+                    let mut params = request.clone();
+                    if params["sessionId"].as_str().is_none_or(str::is_empty) {
+                        params["sessionId"] = json!(session);
+                    }
+                    if agent {
+                        if self.marks.contains(request_id) {
+                            continue;
+                        }
+                        params["agentSessionId"] = json!(session);
+                        params["agentTitle"] = json!(title);
+                        self.restored.insert(request_id.to_owned());
+                        self.mark(request_id, method, &params);
+                    } else {
+                        if self.asking.contains(request_id) {
+                            continue;
+                        }
+                        self.restored.insert(request_id.to_owned());
+                        self.request(request_id.to_owned(), method, &params)?;
+                    }
+                }
+            }
+        }
+        if agent {
+            for summary in loaded["subagentInvocations"].as_array().into_iter().flatten() {
+                let active = matches!(summary["status"].as_str(), Some("pending" | "running"));
+                if active
+                    && let Some(child) = summary["childSessionId"]
+                        .as_str()
+                        .filter(|c| !c.is_empty())
+                {
+                    self.follow_agent_child(child, session)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Hydrate pending prompts from a workstream agent's Task child
+    /// `load_session` response, attributed to the parent `agent` on the roster.
+    fn agent_child_loaded(&mut self, child: &str, agent: &str, loaded: &Value) {
+        let window = self.watched_loading.remove(child).unwrap_or_default();
+        if !window.went_inactive {
+            self.marks.loaded(child);
+        }
+        if window.turn_ended {
+            return;
+        }
+        const PENDING: [(&str, &str); 3] = [
+            ("pendingPermissions", "daemon.request_permission"),
+            ("pendingAskUserRequests", "daemon.ask_user"),
+            ("pendingPickOptionsRequests", "daemon.pick_options"),
+        ];
+        let title = self.watched.get(agent).cloned().unwrap_or_default();
+        for (key, method) in PENDING {
+            for request in loaded[key].as_array().into_iter().flatten() {
+                let Some(request_id) = request["requestId"].as_str().filter(|id| !id.is_empty())
+                else {
+                    continue;
+                };
+                let own = request["sessionId"].as_str().is_none_or(|s| s == child);
+                if !own || window.settled.contains(request_id) || self.marks.contains(request_id) {
+                    continue;
+                }
+                let mut params = request.clone();
+                if params["sessionId"].as_str().is_none_or(str::is_empty) {
+                    params["sessionId"] = json!(child);
+                }
+                params["agentSessionId"] = json!(agent);
+                params["agentTitle"] = json!(title);
+                self.restored.insert(request_id.to_owned());
+                self.mark(request_id, method, &params);
+            }
+        }
+    }
+
     /// `session`'s frame settled some of its dialogs: Droid said so (timed
     /// out, answered elsewhere, or the turn ended), or its working state moved
     /// ([`super::super::stale_prompts`]). Their cards close; nothing answers them.
     pub(super) fn settle_dialogs(&mut self, session: &str, n: &Value) {
-        for task in self.asking.settle(session, n) {
+        for (id, task) in self.asking.settle(session, n) {
+            if let Some(window) = self.watched_loading.get_mut(session) {
+                window.settled.insert(id);
+            }
             task.abort();
         }
     }
@@ -402,7 +581,11 @@ impl Runner {
         let settled = if string(n, "type") == "agent_turn_completed" {
             self.marks.take_session(session)
         } else {
-            self.marks.settle(session, n)
+            let pairs = self.marks.settle(session, n);
+            if let Some(window) = self.watched_loading.get_mut(session) {
+                window.settled.extend(pairs.iter().map(|(id, _)| id.clone()));
+            }
+            pairs.into_iter().map(|(_, v)| v).collect()
         };
         let Some(cleared) = settled.into_iter().last() else {
             return;
@@ -430,7 +613,8 @@ impl Runner {
         let Some(prompt) = Prompt::of(method, params, &origin) else {
             return;
         };
-        self.marks.open(id.to_owned(), origin, Some(prompt), params, false, waiting.clone());
+        let restored = self.restored.remove(id);
+        self.marks.open(id.to_owned(), origin, Some(prompt), params, restored, waiting.clone());
         self.dialogs.spawn(async move { waiting.set().await });
     }
 

@@ -206,11 +206,11 @@ impl<T: Counts> OpenPrompts<T> {
         }
     }
 
-    /// `session`'s frame `n`: the prompts it settles leave, and their values
-    /// come back. Droid names them (`permission_resolved`,
+    /// `session`'s frame `n`: the prompts it settles leave, and their request
+    /// ids and values come back. Droid names them (`permission_resolved`,
     /// `ask_user_resolved`), or the session's working state moved
     /// ([`Surface::settled`]); an unloaded session keeps its prompts.
-    pub(super) fn settle(&mut self, session: &str, n: &Value) -> Vec<T> {
+    pub(super) fn settle(&mut self, session: &str, n: &Value) -> Vec<(String, T)> {
         let settled: Vec<String> = match n["type"].as_str().unwrap_or_default() {
             "permission_resolved" | "ask_user_resolved" => return self.remove(session, &resolved_requests(n)),
             "droid_working_state_changed" => {
@@ -233,19 +233,22 @@ impl<T: Counts> OpenPrompts<T> {
             }
             _ => return Vec::new(),
         };
-        settled.iter().filter_map(|id| self.open.remove(id)).map(|t| t.value).collect()
+        settled
+            .into_iter()
+            .filter_map(|id| self.open.remove(&id).map(|t| (id, t.value)))
+            .collect()
     }
 
     /// Droid settled `ids`: they leave, and each session they surfaced on
     /// with nothing left open follows the rule again
     /// (`clearDrainedConcurrentPromptMarkers`, R:101687).
-    fn remove(&mut self, session: &str, ids: &[String]) -> Vec<T> {
+    fn remove(&mut self, session: &str, ids: &[String]) -> Vec<(String, T)> {
         let mut touched = vec![session.to_owned()];
         let mut values = Vec::new();
         for id in ids {
             if let Some(t) = self.open.remove(id) {
                 touched.extend(t.surfaces);
-                values.push(t.value);
+                values.push((id.clone(), t.value));
             }
         }
         for surface in touched {
@@ -267,6 +270,10 @@ impl<T: Counts> OpenPrompts<T> {
 
     pub(super) fn values(&self) -> impl Iterator<Item = &T> {
         self.open.values().map(|t| &t.value)
+    }
+
+    pub(super) fn contains(&self, id: &str) -> bool {
+        self.open.contains_key(id)
     }
 }
 

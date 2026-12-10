@@ -1070,6 +1070,9 @@ impl SessionsEngine {
     /// this device with a session; no mission, or no daemon, leaves the doc
     /// as it is.
     pub async fn reload_droid_mission(&self, chat_id: &str) {
+        if lock(&self.inner.runs).contains_key(chat_id) {
+            return;
+        }
         let Some(workspace) = self.inner.workspace() else {
             return;
         };
@@ -1087,7 +1090,8 @@ impl SessionsEngine {
 
     /// `loaded` (a `load_session`'s mission) folded into chat `chat_id`'s
     /// doc as Droid's store folds a load (`MissionUpdate::Snapshot`, which
-    /// keeps Zeron's own maps); written only when it changes something.
+    /// keeps Zeron's own maps); written only when it changes something and
+    /// no active `drive_run` owns `chat_id`'s mission container.
     pub fn fold_loaded_mission(&self, chat_id: &str, loaded: zeron_proto::mission::MissionSnapshot) {
         let Some(host) = self.inner.doc_host() else {
             return;
@@ -1095,6 +1099,10 @@ impl SessionsEngine {
         let Ok(handle) = host.open(chat_id) else {
             return;
         };
+        let runs = lock(&self.inner.runs);
+        if runs.contains_key(chat_id) {
+            return;
+        }
         let saved = handle.doc().mission();
         let mut next = saved.clone().unwrap_or_default();
         next.apply(zeron_proto::mission::MissionUpdate::Snapshot { snapshot: Box::new(loaded) });
@@ -1104,6 +1112,7 @@ impl SessionsEngine {
         if let Err(err) = handle.writer().write_mission(&next) {
             tracing::warn!(%chat_id, error = %err, "mission reload write failed");
         }
+        drop(runs);
     }
 
     pub async fn background_task_output(
@@ -10726,6 +10735,94 @@ mod tests {
         assert_eq!(now.state, MissionState::Planning, "Droid's state, not the saved one");
         assert_eq!(now.title.as_deref(), Some("Lighthouse rollout"));
         assert_eq!(now.mission_settings, saved.mission_settings, "Zeron's own fields kept");
+    }
+
+    /// Interleaving `fold_loaded_mission` (from `WATCH_MISSION` ->
+    /// `reload_droid_mission`) with an active `drive_run` never overwrites
+    /// live `MissionUpdate`s, and `drive_run` never clobbers an idle reload.
+    #[tokio::test]
+    async fn single_mission_writer_no_clobber() {
+        use super::*;
+        use zeron_proto::mission::{MissionSnapshot, MissionState, MissionUpdate, ProgressLogEntry};
+
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness {
+            feed: Mutex::new(Some(rx)),
+        }));
+        let dir = tempfile::tempdir().unwrap();
+        let core =
+            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
+                .unwrap();
+        let chat = "chat-single-writer";
+
+        // 1. Idle reload commits cleanly before any run starts.
+        let idle_loaded = MissionSnapshot {
+            state: MissionState::Planning,
+            title: Some("Idle Reload".into()),
+            progress_log: vec![ProgressLogEntry::MissionAccepted {
+                timestamp: "2026-12-01T00:00:00Z".into(),
+                title: "Idle Reload".into(),
+            }],
+            ..Default::default()
+        };
+        core.sessions.fold_loaded_mission(chat, idle_loaded);
+        let after_idle = core.doc_host.open(chat).unwrap().doc().mission().expect("idle mission");
+        assert_eq!(after_idle.state, MissionState::Planning);
+        assert_eq!(after_idle.title.as_deref(), Some("Idle Reload"));
+
+        // 2. Start an active drive_run and emit a live MissionUpdate::State(Running).
+        core.sessions
+            .dispatch(chat, HarnessId::Mock, request(), None)
+            .await
+            .unwrap();
+        feed.send(started()).unwrap();
+        feed.send(AgentEvent::Mission {
+            update: MissionUpdate::State {
+                state: MissionState::Running,
+                updated_at: Some("2026-12-01T00:01:00Z".into()),
+            },
+        })
+        .unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while core
+            .doc_host
+            .open(chat)
+            .ok()
+            .and_then(|h| h.doc().mission())
+            .map(|m| m.state)
+            != Some(MissionState::Running)
+        {
+            assert!(tokio::time::Instant::now() < deadline, "live update reached doc");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // drive_run preserved the idle reload's title instead of clobbering it.
+        let live = core.doc_host.open(chat).unwrap().doc().mission().expect("live mission");
+        assert_eq!(live.title.as_deref(), Some("Idle Reload"), "drive_run must not clobber idle reload");
+
+        // 3. A delayed/concurrent fold_loaded_mission with an older snapshot arrives
+        // while drive_run is still active: it MUST be dropped and never overwrite Running.
+        let stale_loaded = MissionSnapshot {
+            state: MissionState::AwaitingInput,
+            title: Some("Stale Reload".into()),
+            ..Default::default()
+        };
+        core.sessions.fold_loaded_mission(chat, stale_loaded);
+
+        let after_stale = core.doc_host.open(chat).unwrap().doc().mission().expect("mission");
+        assert_eq!(
+            after_stale.state,
+            MissionState::Running,
+            "active drive_run must not be overwritten by concurrent reload"
+        );
+        assert_eq!(
+            after_stale.title.as_deref(),
+            Some("Idle Reload"),
+            "stale reload must not overwrite live title"
+        );
+
+        feed.send(done(DoneStatus::Completed)).unwrap();
     }
 
     /// A Droid mission: its updates fold into the chat doc's mission (never

@@ -90,6 +90,12 @@ enum Pending {
     Agents(Option<Value>),
     /// A Task child's `load_session`, whose answer holds its messages so far.
     Child(String),
+    /// A watched agent's or worker's `load_session`, whose answer holds its
+    /// pending prompts, working state, model, usage, and active subagents.
+    Watched { session: String, agent: bool },
+    /// A workstream agent's Task child `load_session`, whose pending prompts
+    /// mark the parent `agent` on the roster.
+    AgentChild { child: String, agent: String },
     /// `list_commands`, for the composer's `/` popup.
     Commands,
     /// `list_skills`, for the same popup.
@@ -158,6 +164,10 @@ pub(super) struct Runner {
     /// subagent waiting on the person shows on its agent's row (`sGe`,
     /// R:200016).
     agent_children: HashMap<String, String>,
+    /// Live frames received for a watched session or agent child while its
+    /// `load_session` is in flight, so delayed load responses do not resurrect
+    /// settled prompts or overwrite newer live state.
+    watched_loading: HashMap<String, WatchedLoadWindow>,
     /// A turn ended while a steer was still on its way: the run waits for
     /// the turn that steer opens, and ends if the steer never lands.
     awaiting_next: Option<DoneStatus>,
@@ -174,6 +184,18 @@ pub(super) struct Runner {
     unloaded: bool,
     /// The model last reported to the engine as the one the session runs.
     reported_model: Option<String>,
+}
+
+/// Live frames observed for a watched session while its `load_session` is in
+/// flight (mirroring `LoadWindow` in `store/machine.rs`).
+#[derive(Default)]
+struct WatchedLoadWindow {
+    settled: HashSet<String>,
+    work_moved: bool,
+    model_moved: bool,
+    usage_moved: bool,
+    went_inactive: bool,
+    turn_ended: bool,
 }
 
 /// A workstream agent waiting on the person.
@@ -248,6 +270,7 @@ impl Runner {
             agents: HashSet::new(),
             marks: OpenPrompts::default(),
             agent_children: HashMap::new(),
+            watched_loading: HashMap::new(),
             awaiting_next: None,
             children: HashMap::new(),
             commands: Value::Null,
@@ -594,3 +617,6 @@ mod background_tests;
 /// (B19e, R27 note c).
 #[cfg(test)]
 mod mode_tests;
+
+#[cfg(test)]
+mod watched_tests;

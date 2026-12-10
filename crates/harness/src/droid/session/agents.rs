@@ -22,7 +22,15 @@ impl Runner {
         let id = self
             .client
             .request("daemon.load_session", json!({"sessionId": session}))?;
-        self.pending.insert(id, Pending::Other("load_session"));
+        self.watched_loading
+            .insert(session.to_owned(), WatchedLoadWindow::default());
+        self.pending.insert(
+            id,
+            Pending::Watched {
+                session: session.to_owned(),
+                agent,
+            },
+        );
         Ok(())
     }
 
@@ -148,7 +156,15 @@ impl Runner {
         self.agent_children.insert(child.to_owned(), agent.to_owned());
         self.client.observe(child);
         let id = self.client.request("daemon.load_session", json!({"sessionId": child}))?;
-        self.pending.insert(id, Pending::Other("load_session"));
+        self.watched_loading
+            .insert(child.to_owned(), WatchedLoadWindow::default());
+        self.pending.insert(
+            id,
+            Pending::AgentChild {
+                child: child.to_owned(),
+                agent: agent.to_owned(),
+            },
+        );
         Ok(())
     }
 }
