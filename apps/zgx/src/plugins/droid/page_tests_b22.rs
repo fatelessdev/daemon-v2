@@ -175,6 +175,22 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                     match op {
                         Cm::List => Ok(list(json!([first, second]))),
                         Cm::Remove { .. } => Ok(list(json!([first]))),
+                        Cm::Test { index, .. } => {
+                            let n = heard.borrow().iter().filter(|(k, _)| k == "cm_test").count();
+                            heard.borrow_mut().push(("cm_test".into(), json!(index)));
+                            if n == 0 {
+                                Ok(super::custom_models::test_result(&json!({ "ok": true, "latencyMs": 412, "modelId": "custom:Kimi-0" })))
+                            } else if n == 1 {
+                                Ok(super::custom_models::test_result(&json!({
+                                    "ok": false,
+                                    "reason": "invalid_key",
+                                    "detail": "Provider rejected ${API_KEY} (HTTP 401)",
+                                    "status": 401,
+                                })))
+                            } else {
+                                Ok(super::custom_models::test_result(&json!({ "ok": true, "latencyMs": 128, "modelId": "custom:Kimi-0" })))
+                            }
+                        }
                         Cm::Open { index } => {
                             let row = index.and_then(|i| super::custom_model_form::Summary::from_value(&[&first, &second][i as usize]));
                             *open = Editor::open(row.as_ref(), "r1");
@@ -716,6 +732,32 @@ fn custom_models_lists_droids_and_removes_one_after_asking() {
     for text in ["Kimi", "OpenAI-compatible", "kimi-k3 · https://api.example.com/v1 · ••••abcd", "glm-5 · ${OPENCODE_API_KEY}", "Anthropic", "Invalid", "Use models with your own API keys (BYOK)."] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
+    // Connection testing on list rows: valid row succeeds with latency, then
+    // renders a classified failure with `{...}` escaped safely; invalid row's
+    // Test button is disabled.
+    app.click("role:button \"Test Kimi\"");
+    assert!(app.wait_until(|a| a.tree().contains("Connected · 412 ms")), "{}", app.tree());
+    assert_eq!(asked(&told, "cm_test"), vec![json!({ "op": "cm_test", "index": 0, "model": "kimi-k3", "revision": "r1" })], "{:?}", told.borrow());
+    app.click("role:button \"Test Kimi\"");
+    assert!(app.wait_until(|a| a.tree().contains("Invalid API key · Provider rejected ${API_KEY} (HTTP 401)")), "{}", app.tree());
+    app.click("role:button \"Test glm-5\"");
+    app.frames(5);
+    assert_eq!(asked(&told, "cm_test").len(), 2, "invalid row test stays disabled: {:?}", told.borrow());
+    // Editor connection testing: enabled on untouched saved row, disabled with
+    // save-first note once edited.
+    app.click("role:button \"Edit Kimi\"");
+    assert!(app.wait_until(|a| a.tree().contains("Edit Custom Model")), "{}", app.tree());
+    assert!(!app.tree().contains("Save changes to test this connection."), "{}", app.tree());
+    app.click("#droid-cm-test");
+    assert!(app.wait_until(|a| a.tree().contains("Connected · 128 ms")), "{}", app.tree());
+    assert_eq!(asked(&told, "cm_test").len(), 3, "{:?}", told.borrow());
+    app.type_text("role:textbox \"Model\"", "-v2");
+    assert!(app.wait_until(|a| a.tree().contains("Save changes to test this connection.")), "{}", app.tree());
+    app.click("#droid-cm-test");
+    app.frames(5);
+    assert_eq!(asked(&told, "cm_test").len(), 3, "unsaved edit disables Test Connection: {:?}", told.borrow());
+    app.click("#droid-cm-back");
+    assert!(app.wait_until(|a| a.tree().contains("Custom Models · 2")), "{}", app.tree());
     // The Claude plan (deviation 223) as Factory's Model Provider Accounts
     // offer a plan: Continue with Claude adds its models, which the list
     // leaves to the account; Disconnect asks first, with Factory's words.

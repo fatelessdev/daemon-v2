@@ -318,5 +318,21 @@
     "first_message_not_available": "此话题的第一条消息不可用",
     "reply_placeholder": "回复 {name}",
     "reply": "回复"
+  },
+  "cm": {
+    "test": "测试",
+    "test_label": "测试 {name}",
+    "test_connection": "测试连接",
+    "test_connected": "已连接 · {ms} ms",
+    "test_save_first": "请先保存更改再测试连接。",
+    "test_reason": {
+      "invalid_key": "API 密钥无效",
+      "model_not_found": "未找到模型",
+      "base_url": "端点无效",
+      "rate_limited": "请求频率受限",
+      "network": "网络错误",
+      "unknown": "连接失败",
+      "stale": "配置已更改"
+    }
   }
 }

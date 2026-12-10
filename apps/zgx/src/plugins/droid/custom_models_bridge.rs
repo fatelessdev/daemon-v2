@@ -194,6 +194,12 @@ impl Bridge {
                 // Droid answers with the list as it now is (`FDo`).
                 Ok(shown(&after).await)
             }
+            Op::Test { index, model, revision } => {
+                match daemon(cm::TEST, cm::test_params(index, &model, &revision)).await {
+                    Ok(answer) => Ok(cm::test_result(&answer)),
+                    Err(error) => Ok(cm::test_error(&error)),
+                }
+            }
             // The editor opens on the list as Droid has it now (its
             // revision is what a save must name).
             Op::Open { index } => {
