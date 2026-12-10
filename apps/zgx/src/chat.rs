@@ -6265,6 +6265,7 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
 fn compact_blocks(entry: &Json) -> Option<Value> {
     let parts = entry["parts"].as_array()?;
     let streaming = entry["status"].as_str() == Some("streaming");
+    let last_ix = parts.len().saturating_sub(1);
     let said = |p: &Json| {
         p["kind"].as_str() == Some("text") && !p["text"].as_str().unwrap_or_default().trim().is_empty()
     };
@@ -6284,29 +6285,75 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
     // Daemon: a Droid review's call is no work either: its card stands where
     // it sat, out of the fold (droid_spec.rs `stands_alone`, H7).
     let card = |p: &Json| crate::droid_spec::stands_alone(p);
-    let worked_tool = |p: &Json| {
-        p["kind"].as_str() == Some("tool") && !display_tool(p) && delegating_part(p).is_none() && !card(p)
+    // Daemon: folded lead agent runs (droid_agent_group.rs, 5.11) stay out of
+    // compact "work" groups so they render open at top level, reusing
+    // blocks_of's run-splitting rule (blank reasoning does not break a run).
+    let mut agent_runs: Vec<Vec<usize>> = Vec::new();
+    let mut agent_run_of: Vec<Option<usize>> = vec![None; parts.len()];
+    let mut cur_agent: Vec<usize> = Vec::new();
+    let mut cur_class: Option<crate::droid_agent_group::AgentTool> = None;
+    let flush_agent = |agent_runs: &mut Vec<Vec<usize>>,
+                       agent_run_of: &mut [Option<usize>],
+                       cur_agent: &mut Vec<usize>,
+                       cur_class: &mut Option<crate::droid_agent_group::AgentTool>| {
+        if !cur_agent.is_empty() {
+            let group: Vec<&Json> = cur_agent.iter().map(|&ix| &parts[ix]).collect();
+            if crate::droid_agent_group::folds(&group) {
+                let run_ix = agent_runs.len();
+                for &ix in cur_agent.iter() {
+                    agent_run_of[ix] = Some(run_ix);
+                }
+                agent_runs.push(std::mem::take(cur_agent));
+            } else {
+                cur_agent.clear();
+            }
+        }
+        *cur_class = None;
+    };
+    for (ix, p) in parts.iter().enumerate() {
+        let blank_reasoning = p["kind"].as_str() == Some("reasoning")
+            && p["text"].as_str().unwrap_or_default().trim().is_empty();
+        if blank_reasoning || (display_tool(p) && display_failed_block(p, &parts[ix + 1..]).is_none()) {
+            continue;
+        }
+        let class = crate::droid_agent_group::run_class(p);
+        if class != cur_class {
+            flush_agent(&mut agent_runs, &mut agent_run_of, &mut cur_agent, &mut cur_class);
+        }
+        if let Some(c) = class {
+            cur_class = Some(c);
+            cur_agent.push(ix);
+        }
+    }
+    flush_agent(&mut agent_runs, &mut agent_run_of, &mut cur_agent, &mut cur_class);
+    let agent_fold = |ix: usize| agent_run_of[ix].is_some();
+    let worked_tool = |ix: usize, p: &Json| {
+        p["kind"].as_str() == Some("tool")
+            && !display_tool(p)
+            && delegating_part(p).is_none()
+            && !card(p)
+            && !agent_fold(ix)
     };
     let is_work = |ix: usize, p: &Json| {
-        worked_tool(p) || thought(p) || (said(p) && reply_start.is_none_or(|start| ix < start))
+        worked_tool(ix, p) || thought(p) || (said(p) && reply_start.is_none_or(|start| ix < start))
     };
-    let tools: Vec<&Json> = parts.iter().filter(|p| worked_tool(p) || thought(p)).collect();
-    if tools.is_empty() {
+    let has_work = parts.iter().enumerate().any(|(ix, p)| worked_tool(ix, p) || thought(p));
+    if !has_work {
         return None;
     }
-    // Daemon (H7): the work, parted by the review cards among it; each run
-    // that did something (a tool, a thought) folds into a group of its own
-    // where the first of it was, so the work before a card and after it
-    // keep their places. With no card, one run: Zeron's one group.
+    // Daemon (H7): the work, parted by review cards and folded lead agent runs
+    // among it; each run that did something (a tool, a thought) folds into a
+    // group of its own where the first of it was, so the work before and after
+    // keeps its place. With none, one run: Zeron's one group.
     let mut runs: Vec<Vec<usize>> = vec![Vec::new()];
     for (ix, p) in parts.iter().enumerate() {
-        if card(p) {
+        if card(p) || agent_fold(ix) {
             runs.push(Vec::new());
         } else if is_work(ix, p) {
             runs.last_mut().into_iter().for_each(|run| run.push(ix));
         }
     }
-    runs.retain(|run| run.iter().any(|&ix| worked_tool(&parts[ix]) || thought(&parts[ix])));
+    runs.retain(|run| run.iter().any(|&ix| worked_tool(ix, &parts[ix]) || thought(&parts[ix])));
     let worked = (!streaming)
         .then(|| entry["durationMs"].as_f64())
         .flatten()
@@ -6318,15 +6365,23 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
         run.iter().for_each(|&ix| run_of[ix] = Some(k));
         let last = k + 1 == runs.len();
         let run_parts: Vec<&Json> = run.iter().map(|&ix| &parts[ix]).collect();
-        let run_tools: Vec<&Json> = run_parts.iter().copied().filter(|p| worked_tool(p) || thought(p)).collect();
+        let run_tools: Vec<&Json> = run
+            .iter()
+            .copied()
+            .filter(|&ix| worked_tool(ix, &parts[ix]) || thought(&parts[ix]))
+            .map(|ix| &parts[ix])
+            .collect();
         // ("Worked for" over the reply, on its last run; each other run says
         // what it did, as a group of tools does.)
         let line = match worked {
             Some(secs) if last => format!("Worked for {}", elapsed(secs)),
             _ => group_summary(&run_tools),
         };
-        // Open while it is what the reply is writing: no card after it.
-        let tail = run.last().is_some_and(|&end| !parts[end + 1..].iter().any(card));
+        // Open while it is what the reply is writing: no card or folded agent
+        // run after it.
+        let tail = run
+            .last()
+            .is_some_and(|&end| !(end + 1..parts.len()).any(|j| card(&parts[j]) || agent_fold(j)));
         let live = streaming && last && tail;
         let first = run_parts.first().and_then(|p| p["id"].as_str()).unwrap_or_default();
         let id = if k == 0 { "work".to_owned() } else { format!("work:{first}") };
@@ -6339,8 +6394,33 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
             ("blocks", blocks_of(&run_parts, live)),
         ]));
     }
+    let agent_blocks: Vec<Value> = agent_runs
+        .iter()
+        .map(|run| {
+            let run_parts: Vec<&Json> = run.iter().map(|&ix| &parts[ix]).collect();
+            let first = run_parts[0]["id"].as_str().unwrap_or_default();
+            let group_last = *run.last().unwrap_or(&0);
+            let live = streaming && group_last == last_ix;
+            let tools: Vec<Value> = run_parts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| tool_live(p, live && i + 1 == run_parts.len()))
+                .collect();
+            let summary = crate::droid_agent_group::summary(&run_parts, streaming)
+                .unwrap_or_else(|| group_summary(&run_parts));
+            Value::record([
+                ("id", Value::from(format!("g:{first}").as_str())),
+                ("kind", Value::from("tools")),
+                ("summary", Value::from(summary.as_str())),
+                ("live", Value::Bool(live)),
+                ("open", Value::Bool(true)),
+                ("tools", Value::List(tools.into())),
+            ])
+        })
+        .collect();
     let mut out: Vec<Value> = Vec::new();
     let mut placed = vec![false; works.len()];
+    let mut placed_agents = vec![false; agent_blocks.len()];
     let mut pictures: Vec<&Json> = Vec::new();
     for (ix, part) in parts.iter().enumerate() {
         if part["kind"].as_str() == Some("image") {
@@ -6353,6 +6433,13 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
         out.extend(images_block(&mut pictures));
         if card(part) {
             out.extend(card_block(part));
+            continue;
+        }
+        if let Some(a) = agent_run_of[ix] {
+            if !placed_agents[a] {
+                out.push(agent_blocks[a].clone());
+                placed_agents[a] = true;
+            }
             continue;
         }
         if let Some(k) = run_of[ix] {
@@ -9809,6 +9896,65 @@ mod tests {
         // A lone message isn't a fold: Zeron's own line, folded once done.
         let Value::List(lone) = blocks(&entry("done", vec![send("m1", "a1")])) else { panic!("no blocks") };
         assert_eq!((text_of(&lone[0], "summary"), lone[0].field("open").is_some_and(Value::truthy)), ("Called 1 tool".to_owned(), false));
+    }
+
+    /// Daemon: folded lead agent runs stay outside compact "work" groups so
+    /// they remain open at top level; non-folding lone agent calls stay in "work".
+    #[test]
+    fn compact_blocks_keeps_lead_agent_folds_outside_work_groups() {
+        let tool = |id: &str, name: &str, input: Json, resolved: bool| {
+            json!({ "kind": "tool", "id": id, "call": { "kind": "unknown", "name": name, "input": input }, "resolved": resolved, "isError": false })
+        };
+        let spawn = |id: &str, title: &str, resolved: bool| tool(id, "SpawnAgent", json!({ "title": title }), resolved);
+        let send = |id: &str, to: &str| tool(id, "SendMessage", json!({ "sessionId": to, "message": "go" }), true);
+        let exec = |id: &str| json!({ "kind": "tool", "id": id, "call": { "kind": "exec", "command": "ls" }, "resolved": true, "isError": false });
+        let text = |id: &str, t: &str| json!({ "kind": "text", "id": id, "text": t });
+        let blank_reasoning = |id: &str| json!({ "kind": "reasoning", "id": id, "text": "   " });
+        let entry = |status: &str, parts: Vec<Json>| {
+            json!({ "id": "a", "role": "assistant", "status": status, "durationMs": 4000, "parts": parts })
+        };
+
+        // 1. Spawn-only turn with reply text: no compact "work" group, falls back to blocks.
+        let spawn_only = entry("complete", vec![spawn("s1", "Asker", true), text("t1", "DONE")]);
+        assert!(compact_blocks(&spawn_only).is_none(), "spawn-only turn falls back to blocks");
+
+        // 2. Mixed work + folded agent run (with blank reasoning inside) + work + reply text.
+        let mixed = entry("complete", vec![
+            exec("x1"),
+            spawn("s1", "Asker", true),
+            blank_reasoning("r0"),
+            spawn("s2", "Scout", true),
+            exec("x2"),
+            text("t2", "DONE"),
+        ]);
+        let Value::List(list) = compact_blocks(&mixed).expect("mixed turn has work") else { panic!("no blocks") };
+        let kinds: Vec<String> = list.iter().map(|b| text_of(b, "kind")).collect();
+        assert_eq!(kinds, ["work", "tools", "work", "text"]);
+        assert_eq!(text_of(&list[0], "summary"), "Ran 1 command");
+        assert_eq!(text_of(&list[1], "id"), "g:s1");
+        assert_eq!(text_of(&list[1], "summary"), "Started 2 agents");
+        assert!(list[1].field("open").is_some_and(Value::truthy));
+        assert!(!list[1].field("live").is_some_and(Value::truthy));
+        assert_eq!(list[1].field("tools").unwrap().list().len(), 2);
+        assert_eq!(text_of(&list[2], "summary"), "Worked for 4s");
+        assert_eq!(text_of(&list[3], "text"), "DONE");
+
+        // 3. Lone SendMessage does not fold and stays inside "work".
+        let lone_send = entry("complete", vec![exec("x1"), send("m1", "a1"), exec("x2"), text("t1", "DONE")]);
+        let Value::List(list) = compact_blocks(&lone_send).expect("lone send has work") else { panic!("no blocks") };
+        let kinds: Vec<String> = list.iter().map(|b| text_of(b, "kind")).collect();
+        assert_eq!(kinds, ["work", "text"]);
+        assert_eq!(list[0].field("tools").unwrap().list().len(), 3);
+
+        // 4. Streaming spawn after work: preceding work is not live, trailing spawn is live & open.
+        let streaming_spawn = entry("streaming", vec![exec("x1"), spawn("s1", "Asker", false)]);
+        let Value::List(list) = compact_blocks(&streaming_spawn).expect("streaming spawn has work") else { panic!("no blocks") };
+        let kinds: Vec<String> = list.iter().map(|b| text_of(b, "kind")).collect();
+        assert_eq!(kinds, ["work", "tools"]);
+        assert!(!list[0].field("live").is_some_and(Value::truthy), "work before streaming spawn is not live");
+        assert!(list[1].field("live").is_some_and(Value::truthy), "trailing streaming spawn is live");
+        assert!(list[1].field("open").is_some_and(Value::truthy));
+        assert_eq!(text_of(&list[1], "summary"), "Starting 1 agent");
     }
 
     #[test]
