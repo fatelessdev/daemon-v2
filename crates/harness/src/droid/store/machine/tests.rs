@@ -25,8 +25,13 @@ fn a_retry_shows_until_the_session_moves_again() {
 #[test]
 fn a_compaction_sets_the_cutoff_and_settings_keep_what_is_left_out() {
     let mut store = store();
-    store.notification(&json!({"type": "session_compacted", "summaryId": "sum", "removedCount": 4, "visibleBoundaryMessageId": "m9"}));
-    assert_eq!(store.state().render_cutoff.as_deref(), Some("m9"));
+    store.notification(&json!({
+        "type": "session_compacted",
+        "summaryId": "sum",
+        "removedCount": 4,
+        "visibleBoundaryMessageId": null,
+        "hiddenThroughMessageId": "m9",
+    }));
     store.notification(&json!({"type": "settings_updated", "settings": {"specModeModelId": "spec-m"}}));
     let settings = &store.state().settings;
     assert_eq!(settings.model_id.as_deref(), Some("m"));
@@ -62,10 +67,25 @@ fn the_conversation_follows_the_notifications_and_a_compaction_cuts_it() {
     store.notification(&json!({"type": "create_message", "message": message("a2", "assistant", "two")}));
     let ids = |store: &Store| store.view().pieces.into_iter().map(|p| p.id).collect::<Vec<_>>();
     assert_eq!(ids(&store), ["u1", "a1", "u2", "a2"]);
-    store.notification(&json!({"type": "session_compacted", "summaryId": "s", "removedCount": 2, "visibleBoundaryMessageId": "u2"}));
+    store.notification(&json!({
+        "type": "session_compacted",
+        "summaryId": "s",
+        "removedCount": 2,
+        "visibleBoundaryMessageId": null,
+        "hiddenThroughMessageId": "a1",
+    }));
     assert_eq!(ids(&store), ["u2", "a2"]);
+    // A later null hiddenThroughMessageId clears the cutoff even if visibleBoundaryMessageId is set.
+    store.notification(&json!({
+        "type": "session_compacted",
+        "summaryId": "s2",
+        "removedCount": 0,
+        "visibleBoundaryMessageId": "u2",
+        "hiddenThroughMessageId": null,
+    }));
+    assert_eq!(ids(&store), ["u1", "a1", "u2", "a2"]);
     store.notification(&json!({"type": "assistant_message_retracted", "messageId": "a2"}));
-    assert_eq!(ids(&store), ["u2"]);
+    assert_eq!(ids(&store), ["u1", "a1", "u2"]);
 }
 
 /// A store that missed frames loads again. Its older messages aren't in

@@ -26,10 +26,6 @@ pub struct DroidSessionState {
     /// the session shows progress again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<LlmRetry>,
-    /// The first message still shown after a compaction
-    /// (`session_compacted.visibleBoundaryMessageId`); earlier ones are hidden.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub render_cutoff: Option<String>,
     /// Tools the session is calling or running, in the order they started.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolActivity>,

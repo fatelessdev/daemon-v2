@@ -80,11 +80,6 @@ impl Bridge {
             Asked::Engine { method, params, answer } => {
                 let reply = call(method, params).await;
                 match answer {
-                    Answer::Workstreams => {
-                        let b = me.upgrade().ok_or("This plugin isn't on")?;
-                        let rows = b.droid.borrow().rows_of(&reply?);
-                        Ok(rows)
-                    }
                     Answer::History(id) => {
                         let at = me.upgrade().and_then(|b| {
                             let d = b.droid.borrow();

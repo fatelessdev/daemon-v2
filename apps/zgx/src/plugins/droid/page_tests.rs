@@ -72,7 +72,7 @@ return ui.column {
 			end
 			local lines = {}
 			for _, r in now.rows do
-				table.insert(lines, `{r.name} · {r.status_label} · {r.schedule_label}`)
+				table.insert(lines, `{r.name} · {r.tooltip} · {r.schedule_label}`)
 			end
 			if now.failed then
 				table.insert(lines, `failed: {now.failed}`)
