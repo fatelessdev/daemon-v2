@@ -566,7 +566,21 @@ impl Shown {
                     }
                 }
             }
-            let mut agents: Vec<Json> = agents.into_iter().map(|(s, n, c)| json!({ "value": s, "label": n.unwrap_or_else(|| s.clone()), "count": c })).collect();
+            for selected in &ui.agents {
+                if selected != UNASSIGNED && !agents.iter().any(|a| &a.0 == selected) {
+                    let name = sessions.get(selected).and_then(|(n, _)| n.clone());
+                    agents.push((selected.clone(), name, 0));
+                }
+            }
+            let mut agents: Vec<(String, String, usize)> = agents
+                .into_iter()
+                .map(|(s, n, c)| {
+                    let label = n.unwrap_or_else(|| s.clone());
+                    (s, label, c)
+                })
+                .collect();
+            agents.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()).then_with(|| a.1.cmp(&b.1)).then_with(|| a.0.cmp(&b.0)));
+            let mut agents: Vec<Json> = agents.into_iter().map(|(s, label, c)| json!({ "value": s, "label": label, "count": c })).collect();
             agents.push(json!({ "value": UNASSIGNED, "count": unassigned }));
             entry["agents"] = json!(agents);
             out.insert(workstream.clone(), entry);

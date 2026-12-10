@@ -10,6 +10,7 @@ local locale = require("@self/locale")
 export type Entry = {
 	label: (string | Message)?,
 	icon: Icon.Name?,
+	trail: (string | Message)?,
 	shortcut: string?,
 	on_select: (() -> ())?,
 	danger: boolean?,
@@ -76,12 +77,13 @@ end
 local function plain(list: { Entry }): { Entry }
 	local out: { Entry } = {}
 	for i, e in list do
-		local any_message = control.is_message(e.label) or control.is_message(e.confirm) or control.is_message(e.heading) or control.is_message(e.disabled)
+		local any_message = control.is_message(e.label) or control.is_message(e.confirm) or control.is_message(e.heading) or control.is_message(e.disabled) or control.is_message(e.trail)
 		if any_message then
 			local c = table.clone(e) :: any
 			c.label = control.text(e.label)
 			c.confirm = control.text(e.confirm)
 			c.heading = control.text(e.heading)
+			c.trail = control.text(e.trail)
 			if control.is_message(e.disabled) then
 				c.disabled = control.text(e.disabled)
 			end
@@ -423,6 +425,14 @@ local function build_panel(props: PanelProps): Node
 			}
 		end
 		local trail: { Node } = {}
+		if e.trail then
+			table.insert(trail, ui.text {
+				e.trail,
+				text_size = "$font.size.sm",
+				color = if enabled then "$text.tertiary" else "$text.disabled",
+				shrink = 0,
+			})
+		end
 		if e.checked and e.shortcut then
 			table.insert(trail, Menu.check(e.checked))
 		end

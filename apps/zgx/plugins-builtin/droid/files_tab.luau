@@ -38,6 +38,7 @@ local status = require("@ds/status")
 local Keys = require("./files_keys")
 local OpenFile = require("./files_open")
 local TransferBars = require("./files_bars")
+local menu_button = require("./menu_button")
 
 -- The list's Modified and Kind columns (`Aic`, `vic`: 88; Modified 104
 -- here, as zgx's cells pad 12 a side and keep the sort arrow's room, so
@@ -110,33 +111,6 @@ return function(zeron: any, droid: any)
 			send(v)
 		end)
 		return here
-	end
-
-	-- A button opening a menu under it, from its end (as the Automations
-	-- tab's filter opens its own).
-	local function menu_button(label: string, items: () -> { any }, button: { [any]: any }): Node
-		local open_at: ((x: number, y: number) -> boolean)? = nil
-		local ref = ui.ref()
-		local b = table.clone(button)
-		b.ref = ref
-		b.on_click = function()
-			local el, at = ref:peek(), open_at
-			if not (el and at) then
-				return
-			end
-			local menu_w = (ui.theme.get("zeron.menu.width") :: number?) or 232
-			local x, y, w, h = el.x or 0, el.y or 0, el.width or 0, el.height or 0
-			at(x + w - menu_w, y + h + 4)
-		end
-		return ContextMenu {
-			label = label,
-			shrink = 0,
-			hook = function(at: (x: number, y: number) -> boolean)
-				open_at = at
-			end,
-			items = items,
-			Button(b :: any),
-		}
 	end
 
 	-- The tab: `chat`, the lead's chat it's on.

@@ -638,10 +638,14 @@ fn a_workstreams_tasks_are_offered_and_laid_out_as_factorys_tasks_tab() {
     // Some: the row, its letter, its click and its key.
     *play.tasks.borrow_mut() = Some(vec![
         task("TASK-1", "Write the parser", "in_progress", "2026-12-05T10:00:00Z", json!({
+            "created_at": "2026-12-05T09:00:00Z",
             "notes": "Parse the ledger's lines",
             "links": [{ "document": { "path": "notes/plan.md" } }, { "pr_url": "https://github.com/o/r/pull/12" }],
         })),
-        task("TASK-2", "Ship the docs", "in_progress", "2026-12-05T11:00:00Z", json!({})),
+        task("TASK-2", "Ship the docs", "in_progress", "2026-12-05T11:00:00Z", json!({
+            "created_at": "2026-12-05T07:00:00Z",
+            "links": [{ "session_id": "agent-1" }],
+        })),
         task("TASK-3", "Review the API", "in_review", "2026-12-05T09:00:00Z", json!({})),
         task("TASK-4", "Old cleanup", "done", "2026-12-05T08:30:00Z", json!({})),
         task("TASK-5", "Polish the UI", "Polish the UI: blocked on design", "2026-12-05T08:40:00Z", json!({})),
@@ -709,6 +713,44 @@ fn a_workstreams_tasks_are_offered_and_laid_out_as_factorys_tasks_tab() {
     pump(&mut app, &play);
     assert!(app.wait_until(|a| a.tree().contains("\"Review the API\"")), "{}", app.tree());
     ok(&app, &told, "searched");
+
+    // Filter menu: pick "Done", assert tasks_view payload and the List, then toggle it off.
+    app.click("#droid-tasks-filter");
+    assert!(app.wait_until(|a| a.find("role:menuitemcheckbox \"Done\"").is_some()), "{}", app.tree());
+    app.click("role:menuitemcheckbox \"Done\"");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "tasks_view").last().unwrap()["statuses"], json!(["done"]));
+    assert!(app.wait_until(|a| a.tree().contains("\"Old cleanup\"") && !a.tree().contains("\"Review the API\"")), "{}", app.tree());
+    app.click("role:menuitemcheckbox \"Done\"");
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("\"Review the API\"") && a.tree().contains("\"Ship the docs\"")), "{}", app.tree());
+    app.keys("Escape");
+    app.frames(3);
+    ok(&app, &told, "filtered");
+
+    // Display menu: pick Created and Oldest first, assert tasks_view payloads and order.
+    // Updated desc: Ship the docs (11:00) before Write the parser (10:00).
+    // Created desc: Write the parser (09:00) before Ship the docs (07:00).
+    // Created asc (Oldest first): Ship the docs (07:00) before Write the parser (09:00).
+    app.click("#droid-tasks-display");
+    assert!(app.wait_until(|a| a.find("role:menuitemcheckbox \"Created\"").is_some()), "{}", app.tree());
+    app.click("role:menuitemcheckbox \"Created\"");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "tasks_view").last().unwrap()["sort"], json!("created"));
+    assert!(app.wait_until(|a| {
+        let t = a.tree();
+        t.find("\"Write the parser\"").zip(t.find("\"Ship the docs\"")).is_some_and(|(w, s)| w < s)
+    }), "{}", app.tree());
+    app.click("role:menuitemcheckbox \"Oldest first\"");
+    pump(&mut app, &play);
+    assert_eq!(asked(&told, "tasks_view").last().unwrap()["descending"], json!(false));
+    assert!(app.wait_until(|a| {
+        let t = a.tree();
+        t.find("\"Ship the docs\"").zip(t.find("\"Write the parser\"")).is_some_and(|(s, w)| s < w)
+    }), "{}", app.tree());
+    app.keys("Escape");
+    app.frames(3);
+    ok(&app, &told, "sorted");
 
     // The Board: its columns in order, Other among them, an empty one's words.
     app.click("role:radio \"Board\"");

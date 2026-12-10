@@ -1144,6 +1144,22 @@
       "list": "List",
       "board": "Board"
     },
+    "filter": {
+      "label": "Filter",
+      "status": "Status",
+      "agent": "Agent",
+      "unassigned": "Unassigned",
+      "clear": "Clear filters"
+    },
+    "sort": {
+      "display": "Display",
+      "sort_by": "Sort by",
+      "direction": "Direction",
+      "updated": "Updated",
+      "created": "Created",
+      "newest_first": "Newest first",
+      "oldest_first": "Oldest first"
+    },
     "search": {
       "placeholder": "Search tasks",
       "no_match_title": "No tasks match “{query}”",
