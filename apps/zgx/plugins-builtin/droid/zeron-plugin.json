@@ -17,6 +17,7 @@
     "models.set",
     "web",
     "files",
+    "links.open",
     "network",
     "clipboard"
   ]

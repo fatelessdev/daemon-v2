@@ -151,12 +151,43 @@ mod spec_bridge;
 /// The window's Droid, as the bridge holds it.
 pub type Window = Proxy<zgx_script::Shared, crate::engine::rpc::Watch, zgx::reactive::Effect>;
 
+/// Secondary permissions required beyond `"droid"` for privileged `droid_call` ops.
+fn required_permissions(op: &str, asked: &Json) -> &'static [&'static str] {
+    match op {
+        "folder" | "review_save" | "files_add" | "files_download" | "wt_profile_save" | "wt_profile_delete" => &["files"],
+        "review_file" => match asked["how"].as_str() {
+            Some("open") => &["files", "links.open"],
+            Some("reveal" | "download") => &["files"],
+            _ => &[],
+        },
+        "wt_delete" => &["files", "sessions.read"],
+        "ws_discard" | "wt_archive_check" => &["sessions.read"],
+        "cm_remove" | "cm_save" | "cm_claude_connect" | "cm_claude_disconnect" => &["models.set"],
+        _ => &[],
+    }
+}
+
+fn permission_denied(op: &str, perm: &str) -> String {
+    if op == "folder" && perm == "files" {
+        "This plugin wasn't allowed to choose a folder".into()
+    } else {
+        format!("This plugin wasn't allowed to run {op} without \"{perm}\"")
+    }
+}
+
 /// What a plugin asked of Droid (`droid_call`), as what answers it, or why
 /// it may not. Everything is this device's (no `targetDeviceId`: the engine
 /// serves it here).
 pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
     if !may("droid") {
         return Err("This plugin wasn't allowed to see your workstreams, missions and automations".into());
+    }
+    if let Some(op) = asked["op"].as_str() {
+        for &perm in required_permissions(op, asked) {
+            if !may(perm) {
+                return Err(permission_denied(op, perm));
+            }
+        }
     }
     match asked["op"].as_str() {
         Some("workstreams") => Ok(Asked::Engine { method: WORKSTREAMS, params: json!({}), answer: Answer::Workstreams }),
@@ -195,7 +226,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         }
         // A folder for a form's Working directory: the window's own dialog,
         // for a plugin that may also see your files.
-        Some("folder") if !may("files") => Err("This plugin wasn't allowed to choose a folder".into()),
         Some("folder") => Ok(Asked::Folder { title: asked["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Choose a Folder").to_string() }),
         // Daemon: Droid's sessions searched for the palette, and a hit opened
         // (session_search.rs).
@@ -1295,5 +1325,48 @@ mod tests {
         }
         assert_eq!(proxy.published()["workstreams"][1]["team"], "idle", "a2's live status kept");
         assert!(proxy.live.len() <= MAX_LIVE);
+    }
+
+    #[test]
+    fn privileged_droid_calls_require_secondary_permissions() {
+        let cases: &[(&str, Json, &[&str])] = &[
+            ("folder", json!({ "op": "folder", "title": "Pick" }), &["files"]),
+            ("review_save", json!({ "op": "review_save", "kind": "spec", "plan": "# Plan" }), &["files"]),
+            ("review_file open", json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "open" }), &["files", "links.open"]),
+            ("review_file reveal", json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "reveal" }), &["files"]),
+            ("review_file download", json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "download" }), &["files"]),
+            ("files_add", json!({ "op": "files_add", "workstream": "ws-1", "pick": "files" }), &["files"]),
+            ("files_download", json!({ "op": "files_download", "workstream": "ws-1", "id": "doc-1" }), &["files"]),
+            ("ws_discard", json!({ "op": "ws_discard", "chat": "c-1" }), &["sessions.read"]),
+            ("wt_profile_save", json!({ "op": "wt_profile_save", "path": "/repo", "name": "setup" }), &["files"]),
+            ("wt_profile_delete", json!({ "op": "wt_profile_delete", "path": "/repo", "id": "p-1" }), &["files"]),
+            ("wt_delete", json!({ "op": "wt_delete", "path": "/repo/wt" }), &["files", "sessions.read"]),
+            ("wt_archive_check", json!({ "op": "wt_archive_check", "chat": "c-1" }), &["sessions.read"]),
+            ("cm_remove", json!({ "op": "cm_remove", "index": 0, "model": "m", "revision": "r1" }), &["models.set"]),
+            ("cm_save", json!({ "op": "cm_save" }), &["models.set"]),
+            ("cm_claude_connect", json!({ "op": "cm_claude_connect" }), &["models.set"]),
+            ("cm_claude_disconnect", json!({ "op": "cm_claude_disconnect" }), &["models.set"]),
+        ];
+
+        for (label, asked, required) in cases {
+            let denied = call(asked, |p| p == "droid");
+            assert!(
+                denied.as_ref().is_err_and(|e| e.contains("wasn't allowed")),
+                "{label} must fail with only droid: {denied:?}"
+            );
+            // Missing any single required secondary permission must also fail.
+            for &missing in *required {
+                let partial = call(asked, |p| p == "droid" || (required.contains(&p) && p != missing));
+                assert!(
+                    partial.as_ref().is_err_and(|e| e.contains("wasn't allowed")),
+                    "{label} must fail without {missing}: {partial:?}"
+                );
+            }
+            let allowed = call(asked, |p| p == "droid" || required.contains(&p));
+            assert!(allowed.is_ok(), "{label} must succeed with droid + {required:?}: {allowed:?}");
+        }
+
+        // Read-only `review_file` with `how: "path"` still needs only `droid`.
+        assert!(call(&json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "path" }), |p| p == "droid").is_ok());
     }
 }
