@@ -49,7 +49,7 @@ impl Bridge {
             Asked::Listed(asked) => me.upgrade().map(|b| b.droid.borrow().automations.filtered(&asked)).ok_or_else(|| "This plugin isn't on".to_string()),
             Asked::Refresh => Ok(Json::Null),
             Asked::Folder { title } => {
-                let dialogs = me.upgrade().and_then(|b| b.dialogs.clone()).ok_or("This plugin isn't on")?;
+                let dialogs = me.upgrade().map(|b| b.dialogs.clone()).ok_or("This plugin isn't on")?;
                 let chosen = dialogs.open_folder(zgx_desktop::FileDialogOptions::new(title)).await.map_err(|e| e.to_string())?;
                 Ok(chosen.map(|p| Json::String(p.to_string_lossy().to_string())).unwrap_or(Json::Null))
             }

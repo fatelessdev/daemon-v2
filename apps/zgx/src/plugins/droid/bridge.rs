@@ -38,18 +38,7 @@ impl Bridge {
     /// files tab drawn (`droid_watch_files`, files_bridge.rs) and a
     /// workstream's roster shown (`droid_watch_roster`, roster_bridge.rs).
     pub(in crate::plugins) fn droid_expose(&self, id: &str) {
-        if !self.item(id).is_some_and(|i| i.may("droid")) {
-            return;
-        }
         let host = &self.host;
-        if !self.droid_exposed.borrow_mut().insert(id.to_string()) {
-            self.droid
-                .borrow_mut()
-                .shared
-                .entry(id.to_string())
-                .or_insert_with(|| host.shared(&format!("plugin.{id}.droid"), json_value(&json!({}))));
-            return;
-        }
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
         self.droid.borrow_mut().shared.insert(id.to_string(), shared);
         // (The OpenCode Go allowance, for the chip's ring: go_usage.rs.)
@@ -164,32 +153,41 @@ impl Bridge {
         });
     }
 
-    /// Tear down all Droid watches, effects, turn words, and orphaned
-    /// transfers for `plugin`, releasing every `Watch` and `Effect` outside
-    /// any `RefCell` borrow. When `remove_shared` is true (plugin unloaded or
-    /// disabled), also remove `plugin.<id>.droid` from `self.droid.shared`;
-    /// keep it when false (in-place reload).
-    pub(in crate::plugins) fn droid_forget(self: &Rc<Self>, plugin: &str, remove_shared: bool) {
-        let (was, forgotten) = {
-            let mut d = self.droid.borrow_mut();
-            let was = d.held();
-            let forgotten = d.forget_plugin(plugin);
-            if remove_shared {
-                d.shared.remove(plugin);
-            }
-            (was, forgotten)
-        };
-        drop(forgotten.watches);
-        drop(forgotten.effects);
-        self.droid_held(was, false);
-        self.droid_missions_follow();
-        self.droid_agent_requests();
-        if forgotten.words_changed {
-            self.droid_turn_words();
+    /// Tear down every Droid surface `plugin` still holds when it goes away,
+    /// delegating to the existing off paths and republishing `chat.turn_word`.
+    pub(in crate::plugins) fn droid_forget(self: &Rc<Self>, plugin: &str) {
+        let keys = self.droid.borrow().keys_of(plugin);
+        if keys.workstreams {
+            self.droid_watch(plugin, false);
         }
-        if forgotten.changed {
-            self.droid_publish();
+        if keys.automations {
+            self.droid_watch_automations(plugin, false);
         }
+        if keys.reviews {
+            self.droid_watch_reviews(plugin, false);
+        }
+        if keys.missions_page {
+            self.droid_watch_missions(plugin, false);
+        }
+        for chat in keys.sessions {
+            self.droid_watch_session(plugin, &json_value(&json!({ "chat": chat, "on": false })));
+        }
+        for workstream in keys.progress {
+            self.droid_watch_progress(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for workstream in keys.tasks {
+            self.droid_watch_tasks(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for workstream in keys.files {
+            self.droid_watch_files(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for workstream in keys.roster {
+            self.droid_watch_roster(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for chat in keys.missions {
+            self.droid_watch_mission(plugin, &json_value(&json!({ "chat": chat, "on": false })));
+        }
+        self.droid_turn_words();
     }
 
     /// A plugin's page showing the workstreams, or gone: the window's watch

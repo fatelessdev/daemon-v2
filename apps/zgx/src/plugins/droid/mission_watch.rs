@@ -86,6 +86,11 @@ impl<W> Missions<W> {
         self.shown.keys()
     }
 
+    /// Mission chats currently shown by `plugin`.
+    pub fn chats_of(&self, plugin: &str) -> Vec<String> {
+        self.shown.iter().filter(|(_, s)| s.plugins.contains(plugin)).map(|(c, _)| c.clone()).collect()
+    }
+
     fn try_for(&mut self, chat: &str) -> Option<Try> {
         self.tickets += 1;
         let ticket = self.tickets;
@@ -122,27 +127,6 @@ impl<W> Missions<W> {
             out.let_go.extend(s.watch);
         }
         out
-    }
-
-    /// Remove plugin `plugin` from every shown mission, returning dropped
-    /// watches for missions no plugin shows anymore.
-    pub fn forget_plugin(&mut self, plugin: &str) -> (Vec<W>, bool) {
-        let mut let_go = Vec::new();
-        let mut removed_any = false;
-        let chats: Vec<String> = self.shown.keys().cloned().collect();
-        for chat in chats {
-            let empty = if let Some(s) = self.shown.get_mut(&chat) {
-                removed_any |= s.plugins.remove(plugin);
-                s.plugins.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                let s = self.shown.remove(&chat).expect("held");
-                let_go.extend(s.watch);
-            }
-        }
-        (let_go, removed_any)
     }
 
     /// Try `ticket` started: held, or handed back to be dropped.

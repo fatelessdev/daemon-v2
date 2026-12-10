@@ -57,26 +57,6 @@ impl PaletteSources {
         stale
     }
 
-    /// Drop pending searches for `plugin` without changing whether `plugin`
-    /// offers a search (used before an in-place reload).
-    fn clear_waiting(&self, plugin: &str) -> Vec<String> {
-        let mut waiting = self.waiting.borrow_mut();
-        let stale: Vec<String> = waiting.iter().filter(|(_, (p, _))| p == plugin).map(|(id, _)| id.clone()).collect();
-        for id in &stale {
-            waiting.remove(id);
-        }
-        stale
-    }
-
-    /// Every plugin that currently offers a search or has a search in flight.
-    pub(super) fn plugins(&self) -> Vec<String> {
-        let mut out: BTreeSet<String> = self.offered.borrow().iter().cloned().collect();
-        for (plugin, _) in self.waiting.borrow().values() {
-            out.insert(plugin.clone());
-        }
-        out.into_iter().collect()
-    }
-
     /// A search for `plugin`: its call id, and its answer to come.
     fn ask(&self, plugin: &str) -> (String, oneshot::Receiver<Json>) {
         let n = self.seq.get() + 1;
@@ -181,23 +161,6 @@ impl Bridge {
         Ok(json_value(&Json::Array(out)))
     }
 
-    /// Forget plugin `plugin`: stop offering its palette search, drop any
-    /// waiting oneshot senders so in-flight `palette_search` calls resolve
-    /// immediately, and clear its queued calls.
-    pub(super) fn palette_forget(&self, plugin: &str) {
-        for id in self.palette.offer(plugin, false) {
-            self.take_call(plugin, &id);
-        }
-    }
-
-    /// Drop in-flight `palette_search` waiters for `plugin` before an
-    /// in-place reload, clearing their queued calls.
-    pub(super) fn palette_reset_waiting(&self, plugin: &str) {
-        for id in self.palette.clear_waiting(plugin) {
-            self.take_call(plugin, &id);
-        }
-    }
-
     /// `plugins.palette_open { plugin, row }`: a row chosen, to its plugin.
     pub(super) fn palette_open(&self, asked: &Json) {
         let (Some(plugin), Some(row)) = (asked["plugin"].as_str(), asked["row"].as_str()) else { return };
@@ -244,85 +207,9 @@ mod tests {
         assert!(rx.try_recv().is_err());
         sources.answer(&second, json!([2]));
         assert!(sources.offered.borrow().contains("droid"));
-        sources.offer("droid", false);
+        let (third, mut rx) = sources.ask("droid");
+        assert_eq!(sources.offer("droid", false), vec![third], "an unloaded plugin's ask is let go");
+        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
         assert!(sources.offered.borrow().is_empty());
-    }
-
-    #[test]
-    fn unloading_a_palette_plugin_resolves_inflight_search_and_blocks_palette_open() {
-        use std::future::Future;
-        use std::pin::Pin;
-        use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
-
-        fn noop_waker() -> Waker {
-            fn clone(_: *const ()) -> RawWaker {
-                RawWaker::new(std::ptr::null(), &VTABLE)
-            }
-            fn noop(_: *const ()) {}
-            static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
-            unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
-        }
-
-        let dir = std::env::temp_dir().join(format!("zgx-palette-unload-{}", std::process::id()));
-        let plugin_dir = dir.join("droid");
-        std::fs::create_dir_all(&plugin_dir).unwrap();
-        let entry = dir.join("root.luau");
-        std::fs::write(&entry, "return ui.column { id = \"root\" }\n").unwrap();
-        std::fs::write(plugin_dir.join("init.luau"), "return {}\n").unwrap();
-
-        let app = zgx_script::testing::TestApp::new(move |runtime| {
-            let host = zgx_script::ScriptHost::new(runtime, &entry);
-            super::super::expose_surface(&host);
-            host
-        });
-        let bridge = Bridge::headless(&app.host, app.ui.downgrade());
-
-        *bridge.items.borrow_mut() = vec![super::super::Item {
-            json: json!({
-                "id": "droid",
-                "status": "on",
-                "hash": "h1",
-                "snapshot": plugin_dir.to_string_lossy(),
-                "permissions": ["ui.add"],
-            }),
-        }];
-        bridge.apply();
-        bridge.palette_offer("droid", true);
-
-        let mut search = Box::pin(Bridge::palette_search(std::rc::Rc::downgrade(&bridge), "q".into()));
-        let waker = noop_waker();
-        let mut cx = Context::from_waker(&waker);
-
-        // First poll: registers waiter and queues `palette_search` call.
-        assert!(matches!(Pin::as_mut(&mut search).poll(&mut cx), Poll::Pending));
-        assert!(
-            bridge.calls.borrow().get("droid").is_some_and(|c| !c.list.is_empty()),
-            "expected queued palette_search call while plugin is loaded"
-        );
-
-        // Disable/unload the plugin via `apply()`: must drop the waiter and clear the queued call.
-        *bridge.items.borrow_mut() = vec![];
-        bridge.apply();
-
-        // Next poll resolves immediately with empty results (does not hang).
-        match Pin::as_mut(&mut search).poll(&mut cx) {
-            Poll::Ready(Ok(value)) => {
-                assert_eq!(super::super::value_json(&value), json!([]));
-            }
-            other => panic!("expected Ready(Ok([])), got {other:?}"),
-        }
-        assert!(
-            bridge.calls.borrow().get("droid").is_none_or(|c| c.list.is_empty()),
-            "queued palette_search call must be cleared on unload"
-        );
-
-        // `palette_open` for the unloaded plugin must not push any call.
-        bridge.palette_open(&json!({ "plugin": "droid", "row": "row-1" }));
-        assert!(
-            bridge.calls.borrow().get("droid").is_none_or(|c| c.list.is_empty()),
-            "palette_open must not push calls for an unloaded plugin"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

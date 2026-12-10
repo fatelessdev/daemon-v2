@@ -156,25 +156,12 @@ struct Gh {
 const PAGE_SETTLE_LAUNCH: std::time::Duration = std::time::Duration::from_millis(1500);
 const PAGE_SETTLE: std::time::Duration = std::time::Duration::from_millis(200);
 
-/// Task spawner wrapper that allows headless `Bridge` unit tests without a
-/// native window event loop.
-#[derive(Clone, Default)]
-struct BridgeTasks(Option<TaskSpawner>);
-
-impl BridgeTasks {
-    fn spawn(&self, future: impl std::future::Future<Output = ()> + 'static) {
-        if let Some(tasks) = &self.0 {
-            tasks.spawn(future);
-        }
-    }
-}
-
 pub struct Bridge {
     host: ScriptHost,
     page_due: Cell<bool>,
     page_published: Cell<bool>,
     network: network::Network,
-    windows: Option<WindowFactory>,
+    windows: WindowFactory,
     page: Shared,
     menus: Shared,
     requests: Shared,
@@ -185,10 +172,6 @@ pub struct Bridge {
     dirs: RefCell<Option<(PathBuf, PathBuf)>>,
     loaded: RefCell<Vec<Plugin>>,
     exposed: RefCell<HashSet<String>>,
-    /// Plugins whose Droid actions and `plugin.<id>.droid` state have been
-    /// exposed (tracked separately from `exposed` so granting `"droid"` later
-    /// exposes them on the next `apply`).
-    droid_exposed: RefCell<HashSet<String>>,
     calls: RefCell<HashMap<String, Calls>>,
     /// Daemon: the plugins' searches in the command palette
     /// (palette_sources.rs).
@@ -231,10 +214,10 @@ pub struct Bridge {
     settings: RefCell<settings::Book>,
     settings_list: Shared,
     settings_own: RefCell<HashMap<String, Shared>>,
-    dialogs: Option<zgx_desktop::FileDialogs>,
+    dialogs: zgx_desktop::FileDialogs,
     costs: RefCell<HashMap<String, Json>>,
     rewatch: RefCell<Option<zgx::task::LatestSender<()>>>,
-    tasks: BridgeTasks,
+    tasks: TaskSpawner,
     plugins_watch: RefCell<Option<crate::engine::rpc::SetUpWatch>>,
     watches: RefCell<Vec<crate::engine::rpc::SetUpWatch>>,
     pub(crate) consent: RefCell<Option<consent::Consent>>,
@@ -1028,7 +1011,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
     let bridge = Rc::new(Bridge {
         host: host.clone(),
         network: plugin_network,
-        windows: Some(cx.windows.clone()),
+        windows: cx.windows.clone(),
         page: host.shared("plugins", page_value("loading", None, &[], &[])),
         page_due: Cell::new(false),
         page_published: Cell::new(false),
@@ -1041,7 +1024,6 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         dirs: RefCell::default(),
         loaded: RefCell::default(),
         exposed: RefCell::default(),
-        droid_exposed: RefCell::default(),
         calls: RefCell::default(),
         palette: Default::default(),
         inbox: RefCell::default(),
@@ -1081,10 +1063,10 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         settings: RefCell::new(settings::Book::new(settings::storage_dir())),
         settings_list: host.shared("plugins.settings", vlist(Vec::new())),
         settings_own: RefCell::default(),
-        dialogs: Some(cx.dialogs.clone()),
+        dialogs: cx.dialogs.clone(),
         costs: RefCell::default(),
         rewatch: RefCell::default(),
-        tasks: BridgeTasks(Some(cx.tasks.clone())),
+        tasks: cx.tasks.clone(),
         plugins_watch: RefCell::default(),
         watches: RefCell::default(),
         consent: RefCell::default(),
@@ -1697,81 +1679,6 @@ fn page_value(state: &str, dirs: Option<&(PathBuf, PathBuf)>, list: &[Item], tem
 }
 
 impl Bridge {
-    #[cfg(test)]
-    pub(super) fn headless(host: &ScriptHost, ui: zgx::widgets::WeakUi) -> Rc<Self> {
-        let plugin_network = network::Network::default();
-        let bridge = Rc::new(Bridge {
-            host: host.clone(),
-            network: plugin_network,
-            windows: None,
-            page: host.shared("plugins", page_value("loading", None, &[], &[])),
-            page_due: Cell::new(false),
-            page_published: Cell::new(false),
-            menus: host.shared("plugins.menus", vlist(Vec::new())),
-            requests: host.shared("plugins.request", vlist(Vec::new())),
-            request_list: RefCell::default(),
-            request_seq: Cell::new(0),
-            state: Cell::new("ready"),
-            items: RefCell::default(),
-            dirs: RefCell::default(),
-            loaded: RefCell::default(),
-            exposed: RefCell::default(),
-            droid_exposed: RefCell::default(),
-            calls: RefCell::default(),
-            palette: Default::default(),
-            inbox: RefCell::default(),
-            item_menus: RefCell::default(),
-            toasted: RefCell::default(),
-            told: RefCell::default(),
-            templates_root: None,
-            overlay: RefCell::default(),
-            laid: RefCell::default(),
-            looking: Cell::new(false),
-            look_again: Cell::new(false),
-            chose: Cell::new(false),
-            trust: RefCell::default(),
-            failed_files: RefCell::default(),
-            broken: RefCell::default(),
-            fallbacks: RefCell::default(),
-            templates_page: host.shared("templates", Value::record([("state", Value::from("ready"))])),
-            failed_plugins: RefCell::default(),
-            list_version: RefCell::default(),
-            connection_gen: Cell::new(0),
-            plugins_watch_gen: Cell::new(0),
-            builtin_registered: Cell::new(false),
-            saw_explicit_builtin_readiness: Cell::new(false),
-            user_root_confirmed: Cell::new(false),
-            reconcile_state: RefCell::default(),
-            ui,
-            looks: looks::Cache::default(),
-            records: RefCell::default(),
-            records_effect: RefCell::default(),
-            problems: RefCell::default(),
-            pages: RefCell::default(),
-            pages_shared: host.shared("plugins.pages", vlist(Vec::new())),
-            view: RefCell::default(),
-            gh: RefCell::default(),
-            droid: RefCell::default(),
-            stores: RefCell::default(),
-            settings: RefCell::new(settings::Book::new(None)),
-            settings_list: host.shared("plugins.settings", vlist(Vec::new())),
-            settings_own: RefCell::default(),
-            dialogs: None,
-            costs: RefCell::default(),
-            rewatch: RefCell::default(),
-            tasks: BridgeTasks::default(),
-            plugins_watch: RefCell::default(),
-            watches: RefCell::default(),
-            consent: RefCell::default(),
-            reviewed: Cell::new(false),
-            remote: remote::Remote::new(host.shared("plugins.remote", remote::Remote::initial())),
-            me: RefCell::default(),
-            first_load: Cell::new(true),
-        });
-        *bridge.me.borrow_mut() = Rc::downgrade(&bridge);
-        bridge
-    }
-
     fn me(&self) -> Rc<Bridge> {
         self.me.borrow().upgrade().expect("the bridge is alive while its host is")
     }
@@ -1898,8 +1805,6 @@ impl Bridge {
     }
 
     fn forget(&self, id: &str, old: &Item, had_sidebar_filter: bool) {
-        self.palette_forget(id);
-        self.me().droid_forget(id, true);
         if let Some(calls) = self.calls.borrow_mut().get_mut(id) {
             calls.list.clear();
         }
@@ -1954,20 +1859,6 @@ impl Bridge {
             self.publish_menus();
         }
         self.gh.borrow_mut().retain(|id, _| loading.contains(id));
-        let stale_palette: Vec<String> = self.palette.plugins().into_iter().filter(|id| !loading.contains(id)).collect();
-        for id in stale_palette {
-            self.palette_forget(&id);
-        }
-        let stale_droid: Vec<String> = {
-            let d = self.droid.borrow();
-            d.known_plugins()
-                .into_iter()
-                .filter(|id| !loading.contains(id) || !self.item(id).is_some_and(|i| i.may("droid")))
-                .collect()
-        };
-        for id in stale_droid {
-            self.me().droid_forget(&id, true);
-        }
         for (id, (shared, held)) in self.stores.borrow_mut().iter_mut() {
             if !loading.contains(id) {
                 let now = store::load(id);
@@ -1989,17 +1880,14 @@ impl Bridge {
         if *self.loaded.borrow() == want {
             return;
         }
+        let gone: Vec<String> = self.loaded.borrow().iter().filter(|p| !loading.contains(&p.name)).map(|p| p.name.clone()).collect();
         *self.loaded.borrow_mut() = want.clone();
+        for name in &gone {
+            self.me().droid_forget(name);
+            self.palette_offer(name, false);
+        }
         self.host.set_plugins(want);
         if !self.first_load.get() {
-            // Reset active VM-owned Droid watches (preserving `plugin.<id>.droid`
-            // shared keys) and pending palette search waiters before reloading so
-            // reloaded Luau VMs re-register only currently mounted views.
-            let reloading: Vec<String> = self.loaded.borrow().iter().map(|p| p.name.clone()).collect();
-            for id in &reloading {
-                self.me().droid_forget(id, false);
-                self.palette_reset_waiting(id);
-            }
             self.reload();
         }
     }
@@ -2670,7 +2558,6 @@ impl Bridge {
 
     fn expose(&self, id: &str) {
         if !self.exposed.borrow_mut().insert(id.to_string()) {
-            self.droid_expose(id);
             return;
         }
         let host = &self.host;
@@ -3660,7 +3547,7 @@ impl Bridge {
                 let me = me.clone();
                 async move {
                     let asked = value_json(&asked);
-                    let dialogs = me.upgrade().and_then(|b| b.dialogs.clone()).ok_or("The window closed")?;
+                    let dialogs = me.upgrade().map(|b| b.dialogs.clone()).ok_or("The window closed")?;
                     let title = asked["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Choose a Folder").to_string();
                     let chosen = dialogs.open_folder(zgx_desktop::FileDialogOptions::new(title)).await.map_err(|e| e.to_string())?;
                     let Some(path) = chosen else { return Ok(Value::Nil) };
@@ -5130,87 +5017,6 @@ mod tests {
                 "shadowed user plugin ({user_name}) must NEVER allow loopback access for built-in"
             );
         }
-    }
-
-    #[test]
-    fn droid_surface_is_exposed_only_to_plugins_with_droid_permission() {
-        let dir = std::env::temp_dir().join(format!("zgx-droid-perm-gate-{}", std::process::id()));
-        let plugin_dir = dir.join("plain");
-        std::fs::create_dir_all(&plugin_dir).unwrap();
-        let entry = dir.join("root.luau");
-        std::fs::write(&entry, "return ui.column { id = \"root\" }\n").unwrap();
-        std::fs::write(
-            plugin_dir.join("init.luau"),
-            "pcall(function() ui.invoke(\"plugin.plain.droid_watch\", true) end)\n",
-        )
-        .unwrap();
-
-        let app = zgx_script::testing::TestApp::new(move |runtime| {
-            let host = ScriptHost::new(runtime, &entry);
-            expose_surface(&host);
-            host
-        });
-        let bridge = Bridge::headless(&app.host, app.ui.downgrade());
-        bridge.first_load.set(false);
-
-        // 1. Plugin without "droid" permission: no `plugin.<id>.droid` shared key,
-        //    not in `droid_exposed`, and `plugin.plain.droid_watch` is not registered.
-        *bridge.items.borrow_mut() = vec![Item {
-            json: json!({
-                "id": "plain",
-                "status": "on",
-                "hash": "h1",
-                "snapshot": plugin_dir.to_string_lossy(),
-                "permissions": ["ui.add"],
-            }),
-        }];
-        bridge.apply();
-        app.frames(2);
-        assert!(
-            !bridge.droid.borrow().shared.contains_key("plain"),
-            "non-droid plugin must not get plugin.<id>.droid shared state"
-        );
-        assert!(
-            !bridge.droid_exposed.borrow().contains("plain"),
-            "non-droid plugin must not be marked droid_exposed"
-        );
-        assert!(
-            bridge.exposed.borrow().contains("plain"),
-            "plugin should still have its normal surface exposed"
-        );
-        assert!(
-            bridge.droid.borrow().watching.is_empty(),
-            "non-droid plugin must not be able to activate droid_watch"
-        );
-
-        // 2. Grant "droid" permission and re-apply: Droid surface is now exposed
-        //    even though `plain` was already in `bridge.exposed`, and its plugin
-        //    can now invoke `plugin.plain.droid_watch`.
-        *bridge.items.borrow_mut() = vec![Item {
-            json: json!({
-                "id": "plain",
-                "status": "on",
-                "hash": "h1",
-                "snapshot": plugin_dir.to_string_lossy(),
-                "permissions": ["ui.add", "droid"],
-            }),
-        }];
-        bridge.apply();
-        app.frames(2);
-        assert!(
-            bridge.droid.borrow().shared.contains_key("plain"),
-            "granting droid permission must expose plugin.<id>.droid"
-        );
-        assert!(
-            bridge.droid_exposed.borrow().contains("plain"),
-            "granting droid permission must record plugin in droid_exposed"
-        );
-        assert!(
-            bridge.droid.borrow().watching.contains("plain"),
-            "plugin.plain.droid_watch must now be registered and active"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

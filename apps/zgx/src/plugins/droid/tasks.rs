@@ -440,27 +440,6 @@ impl Shown {
         }
     }
 
-    /// Remove plugin `plugin` from every shown workstream's Tasks tab.
-    pub fn forget_plugin(&mut self, plugin: &str) -> bool {
-        let mut removed = false;
-        let mut emptied = Vec::new();
-        self.showing.retain(|workstream, plugins| {
-            removed |= plugins.remove(plugin);
-            if plugins.is_empty() {
-                emptied.push(workstream.clone());
-                false
-            } else {
-                true
-            }
-        });
-        for workstream in emptied {
-            if let Some(v) = self.views.get_mut(&workstream) {
-                v.1.clear();
-            }
-        }
-        removed
-    }
-
     /// Workstream `workstream`'s view as the tab set it (`{ layout?, query?,
     /// statuses?, agents?, open?, sort?, descending? }`); an unknown value
     /// is refused.

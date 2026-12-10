@@ -238,23 +238,6 @@ impl Files {
         }
     }
 
-    /// Remove plugin `plugin` from every drawn Shared files tab, returning
-    /// the workstreams that no plugin draws anymore.
-    pub fn forget_plugin(&mut self, plugin: &str) -> (Vec<String>, bool) {
-        let mut removed = false;
-        let mut emptied = Vec::new();
-        self.showing.retain(|workstream, plugins| {
-            removed |= plugins.remove(plugin);
-            if plugins.is_empty() {
-                emptied.push(workstream.clone());
-                false
-            } else {
-                true
-            }
-        });
-        (emptied, removed)
-    }
-
     /// The folders to read: each drawn tab's, at the shown pace (none
     /// otherwise: 5.25 Q8).
     pub fn wanted(&self, listing: Option<&Json>) -> HashMap<String, Pace> {

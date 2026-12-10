@@ -115,7 +115,7 @@ impl Bridge {
 /// the save dialog, where Factory's browser download saves to the download
 /// folder): `{ path }`, or null when none was chosen.
 async fn save(me: &Weak<Bridge>, name: &str, contents: &[u8]) -> Result<Json, String> {
-    let dialogs = me.upgrade().and_then(|b| b.dialogs.clone()).ok_or("This plugin isn't on")?;
+    let dialogs = me.upgrade().map(|b| b.dialogs.clone()).ok_or("This plugin isn't on")?;
     let chosen = dialogs.save_file(zgx_desktop::FileDialogOptions::new("Download").file_name(name)).await.map_err(|e| e.to_string())?;
     let Some(path) = chosen else { return Ok(Json::Null) };
     std::fs::write(&path, contents).map_err(|e| e.to_string())?;

@@ -382,6 +382,11 @@ impl<W, E> Sessions<W, E> {
         self.chats.values().flat_map(|w| &w.plugins)
     }
 
+    /// Chats currently shown by `plugin`.
+    pub fn chats_of(&self, plugin: &str) -> Vec<String> {
+        self.chats.iter().filter(|(_, w)| w.plugins.contains(plugin)).map(|(c, _)| c.clone()).collect()
+    }
+
     /// Whether any plugin shows chat `chat` (the Droid plugin watches every
     /// chat on show, status_line.luau): the roster's unread mark reads it.
     pub fn shown(&self, chat: &str) -> bool {
@@ -401,37 +406,6 @@ impl<W, E> Sessions<W, E> {
             return false;
         }
         self.words.say(plugin, chat, word)
-    }
-
-    /// Remove plugin `plugin` from every shown chat and every turn word it
-    /// spoke; returns dropped watches, dropped `following` effects (when no
-    /// shown chats remain), whether `chat.turn_word` moved, and whether
-    /// published session state moved.
-    pub fn forget_plugin(&mut self, plugin: &str) -> (Vec<W>, Vec<E>, bool, bool) {
-        let mut watches = Vec::new();
-        let mut changed = false;
-        let chats: Vec<String> = self.chats.keys().cloned().collect();
-        for chat in chats {
-            let empty = if let Some(w) = self.chats.get_mut(&chat) {
-                w.plugins.remove(plugin);
-                w.plugins.is_empty()
-            } else {
-                false
-            };
-            if empty {
-                let w = self.chats.remove(&chat).expect("held");
-                changed |= (w.target.is_some() && w.state.is_some()) || w.antigravity;
-                watches.extend(w.watch);
-            }
-        }
-        let effects = if self.chats.is_empty() { std::mem::take(&mut self.following) } else { Vec::new() };
-        let words_changed = self.words.forget_plugin(plugin);
-        (watches, effects, words_changed, changed)
-    }
-
-    /// Every plugin that currently holds a `chat.turn_word` entry.
-    pub fn word_plugins(&self) -> impl Iterator<Item = &String> {
-        self.words.0.values().flat_map(|said| said.keys())
     }
 
     /// The window's `chat.turn_word`: `{ [chat] = { text?, spinner, live? } }`,
@@ -538,15 +512,6 @@ impl Words {
         if said.is_empty() {
             self.0.remove(chat);
         }
-        had
-    }
-
-    fn forget_plugin(&mut self, plugin: &str) -> bool {
-        let mut had = false;
-        self.0.retain(|_, said| {
-            had |= said.remove(plugin).is_some();
-            !said.is_empty()
-        });
         had
     }
 
@@ -798,35 +763,5 @@ mod tests {
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false }, "working": true } }), "working: it has messages now");
         s.heard("droid", t.ticket, &frame("idle", None));
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }), "and the note doesn't come back");
-    }
-
-    #[test]
-    fn forget_plugin_clears_only_the_unloaded_plugins_watches_and_words() {
-        let mut s: Sessions<&str, &str> = Sessions::default();
-        let c = chats("here");
-        let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
-        assert!(s.started("droid", t.ticket, "w").is_none());
-        assert!(s.heard("droid", t.ticket, &frame("thinking", None)));
-        s.following.push("f");
-        s.show("other", "droid", true, Some("here"), &c);
-        assert!(s.say("droid", "droid", Some(json!({ "text": "Droid word", "spinner": true }))));
-        assert!(s.say("other", "droid", Some(json!({ "text": "Other word", "spinner": false }))));
-
-        // Forgetting "droid" removes its word and watch interest while keeping "other".
-        let (watches, effects, words_changed, changed) = s.forget_plugin("droid");
-        assert!(watches.is_empty(), "watch stays alive while another plugin shows the chat");
-        assert!(effects.is_empty(), "following stays alive while another plugin shows the chat");
-        assert!(words_changed);
-        assert!(!changed, "published session state stays unchanged while another plugin shows the chat");
-        assert_eq!(s.words(|_| true), json!({ "droid": { "text": "Other word", "spinner": false } }));
-
-        // Forgetting "other" drops the watch, clears words, and returns following effects.
-        let (watches, effects, words_changed, changed) = s.forget_plugin("other");
-        assert_eq!(watches, vec!["w"]);
-        assert_eq!(effects, vec!["f"]);
-        assert!(words_changed);
-        assert!(changed);
-        assert_eq!(s.words(|_| true), json!({}));
-        assert!(s.showing().next().is_none());
     }
 }
