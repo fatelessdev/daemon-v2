@@ -151,12 +151,34 @@ mod spec_bridge;
 /// The window's Droid, as the bridge holds it.
 pub type Window = Proxy<zgx_script::Shared, crate::engine::rpc::Watch, zgx::reactive::Effect>;
 
+/// Extra permission required beyond `"droid"` for privileged `droid_call` ops.
+const EXTRA_PERMISSION: &[(&str, &str)] = &[
+    ("review_save", "files"),
+    ("review_file", "files"),
+    ("files_add", "files"),
+    ("files_download", "files"),
+    ("wt_profile_save", "files"),
+    ("wt_profile_delete", "files"),
+    ("wt_delete", "files"),
+    ("cm_remove", "models.set"),
+    ("cm_save", "models.set"),
+    ("cm_claude_connect", "models.set"),
+    ("cm_claude_disconnect", "models.set"),
+];
+
 /// What a plugin asked of Droid (`droid_call`), as what answers it, or why
 /// it may not. Everything is this device's (no `targetDeviceId`: the engine
 /// serves it here).
 pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
     if !may("droid") {
         return Err("This plugin wasn't allowed to see your workstreams, missions and automations".into());
+    }
+    if let Some(op) = asked["op"].as_str() {
+        if let Some(&(_, perm)) = EXTRA_PERMISSION.iter().find(|&&(k, _)| k == op) {
+            if !may(perm) {
+                return Err(format!("This plugin wasn't allowed to run {op} without \"{perm}\""));
+            }
+        }
     }
     match asked["op"].as_str() {
         // A Workstreams row pressed: its lead's chat (`Proxy::opening`).
@@ -986,6 +1008,26 @@ mod tests {
         let both = |p: &str| p == "droid" || p == "files";
         assert_eq!(call(&json!({ "op": "folder", "title": " Working directory " }), both).unwrap(), Asked::Folder { title: "Working directory".into() });
         assert_eq!(call(&json!({ "op": "folder" }), both).unwrap(), Asked::Folder { title: "Choose a Folder".into() });
+        // Each privileged op also needs its extra permission.
+        for (asked, perm) in [
+            (json!({ "op": "review_save", "kind": "spec", "plan": "# Plan" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "open" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "reveal" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "download" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "path" }), "files"),
+            (json!({ "op": "files_add", "workstream": "ws-1", "pick": "files" }), "files"),
+            (json!({ "op": "files_download", "workstream": "ws-1", "id": "doc-1" }), "files"),
+            (json!({ "op": "wt_profile_save", "path": "/repo", "name": "setup" }), "files"),
+            (json!({ "op": "wt_profile_delete", "path": "/repo", "id": "p-1" }), "files"),
+            (json!({ "op": "wt_delete", "path": "/repo/wt" }), "files"),
+            (json!({ "op": "cm_remove", "index": 0, "model": "m", "revision": "r1" }), "models.set"),
+            (json!({ "op": "cm_save" }), "models.set"),
+            (json!({ "op": "cm_claude_connect" }), "models.set"),
+            (json!({ "op": "cm_claude_disconnect" }), "models.set"),
+        ] {
+            assert!(call(&asked, ok).unwrap_err().contains("wasn't allowed"), "{asked}");
+            assert!(call(&asked, |p| p == "droid" || p == perm).is_ok(), "{asked} with {perm}");
+        }
         // An action reads the automations again; a read or a rule doesn't.
         let acts = |op: &str, extra: Json| {
             let mut a = json!({ "op": op, "id": "n" });

@@ -88,11 +88,11 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
                 store.set(json_value(&now));
             });
         }
-        let (asks, play) = (heard.clone(), play.clone());
+        let (asks, play, may) = (heard.clone(), play.clone(), item.clone());
         host.async_action("plugin.droid.droid_call", move |v: Value| {
             let v = value_json(&v);
             asks.borrow_mut().push(("droid_call".into(), v.to_string()));
-            let answer = match super::call(&v, |p| p == "droid") {
+            let answer = match super::call(&v, |p| may.may(p)) {
                 Ok(super::Asked::Files(op)) => {
                     play.ops.borrow_mut().push(op);
                     Ok(Json::Null)

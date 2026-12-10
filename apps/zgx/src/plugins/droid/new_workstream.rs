@@ -341,6 +341,9 @@ impl Launches {
     pub fn begin(&mut self, chat: &str, form: Form) {
         self.by_chat.insert(chat.to_string(), Launch { step: Step::Connect, failed: None, form });
     }
+    pub fn has(&self, chat: &str) -> bool {
+        self.by_chat.contains_key(chat)
+    }
     pub fn step(&mut self, chat: &str, step: Step) {
         if let Some(l) = self.by_chat.get_mut(chat) {
             l.step = step;
