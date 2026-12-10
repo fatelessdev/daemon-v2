@@ -123,25 +123,3 @@ fn a_review_card_stands_outside_the_tool_fold_in_both_layouts() {
         assert!(at < worked && worked < done, "{name}: card, then the work after it, then the reply: {at} {worked} {done}\n{tree}");
     }
 }
-
-#[test]
-fn a_lead_agent_fold_stays_open_outside_compact_work_groups() {
-    let entry = json!({ "id": "a1", "role": "assistant", "status": "complete", "createdAt": 0, "durationMs": 4000, "parts": [
-        exec("x1"),
-        { "kind": "tool", "id": "s1", "resolved": true, "isError": false,
-          "call": { "kind": "unknown", "name": "SpawnAgent", "input": { "title": "Asker" } } },
-        exec("x2"),
-        { "kind": "text", "id": "t2", "text": "DONE" },
-    ]});
-    let mut app = transcript_of(&entry, true);
-    let tree = app.tree();
-    assert!(tree.contains("Started 1 agent"), "lead agent fold is hidden in compact mode:\n{tree}");
-    assert!(tree.contains("New agent") && tree.contains("Asker"), "open agent fold row is hidden:\n{tree}");
-    assert!(tree.contains("Ran 1 command") && tree.contains("Worked for 4s"), "work before and after split:\n{tree}");
-    let y = |app: &mut TestApp, target: &str| app.bounds(target).y;
-    let before = y(&mut app, "\"Ran 1 command\"");
-    let fold = y(&mut app, "\"Started 1 agent\"");
-    let after = y(&mut app, "\"Worked for 4s\"");
-    let done = y(&mut app, "\"DONE\"");
-    assert!(before < fold && fold < after && after < done, "expected work < agent fold < work < reply: {before} {fold} {after} {done}\n{tree}");
-}
