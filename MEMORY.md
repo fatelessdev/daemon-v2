@@ -66,6 +66,7 @@ Rules for this file (the user, 2026-11-10):
 - [answer-before-acting](#answer-before-acting): When the user's message holds questions, answer them in text first, then run commands or edit files (2026-12-05)
 - [niri-blur-race](#niri-blur-race): niri 26.04 (8ed0da4) keeps a window's old blur when the change arrives while a frame is in flight; Settings → Glass picks hit it, a relaunch applies them
 - [droid-update-2026-12](#droid-update-2026-12): The Droid 1.28.0 update, merged into daemon/droid 2026-12-05 before the user's in-app try (their call); the user confirmed the thread choices in deviation 256
+- [stitch-loop-audit](#stitch-loop-audit): Auditing the Stitch Loop software factory's issues (2026-12-10): one fresh Sonnet-high agent per issue, a fixed brief, runnable checks; state in stitch-loop/audit/PROGRESS.md
 
 ## pwsh7-audit-gate
 
@@ -456,6 +457,8 @@ Seam 2 in `references/factory-parity-ranking.md` was decided by the user on 2026
 
 Created 2026-11-05 at the user's request so cloud sessions can work on Daemon: https://github.com/fatelessdev/daemon-v2 (private). `origin` = that repo; `upstream` = zeronsh/zeron (push disabled). Pushed `daemon/droid` (default branch, cloud sessions start there) and `main` (plain Zeron). The `archive/*`, `daemon/theme-packs` and `droid/upstream` branches are local only. gh CLI is signed in as `fatelessdev`.
 
+GitHub Actions is turned off in the repo's settings (2026-12-10, the user). Zeron's `.github/workflows` stay in the tree untouched so upstream merges don't conflict; don't delete them. If a PR shows stale failed checks, `gh run delete <id>` clears them.
+
 The repo must stay private: `references/re/factory-re.zip` holds Factory's app code. references/ is tracked; nested clones and bulk eval data are excluded via `.git/info/exclude`. Related: [[commit-after-in-app-test]].
 
 ## commit-after-in-app-test
@@ -838,3 +841,27 @@ Evidence (`WAYLAND_DEBUG=1`): Daemon sent `get_background_effect` + `set_blur_re
 **How to apply:** proceed with the 1.28.0 import, MessageUser threads and the install without asking again; explain a question in plain words before asking it (the user couldn't tell what "the lead's own doc requests" meant).
 
 Later the same day the user said to merge `droid-1.27` into `daemon/droid` now and try it in the app afterwards (an exception to [[commit-after-in-app-test]] for this update), to remove the timing-test leftovers, and to delete the `daemon-tsc-base` worktree. Merged as a fast-forward to 3726d434a. The user then confirmed deviation 256's thread choices: thread in a panel tab, waiting questions answered in the question box, reply box closes after sending ("cool"); for quote-reply they pointed at Daemon's own select-and-quote (which fills the chat's message box, not the thread's). The user also wondered whether MessageUser threads fit a single user; Factory ships them for one person talking to their lead, so they stay.
+
+## stitch-loop-audit
+
+*project*
+
+2026-12-10: the user set up Stitch Loop (an external 24/7 "software factory", `stitch` CLI 0.14.0, workspace bound in the untracked `.stitch.json`) and asked for an audit of every issue it raises: is it true, how good is each solution, and which to pick (or our own, with the extra changes listed). The CLI can't start a build (no task endpoint in `stitch api --schema`), so worth-doing items go in `stitch-loop/START-THESE-SOLUTIONS.md` (git-excluded folder). The user's choices: one loop and one issue at a time; Sonnet does the grunt work so the orchestrator's context doesn't rot; "ignore hydrogen" (Gemini 4 Hydrogen via agy is not used here). The model bake-off on issue 1.1 (`stitch-loop/audit/BAKEOFF.md`) picked Sonnet 5.5 high: the most correct and the cheapest per issue (about $1 API-equivalent; Haiku max cost more, because its prompts passed Haiku 5.5's 100K price tier).
+
+**Why:** the factory's claims are often right on code lines but wrong on premises (e.g. Factory features behind off-by-default Statsig flags, Wayland limits, things the user already parked), so every verdict needs proof.
+**How to apply:** read `stitch-loop/audit/PROGRESS.md` and `BRIEF.md`; continue the next issue in order; run `finish-issue.py` after each; never build fixes from this audit without the user's go-ahead.
+
+Later on 2026-12-10, the user's goal: Stitch does all the heavy work (code, rebases, specs) and we only audit and verify, to keep token use low. The 18 started solutions came back as PRs #1–#19 on `fatelessdev/daemon-v2` (#8 is Dependabot). The whole cycle, checked facts and next steps are in `stitch-loop/WORKFLOW.md`, adapted from `~/hackbot/stitch-loops/WORKFLOW.md`. The Stitch docs are saved in `stitch-loop/docs/`, with the index in `docs/llms.txt`. The user's loop (2026-12-10):
+- Fix a solution's gaps by editing that solution's spec (API PATCH or the UI pencil), then press Start. Don't change Stitch's workspace skills and don't wait for the PR to send the audit as comments.
+- We fix gaps and conflicts of about 10–20 lines ourselves, so we don't get stuck in a review loop. Bigger ones go back to Stitch in one PR comment.
+- The user approves each merge wave.
+- Archive an insight only after 3 straight review rounds call it false.
+- On 2026-12-11 the user added:
+  - Edit specs through the API whenever possible.
+  - Always review the PR too.
+  - Skill changes are allowed, but only with the user's approval each time.
+  - Comment on all 18 open PRs with the audit findings and review feedback.
+  - Once the open PRs are done, do 2.7, 2.8 and 3.9 (PATCH the spec, then Start).
+  - Don't review a PR before commenting: post the audit findings first, and review only after Stitch pushes its fixes (PR #1 got a push and a reply about 5 minutes after the comment).
+- Reviews run in the worktree `../daemon-train`. It reuses the main checkout's cargo targets through `CARGO_TARGET_DIR`, and has links to `references/re/*-re` and `stitch-loop`. The brief is `stitch-loop/audit/REVIEW-BRIEF.md`.
+- Wave 1 merged on 2026-12-11 (all 18 PRs, head 4429967f1): `stitch-loop/audit/train/merge.sh <pr>` squash-merges a PR pinned to its head, with a `Verified:` line. When several PRs add the same deviation row, merge base into the later PR branch and renumber its row (that time: 258, 259, 260). `references/factory-deviations.md` has CRLF line endings, so edit it with `newline=''` or the whole file shows as changed. 2.7, 2.8 and 3.9 have patched specs (`train/specs/`) and still need Start in the Stitch UI; the links are in `train/specs/START-LINKS.md`.
