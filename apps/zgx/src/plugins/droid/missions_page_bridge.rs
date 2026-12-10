@@ -111,7 +111,7 @@ impl Bridge {
 
     /// The list read again while the page shows: one read on its way at a
     /// time, at most one more wanted after it.
-    fn droid_missions_list(self: &Rc<Self>) {
+    pub(super) fn droid_missions_list(self: &Rc<Self>) {
         let ticket = {
             let mut d = self.droid.borrow_mut();
             if d.missions_page.watching.is_empty() {

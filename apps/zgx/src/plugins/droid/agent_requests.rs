@@ -142,6 +142,22 @@ impl<W> AgentRequests<W> {
         }
     }
 
+    /// The engine reconnected: wake every watched agent with no live watch,
+    /// resetting its backoff and bumping its ticket so sleeping timers no-op.
+    pub fn reconnect(&mut self) -> Vec<Try> {
+        let mut tries = Vec::new();
+        for (session, w) in &mut self.watched {
+            if w.watch.is_some() {
+                continue;
+            }
+            w.again.heard();
+            self.tickets += 1;
+            w.ticket = self.tickets;
+            tries.push(Try { session: session.clone(), ticket: w.ticket, target: w.target.clone() });
+        }
+        tries
+    }
+
     /// The wait after try `ticket` ended passed: the next try, unless the
     /// agent went or a newer try is on its way.
     pub fn again(&mut self, session: &str, ticket: u64) -> Option<Try> {

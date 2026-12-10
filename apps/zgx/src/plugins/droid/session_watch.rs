@@ -298,6 +298,16 @@ impl<W, E> Sessions<W, E> {
         Some((w.target.clone()?, command.seq))
     }
 
+    /// Daemon: taking command `seq` failed; step `taken` back so the next
+    /// frame tries again, when no newer command has been taken since.
+    pub fn untake(&mut self, chat: &str, seq: u64) {
+        if let Some(w) = self.chats.get_mut(chat)
+            && w.taken == seq
+        {
+            w.taken = seq.saturating_sub(1);
+        }
+    }
+
     /// Daemon: `event` told to the plugins showing chat `chat` (`id` added,
     /// the oldest dropped past `EVENTS`): whether what's published moved.
     pub fn event(&mut self, chat: &str, mut event: Json) -> bool {
@@ -339,6 +349,25 @@ impl<W, E> Sessions<W, E> {
             Some(w) if w.ticket == Some(ticket) => (Some(w.again.ended()), w.watch.take()),
             _ => (None, None),
         }
+    }
+
+    /// The engine reconnected: wake every watched chat with no live watch,
+    /// resetting its backoff and bumping its ticket so sleeping timers no-op.
+    pub fn reconnect(&mut self) -> Vec<Try> {
+        let chats: Vec<String> = self
+            .chats
+            .iter()
+            .filter(|(_, w)| w.watch.is_none() && w.target.is_some())
+            .map(|(chat, _)| chat.clone())
+            .collect();
+        let mut tries = Vec::new();
+        for chat in chats {
+            if let Some(w) = self.chats.get_mut(&chat) {
+                w.again.heard();
+            }
+            tries.extend(self.try_for(&chat));
+        }
+        tries
     }
 
     /// The wait passed after try `ticket` ended: the next try, unless the
@@ -738,6 +767,10 @@ mod tests {
         s.heard("droid", t.ticket, &with(json!({ "seq": 1, "name": "compress", "removed": 3 })));
         assert_eq!(s.to_take("droid"), Some((Target { session: "s-1".into(), device: None }, 1)));
         assert_eq!(s.to_take("droid"), None, "taken once");
+        s.untake("droid", 1);
+        assert_eq!(s.to_take("droid"), Some((Target { session: "s-1".into(), device: None }, 1)), "failed take retries");
+        s.untake("droid", 0);
+        assert_eq!(s.to_take("droid"), None, "untake ignores mismatched seq");
         assert!(s.event("droid", json!({ "kind": "compressed", "removed": 3 })));
         assert_eq!(s.published(), json!({ "droid": { "events": [{ "kind": "compressed", "removed": 3, "id": 1 }], "rewind": { "idle": true } } }));
         for _ in 0..10 {
@@ -758,5 +791,25 @@ mod tests {
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false }, "working": true } }), "working: it has messages now");
         s.heard("droid", t.ticket, &frame("idle", None));
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }), "and the note doesn't come back");
+    }
+
+    #[test]
+    fn reconnect_wakes_ended_watches_and_invalidates_old_timers() {
+        let mut s = S::default();
+        let c = chats("here");
+        let t1 = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
+        let live = s.show("droid", "away", true, Some("here"), &c).tries.remove(0);
+        s.started("droid", t1.ticket, "w1");
+        s.started("away", live.ticket, "w-live");
+        assert_eq!(s.ended("droid", t1.ticket), (Some(Duration::from_secs(2)), Some("w1")));
+        let t2 = s.again("droid", t1.ticket).expect("retry");
+        assert_eq!(s.ended("droid", t2.ticket), (Some(Duration::from_secs(4)), None));
+
+        let tries = s.reconnect();
+        assert_eq!(tries.len(), 1, "only the ended watch is woken, not the live one");
+        assert_eq!(tries[0].chat, "droid");
+        assert!(tries[0].ticket > t2.ticket);
+        assert_eq!(s.again("droid", t2.ticket), None, "old sleeping timer returns None");
+        assert_eq!(s.ended("droid", tries[0].ticket), (Some(Duration::from_secs(2)), None), "backoff reset");
     }
 }

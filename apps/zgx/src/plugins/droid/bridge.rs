@@ -40,7 +40,20 @@ impl Bridge {
     pub(in crate::plugins) fn droid_expose(&self, id: &str) {
         let host = &self.host;
         let shared = host.shared(&format!("plugin.{id}.droid"), json_value(&json!({})));
-        self.droid.borrow_mut().shared.insert(id.to_string(), shared);
+        let first = {
+            let mut d = self.droid.borrow_mut();
+            let first = d.shared.is_empty();
+            d.shared.insert(id.to_string(), shared);
+            first
+        };
+        if first {
+            let weak = Rc::downgrade(&self.me());
+            crate::engine::get().on_connect(move |_| {
+                if let Some(b) = weak.upgrade() {
+                    b.droid_connected();
+                }
+            });
+        }
         // (The OpenCode Go allowance, for the chip's ring: go_usage.rs.)
         self.me().droid_go_usage();
         let me = Rc::downgrade(&self.me());
@@ -200,6 +213,24 @@ impl Bridge {
             self.droid_start();
             self.droid_list();
         }
+    }
+
+    /// The engine reconnected: reset backoff and wake every Droid watch
+    /// waiting in backoff, and re-read active list pages if idle.
+    fn droid_connected(self: &Rc<Self>) {
+        let held = {
+            let mut d = self.droid.borrow_mut();
+            d.retry.heard();
+            d.held()
+        };
+        if held {
+            self.droid_start();
+            self.droid_list();
+        }
+        self.droid_sessions_reconnect();
+        self.droid_agent_requests_reconnect();
+        self.droid_missions_list();
+        self.droid_automations_list();
     }
 
     /// While a page shows the workstreams: the window's chats as they change

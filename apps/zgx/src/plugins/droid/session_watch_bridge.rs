@@ -128,6 +128,13 @@ impl Bridge {
         self.droid_take_app_command(chat);
     }
 
+    pub(super) fn droid_sessions_reconnect(self: &Rc<Self>) {
+        let tries = self.droid.borrow_mut().sessions.reconnect();
+        for t in tries {
+            self.droid_session_start(t);
+        }
+    }
+
     fn droid_session_ended(self: &Rc<Self>, chat: &str, ticket: u64, why: &str) {
         let (wait, ended) = self.droid.borrow_mut().sessions.ended(chat, ticket);
         drop(ended);
