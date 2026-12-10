@@ -179,18 +179,21 @@ impl Bridge {
     /// page's or a roster's), or let go once nothing holds them; `on`, a
     /// showing, which reads the listing again.
     pub(super) fn droid_held(self: &Rc<Self>, was: bool, on: bool) {
-        let (first, let_go) = {
+        let (first, old_watch, let_go) = {
             let mut d = self.droid.borrow_mut();
             if !d.held() {
-                d.watch = None;
+                d.watch_gen = d.watch_gen.wrapping_add(1);
+                d.starting = false;
+                let old_watch = d.watch.take();
                 d.stale();
                 d.retry.heard();
-                (false, std::mem::take(&mut d.following))
+                (false, old_watch, std::mem::take(&mut d.following))
             } else {
-                (!was, Vec::new())
+                (!was, None, Vec::new())
             }
         };
         // (Dropped with no borrow held.)
+        drop(old_watch);
         drop(let_go);
         if first {
             self.droid_follow();
@@ -200,6 +203,32 @@ impl Bridge {
             self.droid_start();
             self.droid_list();
         }
+    }
+
+    /// The engine reconnected (`plugins/mod.rs` `connect`): reset backoff,
+    /// invalidate pending retry timers, and immediately restart every active
+    /// Droid watch and page reader.
+    pub(in crate::plugins) fn droid_connected(self: &Rc<Self>) {
+        let (old_watch, held) = {
+            let mut d = self.droid.borrow_mut();
+            d.watch_gen = d.watch_gen.wrapping_add(1);
+            d.starting = false;
+            let old_watch = d.watch.take();
+            d.retry.heard();
+            d.read_cancel();
+            (old_watch, d.held())
+        };
+        drop(old_watch);
+        if held {
+            self.droid_start();
+            self.droid_list();
+        }
+        self.droid_sessions_reconnect();
+        self.droid_agent_requests_reconnect();
+        self.droid_roster_reconnect();
+        self.droid_missions_reconnect();
+        self.droid_missions_page_reconnect();
+        self.droid_automations_reconnect();
     }
 
     /// While a page shows the workstreams: the window's chats as they change
@@ -277,22 +306,29 @@ impl Bridge {
 
     /// The broadcast watch started, unless it's held or on its way.
     fn droid_start(self: &Rc<Self>) {
-        {
+        let watch_gen = {
             let mut d = self.droid.borrow_mut();
             if d.watch.is_some() || d.starting || !d.held() {
                 return;
             }
             d.starting = true;
-        }
+            d.watch_gen
+        };
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
             let rpc = crate::engine::get().connection(Duration::from_secs(5)).await;
             let Some(b) = me.upgrade() else { return };
-            b.droid.borrow_mut().starting = false;
-            let Some(rpc) = rpc else { return b.droid_ended("no engine") };
-            if !b.droid.borrow().held() {
-                return;
+            {
+                let mut d = b.droid.borrow_mut();
+                if d.watch_gen != watch_gen {
+                    return;
+                }
+                d.starting = false;
+                if !d.held() {
+                    return;
+                }
             }
+            let Some(rpc) = rpc else { return b.droid_ended(watch_gen, "no engine") };
             let (heard, ended) = (me.clone(), me.clone());
             let watch = rpc.watch_ending(
                 WORKING_STATES,
@@ -304,11 +340,19 @@ impl Bridge {
                 },
                 move |why| {
                     if let Some(b) = ended.upgrade() {
-                        b.droid_ended(&why);
+                        b.droid_ended(watch_gen, &why);
                     }
                 },
             );
-            b.droid.borrow_mut().watch = Some(watch);
+            let unwanted = {
+                let mut d = b.droid.borrow_mut();
+                if d.watch_gen == watch_gen && d.held() {
+                    d.watch.replace(watch)
+                } else {
+                    Some(watch)
+                }
+            };
+            drop(unwanted);
         });
     }
 
@@ -376,25 +420,33 @@ impl Bridge {
 
     /// The watch ended of itself (Droid's daemon or the engine gone): what it
     /// said is stale, and it's started again after its wait.
-    fn droid_ended(self: &Rc<Self>, why: &str) {
-        let wait = {
+    fn droid_ended(self: &Rc<Self>, watch_gen: u64, why: &str) {
+        let (wait, old_watch) = {
             let mut d = self.droid.borrow_mut();
-            d.watch = None;
-            if !d.held() {
+            if d.watch_gen != watch_gen {
                 return;
             }
-            d.stale();
-            d.retry.ended()
+            let old_watch = d.watch.take();
+            if !d.held() {
+                (None, old_watch)
+            } else {
+                d.stale();
+                (Some(d.retry.ended()), old_watch)
+            }
         };
+        drop(old_watch);
+        let Some(wait) = wait else { return };
         self.droid_publish();
         eprintln!("zeron-zgx: plugins: Droid's working states ended ({why}); again in {}s", wait.as_secs());
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
             zgx::timer::sleep(wait).await;
-            if let Some(b) = me.upgrade() {
-                b.droid_start();
-                b.droid_list();
+            let Some(b) = me.upgrade() else { return };
+            if b.droid.borrow().watch_gen != watch_gen {
+                return;
             }
+            b.droid_start();
+            b.droid_list();
         });
     }
 

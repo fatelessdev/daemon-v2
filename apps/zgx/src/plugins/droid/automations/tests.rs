@@ -390,3 +390,27 @@ fn a_prepared_run_opens_as_the_gpui_app_opens_it() {
     assert_eq!((&request["prompt"], &request["cwd"], &request["harness"]), (&json!(spec.prompt), &json!("C:/work"), &json!("acp.daemon-droid")));
     assert_eq!(request["modelOptions"]["droidSession"]["tags"][0]["name"], "automation");
 }
+
+#[test]
+fn cancel_clears_pending_retry_and_reopen_reads_immediately() {
+    let mut list = Plain::default();
+    list.watching.insert("droid".into());
+    let t1 = list.read_wanted().expect("initial read");
+    let Landed::Retry { ticket: retry_ticket, .. } = list.read_answered(t1, Err("offline".into())) else {
+        panic!("expected Retry");
+    };
+    assert!(list.on_way(retry_ticket));
+
+    // Last watcher leaves and cancels pending retry timer.
+    list.watching.remove("droid");
+    list.cancel();
+    assert!(!list.on_way(retry_ticket), "pending retry ticket is now stale");
+    assert_eq!(list.reconnect(), None, "no watcher: reconnect does nothing");
+
+    // Reopening immediately starts a fresh read instead of stalling behind the old timer.
+    list.watching.insert("droid".into());
+    let new_ticket = list.read_wanted().expect("immediate fresh read on reopen");
+    assert!(new_ticket > retry_ticket);
+    assert!(!list.on_way(retry_ticket));
+    assert!(list.on_way(new_ticket));
+}

@@ -11,7 +11,7 @@ use serde_json::{Value as Json, json};
 use zgx_script::Value;
 
 use super::super::{Bridge, call, value_json};
-use super::roster::{AGAIN, MISSION, Try, Watches};
+use super::roster::{MISSION, Try, Watches};
 
 /// Now, in Unix ms.
 fn now_ms() -> i64 {
@@ -104,16 +104,19 @@ impl Bridge {
         }
     }
 
+    pub(super) fn droid_roster_reconnect(self: &Rc<Self>) {
+        let watches = self.droid.borrow_mut().roster.reconnect();
+        self.droid_roster_watches(watches);
+    }
+
     fn droid_roster_ended(self: &Rc<Self>, workstream: &str, ticket: u64, why: &str) {
-        let (again, ended) = self.droid.borrow_mut().roster.ended(workstream, ticket);
+        let (wait, ended) = self.droid.borrow_mut().roster.ended(workstream, ticket);
         drop(ended);
-        if !again {
-            return;
-        }
-        eprintln!("zeron-zgx: plugins: the roster's WatchMission for workstream {workstream} ended ({why}); again in {}s", AGAIN.as_secs());
+        let Some(wait) = wait else { return };
+        eprintln!("zeron-zgx: plugins: the roster's WatchMission for workstream {workstream} ended ({why}); again in {}s", wait.as_secs());
         let (me, workstream) = (Rc::downgrade(self), workstream.to_string());
         self.tasks.spawn(async move {
-            zgx::timer::sleep(AGAIN).await;
+            zgx::timer::sleep(wait).await;
             let Some(b) = me.upgrade() else { return };
             let next = b.droid.borrow_mut().roster.again(&workstream, ticket);
             if let Some(t) = next {

@@ -109,6 +109,25 @@ impl<E> MissionsPage<E> {
         self.reading.want()
     }
 
+    /// Whether try `ticket` is still the active read (false if cancelled or superseded).
+    pub fn on_way(&self, ticket: u64) -> bool {
+        self.reading.on_way(ticket)
+    }
+
+    /// Cancel any in-flight read or pending retry timer when no page watches.
+    pub fn cancel(&mut self) {
+        self.reading.cancel();
+    }
+
+    /// Engine reconnected: cancel any pending retry timer and start a fresh
+    /// read immediately if at least one plugin watches.
+    pub fn reconnect(&mut self) -> Option<u64> {
+        if self.watching.is_empty() {
+            return None;
+        }
+        self.reading.reconnect()
+    }
+
     /// Try `ticket` landed (`ListMissions`'s answer, or why not, or
     /// `READ_BOUND` passed): a listing replaces what was listed; a failure
     /// is tried again as Factory's query client tries (`Read::retry`)
@@ -195,5 +214,34 @@ impl<E> MissionsPage<E> {
             cwd: listing.working_directory.clone().unwrap_or_default(),
             title: listing.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_clears_pending_retry_and_reopen_reads_immediately() {
+        let mut page: MissionsPage<()> = MissionsPage::default();
+        page.watching.insert("droid".into());
+        let t1 = page.read_wanted().expect("initial read");
+        let Landed::Retry { ticket: retry_ticket, .. } = page.read_answered(t1, Err("offline".into())) else {
+            panic!("expected Retry");
+        };
+        assert!(page.on_way(retry_ticket));
+
+        // Last watcher leaves and cancels pending retry timer.
+        page.watching.remove("droid");
+        page.cancel();
+        assert!(!page.on_way(retry_ticket), "pending retry ticket is now stale");
+        assert_eq!(page.reconnect(), None, "no watcher: reconnect does nothing");
+
+        // Reopening immediately starts a fresh read instead of stalling behind the old timer.
+        page.watching.insert("droid".into());
+        let new_ticket = page.read_wanted().expect("immediate fresh read on reopen");
+        assert!(new_ticket > retry_ticket);
+        assert!(!page.on_way(retry_ticket));
+        assert!(page.on_way(new_ticket));
     }
 }

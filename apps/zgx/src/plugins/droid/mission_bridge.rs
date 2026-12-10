@@ -30,7 +30,7 @@ use zeron_proto::mission::{MissionCommand, MissionModelSettings};
 use zgx_script::Value;
 
 use super::super::{Bridge, call, json_value, value_json};
-use super::mission_watch::{AGAIN, Try, Watches};
+use super::mission_watch::{Try, Watches};
 use super::{Asked, Proxy};
 
 /// The engine's calls.
@@ -225,16 +225,19 @@ impl Bridge {
         }
     }
 
+    pub(super) fn droid_missions_reconnect(self: &Rc<Self>) {
+        let watches = self.droid.borrow_mut().missions.reconnect();
+        self.droid_mission_watches(watches);
+    }
+
     fn droid_mission_ended(self: &Rc<Self>, chat: &str, ticket: u64, why: &str) {
-        let (again, ended) = self.droid.borrow_mut().missions.ended(chat, ticket);
+        let (wait, ended) = self.droid.borrow_mut().missions.ended(chat, ticket);
         drop(ended);
-        if !again {
-            return;
-        }
-        eprintln!("zeron-zgx: plugins: the mission's WatchMission on chat {chat} ended ({why}); again in {}s", AGAIN.as_secs());
+        let Some(wait) = wait else { return };
+        eprintln!("zeron-zgx: plugins: the mission's WatchMission on chat {chat} ended ({why}); again in {}s", wait.as_secs());
         let (me, chat) = (Rc::downgrade(self), chat.to_string());
         self.tasks.spawn(async move {
-            zgx::timer::sleep(AGAIN).await;
+            zgx::timer::sleep(wait).await;
             let Some(b) = me.upgrade() else { return };
             let next = b.droid.borrow_mut().missions.again(&chat, ticket);
             if let Some(t) = next {

@@ -260,6 +260,21 @@ impl Read {
         self.failures = 0;
         std::mem::take(&mut self.again)
     }
+
+    /// Cancel any in-flight read or pending retry sleep (e.g. last watcher
+    /// left, or before starting a fresh read on reconnect).
+    pub(super) fn cancel(&mut self) {
+        self.on_way = None;
+        self.failures = 0;
+        self.again = false;
+    }
+
+    /// Cancel any pending retry sleep or in-flight read and immediately start
+    /// a fresh ticket.
+    pub(super) fn reconnect(&mut self) -> Option<u64> {
+        self.cancel();
+        Some(self.start())
+    }
 }
 
 /// What a landed try of the list leaves to do.
@@ -286,6 +301,25 @@ impl<E> Automations<E> {
     /// reads; Factory's refetches join the query's fetch on its way).
     pub fn read_wanted(&mut self) -> Option<u64> {
         self.reading.want()
+    }
+
+    /// Whether try `ticket` is still the active read (false if cancelled or superseded).
+    pub fn on_way(&self, ticket: u64) -> bool {
+        self.reading.on_way(ticket)
+    }
+
+    /// Cancel any in-flight read or pending retry timer when no page watches.
+    pub fn cancel(&mut self) {
+        self.reading.cancel();
+    }
+
+    /// Engine reconnected: cancel any pending retry timer and start a fresh
+    /// read immediately if at least one plugin watches.
+    pub fn reconnect(&mut self) -> Option<u64> {
+        if self.watching.is_empty() {
+            return None;
+        }
+        self.reading.reconnect()
     }
 
     /// Try `ticket` landed (`ListAutomations`'s answer, or why not, or

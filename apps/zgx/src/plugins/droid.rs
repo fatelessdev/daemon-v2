@@ -452,6 +452,8 @@ pub struct Proxy<S, W, E> {
     /// The plugins that want the workstreams kept up to date.
     pub watching: BTreeSet<String>,
     pub watch: Option<W>,
+    /// Generation for the broadcast watch so reconnects and unwatch cancel stale retry sleeps.
+    pub watch_gen: u64,
     /// The watch is on its way (waiting for the engine).
     pub starting: bool,
     pub retry: Retry,
@@ -518,6 +520,7 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             shared: HashMap::new(),
             watching: BTreeSet::new(),
             watch: None,
+            watch_gen: 0,
             starting: false,
             retry: Retry::new(),
             refreshing: false,
@@ -547,6 +550,11 @@ impl<S, W, E> Proxy<S, W, E> {
     /// reads, not one each.
     pub fn read_wanted(&mut self) -> Option<u64> {
         self.reading.want()
+    }
+
+    /// Cancel any in-flight workstreams listing read (e.g. on engine reconnect).
+    pub fn read_cancel(&mut self) {
+        self.reading.cancel();
     }
 
     /// Try `ticket` landed: the listing (`ListMissionsV2`'s), or none when

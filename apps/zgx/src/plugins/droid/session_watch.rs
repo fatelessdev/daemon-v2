@@ -118,9 +118,16 @@ struct Watched<W> {
     watch: Option<W>,
     ticket: Option<u64>,
     state: Option<DroidSessionState>,
-    /// Daemon: the last app command whose outcome was taken (or is being
-    /// taken), so each is taken once (session_actions.rs).
+    /// True after the watch ended and before a fresh frame arrives: transient
+    /// live spinners (`working`, `waiting`, `status`) are omitted while
+    /// non-ephemeral `events` and `continues` stay.
+    stale: bool,
+    /// Daemon: the last app command whose outcome was confirmed taken, so
+    /// each is taken once (session_actions.rs).
     taken: u64,
+    /// Daemon: the app command currently in flight (`DroidSessionAction`),
+    /// committed to `taken` on RPC success or cleared on RPC failure.
+    taking: Option<u64>,
     /// Daemon: what the plugin is told of the chat's app commands, newest
     /// last, each with its own `id` (session_actions.rs `Taken::Event`).
     events: Vec<Json>,
@@ -189,7 +196,9 @@ impl<W, E> Sessions<W, E> {
                 watch: None,
                 ticket: None,
                 state: None,
+                stale: false,
                 taken: 0,
+                taking: None,
                 events: Vec::new(),
                 rewind: false,
                 agent: false,
@@ -252,8 +261,10 @@ impl<W, E> Sessions<W, E> {
             out.publish |= w.target.is_some() && w.state.is_some();
             w.target = target_of(chats, here, &chat);
             w.state = None;
+            w.stale = false;
             w.ticket = None;
             w.taken = 0;
+            w.taking = None;
             out.let_go.extend(w.watch.take());
             out.tries.extend(self.try_for(&chat));
         }
@@ -286,16 +297,41 @@ impl<W, E> Sessions<W, E> {
             self.continues.remove(chat);
         }
         w.state = Some(state);
+        w.stale = false;
         entry(w, self.continues.get(chat)) != was
     }
 
-    /// Daemon: chat `chat`'s finished app command not taken yet, marked as
-    /// being taken: where to take it from, and its number.
+    /// Daemon: chat `chat`'s finished app command not taken or in flight yet,
+    /// marked as in flight (`taking`): where to take it from, and its number.
+    /// Committed to `taken` only after `DroidSessionAction` succeeds
+    /// (`confirm_taken`), or released on error (`release_taken`).
     pub fn to_take(&mut self, chat: &str) -> Option<(Target, u64)> {
         let w = self.chats.get_mut(chat)?;
-        let command = w.state.as_ref()?.app_command.as_ref().filter(|c| !c.running && c.seq > w.taken)?;
-        w.taken = command.seq;
-        Some((w.target.clone()?, command.seq))
+        let command = w.state.as_ref()?.app_command.as_ref().filter(|c| !c.running && c.seq > w.taken && w.taking != Some(c.seq))?;
+        let target = w.target.clone()?;
+        w.taking = Some(command.seq);
+        Some((target, command.seq))
+    }
+
+    /// Daemon: `DroidSessionAction` succeeded for command `seq` on chat `chat`:
+    /// commit `taken` and clear the in-flight marker.
+    pub fn confirm_taken(&mut self, chat: &str, seq: u64) {
+        if let Some(w) = self.chats.get_mut(chat) {
+            w.taken = w.taken.max(seq);
+            if w.taking == Some(seq) {
+                w.taking = None;
+            }
+        }
+    }
+
+    /// Daemon: `DroidSessionAction` failed for command `seq` on chat `chat`:
+    /// release the in-flight marker so the next frame or reconnect retries it.
+    pub fn release_taken(&mut self, chat: &str, seq: u64) {
+        if let Some(w) = self.chats.get_mut(chat)
+            && w.taking == Some(seq)
+        {
+            w.taking = None;
+        }
     }
 
     /// Daemon: `event` told to the plugins showing chat `chat` (`id` added,
@@ -331,14 +367,38 @@ impl<W, E> Sessions<W, E> {
     }
 
     /// Try `ticket` failed or ended: how long before it's tried again (its
-    /// chat still shown, its target the same), none if it isn't. What it
-    /// last said stays, as GPUI keeps the state through an end. The ended
-    /// watch is handed back to be dropped.
-    pub fn ended(&mut self, chat: &str, ticket: u64) -> (Option<Duration>, Option<W>) {
+    /// chat still shown, its target the same), none if it isn't; the ended
+    /// watch handed back to be dropped; and whether published state changed
+    /// (transient live spinners are cleared on disconnect while retaining
+    /// non-ephemeral `events` and `continues`).
+    pub fn ended(&mut self, chat: &str, ticket: u64) -> (Option<Duration>, Option<W>, bool) {
+        let continues = self.continues.get(chat);
         match self.chats.get_mut(chat) {
-            Some(w) if w.ticket == Some(ticket) => (Some(w.again.ended()), w.watch.take()),
-            _ => (None, None),
+            Some(w) if w.ticket == Some(ticket) => {
+                let was = entry(w, continues);
+                w.stale = true;
+                let publish = entry(w, continues) != was;
+                (Some(w.again.ended()), w.watch.take(), publish)
+            }
+            _ => (None, None, false),
         }
+    }
+
+    /// The engine reconnected: reset backoff, drop old watches, advance
+    /// tickets, and emit immediate retries for every watched chat with a target.
+    pub fn reconnect(&mut self) -> (Vec<Try>, Vec<W>) {
+        let mut tries = Vec::new();
+        let mut let_go = Vec::new();
+        let chats: Vec<String> = self.chats.keys().cloned().collect();
+        for chat in chats {
+            let w = self.chats.get_mut(&chat).expect("listed");
+            w.again.heard();
+            let_go.extend(w.watch.take());
+            if w.target.is_some() {
+                tries.extend(self.try_for(&chat));
+            }
+        }
+        (tries, let_go)
     }
 
     /// The wait passed after try `ticket` ended: the next try, unless the
@@ -419,11 +479,13 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     w.target.as_ref()?;
     let state = w.state.as_ref()?;
     let mut e = Map::new();
-    let compressing = state.app_command.as_ref().is_some_and(|c| c.running && (c.name == "compress" || c.name == "handoff"));
-    if compressing {
-        e.insert("status".into(), json!({ "key": "compressing", "spins": true }));
-    } else if let Some(line) = StatusLine::of(state) {
-        e.insert("status".into(), status(&line));
+    if !w.stale {
+        let compressing = state.app_command.as_ref().is_some_and(|c| c.running && (c.name == "compress" || c.name == "handoff"));
+        if compressing {
+            e.insert("status".into(), json!({ "key": "compressing", "spins": true }));
+        } else if let Some(line) = StatusLine::of(state) {
+            e.insert("status".into(), status(&line));
+        }
     }
     // The session's loops, while it has one (Factory's pill, loops.rs).
     if let Some(loops) = super::loops::published(&state.loops, state.loops_stale, &w.busy) {
@@ -465,11 +527,13 @@ fn entry<W>(w: &Watched<W>, continues: Option<&Json>) -> Option<Json> {
     // puts the session in). The plugin's word tells the turn foot the turn
     // is live, so a chat Droid works in with no run here (a workstream's
     // agent) isn't called cut off.
-    if state.working() {
-        e.insert("working".into(), json!(true));
-    }
-    if state.working_state == "waiting_for_tool_confirmation" {
-        e.insert("waiting".into(), json!(true));
+    if !w.stale {
+        if state.working() {
+            e.insert("working".into(), json!(true));
+        }
+        if state.working_state == "waiting_for_tool_confirmation" {
+            e.insert("waiting".into(), json!(true));
+        }
     }
     Some(Json::Object(e))
 }
@@ -665,11 +729,11 @@ mod tests {
         let t = s.show("droid", "droid", true, Some("here"), &c).tries.remove(0);
         s.started("droid", t.ticket, "w");
         s.heard("droid", t.ticket, &frame("compacting_conversation", None));
-        assert_eq!(s.ended("droid", t.ticket), (Some(Duration::from_secs(2)), Some("w")));
+        assert_eq!(s.ended("droid", t.ticket), (Some(Duration::from_secs(2)), Some("w"), true));
         assert_eq!(
             s.published(),
-            json!({ "droid": { "status": { "key": "compacting", "spins": true }, "rewind": { "idle": false }, "working": true } }),
-            "kept through the end, as GPUI keeps it"
+            json!({ "droid": { "rewind": { "idle": false } } }),
+            "transient spinners cleared on disconnect"
         );
         let again = s.again("droid", t.ticket).expect("tried again");
         assert_eq!(again.target, t.target);
@@ -686,7 +750,7 @@ mod tests {
         let again = s.again("droid", again.ticket).expect("tried again");
         // Gone before its wait ran out: not tried again.
         s.show("droid", "droid", false, Some("here"), &c);
-        assert_eq!(s.ended("droid", again.ticket), (None, None));
+        assert_eq!(s.ended("droid", again.ticket), (None, None, false));
         assert_eq!(s.again("droid", again.ticket), None);
     }
 
@@ -758,5 +822,58 @@ mod tests {
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": false }, "working": true } }), "working: it has messages now");
         s.heard("droid", t.ticket, &frame("idle", None));
         assert_eq!(s.published(), json!({ "droid": { "rewind": { "idle": true } } }), "and the note doesn't come back");
+    }
+
+    #[test]
+    fn ended_clears_transient_spinners_while_preserving_events_and_continues_and_reconnect_restarts() {
+        let mut s = S::default();
+        let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
+        s.started("droid", t.ticket, "w1");
+        s.continue_from("droid", json!({ "chat": "src", "title": "Parser" }));
+        let mut f = frame("idle", None);
+        f["appCommand"] = json!({ "seq": 1, "name": "compress", "running": true });
+        assert!(s.heard("droid", t.ticket, &f));
+        assert!(s.event("droid", json!({ "kind": "compressed", "removed": 2 })));
+        let before = s.published();
+        assert_eq!(before["droid"]["status"], json!({ "key": "compressing", "spins": true }));
+        assert_eq!(before["droid"]["continues"], json!({ "chat": "src", "title": "Parser" }));
+        assert_eq!(before["droid"]["events"][0]["kind"], json!("compressed"));
+
+        // Disconnect clears transient spinners while preserving events and continues.
+        let (wait, dropped, publish) = s.ended("droid", t.ticket);
+        assert_eq!((wait, dropped, publish), (Some(Duration::from_secs(2)), Some("w1"), true));
+        let after = s.published();
+        assert!(after["droid"].get("status").is_none());
+        assert!(after["droid"].get("working").is_none());
+        assert!(after["droid"].get("waiting").is_none());
+        assert_eq!(after["droid"]["continues"], json!({ "chat": "src", "title": "Parser" }));
+        assert_eq!(after["droid"]["events"][0]["kind"], json!("compressed"));
+
+        // Reconnect emits an immediate Try with a new ticket and invalidates the old ticket's retry timer.
+        let (tries, let_go) = s.reconnect();
+        assert!(let_go.is_empty());
+        assert_eq!(tries.len(), 1);
+        assert!(tries[0].ticket > t.ticket);
+        assert_eq!(s.again("droid", t.ticket), None, "old ticket timer invalidated");
+    }
+
+    #[test]
+    fn to_take_retries_after_release_taken_and_skips_after_confirm_taken() {
+        let mut s = S::default();
+        let t = s.show("droid", "droid", true, Some("here"), &chats("here")).tries.remove(0);
+        let mut f = frame("idle", None);
+        f["appCommand"] = json!({ "seq": 7, "name": "compress", "running": false });
+        s.heard("droid", t.ticket, &f);
+
+        assert_eq!(s.to_take("droid"), Some((Target { session: "s-1".into(), device: None }, 7)));
+        assert_eq!(s.to_take("droid"), None, "in-flight command is not dispatched twice");
+
+        // Simulate RPC failure: release_taken allows retry on next frame/call.
+        s.release_taken("droid", 7);
+        assert_eq!(s.to_take("droid"), Some((Target { session: "s-1".into(), device: None }, 7)));
+
+        // Simulate RPC success: confirm_taken commits w.taken permanently.
+        s.confirm_taken("droid", 7);
+        assert_eq!(s.to_take("droid"), None);
     }
 }

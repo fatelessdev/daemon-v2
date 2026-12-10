@@ -177,7 +177,12 @@ impl Bridge {
             } else {
                 a.watching.remove(plugin);
             }
-            if a.watching.is_empty() { (false, std::mem::take(&mut a.following)) } else { (was, Vec::new()) }
+            if a.watching.is_empty() {
+                a.cancel();
+                (false, std::mem::take(&mut a.following))
+            } else {
+                (was, Vec::new())
+            }
         };
         // (Dropped with no borrow held.)
         drop(let_go);
@@ -260,10 +265,25 @@ impl Bridge {
         self.droid_automations_try(ticket);
     }
 
+    /// Engine reconnected: cancel any pending retry sleep and start a fresh
+    /// `ListAutomations` read if any page is watching.
+    pub(super) fn droid_automations_reconnect(self: &Rc<Self>) {
+        let ticket = self.droid.borrow_mut().automations.reconnect();
+        if let Some(ticket) = ticket {
+            self.droid_automations_try(ticket);
+        }
+    }
+
     /// One try (`ticket`) of the read: its answer, or a failure once
     /// `READ_BOUND` passes with none, whichever lands first; the other is
     /// then stale.
     fn droid_automations_try(self: &Rc<Self>, ticket: u64) {
+        {
+            let d = self.droid.borrow();
+            if d.automations.watching.is_empty() || !d.automations.on_way(ticket) {
+                return;
+            }
+        }
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
             let answer = call(automations::LIST, json!({})).await;

@@ -401,6 +401,7 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
     ));
     *b.watches.borrow_mut() = watches;
     remote::load(b);
+    b.droid_connected();
 }
 
 type Origin = (bool, Json, Json, Json);

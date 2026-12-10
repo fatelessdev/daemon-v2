@@ -7,12 +7,13 @@
 //! mission_bridge.rs spawns and publishes.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::Duration;
 
 use serde_json::{Map, Value as Json, json};
 use zeron_proto::mission::MissionSnapshot;
 
 use super::mission;
-pub use super::roster::AGAIN;
+use super::roster::Again;
 
 /// One `WatchMission` to start: on orchestrator chat `chat`, try `ticket`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,6 +56,7 @@ struct Shown<W> {
     /// The `Gni` entries already seen; `None` before the first frame (a
     /// mission's history isn't news).
     seen: Option<HashSet<String>>,
+    again: Again,
 }
 
 /// The missions shown, by orchestrator chat.
@@ -108,6 +110,7 @@ impl<W> Missions<W> {
                 heard: false,
                 resuming: None,
                 seen: None,
+                again: Again::new(),
             });
             s.plugins.insert(plugin.to_string());
             if new {
@@ -140,6 +143,7 @@ impl<W> Missions<W> {
     /// front (its new completion isn't unread).
     pub fn heard(&mut self, chat: &str, ticket: u64, frame: &Json, on_show: impl Fn(&str) -> bool) -> bool {
         let Some(s) = self.shown.get_mut(chat).filter(|s| s.ticket == Some(ticket)) else { return false };
+        s.again.heard();
         let snapshot: Option<MissionSnapshot> = serde_json::from_value(frame.clone()).ok().flatten();
         let moved = !s.heard || s.snapshot != snapshot;
         s.heard = true;
@@ -165,13 +169,27 @@ impl<W> Missions<W> {
         moved
     }
 
-    /// Try `ticket` ended: whether it's tried again after `AGAIN`, and the
-    /// watch to drop. What it said stays until the next try's first frame.
-    pub fn ended(&mut self, chat: &str, ticket: u64) -> (bool, Option<W>) {
+    /// Try `ticket` ended: how long before it's tried again, and the watch
+    /// to drop. What it said stays until the next try's first frame.
+    pub fn ended(&mut self, chat: &str, ticket: u64) -> (Option<Duration>, Option<W>) {
         match self.shown.get_mut(chat) {
-            Some(s) if s.ticket == Some(ticket) => (true, s.watch.take()),
-            _ => (false, None),
+            Some(s) if s.ticket == Some(ticket) => (Some(s.again.ended()), s.watch.take()),
+            _ => (None, None),
         }
+    }
+
+    /// The engine reconnected: reset backoff, drop old watches, advance
+    /// tickets, and emit immediate retries for every shown mission.
+    pub fn reconnect(&mut self) -> Watches<W> {
+        let mut out = Watches::default();
+        let keys: Vec<String> = self.shown.keys().cloned().collect();
+        for chat in keys {
+            let s = self.shown.get_mut(&chat).expect("listed");
+            s.again.heard();
+            out.let_go.extend(s.watch.take());
+            out.tries.extend(self.try_for(&chat));
+        }
+        out
     }
 
     /// `AGAIN` passed after try `ticket` ended: the next try, unless the
@@ -251,5 +269,35 @@ impl<W> Missions<W> {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ended_backs_off_exponentially_and_reconnect_resets() {
+        let mut m: Missions<&'static str> = Missions::default();
+        let w = m.show("droid", "orch-1", true);
+        assert_eq!(w.tries.len(), 1);
+        let mut ticket = w.tries[0].ticket;
+        assert_eq!(m.started("orch-1", ticket, "w1"), None);
+
+        let mut waits = Vec::new();
+        for _ in 0..9 {
+            let (wait, _) = m.ended("orch-1", ticket);
+            waits.push(wait.unwrap().as_secs());
+            ticket = m.again("orch-1", ticket).expect("retry").ticket;
+        }
+        assert_eq!(&waits[..4], &[2, 4, 8, 16]);
+        assert_eq!(*waits.last().unwrap(), 300, "capped at 5 minutes");
+
+        // Reconnect resets backoff to 2s and emits immediate Try.
+        let re = m.reconnect();
+        assert_eq!(re.tries.len(), 1);
+        assert!(re.tries[0].ticket > ticket);
+        assert_eq!(m.again("orch-1", ticket), None);
+        assert_eq!(m.ended("orch-1", re.tries[0].ticket).0, Some(Duration::from_secs(2)));
     }
 }
