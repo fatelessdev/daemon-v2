@@ -80,6 +80,7 @@ struct Listener {
 
 #[derive(Default)]
 struct Routes {
+    closed: bool,
     /// Our request id → who waits for its answer.
     replies: HashMap<String, Reply>,
     /// Session id → every scope listening to it.
@@ -140,7 +141,7 @@ impl Connection {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.closed.load(Ordering::Acquire)
     }
 
     /// Open and authenticate a connection to the daemon on `port`.
@@ -154,9 +155,11 @@ impl Connection {
         let (writer, mut outgoing) = mpsc::unbounded_channel::<Value>();
         let routes = Arc::new(Mutex::new(Routes::default()));
         let (broadcast, _) = broadcast::channel(1024);
-        let events = Arc::new(Mutex::new(Some(broadcast.clone())));
+        let events = Arc::new(Mutex::new(Some(broadcast)));
         let closed = Arc::new(AtomicBool::new(false));
         tokio::spawn({
+            let routes = routes.clone();
+            let events = events.clone();
             let closed = closed.clone();
             async move {
                 while let Some(frame) = outgoing.recv().await {
@@ -164,13 +167,12 @@ impl Connection {
                         break;
                     }
                 }
-                closed.store(true, Ordering::Relaxed);
+                hang_up(&routes, &events, &closed);
             }
         });
         tokio::spawn({
             let routes = routes.clone();
-            let slot = events.clone();
-            let events = broadcast;
+            let events = events.clone();
             let closed = closed.clone();
             async move {
                 while let Some(message) = stream.next().await {
@@ -189,11 +191,7 @@ impl Connection {
                         ),
                     }
                 }
-                closed.store(true, Ordering::Relaxed);
-                hang_up(&routes);
-                // The broadcast's last sender goes: its followers end now.
-                drop(events);
-                slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                hang_up(&routes, &events, &closed);
             }
         });
         let connection = Self {
@@ -260,12 +258,18 @@ impl Connection {
         params: Value,
         budget: Duration,
     ) -> Result<Result<Value, Failure>, HarnessError> {
-        if self.is_closed() {
-            return Err(HarnessError::Protocol("Factory daemon disconnected".into()));
-        }
         let (tx, rx) = oneshot::channel();
-        self.lock().replies.insert(id.to_owned(), Reply::Call(tx));
-        self.send(super::rpc::request_frame(id, method, params))?;
+        {
+            let mut routes = self.lock();
+            if routes.closed {
+                return Err(HarnessError::Protocol("Factory daemon disconnected".into()));
+            }
+            routes.replies.insert(id.to_owned(), Reply::Call(tx));
+        }
+        if let Err(err) = self.send(super::rpc::request_frame(id, method, params)) {
+            self.lock().replies.remove(id);
+            return Err(err);
+        }
         match tokio::time::timeout(budget, rx).await {
             Ok(answer) => answer.map_err(|_| HarnessError::Protocol("Factory daemon disconnected".into())),
             Err(_) => {
@@ -345,15 +349,10 @@ pub(super) struct Scope {
 impl Scope {
     /// Listen to `session`'s frames too (an agent or worker the run
     /// watches), beside every other scope that listens to it.
-    pub fn attach(&self, session: &str) {
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if !sessions.iter().any(|s| s == session) {
-            sessions.push(session.to_owned());
+    fn attach_locked(&self, routes: &mut Routes, session: &str, takes: bool, primary: bool) {
+        if routes.closed {
+            return;
         }
-        drop(sessions);
-        let takes = !self.observed.lock().unwrap_or_else(|e| e.into_inner()).contains(session);
-        let primary = self.primary().as_deref() == Some(session);
-        let mut routes = self.connection.lock();
         let listeners = routes.sessions.entry(session.to_owned()).or_default();
         listeners.retain(|l| l.scope != self.id);
         listeners.push(Listener { scope: self.id, tx: self.tx.clone(), takes, primary });
@@ -388,6 +387,7 @@ impl Scope {
         if !params.is_object() {
             *params = json!({});
         }
+        let mut attach_session = None;
         match method.as_str() {
             "daemon.initialize_session" | "daemon.load_session" => {
                 // The daemon routes by session from its first frame on, so
@@ -397,14 +397,15 @@ impl Scope {
                 }
                 params["token"] = json!(AIRGAPPED_TOKEN);
                 let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
-                {
-                    let mut primary = self.primary.lock().unwrap_or_else(|e| e.into_inner());
+                let (takes, primary) = {
+                    let mut primary_slot = self.primary.lock().unwrap_or_else(|e| e.into_inner());
                     let observed = self.observed.lock().unwrap_or_else(|e| e.into_inner()).contains(&session);
-                    if method == "daemon.initialize_session" || (primary.is_none() && !observed) {
-                        *primary = Some(session.clone());
+                    if method == "daemon.initialize_session" || (primary_slot.is_none() && !observed) {
+                        *primary_slot = Some(session.clone());
                     }
-                }
-                self.attach(&session);
+                    (!observed, primary_slot.as_deref() == Some(session.as_str()))
+                };
+                attach_session = Some((session, takes, primary));
             }
             "daemon.list_models"
             | "daemon.list_available_sessions"
@@ -423,8 +424,28 @@ impl Scope {
                 }
             }
         }
-        self.connection.lock().replies.insert(id, Reply::Session(self.tx.clone()));
+        {
+            let mut routes = self.connection.lock();
+            if routes.closed {
+                return Err(HarnessError::Protocol("Factory daemon disconnected".into()));
+            }
+            if let Some((ref session, takes, primary)) = attach_session {
+                self.attach_locked(&mut routes, session, takes, primary);
+            }
+            routes.replies.insert(id, Reply::Session(self.tx.clone()));
+        }
+        if let Some((session, _, _)) = attach_session {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if !sessions.iter().any(|s| s == &session) {
+                sessions.push(session);
+            }
+        }
         Ok(())
+    }
+
+    /// Roll back a `routes.replies` entry when sending its frame fails.
+    pub(super) fn cancel_outgoing(&self, id: &str) {
+        self.connection.lock().replies.remove(id);
     }
 
     /// The daemon wants each answer to name the session it asked for.
@@ -447,6 +468,7 @@ impl Drop for Scope {
                 listeners.retain(|l| l.scope != self.id);
                 if listeners.is_empty() {
                     routes.sessions.remove(&session);
+                    routes.asked.retain(|_, s| s != &session);
                 }
             }
         }
@@ -489,8 +511,14 @@ pub(super) fn lead_agents(listing: &Value, lead: &str) -> Vec<(String, String)> 
         .collect()
 }
 
+fn emit_event(events: &Mutex<Option<broadcast::Sender<Value>>>, frame: Value) {
+    if let Some(tx) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = tx.send(frame);
+    }
+}
+
 /// Send one inbound frame where it belongs.
-async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame: Value) {
+async fn route(routes: &Mutex<Routes>, events: &Mutex<Option<broadcast::Sender<Value>>>, frame: Value) {
     let lock = || routes.lock().unwrap_or_else(|e| e.into_inner());
     match frame["type"].as_str() {
         Some("response") => {
@@ -516,38 +544,45 @@ async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame:
         }
         Some("request") => {
             let id = frame["id"].as_str().unwrap_or_default().to_owned();
+            let method = frame["method"].as_str().unwrap_or_default().to_owned();
             let params = frame.get("params").cloned().unwrap_or(Value::Null);
             let session = params["sessionId"].as_str().unwrap_or_default().to_owned();
-            let (taker, observers) = {
+            let (delivered, observers) = {
                 let mut routes = lock();
                 let listeners = routes.sessions.get(&session).map(Vec::as_slice).unwrap_or_default();
                 // The run driving the session, else the latest that takes it.
                 let taker = listeners
                     .iter()
-                    .filter(|l| l.takes)
+                    .filter(|l| l.takes && !l.tx.is_closed())
                     .max_by_key(|l| l.primary)
                     .map(|l| l.tx.clone());
                 let observers: Vec<Frames> = listeners.iter().filter(|l| !l.takes).map(|l| l.tx.clone()).collect();
-                if taker.is_some() {
+                let delivered = taker.is_some_and(|tx| {
+                    tx.send(Ok(Inbound::Request {
+                        id: id.clone(),
+                        method: method.clone(),
+                        params: params.clone(),
+                    }))
+                    .is_ok()
+                });
+                if delivered {
                     routes.asked.insert(id.clone(), session);
                 }
-                (taker, observers)
+                (delivered, observers)
             };
-            let method = frame["method"].as_str().unwrap_or_default().to_owned();
             // An observer hears it to mark who waits; it never answers it.
             for tx in observers {
-                let _ = tx.send(Ok(Inbound::Request { id: id.clone(), method: method.clone(), params: params.clone() }));
+                let _ = tx.send(Ok(Inbound::Request {
+                    id: id.clone(),
+                    method: method.clone(),
+                    params: params.clone(),
+                }));
             }
             // A run's request goes to the run. One no run takes goes to the
             // session store ([`super::store`]), as the desktop app holds a
             // loaded session's request until it's answered.
-            match taker {
-                Some(tx) => {
-                    let _ = tx.send(Ok(Inbound::Request { id, method, params }));
-                }
-                None => {
-                    let _ = events.send(frame);
-                }
+            if !delivered {
+                emit_event(events, frame);
             }
         }
         Some("notification") if frame["method"] == SESSION_NOTIFICATION => {
@@ -563,21 +598,37 @@ async fn route(routes: &Mutex<Routes>, events: &broadcast::Sender<Value>, frame:
                     notification: params["notification"].clone(),
                 }));
             }
-            let _ = events.send(frame);
+            emit_event(events, frame);
         }
         _ => {
-            let _ = events.send(frame);
+            emit_event(events, frame);
         }
     }
 }
 
-/// The connection dropped: every listener and caller hears it.
-fn hang_up(routes: &Mutex<Routes>) {
+/// The connection dropped: every listener and caller hears it, and `events`
+/// closes immediately. Idempotent across writer and reader exits.
+fn hang_up(
+    routes: &Mutex<Routes>,
+    events: &Mutex<Option<broadcast::Sender<Value>>>,
+    closed: &AtomicBool,
+) {
+    closed.store(true, Ordering::Release);
+    events.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut routes = routes.lock().unwrap_or_else(|e| e.into_inner());
-    routes.replies.clear();
+    if routes.closed {
+        return;
+    }
+    routes.closed = true;
+    for (_, reply) in routes.replies.drain() {
+        if let Reply::Session(tx) = reply {
+            let _ = tx.send(Err(HarnessError::Protocol("Factory daemon disconnected".into())));
+        }
+    }
     for listener in routes.sessions.drain().flat_map(|(_, l)| l) {
         let _ = listener.tx.send(Err(HarnessError::Protocol("Factory daemon disconnected".into())));
     }
+    routes.asked.clear();
 }
 
 #[cfg(test)]
@@ -620,9 +671,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_scope_speaks_daemon_and_hears_only_its_sessions() {
         let port = fake_daemon(|frame| {
-            let method = frame["method"].as_str().unwrap().to_owned();
+            let Some(method) = frame["method"].as_str() else {
+                return vec![];
+            };
             let session = frame["params"]["sessionId"].clone();
-            match method.as_str() {
+            match method {
                 "daemon.initialize_session" => {
                     assert_eq!(frame["params"]["token"], AIRGAPPED_TOKEN);
                     vec![
@@ -640,11 +693,16 @@ pub(crate) mod tests {
                     assert_eq!(frame["params"]["sessionId"], "agent-1");
                     vec![json!({"type":"response","id":frame["id"],"result":{}})]
                 }
+                "daemon.trigger_request" => vec![
+                    json!({"type":"request","id":"ask-2","method":"daemon.ask_user","params":{"sessionId":session,"questions":[]}}),
+                    json!({"type":"response","id":frame["id"],"result":{}}),
+                ],
                 _ => vec![],
             }
         })
         .await;
         let connection = Arc::new(Connection::connect(port).await.unwrap());
+        let mut events = connection.events();
         let (client, mut incoming) = connection.scope();
         let id = client
             .request("daemon.initialize_session", json!({"sessionId":"lead","cwd":"."}))
@@ -656,6 +714,9 @@ pub(crate) mod tests {
         assert!(matches!(&frames[0], Inbound::Notification { session: Some(s), notification } if s == "lead" && notification["type"] == "mine"));
         assert!(matches!(&frames[1], Inbound::Request { method, .. } if method == "daemon.ask_user"));
         assert!(matches!(&frames[2], Inbound::Response { id: answered, result: Ok(_) } if *answered == id));
+
+        client.reply_unknown("ask-1", "daemon.ask_user").unwrap();
+        assert!(connection.lock().asked.is_empty());
 
         let id = client.request("daemon.get_context_breakdown", json!({})).unwrap();
         match incoming.recv().await.unwrap().unwrap() {
@@ -670,6 +731,26 @@ pub(crate) mod tests {
             .request("daemon.interrupt_session", json!({"sessionId":"agent-1"}))
             .unwrap();
         assert!(matches!(incoming.recv().await.unwrap().unwrap(), Inbound::Response { result: Ok(_), .. }));
+
+        drop(incoming);
+        connection
+            .call("daemon.trigger_request", json!({"sessionId": "lead"}))
+            .await
+            .unwrap()
+            .unwrap();
+        let forwarded = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                if ev["type"] == "request" && ev["id"] == "ask-2" {
+                    return ev;
+                }
+            }
+        })
+        .await
+        .expect("dropped receiver must forward request to events");
+        assert_eq!(forwarded["id"], "ask-2");
+        assert!(connection.lock().asked.is_empty());
+        drop(client);
     }
 
     #[test]
@@ -689,6 +770,41 @@ pub(crate) mod tests {
             {"sessionId": "b-1", "tags": tag("agent", "other")},
         ]});
         assert_eq!(lead_agents(&listing, "lead"), vec![("a-1".to_owned(), "Keeper".to_owned())]);
+    }
+
+    #[tokio::test]
+    async fn disconnect_before_attach_returns_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = socket.next().await {
+                let frame: Value = serde_json::from_str(&text).unwrap();
+                if frame["method"] == "daemon.authenticate" {
+                    let reply = json!({
+                        "type": "response",
+                        "id": frame["id"],
+                        "result": {"userId": "airgapped-user", "orgId": "airgapped-org"},
+                    });
+                    socket.send(Message::text(reply.to_string())).await.unwrap();
+                } else if frame["method"] == "daemon.check_folder_trust" {
+                    drop(socket);
+                    break;
+                }
+            }
+        });
+
+        let connection = Arc::new(Connection::connect(port).await.unwrap());
+        let (client, mut incoming) = connection.scope();
+        client
+            .request("daemon.check_folder_trust", json!({"path": "."}))
+            .unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), incoming.recv())
+            .await
+            .expect("incoming must receive disconnect error within a second")
+            .expect("incoming must yield disconnect error");
+        assert!(result.is_err(), "expected disconnect error, got {result:?}");
     }
 
 }
