@@ -1280,11 +1280,35 @@ return function(id: string): any
 		return ui.call(`{prefix}.draft_of`, session)
 	end
 
-	-- (Daemon, hook T1: `action = { label, open }`, a button that opens a
-	-- place as `M.open` does: New Workstream's "Go there".)
-	function M.toast(text: string, action: { label: string, open: any }?)
-		if action then
-			ui.invoke(`{prefix}.toast`, { text = text, action = action })
+	-- (Daemon, hook T1: optional `tone`, `title`, and `action = { label, open }`
+	-- — or legacy `{ label, open }` directly — a button that opens a place as
+	-- `M.open` does: New Workstream's "Go there".)
+	function M.toast(
+		text: string,
+		opts: {
+			tone: ("neutral" | "info" | "success" | "warning" | "danger")?,
+			title: string?,
+			action: { label: string, open: any }?,
+			label: string?,
+			open: any?,
+		}?
+	)
+		if opts then
+			local payload: { [string]: any } = { text = text }
+			if opts.tone ~= nil then
+				payload.tone = opts.tone
+			end
+			if opts.title ~= nil then
+				payload.title = opts.title
+			end
+			local action = opts.action
+			if action == nil and opts.label ~= nil and opts.open ~= nil then
+				action = { label = opts.label, open = opts.open }
+			end
+			if action ~= nil then
+				payload.action = action
+			end
+			ui.invoke(`{prefix}.toast`, payload)
 		else
 			ui.invoke(`{prefix}.toast`, text)
 		end

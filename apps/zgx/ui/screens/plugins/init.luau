@@ -313,12 +313,15 @@ local function run(r: any)
 			require("@ds/links").open(url)
 		end)
 	elseif r.kind == "toast" then
-		-- (Daemon, hook T1: a toast with a button that opens a place,
-		-- `{ text, action = { label, open } }`: the Droid plugin's "Go
-		-- there".)
+		-- (Daemon, hook T1: optional `tone`, custom `r.title`, and a button
+		-- that opens a place, `{ text, tone?, action = { label, open } }`:
+		-- the Droid plugin's "Go there".)
 		local v = r.value
-		if type(v) == "table" and type(v.action) == "table" then
-			ds.toast.show { title = r.title, body = v.text, action = { label = v.action.label, run = "plugins.toast_open", value = v.action.open } }
+		if type(v) == "table" then
+			local action = if type(v.action) == "table"
+				then { label = v.action.label, run = "plugins.toast_open", value = v.action.open }
+				else nil
+			ds.toast.show { title = r.title, body = v.text, tone = v.tone, action = action }
 		else
 			ds.toast.show { title = r.title, body = r.value }
 		end

@@ -119,10 +119,10 @@ return function(zeron, droid, parts)
 				end
 				if fresh then
 					if d.profilesFailed then
-						zeron.toast(zeron.s("new_workstream.failed_profiles"))
+						zeron.toast(zeron.s("new_workstream.failed_profiles"), { tone = "warning" })
 					end
 					if d.managedFailed then
-						zeron.toast(zeron.s("new_workstream.failed_managed"))
+						zeron.toast(zeron.s("new_workstream.failed_managed"), { tone = "warning" })
 					end
 					-- The profile: the one kept for this repository, else
 					-- Droid's last used (`Ce`, R:849452).
@@ -253,11 +253,14 @@ return function(zeron, droid, parts)
 		-- A refusal said: a toast, with "Go there" when Daemon holds a chat
 		-- in the worktree that has the branch (5.30 Q7).
 		local function say(words: string, chat: string?)
+			local opts: { [string]: any } = {
+				tone = "danger",
+				title = zeron.s("new_workstream.failed_switch"),
+			}
 			if type(chat) == "string" then
-				zeron.toast(words, { label = zeron.s("new_workstream.go_there"), open = { session = chat } })
-			else
-				zeron.toast(words)
+				opts.action = { label = zeron.s("new_workstream.go_there"), open = { session = chat } }
 			end
+			zeron.toast(words, opts)
 		end
 
 		-- A checkout outside a worktree (`F`): the proxy asks first about
@@ -279,7 +282,7 @@ return function(zeron, droid, parts)
 					resolving_open:set(true)
 				elseif r.checkedOut then
 					if type(r.toast) == "string" then
-						zeron.toast(r.toast)
+						zeron.toast(r.toast, { tone = "warning" })
 					end
 					load(p, false)
 				elseif type(r.toast) == "string" then

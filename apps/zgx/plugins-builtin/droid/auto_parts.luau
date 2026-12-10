@@ -50,7 +50,7 @@ return function(zeron: any, droid: any)
 	end
 
 	function P.fail(err: any)
-		zeron.toast(P.reason(err))
+		zeron.toast(P.reason(err), { tone = "danger" })
 	end
 
 	-- A chat an action answered with (`{ chat }`), opened.
