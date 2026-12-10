@@ -1152,11 +1152,13 @@
       "clear": "Clear filters"
     },
     "sort": {
-      "label": "Sort",
+      "display": "Display",
+      "sort_by": "Sort by",
+      "direction": "Direction",
       "updated": "Updated",
       "created": "Created",
-      "descending": "Newest first",
-      "ascending": "Oldest first"
+      "newest_first": "Newest first",
+      "oldest_first": "Oldest first"
     },
     "search": {
       "placeholder": "Search tasks",

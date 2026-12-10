@@ -550,7 +550,9 @@ return function(id: string): any
 	end
 
 	-- A Tasks tab's view changed: `{ layout?, query?, statuses?, agents?,
-	-- open?, sort?, descending? }` (tasks.rs `Shown::set`).
+	-- open?, sort?, descending? }` (tasks.rs `Shown::set`); used by
+	-- tasks_tab.luau for layout, search, Filter (statuses/agents),
+	-- Display (sort/descending) and open groups.
 	function M.tasks_view(workstream: string, view: { [string]: any }): any
 		local asked = table.clone(view)
 		asked.workstream = workstream
