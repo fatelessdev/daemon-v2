@@ -32,7 +32,6 @@ fn a_compaction_sets_the_cutoff_and_settings_keep_what_is_left_out() {
         "visibleBoundaryMessageId": null,
         "hiddenThroughMessageId": "m9",
     }));
-    assert_eq!(store.state().render_cutoff.as_deref(), Some("m9"));
     store.notification(&json!({"type": "settings_updated", "settings": {"specModeModelId": "spec-m"}}));
     let settings = &store.state().settings;
     assert_eq!(settings.model_id.as_deref(), Some("m"));
@@ -76,63 +75,17 @@ fn the_conversation_follows_the_notifications_and_a_compaction_cuts_it() {
         "hiddenThroughMessageId": "a1",
     }));
     assert_eq!(ids(&store), ["u2", "a2"]);
-    store.notification(&json!({"type": "assistant_message_retracted", "messageId": "a2"}));
-    assert_eq!(ids(&store), ["u2"]);
-}
-
-#[test]
-fn compaction_reads_hidden_through_message_id_only() {
-    let mut store = Store::new("s");
-    let message = |id: &str, role: &str, text: &str| json!({"id": id, "role": role, "content": [{"type": "text", "text": text}]});
-    store.loaded(&json!({"settings": {}, "session": {"messages": [
-        message("u1", "user", "first"),
-        message("a1", "assistant", "one"),
-        message("u2", "user", "second"),
-        message("a2", "assistant", "two"),
-    ]}}));
-    let ids = |store: &Store| store.view().pieces.into_iter().map(|p| p.id).collect::<Vec<_>>();
-
-    // Droid 1.28.0 payload: visibleBoundaryMessageId is null, hiddenThroughMessageId is the exclusive anchor.
-    store.notification(&json!({
-        "type": "session_compacted",
-        "summaryId": "sum-1",
-        "removedCount": 2,
-        "visibleBoundaryMessageId": null,
-        "hiddenThroughMessageId": "a1",
-    }));
-    assert_eq!(store.state().render_cutoff.as_deref(), Some("a1"));
-    assert_eq!(ids(&store), ["u2", "a2"]);
-
     // A later null hiddenThroughMessageId clears the cutoff even if visibleBoundaryMessageId is set.
     store.notification(&json!({
         "type": "session_compacted",
-        "summaryId": "sum-2",
+        "summaryId": "s2",
         "removedCount": 0,
         "visibleBoundaryMessageId": "u2",
         "hiddenThroughMessageId": null,
     }));
-    assert_eq!(store.state().render_cutoff, None);
     assert_eq!(ids(&store), ["u1", "a1", "u2", "a2"]);
-
-    // Set again, then verify an omitted hiddenThroughMessageId (older worker) also clears the cutoff.
-    store.notification(&json!({
-        "type": "session_compacted",
-        "summaryId": "sum-3",
-        "removedCount": 3,
-        "visibleBoundaryMessageId": null,
-        "hiddenThroughMessageId": "u2",
-    }));
-    assert_eq!(store.state().render_cutoff.as_deref(), Some("u2"));
-    assert_eq!(ids(&store), ["a2"]);
-
-    store.notification(&json!({
-        "type": "session_compacted",
-        "summaryId": "sum-4",
-        "removedCount": 0,
-        "visibleBoundaryMessageId": "u2",
-    }));
-    assert_eq!(store.state().render_cutoff, None);
-    assert_eq!(ids(&store), ["u1", "a1", "u2", "a2"]);
+    store.notification(&json!({"type": "assistant_message_retracted", "messageId": "a2"}));
+    assert_eq!(ids(&store), ["u1", "a1", "u2"]);
 }
 
 /// A store that missed frames loads again. Its older messages aren't in

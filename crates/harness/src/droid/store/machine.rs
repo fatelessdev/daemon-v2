@@ -361,9 +361,6 @@ impl Store {
                     reason: string(n, "reason").to_owned(),
                 });
             }
-            "session_compacted" => {
-                state.render_cutoff = optional(n, "hiddenThroughMessageId");
-            }
             // The whole list, after every change (`emitAttentionRequestsChanged`).
             "attention_requests_changed" => {
                 state.attention_requests = zeron_proto::droid_session::AttentionRequest::list(&n["requests"]);
