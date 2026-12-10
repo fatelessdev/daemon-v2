@@ -77,26 +77,61 @@ async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static
 }
 
 /// A read document's bytes, and whether they're worth compressing.
-async fn read_bytes(space: String, id: String) -> Option<(Vec<u8>, bool)> {
-    let answer = call(READ, json!({ "spaceId": space, "documentId": id })).await.ok()?;
+pub(super) async fn read_bytes_with<F, Fut>(space: String, id: String, rpc: &F) -> Option<(Vec<u8>, bool)>
+where
+    F: Fn(&'static str, Json) -> Fut,
+    Fut: Future<Output = Result<Json, String>>,
+{
+    let answer = match rpc(READ, json!({ "spaceId": space, "documentId": id })).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            eprintln!("zeron-zgx: plugins: shared folder {space}: {READ} ({id}) failed: {e}");
+            return None;
+        }
+    };
     if answer["notFound"] == true {
         return None;
     }
     if let Some(text) = answer["text"].as_str() {
         return Some((text.as_bytes().to_vec(), true));
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(answer["base64"].as_str()?).ok()?;
-    Some((bytes, false))
+    let Some(encoded) = answer["base64"].as_str() else {
+        eprintln!("zeron-zgx: plugins: shared folder {space}: {READ} ({id}) missing text and base64 payload");
+        return None;
+    };
+    match base64::engine::general_purpose::STANDARD.decode(encoded) {
+        Ok(bytes) => Some((bytes, false)),
+        Err(e) => {
+            eprintln!("zeron-zgx: plugins: shared folder {space}: {READ} ({id}) base64 decode failed: {e}");
+            None
+        }
+    }
+}
+
+async fn read_bytes(space: String, id: String) -> Option<(Vec<u8>, bool)> {
+    read_bytes_with(space, id, &call).await
 }
 
 /// The live document at `path`, if any; `Err`: the folder couldn't say.
-async fn find(space: &str, path: &str) -> Result<Option<Json>, String> {
-    let answer = call(FIND, json!({ "spaceId": space, "path": path })).await?;
+async fn find_with<F, Fut>(space: &str, path: &str, rpc: &F) -> Result<Option<Json>, String>
+where
+    F: Fn(&'static str, Json) -> Fut,
+    Fut: Future<Output = Result<Json, String>>,
+{
+    let answer = rpc(FIND, json!({ "spaceId": space, "path": path })).await?;
     Ok(Some(answer["document"].clone()).filter(|d| d.is_object()))
 }
 
+async fn find(space: &str, path: &str) -> Result<Option<Json>, String> {
+    find_with(space, path, &call).await
+}
+
 /// One file's way in: added, or why not (`ye`, `Ee`).
-async fn send(space: String, ready: Ready, replace: Option<Json>) -> Result<String, Skipped> {
+pub(super) async fn send_with<F, Fut>(space: String, ready: Ready, replace: Option<Json>, rpc: &F) -> Result<String, Skipped>
+where
+    F: Fn(&'static str, Json) -> Fut,
+    Fut: Future<Output = Result<Json, String>>,
+{
     let Ready { path, contents } = ready;
     let mut request = json!({ "spaceId": space, "path": path });
     let replacing = replace.is_some();
@@ -110,19 +145,60 @@ async fn send(space: String, ready: Ready, replace: Option<Json>) -> Result<Stri
             request["base64"] = Json::String(base64::engine::general_purpose::STANDARD.encode(bytes));
         }
     }
-    let refusal = match call(ADD, request).await {
+    let refusal = match rpc(ADD, request).await {
         Ok(answer) if answer["added"] == true => return Ok(path),
         Ok(answer) => answer["refused"].clone(),
-        Err(_) => Json::Null,
+        Err(e) => {
+            eprintln!("zeron-zgx: plugins: shared folder {space}: {path} could not join it ({e})");
+            return Err(Skipped { path, reason: SkipReason::Failed });
+        }
     };
     let status = refusal["status"].as_u64().unwrap_or(0) as u16;
     let mut reason = SkipReason::of_refusal(refusal["code"].as_str(), status, replacing);
     // A path that's taken with nothing live on it holds a deleted file.
-    if !replacing && reason == SkipReason::AlreadyExists && matches!(find(&space, &path).await, Ok(None)) {
+    if !replacing && reason == SkipReason::AlreadyExists && matches!(find_with(&space, &path, rpc).await, Ok(None)) {
         reason = SkipReason::DeletedAtPath;
     }
     eprintln!("zeron-zgx: plugins: shared folder {space}: {path} could not join it ({refusal})");
     Err(Skipped { path, reason })
+}
+
+async fn send(space: String, ready: Ready, replace: Option<Json>) -> Result<String, Skipped> {
+    send_with(space, ready, replace, &call).await
+}
+
+pub(super) fn resolve_pick(space: &str, picked: Result<Option<Vec<PathBuf>>, String>) -> Result<Option<Vec<PathBuf>>, BatchFailure> {
+    match picked {
+        Ok(Some(paths)) if !paths.is_empty() => Ok(Some(paths)),
+        Ok(_) => Ok(None),
+        Err(e) => {
+            eprintln!("zeron-zgx: plugins: shared folder {space}: file picker failed: {e}");
+            Err(BatchFailure::Unknown)
+        }
+    }
+}
+
+pub(super) async fn collect_batch(
+    space: &str,
+    work: impl FnOnce() -> Vec<shared_upload::Candidate> + Send + 'static,
+) -> Result<(Vec<shared_upload::Candidate>, usize), BatchFailure> {
+    let Some(candidates) = off_thread(work).await else {
+        eprintln!("zeron-zgx: plugins: shared folder {space}: upload collect worker panicked");
+        return Err(BatchFailure::Unknown);
+    };
+    let total = shared_upload::check_batch(&candidates)?;
+    Ok((candidates, total))
+}
+
+pub(super) async fn prepare_batch(
+    space: &str,
+    work: impl FnOnce() -> (Vec<Ready>, Vec<Skipped>) + Send + 'static,
+) -> Result<(Vec<Ready>, Vec<Skipped>), BatchFailure> {
+    let Some(prepared) = off_thread(work).await else {
+        eprintln!("zeron-zgx: plugins: shared folder {space}: upload prepare worker panicked");
+        return Err(BatchFailure::Unknown);
+    };
+    Ok(prepared)
 }
 
 /// The live (not retired) documents of a listing answer.
@@ -145,9 +221,13 @@ impl Bridge {
                 self.tasks.spawn(async move {
                     let paths = match pick {
                         None => paths,
-                        Some(pick) => match me.droid_pick(pick).await {
-                            Some(paths) if !paths.is_empty() => paths,
-                            _ => return,
+                        Some(pick) => match resolve_pick(&space, me.droid_pick(pick).await) {
+                            Ok(Some(paths)) => paths,
+                            Ok(None) => return,
+                            Err(failure) => {
+                                me.droid_set_add(&workstream, Some(AddStatus::Failed(failure)));
+                                return;
+                            }
                         },
                     };
                     me.droid_add(workstream, space, folder, paths).await;
@@ -178,13 +258,13 @@ impl Bridge {
     }
 
     /// The + menu's pickers ("Upload files…", "Upload folder…").
-    async fn droid_pick(&self, pick: Pick) -> Option<Vec<PathBuf>> {
+    async fn droid_pick(&self, pick: Pick) -> Result<Option<Vec<PathBuf>>, String> {
         let dialogs = self.dialogs.clone();
         let chosen = match pick {
             Pick::Files => dialogs.open_files(zgx_desktop::FileDialogOptions::new("Upload files")).await,
             Pick::Folder => dialogs.open_folders(zgx_desktop::FileDialogOptions::new("Upload folder")).await,
         };
-        chosen.ok().flatten()
+        chosen.map_err(|e| e.to_string())
     }
 
     /// A listed file's name, by its id (its path's last part).
@@ -206,24 +286,25 @@ impl Bridge {
     async fn droid_add(self: Rc<Self>, workstream: String, space: String, folder: String, paths: Vec<PathBuf>) {
         let Some(cancelled) = self.droid.borrow_mut().transfers.start_add(&workstream) else { return };
         let ws = workstream.as_str();
-        let candidates = off_thread({
+        let (candidates, total) = match collect_batch(&space, {
             let paths = paths.clone();
             move || shared_upload::collect(&paths)
         })
         .await
-        .unwrap_or_default();
-        let total = match shared_upload::check_batch(&candidates) {
-            Ok(total) => total,
+        {
+            Ok(ok) => ok,
             Err(failure) => return self.droid_set_add(ws, Some(AddStatus::Failed(failure))),
         };
         self.droid_set_add(ws, Some(AddStatus::Preparing { total }));
-        let (ready, skipped) = off_thread({
+        let (mut ready, mut skipped) = match prepare_batch(&space, {
             let folder = folder.clone();
             move || shared_upload::prepare(&folder, &candidates)
         })
         .await
-        .unwrap_or_default();
-        let (mut ready, mut skipped) = (ready, skipped);
+        {
+            Ok(ok) => ok,
+            Err(failure) => return self.droid_set_add(ws, Some(AddStatus::Failed(failure))),
+        };
         if ready.is_empty() {
             return self.droid_set_add(ws, Some(AddStatus::Finished { added: 0, skipped }));
         }

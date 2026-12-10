@@ -1070,3 +1070,274 @@ fn a_workstreams_lead_is_listed_in_its_section_and_its_plus_opens_new_workstream
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }
+
+#[test]
+fn custom_models_bridge_surfaces_account_and_go_key_errors_in_page() {
+    use std::sync::{Arc, Mutex};
+    use super::custom_model_editor::Editor;
+    use super::custom_models::{self as cm, Op as Cm};
+    use super::custom_models_bridge::droid_custom_models_with;
+
+    let told = Told::default();
+    let open_state: Arc<Mutex<Option<Editor>>> = Arc::new(Mutex::new(None));
+    let upserts: Arc<Mutex<Vec<Json>>> = Arc::new(Mutex::new(Vec::new()));
+    let go_key_fails: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
+
+    let listing_r1 = json!({
+        "revision": "r1",
+        "models": [
+            { "rawIndex": 0, "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1", "apiKeyMask": "••••abcd", "isValid": true }
+        ]
+    });
+    let listing_r2 = json!({
+        "revision": "r2",
+        "models": [
+            { "rawIndex": 0, "model": "kimi-k3", "displayName": "Kimi", "provider": "generic-chat-completion-api", "baseUrl": "https://api.example.com/v1", "apiKeyMask": "••••abcd", "isValid": true },
+            { "rawIndex": 1, "model": "deepseek-v4.1-flash", "provider": "generic-chat-completion-api", "baseUrl": "https://opencode.ai/inference/go/openai/v1", "isValid": true }
+        ]
+    });
+
+    let rpc = {
+        let upserts = upserts.clone();
+        let go_key_fails = go_key_fails.clone();
+        let listing_r1 = listing_r1.clone();
+        let listing_r2 = listing_r2.clone();
+        Arc::new(move |method: &'static str, params: Json| {
+            let upserts = upserts.clone();
+            let go_key_fails = go_key_fails.clone();
+            let listing_r1 = listing_r1.clone();
+            let listing_r2 = listing_r2.clone();
+            async move {
+                match method {
+                    m if m == super::claude_plan::HARNESSES => Ok(json!([{ "id": "claude-code", "installed": true }])),
+                    m if m == super::claude_plan::ACCOUNTS => Err("accounts unavailable".to_string()),
+                    m if m == super::go_usage::USAGE => Ok(json!({ "configured": false, "usage": null })),
+                    m if m == cm::SUGGEST => Err("suggest offline".to_string()),
+                    m if m == cm::GO_KEY => {
+                        if *go_key_fails.lock().unwrap() {
+                            Err("keychain locked".to_string())
+                        } else {
+                            Ok(Json::Null)
+                        }
+                    }
+                    m if m == cm::DAEMON_CALL => match params["method"].as_str() {
+                        Some(cm::LIST) => Ok(listing_r1),
+                        Some(cm::UPSERT) => {
+                            upserts.lock().unwrap().push(params["params"].clone());
+                            Ok(listing_r2)
+                        }
+                        other => Err(format!("unexpected daemon method: {other:?}")),
+                    },
+                    other => Err(format!("unexpected rpc: {other}")),
+                }
+            }
+        })
+    };
+
+    // Direct bridge check: ListAgentAccounts RPC failure returns CLAUDE_FAILED (not CLAUDE_SIGNED_OUT).
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let connect_err = rt.block_on(droid_custom_models_with(Cm::ClaudePlan(true), &open_state, &*rpc)).unwrap_err();
+    assert_eq!(connect_err, cm::CLAUDE_FAILED);
+
+    // Mount Custom Models page wired to the real bridge helper.
+    let entry = crate::ui_dir().join("droid_custom_models_fixture.luau");
+    let item = builtin("droid");
+    let mut app = {
+        let told = told.clone();
+        let open_state = open_state.clone();
+        let rpc = rpc.clone();
+        TestApp::new(move |runtime| {
+            let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
+            expose_surface(&host);
+            expose_own(&host, "droid");
+            locales::publish(&host, "droid", &builtin_dir().join("droid"));
+            for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_reviews", "droid_watch_automations", "droid_watch_progress", "droid_watch_files", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
+                let (heard, key) = (told.clone(), name.to_string());
+                host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), value_json(&v))));
+            }
+            let (heard, open_state, rpc) = (told.clone(), open_state.clone(), rpc.clone());
+            host.async_action("plugin.droid.droid_call", move |v: Value| {
+                let v = value_json(&v);
+                heard.borrow_mut().push(("droid_call".into(), v.clone()));
+                let open_state = open_state.clone();
+                let rpc = rpc.clone();
+                async move {
+                    match super::call(&v, |p| p == "droid") {
+                        Ok(super::Asked::CustomModels(op)) => droid_custom_models_with(op, &open_state, &*rpc).await.map(|a| json_value(&a)),
+                        Ok(_) => Ok(json_value(&Json::Null)),
+                        Err(e) => Err(e),
+                    }
+                }
+            });
+            host.set_plugins(item.plugin().into_iter().collect());
+            host
+        })
+    };
+    app.ui.scene.borrow_mut().resize(1300., 900.);
+    app.frames(10);
+
+    // ListAgentAccounts failed: list renders, Claude section is omitted (not shown as signed out).
+    assert!(app.wait_until(|a| a.tree().contains("Custom Models · 1")), "{}", app.tree());
+    assert!(!app.tree().contains("Model Provider Accounts"), "{}", app.tree());
+    assert!(!app.tree().contains("Sign in to Claude Code"), "{}", app.tree());
+
+    // Open Add Custom Model, pick OpenCode Go, save when GO_KEY fails -> error toast + OPEN revision synced to r2.
+    app.click("#droid-cm-add");
+    assert!(app.wait_until(|a| a.tree().contains("Add Custom Model")), "{}", app.tree());
+    app.click("role:button \"Provider\"");
+    app.frames(5);
+    app.click("role:menuitem \"OpenCode Go\"");
+    assert!(app.wait_until(|a| a.tree().contains("Endpoint: https://opencode.ai/inference/go/openai/v1")), "{}", app.tree());
+    app.type_text("role:textbox \"Model\"", "deepseek-v4.1-flash");
+    app.frames(5);
+    app.type_text("role:textbox \"API key\"", "oc_sk_test");
+    app.frames(10);
+    app.click("#droid-cm-save");
+    assert!(
+        app.wait_until(|_| told.borrow().iter().any(|(k, v)| k == "toast" && v.to_string().contains("keychain locked"))),
+        "GO_KEY failure should show error toast: {:?}",
+        told.borrow()
+    );
+    assert_eq!(open_state.lock().unwrap().as_ref().map(|e| e.revision.as_str()), Some("r2"), "OPEN revision must sync to answer revision");
+
+    // Retrying save now sends expectedRevision r2 and succeeds once GO_KEY succeeds.
+    *go_key_fails.lock().unwrap() = false;
+    app.click("#droid-cm-save");
+    assert!(app.wait_until(|a| a.tree().contains("Custom Models · 2")), "{}", app.tree());
+    let recorded = upserts.lock().unwrap();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(recorded[0]["expectedRevision"], "r1");
+    assert_eq!(recorded[1]["expectedRevision"], "r2");
+    assert_eq!(app.error(), None);
+}
+
+#[test]
+fn workstream_settings_bridge_propagates_list_models_errors_in_page() {
+    use std::sync::{Arc, Mutex};
+    use super::workstream_settings::{self as ws, Field, Op as WsOp};
+    use super::workstream_settings_bridge::{list_with, pick_with};
+
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+    let leads = vec!["c-lead".to_string()];
+    let chats = json!([{
+        "id": "c-lead",
+        "title": "Port billing",
+        "config": { "harness": "droid", "model": "opus", "reasoning": "high", "modelOptions": { "missionMode": "v2" } }
+    }]);
+
+    // RPC error propagates from Op::List and Op::Pick (without calling Mutate).
+    let mutated = Arc::new(Mutex::new(false));
+    let rpc_err = {
+        let mutated = mutated.clone();
+        move |method: &'static str, _params: Json| {
+            let mutated = mutated.clone();
+            async move {
+                if method == super::automations::MUTATE {
+                    *mutated.lock().unwrap() = true;
+                }
+                Err("Factory daemon: model catalog offline".to_string())
+            }
+        }
+    };
+    assert_eq!(rt.block_on(list_with(&leads, &chats, &rpc_err)).unwrap_err(), "Factory daemon: model catalog offline");
+    let pick_err = rt.block_on(pick_with("c-lead".into(), Field::AgentModel, Some("haiku".into()), Some(chats[0]["config"].clone()), |_| None, &rpc_err)).unwrap_err();
+    assert_eq!(pick_err, "model catalog offline");
+    assert!(!*mutated.lock().unwrap(), "Mutate must not be called when ListModels fails");
+
+    // Invalid JSON decode error also propagates from Op::List and Op::Pick.
+    let bad_json = |method: &'static str, _params: Json| async move {
+        if method == ws::LIST_MODELS { Ok(json!({ "not": "a list" })) } else { Ok(Json::Null) }
+    };
+    assert!(rt.block_on(list_with(&leads, &chats, &bad_json)).is_err());
+    let decode_pick_err = rt
+        .block_on(pick_with("c-lead".into(), Field::AgentModel, Some("haiku".into()), Some(chats[0]["config"].clone()), |_| None, &bad_json))
+        .unwrap_err();
+    assert_eq!(decode_pick_err, ws::MODEL_SAVE_FAILED);
+
+    // Headless TestApp helper wired to the real workstream_settings_bridge helpers.
+    let mount = |fail_models: Arc<Mutex<bool>>, told: Told| {
+        let entry = crate::ui_dir().join("droid_workstream_settings_fixture.luau");
+        let item = builtin("droid");
+        let leads = leads.clone();
+        let chats = chats.clone();
+        let app = TestApp::new(move |runtime| {
+            let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
+            expose_surface(&host);
+            expose_own(&host, "droid");
+            locales::publish(&host, "droid", &builtin_dir().join("droid"));
+            for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_reviews", "droid_watch_automations", "droid_watch_progress", "droid_watch_files", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
+                let (heard, key) = (told.clone(), name.to_string());
+                host.action(format!("plugin.droid.{name}"), move |v: Value| heard.borrow_mut().push((key.clone(), value_json(&v))));
+            }
+            let (heard, fail_models, leads, chats) = (told.clone(), fail_models.clone(), leads.clone(), chats.clone());
+            host.async_action("plugin.droid.droid_call", move |v: Value| {
+                let v = value_json(&v);
+                heard.borrow_mut().push(("droid_call".into(), v.clone()));
+                let fail_models = fail_models.clone();
+                let leads = leads.clone();
+                let chats = chats.clone();
+                async move {
+                    let rpc = move |method: &'static str, _params: Json| {
+                        let should_fail = *fail_models.lock().unwrap();
+                        async move {
+                            match method {
+                                m if m == ws::LIST_MODELS && should_fail => Err("Factory daemon: model catalog offline".to_string()),
+                                m if m == ws::LIST_MODELS => Ok(json!([
+                                    { "id": "opus", "label": "Opus", "reasoningLevels": ["low", "high"] },
+                                    { "id": "haiku", "label": "Haiku", "reasoningLevels": ["low"] },
+                                ])),
+                                _ => Ok(Json::Null),
+                            }
+                        }
+                    };
+                    match super::call(&v, |p| p == "droid") {
+                        Ok(super::Asked::WorkstreamSettings(WsOp::List)) => list_with(&leads, &chats, &rpc).await.map(|a| json_value(&a)),
+                        Ok(super::Asked::WorkstreamSettings(WsOp::Pick { chat, field, value })) => {
+                            pick_with(chat, field, value, Some(chats[0]["config"].clone()), |_| None, &rpc).await.map(|a| json_value(&a))
+                        }
+                        Ok(_) => Ok(json_value(&Json::Null)),
+                        Err(e) => Err(e),
+                    }
+                }
+            });
+            host.set_plugins(item.plugin().into_iter().collect());
+            host
+        });
+        app.ui.scene.borrow_mut().resize(1300., 900.);
+        app.frames(10);
+        app
+    };
+
+    // Initial list fails when ListModels fails: toast shown and failed EmptyState rendered (not empty pickers).
+    let told = Told::default();
+    let fail_models = Arc::new(Mutex::new(true));
+    let mut app = mount(fail_models.clone(), told.clone());
+    assert!(
+        app.wait_until(|_| told.borrow().iter().any(|(k, v)| k == "toast" && v.to_string().contains("model catalog offline"))),
+        "Op::List failure should toast: {:?}",
+        told.borrow()
+    );
+    assert!(!app.tree().contains("Port billing"), "failed list should not render workstream rows: {}", app.tree());
+    assert_eq!(app.error(), None);
+
+    // Mount with ListModels succeeding, open detail view, then fail ListModels during Pick.
+    let told = Told::default();
+    *fail_models.lock().unwrap() = false;
+    let mut app = mount(fail_models.clone(), told.clone());
+    assert!(app.wait_until(|a| a.find("role:button \"Port billing\"").is_some()), "{}", app.tree());
+    app.click("role:button \"Port billing\"");
+    assert!(app.wait_until(|a| a.tree().contains("Agent model")), "{}", app.tree());
+
+    told.borrow_mut().clear();
+    *fail_models.lock().unwrap() = true;
+    app.click("role:button \"Agent model\"");
+    app.frames(5);
+    app.click("role:menuitem \"Haiku\"");
+    assert!(
+        app.wait_until(|_| told.borrow().iter().any(|(k, v)| k == "toast" && v.to_string().contains("model catalog offline"))),
+        "Op::Pick failure should toast: {:?}",
+        told.borrow()
+    );
+    assert!(app.tree().contains("Inherit (Opus)"), "failed pick should revert field: {}", app.tree());
+    assert_eq!(app.error(), None);
+}

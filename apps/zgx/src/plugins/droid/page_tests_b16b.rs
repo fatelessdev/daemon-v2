@@ -891,3 +891,93 @@ fn additions_and_downloads_show_factorys_bars_and_ask_for_each_step() {
     assert_eq!(play.proxy.borrow().published()["files"]["lead"]["transfer"]["download"], Json::Null);
     ok(&app, &told, "downloaded");
 }
+
+#[test]
+fn host_pictures_retries_after_missing_file_becomes_valid_png() {
+    use base64::Engine as _;
+    let play = Rc::new(Play::default());
+    let (app, _told) = page_in("droid_files_fixture.luau", play);
+    let stem = format!("droid-host-pictures-retry-{}", std::process::id());
+    let path = std::env::temp_dir().join(format!("{stem}.png"));
+    let _ = std::fs::remove_file(&path);
+
+    let mut published = json!({
+        "files": {
+            "lead": {
+                "open": {
+                    "doc": {
+                        "content_type": "image/png",
+                        "file": path.to_string_lossy(),
+                    }
+                }
+            }
+        }
+    });
+    super::bridge::host_pictures(&app.host, &mut published);
+    assert!(published["files"]["lead"]["open"]["doc"].get("image").is_none(), "missing file must not set image");
+
+    let bytes = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    super::bridge::host_pictures(&app.host, &mut published);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(published["files"]["lead"]["open"]["doc"]["image"], json!(format!("host:droid-file-{stem}")));
+}
+
+#[test]
+fn files_transfers_bridge_surfaces_rpc_dialog_and_worker_errors() {
+    use std::path::PathBuf;
+    use super::files_transfers::AddStatus;
+    use super::files_transfers_bridge::{collect_batch, prepare_batch, read_bytes_with, resolve_pick, send_with};
+    use super::shared_upload::{BatchFailure, Contents, Ready, SkipReason, Skipped};
+
+    let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+
+    // AddSharedFile RPC error returns SkipReason::Failed without probing FindSharedFile.
+    let calls = Rc::new(RefCell::new(Vec::<&'static str>::new()));
+    let sent = rt.block_on(send_with(
+        "sp".into(),
+        Ready { path: "notes.txt".into(), contents: Contents::Text("hello".into()) },
+        None,
+        &|method, _params| {
+            calls.borrow_mut().push(method);
+            async move { Err("daemon offline".to_string()) }
+        },
+    ));
+    assert_eq!(sent, Err(Skipped { path: "notes.txt".into(), reason: SkipReason::Failed }));
+    assert_eq!(*calls.borrow(), vec!["AddSharedFile"]);
+
+    // read_bytes_with returns None on RPC error, missing payload, and bad base64.
+    assert!(rt.block_on(read_bytes_with("sp".into(), "d1".into(), &|_, _| async { Err("rpc down".into()) })).is_none());
+    assert!(rt.block_on(read_bytes_with("sp".into(), "d1".into(), &|_, _| async { Ok(json!({})) })).is_none());
+    assert!(rt.block_on(read_bytes_with("sp".into(), "d1".into(), &|_, _| async { Ok(json!({ "base64": "%%%not-base64%%%" })) })).is_none());
+    assert_eq!(rt.block_on(read_bytes_with("sp".into(), "d1".into(), &|_, _| async { Ok(json!({ "text": "ok" })) })), Some((b"ok".to_vec(), true)));
+
+    // resolve_pick keeps user cancel quiet and surfaces dialog errors as BatchFailure::Unknown.
+    assert_eq!(resolve_pick("sp", Ok(None)), Ok(None));
+    assert_eq!(resolve_pick("sp", Ok(Some(Vec::new()))), Ok(None));
+    assert_eq!(resolve_pick("sp", Ok(Some(vec![PathBuf::from("a.txt")]))), Ok(Some(vec![PathBuf::from("a.txt")])));
+    let pick_err = resolve_pick("sp", Err("portal unavailable".into())).unwrap_err();
+    assert_eq!(pick_err, BatchFailure::Unknown);
+
+    // off_thread worker panics return BatchFailure::Unknown instead of empty results.
+    let collect_err = rt.block_on(collect_batch("sp", || panic!("collect boom"))).unwrap_err();
+    assert_eq!(collect_err, BatchFailure::Unknown);
+    let prepare_err = rt.block_on(prepare_batch("sp", || panic!("prepare boom"))).unwrap_err();
+    assert_eq!(prepare_err, BatchFailure::Unknown);
+
+    // Headless TestApp renders the failure bar rather than the empty-folder message.
+    let play = Rc::new(Play::default());
+    {
+        let mut proxy = play.proxy.borrow_mut();
+        let ticket = proxy.read_wanted().unwrap();
+        proxy.read_answered(ticket, Some(json!([{ "sessionId": "lead", "spaceId": "sp", "agents": [] }])));
+    }
+    *play.deliver.borrow_mut() = true;
+    let (mut app, told) = page_in("droid_files_fixture.luau", play.clone());
+    play.proxy.borrow_mut().transfers.set_add("lead", Some(AddStatus::Failed(collect_err)));
+    publish(&app, &play);
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.tree().contains("The files could not be added. Try again.")), "{}", app.tree());
+    assert!(!app.tree().contains("No files to add. Empty folders aren't kept."), "{}", app.tree());
+    ok(&app, &told, "failed-bar");
+}
