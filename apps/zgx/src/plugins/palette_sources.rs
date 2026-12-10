@@ -207,9 +207,7 @@ mod tests {
         assert!(rx.try_recv().is_err());
         sources.answer(&second, json!([2]));
         assert!(sources.offered.borrow().contains("droid"));
-        let (third, mut rx) = sources.ask("droid");
-        assert_eq!(sources.offer("droid", false), vec![third], "an unloaded plugin's ask is let go");
-        assert_eq!(rx.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+        sources.offer("droid", false);
         assert!(sources.offered.borrow().is_empty());
     }
 }

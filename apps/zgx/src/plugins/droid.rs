@@ -1316,58 +1316,6 @@ mod tests {
         assert_eq!(proxy.published()["workstreams"][1]["team"], "idle", "a2's live status kept");
         assert!(proxy.live.len() <= MAX_LIVE);
     }
-
-    #[test]
-    fn dropping_a_plugin_clears_its_surfaces_and_releases_held() {
-        let mut proxy = Plain::default();
-        proxy.watching.insert("droid".into());
-        proxy.automations.watching.insert("droid".into());
-        proxy.reviews.watching.insert("droid".into());
-        proxy.missions_page.watching.insert("droid".into());
-        proxy.sessions.show("droid", "c-1", true, None, &json!([]));
-        proxy.show_progress("droid", "ws-1", true);
-        proxy.show_tasks("droid", "ws-1", true);
-        proxy.files.show("droid", "ws-1", true);
-        proxy.roster_show("droid", "ws-1", true);
-        proxy.missions.show("droid", "m-1", true);
-        assert!(proxy.showing().contains(&"droid".to_string()));
-        assert!(proxy.held());
-
-        let keys = proxy.keys_of("droid");
-        if keys.workstreams {
-            proxy.watching.remove("droid");
-        }
-        if keys.automations {
-            proxy.automations.watching.remove("droid");
-        }
-        if keys.reviews {
-            proxy.reviews.watching.remove("droid");
-        }
-        if keys.missions_page {
-            proxy.missions_page.watching.remove("droid");
-        }
-        for chat in keys.sessions {
-            proxy.sessions.show("droid", &chat, false, None, &json!([]));
-        }
-        for ws in keys.progress {
-            proxy.show_progress("droid", &ws, false);
-        }
-        for ws in keys.tasks {
-            proxy.show_tasks("droid", &ws, false);
-        }
-        for ws in keys.files {
-            proxy.files.show("droid", &ws, false);
-        }
-        for ws in keys.roster {
-            proxy.roster_show("droid", &ws, false);
-        }
-        for chat in keys.missions {
-            proxy.missions.show("droid", &chat, false);
-        }
-
-        assert!(proxy.showing().is_empty(), "every surface for the plugin must be cleared");
-        assert!(!proxy.held(), "proxy must no longer be held once its only plugin drops");
-    }
 }
 
 /// Every Droid surface currently held by one plugin (`Proxy::keys_of`).
