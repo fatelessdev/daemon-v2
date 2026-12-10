@@ -9,7 +9,8 @@
 -- grouped, searched, filtered and sorted as Factory's `jeo`, laid out as the
 -- List's groups (`Y$l`) or the Board's columns (`J$l`). The tab draws it and
 -- sends what the person changes (`droid.tasks_view`): the layout, the search
--- (`Neo`: ID, title and notes), a group folded or opened.
+-- (`Neo`: ID, title and notes), Filter (status and agent), Display (sort by
+-- and direction), and a group folded or opened.
 --
 -- - A row: its status mark (`CMn`), its id (`Leo`), its title, the line
 --   under it (`Beo`), its status in words on hover (`H$l`). Pressed, it
@@ -21,8 +22,8 @@
 -- - Empty: "Loading tasks", "No tasks yet" with its words, "No tasks match
 --   “{query}”" (search) or "No tasks match these filters".
 --
--- Not yet here (deviation 255): the Filter menu, Sort and direction, the
--- task view pane and the experiments block.
+-- Not yet here (deviation 255): filter chips row, F / Shift+F shortcuts,
+-- the task view pane and the experiments block.
 --
 --   local Tasks = require("./tasks_tab")(zeron, droid, Agents)
 --   Tasks.KIND, Tasks.offered(workstream), Tasks.tab(panel, chat), Tasks.View { chat }
@@ -33,6 +34,7 @@ local ListRow = require("@ds/list_row").ListRow
 local EmptyState = require("@ds/empty_state")
 local SearchField = require("@ds/search_field")
 local Segmented = require("@ds/segmented")
+local menu_button = require("./menu_button")
 
 -- `CMn`'s marks in Zeron's set.
 local MARK: { [string]: string } = {
@@ -125,6 +127,76 @@ return function(zeron: any, droid: any, Agents: any)
 			ui.effect(function()
 				send("layout", layout:get())
 			end)
+
+			local function has_in(list: { string }?, value: string): boolean
+				if type(list) ~= "table" then
+					return false
+				end
+				for _, item in list do
+					if item == value then
+						return true
+					end
+				end
+				return false
+			end
+
+			local function filter_count(): number
+				local t = now()
+				if type(t) ~= "table" or type(t.ui) ~= "table" then
+					return 0
+				end
+				return #(t.ui.statuses or {}) + #(t.ui.agents or {})
+			end
+
+			local function current_sort(): string
+				local t = now()
+				if type(t) == "table" and type(t.ui) == "table" and type(t.ui.sort) == "string" then
+					return t.ui.sort
+				end
+				return "updated"
+			end
+
+			local function is_descending(): boolean
+				local t = now()
+				if type(t) == "table" and type(t.ui) == "table" and type(t.ui.descending) == "boolean" then
+					return t.ui.descending
+				end
+				return true
+			end
+
+			local function set_view(fields: { [string]: any })
+				local ws = workstream()
+				if ws then
+					droid.tasks_view(ws, fields):after(function() end, function() end)
+				end
+			end
+
+			local function toggle_filter(field: "statuses" | "agents", value: string)
+				if field == "statuses" and value == "waiting_on_you" then
+					return
+				end
+				local t = now()
+				if not (t and t.ui) then
+					return
+				end
+				local next_list: { string } = {}
+				local found = false
+				for _, item in t.ui[field] or {} do
+					if item == value then
+						found = true
+					elseif field ~= "statuses" or item ~= "waiting_on_you" then
+						table.insert(next_list, item)
+					end
+				end
+				if not found then
+					table.insert(next_list, value)
+				end
+				set_view({ [field] = next_list })
+			end
+
+			local function clear_filters()
+				set_view({ statuses = {}, agents = {} })
+			end
 
 			local function open_link(l: any)
 				local ws = workstream()
@@ -304,6 +376,133 @@ return function(zeron: any, droid: any, Agents: any)
 				return table.concat(out, "\n")
 			end
 
+			local function filter_label(): string
+				local n = filter_count()
+				return if n > 0 then `{zeron.s("tasks.filter.label")} {n}` else zeron.s("tasks.filter.label")
+			end
+			local function toolbar_disabled(): boolean
+				local t = now()
+				return type(t) ~= "table" or t.statuses == nil
+			end
+			local filter_control = menu_button(zeron.s("tasks.filter.label"), function(): { any }?
+				local t = now()
+				if type(t) ~= "table" or t.statuses == nil then
+					return nil
+				end
+				local out: { any } = { { heading = zeron.s("tasks.filter.status") } }
+				for _, s in t.statuses do
+					local value = s.value
+					table.insert(out, {
+						label = zeron.s(`tasks.group.{value}`),
+						trail = tostring(s.count or 0),
+						keep_open = true,
+						checked = function(): boolean
+							local cur = now()
+							return type(cur) == "table" and type(cur.ui) == "table" and has_in(cur.ui.statuses, value)
+						end,
+						on_select = function()
+							toggle_filter("statuses", value)
+						end,
+					})
+				end
+				if type(t.agents) == "table" and #t.agents > 0 then
+					table.insert(out, { heading = zeron.s("tasks.filter.agent") })
+					for _, a in t.agents do
+						local value = a.value
+						local agent_label = if value == "_none" then zeron.s("tasks.filter.unassigned") else tostring(a.label or value)
+						table.insert(out, {
+							label = agent_label,
+							trail = tostring(a.count or 0),
+							keep_open = true,
+							checked = function(): boolean
+								local cur = now()
+								return type(cur) == "table" and type(cur.ui) == "table" and has_in(cur.ui.agents, value)
+							end,
+							on_select = function()
+								toggle_filter("agents", value)
+							end,
+						})
+					end
+				end
+				if filter_count() > 0 then
+					table.insert(out, { separator = true })
+					table.insert(out, {
+						label = zeron.s("tasks.filter.clear"),
+						on_select = clear_filters,
+					})
+				end
+				return out
+			end, {
+				id = "droid-tasks-filter",
+				tone = "ghost",
+				size = "xs",
+				label = filter_label,
+				tooltip = zeron.s("tasks.filter.label"),
+				disabled = toolbar_disabled,
+				Icon { name = "tuning", size = 12 },
+				Text { filter_label, style = "caption" },
+			})
+
+			local display_control = menu_button(zeron.s("tasks.sort.display"), function(): { any }?
+				local t = now()
+				if type(t) ~= "table" or t.statuses == nil then
+					return nil
+				end
+				return {
+					{ heading = zeron.s("tasks.sort.sort_by") },
+					{
+						label = zeron.s("tasks.sort.updated"),
+						keep_open = true,
+						checked = function(): boolean
+							return current_sort() == "updated"
+						end,
+						on_select = function()
+							set_view({ sort = "updated" })
+						end,
+					},
+					{
+						label = zeron.s("tasks.sort.created"),
+						keep_open = true,
+						checked = function(): boolean
+							return current_sort() == "created"
+						end,
+						on_select = function()
+							set_view({ sort = "created" })
+						end,
+					},
+					{ heading = zeron.s("tasks.sort.direction") },
+					{
+						label = zeron.s("tasks.sort.newest_first"),
+						keep_open = true,
+						checked = function(): boolean
+							return is_descending()
+						end,
+						on_select = function()
+							set_view({ descending = true })
+						end,
+					},
+					{
+						label = zeron.s("tasks.sort.oldest_first"),
+						keep_open = true,
+						checked = function(): boolean
+							return not is_descending()
+						end,
+						on_select = function()
+							set_view({ descending = false })
+						end,
+					},
+				}
+			end, {
+				id = "droid-tasks-display",
+				tone = "ghost",
+				size = "xs",
+				label = zeron.s("tasks.sort.display"),
+				tooltip = zeron.s("tasks.sort.display"),
+				disabled = toolbar_disabled,
+				Text { zeron.s("tasks.sort.display"), style = "caption" },
+				Icon { name = "alt-arrow-down", size = 12 },
+			})
+
 			return ui.column {
 				id = "droid-tasks",
 				w_full = true,
@@ -320,6 +519,8 @@ return function(zeron: any, droid: any, Agents: any)
 						grow = 1,
 						SearchField { value = query, placeholder = zeron.s("tasks.search.placeholder"), name = zeron.s("tasks.search.placeholder"), size = "sm", w_full = true },
 					},
+					filter_control,
+					display_control,
 					Segmented {
 						id = "droid-tasks-layout",
 						label = zeron.s("tasks.layout.label"),

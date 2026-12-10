@@ -51,10 +51,11 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
         ]);
         // The shop's checkout, as its switches leave it (B27c).
         let checkout: Rc<RefCell<String>> = Rc::new(RefCell::new("main".into()));
+        let may = item.clone();
         host.async_action("plugin.droid.droid_call", move |v: Value| {
             let v = value_json(&v);
             heard.borrow_mut().push(("droid_call".into(), v.clone()));
-            let answer = match super::call(&v, |p| p == "droid") {
+            let answer = match super::call(&v, |p| may.may(p)) {
                 Ok(super::Asked::NewWorkstream(Op::Folders { .. })) => Ok(json!({ "folders": [
                     { "space": "sp1", "name": "billing", "path": r"C:\work/billing" },
                     { "space": "sp2", "name": "shop", "path": "C:/work/shop" },

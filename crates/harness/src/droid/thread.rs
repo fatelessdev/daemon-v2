@@ -111,7 +111,7 @@ pub struct Thread {
     /// The assistant message opened for a streamed call when none could hold
     /// it (`pendingAssistantMessageId`).
     pending: Option<String>,
-    /// Hide what's before this message.
+    /// Hide this anchor message and all earlier messages.
     cutoff: Option<String>,
     /// The last message of a turn that was stopped.
     stopped: Option<String>,
@@ -530,9 +530,9 @@ impl Thread {
         self.results.insert(id.to_owned(), result);
     }
 
-    /// `session_compacted`: what's before `boundary` stops showing.
-    pub fn set_cutoff(&mut self, boundary: Option<String>) {
-        self.cutoff = boundary;
+    /// `session_compacted`: `anchor` and all earlier messages stop showing.
+    pub fn set_cutoff(&mut self, anchor: Option<String>) {
+        self.cutoff = anchor;
     }
 
     /// `agent_turn_completed`.
@@ -568,15 +568,15 @@ impl Thread {
         self.stopped.as_deref()
     }
 
-    /// What the transcript draws: from the cutoff on, each message that shows
-    /// something, with running tools' output so far and hooks after the calls
-    /// they ran around. A boundary no longer in the history fails open, as
-    /// Droid's does.
+    /// What the transcript draws: after the cutoff anchor (hiding the anchor
+    /// message and all earlier messages), each message that shows something,
+    /// with running tools' output so far and hooks after the calls they ran
+    /// around. An anchor no longer in the history fails open, as Droid's does.
     pub fn pieces(&self, state: &DroidSessionState) -> Vec<Piece> {
         let from = self
             .cutoff
             .as_ref()
-            .and_then(|boundary| self.order.iter().position(|m| m == boundary))
+            .and_then(|anchor| self.order.iter().position(|m| m == anchor).map(|pos| pos + 1))
             .unwrap_or(0);
         let mut pieces: Vec<Piece> = self.order[from..]
             .iter()

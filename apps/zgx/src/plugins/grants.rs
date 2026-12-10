@@ -17,20 +17,20 @@ pub const SHARED_READ: &[(&str, Option<&str>)] = &[
     // Daemon (B16e): a file link into a Droid workstream's shared folder,
     // claimed by the chat (ui/screens/chat/droid_links), for the Droid
     // plugin to open: `{ n, at, lead, workstream, path }`.
-    ("chat.droid_link", None),
+    ("chat.droid_link", Some(SELECTION)),
     // Daemon (hook M1, B26h): the model picker's gear asking the Droid
     // plugin for "Set defaults for {mode} Mode": `{ seq, session, mode }`
     // (ui/screens/chat/chat_modes).
-    ("chat.mode_defaults_asked", None),
+    ("chat.mode_defaults_asked", Some(SELECTION)),
     // Daemon (hook A1, B27f): a Droid chat's archive handed to the Droid
     // plugin, which asks the delete dialog first when it is its managed
     // worktree's last live session: `{ n, chat }`
     // (ui/screens/shell/droid_archive).
-    ("chat.droid_archive", None),
+    ("chat.droid_archive", Some(SELECTION)),
     // Daemon (hook W1, B28b): the sidebar's Workstreams section's "+" (and
     // its empty state's New Workstream) asking the Droid plugin for its
     // dialog: `{ n }` (ui/screens/shell/droid_workstreams).
-    ("sidebar.droid_new_workstream", None),
+    ("sidebar.droid_new_workstream", Some(SELECTION)),
     ("zeron.profile_id", Some("zeron.profile")),
     ("zeron.session", Some("zeron.sessions")),
     ("zeron.project", Some("zeron.sessions")),
@@ -238,6 +238,9 @@ mod tests {
     #[test]
     fn a_plugin_with_nothing_allowed_reaches_only_its_own() {
         assert_eq!(capabilities("focus", &[], &[], &[]), vec![own("focus")]);
+        for key in ["chat.droid_link", "chat.mode_defaults_asked", "chat.droid_archive", "sidebar.droid_new_workstream"] {
+            assert!(SHARED_READ.contains(&(key, Some(SELECTION))), "{key}");
+        }
     }
 
     #[test]

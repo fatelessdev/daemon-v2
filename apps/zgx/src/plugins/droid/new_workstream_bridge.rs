@@ -58,6 +58,12 @@ impl Bridge {
                 Ok(json!({ "chat": chat }))
             }
             Op::Discard { chat } => {
+                {
+                    let b = me.upgrade().ok_or("This plugin isn't on")?;
+                    if !b.droid.borrow().launches.has(&chat) {
+                        return Err("That chat isn't a pending workstream launch".into());
+                    }
+                }
                 call(MUTATE, json!({ "op": "deleteChat", "chatId": chat })).await?;
                 let b = me.upgrade().ok_or("This plugin isn't on")?;
                 let form = b.droid.borrow_mut().launches.end(&chat);

@@ -51,7 +51,7 @@
 //!
 //! And a mission (Droid 1.0) while a plugin shows a piece of it (mission.rs,
 //! mission_watch.rs, mission_bridge.rs), published as `mission = { [chat] =
-//! { state, header, models, features, feature, log, sessions, lock, workers
+//! { state, header, models, features, feature, log, sessions, workers
 //! } }` by orchestrator chat, its pause, resume and settings asked through
 //! `droid_call`'s `mission_*`.
 //!
@@ -151,6 +151,21 @@ mod spec_bridge;
 /// The window's Droid, as the bridge holds it.
 pub type Window = Proxy<zgx_script::Shared, crate::engine::rpc::Watch, zgx::reactive::Effect>;
 
+/// Extra permission required beyond `"droid"` for privileged `droid_call` ops.
+const EXTRA_PERMISSION: &[(&str, &str)] = &[
+    ("review_save", "files"),
+    ("review_file", "files"),
+    ("files_add", "files"),
+    ("files_download", "files"),
+    ("wt_profile_save", "files"),
+    ("wt_profile_delete", "files"),
+    ("wt_delete", "files"),
+    ("cm_remove", "models.set"),
+    ("cm_save", "models.set"),
+    ("cm_claude_connect", "models.set"),
+    ("cm_claude_disconnect", "models.set"),
+];
+
 /// What a plugin asked of Droid (`droid_call`), as what answers it, or why
 /// it may not. Everything is this device's (no `targetDeviceId`: the engine
 /// serves it here).
@@ -158,8 +173,14 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
     if !may("droid") {
         return Err("This plugin wasn't allowed to see your workstreams, missions and automations".into());
     }
+    if let Some(op) = asked["op"].as_str() {
+        if let Some(&(_, perm)) = EXTRA_PERMISSION.iter().find(|&&(k, _)| k == op) {
+            if !may(perm) {
+                return Err(format!("This plugin wasn't allowed to run {op} without \"{perm}\""));
+            }
+        }
+    }
     match asked["op"].as_str() {
-        Some("workstreams") => Ok(Asked::Engine { method: WORKSTREAMS, params: json!({}), answer: Answer::Workstreams }),
         // A Workstreams row pressed: its lead's chat (`Proxy::opening`).
         Some("workstream_open") => match asked["id"].as_str().map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => Ok(Asked::Workstream { id: id.to_string() }),
@@ -299,8 +320,6 @@ pub enum Asked {
 /// How an engine call's answer reaches the plugin.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
-    /// The workstreams' rows.
-    Workstreams,
     /// Automation `id`'s history, as its Overview and Dashboard show it.
     History(String),
     /// A page of an automation's Events.
@@ -858,9 +877,20 @@ const MAX_LIVE: usize = 1000;
 /// and every session of its team, the lead's first (`sessions`).
 pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &HashMap<String, &'static str>) -> Json {
     let mut rows: Vec<(Option<i64>, Option<&str>, Json)> = Vec::new();
+    let mut seen_sessions: HashSet<&str> = HashSet::new();
+    let mut seen_chats: HashSet<&str> = HashSet::new();
     for w in listing.as_array().into_iter().flatten() {
         let lead = w["sessionId"].as_str().unwrap_or_default();
-        let chat = chats.iter().find(|c| Some(c.device.as_str()) == here && c.session.as_deref() == Some(lead));
+        let chat = chats
+            .iter()
+            .filter(|c| Some(c.device.as_str()) == here && c.session.as_deref() == Some(lead))
+            .min_by_key(|c| c.archived);
+        if !lead.is_empty() {
+            seen_sessions.insert(lead);
+        }
+        if let Some(c) = chat {
+            seen_chats.insert(c.id.as_str());
+        }
         if w["archived"].as_bool() == Some(true) || chat.is_some_and(|c| c.archived) {
             continue;
         }
@@ -888,7 +918,7 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
         rows.push((w["updatedAt"].as_str().and_then(millis), chat.map(|c| c.id.as_str()), row));
     }
     for c in chats.iter().filter(|c| c.lead && !c.archived) {
-        if rows.iter().any(|(_, chat, _)| *chat == Some(c.id.as_str())) {
+        if seen_chats.contains(c.id.as_str()) || c.session.as_deref().is_some_and(|s| seen_sessions.contains(s)) {
             continue;
         }
         let row = json!({
@@ -963,11 +993,8 @@ mod tests {
     #[test]
     fn workstreams_are_asked_of_this_device_and_only_when_allowed() {
         let ok = |p: &str| p == "droid";
-        let asked = call(&json!({ "op": "workstreams" }), ok).unwrap();
-        assert_eq!(asked, Asked::Engine { method: "ListMissionsV2", params: json!({}), answer: Answer::Workstreams });
-        assert!(!asked.acts());
         // Every op, workstreams' and automations' alike, only with "droid".
-        for op in ["workstreams", "automation_history", "automation_pause", "automation_run", "schedule", "automation_templates"] {
+        for op in ["automation_history", "automation_pause", "automation_run", "schedule", "automation_templates"] {
             let refused = call(&json!({ "op": op, "id": "x" }), |p| p == "github").unwrap_err();
             assert!(refused.contains("wasn't allowed"), "{op}: {refused}");
         }
@@ -981,6 +1008,26 @@ mod tests {
         let both = |p: &str| p == "droid" || p == "files";
         assert_eq!(call(&json!({ "op": "folder", "title": " Working directory " }), both).unwrap(), Asked::Folder { title: "Working directory".into() });
         assert_eq!(call(&json!({ "op": "folder" }), both).unwrap(), Asked::Folder { title: "Choose a Folder".into() });
+        // Each privileged op also needs its extra permission.
+        for (asked, perm) in [
+            (json!({ "op": "review_save", "kind": "spec", "plan": "# Plan" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "open" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "reveal" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "download" }), "files"),
+            (json!({ "op": "review_file", "path": "/tmp/spec.md", "how": "path" }), "files"),
+            (json!({ "op": "files_add", "workstream": "ws-1", "pick": "files" }), "files"),
+            (json!({ "op": "files_download", "workstream": "ws-1", "id": "doc-1" }), "files"),
+            (json!({ "op": "wt_profile_save", "path": "/repo", "name": "setup" }), "files"),
+            (json!({ "op": "wt_profile_delete", "path": "/repo", "id": "p-1" }), "files"),
+            (json!({ "op": "wt_delete", "path": "/repo/wt" }), "files"),
+            (json!({ "op": "cm_remove", "index": 0, "model": "m", "revision": "r1" }), "models.set"),
+            (json!({ "op": "cm_save" }), "models.set"),
+            (json!({ "op": "cm_claude_connect" }), "models.set"),
+            (json!({ "op": "cm_claude_disconnect" }), "models.set"),
+        ] {
+            assert!(call(&asked, ok).unwrap_err().contains("wasn't allowed"), "{asked}");
+            assert!(call(&asked, |p| p == "droid" || p == perm).is_ok(), "{asked} with {perm}");
+        }
         // An action reads the automations again; a read or a rule doesn't.
         let acts = |op: &str, extra: Json| {
             let mut a = json!({ "op": op, "id": "n" });
@@ -1077,8 +1124,11 @@ mod tests {
             chat("c-new", "d", None, json!({ "title": "Billing cleanup", "config": v2(), "lastMessageAt": "2026-11-06T00:00:00Z" })),
             // A lead on another device (not read): by its chat too, as the section does.
             chat("c-far", "far", Some("far-lead"), json!({ "config": v2(), "createdAt": "2026-11-02T00:00:00Z" })),
-            // Listed already: no second row.
+            // Listed already: no second row (archived duplicate before active chat).
+            chat("c-a-old", "d", Some("lead-a"), json!({ "config": v2(), "archived": true })),
             chat("c-a", "d", Some("lead-a"), json!({ "config": v2() })),
+            // Archived listing with an unarchived lead chat: no ghost row.
+            chat("c-c", "d", Some("lead-c"), json!({ "config": v2(), "title": "Archived in Droid" })),
             // Archived, a side chat, not Missions 2.0: none.
             chat("c-gone", "d", None, json!({ "config": v2(), "archived": true })),
             chat("c-side", "d", None, json!({ "config": v2(), "parentChatId": "c-a" })),
@@ -1088,9 +1138,10 @@ mod tests {
         assert_eq!(ids(&rows), ["c-new", "lead-b", "lead-a", "far-lead"]);
         assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "team": "idle", "symbol": null, "sessions": [], "ledger": false, "profile": null }));
         assert_eq!(rows[2]["chat"], "c-a");
+        assert_eq!(rows[2]["agents"], 2);
         // Nothing listed (the read failed): the chats alone.
-        // (c-a by its session, which it has.)
-        assert_eq!(ids(&super::tests::rows(&Json::Null, &chats)), ["c-new", "far-lead", "lead-a"]);
+        // (c-a and c-c by their sessions, which they have.)
+        assert_eq!(ids(&super::tests::rows(&Json::Null, &chats)), ["c-new", "far-lead", "lead-a", "lead-c"]);
     }
 
     /// A lead's row gives its team's state as Factory's `sGe` rolls it up

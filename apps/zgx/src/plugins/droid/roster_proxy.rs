@@ -5,6 +5,7 @@
 //! card?, line? } }` (the keep-file B17a-keep.md says what each holds).
 //! Pure: roster_bridge.rs spawns and publishes.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
@@ -31,16 +32,20 @@ impl<S, W, E> Proxy<S, W, E> {
     /// Workstream `workstream`'s lead chat: the one on this device that
     /// holds its session, else any lead chat that does, else the lead chat
     /// whose id it is (a lead whose session hasn't started: its row's id is
-    /// its chat's).
+    /// its chat's). Prefers unarchived chats across all three tiers, falling
+    /// back to archived matches only when no active chat exists.
     fn lead_chat(&self, workstream: &str) -> Option<&Chat> {
         let here = self.here.as_deref();
-        let holds = |c: &&Chat| c.session.as_deref() == Some(workstream);
-        self.chats
-            .iter()
-            .filter(holds)
-            .find(|c| Some(c.device.as_str()) == here)
-            .or_else(|| self.chats.iter().filter(holds).find(|c| c.lead))
-            .or_else(|| self.chats.iter().find(|c| c.lead && c.id == workstream))
+        let pick = |archived: bool| {
+            let holds = |c: &&Chat| c.archived == archived && c.session.as_deref() == Some(workstream);
+            self.chats
+                .iter()
+                .filter(holds)
+                .find(|c| Some(c.device.as_str()) == here)
+                .or_else(|| self.chats.iter().filter(holds).find(|c| c.lead))
+                .or_else(|| self.chats.iter().find(|c| c.archived == archived && c.lead && c.id == workstream))
+        };
+        pick(false).or_else(|| pick(true))
     }
 
     /// Plugin `plugin` showing workstream `workstream`'s roster, or no
@@ -82,14 +87,24 @@ impl<S, W, E> Proxy<S, W, E> {
     }
 
     /// The chats on this device bound to a session that isn't a lead's (an
-    /// agent's child chat), by session.
+    /// agent's child chat), by session. Prefers unarchived chats, falling back
+    /// to an archived chat if that is all there is.
     fn agent_chats(&self) -> HashMap<&str, &Chat> {
         let here = self.here.as_deref();
-        self.chats
-            .iter()
-            .filter(|c| !c.lead && Some(c.device.as_str()) == here)
-            .filter_map(|c| Some((c.session.as_deref()?, c)))
-            .collect()
+        let mut out: HashMap<&str, &Chat> = HashMap::new();
+        for c in self.chats.iter().filter(|c| !c.lead && Some(c.device.as_str()) == here) {
+            let Some(session) = c.session.as_deref() else { continue };
+            match out.entry(session) {
+                Entry::Vacant(e) => {
+                    e.insert(c);
+                }
+                Entry::Occupied(mut e) if e.get().archived && !c.archived => {
+                    e.insert(c);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        out
     }
 
     /// The lead's Droid working state as last broadcast; idle when none was
@@ -396,5 +411,44 @@ mod tests {
         let w = p.roster_show("plug", "lead", false);
         assert_eq!((w.let_go.len(), p.held(), p.pace()), (1, false, REFRESH));
         assert_eq!(p.heard(&a2(40)), Broadcast::Same, "no roster shows it");
+    }
+
+    #[test]
+    fn active_chats_win_over_archived_duplicates_across_roster_and_space_lookups() {
+        let mut p = Plain::default();
+        let v2 = json!({ "harness": "droid", "modelOptions": { "missionMode": "v2" } });
+        p.chats_read(
+            Some("d"),
+            &json!([
+                chat("c-lead-old", "d", "lead", json!({ "config": v2, "archived": true, "title": "Old Lead" })),
+                chat("c-lead-new", "d", "lead", json!({ "config": v2, "archived": false, "title": "Active Lead" })),
+                chat("c-a1-new", "d", "a1", json!({ "parentChatId": "c-lead-new", "archived": false, "title": "Active Agent" })),
+                chat("c-a1-old", "d", "a1", json!({ "parentChatId": "c-lead-old", "archived": true, "title": "Old Agent" })),
+                chat("c-only-archived", "d", "lead-arch", json!({ "config": v2, "archived": true, "title": "Archived Only" })),
+                chat("c-a2-only-archived", "d", "a2", json!({ "parentChatId": "c-only-archived", "archived": true, "title": "Archived Worker" })),
+            ]),
+        );
+        p.roster_show("plug", "lead", true);
+        p.roster_show("plug", "lead-arch", true);
+        let read = p.read_wanted().unwrap();
+        p.read_answered(
+            read,
+            Some(json!([
+                { "sessionId": "lead", "spaceId": "sp-1", "agents": [{ "sessionId": "a1", "status": "working", "title": "Parser" }] },
+                { "sessionId": "lead-arch", "spaceId": "sp-2", "agents": [{ "sessionId": "a2", "status": "working", "title": "Worker" }] },
+            ])),
+        );
+        assert_eq!(p.lead_chat("lead").map(|c| c.id.as_str()), Some("c-lead-new"));
+        assert_eq!(p.lead_chat("lead-arch").map(|c| c.id.as_str()), Some("c-only-archived"));
+        assert_eq!(p.agent_name("a1").as_deref(), Some("Active Agent"));
+        assert_eq!(p.agent_name("a2").as_deref(), Some("Archived Worker"));
+        assert_eq!(p.lead_spaces(), json!({ "c-lead-new": { "workstream": "lead", "space": "sp-1" } }));
+
+        let published = p.roster_published(10);
+        assert_eq!(published["lead"]["chat"], "c-lead-new");
+        assert_eq!(published["lead"]["line"], json!({ "working": 1, "live": false }));
+        assert_eq!(names(&published["lead"]), ["Active Agent"]);
+        assert_eq!(published["lead-arch"]["chat"], "c-only-archived");
+        assert_eq!(published["lead-arch"]["line"], Json::Null, "archived-only lead suppresses activity line");
     }
 }

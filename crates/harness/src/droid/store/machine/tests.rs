@@ -25,8 +25,13 @@ fn a_retry_shows_until_the_session_moves_again() {
 #[test]
 fn a_compaction_sets_the_cutoff_and_settings_keep_what_is_left_out() {
     let mut store = store();
-    store.notification(&json!({"type": "session_compacted", "summaryId": "sum", "removedCount": 4, "visibleBoundaryMessageId": "m9"}));
-    assert_eq!(store.state().render_cutoff.as_deref(), Some("m9"));
+    store.notification(&json!({
+        "type": "session_compacted",
+        "summaryId": "sum",
+        "removedCount": 4,
+        "visibleBoundaryMessageId": null,
+        "hiddenThroughMessageId": "m9",
+    }));
     store.notification(&json!({"type": "settings_updated", "settings": {"specModeModelId": "spec-m"}}));
     let settings = &store.state().settings;
     assert_eq!(settings.model_id.as_deref(), Some("m"));
@@ -62,10 +67,25 @@ fn the_conversation_follows_the_notifications_and_a_compaction_cuts_it() {
     store.notification(&json!({"type": "create_message", "message": message("a2", "assistant", "two")}));
     let ids = |store: &Store| store.view().pieces.into_iter().map(|p| p.id).collect::<Vec<_>>();
     assert_eq!(ids(&store), ["u1", "a1", "u2", "a2"]);
-    store.notification(&json!({"type": "session_compacted", "summaryId": "s", "removedCount": 2, "visibleBoundaryMessageId": "u2"}));
+    store.notification(&json!({
+        "type": "session_compacted",
+        "summaryId": "s",
+        "removedCount": 2,
+        "visibleBoundaryMessageId": null,
+        "hiddenThroughMessageId": "a1",
+    }));
     assert_eq!(ids(&store), ["u2", "a2"]);
+    // A later null hiddenThroughMessageId clears the cutoff even if visibleBoundaryMessageId is set.
+    store.notification(&json!({
+        "type": "session_compacted",
+        "summaryId": "s2",
+        "removedCount": 0,
+        "visibleBoundaryMessageId": "u2",
+        "hiddenThroughMessageId": null,
+    }));
+    assert_eq!(ids(&store), ["u1", "a1", "u2", "a2"]);
     store.notification(&json!({"type": "assistant_message_retracted", "messageId": "a2"}));
-    assert_eq!(ids(&store), ["u2"]);
+    assert_eq!(ids(&store), ["u1", "a1", "u2"]);
 }
 
 /// A store that missed frames loads again. Its older messages aren't in
@@ -191,6 +211,51 @@ fn a_stop_returns_steering_text_and_pauses_the_rest() {
     store.loaded(&json!({"settings": {}, "queuedMessages": [{"requestId": "new", "text": "n"}]}));
     let left: Vec<&str> = store.state().queued_messages.iter().map(|m| m.request_id.as_str()).collect();
     assert_eq!(left, ["steer-image", "wait", "new"]);
+
+    // Droid 1.28.0 single hand-back + legacy copy leaves unrelated queued messages untouched.
+    let mut store = self::store();
+    store.queue(waiting("hb", "end_of_turn", 0));
+    store.queue(waiting("other-steer", "end_of_turn", 0));
+    store.queue(waiting("other-wait", "end_of_loop", 0));
+    store.notification(&json!({
+        "type": "queued_message_handed_back",
+        "requestId": "hb",
+        "text": "hb",
+    }));
+    store.notification(&json!({
+        "type": "queued_messages_discarded",
+        "requestId": "hb",
+        "text": "hb",
+        "drainedRequestIds": [],
+        "messages": [],
+    }));
+    let left: Vec<(&str, bool)> = store
+        .state()
+        .queued_messages
+        .iter()
+        .map(|m| (m.request_id.as_str(), m.paused))
+        .collect();
+    assert_eq!(left, [("other-steer", false), ("other-wait", false)]);
+    let draft = store.state().returned_draft.clone().unwrap();
+    assert_eq!((draft.revision, draft.text.as_str()), (1, "hb"));
+
+    // A scoped drain only touches `drainedRequestIds` and uses `messages[].requestId` as handed-back.
+    store.queue(waiting("kept", "end_of_turn", 0));
+    store.notification(&json!({
+        "type": "queued_messages_discarded",
+        "drainedRequestIds": ["other-steer", "other-wait"],
+        "messages": [{"requestId": "other-steer", "text": "other-steer"}],
+        "text": "other-steer",
+    }));
+    let left: Vec<(&str, bool)> = store
+        .state()
+        .queued_messages
+        .iter()
+        .map(|m| (m.request_id.as_str(), m.paused))
+        .collect();
+    assert_eq!(left, [("other-wait", true), ("kept", false)]);
+    let draft = store.state().returned_draft.clone().unwrap();
+    assert_eq!((draft.revision, draft.text.as_str()), (2, "other-steer"));
 }
 
 #[test]

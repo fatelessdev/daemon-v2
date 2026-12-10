@@ -82,6 +82,9 @@ impl Bridge {
                     Some(path) => path,
                     None => saved_file(blob.as_deref().unwrap_or_default()).await?,
                 };
+                if !matches!(how, How::Path) && !std::path::Path::new(&path).is_file() {
+                    return Err("Only existing local files can be opened".into());
+                }
                 match how {
                     How::Path => Ok(json!({ "path": path })),
                     How::Open => open::that_detached(&path).map(|_| json!({ "ok": true })).map_err(|e| e.to_string()),

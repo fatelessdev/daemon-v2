@@ -1839,6 +1839,7 @@ pub fn join_continuation_entries(entries: Vec<SessionMessageEntry>) -> Vec<Sessi
 /// fields in place.
 pub struct SegmentWriter<'a> {
     doc: &'a SessionDoc,
+    entry_id: String,
     entry_index: usize,
     written: Vec<MessagePart>,
     created_at: i64,
@@ -1872,6 +1873,7 @@ impl<'a> SegmentWriter<'a> {
         doc.commit();
         Ok(Self {
             doc,
+            entry_id: entry_id.into(),
             entry_index,
             written: Vec::new(),
             created_at,
@@ -1886,17 +1888,57 @@ impl<'a> SegmentWriter<'a> {
     }
 
     pub fn resume(doc: &'a SessionDoc, entry_index: usize, written: Vec<MessagePart>) -> Self {
-        let created_at = match doc.doc.get_list("messages").get(entry_index) {
+        let (entry_id, created_at) = match doc.doc.get_list("messages").get(entry_index) {
             Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => {
-                match map.get("createdAt") {
+                let entry_id = match map.get("id") {
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s))) => {
+                        s.as_str().to_owned()
+                    }
+                    _ => String::new(),
+                };
+                let created_at = match map.get("createdAt") {
                     Some(loro::ValueOrContainer::Value(LoroValue::I64(ms))) => ms,
                     _ => 0,
-                }
+                };
+                (entry_id, created_at)
             }
-            _ => 0,
+            _ => (String::new(), 0),
         };
         Self {
             doc,
+            entry_id,
+            entry_index,
+            written,
+            created_at,
+            duration_from: created_at,
+        }
+    }
+
+    pub fn resume_by_id(doc: &'a SessionDoc, entry_id: &str, written: Vec<MessagePart>) -> Self {
+        let messages = doc.doc.get_list("messages");
+        let mut entry_index = messages.len();
+        let mut created_at = 0;
+        if !entry_id.is_empty() {
+            for idx in (0..messages.len()).rev() {
+                if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+                    messages.get(idx)
+                    && matches!(
+                        map.get("id"),
+                        Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == entry_id
+                    )
+                {
+                    entry_index = idx;
+                    created_at = match map.get("createdAt") {
+                        Some(loro::ValueOrContainer::Value(LoroValue::I64(ms))) => ms,
+                        _ => 0,
+                    };
+                    break;
+                }
+            }
+        }
+        Self {
+            doc,
+            entry_id: entry_id.into(),
             entry_index,
             written,
             created_at,
@@ -1908,15 +1950,36 @@ impl<'a> SegmentWriter<'a> {
         (self.entry_index, self.written)
     }
 
-    fn entry_map(&self) -> Result<LoroMap, DocError> {
-        let messages = self.doc.doc.get_list("messages");
-        match messages.get(self.entry_index) {
-            Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) => Ok(map),
-            _ => Err(DocError::Schema("streaming entry map missing".into())),
+    fn entry_map(&mut self) -> Result<LoroMap, DocError> {
+        if self.entry_id.is_empty() {
+            return Err(DocError::Schema("streaming entry map missing".into()));
         }
+        let messages = self.doc.doc.get_list("messages");
+        if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+            messages.get(self.entry_index)
+            && matches!(
+                map.get("id"),
+                Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == self.entry_id
+            )
+        {
+            return Ok(map);
+        }
+        for idx in (0..messages.len()).rev() {
+            if let Some(loro::ValueOrContainer::Container(loro::Container::Map(map))) =
+                messages.get(idx)
+                && matches!(
+                    map.get("id"),
+                    Some(loro::ValueOrContainer::Value(LoroValue::String(s))) if s.as_str() == self.entry_id
+                )
+            {
+                self.entry_index = idx;
+                return Ok(map);
+            }
+        }
+        Err(DocError::Schema("streaming entry map missing".into()))
     }
 
-    fn parts_list(&self) -> Result<LoroList, DocError> {
+    fn parts_list(&mut self) -> Result<LoroList, DocError> {
         match self.entry_map()?.get("parts") {
             Some(loro::ValueOrContainer::Container(loro::Container::List(list))) => Ok(list),
             _ => Err(DocError::Schema(
@@ -3715,6 +3778,46 @@ mod tests {
         });
         let entry = entry_from_json(v).expect("strict");
         assert_eq!(entry.id, "m1");
+    }
+
+    #[test]
+    fn segment_writer_follows_entry_id_after_mid_list_insert() {
+        let doc = SessionDoc::init("shift-chat").unwrap();
+        doc.push_message(&user_entry("u1", "prompt")).unwrap();
+
+        let mut writer = SegmentWriter::begin(&doc, "live-1", "dev", 200).unwrap();
+        let mut folded = Vec::new();
+        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "hel".into() });
+        writer.sync(&folded).unwrap();
+
+        let neighbour = SessionMessageEntry {
+            id: "mid-1".into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Text {
+                id: "t-mid-1".into(),
+                text: "inserted-before-live".into(),
+            }],
+            created_at: 100,
+            device_id: "dev".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: Some(420),
+        };
+        doc.insert_message_before_last(1, &neighbour).unwrap();
+
+        fold_event_into_parts(&mut folded, &AgentEvent::TextDelta { text: "lo".into() });
+        writer.sync(&folded).unwrap();
+        writer.finish(&folded, MessageStatus::Complete).unwrap();
+
+        let entries = doc.read_entries().unwrap();
+        let live = entries.iter().find(|e| e.id == "live-1").expect("live-1 present");
+        assert_eq!(live.parts, folded);
+        assert_eq!(live.status, Some(MessageStatus::Complete));
+
+        let mid = entries.iter().find(|e| e.id == "mid-1").expect("mid-1 present");
+        assert_eq!(mid.parts, neighbour.parts);
+        assert_eq!(mid.status, neighbour.status);
+        assert_eq!(mid.duration_ms, neighbour.duration_ms);
     }
 }
 
