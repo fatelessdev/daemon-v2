@@ -300,3 +300,81 @@ fn the_doc_keeps_only_what_the_session_does_not_hold() {
     assert_eq!(kept.iter().map(|p| p.id()).collect::<Vec<_>>(), ["in-1", "task"]);
     assert_eq!(doc_parts(HarnessId::Codex, &parts).len(), 4, "other harnesses keep theirs");
 }
+
+fn chat(device_id: &str, harness: Option<HarnessId>) -> Chat {
+    Chat {
+        id: "chat-1".into(),
+        device_id: device_id.into(),
+        title: None,
+        archived: false,
+        cwd: Some("/tmp/project".into()),
+        branch: None,
+        checkout_id: None,
+        source_context: None,
+        config: harness.map(|harness| zeron_proto::ChatConfig {
+            harness,
+            model: None,
+            reasoning: None,
+            model_options: serde_json::Map::new(),
+            sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+            access: Default::default(),
+            plan: false,
+        }),
+        last_message_preview: None,
+        last_message_at: None,
+        created_at: chrono::Utc::now(),
+        harness_session_id: None,
+        harness_session_cwd: None,
+        harness_session_harness: None,
+        space_id: None,
+        last_seen_at: None,
+        room_gen: None,
+        parent_chat_id: None,
+        child_kind: None,
+        sleep: None,
+    }
+}
+
+#[test]
+fn provider_follow_respects_host_device() {
+    let mut remote_droid = chat("device-b", Some(HarnessId::Droid));
+    assert!(is_droid_chat(&remote_droid), "harness-only predicate stays true for any Droid chat");
+    assert!(
+        !is_local_droid_chat(&remote_droid, "device-a"),
+        "remote Droid chat is not local to device-a"
+    );
+    assert!(
+        !provider_changed(false, &remote_droid, "device-a"),
+        "remote Droid chat stays on the doc stream"
+    );
+
+    // Metadata updates on a remote Droid chat (title, session id) must not trigger a switch.
+    remote_droid.title = Some("Renamed on host".into());
+    remote_droid.harness_session_id = Some("droid-sess-2".into());
+    remote_droid.harness_session_harness = Some(HarnessId::Droid.as_str().into());
+    assert!(!is_local_droid_chat(&remote_droid, "device-a"));
+    assert!(
+        !provider_changed(false, &remote_droid, "device-a"),
+        "metadata updates on a remote Droid chat must not switch to droid_transcript::watch"
+    );
+
+    // A locally hosted chat switching to and from Droid must trigger a stream switch.
+    let local_empty = chat("device-a", None);
+    assert!(!is_local_droid_chat(&local_empty, "device-a"));
+    assert!(!provider_changed(false, &local_empty, "device-a"));
+
+    let local_droid = chat("device-a", Some(HarnessId::Droid));
+    assert!(is_local_droid_chat(&local_droid, "device-a"));
+    assert!(
+        provider_changed(false, &local_droid, "device-a"),
+        "local chat switching to Droid switches into droid_transcript::watch"
+    );
+    assert!(!provider_changed(true, &local_droid, "device-a"));
+
+    let local_codex = chat("device-a", Some(HarnessId::Codex));
+    assert!(!is_local_droid_chat(&local_codex, "device-a"));
+    assert!(
+        provider_changed(true, &local_codex, "device-a"),
+        "local Droid chat switching to another harness switches back to doc stream"
+    );
+}
