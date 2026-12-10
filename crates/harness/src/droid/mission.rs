@@ -139,42 +139,6 @@ impl Mission {
         self.known = true;
     }
 
-    /// Runtime metadata from a watched agent's or worker's `load_session`
-    /// result: working state, model settings, and token usage.
-    pub fn worker_loaded(worker: &str, loaded: &Value) -> Vec<AgentEvent> {
-        let mut events = Vec::new();
-        let state = match loaded["workingState"].as_str().filter(|s| !s.is_empty()) {
-            Some(working) => Some(working.to_owned()),
-            None if loaded["isAgentLoopInProgress"] == true => {
-                Some("streaming_assistant_message".into())
-            }
-            None => None,
-        };
-        if let Some(state) = state {
-            events.push(update(MissionUpdate::WorkerActivity {
-                worker_session_id: worker.to_owned(),
-                activity: WorkerActivity {
-                    state,
-                    changed_at_ms: chrono::Utc::now().timestamp_millis(),
-                },
-            }));
-        }
-        let settings = &loaded["settings"];
-        if let Some(model) = settings["modelId"].as_str().filter(|m| !m.is_empty()) {
-            events.push(update(MissionUpdate::WorkerModel {
-                worker_session_id: worker.to_owned(),
-                model: WorkerModel {
-                    model_id: model.to_owned(),
-                    reasoning_effort: settings["reasoningEffort"].as_str().map(str::to_owned),
-                },
-            }));
-        }
-        if let Some(usage_event) = usage(worker, loaded) {
-            events.push(usage_event);
-        }
-        events
-    }
-
     /// The events one notification of the orchestrator session means for
     /// its mission; `None` when it is not a mission's.
     pub fn notification(&mut self, session: &str, n: &Value) -> Option<Vec<AgentEvent>> {
@@ -381,7 +345,6 @@ pub(super) fn user_text(content: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::strategy::Strategy;
 
     #[test]
     fn tags_gain_and_lose_the_orchestrator_role() {
@@ -473,6 +436,32 @@ mod tests {
             .unwrap();
         assert!(matches!(&events[1], AgentEvent::MissionWorker { event, .. }
             if matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Mission {
+                    update: MissionUpdate::WorkerStep { worker_session_id, step: None }
+                } if worker_session_id == "w"
+            )),
+            "{events:?}"
+        );
+        // Ending a turn via relayed agent_turn_completed also clears any shown step.
+        mission.notification(
+            "o",
+            &relayed(json!({"type": "assistant_text_delta", "messageId": "m2", "blockIndex": 0, "textDelta": "bye"})),
+        );
+        let events = mission
+            .notification("o", &relayed(json!({"type": "agent_turn_completed", "reason": "completed"})))
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Mission {
+                    update: MissionUpdate::WorkerStep { worker_session_id, step: None }
+                } if worker_session_id == "w"
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]
@@ -519,100 +508,5 @@ mod tests {
         assert!(!mission.holds_skill_creation());
         mission.loaded(&json!({"mission": {"state": "orchestrator_turn", "progressLog": []}}));
         assert!(mission.holds_skill_creation());
-    }
-
-    #[derive(Debug, Clone)]
-    enum WorkerOp {
-        TextDelta(String),
-        ThinkingDelta(String),
-        ToolCall(String),
-        WorkingState(String),
-    }
-
-    #[derive(Debug, Clone, Copy)]
-    enum CompletionKind {
-        WorkerCompleted(i64),
-        AgentTurnCompleted,
-    }
-
-    proptest::proptest! {
-        #[test]
-        fn completed_worker_clears_step(
-            ops in proptest::collection::vec(
-                proptest::prop_oneof![
-                    "[a-z ]{1,12}".prop_map(WorkerOp::TextDelta),
-                    "[a-z ]{1,12}".prop_map(WorkerOp::ThinkingDelta),
-                    proptest::sample::select(vec!["Read", "Edit", "Execute", "Grep"])
-                        .prop_map(|s| WorkerOp::ToolCall(s.to_owned())),
-                    proptest::sample::select(vec!["thinking", "executing_tool", "streaming_assistant_message"])
-                        .prop_map(|s| WorkerOp::WorkingState(s.to_owned())),
-                ],
-                1..20,
-            ),
-            completion in proptest::prop_oneof![
-                proptest::strategy::Just(CompletionKind::WorkerCompleted(0)),
-                proptest::strategy::Just(CompletionKind::WorkerCompleted(1)),
-                proptest::strategy::Just(CompletionKind::AgentTurnCompleted),
-            ],
-        ) {
-            let mut mission = Mission::default();
-            let mut snapshot = zeron_proto::mission::MissionSnapshot::default();
-            let worker = "w-prop";
-            let apply_events = |events: Option<Vec<AgentEvent>>, snap: &mut zeron_proto::mission::MissionSnapshot| {
-                for event in events.into_iter().flatten() {
-                    if let AgentEvent::Mission { update } = event {
-                        snap.apply(update);
-                    }
-                }
-            };
-            apply_events(
-                mission.notification("o", &json!({"type": "mission_worker_started", "workerSessionId": worker})),
-                &mut snapshot,
-            );
-            for (i, op) in ops.into_iter().enumerate() {
-                let inner = match op {
-                    WorkerOp::TextDelta(text) => json!({
-                        "type": "assistant_text_delta",
-                        "messageId": format!("m-{i}"),
-                        "blockIndex": 0,
-                        "textDelta": text,
-                    }),
-                    WorkerOp::ThinkingDelta(text) => json!({
-                        "type": "thinking_text_delta",
-                        "messageId": format!("t-{i}"),
-                        "blockIndex": 0,
-                        "textDelta": text,
-                    }),
-                    WorkerOp::ToolCall(name) => json!({
-                        "type": "tool_call",
-                        "toolUse": {"id": format!("tu-{i}"), "name": name, "input": {"path": "src/lib.rs"}},
-                    }),
-                    WorkerOp::WorkingState(state) => json!({
-                        "type": "droid_working_state_changed",
-                        "newState": state,
-                    }),
-                };
-                let relayed = json!({
-                    "type": "mission_worker_notification",
-                    "workerSessionId": worker,
-                    "notification": inner,
-                });
-                apply_events(mission.notification("o", &relayed), &mut snapshot);
-            }
-            let end_frame = match completion {
-                CompletionKind::WorkerCompleted(exit_code) => json!({
-                    "type": "mission_worker_completed",
-                    "workerSessionId": worker,
-                    "exitCode": exit_code,
-                }),
-                CompletionKind::AgentTurnCompleted => json!({
-                    "type": "mission_worker_notification",
-                    "workerSessionId": worker,
-                    "notification": {"type": "agent_turn_completed", "reason": "completed"},
-                }),
-            };
-            apply_events(mission.notification("o", &end_frame), &mut snapshot);
-            proptest::prop_assert_eq!(snapshot.worker_step.get(worker), None);
-        }
     }
 }

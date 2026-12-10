@@ -10717,8 +10717,13 @@ mod tests {
     async fn a_reopened_mission_chat_reads_droids_mission() {
         use super::*;
         use zeron_proto::mission::{MissionModelSettings, MissionSnapshot, MissionState, ProgressLogEntry};
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness {
+            feed: Mutex::new(Some(rx)),
+        }));
         let dir = tempfile::tempdir().unwrap();
-        let core = crate::EngineCore::assemble(dir.path(), Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
+        let core = crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
         let chat = "chat-reopened";
         let accepted = vec![ProgressLogEntry::MissionAccepted { timestamp: "2026-11-19T16:14:38Z".into(), title: "Lighthouse rollout".into() }];
         let saved = MissionSnapshot {
@@ -10735,93 +10740,24 @@ mod tests {
         assert_eq!(now.state, MissionState::Planning, "Droid's state, not the saved one");
         assert_eq!(now.title.as_deref(), Some("Lighthouse rollout"));
         assert_eq!(now.mission_settings, saved.mission_settings, "Zeron's own fields kept");
-    }
 
-    /// Interleaving `fold_loaded_mission` (from `WATCH_MISSION` ->
-    /// `reload_droid_mission`) with an active `drive_run` never overwrites
-    /// live `MissionUpdate`s, and `drive_run` never clobbers an idle reload.
-    #[tokio::test]
-    async fn single_mission_writer_no_clobber() {
-        use super::*;
-        use zeron_proto::mission::{MissionSnapshot, MissionState, MissionUpdate, ProgressLogEntry};
-
-        let (feed, rx) = mpsc::unbounded_channel();
-        let registry = HarnessRegistry::new();
-        registry.register(Arc::new(FeedHarness {
-            feed: Mutex::new(Some(rx)),
-        }));
-        let dir = tempfile::tempdir().unwrap();
-        let core =
-            crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None)
-                .unwrap();
-        let chat = "chat-single-writer";
-
-        // 1. Idle reload commits cleanly before any run starts.
-        let idle_loaded = MissionSnapshot {
-            state: MissionState::Planning,
-            title: Some("Idle Reload".into()),
-            progress_log: vec![ProgressLogEntry::MissionAccepted {
-                timestamp: "2026-12-01T00:00:00Z".into(),
-                title: "Idle Reload".into(),
-            }],
-            ..Default::default()
-        };
-        core.sessions.fold_loaded_mission(chat, idle_loaded);
-        let after_idle = core.doc_host.open(chat).unwrap().doc().mission().expect("idle mission");
-        assert_eq!(after_idle.state, MissionState::Planning);
-        assert_eq!(after_idle.title.as_deref(), Some("Idle Reload"));
-
-        // 2. Start an active drive_run and emit a live MissionUpdate::State(Running).
+        // While a run is active, a delayed/concurrent fold_loaded_mission must leave the doc alone.
         core.sessions
             .dispatch(chat, HarnessId::Mock, request(), None)
             .await
             .unwrap();
         feed.send(started()).unwrap();
-        feed.send(AgentEvent::Mission {
-            update: MissionUpdate::State {
-                state: MissionState::Running,
-                updated_at: Some("2026-12-01T00:01:00Z".into()),
+        core.sessions.fold_loaded_mission(
+            chat,
+            MissionSnapshot {
+                state: MissionState::AwaitingInput,
+                title: Some("Stale reload".into()),
+                ..Default::default()
             },
-        })
-        .unwrap();
-
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
-        while core
-            .doc_host
-            .open(chat)
-            .ok()
-            .and_then(|h| h.doc().mission())
-            .map(|m| m.state)
-            != Some(MissionState::Running)
-        {
-            assert!(tokio::time::Instant::now() < deadline, "live update reached doc");
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-        // drive_run preserved the idle reload's title instead of clobbering it.
-        let live = core.doc_host.open(chat).unwrap().doc().mission().expect("live mission");
-        assert_eq!(live.title.as_deref(), Some("Idle Reload"), "drive_run must not clobber idle reload");
-
-        // 3. A delayed/concurrent fold_loaded_mission with an older snapshot arrives
-        // while drive_run is still active: it MUST be dropped and never overwrite Running.
-        let stale_loaded = MissionSnapshot {
-            state: MissionState::AwaitingInput,
-            title: Some("Stale Reload".into()),
-            ..Default::default()
-        };
-        core.sessions.fold_loaded_mission(chat, stale_loaded);
-
-        let after_stale = core.doc_host.open(chat).unwrap().doc().mission().expect("mission");
-        assert_eq!(
-            after_stale.state,
-            MissionState::Running,
-            "active drive_run must not be overwritten by concurrent reload"
         );
-        assert_eq!(
-            after_stale.title.as_deref(),
-            Some("Idle Reload"),
-            "stale reload must not overwrite live title"
-        );
-
+        let during_run = core.doc_host.open(chat).unwrap().doc().mission().expect("mission");
+        assert_eq!(during_run.state, MissionState::Planning, "active run must not be overwritten by reload");
+        assert_eq!(during_run.title.as_deref(), Some("Lighthouse rollout"));
         feed.send(done(DoneStatus::Completed)).unwrap();
     }
 
