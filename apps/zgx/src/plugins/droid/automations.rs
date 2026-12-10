@@ -119,7 +119,6 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Asked, String>> {
         }),
         // The rules a form asks as it types.
         "schedule" => Ok(Asked::Local(schedule_rule(asked["text"].as_str().unwrap_or_default()))),
-        "schedule_label" => Ok(Asked::Local(schedule_label(asked["cron"].as_str()))),
         "automation_templates" => Ok(Asked::Local(templates_rule(asked["query"].as_str().unwrap_or_default()))),
         "automation_welcome" => Ok(Asked::Local(welcome_rule())),
         "automation_draft" => Ok(Asked::Local(draft_rule(asked))),
@@ -464,22 +463,18 @@ fn row_json(row: &Row, pausing: Option<bool>) -> Json {
         "id": row.id,
         "name": row.name,
         "description": row.description,
-        "uuid": at(|l| l.uuid.as_ref()),
         // The list's dot (`Xbr`): a spinner while a pause or resume is on
         // its way, a run is, or its setup is; its tooltip the label, or
         // "Pausing…" / "Resuming…".
         "status": status_word(status),
-        "status_label": status.label(),
         "tone": tone_word(status.tone()),
         "spinner": pausing.is_some() || matches!(status, Status::Running | Status::Creating),
         "tooltip": match pausing { Some(true) => "Pausing…", Some(false) => "Resuming…", None => status.label() },
-        "pausing": pausing,
         // The detail page's chip (`C_d`).
         "chip": chip_word(chip),
         "chip_label": chip.label(),
         "chip_tooltip": chip.tooltip(),
         // The workstream tab's filter (`zie`).
-        "pane_status": match pane { PaneStatus::Active => "active", PaneStatus::Paused => "paused" },
         "pane_status_label": pane.label(),
         "paused": row.paused(),
         // Every automation here is scheduled (`model::TriggerFilter`).
@@ -494,12 +489,7 @@ fn row_json(row: &Row, pausing: Option<bool>) -> Json {
         "reasoning_effort": at(|l| l.reasoning_effort.as_ref()),
         "prompt": at(|l| l.prompt.as_ref()),
         "working_directory": at(|l| l.working_directory.as_ref()),
-        "next_run_at": at(|l| l.next_run_at.as_ref()),
         "last_run_at": at(|l| l.last_run_at.as_ref()),
-        "target_session_id": at(|l| l.target_session_id.as_ref()),
-        "workstream_id": at(|l| l.workstream_id.as_ref()),
-        "template_id": at(|l| l.template_id.as_ref()),
-        "valid": listing.is_none_or(|l| l.valid),
         // Why Run now is off, and why every action but Delete is while its
         // setup runs.
         "run_now_unavailable": if row.pending.is_some() { Some(SETUP_PENDING) } else { row.run_now_unavailable() },
@@ -565,7 +555,6 @@ pub fn history(answer: Json, last_run_at: Option<&str>, now: DateTime<Utc>) -> R
     Ok(json!({
         "last_run": last.map(|t| t.to_rfc3339()),
         "last_run_label": model::last_run_label(last),
-        "success_rate_7d": rate,
         "success_rate_label": model::success_rate_label(rate),
         "runs": runs.iter().map(run_json).collect::<Vec<_>>(),
         "recent": runs.iter().take(RECENT_SHOWN).map(run_json).collect::<Vec<_>>(),
@@ -577,7 +566,6 @@ pub fn history(answer: Json, last_run_at: Option<&str>, now: DateTime<Utc>) -> R
             "failed": stats.failed(),
             "success_rate": stats.success_rate(),
             "success_rate_label": model::success_rate_label(stats.success_rate()),
-            "average_duration_ms": stats.average_duration_ms,
             "average_duration_label": stats.average_duration_ms.map(model::duration_label).unwrap_or_else(|| "—".into()),
             "sample_label": stats.sample_label(),
         },
@@ -641,9 +629,7 @@ fn run_json(run: &AutomationRun) -> Json {
         "outcome_label": outcome.label(),
         "event_label": outcome.event_label(),
         "tone": tone_word(outcome.tone()),
-        "started_at": run.started_at,
         "started_label": model::started_label(run),
-        "duration_ms": run.duration_ms,
         "duration_label": run.duration_ms.map(model::duration_label).unwrap_or_else(|| "—".into()),
         "session": run.session_id,
         "error": run.error_message,
@@ -780,11 +766,6 @@ fn schedule_rule(input: &str) -> Json {
         "error": (!input.trim().is_empty() && preview.is_none()).then_some(schedule::INPUT_ERROR),
         "placeholder": schedule::INPUT_PLACEHOLDER,
     })
-}
-
-fn schedule_label(cron: Option<&str>) -> Json {
-    let (label, raw) = schedule_label_of(cron.map(str::trim).filter(|c| !c.is_empty()));
-    json!({ "label": label, "raw": raw })
 }
 
 /// The gallery's sections as the search leaves them (`templates::matches`).

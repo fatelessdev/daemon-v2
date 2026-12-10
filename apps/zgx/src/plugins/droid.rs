@@ -51,7 +51,7 @@
 //!
 //! And a mission (Droid 1.0) while a plugin shows a piece of it (mission.rs,
 //! mission_watch.rs, mission_bridge.rs), published as `mission = { [chat] =
-//! { state, header, models, features, feature, log, sessions, lock, workers
+//! { state, header, models, features, feature, log, sessions, workers
 //! } }` by orchestrator chat, its pause, resume and settings asked through
 //! `droid_call`'s `mission_*`.
 //!
@@ -159,7 +159,6 @@ pub fn call(asked: &Json, may: impl Fn(&str) -> bool) -> Result<Asked, String> {
         return Err("This plugin wasn't allowed to see your workstreams, missions and automations".into());
     }
     match asked["op"].as_str() {
-        Some("workstreams") => Ok(Asked::Engine { method: WORKSTREAMS, params: json!({}), answer: Answer::Workstreams }),
         // A Workstreams row pressed: its lead's chat (`Proxy::opening`).
         Some("workstream_open") => match asked["id"].as_str().map(str::trim).filter(|id| !id.is_empty()) {
             Some(id) => Ok(Asked::Workstream { id: id.to_string() }),
@@ -299,8 +298,6 @@ pub enum Asked {
 /// How an engine call's answer reaches the plugin.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
-    /// The workstreams' rows.
-    Workstreams,
     /// Automation `id`'s history, as its Overview and Dashboard show it.
     History(String),
     /// A page of an automation's Events.
@@ -963,11 +960,8 @@ mod tests {
     #[test]
     fn workstreams_are_asked_of_this_device_and_only_when_allowed() {
         let ok = |p: &str| p == "droid";
-        let asked = call(&json!({ "op": "workstreams" }), ok).unwrap();
-        assert_eq!(asked, Asked::Engine { method: "ListMissionsV2", params: json!({}), answer: Answer::Workstreams });
-        assert!(!asked.acts());
         // Every op, workstreams' and automations' alike, only with "droid".
-        for op in ["workstreams", "automation_history", "automation_pause", "automation_run", "schedule", "automation_templates"] {
+        for op in ["automation_history", "automation_pause", "automation_run", "schedule", "automation_templates"] {
             let refused = call(&json!({ "op": op, "id": "x" }), |p| p == "github").unwrap_err();
             assert!(refused.contains("wasn't allowed"), "{op}: {refused}");
         }
