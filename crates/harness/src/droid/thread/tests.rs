@@ -321,7 +321,7 @@ fn an_answered_question_shows_from_its_result_live_and_after_a_reopen() {
 }
 
 #[test]
-fn a_compaction_hides_exactly_what_is_before_its_boundary() {
+fn a_compaction_hides_its_anchor_and_earlier_messages() {
     let mut thread = Thread::default();
     thread.load(&[
         text("u1", "user", "one"),
@@ -329,8 +329,11 @@ fn a_compaction_hides_exactly_what_is_before_its_boundary() {
         text("u2", "user", "three"),
         text("a2", "assistant", "four"),
     ]);
-    thread.set_cutoff(Some("u2".into()));
+    thread.set_cutoff(Some("a1".into()));
     assert_eq!(ids(&thread), ["u2", "a2"]);
+    // Anchor at the last message hides everything without panicking.
+    thread.set_cutoff(Some("a2".into()));
+    assert!(ids(&thread).is_empty());
     // One the history no longer has fails open.
     thread.set_cutoff(Some("gone".into()));
     assert_eq!(ids(&thread).len(), 4);
@@ -438,4 +441,43 @@ fn a_message_from_another_session_names_its_sender() {
     );
     let MessagePart::Text { text: plain, .. } = &pieces[1].parts[0] else { panic!("text") };
     assert_eq!(plain, "Thanks");
+}
+
+proptest::proptest! {
+    #[test]
+    fn exclusive_cutoff_hides_anchor_and_prefix(
+        count in 1..20usize,
+        anchor_idx in proptest::prelude::any::<proptest::sample::Index>(),
+    ) {
+        let messages: Vec<Value> = (0..count)
+            .map(|i| {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                text(&format!("m{i}"), role, &format!("body {i}"))
+            })
+            .collect();
+        let k = anchor_idx.index(count);
+        let mut thread = Thread::default();
+        thread.load(&messages);
+        thread.set_cutoff(Some(format!("m{k}")));
+        let expected: Vec<String> = ((k + 1)..count).map(|i| format!("m{i}")).collect();
+        proptest::prop_assert_eq!(ids(&thread), expected);
+    }
+
+    #[test]
+    fn unresolvable_or_null_cutoff_fails_open(
+        count in 0..20usize,
+        use_unknown in proptest::bool::ANY,
+    ) {
+        let messages: Vec<Value> = (0..count)
+            .map(|i| {
+                let role = if i % 2 == 0 { "user" } else { "assistant" };
+                text(&format!("m{i}"), role, &format!("body {i}"))
+            })
+            .collect();
+        let mut thread = Thread::default();
+        thread.load(&messages);
+        thread.set_cutoff(if use_unknown { Some("unknown-anchor".into()) } else { None });
+        let expected: Vec<String> = (0..count).map(|i| format!("m{i}")).collect();
+        proptest::prop_assert_eq!(ids(&thread), expected);
+    }
 }

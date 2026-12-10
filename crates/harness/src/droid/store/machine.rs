@@ -362,7 +362,7 @@ impl Store {
                 });
             }
             "session_compacted" => {
-                state.render_cutoff = n["visibleBoundaryMessageId"].as_str().map(str::to_owned);
+                state.render_cutoff = optional(n, "hiddenThroughMessageId");
             }
             // The whole list, after every change (`emitAttentionRequestsChanged`).
             "attention_requests_changed" => {
@@ -547,7 +547,7 @@ impl Store {
             "assistant_message_retracted" => self.thread.retract(string(n, "messageId")),
             "tool_call" => self.thread.tool_call(&n["toolUse"]),
             "tool_result" => self.thread.tool_result(n),
-            "session_compacted" => self.thread.set_cutoff(optional(n, "visibleBoundaryMessageId")),
+            "session_compacted" => self.thread.set_cutoff(optional(n, "hiddenThroughMessageId")),
             "agent_turn_completed" => self.thread.turn_completed(string(n, "reason")),
             _ => return,
         }
