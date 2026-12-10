@@ -292,6 +292,52 @@ fn log_file() -> std::io::Result<std::fs::File> {
 /// The daemon's stdout and stderr, under `<factory home>/logs`.
 pub(super) const LOG_FILE: &str = "daemon-zeron.log";
 
+/// Spawn `cmd` detached, wait until `ready(pid)` returns `Ok(true)` (failing
+/// fast if the child exits early, or killing and reaping it on timeout/error),
+/// and hand the live child to a background reaper thread so it never lingers
+/// as a Unix zombie.
+fn spawn_and_reap(
+    mut cmd: Command,
+    timeout: Duration,
+    mut ready: impl FnMut(u32) -> std::io::Result<bool>,
+) -> std::io::Result<u32> {
+    detach(&mut cmd);
+    let mut child = cmd.spawn()?;
+    let pid = child.id();
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match ready(pid) {
+            Ok(true) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(pid);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        }
+        if let Some(status) = child.try_wait()? {
+            return Err(std::io::Error::other(format!(
+                "droid daemon (pid {pid}) exited before listening on {PORT} ({status})"
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200).min(remaining));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Err(std::io::Error::other(format!(
+        "droid daemon did not start listening on {PORT}"
+    )))
+}
+
 fn start(exe: &Path) -> std::io::Result<()> {
     let log = log_file()?;
     let mut cmd = Command::new(exe);
@@ -306,26 +352,21 @@ fn start(exe: &Path) -> std::io::Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
-    detach(&mut cmd);
-    let own = cmd.spawn()?.id();
-    OWN.store(own, Ordering::Relaxed);
-    let deadline = Instant::now() + START_TIMEOUT;
-    while Instant::now() < deadline {
-        if listening() {
-            // Something took the port before our daemon could: not ours. The
-            // next check stops it and starts again ([`check_port_on`]).
-            if let Some(pid) = stray(Some(own), daemon_process::listener(PORT)) {
-                return Err(std::io::Error::other(format!(
-                    "a stray droid daemon (pid {pid}) holds port {PORT}, not the one started (pid {own})"
-                )));
-            }
-            return Ok(());
+    let result = spawn_and_reap(cmd, START_TIMEOUT, |own| {
+        OWN.store(own, Ordering::Relaxed);
+        if !listening() {
+            return Ok(false);
         }
-        std::thread::sleep(Duration::from_millis(500));
-    }
-    Err(std::io::Error::other(format!(
-        "droid daemon did not start listening on {PORT}"
-    )))
+        // Something took the port before our daemon could: not ours. The
+        // next check stops it and starts again ([`check_port_on`]).
+        if let Some(pid) = stray(Some(own), daemon_process::listener(PORT)) {
+            return Err(std::io::Error::other(format!(
+                "a stray droid daemon (pid {pid}) holds port {PORT}, not the one started (pid {own})"
+            )));
+        }
+        Ok(true)
+    });
+    result.map(|_| ())
 }
 
 /// Keep a `droid daemon` running while Zeron's engine runs, if Droid is
@@ -473,5 +514,32 @@ mod tests {
         let launched = LAUNCHED.load(Ordering::Relaxed);
         assert!(matches!(check_port_on(0), Ok(Port::Ready)));
         assert_eq!(LAUNCHED.load(Ordering::Relaxed), launched, "nothing was cleared");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_child_is_reaped_when_stopped() {
+        let mut cmd = Command::new("sleep");
+        cmd.arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let pid = spawn_and_reap(cmd, Duration::from_secs(5), |_| Ok(true))
+            .expect("spawn detached child");
+        assert_eq!(
+            daemon_process::stop(pid, 0, false),
+            daemon_process::Stopped::Gone,
+            "reaped child should stop cleanly instead of lingering as a zombie"
+        );
+
+        let mut exit_cmd = Command::new("sh");
+        exit_cmd
+            .args(["-c", "exit 1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let started = Instant::now();
+        assert!(spawn_and_reap(exit_cmd, Duration::from_secs(10), |_| Ok(false)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }
