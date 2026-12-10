@@ -366,9 +366,6 @@ fn start(exe: &Path) -> std::io::Result<()> {
         }
         Ok(true)
     });
-    if result.is_err() {
-        OWN.store(0, Ordering::Relaxed);
-    }
     result.map(|_| ())
 }
 
