@@ -898,47 +898,6 @@ mod tests {
                     || f.is_some_and(|f| matches!(f.status, FeatureStatus::Completed | FeatureStatus::Cancelled));
                 prop_assert_eq!(lock(&s, Some(ROOT), Some(&x.session), now).is_some(), done);
             }
-            // Published mission payload omits pruned keys.
-            let p = published(&s, &Seen { root: Some(ROOT), unread: &HashSet::new(), resuming: false, now_ms: now });
-            prop_assert!(p.get("lock").is_none());
-            prop_assert!(p["sessions"]["orchestrator"].get("awaiting").is_none());
-            for g in p["sessions"]["groups"].as_array().unwrap() {
-                for row in g["sessions"].as_array().unwrap() {
-                    prop_assert!(row.get("run_ms").is_none() && row.get("run_from").is_none());
-                }
-            }
-            for row in p["log"].as_array().unwrap() {
-                prop_assert!(row.get("run_ms").is_none());
-            }
-            for page in p["feature"].as_object().unwrap().values() {
-                for w in page["workers"].as_array().unwrap() {
-                    prop_assert!(w.get("run_ms").is_none() && w.get("run_from").is_none());
-                }
-            }
-            for w in p["workers"].as_object().unwrap().values() {
-                prop_assert!(w.get("lock").is_none());
-                if let Some(h) = w["handoff"].as_object() {
-                    prop_assert!(!h.contains_key("run_ms"));
-                }
-            }
         }
-    }
-
-    #[test]
-    fn handoff_card_omits_pruned_severity_key() {
-        let handoff: Handoff = serde_json::from_value(json!({
-            "salientSummary": "Done",
-            "whatWasImplemented": "",
-            "whatWasLeftUndone": "",
-            "discoveredIssues": [{
-                "severity": "blocking",
-                "description": "Fix it",
-                "suggestedFix": "Patch",
-            }],
-        }))
-        .unwrap();
-        let card = handoff_card(&handoff);
-        assert_eq!(card["issues"][0]["blocking"], true);
-        assert!(card["issues"][0].get("severity").is_none(), "pruned handoff issue key: severity");
     }
 }

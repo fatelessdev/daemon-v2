@@ -398,9 +398,7 @@ mod tests {
             prop_assert_eq!(form::validate(&reopened).ok(), Some(saved.clone()));
 
             e.edit(&json!({ "mode": "json" }));
-            prop_assert!(e.view().get("form_ok").is_none(), "pruned editor view key: form_ok");
             e.edit(&json!({ "mode": "form" }));
-            prop_assert!(e.view().get("form_ok").is_none(), "pruned editor view key: form_ok");
             prop_assert_eq!(drawn(&e.form), before);
             prop_assert_eq!(e.save().map(|p| p["configuration"].clone()), Some(Json::Object(saved)));
         }

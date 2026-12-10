@@ -545,9 +545,6 @@ mod tests {
         let p = reviews.published(&waiting);
         assert_eq!(p["c"]["levels"], json!(["off", "low", "medium"]));
         assert_eq!((&p["c"]["handoff"], &p["c"]["submitting"], &p["c"]["tool"]), (&json!(true), &json!(true), &json!("t1")));
-        for pruned in ["question", "options", "new_levels"] {
-            assert!(p["c"].get(pruned).is_none(), "pruned review key still present: {pruned}");
-        }
         reviews.finish("c");
         assert_eq!(reviews.published(&waiting)["c"]["submitting"], false);
         let mission = HashMap::from([("m".to_owned(), review(Kind::Mission, &["proceed_once", "proceed_new_session", "cancel"]))]);

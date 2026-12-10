@@ -500,7 +500,8 @@ return function(id: string): any
 	end
 
 	-- A workstream's tasks, read while a node shows them (tasks.rs): `{
-	-- state, layout, query, ui, groups, none, count }`.
+	-- state, layout, query, ui, groups, none, count, statuses, agents,
+	-- unreadable, truncated }`.
 	local tasking = per_team("droid_watch_tasks")
 	function M.tasks(workstream: string | () -> string?): () -> any
 		local team = tasking(workstream)

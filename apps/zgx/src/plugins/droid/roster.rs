@@ -378,12 +378,13 @@ pub fn line(a: &Agent) -> Option<(String, bool)> {
 
 /// A row as published.
 pub fn row(a: &Agent) -> Json {
-    let line = line(a).map(|(l, _)| l);
+    let (line, shimmer) = line(a).map_or((None, false), |(l, s)| (Some(l), s));
     let mut row = json!({
         "session": a.session,
         "name": a.name,
         "status": a.status.key(),
         "line": line,
+        "shimmer": shimmer,
         "since": a.since,
         "unread": a.unread,
         "pending": a.pending.is_some(),
@@ -771,7 +772,6 @@ mod tests {
         assert_eq!((of("req").status, of("req").since, line(&of("req"))), (Status::WaitingOnYou, 42, Some(("Needs approval to run Execute".into(), false))));
         assert_eq!(line(&of("busy")), Some(("Working".into(), true)));
         assert_eq!(line(&of("stale")), None, "idle says nothing");
-        assert!(row(&of("busy")).get("shimmer").is_none(), "pruned roster row key: shimmer");
     }
 
     fn agent(session: String, name: String, status: Status, since: i64, order: usize) -> Agent {

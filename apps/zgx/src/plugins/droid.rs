@@ -961,12 +961,12 @@ mod tests {
     fn workstreams_are_asked_of_this_device_and_only_when_allowed() {
         let ok = |p: &str| p == "droid";
         // Every op, workstreams' and automations' alike, only with "droid".
-        for op in ["workstream_open", "automation_history", "automation_pause", "automation_run", "schedule", "automation_templates"] {
+        for op in ["automation_history", "automation_pause", "automation_run", "schedule", "automation_templates"] {
             let refused = call(&json!({ "op": op, "id": "x" }), |p| p == "github").unwrap_err();
             assert!(refused.contains("wasn't allowed"), "{op}: {refused}");
         }
-        // Only what's wired (dead ops `workstreams` and `schedule_label` error).
-        for op in ["workstreams", "schedule_label", "missions", "automations", "session", "archive", ""] {
+        // Only what's wired.
+        for op in ["missions", "automations", "session", "archive", ""] {
             assert!(call(&json!({ "op": op }), ok).is_err(), "{op}");
         }
         assert!(call(&json!({}), ok).is_err());

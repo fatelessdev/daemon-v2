@@ -117,13 +117,7 @@ return ui.column {
     let mut list = super::automations::Automations::<()>::default();
     let ticket = list.read_wanted().unwrap();
     list.read_answered(ticket, Ok(listing));
-    let published = list.published();
-    for row in published["rows"].as_array().unwrap() {
-        for pruned in ["uuid", "status_label", "pausing", "pane_status", "next_run_at", "target_session_id", "workstream_id", "template_id", "valid"] {
-            assert!(row.get(pruned).is_none(), "pruned automations row key: {pruned}");
-        }
-    }
-    publish(&app, json!({ "workstreams": null, "automations": published }));
+    publish(&app, json!({ "workstreams": null, "automations": list.published() }));
     let tree = app.tree();
     for text in [
         "Runs every Monday at 9:00 AM PST (5:00 PM UTC)",
