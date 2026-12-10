@@ -32,8 +32,20 @@ thread_local! {
 
 /// Zeron's Claude Code login, as the Claude plan's account.
 async fn claude_login() -> Option<Login> {
-    let harnesses = call(claude_plan::HARNESSES, json!({})).await.ok()?;
-    let accounts = call(claude_plan::ACCOUNTS, json!({ "forceUsage": false })).await.unwrap_or(Json::Null);
+    let harnesses = match call(claude_plan::HARNESSES, json!({})).await {
+        Ok(harnesses) => harnesses,
+        Err(e) => {
+            eprintln!("zeron-zgx: plugins: custom models: {} failed: {e}", claude_plan::HARNESSES);
+            return None;
+        }
+    };
+    let accounts = match call(claude_plan::ACCOUNTS, json!({ "forceUsage": false })).await {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            eprintln!("zeron-zgx: plugins: custom models: {} failed: {e}", claude_plan::ACCOUNTS);
+            return None;
+        }
+    };
     Some(claude_plan::login(&harnesses, &accounts))
 }
 
@@ -156,12 +168,17 @@ impl Bridge {
         ACCOUNTS.with(|a| *a.borrow_mut() = Some(shared));
         self.tasks.spawn(async move {
             loop {
-                if let Ok(mut listing) = daemon(cm::LIST, json!({})).await {
-                    // (The plan's rows follow the models `claude` takes:
-                    // as the window starts, and on every poll after, since
-                    // Claude Code's catalog may not be read yet at start.)
-                    listing = kept(listing).await;
-                    extras(&listing).await;
+                match daemon(cm::LIST, json!({})).await {
+                    Ok(mut listing) => {
+                        // (The plan's rows follow the models `claude` takes:
+                        // as the window starts, and on every poll after, since
+                        // Claude Code's catalog may not be read yet at start.)
+                        listing = kept(listing).await;
+                        extras(&listing).await;
+                    }
+                    Err(e) => {
+                        eprintln!("zeron-zgx: plugins: custom models: {} poll failed: {e}", cm::LIST);
+                    }
                 }
                 zgx::timer::sleep(go_usage::POLL).await;
             }
@@ -179,8 +196,12 @@ impl Bridge {
             Op::ClaudePlan(want) => {
                 // (Connect is offered only on a plan login, `VIu`'s None
                 // otherwise; asked anyway, refused.)
-                if want && !matches!(claude_login().await, Some(Login::Plan { .. })) {
-                    return Err(cm::CLAUDE_SIGNED_OUT.into());
+                if want {
+                    match claude_login().await {
+                        Some(Login::Plan { .. }) => {}
+                        Some(_) => return Err(cm::CLAUDE_SIGNED_OUT.into()),
+                        None => return Err(cm::CLAUDE_FAILED.into()),
+                    }
                 }
                 let listing = daemon(cm::LIST, json!({})).await.map_err(|e| cm::words(&e, cm::LOAD_FAILED))?;
                 let models = if want { plan_models().await } else { Vec::new() };
@@ -223,8 +244,10 @@ impl Bridge {
                 let Some(params) = OPEN.lock().unwrap().as_mut().and_then(Editor::save) else { return Ok(view()) };
                 match daemon(cm::UPSERT, params.clone()).await {
                     Ok(answer) => {
-                        if let Some(key) = editor::go_key(&params) {
-                            call(cm::GO_KEY, key).await.ok();
+                        if let Some(key) = editor::go_key(&params)
+                            && let Err(e) = call(cm::GO_KEY, key).await
+                        {
+                            eprintln!("zeron-zgx: plugins: custom models: {} failed: {e}", cm::GO_KEY);
                         }
                         *OPEN.lock().unwrap() = None;
                         crate::chat::accounts_changed("", zeron_proto::HarnessId::Droid.as_str());

@@ -842,6 +842,34 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     assert!(!app.tree().contains("Copy contents"), "no Copy for a picture: {}", app.tree());
     ok(&app, &told, "image");
 
+    // host_pictures: a missing file is retried once it appears; a bad file is
+    // negatively cached and not retried even if later replaced with a PNG.
+    {
+        use base64::Engine as _;
+        let png = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
+        let missing_stem = format!("droid-missing-{}", std::process::id());
+        let missing_path = std::env::temp_dir().join(format!("{missing_stem}.png"));
+        let _ = std::fs::remove_file(&missing_path);
+        let mut out = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/png", "file": missing_path.to_string_lossy() } } } } });
+        super::bridge::host_pictures(&app.host, &mut out);
+        assert!(out["files"]["lead"]["open"]["doc"].get("image").is_none(), "missing file must not set image");
+        std::fs::write(&missing_path, &png).unwrap();
+        super::bridge::host_pictures(&app.host, &mut out);
+        let _ = std::fs::remove_file(&missing_path);
+        assert_eq!(out["files"]["lead"]["open"]["doc"]["image"], json!(format!("host:droid-file-{missing_stem}")));
+
+        let bad_stem = format!("droid-bad-{}", std::process::id());
+        let bad_path = std::env::temp_dir().join(format!("{bad_stem}.svg"));
+        std::fs::write(&bad_path, b"<svg/>").unwrap();
+        let mut bad = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/svg+xml", "file": bad_path.to_string_lossy() } } } } });
+        super::bridge::host_pictures(&app.host, &mut bad);
+        assert!(bad["files"]["lead"]["open"]["doc"].get("image").is_none(), "undecodable image must not set image");
+        std::fs::write(&bad_path, &png).unwrap();
+        super::bridge::host_pictures(&app.host, &mut bad);
+        let _ = std::fs::remove_file(&bad_path);
+        assert!(bad["files"]["lead"]["open"]["doc"].get("image").is_none(), "decode failure must stay cached");
+    }
+
     // Escape: back to the files.
     app.keys("Escape");
     pump(&mut app, &play);

@@ -113,7 +113,10 @@ async fn send(space: String, ready: Ready, replace: Option<Json>) -> Result<Stri
     let refusal = match call(ADD, request).await {
         Ok(answer) if answer["added"] == true => return Ok(path),
         Ok(answer) => answer["refused"].clone(),
-        Err(_) => Json::Null,
+        Err(e) => {
+            eprintln!("zeron-zgx: plugins: shared folder {space}: {path} could not join it ({e})");
+            return Err(Skipped { path, reason: SkipReason::Failed });
+        }
     };
     let status = refusal["status"].as_u64().unwrap_or(0) as u16;
     let mut reason = SkipReason::of_refusal(refusal["code"].as_str(), status, replacing);
@@ -146,8 +149,13 @@ impl Bridge {
                     let paths = match pick {
                         None => paths,
                         Some(pick) => match me.droid_pick(pick).await {
-                            Some(paths) if !paths.is_empty() => paths,
-                            _ => return,
+                            Ok(Some(paths)) if !paths.is_empty() => paths,
+                            Ok(_) => return,
+                            Err(e) => {
+                                eprintln!("zeron-zgx: plugins: shared folder {space}: file picker failed: {e}");
+                                me.droid_set_add(&workstream, Some(AddStatus::Failed(BatchFailure::Unknown)));
+                                return;
+                            }
                         },
                     };
                     me.droid_add(workstream, space, folder, paths).await;
@@ -178,13 +186,13 @@ impl Bridge {
     }
 
     /// The + menu's pickers ("Upload files…", "Upload folder…").
-    async fn droid_pick(&self, pick: Pick) -> Option<Vec<PathBuf>> {
+    async fn droid_pick(&self, pick: Pick) -> Result<Option<Vec<PathBuf>>, String> {
         let dialogs = self.dialogs.clone();
         let chosen = match pick {
             Pick::Files => dialogs.open_files(zgx_desktop::FileDialogOptions::new("Upload files")).await,
             Pick::Folder => dialogs.open_folders(zgx_desktop::FileDialogOptions::new("Upload folder")).await,
         };
-        chosen.ok().flatten()
+        chosen.map_err(|e| e.to_string())
     }
 
     /// A listed file's name, by its id (its path's last part).
