@@ -422,8 +422,8 @@ mod tests {
             &json!([
                 chat("c-lead-old", "d", "lead", json!({ "config": v2, "archived": true, "title": "Old Lead" })),
                 chat("c-lead-new", "d", "lead", json!({ "config": v2, "archived": false, "title": "Active Lead" })),
-                chat("c-a1-old", "d", "a1", json!({ "parentChatId": "c-lead-old", "archived": true, "title": "Old Agent" })),
                 chat("c-a1-new", "d", "a1", json!({ "parentChatId": "c-lead-new", "archived": false, "title": "Active Agent" })),
+                chat("c-a1-old", "d", "a1", json!({ "parentChatId": "c-lead-old", "archived": true, "title": "Old Agent" })),
                 chat("c-only-archived", "d", "lead-arch", json!({ "config": v2, "archived": true, "title": "Archived Only" })),
                 chat("c-a2-only-archived", "d", "a2", json!({ "parentChatId": "c-only-archived", "archived": true, "title": "Archived Worker" })),
             ]),
