@@ -851,6 +851,9 @@ return function(id: string): any
 		remove = function(index: number, model: string, revision: string): any
 			return ask("cm_remove", { index = index, model = model, revision = revision })
 		end,
+		test = function(index: number, model: string, revision: string): any
+			return ask("cm_test", { index = index, model = model, revision = revision })
+		end,
 		-- The editor (custom_model_editor.rs), kept by the proxy: opened on a
 		-- row's index or a new model, a change, Save (`{list}` once saved,
 		-- else `{editor}` with what to show), Cancel. Each answers

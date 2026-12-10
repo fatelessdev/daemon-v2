@@ -318,5 +318,19 @@
     "first_message_not_available": "此话题的第一条消息不可用",
     "reply_placeholder": "回复 {name}",
     "reply": "回复"
+  },
+  "cm": {
+    "test": "测试",
+    "test_label": "测试 {name}",
+    "test_connected": "已连接",
+    "test_connected_latency": "已连接 · {seconds}s",
+    "test_reason": {
+      "invalid_key": "{provider} 拒绝了此密钥",
+      "model_not_found": "此密钥无法使用 {model}",
+      "base_url": "无法连接到端点",
+      "rate_limited": "{provider} 正在限制此密钥的速率",
+      "network": "无法连接",
+      "unknown": "测试请求失败"
+    }
   }
 }

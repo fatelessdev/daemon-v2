@@ -836,6 +836,18 @@
     "add_model": "Add Model",
     "edit": "Edit",
     "edit_label": "Edit {name}",
+    "test": "Test",
+    "test_label": "Test {name}",
+    "test_connected": "Connected",
+    "test_connected_latency": "Connected · {seconds}s",
+    "test_reason": {
+      "invalid_key": "{provider} rejected this key",
+      "model_not_found": "This key can’t use {model}",
+      "base_url": "Couldn’t reach the endpoint",
+      "rate_limited": "{provider} is rate limiting this key",
+      "network": "Couldn’t connect",
+      "unknown": "The test request failed"
+    },
     "editor_description": "Configure a provider and model on this computer.",
     "mode": "Configuration mode",
     "form": "Form",

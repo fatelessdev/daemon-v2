@@ -61,10 +61,19 @@ return function(zeron, droid, parts)
 		build = function(): Node
 			local list = ui.use_state(nil :: any)
 			local failed = ui.use_state(nil :: string?)
+			local testing = ui.use_state({} :: { [string]: boolean })
+			local test_results = ui.use_state({} :: { [string]: any })
+			local test_gen = 0
+			local function set_list(answer: any)
+				test_gen += 1
+				testing:set({})
+				test_results:set({})
+				list:set(answer)
+			end
 			ui.effect(function()
 				droid.custom_models.list():after(function(answer: any)
 					failed:set(nil)
-					list:set(answer)
+					set_list(answer)
 				end, function(err: any)
 					failed:set(tostring(err))
 				end)
@@ -87,7 +96,7 @@ return function(zeron, droid, parts)
 				end
 				droid.custom_models.remove(row.index, row.model, now.revision):after(function(answer: any)
 					done()
-					list:set(answer)
+					set_list(answer)
 				end, function(err: any)
 					done()
 					parts.fail(err)
@@ -125,7 +134,7 @@ return function(zeron, droid, parts)
 					saving:set(false)
 					if answer and answer.list then
 						editor:set(nil)
-						list:set(answer.list)
+						set_list(answer.list)
 					else
 						opened(answer)
 					end
@@ -234,7 +243,7 @@ return function(zeron, droid, parts)
 				call():after(function(answer: any)
 					claude_busy:set(false)
 					claude_asking:set(false)
-					list:set(answer)
+					set_list(answer)
 				end, function(err: any)
 					claude_busy:set(false)
 					claude_asking:set(false)
@@ -288,45 +297,179 @@ return function(zeron, droid, parts)
 				}
 			end
 
+			local KNOWN_REASONS: { [string]: boolean } = {
+				invalid_key = true,
+				model_not_found = true,
+				base_url = true,
+				rate_limited = true,
+				network = true,
+				unknown = true,
+			}
+			local function format_test_title(row: any, res: any): string
+				if not res then
+					return ""
+				end
+				if res.ok then
+					if type(res.latencyMs) == "number" then
+						return zeron.s("cm.test_connected_latency", {
+							seconds = string.format("%.1f", math.max(0, res.latencyMs) / 1000),
+						})
+					end
+					return zeron.s("cm.test_connected")
+				end
+				local reason = if type(res.reason) == "string" and KNOWN_REASONS[res.reason] then res.reason else "unknown"
+				return zeron.s(`cm.test_reason.{reason}`, { provider = row.provider, model = row.model })
+			end
+			local function test_row(row: any)
+				local now = list:peek()
+				if row == nil or row.invalid or now == nil or now.revision == nil or removing:peek() then
+					return
+				end
+				local key = tostring(row.index)
+				local busy_map = testing:peek() :: { [string]: boolean }
+				if busy_map[key] then
+					return
+				end
+				local gen = test_gen
+				local next_busy = table.clone(busy_map)
+				next_busy[key] = true
+				testing:set(next_busy)
+				local next_results = table.clone(test_results:peek() :: { [string]: any })
+				next_results[key] = nil
+				test_results:set(next_results)
+				local function finish(res: any)
+					if gen ~= test_gen then
+						return
+					end
+					local b = table.clone(testing:peek() :: { [string]: boolean })
+					b[key] = nil
+					testing:set(b)
+					local r = table.clone(test_results:peek() :: { [string]: any })
+					r[key] = res
+					test_results:set(r)
+				end
+				droid.custom_models.test(row.index, row.model, now.revision):after(function(answer: any)
+					finish(answer)
+				end, function(err: any)
+					finish({ ok = false, reason = "unknown", detail = tostring(err) })
+				end)
+			end
+
 			local function model_row(row: any): Node
-				return SettingsUI.Row {
-					label = as_is(row.name),
-					truncate = true,
-					badge = ui.row {
-						gap = "$space.1",
-						items = "center",
-						Badge { as_is(row.provider) :: any, size = "sm" },
-						if row.invalid then Badge { zeron.s("cm.invalid"), tone = "danger", size = "sm" } else nil,
-					},
-					description = as_is(row.meta),
-					detail = if row.invalid then zeron.t("cm.invalid_tooltip") else nil,
-					control = ui.row {
-						gap = "$space.2",
-						items = "center",
-						Button {
-							zeron.s("cm.edit"),
-							tone = "secondary",
-							size = "sm",
-							label = zeron.s("cm.edit_label", { name = row.name }),
-							disabled = function(): boolean
-								return not (row.editable and editable())
-							end,
-							on_click = function()
-								open_editor(row.index)
-							end,
+				local key = tostring(row.index)
+				local function row_testing(): boolean
+					return (testing:get() :: { [string]: boolean })[key] == true
+				end
+				local function row_result(): any
+					return (test_results:get() :: { [string]: any })[key]
+				end
+				local function status_color(): string
+					local res = row_result()
+					return if res and res.ok then "$zeron.tone.success.ink" else "$danger"
+				end
+				return ui.column {
+					w_full = true,
+					SettingsUI.Row {
+						label = as_is(row.name),
+						truncate = true,
+						badge = ui.row {
+							gap = "$space.1",
+							items = "center",
+							Badge { as_is(row.provider) :: any, size = "sm" },
+							if row.invalid then Badge { zeron.s("cm.invalid"), tone = "danger", size = "sm" } else nil,
 						},
-						Button {
-							zeron.s("cm.remove"),
-							tone = "secondary",
-							size = "sm",
-							label = zeron.s("cm.remove_label", { name = row.name }),
-							disabled = removing,
-							on_click = function()
-								pending:set(row)
-								open:set(true)
-							end,
+						description = as_is(row.meta),
+						detail = if row.invalid then zeron.t("cm.invalid_tooltip") else nil,
+						control = ui.row {
+							gap = "$space.2",
+							items = "center",
+							Button {
+								zeron.s("cm.test"),
+								tone = "secondary",
+								size = "sm",
+								label = zeron.s("cm.test_label", { name = row.name }),
+								busy = row_testing,
+								disabled = function(): boolean
+									return row.invalid == true or not editable() or row_testing()
+								end,
+								on_click = function()
+									test_row(row)
+								end,
+							},
+							Button {
+								zeron.s("cm.edit"),
+								tone = "secondary",
+								size = "sm",
+								label = zeron.s("cm.edit_label", { name = row.name }),
+								disabled = function(): boolean
+									return not (row.editable and editable())
+								end,
+								on_click = function()
+									open_editor(row.index)
+								end,
+							},
+							Button {
+								zeron.s("cm.remove"),
+								tone = "secondary",
+								size = "sm",
+								label = zeron.s("cm.remove_label", { name = row.name }),
+								disabled = removing,
+								on_click = function()
+									pending:set(row)
+									open:set(true)
+								end,
+							},
 						},
 					},
+					ui.show(function(): boolean
+						return row_result() ~= nil
+					end, function(): Node
+						return ui.column {
+							w_full = true,
+							px = "$space.4",
+							pb = "$space.3",
+							gap = "$space.1",
+							ui.row {
+								w_full = true,
+								gap = "$space.1",
+								items = "center",
+								color = status_color,
+								Icon {
+									name = function(): any
+										local res = row_result()
+										return if res and res.ok then "check-circle" else "close-circle"
+									end,
+									size = 14,
+								},
+								ui.text {
+									function(): string
+										return format_test_title(row, row_result())
+									end,
+									grow = 1,
+									min_w = 0,
+									wrap = true,
+									tabular = true,
+									text_size = "$font.size.sm",
+									line_height = "$font.line.sm",
+									color = status_color,
+								},
+							},
+							ui.show(function(): boolean
+								local res = row_result()
+								return res ~= nil and not res.ok and type(res.detail) == "string" and res.detail ~= ""
+							end, function(): Node
+								local res = row_result()
+								return ui.text {
+									as_is(if res and type(res.detail) == "string" then res.detail else nil),
+									w_full = true,
+									wrap = true,
+									text_size = "$font.size.xs",
+									line_height = "$font.line.xs",
+									color = "$text.tertiary",
+								}
+							end),
+						}
+					end),
 				}
 			end
 
