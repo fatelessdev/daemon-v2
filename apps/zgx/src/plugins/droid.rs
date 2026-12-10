@@ -855,9 +855,20 @@ const MAX_LIVE: usize = 1000;
 /// and every session of its team, the lead's first (`sessions`).
 pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &HashMap<String, &'static str>) -> Json {
     let mut rows: Vec<(Option<i64>, Option<&str>, Json)> = Vec::new();
+    let mut seen_sessions: HashSet<&str> = HashSet::new();
+    let mut seen_chats: HashSet<&str> = HashSet::new();
     for w in listing.as_array().into_iter().flatten() {
         let lead = w["sessionId"].as_str().unwrap_or_default();
-        let chat = chats.iter().find(|c| Some(c.device.as_str()) == here && c.session.as_deref() == Some(lead));
+        let chat = chats
+            .iter()
+            .filter(|c| Some(c.device.as_str()) == here && c.session.as_deref() == Some(lead))
+            .min_by_key(|c| c.archived);
+        if !lead.is_empty() {
+            seen_sessions.insert(lead);
+        }
+        if let Some(c) = chat {
+            seen_chats.insert(c.id.as_str());
+        }
         if w["archived"].as_bool() == Some(true) || chat.is_some_and(|c| c.archived) {
             continue;
         }
@@ -885,7 +896,7 @@ pub fn workstreams(listing: &Json, chats: &[Chat], here: Option<&str>, live: &Ha
         rows.push((w["updatedAt"].as_str().and_then(millis), chat.map(|c| c.id.as_str()), row));
     }
     for c in chats.iter().filter(|c| c.lead && !c.archived) {
-        if rows.iter().any(|(_, chat, _)| *chat == Some(c.id.as_str())) {
+        if seen_chats.contains(c.id.as_str()) || c.session.as_deref().is_some_and(|s| seen_sessions.contains(s)) {
             continue;
         }
         let row = json!({
@@ -1071,8 +1082,11 @@ mod tests {
             chat("c-new", "d", None, json!({ "title": "Billing cleanup", "config": v2(), "lastMessageAt": "2026-11-06T00:00:00Z" })),
             // A lead on another device (not read): by its chat too, as the section does.
             chat("c-far", "far", Some("far-lead"), json!({ "config": v2(), "createdAt": "2026-11-02T00:00:00Z" })),
-            // Listed already: no second row.
+            // Listed already: no second row (archived duplicate before active chat).
+            chat("c-a-old", "d", Some("lead-a"), json!({ "config": v2(), "archived": true })),
             chat("c-a", "d", Some("lead-a"), json!({ "config": v2() })),
+            // Archived listing with an unarchived lead chat: no ghost row.
+            chat("c-c", "d", Some("lead-c"), json!({ "config": v2(), "title": "Archived in Droid" })),
             // Archived, a side chat, not Missions 2.0: none.
             chat("c-gone", "d", None, json!({ "config": v2(), "archived": true })),
             chat("c-side", "d", None, json!({ "config": v2(), "parentChatId": "c-a" })),
@@ -1082,9 +1096,10 @@ mod tests {
         assert_eq!(ids(&rows), ["c-new", "lead-b", "lead-a", "far-lead"]);
         assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "team": "idle", "symbol": null, "sessions": [], "ledger": false, "profile": null }));
         assert_eq!(rows[2]["chat"], "c-a");
+        assert_eq!(rows[2]["agents"], 2);
         // Nothing listed (the read failed): the chats alone.
-        // (c-a by its session, which it has.)
-        assert_eq!(ids(&super::tests::rows(&Json::Null, &chats)), ["c-new", "far-lead", "lead-a"]);
+        // (c-a and c-c by their sessions, which they have.)
+        assert_eq!(ids(&super::tests::rows(&Json::Null, &chats)), ["c-new", "far-lead", "lead-a", "lead-c"]);
     }
 
     /// A lead's row gives its team's state as Factory's `sGe` rolls it up
