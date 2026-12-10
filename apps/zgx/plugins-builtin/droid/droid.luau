@@ -163,18 +163,17 @@
 --                         automations on This machine."). Rows run as
 --                         Factory's list orders them: setups Droid hasn't
 --                         scaffolded first, then by name. A Row:
---     id, name, description?, uuid?
+--     id, name, description?
 --     status         "creating" | "running" | "paused" | "degraded" |
---                    "failed" | "active": the list's dot
---     status_label   "Creating" … "Active";  tone "info" | "neutral" |
---                    "warning" | "error" | "success" (the dot's colour)
+--                    "failed" | "active": the list's dot;  tone "info" |
+--                    "neutral" | "warning" | "error" | "success" (the dot's
+--                    colour)
 --     spinner        the dot spins (a pause or resume on its way, a run, a
 --                    setup);  tooltip  the dot's ("Pausing…", "Resuming…",
---                    else status_label);  pausing  true | false | nil
+--                    else the status label)
 --     chip, chip_label, chip_tooltip?   the detail page's chip: "active" |
 --                    "paused" | "active_degraded" | "creating"
---     pane_status, pane_status_label    the workstream tab's filter:
---                    "active" | "paused"
+--     pane_status_label  the workstream tab's status label ("Active" | "Paused")
 --     paused, trigger ("scheduled"), trigger_label ("Scheduled"), runs_on
 --                    ("This machine")
 --     schedule?      the cron;  schedule_label  the Overview's SCHEDULE
@@ -182,9 +181,7 @@
 --                    schedule_raw true: draw it mono, or "Not configured")
 --     last_run_label "Nov 3, 2026 · 04:06Z" or "Never", from the listing
 --                    alone (the Overview's is history(id)'s)
---     model?, reasoning_effort?, prompt?, working_directory?, next_run_at?,
---     last_run_at?, target_session_id? (the workstream tab lists those
---     aimed at its lead or agents), workstream_id?, template_id?, valid
+--     model?, reasoning_effort?, prompt?, working_directory?, last_run_at?
 --     run_now_unavailable?   why Run now is off (its tooltip)
 --     actions_unavailable?   why every action but Delete is off (a setup)
 --     pending?       { session?, waiting_for_input, failed }: a setup under
@@ -193,18 +190,18 @@
 --
 --   droid.automation      what one automation is asked; each a promise:
 --     .history(id)        { last_run_label, success_rate_label ("92%", "—"),
---                         success_rate_7d?, last_run?, runs = { Run },
+--                         last_run?, runs = { Run },
 --                         recent = { Run } (the Dashboard's ten), total,
 --                         stats = { days = { { date, succeeded, failed } }
 --                         (14 UTC days), runs, runs_label ("RUNS (14D)"),
 --                         failed, success_rate?, success_rate_label,
---                         average_duration_ms?, average_duration_label,
+--                         average_duration_label,
 --                         sample_label } }. A Run: { id, kind?, status,
 --                         outcome ("success" | "failure" | "in_progress" |
 --                         "cancelled" | "pending"), outcome_label ("Success",
 --                         "Failed", …), event_label ("Run success", …), tone,
---                         started_at, started_label ("2026-11-03 04:06", "…
---                         (create)"), duration_ms?, duration_label ("42s",
+--                         started_label ("2026-11-03 04:06", "…
+--                         (create)"), duration_label ("42s",
 --                         "—"), session?, error? }
 --     .events(id, page?)  a page of the Events (ten a page, from 0): { runs
 --                         = { Run }, total, page, summary ("1-10 of 18"),
@@ -236,9 +233,8 @@
 --   droid.reviews()       in a build function: keeps the reviews the chats
 --                         shown wait on published while the node shows and
 --                         returns a function reading them: `{ [chat] = {
---                         request, question, kind ("spec" | "mission"),
---                         plan, title?, savings?, options = { { label,
---                         outcome } }, handoff, levels, new_levels,
+--                         request, kind ("spec" | "mission"),
+--                         plan, title?, savings?, handoff, levels,
 --                         default_level, tool?, submitting } }`, the levels
 --                         Droid's wire names ("off" … "high")
 --                         (apps/zgx/src/plugins/droid/spec.rs)
@@ -298,7 +294,7 @@
 --                         watched while the node shows; returns a function
 --                         reading `{ state ("loading" | "none" | "ready"),
 --                         header, models, features, feature, log, sessions,
---                         lock, workers }` (apps/zgx/src/plugins/droid/
+--                         workers }` (apps/zgx/src/plugins/droid/
 --                         mission.rs `published`)
 --
 --   droid.folder(title?)  a promise of the folder chosen in the window's
@@ -308,7 +304,6 @@
 --     .schedule(text)     { cron?, valid (empty or reads), preview? ("Runs
 --                         every Monday at 9:00 AM PST (5:00 PM UTC)"),
 --                         error?, placeholder }
---     .schedule_label(cron?)  { label, raw }
 --     .check_edit(update, initial?)  { errors = { name?, schedule?,
 --                         description? }, preview?, ready (Save would send),
 --                         changed (a field differs from `initial`'s, the
@@ -505,8 +500,7 @@ return function(id: string): any
 	end
 
 	-- A workstream's tasks, read while a node shows them (tasks.rs): `{
-	-- state, layout, query, ui, groups, none, count, statuses, agents,
-	-- unreadable, truncated }`.
+	-- state, layout, query, ui, groups, none, count }`.
 	local tasking = per_team("droid_watch_tasks")
 	function M.tasks(workstream: string | () -> string?): () -> any
 		local team = tasking(workstream)
@@ -595,9 +589,6 @@ return function(id: string): any
 	end
 	function A.schedule(text: string): any
 		return rule("schedule", { text = text })
-	end
-	function A.schedule_label(cron: string?): any
-		return rule("schedule_label", { cron = cron or ui.null })
 	end
 	function A.check_edit(update: { [string]: any }, initial: { [string]: any }?): any
 		return rule("automation_check_edit", { update = update, initial = initial or ui.null })

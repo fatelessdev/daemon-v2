@@ -6,10 +6,10 @@
 //! are `crate::droid_spec`'s; the window's side is spec_bridge.rs.
 //!
 //! Published under the plugin's `droid`, for a plugin that watches them
-//! (`droid_watch_reviews`): `reviews = { [chat] = { request, question,
-//! kind ("spec" | "mission"), plan, title?, savings?, options = { { label,
-//! outcome } }, handoff, levels, new_levels, default_level, tool?,
-//! submitting } }`, the levels by their wire names (`off` … `high`).
+//! (`droid_watch_reviews`): `reviews = { [chat] = { request,
+//! kind ("spec" | "mission"), plan, title?, savings?, handoff, levels,
+//! default_level, tool?, submitting } }`, the levels by their wire names
+//! (`off` … `high`).
 //!
 //! The ops (`droid_call`), each answered `{ ok }` unless said:
 //! - `review_answer { chat, request, outcome?, level?, new_chat?, comments }`:
@@ -374,13 +374,10 @@ impl Reviews {
             .map(|(chat, r)| {
                 let mut row = json!({
                     "request": r.request,
-                    "question": r.question,
                     "kind": r.kind.wire(),
                     "plan": r.plan,
-                    "options": r.options.iter().map(|(label, outcome)| json!({ "label": label, "outcome": outcome })).collect::<Vec<_>>(),
                     "handoff": r.kind == Kind::Spec && droid_spec::handoff_offered(&r.options),
                     "levels": wires(droid_spec::levels(&r.options, false)),
-                    "new_levels": wires(droid_spec::levels(&r.options, true)),
                     "default_level": r.default_level.wire(),
                     "submitting": self.submitting.contains(chat),
                 });
@@ -547,9 +544,10 @@ mod tests {
         assert!(reviews.start("c") && !reviews.start("c"));
         let p = reviews.published(&waiting);
         assert_eq!(p["c"]["levels"], json!(["off", "low", "medium"]));
-        assert_eq!(p["c"]["new_levels"], json!(["medium"]));
         assert_eq!((&p["c"]["handoff"], &p["c"]["submitting"], &p["c"]["tool"]), (&json!(true), &json!(true), &json!("t1")));
-        assert_eq!(p["c"]["options"][0], json!({ "label": "L proceed_once", "outcome": "proceed_once" }));
+        for pruned in ["question", "options", "new_levels"] {
+            assert!(p["c"].get(pruned).is_none(), "pruned review key still present: {pruned}");
+        }
         reviews.finish("c");
         assert_eq!(reviews.published(&waiting)["c"]["submitting"], false);
         let mission = HashMap::from([("m".to_owned(), review(Kind::Mission, &["proceed_once", "proceed_new_session", "cancel"]))]);

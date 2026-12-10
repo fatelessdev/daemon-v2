@@ -165,8 +165,7 @@ fn the_rules_are_answered_here() {
     let bad = local("schedule", json!({ "text": "whenever" }));
     assert_eq!((&bad["cron"], &bad["valid"], &bad["error"]), (&Json::Null, &json!(false), &json!(schedule::INPUT_ERROR)));
     assert_eq!(local("schedule", json!({ "text": "" }))["valid"], true, "empty is valid input");
-    assert_eq!(local("schedule_label", json!({ "cron": "0 6 * * 1-5" })), json!({ "label": "Weekdays at 6am UTC", "raw": false }));
-    assert_eq!(local("schedule_label", json!({})), json!({ "label": "Not configured", "raw": false }));
+    assert!(call("schedule_label", &asked("schedule_label", json!({ "cron": "0 6 * * 1-5" }))).is_none(), "schedule_label op is removed");
     let all = local("automation_templates", json!({}));
     assert_eq!((all["use_cases"][0]["id"].as_str(), all["from_scratch"][0]["id"].as_str()), (Some("code-health"), Some("scheduled")));
     assert_eq!(all["use_cases"][0]["schedule_label"], "Weekdays at 6am UTC");
@@ -213,10 +212,13 @@ fn the_list_publishes_rows_ready_to_draw() {
     assert_eq!(setup["description"], model::SETUP_IN_PROGRESS);
     // A failed last run.
     let broken = &rows[1];
-    assert_eq!((&broken["status"], &broken["status_label"], &broken["tone"], &broken["chip_label"]), (&json!("failed"), &json!("Failed"), &json!("error"), &json!("Active")));
+    assert_eq!((&broken["status"], &broken["tooltip"], &broken["tone"], &broken["chip_label"]), (&json!("failed"), &json!("Failed"), &json!("error"), &json!("Active")));
     assert_eq!(broken["last_run_label"], "Nov 5, 2026 · 04:06Z");
     assert_eq!(broken["schedule_label"], "Not configured");
     assert_eq!((&broken["trigger_label"], &broken["runs_on"], &broken["run_now_unavailable"]), (&json!("Scheduled"), &json!("This machine"), &Json::Null));
+    for pruned in ["uuid", "status_label", "pausing", "pane_status", "next_run_at", "target_session_id", "workstream_id", "template_id", "valid"] {
+        assert!(broken.get(pruned).is_none(), "pruned row key still present: {pruned}");
+    }
     // Delivered into a session: Run now off; a schedule that doesn't read, raw.
     let poll = &rows[2];
     assert_eq!(poll["run_now_unavailable"], "Manual runs can't be delivered into the workstream session yet");
@@ -228,7 +230,8 @@ fn the_list_publishes_rows_ready_to_draw() {
     // Resuming: its dot spins, its tooltip says so.
     list.set_pausing("nightly", Some(false));
     let resuming = &list.published()["rows"][3];
-    assert_eq!((&resuming["tooltip"], &resuming["spinner"], &resuming["pausing"]), (&json!("Resuming…"), &json!(true), &json!(false)));
+    assert_eq!((&resuming["tooltip"], &resuming["spinner"]), (&json!("Resuming…"), &json!(true)));
+    assert!(resuming.get("pausing").is_none());
     list.set_pausing("nightly", None);
     assert_eq!(list.published()["rows"][3]["spinner"], false);
     // A failed read (nothing showing the list: no tries again): the
@@ -351,7 +354,12 @@ fn the_history_reads_as_the_overview_and_dashboard_show_it() {
         { "runId": "r1", "kind": "create", "status": "success", "startedAt": "2026-11-01T09:00:00Z" },
     ] });
     let shown = history(answer.clone(), Some("2026-11-01T00:00:00Z"), now).unwrap();
-    assert_eq!((&shown["last_run_label"], &shown["success_rate_label"], &shown["success_rate_7d"]), (&json!("Nov 5, 2026 · 04:06Z"), &json!("67%"), &json!(67)));
+    assert_eq!((&shown["last_run_label"], &shown["success_rate_label"]), (&json!("Nov 5, 2026 · 04:06Z"), &json!("67%")));
+    assert!(shown.get("success_rate_7d").is_none(), "pruned history key");
+    assert!(shown["stats"].get("average_duration_ms").is_none(), "pruned stats key");
+    for pruned in ["started_at", "duration_ms"] {
+        assert!(shown["runs"][0].get(pruned).is_none(), "pruned run key: {pruned}");
+    }
     assert_eq!(shown["runs"][0]["outcome_label"], "Success");
     assert_eq!((&shown["runs"][1]["event_label"], &shown["runs"][1]["duration_label"], &shown["runs"][1]["error"]), (&json!("Run failed"), &json!("18s"), &json!("boom")));
     assert_eq!((&shown["runs"][2]["started_label"], &shown["runs"][2]["duration_label"]), (&json!("2026-11-01 09:00 (create)"), &json!("—")));

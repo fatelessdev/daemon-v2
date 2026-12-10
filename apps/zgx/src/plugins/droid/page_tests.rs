@@ -72,7 +72,7 @@ return ui.column {
 			end
 			local lines = {}
 			for _, r in now.rows do
-				table.insert(lines, `{r.name} · {r.status_label} · {r.schedule_label}`)
+				table.insert(lines, `{r.name} · {r.tooltip} · {r.schedule_label}`)
 			end
 			if now.failed then
 				table.insert(lines, `failed: {now.failed}`)
@@ -117,7 +117,13 @@ return ui.column {
     let mut list = super::automations::Automations::<()>::default();
     let ticket = list.read_wanted().unwrap();
     list.read_answered(ticket, Ok(listing));
-    publish(&app, json!({ "workstreams": null, "automations": list.published() }));
+    let published = list.published();
+    for row in published["rows"].as_array().unwrap() {
+        for pruned in ["uuid", "status_label", "pausing", "pane_status", "next_run_at", "target_session_id", "workstream_id", "template_id", "valid"] {
+            assert!(row.get(pruned).is_none(), "pruned automations row key: {pruned}");
+        }
+    }
+    publish(&app, json!({ "workstreams": null, "automations": published }));
     let tree = app.tree();
     for text in [
         "Runs every Monday at 9:00 AM PST (5:00 PM UTC)",

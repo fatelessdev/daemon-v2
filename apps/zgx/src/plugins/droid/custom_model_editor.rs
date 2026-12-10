@@ -265,7 +265,6 @@ impl Editor {
             "title": if editing { "Edit Custom Model" } else { "Add Custom Model" },
             "save": if editing { "Save Changes" } else { "Add Model" },
             "mode": if json_mode { "json" } else { "form" },
-            "form_ok": form_ok,
             "json": state.json,
             "json_hint": if json_mode { problem.as_ref().map_or("Edit one model object. Omit overrides to use Droid's defaults.".to_owned(), |(_, m)| m.clone()) } else { String::new() },
             "json_note": if json_mode && !form_ok { json!(if config.is_some() { "This configuration is edited in JSON." } else { "Fix the JSON syntax to return to Form." }) } else { Json::Null },
@@ -399,7 +398,9 @@ mod tests {
             prop_assert_eq!(form::validate(&reopened).ok(), Some(saved.clone()));
 
             e.edit(&json!({ "mode": "json" }));
+            prop_assert!(e.view().get("form_ok").is_none(), "pruned editor view key: form_ok");
             e.edit(&json!({ "mode": "form" }));
+            prop_assert!(e.view().get("form_ok").is_none(), "pruned editor view key: form_ok");
             prop_assert_eq!(drawn(&e.form), before);
             prop_assert_eq!(e.save().map(|p| p["configuration"].clone()), Some(Json::Object(saved)));
         }

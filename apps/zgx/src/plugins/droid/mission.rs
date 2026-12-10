@@ -420,8 +420,6 @@ fn session_row(snapshot: &MissionSnapshot, s: &Session, unread: &HashSet<String>
         "line": line,
         "working": working,
         "unread": unread.contains(&s.session),
-        "run_ms": s.run_ms,
-        "run_from": s.run_from_ms,
         "done": s.done,
         "run": s.run_ms.filter(|_| s.done).map(run_time),
     })
@@ -526,7 +524,6 @@ fn log_row(e: &ProgressLogEntry, snapshot: &MissionSnapshot, root: Option<&str>,
         "text": text,
         "worker": worker,
         "at": e.timestamp().and_then(ms),
-        "run_ms": run,
         "run": run.map(run_time),
         "tone": tone,
     })
@@ -534,7 +531,7 @@ fn log_row(e: &ProgressLogEntry, snapshot: &MissionSnapshot, root: Option<&str>,
 
 /// The handoff of `worker`'s latest completion, as the card at the top of
 /// its chat shows it (Daemon's extra; the TUI's Handoff viewer's fields):
-/// `{ summary?, left_undone?, issues = [{ severity, blocking, text, fix? }] }`.
+/// `{ summary?, left_undone?, issues = [{ blocking, text, fix? }] }`.
 pub fn handoff_card(h: &Handoff) -> Json {
     let summary = h.salient_summary.as_deref().map(str::trim).filter(|s| !s.is_empty()).or_else(|| Some(h.what_was_implemented.trim()).filter(|s| !s.is_empty()));
     let issues: Vec<Json> = h
@@ -542,7 +539,6 @@ pub fn handoff_card(h: &Handoff) -> Json {
         .iter()
         .map(|i| {
             json!({
-                "severity": match i.severity { IssueSeverity::Blocking => "blocking", IssueSeverity::NonBlocking => "non_blocking", IssueSeverity::Suggestion => "suggestion", IssueSeverity::Other => "other" },
                 "blocking": i.severity == IssueSeverity::Blocking,
                 "text": i.description,
                 "fix": i.suggested_fix,
@@ -628,9 +624,8 @@ pub struct Seen<'a> {
 }
 
 /// A mission as a plugin draws it (`mission[chat]`): the header, the Mission
-/// tab's models, features and log, the Sessions tab's groups, the
-/// orchestrator's lock, and per worker its lock and handoff. Times are Unix
-/// ms (`*_from` anchors tick on the page).
+/// tab's models, features and log, the Sessions tab's groups, and per worker
+/// its handoff. Times are Unix ms (`*_from` anchors tick on the page).
 pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
     let (root, now) = (seen.root, seen.now_ms);
     let known = sessions(snapshot, root, now);
@@ -681,7 +676,7 @@ pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
             let workers: Vec<Json> = known
                 .iter()
                 .filter(|s| s.feature.as_deref() == Some(f.id.as_str()))
-                .map(|s| json!({ "session": s.session, "label": label(s), "title": chat_title(s), "run_ms": s.run_ms, "run_from": s.run_from_ms, "done": s.done, "run": s.run_ms.filter(|_| s.done).map(run_time) }))
+                .map(|s| json!({ "session": s.session, "label": label(s), "title": chat_title(s), "done": s.done, "run": s.run_ms.filter(|_| s.done).map(run_time) }))
                 .collect();
             let page = json!({
                 "id": f.id,
@@ -720,16 +715,10 @@ pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
             let card = snapshot.handoff(&s.session).map(handoff_card).map(|mut c| {
                 c["label"] = json!(label(s));
                 c["name"] = json!(name(s));
-                c["run_ms"] = json!(s.run_ms);
                 c["run"] = json!(s.run_ms.map(run_time));
                 c
             });
-            let lock = match (s.done, s.role) {
-                (true, Role::Validator) => Some(VALIDATOR_COMPLETED),
-                (true, _) => Some(WORKER_COMPLETED),
-                _ => None,
-            };
-            (s.session.clone(), json!({ "title": chat_title(s), "label": label(s), "lock": lock, "handoff": card }))
+            (s.session.clone(), json!({ "title": chat_title(s), "label": label(s), "handoff": card }))
         })
         .collect();
     let settings = snapshot.mission_settings.clone().unwrap_or_default();
@@ -744,8 +733,7 @@ pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
         "features": features,
         "feature": feature_pages,
         "log": log,
-        "sessions": { "orchestrator": { "line": orchestrator_line, "awaiting": awaiting_input(snapshot) }, "groups": groups },
-        "lock": lock(snapshot, root, None, now),
+        "sessions": { "orchestrator": { "line": orchestrator_line }, "groups": groups },
         "workers": workers,
     })
 }
@@ -910,6 +898,47 @@ mod tests {
                     || f.is_some_and(|f| matches!(f.status, FeatureStatus::Completed | FeatureStatus::Cancelled));
                 prop_assert_eq!(lock(&s, Some(ROOT), Some(&x.session), now).is_some(), done);
             }
+            // Published mission payload omits pruned keys.
+            let p = published(&s, &Seen { root: Some(ROOT), unread: &HashSet::new(), resuming: false, now_ms: now });
+            prop_assert!(p.get("lock").is_none());
+            prop_assert!(p["sessions"]["orchestrator"].get("awaiting").is_none());
+            for g in p["sessions"]["groups"].as_array().unwrap() {
+                for row in g["sessions"].as_array().unwrap() {
+                    prop_assert!(row.get("run_ms").is_none() && row.get("run_from").is_none());
+                }
+            }
+            for row in p["log"].as_array().unwrap() {
+                prop_assert!(row.get("run_ms").is_none());
+            }
+            for page in p["feature"].as_object().unwrap().values() {
+                for w in page["workers"].as_array().unwrap() {
+                    prop_assert!(w.get("run_ms").is_none() && w.get("run_from").is_none());
+                }
+            }
+            for w in p["workers"].as_object().unwrap().values() {
+                prop_assert!(w.get("lock").is_none());
+                if let Some(h) = w["handoff"].as_object() {
+                    prop_assert!(!h.contains_key("run_ms"));
+                }
+            }
         }
+    }
+
+    #[test]
+    fn handoff_card_omits_pruned_severity_key() {
+        let handoff: Handoff = serde_json::from_value(json!({
+            "salientSummary": "Done",
+            "whatWasImplemented": "",
+            "whatWasLeftUndone": "",
+            "discoveredIssues": [{
+                "severity": "blocking",
+                "description": "Fix it",
+                "suggestedFix": "Patch",
+            }],
+        }))
+        .unwrap();
+        let card = handoff_card(&handoff);
+        assert_eq!(card["issues"][0]["blocking"], true);
+        assert!(card["issues"][0].get("severity").is_none(), "pruned handoff issue key: severity");
     }
 }

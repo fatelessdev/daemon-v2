@@ -406,7 +406,6 @@ pub fn row(t: &Task) -> Json {
         "working": working(t),
         "state": state(t),
         "line": line(t),
-        "created_at": t.created_at,
         "updated_at": t.updated_at,
         "links": links,
     })
@@ -492,13 +491,12 @@ impl Shown {
         wanted
     }
 
-    /// `tasks = { [workstream] = { state, layout, query, ui, truncated,
-    /// unreadable, count, none?, groups } }`: `state` "unavailable" (no
-    /// folder), "loading" (no listing yet, or a task not read yet),
-    /// "failed" (the listing failed with nothing listed) or "ready";
-    /// `groups` the List's groups or the Board's columns, each `{ group,
-    /// open, tasks = { row } }`; `none` when a filter matched nothing;
-    /// `statuses`/`agents` the filters' choices with their counts (`X$l`).
+    /// `tasks = { [workstream] = { state, layout, query, ui, count, none?,
+    /// groups } }`: `state` "unavailable" (no folder), "loading" (no listing
+    /// yet, or a task not read yet), "failed" (the listing failed with nothing
+    /// listed) or "ready"; `groups` the List's groups or the Board's columns,
+    /// each `{ group, open, tasks = { row } }`; `none` when a filter matched
+    /// nothing.
     pub fn published(&self, listing: Option<&Json>, folders: &Folders, sessions: impl Fn(&str) -> Sessions) -> Map<String, Json> {
         let mut out = Map::new();
         for workstream in self.showing.keys() {
@@ -510,22 +508,23 @@ impl Shown {
                 .and_then(|w| w["spaceId"].as_str().filter(|s| !s.is_empty()));
             let default = ("list".to_string(), String::new(), Ui::default());
             let (layout, query, ui) = self.views.get(workstream).unwrap_or(&default);
-            let mut entry = json!({ "layout": layout, "query": query, "ui": { "statuses": ui.statuses, "agents": ui.agents, "open": ui.open, "sort": ui.sort, "descending": ui.descending } });
+            let mut entry = json!({ "layout": layout, "query": query, "ui": { "open": ui.open } });
             let Some(space) = space else {
                 entry["state"] = json!("unavailable");
                 out.insert(workstream.clone(), entry);
                 continue;
             };
             let sessions = sessions(workstream);
-            let (mut tasks, mut unreadable, mut pending) = (Vec::new(), 0, false);
+            let (mut tasks, mut pending) = (Vec::new(), false);
             for d in folders.documents(space).iter().filter(|d| picks(d)) {
                 let id = task_id(&d.path).unwrap_or_default();
                 match folders.text(space, d) {
-                    Some(body) => match parse(id, body, d.updated_at.as_deref(), &sessions) {
-                        Some(t) => tasks.push(t),
-                        None => unreadable += 1,
-                    },
-                    None if folders.settled(space, d) => unreadable += 1,
+                    Some(body) => {
+                        if let Some(t) = parse(id, body, d.updated_at.as_deref(), &sessions) {
+                            tasks.push(t);
+                        }
+                    }
+                    None if folders.settled(space, d) => {}
                     None => pending = true,
                 }
             }
@@ -541,34 +540,9 @@ impl Shown {
                 .map(|g| json!({ "group": g.group, "open": g.open, "tasks": g.tasks.iter().map(|t| row(t)).collect::<Vec<_>>() }))
                 .collect();
             entry["state"] = json!(state);
-            entry["truncated"] = json!(folders.truncated(space));
-            entry["unreadable"] = json!(unreadable);
             entry["count"] = json!(tasks.len());
             entry["none"] = json!(none);
             entry["groups"] = json!(groups);
-            entry["statuses"] = json!(GROUPS.iter().filter(|g| **g != "waiting_on_you").filter_map(|g| {
-                let n = tasks.iter().filter(|t| status_group(&t.status) == *g).count();
-                (n > 0 || *g != "other" || ui.statuses.iter().any(|s| s == "other")).then(|| json!({ "value": g, "count": n }))
-            }).collect::<Vec<_>>());
-            let mut agents: Vec<(String, Option<String>, usize)> = Vec::new();
-            let mut unassigned = 0;
-            for t in &tasks {
-                let linked = sessions_of(t);
-                if linked.is_empty() {
-                    unassigned += 1;
-                }
-                for l in linked {
-                    if let Link::Session { session, name, .. } = l {
-                        match agents.iter_mut().find(|a| &a.0 == session) {
-                            Some(a) => a.2 += 1,
-                            None => agents.push((session.clone(), name.clone(), 1)),
-                        }
-                    }
-                }
-            }
-            let mut agents: Vec<Json> = agents.into_iter().map(|(s, n, c)| json!({ "value": s, "label": n.unwrap_or_else(|| s.clone()), "count": c })).collect();
-            agents.push(json!({ "value": UNASSIGNED, "count": unassigned }));
-            entry["agents"] = json!(agents);
             out.insert(workstream.clone(), entry);
         }
         out
@@ -682,5 +656,23 @@ mod tests {
         assert_eq!(parse("TASK-1", "{", None, &sessions), None);
         assert_eq!(task_id("/tasks/TASK-1/task.json"), Some("TASK-1"));
         assert_eq!(task_id("tasks/TASK-1/notes.md"), None);
+        // Published task rows and payloads omit pruned keys.
+        let r = row(&t);
+        assert!(r.get("created_at").is_none(), "pruned row key: created_at");
+        let listing = json!([{ "sessionId": "lead", "spaceId": "sp" }]);
+        let mut shown = Shown::default();
+        shown.show("droid", "lead", true);
+        let mut folders = Folders::default();
+        folders.read_only(READER, &shown.wanted(Some(&listing)), picks);
+        let ticket = folders.list_wanted("sp").unwrap();
+        let super::super::shared_folder::Listed::Done { reads, .. } = folders.listed("sp", ticket, Some(&json!({ "documents": [{ "id": "d1", "path": "tasks/TASK-1/task.json", "version": "1", "updatedAt": "2026-12-02T00:00:00Z" }], "truncated": true }))) else { panic!("expected Listed::Done") };
+        folders.read_landed("sp", "d1", "1", reads[0].ticket, Some(&json!({ "text": body })));
+        let pub_map = shown.published(Some(&listing), &folders, |_| sessions.clone());
+        let entry = &pub_map["lead"];
+        assert_eq!(entry["ui"].as_object().unwrap().keys().collect::<Vec<_>>(), vec!["open"]);
+        for pruned in ["truncated", "unreadable", "statuses", "agents"] {
+            assert!(entry.get(pruned).is_none(), "pruned tasks key still present: {pruned}");
+        }
+        assert!(entry["groups"][0]["tasks"][0].get("created_at").is_none());
     }
 }
