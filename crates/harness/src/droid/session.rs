@@ -103,11 +103,8 @@ enum Pending {
 }
 
 pub(super) struct Runner {
-    // Drop `dialogs` and `client` before `host` so `Scope` unregisters from
-    // `routes.sessions` before `host.incoming` closes.
-    dialogs: JoinSet<()>,
-    client: Client,
     pub host: DaemonHost,
+    client: Client,
     pub tx: mpsc::Sender<Result<AgentEvent, HarnessError>>,
     request: RunRequest,
     session: String,
@@ -127,6 +124,7 @@ pub(super) struct Runner {
     /// The request id of the prompt that opened the running turn.
     opener: Option<String>,
     pub input: Option<Arc<Input>>,
+    dialogs: JoinSet<()>,
     /// Droid's requests waiting on the person, by request id, each with its
     /// dialog's task.
     asking: OpenPrompts<AbortHandle>,

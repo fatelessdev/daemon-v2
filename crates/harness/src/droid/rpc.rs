@@ -98,11 +98,6 @@ impl Client {
         Ok(id)
     }
 
-    /// Clear a daemon request's route when it won't be answered via [`Self::reply`].
-    pub fn forget_asked(&self, id: &str) {
-        self.scope.forget_asked(id);
-    }
-
     /// Answer one of the daemon's requests.
     pub fn reply(&self, id: &str, mut result: Value) -> Result<(), HarnessError> {
         self.scope.answering(id, &mut result);
@@ -114,7 +109,7 @@ impl Client {
 
     /// Refuse a request this driver does not serve, so Droid never waits on it.
     pub fn reply_unknown(&self, id: &str, method: &str) -> Result<(), HarnessError> {
-        self.forget_asked(id);
+        self.scope.answering(id, &mut Value::Null);
         let mut frame = envelope("response");
         frame["id"] = json!(id);
         frame["error"] = json!({
