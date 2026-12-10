@@ -72,15 +72,10 @@ impl Bridge {
             let mut params = target.params();
             params["action"] = session_actions::take(seq);
             let answer = match call(DROID_SESSION_ACTION, params).await {
-                Ok(answer) => {
-                    if let Some(b) = me.upgrade() {
-                        b.droid.borrow_mut().sessions.confirm_taken(&chat, seq);
-                    }
-                    answer
-                }
+                Ok(answer) => answer,
                 Err(why) => {
                     if let Some(b) = me.upgrade() {
-                        b.droid.borrow_mut().sessions.release_taken(&chat, seq);
+                        b.droid.borrow_mut().sessions.untake(&chat, seq);
                     }
                     return eprintln!("zeron-zgx: plugins: chat {chat}'s command {seq} wasn't taken: {why}");
                 }

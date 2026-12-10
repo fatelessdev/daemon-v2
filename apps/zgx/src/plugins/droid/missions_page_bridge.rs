@@ -35,12 +35,7 @@ impl Bridge {
             } else {
                 page.watching.remove(plugin);
             }
-            if page.watching.is_empty() {
-                page.cancel();
-                (false, std::mem::take(&mut page.following))
-            } else {
-                (was, Vec::new())
-            }
+            if page.watching.is_empty() { (false, std::mem::take(&mut page.following)) } else { (was, Vec::new()) }
         };
         drop(let_go);
         if first {
@@ -116,7 +111,7 @@ impl Bridge {
 
     /// The list read again while the page shows: one read on its way at a
     /// time, at most one more wanted after it.
-    fn droid_missions_list(self: &Rc<Self>) {
+    pub(super) fn droid_missions_list(self: &Rc<Self>) {
         let ticket = {
             let mut d = self.droid.borrow_mut();
             if d.missions_page.watching.is_empty() {
@@ -130,24 +125,9 @@ impl Bridge {
         self.droid_missions_try(ticket);
     }
 
-    /// Engine reconnected: cancel any pending retry sleep and start a fresh
-    /// `ListMissions` read if any page is watching.
-    pub(super) fn droid_missions_page_reconnect(self: &Rc<Self>) {
-        let ticket = self.droid.borrow_mut().missions_page.reconnect();
-        if let Some(ticket) = ticket {
-            self.droid_missions_try(ticket);
-        }
-    }
-
     /// One try (`ticket`): its answer, or a failure once `READ_BOUND`
     /// passes with none, whichever lands first.
     fn droid_missions_try(self: &Rc<Self>, ticket: u64) {
-        {
-            let d = self.droid.borrow();
-            if d.missions_page.watching.is_empty() || !d.missions_page.on_way(ticket) {
-                return;
-            }
-        }
         let me = Rc::downgrade(self);
         self.tasks.spawn(async move {
             let answer = call(LIST, json!({})).await;

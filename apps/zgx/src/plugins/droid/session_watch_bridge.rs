@@ -129,19 +129,15 @@ impl Bridge {
     }
 
     pub(super) fn droid_sessions_reconnect(self: &Rc<Self>) {
-        let (tries, let_go) = self.droid.borrow_mut().sessions.reconnect();
-        drop(let_go);
+        let tries = self.droid.borrow_mut().sessions.reconnect();
         for t in tries {
             self.droid_session_start(t);
         }
     }
 
     fn droid_session_ended(self: &Rc<Self>, chat: &str, ticket: u64, why: &str) {
-        let (wait, ended, publish) = self.droid.borrow_mut().sessions.ended(chat, ticket);
+        let (wait, ended) = self.droid.borrow_mut().sessions.ended(chat, ticket);
         drop(ended);
-        if publish {
-            self.droid_publish();
-        }
         let Some(wait) = wait else { return };
         eprintln!("zeron-zgx: plugins: Droid session watch for chat {chat} ended ({why}); again in {}s", wait.as_secs());
         let (me, chat) = (Rc::downgrade(self), chat.to_string());

@@ -68,19 +68,15 @@ impl Bridge {
     }
 
     pub(super) fn droid_agent_requests_reconnect(self: &Rc<Self>) {
-        let (tries, let_go) = self.droid.borrow_mut().agent_requests.reconnect();
-        drop(let_go);
+        let tries = self.droid.borrow_mut().agent_requests.reconnect();
         for t in tries {
             self.droid_agent_requests_start(t);
         }
     }
 
     fn droid_agent_requests_ended(self: &Rc<Self>, session: &str, ticket: u64, why: &str) {
-        let (wait, ended, publish) = self.droid.borrow_mut().agent_requests.ended(session, ticket);
+        let (wait, ended) = self.droid.borrow_mut().agent_requests.ended(session, ticket);
         drop(ended);
-        if publish {
-            self.droid_publish();
-        }
         let Some(wait) = wait else { return };
         eprintln!("zeron-zgx: plugins: agent {session}'s session watch ended ({why}); again in {}s", wait.as_secs());
         let (me, session) = (Rc::downgrade(self), session.to_string());

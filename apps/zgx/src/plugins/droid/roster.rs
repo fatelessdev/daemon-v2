@@ -29,8 +29,8 @@ use zeron_proto::droid_session::AttentionRequest;
 pub const MISSION: &str = "WatchMission";
 
 /// How long an ended or failed `WatchMission` waits before it's tried
-/// again: exponential backoff (2s up to 5m), reset on frame or reconnect.
-pub type Again = crate::plugins::github::Retry;
+/// again, as the GPUI view's `RETRY_DELAY` (mission_v2_view.rs).
+pub const AGAIN: Duration = Duration::from_secs(2);
 
 /// How often the listing is read while a roster shows (`M4e`, R:738252: the
 /// agents query's `refetchInterval`).
@@ -439,7 +439,6 @@ struct Shown<W> {
     ticket: Option<u64>,
     mission: Option<MissionSnapshot>,
     spawns: Vec<Spawn>,
-    again: Again,
 }
 
 /// The rosters plugins show, and what every roster reads: the broadcast
@@ -529,7 +528,6 @@ impl<W> Rosters<W> {
                 ticket: None,
                 mission: None,
                 spawns: Vec::new(),
-                again: Again::new(),
             });
             s.plugins.insert(plugin.to_string());
             if new {
@@ -557,7 +555,6 @@ impl<W> Rosters<W> {
             s.ticket = None;
             s.mission = None;
             s.spawns.clear();
-            s.again.heard();
             out.let_go.extend(s.watch.take());
             out.tries.extend(self.try_for(&w));
         }
@@ -579,7 +576,6 @@ impl<W> Rosters<W> {
     /// the listing has (`listed`) and the time now.
     pub fn heard(&mut self, workstream: &str, ticket: u64, frame: &Json, listed: &HashSet<String>, now_ms: i64) -> Heard {
         let Some(s) = self.shown.get_mut(workstream).filter(|s| s.ticket == Some(ticket)) else { return Heard::default() };
-        s.again.heard();
         let mission: Option<MissionSnapshot> = serde_json::from_value(frame["mission"].clone()).ok().flatten();
         let spawns: Vec<Spawn> = serde_json::from_value(frame["spawns"].clone()).unwrap_or_default();
         stamp_returned(&s.spawns, &spawns, &mut self.returned, now_ms);
@@ -601,30 +597,14 @@ impl<W> Rosters<W> {
         Heard { moved, read }
     }
 
-    /// Try `ticket` ended or failed: how long before it's tried again (still
-    /// shown, the same try), and the ended watch to drop. What it said stays
-    /// until the next try's first frame.
-    pub fn ended(&mut self, workstream: &str, ticket: u64) -> (Option<Duration>, Option<W>) {
+    /// Try `ticket` ended or failed: whether it's tried again after `AGAIN`
+    /// (still shown, the same try), and the ended watch to drop. What it
+    /// said stays until the next try's first frame.
+    pub fn ended(&mut self, workstream: &str, ticket: u64) -> (bool, Option<W>) {
         match self.shown.get_mut(workstream) {
-            Some(s) if s.ticket == Some(ticket) => (Some(s.again.ended()), s.watch.take()),
-            _ => (None, None),
+            Some(s) if s.ticket == Some(ticket) => (true, s.watch.take()),
+            _ => (false, None),
         }
-    }
-
-    /// The engine reconnected: reset backoff, drop old watches, advance
-    /// tickets, and emit immediate retries for every shown roster with a chat.
-    pub fn reconnect(&mut self) -> Watches<W> {
-        let mut out = Watches::default();
-        let keys: Vec<String> = self.shown.keys().cloned().collect();
-        for workstream in keys {
-            let s = self.shown.get_mut(&workstream).expect("listed");
-            s.again.heard();
-            out.let_go.extend(s.watch.take());
-            if s.chat.is_some() {
-                out.tries.extend(self.try_for(&workstream));
-            }
-        }
-        out
     }
 
     /// `AGAIN` passed after try `ticket` ended: the next try, unless the
@@ -920,30 +900,5 @@ mod tests {
         spawn[0].pending = Some(false);
         let mut other: Rosters<()> = Rosters::default();
         assert!(!other.settle(&spawn, hidden));
-    }
-
-    #[test]
-    fn ended_backs_off_exponentially_and_reconnect_resets() {
-        let mut r: Rosters<&'static str> = Rosters::default();
-        let w = r.show("droid", "ws-1", true, Some("lead-chat"));
-        assert_eq!(w.tries.len(), 1);
-        let mut ticket = w.tries[0].ticket;
-        assert_eq!(r.started("ws-1", ticket, "w1"), None);
-
-        let mut waits = Vec::new();
-        for _ in 0..9 {
-            let (wait, _) = r.ended("ws-1", ticket);
-            waits.push(wait.unwrap().as_secs());
-            ticket = r.again("ws-1", ticket).expect("retry").ticket;
-        }
-        assert_eq!(&waits[..4], &[2, 4, 8, 16]);
-        assert_eq!(*waits.last().unwrap(), 300, "capped at 5 minutes");
-
-        // Reconnect resets backoff to 2s and emits immediate Try.
-        let re = r.reconnect();
-        assert_eq!(re.tries.len(), 1);
-        assert!(re.tries[0].ticket > ticket);
-        assert_eq!(r.again("ws-1", ticket), None);
-        assert_eq!(r.ended("ws-1", re.tries[0].ticket).0, Some(Duration::from_secs(2)));
     }
 }

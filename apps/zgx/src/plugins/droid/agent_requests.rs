@@ -134,32 +134,28 @@ impl<W> AgentRequests<W> {
     }
 
     /// Try `ticket` failed or ended: how long before it's tried again, none
-    /// if it's no longer wanted; the ended watch handed back; and whether
-    /// stale requests were cleared (caller should republish).
-    pub fn ended(&mut self, session: &str, ticket: u64) -> (Option<Duration>, Option<W>, bool) {
+    /// if it's no longer wanted; the ended watch handed back.
+    pub fn ended(&mut self, session: &str, ticket: u64) -> (Option<Duration>, Option<W>) {
         match self.watched.get_mut(session) {
-            Some(w) if w.ticket == ticket => {
-                let publish = !w.requests.is_empty();
-                w.requests.clear();
-                (Some(w.again.ended()), w.watch.take(), publish)
-            }
-            _ => (None, None, false),
+            Some(w) if w.ticket == ticket => (Some(w.again.ended()), w.watch.take()),
+            _ => (None, None),
         }
     }
 
-    /// The engine reconnected: reset backoff, drop old watches, advance
-    /// tickets, and emit immediate retries for every watched agent session.
-    pub fn reconnect(&mut self) -> (Vec<Try>, Vec<W>) {
+    /// The engine reconnected: wake every watched agent with no live watch,
+    /// resetting its backoff and bumping its ticket so sleeping timers no-op.
+    pub fn reconnect(&mut self) -> Vec<Try> {
         let mut tries = Vec::new();
-        let mut let_go = Vec::new();
         for (session, w) in &mut self.watched {
+            if w.watch.is_some() {
+                continue;
+            }
             w.again.heard();
-            let_go.extend(w.watch.take());
             self.tickets += 1;
             w.ticket = self.tickets;
             tries.push(Try { session: session.clone(), ticket: w.ticket, target: w.target.clone() });
         }
-        (tries, let_go)
+        tries
     }
 
     /// The wait after try `ticket` ended passed: the next try, unless the
@@ -213,45 +209,5 @@ pub fn clears(clear: &Clear, sessions: &[(&str, &[AttentionRequest])]) -> Vec<(S
             .iter()
             .flat_map(|(s, list)| list.iter().filter(|r| &r.path == path).map(|r| (s.to_string(), r.request_id.clone())))
             .collect(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn ended_clears_stale_requests_and_reconnect_resets_backoff() {
-        let mut ar: AgentRequests<&'static str> = AgentRequests::default();
-        let target = Target { session: "agent-1".into(), device: None };
-        let moved = ar.want(BTreeMap::from([("agent-1".into(), target.clone())]));
-        assert_eq!(moved.tries.len(), 1);
-        let t1 = moved.tries[0].ticket;
-        assert_eq!(ar.started("agent-1", t1, "w1"), None);
-
-        let frame = json!({
-            "attentionRequests": [{ "requestId": "req-1", "path": "doc.md", "note": "Please review", "requestedAt": 1000 }]
-        });
-        assert!(ar.heard("agent-1", t1, &frame));
-        assert_eq!(ar.of("agent-1").len(), 1);
-
-        // Disconnect clears stale requests and signals publish = true.
-        let (wait, dropped, publish) = ar.ended("agent-1", t1);
-        assert_eq!((wait, dropped, publish), (Some(Duration::from_secs(2)), Some("w1"), true));
-        assert!(ar.of("agent-1").is_empty());
-
-        // Second end without frames backs off to 4s and signals publish = false (already empty).
-        let t2 = ar.again("agent-1", t1).expect("retry").ticket;
-        let (wait2, _, publish2) = ar.ended("agent-1", t2);
-        assert_eq!((wait2, publish2), (Some(Duration::from_secs(4)), false));
-
-        // Reconnect resets backoff to 2s, emits immediate Try, and invalidates old timer.
-        let (tries, let_go) = ar.reconnect();
-        assert!(let_go.is_empty());
-        assert_eq!(tries.len(), 1);
-        assert!(tries[0].ticket > t2);
-        assert_eq!(ar.again("agent-1", t2), None);
-        let (wait3, _, _) = ar.ended("agent-1", tries[0].ticket);
-        assert_eq!(wait3, Some(Duration::from_secs(2)));
     }
 }
