@@ -321,7 +321,7 @@ fn an_answered_question_shows_from_its_result_live_and_after_a_reopen() {
 }
 
 #[test]
-fn a_compaction_hides_exactly_what_is_before_its_boundary() {
+fn a_compaction_hides_its_anchor_and_earlier_messages() {
     let mut thread = Thread::default();
     thread.load(&[
         text("u1", "user", "one"),
@@ -329,8 +329,11 @@ fn a_compaction_hides_exactly_what_is_before_its_boundary() {
         text("u2", "user", "three"),
         text("a2", "assistant", "four"),
     ]);
-    thread.set_cutoff(Some("u2".into()));
+    thread.set_cutoff(Some("a1".into()));
     assert_eq!(ids(&thread), ["u2", "a2"]);
+    // Anchor at the last message hides everything without panicking.
+    thread.set_cutoff(Some("a2".into()));
+    assert!(ids(&thread).is_empty());
     // One the history no longer has fails open.
     thread.set_cutoff(Some("gone".into()));
     assert_eq!(ids(&thread).len(), 4);
