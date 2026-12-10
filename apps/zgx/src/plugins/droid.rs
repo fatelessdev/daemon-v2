@@ -762,6 +762,26 @@ impl<S, W, E> Proxy<S, W, E> {
             .collect()
     }
 
+    /// Every Droid surface key currently held by `plugin`, so the bridge can
+    /// tear them down through the existing off paths when `plugin` goes away.
+    pub(super) fn keys_of(&self, plugin: &str) -> PluginKeys {
+        let keys_in = |m: &HashMap<String, BTreeSet<String>>| -> Vec<String> {
+            m.iter().filter(|(_, ps)| ps.contains(plugin)).map(|(k, _)| k.clone()).collect()
+        };
+        PluginKeys {
+            workstreams: self.watching.contains(plugin),
+            automations: self.automations.watching.contains(plugin),
+            reviews: self.reviews.watching.contains(plugin),
+            missions_page: self.missions_page.watching.contains(plugin),
+            sessions: self.sessions.chats_of(plugin),
+            progress: keys_in(&self.reports.showing),
+            tasks: keys_in(&self.tasks.showing),
+            files: keys_in(&self.files.showing),
+            roster: self.roster.workstreams_of(plugin),
+            missions: self.missions.chats_of(plugin),
+        }
+    }
+
     /// Plugin `plugin` showing workstream `workstream`'s Migration tab, or
     /// no longer; then the folders to read, as `read_progress` leaves them.
     pub fn show_progress(&mut self, plugin: &str, workstream: &str, on: bool) -> Vec<shared_folder::Start> {
@@ -1347,4 +1367,19 @@ mod tests {
         assert_eq!(proxy.published()["workstreams"][1]["team"], "idle", "a2's live status kept");
         assert!(proxy.live.len() <= MAX_LIVE);
     }
+}
+
+/// Every Droid surface currently held by one plugin (`Proxy::keys_of`).
+#[derive(Default)]
+pub(super) struct PluginKeys {
+    pub workstreams: bool,
+    pub automations: bool,
+    pub reviews: bool,
+    pub missions_page: bool,
+    pub sessions: Vec<String>,
+    pub progress: Vec<String>,
+    pub tasks: Vec<String>,
+    pub files: Vec<String>,
+    pub roster: Vec<String>,
+    pub missions: Vec<String>,
 }

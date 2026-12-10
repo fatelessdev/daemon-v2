@@ -86,6 +86,11 @@ impl<W> Missions<W> {
         self.shown.keys()
     }
 
+    /// Mission chats currently shown by `plugin`.
+    pub fn chats_of(&self, plugin: &str) -> Vec<String> {
+        self.shown.iter().filter(|(_, s)| s.plugins.contains(plugin)).map(|(c, _)| c.clone()).collect()
+    }
+
     fn try_for(&mut self, chat: &str) -> Option<Try> {
         self.tickets += 1;
         let ticket = self.tickets;

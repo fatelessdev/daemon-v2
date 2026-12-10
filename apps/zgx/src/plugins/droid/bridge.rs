@@ -166,6 +166,43 @@ impl Bridge {
         });
     }
 
+    /// Tear down every Droid surface `plugin` still holds when it goes away,
+    /// delegating to the existing off paths and republishing `chat.turn_word`.
+    pub(in crate::plugins) fn droid_forget(self: &Rc<Self>, plugin: &str) {
+        let keys = self.droid.borrow().keys_of(plugin);
+        if keys.workstreams {
+            self.droid_watch(plugin, false);
+        }
+        if keys.automations {
+            self.droid_watch_automations(plugin, false);
+        }
+        if keys.reviews {
+            self.droid_watch_reviews(plugin, false);
+        }
+        if keys.missions_page {
+            self.droid_watch_missions(plugin, false);
+        }
+        for chat in keys.sessions {
+            self.droid_watch_session(plugin, &json_value(&json!({ "chat": chat, "on": false })));
+        }
+        for workstream in keys.progress {
+            self.droid_watch_progress(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for workstream in keys.tasks {
+            self.droid_watch_tasks(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for workstream in keys.files {
+            self.droid_watch_files(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for workstream in keys.roster {
+            self.droid_watch_roster(plugin, &json_value(&json!({ "workstream": workstream, "on": false })));
+        }
+        for chat in keys.missions {
+            self.droid_watch_mission(plugin, &json_value(&json!({ "chat": chat, "on": false })));
+        }
+        self.droid_turn_words();
+    }
+
     /// A plugin's page showing the workstreams, or gone: the window's watch
     /// and what it follows held while any shows them, let go when none
     /// does. Each showing reads the listing again.

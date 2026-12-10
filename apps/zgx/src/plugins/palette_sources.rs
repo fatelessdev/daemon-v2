@@ -164,7 +164,7 @@ impl Bridge {
     /// `plugins.palette_open { plugin, row }`: a row chosen, to its plugin.
     pub(super) fn palette_open(&self, asked: &Json) {
         let (Some(plugin), Some(row)) = (asked["plugin"].as_str(), asked["row"].as_str()) else { return };
-        if !self.palette.offered.borrow().contains(plugin) {
+        if !self.palette.offered.borrow().contains(plugin) || !self.loaded.borrow().iter().any(|p| p.name == plugin) {
             return;
         }
         let n = self.palette.seq.get() + 1;

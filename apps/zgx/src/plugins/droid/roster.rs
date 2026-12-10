@@ -505,6 +505,11 @@ impl<W> Rosters<W> {
         self.shown.values().flat_map(|s| &s.plugins)
     }
 
+    /// Workstreams whose roster is currently shown by `plugin`.
+    pub fn workstreams_of(&self, plugin: &str) -> Vec<String> {
+        self.shown.iter().filter(|(_, s)| s.plugins.contains(plugin)).map(|(w, _)| w.clone()).collect()
+    }
+
     fn try_for(&mut self, workstream: &str) -> Option<Try> {
         self.tickets += 1;
         let ticket = self.tickets;

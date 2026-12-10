@@ -1880,7 +1880,12 @@ impl Bridge {
         if *self.loaded.borrow() == want {
             return;
         }
+        let gone: Vec<String> = self.loaded.borrow().iter().filter(|p| !loading.contains(&p.name)).map(|p| p.name.clone()).collect();
         *self.loaded.borrow_mut() = want.clone();
+        for name in &gone {
+            self.me().droid_forget(name);
+            self.palette_offer(name, false);
+        }
         self.host.set_plugins(want);
         if !self.first_load.get() {
             self.reload();

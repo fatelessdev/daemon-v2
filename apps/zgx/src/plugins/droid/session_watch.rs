@@ -411,6 +411,11 @@ impl<W, E> Sessions<W, E> {
         self.chats.values().flat_map(|w| &w.plugins)
     }
 
+    /// Chats currently shown by `plugin`.
+    pub fn chats_of(&self, plugin: &str) -> Vec<String> {
+        self.chats.iter().filter(|(_, w)| w.plugins.contains(plugin)).map(|(c, _)| c.clone()).collect()
+    }
+
     /// Whether any plugin shows chat `chat` (the Droid plugin watches every
     /// chat on show, status_line.luau): the roster's unread mark reads it.
     pub fn shown(&self, chat: &str) -> bool {
