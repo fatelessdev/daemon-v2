@@ -34,7 +34,7 @@ use crate::HarnessError;
 mod machine;
 
 use machine::{ASKING, Held, LoadWindow, session_loops};
-pub(super) use machine::{DrainedIds, drained_request_ids, processes};
+pub(super) use machine::processes;
 pub use machine::{Store, ThreadView};
 
 struct Watched {
