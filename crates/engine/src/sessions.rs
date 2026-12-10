@@ -1070,6 +1070,9 @@ impl SessionsEngine {
     /// this device with a session; no mission, or no daemon, leaves the doc
     /// as it is.
     pub async fn reload_droid_mission(&self, chat_id: &str) {
+        if lock(&self.inner.runs).contains_key(chat_id) {
+            return;
+        }
         let Some(workspace) = self.inner.workspace() else {
             return;
         };
@@ -1087,7 +1090,8 @@ impl SessionsEngine {
 
     /// `loaded` (a `load_session`'s mission) folded into chat `chat_id`'s
     /// doc as Droid's store folds a load (`MissionUpdate::Snapshot`, which
-    /// keeps Zeron's own maps); written only when it changes something.
+    /// keeps Zeron's own maps); written only when it changes something and
+    /// no active `drive_run` owns `chat_id`'s mission container.
     pub fn fold_loaded_mission(&self, chat_id: &str, loaded: zeron_proto::mission::MissionSnapshot) {
         let Some(host) = self.inner.doc_host() else {
             return;
@@ -1095,6 +1099,10 @@ impl SessionsEngine {
         let Ok(handle) = host.open(chat_id) else {
             return;
         };
+        let runs = lock(&self.inner.runs);
+        if runs.contains_key(chat_id) {
+            return;
+        }
         let saved = handle.doc().mission();
         let mut next = saved.clone().unwrap_or_default();
         next.apply(zeron_proto::mission::MissionUpdate::Snapshot { snapshot: Box::new(loaded) });
@@ -1104,6 +1112,7 @@ impl SessionsEngine {
         if let Err(err) = handle.writer().write_mission(&next) {
             tracing::warn!(%chat_id, error = %err, "mission reload write failed");
         }
+        drop(runs);
     }
 
     pub async fn background_task_output(
@@ -10730,8 +10739,13 @@ mod tests {
     async fn a_reopened_mission_chat_reads_droids_mission() {
         use super::*;
         use zeron_proto::mission::{MissionModelSettings, MissionSnapshot, MissionState, ProgressLogEntry};
+        let (feed, rx) = mpsc::unbounded_channel();
+        let registry = HarnessRegistry::new();
+        registry.register(Arc::new(FeedHarness {
+            feed: Mutex::new(Some(rx)),
+        }));
         let dir = tempfile::tempdir().unwrap();
-        let core = crate::EngineCore::assemble(dir.path(), Arc::new(HarnessRegistry::new()), HarnessId::Mock, None).unwrap();
+        let core = crate::EngineCore::assemble(dir.path(), Arc::new(registry), HarnessId::Mock, None).unwrap();
         let chat = "chat-reopened";
         let accepted = vec![ProgressLogEntry::MissionAccepted { timestamp: "2026-11-19T16:14:38Z".into(), title: "Lighthouse rollout".into() }];
         let saved = MissionSnapshot {
@@ -10748,6 +10762,25 @@ mod tests {
         assert_eq!(now.state, MissionState::Planning, "Droid's state, not the saved one");
         assert_eq!(now.title.as_deref(), Some("Lighthouse rollout"));
         assert_eq!(now.mission_settings, saved.mission_settings, "Zeron's own fields kept");
+
+        // While a run is active, a delayed/concurrent fold_loaded_mission must leave the doc alone.
+        core.sessions
+            .dispatch(chat, HarnessId::Mock, request(), None)
+            .await
+            .unwrap();
+        feed.send(started()).unwrap();
+        core.sessions.fold_loaded_mission(
+            chat,
+            MissionSnapshot {
+                state: MissionState::AwaitingInput,
+                title: Some("Stale reload".into()),
+                ..Default::default()
+            },
+        );
+        let during_run = core.doc_host.open(chat).unwrap().doc().mission().expect("mission");
+        assert_eq!(during_run.state, MissionState::Planning, "active run must not be overwritten by reload");
+        assert_eq!(during_run.title.as_deref(), Some("Lighthouse rollout"));
+        feed.send(done(DoneStatus::Completed)).unwrap();
     }
 
     /// A Droid mission: its updates fold into the chat doc's mission (never

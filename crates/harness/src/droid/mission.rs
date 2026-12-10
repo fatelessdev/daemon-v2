@@ -187,7 +187,7 @@ impl Mission {
                         at: now(),
                     }),
                     AgentEvent::MissionWorker {
-                        worker_session_id: worker,
+                        worker_session_id: worker.clone(),
                         event: Box::new(AgentEvent::Done {
                             status: if exit_code == 0 {
                                 DoneStatus::Completed
@@ -199,6 +199,10 @@ impl Mission {
                             session_id: None,
                         }),
                     },
+                    update(MissionUpdate::WorkerStep {
+                        worker_session_id: worker,
+                        step: None,
+                    }),
                 ]
             }
             "mission_worker_notification" => {
@@ -255,11 +259,20 @@ impl Mission {
         // also ends with `mission_worker_completed`; its doc ignores the
         // second end).
         if let Some((events, ended)) = super::normalize::child_events(norm, n) {
-            if ended {
+            let cleared = if ended {
                 self.workers.remove(worker);
-            }
+                self.recent.remove(worker).and_then(|(_, shown)| shown).is_some()
+            } else {
+                false
+            };
             let mut events = wrap(events);
             events.extend(step);
+            if cleared {
+                events.push(update(MissionUpdate::WorkerStep {
+                    worker_session_id: worker.to_owned(),
+                    step: None,
+                }));
+            }
             return events;
         }
         match string(n, "type") {
@@ -423,6 +436,32 @@ mod tests {
             .unwrap();
         assert!(matches!(&events[1], AgentEvent::MissionWorker { event, .. }
             if matches!(event.as_ref(), AgentEvent::Done { status: DoneStatus::Completed, .. })));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Mission {
+                    update: MissionUpdate::WorkerStep { worker_session_id, step: None }
+                } if worker_session_id == "w"
+            )),
+            "{events:?}"
+        );
+        // Ending a turn via relayed agent_turn_completed also clears any shown step.
+        mission.notification(
+            "o",
+            &relayed(json!({"type": "assistant_text_delta", "messageId": "m2", "blockIndex": 0, "textDelta": "bye"})),
+        );
+        let events = mission
+            .notification("o", &relayed(json!({"type": "agent_turn_completed", "reason": "completed"})))
+            .unwrap();
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                AgentEvent::Mission {
+                    update: MissionUpdate::WorkerStep { worker_session_id, step: None }
+                } if worker_session_id == "w"
+            )),
+            "{events:?}"
+        );
     }
 
     #[test]
