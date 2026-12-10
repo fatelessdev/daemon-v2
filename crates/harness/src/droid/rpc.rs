@@ -91,8 +91,16 @@ impl Client {
         let id = format!("zeron-{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let mut frame = request_frame(&id, method, params);
         self.scope.outgoing(&mut frame)?;
-        self.send(frame)?;
+        if let Err(err) = self.send(frame) {
+            self.scope.cancel_outgoing(&id);
+            return Err(err);
+        }
         Ok(id)
+    }
+
+    /// Clear a daemon request's route when it won't be answered via [`Self::reply`].
+    pub fn forget_asked(&self, id: &str) {
+        self.scope.forget_asked(id);
     }
 
     /// Answer one of the daemon's requests.
@@ -106,6 +114,7 @@ impl Client {
 
     /// Refuse a request this driver does not serve, so Droid never waits on it.
     pub fn reply_unknown(&self, id: &str, method: &str) -> Result<(), HarnessError> {
+        self.forget_asked(id);
         let mut frame = envelope("response");
         frame["id"] = json!(id);
         frame["error"] = json!({

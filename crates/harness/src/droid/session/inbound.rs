@@ -525,7 +525,21 @@ impl Runner {
         let client = self.client.clone();
         let reply_to = id.clone();
         let waiting = attention.and_then(|attention| self.agent_waiting(params, attention));
+        struct ForgetAsked {
+            client: Client,
+            id: String,
+        }
+        impl Drop for ForgetAsked {
+            fn drop(&mut self) {
+                self.client.forget_asked(&self.id);
+            }
+        }
+        let guard = ForgetAsked {
+            client: client.clone(),
+            id: reply_to.clone(),
+        };
         let task = self.dialogs.spawn(async move {
+            let _guard = guard;
             if let Some(waiting) = &waiting {
                 waiting.set().await;
             }
