@@ -4891,12 +4891,14 @@ thread_local! {
 }
 
 struct WithheldSegment {
+    entry_id: String,
     entry_index: usize,
     written: Vec<MessagePart>,
     folded: Vec<MessagePart>,
 }
 
 struct PriorOpenSegment {
+    entry_id: String,
     entry_index: usize,
     written: Vec<MessagePart>,
     folded: Vec<MessagePart>,
@@ -4990,8 +4992,12 @@ impl SubagentSink {
         }
         let rendered = render_parts_with_policy(&self.folded, withhold_unresolved_execs);
         let result = match self.entry_index {
-            Some(ix) => {
-                let mut w = SegmentWriter::resume(&self.doc, ix, std::mem::take(&mut self.written));
+            Some(_) => {
+                let mut w = SegmentWriter::resume_by_id(
+                    &self.doc,
+                    &self.entry_id,
+                    std::mem::take(&mut self.written),
+                );
                 let r = w.sync(&rendered);
                 let (ix, written) = w.into_state();
                 self.entry_index = Some(ix);
@@ -5019,9 +5025,13 @@ impl SubagentSink {
     fn push_user(&mut self, device_id: &str, text: &str, withhold_unresolved_execs: bool) {
         let rendered = render_parts_with_policy(&self.folded, withhold_unresolved_execs);
         let closed = match self.entry_index.take() {
-            Some(ix) => SegmentWriter::resume(&self.doc, ix, std::mem::take(&mut self.written))
-                .finish_returning_state(&rendered, MessageStatus::Complete)
-                .map(Some),
+            Some(_) => SegmentWriter::resume_by_id(
+                &self.doc,
+                &self.entry_id,
+                std::mem::take(&mut self.written),
+            )
+            .finish_returning_state(&rendered, MessageStatus::Complete)
+            .map(Some),
             None if !self.folded.is_empty() => {
                 match SegmentWriter::begin(&self.doc, &self.entry_id, device_id, self.started_at) {
                     Ok(w) => w
@@ -5037,6 +5047,7 @@ impl SubagentSink {
                 if withhold_unresolved_execs && parts_have_unresolved_execs(&self.folded) =>
             {
                 self.withheld_segments.push(WithheldSegment {
+                    entry_id: self.entry_id.clone(),
                     entry_index,
                     written,
                     folded: std::mem::take(&mut self.folded),
@@ -5103,7 +5114,8 @@ impl SubagentSink {
             for seg in self.withheld_segments.drain(..) {
                 let rendered = render_parts(&seg.folded);
                 if let Err(err) =
-                    SegmentWriter::resume(&self.doc, seg.entry_index, seg.written).sync(&rendered)
+                    SegmentWriter::resume_by_id(&self.doc, &seg.entry_id, seg.written)
+                        .sync(&rendered)
                 {
                     tracing::warn!(
                         doc = %self.doc_id,
@@ -5115,8 +5127,12 @@ impl SubagentSink {
         }
         let rendered = render_parts_with_policy(&self.folded, withhold_unresolved_execs);
         let finished = match self.entry_index {
-            Some(ix) => SegmentWriter::resume(&self.doc, ix, std::mem::take(&mut self.written))
-                .finish(&rendered, status),
+            Some(_) => SegmentWriter::resume_by_id(
+                &self.doc,
+                &self.entry_id,
+                std::mem::take(&mut self.written),
+            )
+            .finish(&rendered, status),
             None if !self.folded.is_empty() => {
                 match SegmentWriter::begin(&self.doc, &self.entry_id, device_id, self.started_at) {
                     Ok(w) => w.finish(&rendered, status),
@@ -6413,6 +6429,7 @@ fn finish_segment_returning_state<'a>(
         && let Some((entry_index, written)) = state.as_ref()
     {
         Some(WithheldSegment {
+            entry_id: entry_id.to_owned(),
             entry_index: *entry_index,
             written: written.clone(),
             folded: folded.to_vec(),
@@ -8260,25 +8277,27 @@ async fn drive_run(
                 );
                 let rendered =
                     render_parts_with_policy(&seg.folded, seg.withhold_unresolved_execs);
-                if let Err(err) = SegmentWriter::resume(
+                let mut w = SegmentWriter::resume_by_id(
                     doc_ref,
-                    seg.entry_index,
+                    &seg.entry_id,
                     std::mem::take(&mut seg.written),
-                )
-                .sync(&rendered)
-                {
+                );
+                if let Err(err) = w.sync(&rendered) {
                     tracing::warn!(
                         chat = %chat_id,
                         error = %err,
                         "prior segment background tool sync failed"
                     );
                 }
-                seg.written = rendered.clone();
+                let (ix, written) = w.into_state();
+                seg.entry_index = ix;
+                seg.written = written;
                 let mut updated_withheld = false;
                 for withheld in &mut withheld_parent_segments {
-                    if withheld.entry_index == seg.entry_index {
+                    if withheld.entry_id == seg.entry_id {
+                        withheld.entry_index = seg.entry_index;
                         withheld.folded = seg.folded.clone();
-                        withheld.written = rendered.clone();
+                        withheld.written = seg.written.clone();
                         updated_withheld = true;
                     }
                 }
@@ -8287,8 +8306,9 @@ async fn drive_run(
                     && parts_have_unresolved_execs(&seg.folded)
                 {
                     withheld_parent_segments.push(WithheldSegment {
+                        entry_id: seg.entry_id.clone(),
                         entry_index: seg.entry_index,
-                        written: rendered,
+                        written: seg.written.clone(),
                         folded: seg.folded.clone(),
                     });
                 }
@@ -8485,6 +8505,7 @@ async fn drive_run(
                             prior_open.register(
                                 open_in_seg,
                                 PriorOpenSegment {
+                                    entry_id: entry_id.clone(),
                                     entry_index,
                                     written,
                                     folded: folded.clone(),
@@ -8834,6 +8855,7 @@ async fn drive_run(
                                 prior_open.register(
                                     open_in_seg,
                                     PriorOpenSegment {
+                                        entry_id: entry_id.clone(),
                                         entry_index,
                                         written,
                                         folded: folded.clone(),
@@ -9029,7 +9051,7 @@ async fn drive_run(
         exec_correlator.redact_suppressed_parts(&chat_id, &mut seg.folded);
         let rendered = render_parts(&seg.folded);
         if let Err(err) =
-            SegmentWriter::resume(doc_ref, seg.entry_index, seg.written).sync(&rendered)
+            SegmentWriter::resume_by_id(doc_ref, &seg.entry_id, seg.written).sync(&rendered)
         {
             tracing::warn!(chat = %chat_id, error = %err, "parent withheld segment reveal failed");
         }
@@ -13029,6 +13051,7 @@ mod tests {
     fn prior_open_segments_releases_each_segment_when_its_last_tool_finishes() {
         let mut prior = PriorOpenSegments::default();
         let dummy_seg = |entry_index| PriorOpenSegment {
+            entry_id: format!("e{entry_index}"),
             entry_index,
             written: Vec::new(),
             folded: Vec::new(),
