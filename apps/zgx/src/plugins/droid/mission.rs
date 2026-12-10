@@ -183,9 +183,6 @@ pub struct Session {
     /// Daemon: its run time so far, paused time left out (the TUI's
     /// Duration); `None` before it started.
     pub run_ms: Option<i64>,
-    /// Daemon: while it runs, the Unix ms its run time counts from (now
-    /// minus this is the run time), so a page ticks it without a publish.
-    pub run_from_ms: Option<i64>,
     /// `lYd`: it or its feature is done.
     pub done: bool,
 }
@@ -229,7 +226,6 @@ pub fn sessions(snapshot: &MissionSnapshot, root: Option<&str>, now_ms: i64) -> 
             let completed = snapshot.worker_states.get(&w.session_id).is_some_and(|s| s.completed_at.is_some());
             let done = completed || feature.is_some_and(|f| matches!(f.status, FeatureStatus::Completed | FeatureStatus::Cancelled));
             let anchor = w.active_duration_anchor_ms;
-            let live = w.status == WorkerStatus::Running && w.ended_at_ms.is_none();
             Session {
                 feature: feature.map(|f| f.id.clone()),
                 feature_id: w.feature_id.clone(),
@@ -239,7 +235,6 @@ pub fn sessions(snapshot: &MissionSnapshot, root: Option<&str>, now_ms: i64) -> 
                 paused: paused.contains(&w.session_id),
                 updated_ms: updated.get(&w.session_id).copied().or(w.ended_at_ms).or(w.started_at_ms),
                 run_ms: anchor.map(|a| (w.ended_at_ms.unwrap_or(now_ms) - a).max(0)),
-                run_from_ms: anchor.filter(|_| live),
                 done,
                 number: w.worker_number,
                 session: w.session_id,
