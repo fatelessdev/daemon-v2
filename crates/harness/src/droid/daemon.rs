@@ -94,10 +94,6 @@ fn health(port: u16) -> Health {
     read_health(&reply)
 }
 
-fn listening() -> bool {
-    health(PORT) == Health::Daemon
-}
-
 /// Whether this process looks after Factory's port, as the desktop app looks
 /// after its daemon's: only when its Droid port is Factory's. A test's own
 /// daemon (`ZERON_DROID_DAEMON_PORT`, [`super::daemon_client::port`]) is only
@@ -292,13 +288,49 @@ fn log_file() -> std::io::Result<std::fs::File> {
 /// The daemon's stdout and stderr, under `<factory home>/logs`.
 pub(super) const LOG_FILE: &str = "daemon-zeron.log";
 
+/// Reap the spawned daemon once it exits so it never lingers as a Unix
+/// `<defunct>` zombie while Zeron stays alive.
+fn reap_in_background(mut child: std::process::Child) {
+    let pid = child.id();
+    if let Err(error) = std::thread::Builder::new()
+        .name(format!("zeron-droid-reap-{pid}"))
+        .spawn(move || {
+            let _ = child.wait();
+        })
+    {
+        tracing::warn!(
+            target: "zeron_harness::droid",
+            pid,
+            %error,
+            "failed to spawn droid daemon reaper thread"
+        );
+    }
+}
+
+/// Terminate and reap a daemon child whose startup failed (timeout or stray
+/// listener), and clear `OWN` if it still points to this child.
+fn cleanup_failed_start(child: &mut std::process::Child, own: u32, port: u16) {
+    if matches!(child.try_wait(), Ok(None)) {
+        let _ = daemon_process::stop(own, port, true);
+        if matches!(child.try_wait(), Ok(None)) {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+    }
+    let _ = OWN.compare_exchange(own, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 fn start(exe: &Path) -> std::io::Result<()> {
+    start_on(exe, PORT, START_TIMEOUT)
+}
+
+fn start_on(exe: &Path, port: u16, timeout: Duration) -> std::io::Result<()> {
     let log = log_file()?;
     let mut cmd = Command::new(exe);
     // `--droid-path`: the sessions it spawns run this same Droid, as the
     // desktop app passes its bundled exe (`DH()`), rather than whatever
     // `droid` the daemon would resolve on PATH.
-    cmd.args(["daemon", "--port", &PORT.to_string(), "--droid-path"])
+    cmd.args(["daemon", "--port", &port.to_string(), "--droid-path"])
         .arg(exe)
         // As the desktop app starts its daemon: Zeron owns Droid's updates.
         .env("FACTORY_DROID_AUTO_UPDATE_ENABLED", "false")
@@ -307,24 +339,38 @@ fn start(exe: &Path) -> std::io::Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log);
     detach(&mut cmd);
-    let own = cmd.spawn()?.id();
+    let mut child = cmd.spawn()?;
+    let own = child.id();
     OWN.store(own, Ordering::Relaxed);
-    let deadline = Instant::now() + START_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     while Instant::now() < deadline {
-        if listening() {
+        if health(port) == Health::Daemon {
             // Something took the port before our daemon could: not ours. The
             // next check stops it and starts again ([`check_port_on`]).
-            if let Some(pid) = stray(Some(own), daemon_process::listener(PORT)) {
+            if let Some(pid) = stray(Some(own), daemon_process::listener(port)) {
+                cleanup_failed_start(&mut child, own, port);
                 return Err(std::io::Error::other(format!(
-                    "a stray droid daemon (pid {pid}) holds port {PORT}, not the one started (pid {own})"
+                    "a stray droid daemon (pid {pid}) holds port {port}, not the one started (pid {own})"
                 )));
             }
+            reap_in_background(child);
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(500));
+        if let Some(status) = child.try_wait()? {
+            let _ = OWN.compare_exchange(own, 0, Ordering::Relaxed, Ordering::Relaxed);
+            return Err(std::io::Error::other(format!(
+                "droid daemon (pid {own}) exited before listening on {port} ({status})"
+            )));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200).min(remaining));
     }
+    cleanup_failed_start(&mut child, own, port);
     Err(std::io::Error::other(format!(
-        "droid daemon did not start listening on {PORT}"
+        "droid daemon did not start listening on {port}"
     )))
 }
 
@@ -473,5 +519,136 @@ mod tests {
         let launched = LAUNCHED.load(Ordering::Relaxed);
         assert!(matches!(check_port_on(0), Ok(Port::Ready)));
         assert_eq!(LAUNCHED.load(Ordering::Relaxed), launched, "nothing was cleared");
+    }
+
+    #[cfg(unix)]
+    fn free_port() -> u16 {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .expect("bind ephemeral port")
+            .local_addr()
+            .expect("local addr")
+            .port()
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, body).expect("write script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod script");
+        path
+    }
+
+    #[cfg(unix)]
+    fn ps_exists(pid: u32) -> bool {
+        Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .is_ok_and(|out| {
+                out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty()
+            })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_on_reaps_spawned_child_when_stopped() {
+        let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_executable_script(
+            dir.path(),
+            "fake-daemon.py",
+            r#"#!/usr/bin/env python3
+import http.server, socketserver, sys
+port = int(sys.argv[sys.argv.index('--port') + 1])
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b'factory-daemon ok')
+    def log_message(self, *args): pass
+socketserver.TCPServer.allow_reuse_address = True
+with socketserver.TCPServer(('127.0.0.1', port), H) as s:
+    s.serve_forever()
+"#,
+        );
+        let port = free_port();
+        start_on(&script, port, Duration::from_secs(5)).expect("daemon should start");
+        let pid = own_pid().expect("own pid recorded");
+
+        let stopped = daemon_process::stop(pid, port, true);
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && ps_exists(pid) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let still_in_process_table = ps_exists(pid);
+
+        assert_eq!(
+            stopped,
+            daemon_process::Stopped::Gone,
+            "stopping our spawned daemon should return Stopped::Gone"
+        );
+        assert!(
+            !still_in_process_table,
+            "stopped daemon {pid} should be reaped, not left as a zombie"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_on_fails_fast_when_daemon_exits_immediately() {
+        let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let script = write_executable_script(dir.path(), "crash.sh", "#!/bin/sh\nexit 1\n");
+        let port = free_port();
+
+        let started = Instant::now();
+        let result = start_on(&script, port, Duration::from_secs(6));
+        let elapsed = started.elapsed();
+
+        assert!(result.is_err(), "immediate exit must return Err");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "immediate exit should fail fast, took {elapsed:?}"
+        );
+        assert_eq!(own_pid(), None, "failed start must reset OWN to 0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_on_cleans_up_child_on_timeout() {
+        let _starting = STARTING.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pid_file = dir.path().join("child.pid");
+        let script = write_executable_script(
+            dir.path(),
+            "hang.sh",
+            &format!("#!/bin/sh\necho $$ > \"{}\"\nexec sleep 30\n", pid_file.display()),
+        );
+        let port = free_port();
+
+        let result = start_on(&script, port, Duration::from_millis(600));
+        assert!(result.is_err(), "timeout must return Err");
+
+        let spawned_pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("child should have written its pid")
+            .trim()
+            .parse()
+            .expect("parse child pid");
+
+        let still_in_process_table = ps_exists(spawned_pid);
+        if still_in_process_table {
+            // Clean up leaked child if the assertion is about to fail.
+            unsafe {
+                libc::kill(-(spawned_pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+
+        assert_eq!(own_pid(), None, "timed-out start must reset OWN to 0");
+        assert!(
+            !still_in_process_table,
+            "timed-out child {spawned_pid} should be terminated and reaped"
+        );
     }
 }

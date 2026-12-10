@@ -76,8 +76,19 @@ pub(super) fn image(pid: u32) -> Option<Image> {
             command_line: text("commandLine"),
         })
     } else {
-        let line = run(Command::new("ps").args(["-p", &pid.to_string(), "-o", "comm=,command="]))?;
-        let mut words = line.trim().splitn(2, char::is_whitespace);
+        let line = run(Command::new("ps").args([
+            "-p",
+            &pid.to_string(),
+            "-o",
+            "stat=,comm=,command=",
+        ]))?;
+        let mut parts = line.trim().splitn(2, char::is_whitespace);
+        let stat = parts.next()?;
+        if stat.starts_with('Z') {
+            return None;
+        }
+        let rest = parts.next().unwrap_or_default().trim_start();
+        let mut words = rest.splitn(2, char::is_whitespace);
         Some(Image {
             name: words
                 .next()
@@ -85,7 +96,11 @@ pub(super) fn image(pid: u32) -> Option<Image> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             path: None,
-            command_line: words.next().map(str::trim).map(str::to_owned),
+            command_line: words
+                .next()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 }
@@ -142,20 +157,32 @@ pub(super) fn identify(image: Option<&Image>) -> Identity {
 /// another program loses only the process that holds the port, as the app's
 /// `process.kill` does.
 pub(super) fn stop(pid: u32, port: u16, tree: bool) -> Stopped {
-    let refused = if cfg!(windows) {
-        let mut taskkill = Command::new("taskkill");
-        taskkill.args(["/PID", &pid.to_string(), "/F"]);
-        if tree {
-            taskkill.arg("/T");
+    #[cfg(unix)]
+    let target = signal_target(pid, tree);
+    let refused = {
+        #[cfg(windows)]
+        {
+            let mut taskkill = Command::new("taskkill");
+            taskkill.args(["/PID", &pid.to_string(), "/F"]);
+            if tree {
+                taskkill.arg("/T");
+            }
+            hide_console(&mut taskkill);
+            match taskkill.output() {
+                Ok(out) if out.status.success() => None,
+                Ok(out) => Some(String::from_utf8_lossy(&out.stderr).to_lowercase()),
+                Err(error) => Some(error.to_string().to_lowercase()),
+            }
         }
-        hide_console(&mut taskkill);
-        match taskkill.output() {
-            Ok(out) if out.status.success() => None,
-            Ok(out) => Some(String::from_utf8_lossy(&out.stderr).to_lowercase()),
-            Err(error) => Some(error.to_string().to_lowercase()),
+        #[cfg(unix)]
+        {
+            target.and_then(|target| signal(libc::SIGTERM, target))
         }
-    } else {
-        signal("-TERM", pid)
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = tree;
+            None::<String>
+        }
     };
     match refused {
         Some(why) if why.contains("denied") || why.contains("not permitted") => {
@@ -172,8 +199,11 @@ pub(super) fn stop(pid: u32, port: u16, tree: bool) -> Stopped {
         }
         std::thread::sleep(Duration::from_millis(500));
     }
-    if image(pid).is_some() && !cfg!(windows) {
-        let _ = signal("-KILL", pid);
+    #[cfg(unix)]
+    if image(pid).is_some() {
+        if let Some(target) = target {
+            let _ = signal(libc::SIGKILL, target);
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
     if image(pid).is_some() {
@@ -186,12 +216,35 @@ pub(super) fn stop(pid: u32, port: u16, tree: bool) -> Stopped {
     }
 }
 
+/// Target pid for `libc::kill`: `-pid` when `tree` is requested and `pid`
+/// leads its own process group (different from ours), otherwise `pid`.
+#[cfg(unix)]
+fn signal_target(pid: u32, tree: bool) -> Option<libc::pid_t> {
+    let pid = libc::pid_t::try_from(pid).ok().filter(|&p| p > 0)?;
+    if tree {
+        // SAFETY: `getpgid` and `getpgrp` take no pointers and are thread-safe.
+        let pgid = unsafe { libc::getpgid(pid) };
+        let self_pgid = unsafe { libc::getpgrp() };
+        if pgid == pid && pgid != self_pgid {
+            return Some(-pid);
+        }
+    }
+    Some(pid)
+}
+
 /// Send a signal; the error text when it was refused.
-fn signal(signal: &str, pid: u32) -> Option<String> {
-    match Command::new("kill").args([signal, &pid.to_string()]).output() {
-        Ok(out) if out.status.success() => None,
-        Ok(out) => Some(String::from_utf8_lossy(&out.stderr).to_lowercase()),
-        Err(error) => Some(error.to_string().to_lowercase()),
+#[cfg(unix)]
+fn signal(sig: libc::c_int, target: libc::pid_t) -> Option<String> {
+    // SAFETY: `kill` sends `sig` to `target` without dereferencing pointers.
+    let rc = unsafe { libc::kill(target, sig) };
+    if rc == 0 {
+        return None;
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::EPERM) {
+        Some("operation not permitted".into())
+    } else {
+        Some(err.to_string().to_lowercase())
     }
 }
 
@@ -271,5 +324,92 @@ mod tests {
     fn a_process_nothing_can_be_read_about_is_unverifiable() {
         assert_eq!(identify(None), Identity::Unverifiable);
         assert_eq!(identify(Some(&Image::default())), Identity::Unverifiable);
+    }
+
+    #[cfg(unix)]
+    fn ps_stat(pid: u32) -> Option<String> {
+        let out = Command::new("ps")
+            .args(["-p", &pid.to_string(), "-o", "stat="])
+            .output()
+            .ok()?;
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+            .filter(|s| !s.is_empty())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_returns_none_for_a_zombie_process() {
+        let mut child = Command::new("sh")
+            .args(["-c", "exit 0"])
+            .spawn()
+            .expect("spawn short-lived sh");
+        let pid = child.id();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            if ps_stat(pid).is_some_and(|s| s.starts_with('Z')) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            ps_stat(pid).is_some_and(|s| s.starts_with('Z')),
+            "expected child {pid} to enter zombie state before reaping"
+        );
+
+        let seen = image(pid);
+        let _ = child.wait();
+        assert_eq!(seen, None, "zombie process must not be treated as alive");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_with_tree_terminates_detached_process_group() {
+        use std::io::{BufRead, BufReader};
+        use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
+
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 30 & echo $!; wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+        let mut leader = cmd.spawn().expect("spawn detached leader");
+        let leader_pid = leader.id();
+
+        let mut line = String::new();
+        BufReader::new(leader.stdout.take().expect("leader stdout"))
+            .read_line(&mut line)
+            .expect("read grandchild pid");
+        let grandchild_pid: u32 = line.trim().parse().expect("parse grandchild pid");
+
+        assert!(
+            image(grandchild_pid).is_some(),
+            "grandchild {grandchild_pid} should be running before stop"
+        );
+
+        let stopped = stop(leader_pid, 0, true);
+        let _ = leader.wait();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline && image(grandchild_pid).is_some() {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let grandchild_still_alive = image(grandchild_pid).is_some();
+        if grandchild_still_alive {
+            // Clean up leaked grandchild if the assertion is about to fail.
+            unsafe {
+                libc::kill(grandchild_pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+
+        assert_eq!(stopped, Stopped::Gone, "detached leader should stop cleanly");
+        assert!(
+            !grandchild_still_alive,
+            "grandchild {grandchild_pid} in detached process group should have been terminated"
+        );
     }
 }
