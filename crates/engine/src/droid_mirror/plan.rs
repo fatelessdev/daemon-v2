@@ -594,9 +594,10 @@ pub(crate) fn apply(doc: &SessionDoc, op: &Op) -> Result<(), DocError> {
         },
         // The live entry's growth goes in as the run's does: appended to its
         // text, only what changed.
-        Op::Sync { id, written, parts } => {
-            SegmentWriter::resume_by_id(doc, id, written.clone()).sync(parts)
-        }
+        Op::Sync { id, written, parts } => match raw_index(doc, id) {
+            Some(at) => SegmentWriter::resume(doc, at, written.clone()).sync(parts),
+            None => Ok(()),
+        },
         Op::Status { id, status } => doc.set_message_status(id, *status).map(|_| ()),
         // The doc has no call to stamp a duration after the entry is
         // written, so it's set on the entry's map as `SegmentWriter::finish`
