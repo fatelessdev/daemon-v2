@@ -304,21 +304,21 @@ return function(zeron, droid, parts)
 				rate_limited = true,
 				network = true,
 				unknown = true,
-				stale = true,
 			}
-			local function format_test_result(res: any): string
+			local function format_test_title(row: any, res: any): string
 				if not res then
 					return ""
 				end
 				if res.ok then
-					return zeron.s("cm.test_connected", { ms = tostring(res.latency_ms or 0) })
+					if type(res.latencyMs) == "number" then
+						return zeron.s("cm.test_connected_latency", {
+							seconds = string.format("%.1f", math.max(0, res.latencyMs) / 1000),
+						})
+					end
+					return zeron.s("cm.test_connected")
 				end
 				local reason = if type(res.reason) == "string" and KNOWN_REASONS[res.reason] then res.reason else "unknown"
-				local label = zeron.s(`cm.test_reason.{reason}`)
-				if type(res.detail) == "string" and res.detail ~= "" then
-					return `{label} · {res.detail}`
-				end
-				return label
+				return zeron.s(`cm.test_reason.{reason}`, { provider = row.provider, model = row.model })
 			end
 			local function test_row(row: any)
 				local now = list:peek()
@@ -423,33 +423,53 @@ return function(zeron, droid, parts)
 					},
 					ui.show(function(): boolean
 						return row_result() ~= nil
-					end, ui.row {
-						w_full = true,
-						px = "$space.4",
-						pb = "$space.3",
-						gap = "$space.1",
-						items = "center",
-						color = status_color,
-						Icon {
-							name = function(): any
+					end, function(): Node
+						return ui.column {
+							w_full = true,
+							px = "$space.4",
+							pb = "$space.3",
+							gap = "$space.1",
+							ui.row {
+								w_full = true,
+								gap = "$space.1",
+								items = "center",
+								color = status_color,
+								Icon {
+									name = function(): any
+										local res = row_result()
+										return if res and res.ok then "check-circle" else "close-circle"
+									end,
+									size = 14,
+								},
+								ui.text {
+									function(): string
+										return format_test_title(row, row_result())
+									end,
+									grow = 1,
+									min_w = 0,
+									wrap = true,
+									tabular = true,
+									text_size = "$font.size.sm",
+									line_height = "$font.line.sm",
+									color = status_color,
+								},
+							},
+							ui.show(function(): boolean
 								local res = row_result()
-								return if res and res.ok then "check-circle" else "close-circle"
-							end,
-							size = 14,
-						},
-						ui.text {
-							function(): string
-								return format_test_result(row_result())
-							end,
-							grow = 1,
-							min_w = 0,
-							wrap = true,
-							tabular = true,
-							text_size = "$font.size.sm",
-							line_height = "$font.line.sm",
-							color = status_color,
-						},
-					}),
+								return res ~= nil and not res.ok and type(res.detail) == "string" and res.detail ~= ""
+							end, function(): Node
+								local res = row_result()
+								return ui.text {
+									as_is(if res and type(res.detail) == "string" then res.detail else nil),
+									w_full = true,
+									wrap = true,
+									text_size = "$font.size.xs",
+									line_height = "$font.line.xs",
+									color = "$text.tertiary",
+								}
+							end),
+						}
+					end),
 				}
 			end
 

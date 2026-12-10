@@ -33,29 +33,6 @@ return function(zeron, droid, parts)
 	local function danger(text: any): Node
 		return ui.text { text, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$danger" }
 	end
-	local KNOWN_REASONS: { [string]: boolean } = {
-		invalid_key = true,
-		model_not_found = true,
-		base_url = true,
-		rate_limited = true,
-		network = true,
-		unknown = true,
-		stale = true,
-	}
-	local function format_test_result(res: any): string
-		if not res then
-			return ""
-		end
-		if res.ok then
-			return zeron.s("cm.test_connected", { ms = tostring(res.latency_ms or 0) })
-		end
-		local reason = if type(res.reason) == "string" and KNOWN_REASONS[res.reason] then res.reason else "unknown"
-		local label = zeron.s(`cm.test_reason.{reason}`)
-		if type(res.detail) == "string" and res.detail ~= "" then
-			return `{label} · {res.detail}`
-		end
-		return label
-	end
 
 	-- A text, number or key field: what is typed is sent as it changes.
 	local TextRow = ui.component(function(props: { item: any, ask: (any) -> (), now: () -> any }): Node
@@ -285,48 +262,6 @@ return function(zeron, droid, parts)
 			return view:get() or {}
 		end
 		local mode = ui.use_state((now().mode or "form") :: string)
-		local testing = ui.use_state(false)
-		local test_result = ui.use_state(nil :: any)
-		local test_gen = 0
-		local last_target_key: string? = nil
-		ui.effect(function()
-			local v = now()
-			local t = v.target
-			local key = if t then `{t.index}:{t.model}:{t.revision}` else ""
-			if v.unsaved_changes or (last_target_key ~= nil and key ~= last_target_key) then
-				test_gen += 1
-				testing:set(false)
-				test_result:set(nil)
-			end
-			last_target_key = key
-		end)
-		local function test_connection()
-			local v = view:peek() or {}
-			local t = v.target
-			if not t or not v.can_test or testing:peek() or props.saving:peek() then
-				return
-			end
-			local gen = test_gen
-			testing:set(true)
-			test_result:set(nil)
-			droid.custom_models.test(t.index, t.model, t.revision):after(function(answer: any)
-				if gen ~= test_gen then
-					return
-				end
-				testing:set(false)
-				test_result:set(answer)
-			end, function(err: any)
-				if gen ~= test_gen then
-					return
-				end
-				testing:set(false)
-				test_result:set({ ok = false, reason = "unknown", detail = tostring(err) })
-			end)
-		end
-		local function status_color(): string
-			local res = test_result:get()
-			return if res and res.ok then "$zeron.tone.success.ink" else "$danger"
-		end
 		ui.effect(function()
 			local m = mode:get()
 			if m ~= (view:peek() or {}).mode then
@@ -473,53 +408,10 @@ return function(zeron, droid, parts)
 			end, danger(function(): string
 				return now().save_error or ""
 			end)),
-			ui.show(function(): boolean
-				return test_result:get() ~= nil
-			end, ui.row {
-				w_full = true,
-				gap = "$space.1",
-				items = "center",
-				color = status_color,
-				Icon {
-					name = function(): any
-						local res = test_result:get()
-						return if res and res.ok then "check-circle" else "close-circle"
-					end,
-					size = 14,
-				},
-				ui.text {
-					function(): string
-						return format_test_result(test_result:get())
-					end,
-					grow = 1,
-					min_w = 0,
-					wrap = true,
-					tabular = true,
-					text_size = "$font.size.sm",
-					line_height = "$font.line.sm",
-					color = status_color,
-				},
-			}),
-			ui.show(function(): boolean
-				local v = now()
-				return v.confirm == nil and not (v.can_test == true)
-			end, quiet(zeron.t("cm.test_save_first"))),
 			ui.row {
 				w_full = true,
-				items = "center",
+				justify = "end",
 				gap = "$space.2",
-				Button {
-					zeron.s("cm.test_connection"),
-					id = "droid-cm-test",
-					tone = "secondary",
-					size = "sm",
-					busy = testing,
-					disabled = function(): boolean
-						return testing:get() or props.saving:get() or not (now().can_test == true)
-					end,
-					on_click = test_connection,
-				},
-				ui.div { grow = 1 },
 				Button {
 					zeron.s("cm.cancel"),
 					tone = "secondary",

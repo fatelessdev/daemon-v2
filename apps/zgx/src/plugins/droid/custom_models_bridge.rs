@@ -195,10 +195,7 @@ impl Bridge {
                 Ok(shown(&after).await)
             }
             Op::Test { index, model, revision } => {
-                match daemon(cm::TEST, cm::test_params(index, &model, &revision)).await {
-                    Ok(answer) => Ok(cm::test_result(&answer)),
-                    Err(error) => Ok(cm::test_error(&error)),
-                }
+                daemon(cm::TEST, cm::test_params(index, &model, &revision)).await.map_err(|e| cm::words(&e, cm::TEST_FAILED))
             }
             // The editor opens on the list as Droid has it now (its
             // revision is what a save must name).

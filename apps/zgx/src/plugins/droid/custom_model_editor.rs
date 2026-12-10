@@ -24,7 +24,6 @@ pub struct Editor {
     pub target: Option<(u64, String)>,
     pub revision: String,
     pub dirty: bool,
-    pub unsaved_changes: bool,
     pub advanced: bool,
     pub show_errors: bool,
     /// A provider picked over an edited form, waiting on `cEc`'s answer.
@@ -77,7 +76,6 @@ impl Editor {
         let form = FormState::new(json, row.map(|r| r.redacted.clone()).unwrap_or_default());
         Some(Self {
             dirty: row.is_some() || !form.preserved.is_empty(),
-            unsaved_changes: false,
             form,
             target: row.map(|r| (r.raw_index, r.model.clone())),
             revision: revision.to_owned(),
@@ -112,10 +110,7 @@ impl Editor {
             self.apply(preset);
         } else if let Some(yes) = change["confirm"].as_bool() {
             match self.confirm.take() {
-                Some(preset) if yes => {
-                    self.apply(preset);
-                    self.unsaved_changes = true;
-                }
+                Some(preset) if yes => self.apply(preset),
                 _ => {}
             }
             return;
@@ -153,7 +148,6 @@ impl Editor {
             return;
         }
         self.dirty = true;
-        self.unsaved_changes = true;
     }
 
     /// Switch provider (`Ie`): a custom one opens Advanced so its endpoint
@@ -267,10 +261,6 @@ impl Editor {
         }
         let form_problem = if !json_mode && confirm.is_none() && self.show_errors { problem.as_ref().map(|(_, m)| m.clone()) } else { None };
         let editing = self.target.is_some();
-        let target = self.target.as_ref().map(|(index, model)| {
-            json!({ "index": index, "model": model, "revision": self.revision })
-        });
-        let can_test = editing && !self.unsaved_changes;
         json!({
             "title": if editing { "Edit Custom Model" } else { "Add Custom Model" },
             "save": if editing { "Save Changes" } else { "Add Model" },
@@ -283,9 +273,6 @@ impl Editor {
             "items": items,
             "problem": form_problem,
             "save_error": self.save_error,
-            "target": target,
-            "can_test": can_test,
-            "unsaved_changes": self.unsaved_changes,
         })
     }
 
@@ -416,50 +403,5 @@ mod tests {
             prop_assert_eq!(drawn(&e.form), before);
             prop_assert_eq!(e.save().map(|p| p["configuration"].clone()), Some(Json::Object(saved)));
         }
-    }
-
-    #[test]
-    fn can_test_tracks_saved_target_and_unsaved_edits() {
-        let new_editor = Editor::open(None, "r1").unwrap();
-        let new_view = new_editor.view();
-        assert_eq!(new_view["target"], Json::Null);
-        assert_eq!(new_view["can_test"], false);
-        assert_eq!(new_view["unsaved_changes"], false);
-
-        let row = Summary::from_value(&json!({
-            "rawIndex": 0,
-            "model": "kimi-k3",
-            "displayName": "Kimi",
-            "provider": "generic-chat-completion-api",
-            "baseUrl": "https://api.example.com/v1",
-            "apiKeyMask": "••••abcd",
-            "isValid": true,
-            "editableConfig": {
-                "model": "kimi-k3",
-                "displayName": "Kimi",
-                "provider": "generic-chat-completion-api",
-                "baseUrl": "https://api.example.com/v1"
-            },
-            "redactedSecrets": [["apiKey"]]
-        }))
-        .unwrap();
-        let mut editor = Editor::open(Some(&row), "r3").unwrap();
-        let view = editor.view();
-        assert_eq!(view["target"], json!({ "index": 0, "model": "kimi-k3", "revision": "r3" }));
-        assert_eq!(view["can_test"], true);
-        assert_eq!(view["unsaved_changes"], false);
-
-        // Non-mutating UI toggles preserve can_test.
-        editor.edit(&json!({ "advanced": true }));
-        editor.edit(&json!({ "mode": "json" }));
-        editor.edit(&json!({ "format": true }));
-        editor.edit(&json!({ "mode": "form" }));
-        assert_eq!(editor.view()["can_test"], true);
-
-        // Editing a field marks unsaved_changes and disables testing until saved.
-        editor.edit(&json!({ "field": "model", "value": "kimi-k4" }));
-        let edited = editor.view();
-        assert_eq!(edited["unsaved_changes"], true);
-        assert_eq!(edited["can_test"], false);
     }
 }

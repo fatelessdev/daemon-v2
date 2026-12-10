@@ -322,17 +322,15 @@
   "cm": {
     "test": "测试",
     "test_label": "测试 {name}",
-    "test_connection": "测试连接",
-    "test_connected": "已连接 · {ms} ms",
-    "test_save_first": "请先保存更改再测试连接。",
+    "test_connected": "已连接",
+    "test_connected_latency": "已连接 · {seconds}s",
     "test_reason": {
-      "invalid_key": "API 密钥无效",
-      "model_not_found": "未找到模型",
-      "base_url": "端点无效",
-      "rate_limited": "请求频率受限",
-      "network": "网络错误",
-      "unknown": "连接失败",
-      "stale": "配置已更改"
+      "invalid_key": "{provider} 拒绝了此密钥",
+      "model_not_found": "此密钥无法使用 {model}",
+      "base_url": "无法连接到端点",
+      "rate_limited": "{provider} 正在限制此密钥的速率",
+      "network": "无法连接",
+      "unknown": "测试请求失败"
     }
   }
 }
