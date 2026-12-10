@@ -6897,8 +6897,7 @@ fn tool_row(part: &Json, live: bool) -> Option<Value> {
                     }
                 }
                 // Daemon: a lead's agent tool in Factory's words (5.11 hook 4).
-                "unknown" if crate::droid_agent_group::row(part).is_some() => {
-                    let (verb, target, _) = crate::droid_agent_group::row(part).unwrap_or_default();
+                "unknown" if let Some((verb, target, _)) = crate::droid_agent_group::row(part) => {
                     ("agent", verb.to_owned(), Some(target))
                 }
                 _ => {
