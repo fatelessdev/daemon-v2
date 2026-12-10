@@ -163,7 +163,7 @@ return function(zeron: any, droid: any)
 			droid.session_act(chat, { kind = kind, cronId = cron }):after(function() end, function(why: any)
 				local said = if type(why) == "table" and why.message then tostring(why.message) else tostring(why or "")
 				local title = zeron.s("loops.update_failed")
-				zeron.toast(if said ~= "" then `{title}: {said}` else title)
+				zeron.toast(if said ~= "" then `{title}: {said}` else title, { tone = "danger" })
 			end)
 		end
 		local pill = Button {

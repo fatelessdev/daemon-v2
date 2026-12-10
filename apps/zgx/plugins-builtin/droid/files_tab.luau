@@ -58,7 +58,7 @@ return function(zeron: any, droid: any)
 	local Bars = TransferBars(zeron)
 
 	local function failed(err: any)
-		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
+		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err), { tone = "danger" })
 	end
 
 	-- The highlighter's extensions, sent as a tab first draws (5.25 Q7: what

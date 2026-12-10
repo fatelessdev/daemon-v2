@@ -2743,14 +2743,11 @@ impl Bridge {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |message| {
                 if let Some(b) = me.upgrade() {
-                    // Daemon (hook T1): `{ text, action = { label, open } }`,
-                    // a toast whose button opens a place (the Droid plugin's
-                    // "Go there", findings 5.30 Q7).
-                    let asked = value_json(&message);
-                    match asked["action"]["open"].is_null() {
-                        true => b.toast(&plugin, &text(&message), None),
-                        false => b.toast(&plugin, asked["text"].as_str().unwrap_or_default(), Some(json_value(&asked["action"]))),
-                    }
+                    // Daemon (hook T1): `{ text, tone?, title?, action = { label, open } }`,
+                    // optional severity tone, custom title, and a button that opens a
+                    // place (the Droid plugin's "Go there", findings 5.30 Q7).
+                    let (body, action, tone, title) = parse_toast_message(&message);
+                    b.toast(&plugin, &body, action, tone.as_deref(), title.as_deref());
                 }
             }
         });
@@ -3072,7 +3069,7 @@ impl Bridge {
             if let Err(why) = store::save(plugin, &next) {
                 drop(stores);
                 let name = self.item(plugin).map(|i| i.name().to_string()).unwrap_or_else(|| plugin.to_string());
-                self.toast(plugin, &format!("{name} couldn't keep that: {why}"), None);
+                self.toast(plugin, &format!("{name} couldn't keep that: {why}"), None, None, None);
                 return;
             }
             *held = next;
@@ -3451,7 +3448,7 @@ impl Bridge {
         self.publish_menus();
     }
 
-    fn toast(&self, plugin: &str, message: &str, action: Option<Value>) {
+    fn toast(&self, plugin: &str, message: &str, action: Option<Value>, tone: Option<&str>, title: Option<&str>) {
         let Some(item) = self.item(plugin) else { return };
         let now = Instant::now();
         if let Some(at) = self.toasted.borrow().get(plugin)
@@ -3460,12 +3457,8 @@ impl Bridge {
             return;
         }
         self.toasted.borrow_mut().insert(plugin.into(), now);
-        let message: String = message.chars().take(200).collect();
-        let value = match action {
-            Some(action) => Value::record([("text", Value::from(message.as_str())), ("action", action)]),
-            None => Value::from(message.as_str()),
-        };
-        self.request("toast", item.name(), value);
+        let (title, value) = toast_request(item.name(), message, action, tone, title);
+        self.request("toast", &title, value);
     }
 
     fn actions(&self) {
@@ -3928,6 +3921,42 @@ fn answer_tool(id: String, ok: bool, value: Json, error: String) {
             eprintln!("zeron-zgx: a tool's answer didn't reach the agent: {e}");
         }
     });
+}
+
+fn parse_toast_message(message: &Value) -> (String, Option<Value>, Option<String>, Option<String>) {
+    let asked = value_json(message);
+    if asked.is_object() {
+        let body = asked["text"].as_str().unwrap_or_default().to_string();
+        let action = (!asked["action"]["open"].is_null()).then(|| json_value(&asked["action"]));
+        let tone = asked["tone"].as_str().map(str::to_string);
+        let title = asked["title"].as_str().map(str::to_string);
+        (body, action, tone, title)
+    } else {
+        (text(message), None, None, None)
+    }
+}
+
+fn toast_request(fallback_title: &str, message: &str, action: Option<Value>, tone: Option<&str>, title: Option<&str>) -> (String, Value) {
+    let message: String = message.chars().take(200).collect();
+    let tone = tone.filter(|t| matches!(*t, "neutral" | "info" | "success" | "warning" | "danger"));
+    let resolved_title = title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| t.chars().take(80).collect())
+        .unwrap_or_else(|| fallback_title.to_string());
+    let value = if action.is_none() && tone.is_none() {
+        Value::from(message.as_str())
+    } else {
+        let mut fields: Vec<(&str, Value)> = vec![("text", Value::from(message.as_str()))];
+        if let Some(action) = action {
+            fields.push(("action", action));
+        }
+        if let Some(tone) = tone {
+            fields.push(("tone", Value::from(tone)));
+        }
+        Value::record(fields)
+    };
+    (resolved_title, value)
 }
 
 fn reveal(dir: &Path) {

@@ -36,7 +36,7 @@ return function(zeron: any, droid: any)
 	end
 
 	local function failed(err: any)
-		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
+		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err), { tone = "danger" })
 	end
 
 	-- (`panel` is `zeron.context("panel")` as the tab's builder read it: a

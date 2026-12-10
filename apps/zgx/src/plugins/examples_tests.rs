@@ -3589,6 +3589,8 @@ end)
 zeron.answer({ chat = "c1", answers = { q1 = "Yes" } }):after(nil, function(err)
 	zeron.toast(`answer {zeron.reason(err)}`)
 end)
+zeron.toast("x", { tone = "danger", title = "T" })
+zeron.toast("bad", { tone = "bogus" :: any })
 "#;
     let (_dir, item) = own_plugin("sender", &["messages.send"], init);
     let answers = json!({
@@ -3609,6 +3611,17 @@ end)
     for want in ["sent steer", "started c9", "answer not_found"] {
         assert!(toasts.iter().any(|t| t.contains(want)), "{want}: {toasts:?}");
     }
+    let parsed: Vec<serde_json::Value> = toasts.iter().map(|s| serde_json::from_str(s).unwrap()).collect();
+    let danger_raw = parsed.iter().find(|t| t["text"] == "x").expect("danger toast");
+    let (body, action, tone, title) = super::parse_toast_message(&json_value(danger_raw));
+    let (req_title, req_value) = super::toast_request("Sender", &body, action, tone.as_deref(), title.as_deref());
+    assert_eq!(req_title, "T");
+    assert_eq!(value_json(&req_value), json!({ "text": "x", "tone": "danger" }));
+    let bogus_raw = parsed.iter().find(|t| t["text"] == "bad").expect("invalid-tone toast");
+    let (body, action, tone, title) = super::parse_toast_message(&json_value(bogus_raw));
+    let (req_title, req_value) = super::toast_request("Sender", &body, action, tone.as_deref(), title.as_deref());
+    assert_eq!(req_title, "Sender");
+    assert_eq!(value_json(&req_value), json!("bad"));
     assert_eq!(app.error(), None);
 }
 

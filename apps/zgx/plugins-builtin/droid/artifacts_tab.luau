@@ -83,7 +83,7 @@ return function(zeron: any, droid: any)
 		if type(link.file_path) == "string" then
 			local done = droid.review.file({ path = link.file_path }, "open")
 			if type(done) == "table" and done.error then
-				zeron.toast(tostring(done.error))
+				zeron.toast(tostring(done.error), { tone = "danger" })
 			end
 		else
 			zeron.open_url(link.url)

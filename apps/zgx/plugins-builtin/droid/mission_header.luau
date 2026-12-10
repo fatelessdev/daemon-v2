@@ -115,7 +115,7 @@ return function(zeron: any, droid: any)
 				size = "xs",
 				on_click = function()
 					droid.mission.pause(orchestrator):after(function() end, function(err: any)
-						zeron.toast(zeron.s("mission.header.pause_failed", { why = zeron.reason(err) }))
+						zeron.toast(zeron.s("mission.header.pause_failed", { why = zeron.reason(err) }), { tone = "danger" })
 					end)
 				end,
 				zeron.t("mission.header.pause"),
@@ -134,7 +134,7 @@ return function(zeron: any, droid: any)
 				size = "xs",
 				on_click = function()
 					droid.mission.resume(orchestrator):after(function() end, function(err: any)
-						zeron.toast(zeron.s("mission.header.resume_failed", { why = zeron.reason(err) }))
+						zeron.toast(zeron.s("mission.header.resume_failed", { why = zeron.reason(err) }), { tone = "danger" })
 					end)
 				end,
 				zeron.t("mission.header.resume"),

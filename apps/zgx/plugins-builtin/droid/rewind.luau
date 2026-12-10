@@ -90,7 +90,7 @@ return function(zeron: any, droid: any)
 	local function failed(why: any)
 		local said = message(why)
 		local title = zeron.s("rewind.failed")
-		zeron.toast(if said ~= "" then `{title}: {said}` else title)
+		zeron.toast(if said ~= "" then `{title}: {said}` else title, { tone = "danger" })
 	end
 
 	-- What the proxy offers a chat of Rewind, from its session's state

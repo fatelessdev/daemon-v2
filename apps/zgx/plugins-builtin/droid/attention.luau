@@ -29,7 +29,7 @@ return function(zeron: any, droid: any)
 	local Link = require("./files_link")(zeron, droid)
 
 	local function failed(err: any)
-		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err))
+		zeron.toast(if type(err) == "table" and err.message then tostring(err.message) else tostring(err), { tone = "danger" })
 	end
 
 	-- What the title names: the file's name, and its section when it names one.

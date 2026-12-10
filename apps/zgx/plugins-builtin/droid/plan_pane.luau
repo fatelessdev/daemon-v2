@@ -328,7 +328,7 @@ return function(zeron: any, droid: any)
 			end, function(err: any)
 				if reason(err) == HANDOFF_FAILED then
 					-- (The approval went; its new chat didn't start.)
-					zeron.toast(zeron.s("plan.handoff_failed"))
+					zeron.toast(zeron.s("plan.handoff_failed"), { tone = "danger" })
 					settle(nil)
 				else
 					failure(err)

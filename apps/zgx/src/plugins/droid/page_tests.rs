@@ -635,8 +635,8 @@ fn the_status_line_stands_in_its_own_chats_working_word() {
     app.click("droid-loop-stop-cron-b");
     assert!(app.wait_until(|_| asked(&window).len() == 2), "{:?}", window.borrow());
     assert_eq!(asked(&window)[1]["action"], json!({ "kind": "stopLoop", "cronId": "cron-b" }));
-    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
-    assert!(app.wait_until(|_| toasts(&told).contains(&"Failed to update loop: Cron not found".to_string())), "{:?}", told.borrow());
+    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<serde_json::Value>(t).unwrap()).collect::<Vec<_>>();
+    assert!(app.wait_until(|_| toasts(&told).contains(&json!({ "text": "Failed to update loop: Cron not found", "tone": "danger" }))), "{:?}", told.borrow());
 
     // The doc the agent asked the person to look at (RequestAttention,
     // attention.luau): its notice over the message box names the file and
@@ -1322,7 +1322,7 @@ fn session_commands_act_once_and_open_their_dialogs() {
             async move { answer.map(|v| json_value(&v)) }
         });
     });
-    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
+    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<serde_json::Value>(t).unwrap()).collect::<Vec<_>>();
 
     // Heard first with an event already there (told before a reload): kept.
     publish(&app, json!({ "sessions": { "chat-a": { "events": [{ "id": 1, "kind": "compressed", "removed": 9 }] }, "chat-b": {} } }));
@@ -1338,7 +1338,11 @@ fn session_commands_act_once_and_open_their_dialogs() {
     ]);
     publish(&app, json!({ "sessions": { "chat-a": { "events": events }, "chat-b": {} } }));
     publish(&app, json!({ "sessions": { "chat-a": { "events": events, "status": { "key": "compressing", "spins": true } }, "chat-b": {} } }));
-    assert_eq!(toasts(&told), ["Compressed 3 messages into a summary", "Nothing to compress yet", "Failed to hand off session: boom"]);
+    assert_eq!(toasts(&told), [
+        json!("Compressed 3 messages into a summary"),
+        json!("Nothing to compress yet"),
+        json!({ "text": "Failed to hand off session: boom", "tone": "danger" }),
+    ]);
     assert_eq!(said(&window, "zeron.open"), [json!({ "session": "c-new" }).to_string()]);
 
     // A handoff's chat: Factory's note, its link opening the source.
@@ -1391,12 +1395,12 @@ fn session_commands_act_once_and_open_their_dialogs() {
     let before = toasts(&told).len();
     app.host.shared("plugin.droid.calls", Value::Nil).set(json_value(&json!([{ "id": "m2", "kind": "menu", "item": "copy_markdown", "args": { "id": "chat-a" } }])));
     assert!(app.wait_until(|_| toasts(&told).len() == before + 1), "{:?}", told.borrow());
-    assert_eq!(toasts(&told)[before], "Failed to copy session as Markdown: Clipboard is unavailable. Try again.");
+    assert_eq!(toasts(&told)[before], json!({ "text": "Failed to copy session as Markdown: Clipboard is unavailable. Try again.", "tone": "danger" }));
     let asked: Vec<serde_json::Value> = said(&window, "droid_call").iter().map(|c| serde_json::from_str(c).unwrap()).collect();
     assert!(asked.iter().any(|a| a["op"] == "session_act" && a["chat"] == "chat-a" && a["action"] == json!({ "kind": "markdown" })), "{asked:?}");
     app.host.shared("plugin.droid.calls", Value::Nil).set(json_value(&json!([{ "id": "m3", "kind": "menu", "item": "copy_markdown", "args": { "id": "chat-b" } }])));
     assert!(app.wait_until(|_| toasts(&told).len() == before + 2), "{:?}", told.borrow());
-    assert_eq!(toasts(&told)[before + 1], "Failed to copy session as Markdown: Session file not found");
+    assert_eq!(toasts(&told)[before + 1], json!({ "text": "Failed to copy session as Markdown: Session file not found", "tone": "danger" }));
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
@@ -1459,7 +1463,7 @@ fn session_search_answers_the_palette_and_opens_a_hit() {
     }
     assert!(app.wait_until(|_| said(&window, "zeron.open").len() == 2 && !said(&told, "toast").is_empty()), "{:?} {:?}", window.borrow(), told.borrow());
     assert_eq!(said(&window, "zeron.open"), [json!({ "session": "c-1" }).to_string(), json!({ "session": "c-new" }).to_string()]);
-    assert_eq!(said(&told, "toast"), [json!("Couldn't open the Droid session: offline").to_string()]);
+    assert_eq!(said(&told, "toast"), [json!({ "text": "Couldn't open the Droid session: offline", "tone": "danger" }).to_string()]);
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
@@ -1501,7 +1505,7 @@ fn rewind_offers_factorys_button_and_modal() {
             async move { answer.map(|v| json_value(&v)) }
         });
     });
-    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<String>(t).unwrap()).collect::<Vec<_>>();
+    let toasts = |told: &Told| said(told, "toast").iter().map(|t| serde_json::from_str::<serde_json::Value>(t).unwrap()).collect::<Vec<_>>();
     let button = "role:button \"Rewind conversation to this message\"";
     let calls = |window: &Told| said(window, "droid_call").iter().map(|c| serde_json::from_str::<serde_json::Value>(c).unwrap()).collect::<Vec<_>>();
 
@@ -1526,7 +1530,7 @@ fn rewind_offers_factorys_button_and_modal() {
 
     // Droid working: Factory's toast, nothing asked or opened.
     app.click(button);
-    assert_eq!(toasts(&told), ["Rewind is only available while Droid is idle."]);
+    assert_eq!(toasts(&told), [json!("Rewind is only available while Droid is idle.")]);
     assert!(calls(&window).is_empty() && app.find("droid-rewind").is_none());
 
     // Idle: the modal at its confirm step for that message.
@@ -1542,7 +1546,7 @@ fn rewind_offers_factorys_button_and_modal() {
     // A failure: toasted, the modal kept.
     app.click("role:button \"Rewind\"");
     assert!(app.wait_until(|_| toasts(&told).len() == 2), "{:?}", told.borrow());
-    assert_eq!(toasts(&told)[1], "Failed to rewind conversation: boom");
+    assert_eq!(toasts(&told)[1], json!({ "text": "Failed to rewind conversation: boom", "tone": "danger" }));
     assert!(app.find("droid-rewind").is_some(), "{}", app.tree());
     assert_eq!((&calls(&window)[1]["op"], &calls(&window)[1]["message"]), (&json!("rewind"), &json!("u1")), "Droid's id, the mirror's prefix off");
 
@@ -1562,7 +1566,7 @@ fn rewind_offers_factorys_button_and_modal() {
     let event = |id: u64| json!({ "id": id, "kind": "rewind_conversation" });
     publish(&app, json!({ "sessions": { "chat-a": { "rewind": { "idle": false }, "events": [event(1)] }, "c-fork": {} } }));
     assert!(app.wait_until(|_| toasts(&told).len() == 3), "{:?}", told.borrow());
-    assert_eq!(toasts(&told)[2], "Rewind is only available while Droid is idle.");
+    assert_eq!(toasts(&told)[2], json!("Rewind is only available while Droid is idle."));
     assert!(app.find("droid-rewind").is_none(), "{}", app.tree());
     publish(&app, json!({ "sessions": { "chat-a": { "rewind": { "idle": true }, "events": [event(1), event(2)] }, "c-fork": {} } }));
     assert!(app.wait_until(|a| a.find("droid-rewind").is_some()), "{}", app.tree());

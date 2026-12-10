@@ -656,6 +656,7 @@
     "setup_settings": "Worktree Setup Settings",
     "failed_profiles": "Failed to load worktree setup profiles",
     "failed_managed": "Failed to load managed worktrees",
+    "failed_switch": "Failed to switch branches",
     "origin": "origin",
     "go_there": "Go there",
     "origin_sync": "Origin sync settings",
@@ -1125,7 +1126,7 @@
       "toast_warnings": "Worktree deleted with warnings: {warnings}",
       "toast_kept": "Worktree was kept: it holds uncommitted changes. Commit or stash them, or remove it with git worktree remove --force.",
       "toast_not_removed": "Worktree could not be removed. Remove it manually with git worktree remove.",
-      "failed": "Failed to delete worktree: {err}"
+      "failed": "Failed to delete worktree"
     }
   },
   "tasks": {

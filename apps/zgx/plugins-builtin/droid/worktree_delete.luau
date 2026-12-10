@@ -115,12 +115,12 @@ return function(zeron, droid, parts)
 					M.done:set(M.done:peek() + 1)
 					local toast = if type(answer) == "table" then answer.toast else nil
 					if type(toast) == "table" and toast.key then
-						zeron.toast(zeron.s(`wt.del.toast_{toast.key}`, { warnings = toast.warnings or "" }))
+						zeron.toast(zeron.s(`wt.del.toast_{toast.key}`, { warnings = toast.warnings or "" }), { tone = "warning" })
 					end
 				end, function(err: any)
 					deleting(t.path, false)
 					M.done:set(M.done:peek() + 1)
-					zeron.toast(zeron.s("wt.del.failed", { err = parts.reason(err) }))
+					zeron.toast(parts.reason(err), { tone = "danger", title = zeron.s("wt.del.failed") })
 				end)
 			end
 

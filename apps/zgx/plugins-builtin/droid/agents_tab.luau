@@ -82,7 +82,7 @@ return function(zeron: any, droid: any)
 			end
 		end, function(err: any)
 			local why = if type(err) == "table" and err.message then tostring(err.message) else tostring(err)
-			zeron.toast(zeron.s("agents.open_failed", { err = why }))
+			zeron.toast(zeron.s("agents.open_failed", { err = why }), { tone = "danger" })
 		end)
 	end
 

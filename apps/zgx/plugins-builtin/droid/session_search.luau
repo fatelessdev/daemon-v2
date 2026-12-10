@@ -27,7 +27,7 @@ return function(zeron: any, droid: any)
 				zeron.open({ session = answer.chat })
 			end
 		end, function(why: any)
-			zeron.toast(if type(why) == "table" and why.message then tostring(why.message) else tostring(why or ""))
+			zeron.toast(if type(why) == "table" and why.message then tostring(why.message) else tostring(why or ""), { tone = "danger" })
 		end)
 	end
 
