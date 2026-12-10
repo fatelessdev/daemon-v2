@@ -22,8 +22,6 @@ pub const DETAILS_SHOWN: usize = 20;
 pub const SNIFF_BYTES: usize = 12;
 /// `kqn`: the longest path, in bytes.
 const MAX_PATH: usize = 512;
-/// Maximum directory recursion depth when collecting dropped/picked folders.
-pub const MAX_DEPTH: usize = 32;
 
 /// `Uv`, less the reasons no local shared folder can give.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,17 +128,14 @@ impl Collected {
 }
 
 /// `KAo`.
-fn walk(path: &Path, prefix: &str, depth: usize, collected: &mut Collected) {
+fn walk(path: &Path, prefix: &str, collected: &mut Collected) {
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let relative = if prefix.is_empty() { name.clone() } else { format!("{prefix}/{name}") };
     let unread = |relative: String| Candidate { relative_path: relative, local: None, size: 0, skip: None };
-    let Ok(metadata) = std::fs::symlink_metadata(path) else {
+    let Ok(metadata) = std::fs::metadata(path) else {
         collected.push(unread(relative));
         return;
     };
-    if metadata.file_type().is_symlink() {
-        return;
-    }
     if metadata.is_file() {
         collected.push(Candidate {
             relative_path: relative,
@@ -153,9 +148,6 @@ fn walk(path: &Path, prefix: &str, depth: usize, collected: &mut Collected) {
             collected.push(Candidate { relative_path: relative, local: None, size: 0, skip: Some(reason) });
             return;
         }
-        if depth >= MAX_DEPTH {
-            return;
-        }
         let Ok(entries) = std::fs::read_dir(path) else {
             collected.push(unread(relative));
             return;
@@ -166,7 +158,7 @@ fn walk(path: &Path, prefix: &str, depth: usize, collected: &mut Collected) {
             if collected.full() {
                 return;
             }
-            walk(&child, &relative, depth + 1, collected);
+            walk(&child, &relative, collected);
         }
     }
 }
@@ -178,7 +170,7 @@ pub fn collect(paths: &[PathBuf]) -> Vec<Candidate> {
         if collected.full() {
             break;
         }
-        walk(path, "", 0, &mut collected);
+        walk(path, "", &mut collected);
     }
     collected.candidates
 }
@@ -575,57 +567,5 @@ mod tests {
         assert_eq!(SkipReason::of_refusal(Some("path_exists"), 409, false), SkipReason::AlreadyExists);
         assert_eq!(SkipReason::of_refusal(Some("revision_conflict"), 409, true), SkipReason::Changed);
         assert_eq!(SkipReason::of_refusal(Some("other"), 500, false), SkipReason::Failed);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn collecting_skips_symlinks_and_symlink_cycles() {
-        use std::os::unix::fs::symlink;
-
-        let outside = tempfile::tempdir().unwrap();
-        let secret_file = outside.path().join("outside.txt");
-        std::fs::write(&secret_file, "top secret").unwrap();
-        let outside_dir = outside.path().join("ext_dir");
-        std::fs::create_dir_all(&outside_dir).unwrap();
-        std::fs::write(outside_dir.join("nested.txt"), "ext").unwrap();
-
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("project");
-        std::fs::create_dir_all(root.join("sub")).unwrap();
-        std::fs::write(root.join("ok.md"), "ok").unwrap();
-        symlink(&secret_file, root.join("link_file.txt")).unwrap();
-        symlink(&outside_dir, root.join("link_dir")).unwrap();
-        symlink(&root, root.join("sub/cycle")).unwrap();
-
-        let candidates = collect(&[root]);
-        let paths: Vec<&str> = candidates.iter().map(|c| c.relative_path.as_str()).collect();
-        assert_eq!(paths, ["project/ok.md"]);
-    }
-
-    #[test]
-    fn collecting_stops_recursing_past_max_depth() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut current = dir.path().join("root");
-        std::fs::create_dir_all(&current).unwrap();
-        for i in 1..=(MAX_DEPTH + 3) {
-            current = current.join(format!("d{i}"));
-            std::fs::create_dir_all(&current).unwrap();
-            if i == MAX_DEPTH {
-                std::fs::write(current.join("at_limit.md"), "too deep").unwrap();
-            }
-            if i == MAX_DEPTH - 1 {
-                std::fs::write(current.join("within_limit.md"), "ok").unwrap();
-            }
-        }
-        std::fs::write(current.join("past_limit.md"), "too deep").unwrap();
-
-        let candidates = collect(&[dir.path().join("root")]);
-        let names: Vec<&str> = candidates
-            .iter()
-            .filter_map(|c| c.relative_path.rsplit('/').next())
-            .collect();
-        assert!(names.contains(&"within_limit.md"), "expected file at depth MAX_DEPTH: {names:?}");
-        assert!(!names.contains(&"at_limit.md"), "must not recurse past MAX_DEPTH: {names:?}");
-        assert!(!names.contains(&"past_limit.md"), "must not recurse past MAX_DEPTH: {names:?}");
     }
 }

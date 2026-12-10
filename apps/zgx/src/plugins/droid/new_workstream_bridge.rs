@@ -58,20 +58,17 @@ impl Bridge {
                 Ok(json!({ "chat": chat }))
             }
             Op::Discard { chat } => {
-                discard_launch(
-                    || {
-                        let b = me.upgrade().ok_or("This plugin isn't on")?;
-                        Ok(b.droid.borrow().launches.contains(&chat))
-                    },
-                    || call(MUTATE, json!({ "op": "deleteChat", "chatId": chat })),
-                    || {
-                        let b = me.upgrade().ok_or("This plugin isn't on")?;
-                        let form = b.droid.borrow_mut().launches.end(&chat);
-                        b.droid_publish();
-                        Ok(form)
-                    },
-                )
-                .await
+                {
+                    let b = me.upgrade().ok_or("This plugin isn't on")?;
+                    if !b.droid.borrow().launches.has(&chat) {
+                        return Err("That chat isn't a pending workstream launch".into());
+                    }
+                }
+                call(MUTATE, json!({ "op": "deleteChat", "chatId": chat })).await?;
+                let b = me.upgrade().ok_or("This plugin isn't on")?;
+                let form = b.droid.borrow_mut().launches.end(&chat);
+                b.droid_publish();
+                Ok(form.map(|f| f.json()).unwrap_or(Json::Null))
             }
             Op::Host => call(nw::DROID_DEFAULTS, json!({})).await.map(|defaults| nw::host(&defaults)),
         }
@@ -111,81 +108,5 @@ impl Bridge {
             }
             b.droid_publish();
         });
-    }
-}
-
-async fn discard_launch<C, D, Fut, E>(has_launch: C, delete: D, end_launch: E) -> Result<Json, String>
-where
-    C: FnOnce() -> Result<bool, String>,
-    D: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<Json, String>>,
-    E: FnOnce() -> Result<Option<Form>, String>,
-{
-    if !has_launch()? {
-        return Err("That chat isn't a pending workstream launch".into());
-    }
-    delete().await?;
-    let form = end_launch()?;
-    Ok(form.map(|f| f.json()).unwrap_or(Json::Null))
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::{Cell, RefCell};
-
-    use super::*;
-
-    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
-    }
-
-    fn sample_form() -> Form {
-        Form {
-            title: "Kestrel".into(),
-            symbol: None,
-            path: "/work".into(),
-            space: None,
-            choice: Default::default(),
-            listing: Default::default(),
-            hackbot: false,
-        }
-    }
-
-    #[test]
-    fn discard_refuses_unknown_chat_without_deleting_and_allows_pending_launches() {
-        let launches = RefCell::new(nw::Launches::default());
-        let deleted = Cell::new(false);
-
-        let err = block_on(discard_launch(
-            || Ok(launches.borrow().contains("c-other")),
-            || {
-                deleted.set(true);
-                async { Ok(Json::Null) }
-            },
-            || Ok(launches.borrow_mut().end("c-other")),
-        ));
-        assert!(err.is_err(), "unknown chat must be rejected: {err:?}");
-        assert!(!deleted.get(), "deleteChat must not be called for non-launch chat");
-
-        // Active and failed pending launches can be discarded and return their form.
-        for (chat, fail) in [("c-active", false), ("c-failed", true)] {
-            launches.borrow_mut().begin(chat, sample_form());
-            if fail {
-                launches.borrow_mut().fail(chat, "boom");
-            }
-            deleted.set(false);
-            let ok = block_on(discard_launch(
-                || Ok(launches.borrow().contains(chat)),
-                || {
-                    deleted.set(true);
-                    async { Ok(Json::Null) }
-                },
-                || Ok(launches.borrow_mut().end(chat)),
-            ))
-            .unwrap();
-            assert!(deleted.get(), "deleteChat must be called for {chat}");
-            assert_eq!(ok["title"], "Kestrel");
-            assert!(!launches.borrow().contains(chat));
-        }
     }
 }

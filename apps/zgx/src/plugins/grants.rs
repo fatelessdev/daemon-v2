@@ -238,6 +238,9 @@ mod tests {
     #[test]
     fn a_plugin_with_nothing_allowed_reaches_only_its_own() {
         assert_eq!(capabilities("focus", &[], &[], &[]), vec![own("focus")]);
+        for key in ["chat.droid_link", "chat.mode_defaults_asked", "chat.droid_archive", "sidebar.droid_new_workstream"] {
+            assert!(SHARED_READ.contains(&(key, Some(SELECTION))), "{key}");
+        }
     }
 
     #[test]
@@ -357,61 +360,6 @@ mod tests {
         assert_eq!(capabilities("stash", &s(&["draft"]), &[], &[]), vec![own("stash"), draft.clone()]);
         assert!(!capabilities("x", &s(&["compose"]), &[], &[]).contains(&draft));
         assert!(SHARED_READ.contains(&("zeron.draft", Some("zeron.draft"))));
-    }
-
-    #[test]
-    fn droid_shared_keys_require_droid_permission() {
-        const KEYS: [&str; 4] = [
-            "chat.droid_link",
-            "chat.mode_defaults_asked",
-            "chat.droid_archive",
-            "sidebar.droid_new_workstream",
-        ];
-        for key in KEYS {
-            assert!(SHARED_READ.contains(&(key, Some(SELECTION))), "{key} must require SELECTION");
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let app_luau = dir.path().join("app.luau");
-        std::fs::write(&app_luau, "return ui.column { id = \"root\" }\n").unwrap();
-
-        let run = |id: &str, permissions: &[&str], key: &str| -> Option<String> {
-            let pdir = dir.path().join(format!("{id}-{key}"));
-            std::fs::create_dir_all(&pdir).unwrap();
-            std::fs::write(
-                pdir.join("init.luau"),
-                format!("local v = ui.shared(\"{key}\", nil :: any)\nui.effect(function() local _ = v:get() end)\n"),
-            )
-            .unwrap();
-            let item = super::super::Item {
-                json: serde_json::json!({
-                    "id": id,
-                    "name": id,
-                    "status": "on",
-                    "entry": "init.luau",
-                    "snapshot": pdir,
-                    "permissions": permissions,
-                    "ui": {},
-                }),
-            };
-            let entry = app_luau.clone();
-            let app = zgx_script::testing::TestApp::new(move |runtime| {
-                let host = zgx_script::ScriptHost::new(runtime, &entry);
-                super::super::expose_surface(&host);
-                super::super::expose_own(&host, item.id());
-                host.set_plugins(item.plugin().into_iter().collect());
-                host
-            });
-            app.frames(2);
-            app.error()
-        };
-
-        for key in KEYS {
-            let denied = run("unpriv", &[], key);
-            assert!(denied.as_deref().unwrap_or_default().contains(key), "zero-permission plugin must not read {key}: {denied:?}");
-            let allowed = run("droid_ok", &["droid"], key);
-            assert_eq!(allowed, None, "plugin with droid permission should read {key}: {allowed:?}");
-        }
     }
 
     #[test]

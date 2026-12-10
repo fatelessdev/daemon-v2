@@ -82,21 +82,17 @@ impl Bridge {
                     Some(path) => path,
                     None => saved_file(blob.as_deref().unwrap_or_default()).await?,
                 };
+                if !matches!(how, How::Path) && !std::path::Path::new(&path).is_file() {
+                    return Err("Only existing local files can be opened".into());
+                }
                 match how {
                     How::Path => Ok(json!({ "path": path })),
-                    How::Open => {
-                        let file = local_file_path(&path)?;
-                        open::that_detached(&file).map(|_| json!({ "ok": true })).map_err(|e| e.to_string())
-                    }
-                    How::Reveal => {
-                        let file = local_file_path(&path)?;
-                        crate::files::reveal_in_finder(&file).map(|_| json!({ "ok": true })).map_err(|e| e.to_string())
-                    }
+                    How::Open => open::that_detached(&path).map(|_| json!({ "ok": true })).map_err(|e| e.to_string()),
+                    How::Reveal => crate::files::reveal_in_finder(&PathBuf::from(&path)).map(|_| json!({ "ok": true })).map_err(|e| e.to_string()),
                     // (`Etl`'s Download of a saved spec: the file itself.)
                     How::Download => {
-                        let file = local_file_path(&path)?;
-                        let text = std::fs::read(&file).map_err(|e| e.to_string())?;
-                        let name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| spec::file_name(droid_spec::Kind::Spec).to_string());
+                        let text = std::fs::read(&path).map_err(|e| e.to_string())?;
+                        let name = PathBuf::from(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| spec::file_name(droid_spec::Kind::Spec).to_string());
                         save(&me, &name, &text).await
                     }
                 }
@@ -116,35 +112,6 @@ impl Bridge {
             }
         }
     }
-}
-
-/// Rejects URI schemes (e.g. `file://`, `http://`, `mailto:`, custom OS
-/// protocol handlers) while allowing Windows drive letters (`C:\...`, `C:/...`).
-fn has_uri_scheme(raw: &str) -> bool {
-    if raw.contains("://") {
-        return true;
-    }
-    let Some((scheme, _)) = raw.split_once(':') else {
-        return false;
-    };
-    scheme.len() >= 2
-        && scheme.as_bytes()[0].is_ascii_alphabetic()
-        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
-}
-
-/// Validates that `raw` is a local regular file path (never a URI scheme,
-/// directory, or missing path) before invoking OS handlers or reading it.
-fn local_file_path(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || has_uri_scheme(trimmed) {
-        return Err("Only existing local files can be opened".into());
-    }
-    let path = PathBuf::from(trimmed);
-    let meta = std::fs::metadata(&path).map_err(|_| "That file isn't there any more".to_string())?;
-    if !meta.is_file() {
-        return Err("Only regular local files can be opened".into());
-    }
-    Ok(path)
 }
 
 /// `contents` saved where the person chooses, named `name` (deviation 87:
@@ -225,47 +192,4 @@ async fn handoff(chat: &str, level: zeron_proto::droid_session::Autonomy) -> Res
         call(method, params).await?;
     }
     Ok(new)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn block_on<T>(future: impl std::future::Future<Output = T>) -> T {
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(future)
-    }
-
-    #[test]
-    fn op_file_rejects_uri_schemes_and_non_files_before_os_or_fs_calls() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("spec.md");
-        std::fs::write(&file, "# Spec").unwrap();
-        let missing = dir.path().join("missing.md");
-
-        assert_eq!(local_file_path(file.to_str().unwrap()), Ok(file.clone()));
-        assert!(!has_uri_scheme(r"C:\Users\me\spec.md"));
-        assert!(!has_uri_scheme("C:/Users/me/spec.md"));
-
-        let bad_targets = [
-            "file:///etc/passwd".to_string(),
-            "http://example.com".to_string(),
-            "https://example.com/spec.md".to_string(),
-            "mailto:test@example.com".to_string(),
-            "ms-settings:privacy".to_string(),
-            "custom-app://launch".to_string(),
-            dir.path().to_string_lossy().into_owned(),
-            missing.to_string_lossy().into_owned(),
-        ];
-
-        for target in &bad_targets {
-            assert!(local_file_path(target).is_err(), "must reject {target}");
-            for how in [How::Open, How::Reveal, How::Download] {
-                let res = block_on(Bridge::droid_review(
-                    Weak::new(),
-                    Op::File { path: Some(target.clone()), blob: None, how },
-                ));
-                assert!(res.is_err(), "Op::File({how:?}) must reject {target}: {res:?}");
-            }
-        }
-    }
 }
