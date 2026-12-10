@@ -1914,11 +1914,7 @@ impl<'a> SegmentWriter<'a> {
         }
     }
 
-    pub fn resume_by_id(
-        doc: &'a SessionDoc,
-        entry_id: &str,
-        written: Vec<MessagePart>,
-    ) -> Self {
+    pub fn resume_by_id(doc: &'a SessionDoc, entry_id: &str, written: Vec<MessagePart>) -> Self {
         let messages = doc.doc.get_list("messages");
         let mut entry_index = messages.len();
         let mut created_at = 0;
@@ -3882,4 +3878,3 @@ mod context_usage_tests {
         assert_eq!(rebuilt.context_usage(), None);
     }
 }
-
