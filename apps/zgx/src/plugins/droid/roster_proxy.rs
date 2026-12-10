@@ -5,12 +5,13 @@
 //! card?, line? } }` (the keep-file B17a-keep.md says what each holds).
 //! Pure: roster_bridge.rs spawns and publishes.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
 use serde_json::{Map, Value as Json, json};
 use zeron_proto::droid_session::AttentionRequest;
-use zeron_proto::mission::{MissionV2Agent, MissionV2AgentStatus};
+use zeron_proto::mission::MissionV2Agent;
 
 use super::session_watch::Target;
 use super::{Chat, Proxy, REFRESH, agent_requests, lead_cards, roster};
@@ -45,10 +46,6 @@ impl<S, W, E> Proxy<S, W, E> {
                 .or_else(|| self.chats.iter().find(|c| c.archived == archived && c.lead && c.id == workstream))
         };
         pick(false).or_else(|| pick(true))
-    }
-
-    fn workstream_device(&self, workstream: &str) -> Option<String> {
-        self.lead_chat(workstream).map(|c| c.device.clone()).filter(|d| self.here.as_deref() != Some(d.as_str()))
     }
 
     /// Plugin `plugin` showing workstream `workstream`'s roster, or no
@@ -89,15 +86,25 @@ impl<S, W, E> Proxy<S, W, E> {
             .unwrap_or_default()
     }
 
-    /// The active chats on this device bound to a session that isn't a lead's
-    /// (an agent's child chat), by session.
+    /// The chats on this device bound to a session that isn't a lead's (an
+    /// agent's child chat), by session. Prefers unarchived chats, falling back
+    /// to an archived chat if that is all there is.
     fn agent_chats(&self) -> HashMap<&str, &Chat> {
         let here = self.here.as_deref();
-        self.chats
-            .iter()
-            .filter(|c| !c.lead && !c.archived && Some(c.device.as_str()) == here)
-            .filter_map(|c| Some((c.session.as_deref()?, c)))
-            .collect()
+        let mut out: HashMap<&str, &Chat> = HashMap::new();
+        for c in self.chats.iter().filter(|c| !c.lead && Some(c.device.as_str()) == here) {
+            let Some(session) = c.session.as_deref() else { continue };
+            match out.entry(session) {
+                Entry::Vacant(e) => {
+                    e.insert(c);
+                }
+                Entry::Occupied(mut e) if e.get().archived && !c.archived => {
+                    e.insert(c);
+                }
+                Entry::Occupied(_) => {}
+            }
+        }
+        out
     }
 
     /// The lead's Droid working state as last broadcast; idle when none was
@@ -114,22 +121,7 @@ impl<S, W, E> Proxy<S, W, E> {
         // which a rename changes, Q3.)
         let titles: HashMap<String, String> =
             self.agent_chats().into_iter().filter_map(|(s, c)| Some((s.to_string(), c.title.clone()?))).collect();
-        let mut requests = self.agent_requests.all();
-        let device = self.workstream_device(workstream);
-        for a in &listed {
-            if a.status == MissionV2AgentStatus::Archived {
-                continue;
-            }
-            let target = Target { session: a.session_id.clone(), device: device.clone() };
-            if self.sessions.watches(&target) {
-                let open = self.sessions.attention_for(&target);
-                if open.is_empty() {
-                    requests.remove(&a.session_id);
-                } else {
-                    requests.insert(a.session_id.clone(), open.to_vec());
-                }
-            }
-        }
+        let requests = self.agent_requests.all();
         roster::agents(&roster::Inputs {
             listed: &listed,
             snapshot,
@@ -168,22 +160,14 @@ impl<S, W, E> Proxy<S, W, E> {
     }
 
     /// The agents whose sessions are watched for their doc requests: every
-    /// non-archived agent the shown rosters list, on its lead's device (another
-    /// device's named, as `roster_opening` names it), skipping agents whose
-    /// target is already watched by an open chat in `self.sessions`.
+    /// agent the shown rosters list, on its lead's device (another
+    /// device's named, as `roster_opening` names it).
     pub fn agent_requests_wanted(&self) -> BTreeMap<String, Target> {
         let mut wanted = BTreeMap::new();
         for w in self.roster.workstreams() {
-            let device = self.workstream_device(w);
+            let device = self.lead_chat(w).map(|c| c.device.clone()).filter(|d| self.here.as_deref() != Some(d.as_str()));
             for a in self.listed_agents(w) {
-                if a.status == MissionV2AgentStatus::Archived {
-                    continue;
-                }
-                let target = Target { session: a.session_id.clone(), device: device.clone() };
-                if self.sessions.watches(&target) {
-                    continue;
-                }
-                wanted.insert(a.session_id, target);
+                wanted.insert(a.session_id.clone(), Target { session: a.session_id, device: device.clone() });
             }
         }
         wanted
@@ -191,34 +175,23 @@ impl<S, W, E> Proxy<S, W, E> {
 
     /// What Open file or Dismiss on workstream `workstream`'s card clears:
     /// `DroidSessionAction` params, one per request, over the lead's session
-    /// and its listed agents' (`Fas`). The lead's requests (and any open agent
-    /// chat's requests) are read from `self.sessions` (session_watch.rs).
+    /// and its listed agents' (`Fas`). The lead's requests are its chat's
+    /// session as watched (session_watch.rs).
     pub fn attention_clears(&self, workstream: &str, clear: &agent_requests::Clear) -> Vec<Json> {
         let lead = self.lead_chat(workstream);
-        let device = self.workstream_device(workstream);
-        let lead_target = lead.map(|_| Target { session: workstream.to_string(), device: device.clone() });
+        let lead_target = lead.and_then(|c| Some(Target {
+            session: workstream.to_string(),
+            device: Some(c.device.clone()).filter(|d| self.here.as_deref() != Some(d.as_str())),
+        }));
         let lead_requests = lead.map_or(&[][..], |c| self.sessions.attention(&c.id));
         let agents = self.listed_agents(workstream);
         let mut sessions: Vec<(&str, &[AttentionRequest])> = vec![(workstream, lead_requests)];
-        let mut targets: HashMap<&str, Target> = HashMap::new();
-        for a in &agents {
-            let target = Target { session: a.session_id.clone(), device: device.clone() };
-            let reqs = if self.sessions.watches(&target) {
-                targets.insert(a.session_id.as_str(), target.clone());
-                self.sessions.attention_for(&target)
-            } else {
-                if let Some(t) = self.agent_requests.target(&a.session_id) {
-                    targets.insert(a.session_id.as_str(), t.clone());
-                }
-                self.agent_requests.of(&a.session_id)
-            };
-            sessions.push((a.session_id.as_str(), reqs));
-        }
+        sessions.extend(agents.iter().map(|a| (a.session_id.as_str(), self.agent_requests.of(&a.session_id))));
         agent_requests::clears(clear, &sessions)
             .into_iter()
             .filter_map(|(session, request)| {
-                let target = if session == workstream { lead_target.as_ref() } else { targets.get(session.as_str()) }?;
-                Some(agent_requests::clear_params(target, &request))
+                let target = if session == workstream { lead_target.clone() } else { self.agent_requests.target(&session).cloned() }?;
+                Some(agent_requests::clear_params(&target, &request))
             })
             .collect()
     }
@@ -452,6 +425,7 @@ mod tests {
                 chat("c-a1-old", "d", "a1", json!({ "parentChatId": "c-lead-old", "archived": true, "title": "Old Agent" })),
                 chat("c-a1-new", "d", "a1", json!({ "parentChatId": "c-lead-new", "archived": false, "title": "Active Agent" })),
                 chat("c-only-archived", "d", "lead-arch", json!({ "config": v2, "archived": true, "title": "Archived Only" })),
+                chat("c-a2-only-archived", "d", "a2", json!({ "parentChatId": "c-only-archived", "archived": true, "title": "Archived Worker" })),
             ]),
         );
         p.roster_show("plug", "lead", true);
@@ -467,6 +441,7 @@ mod tests {
         assert_eq!(p.lead_chat("lead").map(|c| c.id.as_str()), Some("c-lead-new"));
         assert_eq!(p.lead_chat("lead-arch").map(|c| c.id.as_str()), Some("c-only-archived"));
         assert_eq!(p.agent_name("a1").as_deref(), Some("Active Agent"));
+        assert_eq!(p.agent_name("a2").as_deref(), Some("Archived Worker"));
         assert_eq!(p.lead_spaces(), json!({ "c-lead-new": { "workstream": "lead", "space": "sp-1" } }));
 
         let published = p.roster_published(10);
@@ -475,73 +450,5 @@ mod tests {
         assert_eq!(names(&published["lead"]), ["Active Agent"]);
         assert_eq!(published["lead-arch"]["chat"], "c-only-archived");
         assert_eq!(published["lead-arch"]["line"], Json::Null, "archived-only lead suppresses activity line");
-    }
-
-    #[test]
-    fn agent_requests_skips_archived_and_open_agents_while_preserving_attention_and_clears() {
-        use zeron_proto::droid_session::{AttentionRequest, DroidSessionState};
-
-        let mut p = Plain::default();
-        let v2 = json!({ "harness": zeron_proto::DROID_SLUG, "modelOptions": { "missionMode": "v2" } });
-        let droid_cfg = json!({ "harness": zeron_proto::DROID_SLUG });
-        let chats = json!([
-            chat("c-lead", "d", "lead", json!({ "config": v2 })),
-            chat("c-open", "d", "a-open", json!({ "parentChatId": "c-lead", "config": droid_cfg })),
-        ]);
-        p.chats_read(Some("d"), &chats);
-        p.roster_show("plug", "lead", true);
-        let read = p.read_wanted().unwrap();
-        p.read_answered(
-            read,
-            Some(json!([{ "sessionId": "lead", "agents": [
-                { "sessionId": "a-active", "status": "idle", "title": "Closed Agent" },
-                { "sessionId": "a-open", "status": "idle", "title": "Open Agent" },
-                { "sessionId": "a-archived", "status": "archived", "title": "Historical Agent" },
-            ] }])),
-        );
-
-        // Open a-open's chat in sessions: its watch should be deduplicated from agent_requests_wanted.
-        let opened = p.sessions.show("plug", "c-open", true, Some("d"), &chats).tries;
-        assert_eq!(opened.len(), 1);
-        assert!(p.sessions.started("c-open", opened[0].ticket, ()).is_none());
-
-        let wanted = p.agent_requests_wanted();
-        assert_eq!(wanted.keys().cloned().collect::<Vec<_>>(), vec!["a-active"]);
-
-        let tries = p.agent_requests.want(wanted).tries;
-        assert_eq!(tries.len(), 1);
-        assert!(p.agent_requests.started("a-active", tries[0].ticket, ()).is_none());
-
-        let req = |id: &str, note: &str, at: i64| AttentionRequest {
-            request_id: id.into(),
-            path: "spec.md".into(),
-            heading: None,
-            note: note.into(),
-            requested_at: at,
-        };
-        let frame = |reqs: Vec<AttentionRequest>| {
-            serde_json::to_value(DroidSessionState { attention_requests: reqs, ..Default::default() }).unwrap()
-        };
-        assert!(p.agent_requests.heard("a-active", tries[0].ticket, &frame(vec![req("q-active", "Check closed", 2_000)])));
-        assert!(p.sessions.heard("c-open", opened[0].ticket, &frame(vec![req("q-open", "Check open", 1_000)])));
-
-        let r = &p.roster_published(3_000)["lead"];
-        assert_eq!(r["waiting"], 2, "both open and closed agents keep their doc requests");
-        assert_eq!(r["card"]["request"]["requestId"], "q-open");
-
-        let dismiss = p.attention_clears("lead", &agent_requests::Clear::One { session: "a-open".into(), request: "q-open".into() });
-        assert_eq!(dismiss, [json!({ "sessionId": "a-open", "action": { "kind": "clearAttention", "requestId": "q-open" } })]);
-
-        let clear_path = p.attention_clears("lead", &agent_requests::Clear::Path("spec.md".into()));
-        let cleared_ids: Vec<(&str, &str)> = clear_path
-            .iter()
-            .map(|c| (c["sessionId"].as_str().unwrap(), c["action"]["requestId"].as_str().unwrap()))
-            .collect();
-        assert_eq!(cleared_ids, [("a-active", "q-active"), ("a-open", "q-open")]);
-
-        // Closing the open agent chat hands the watch back to agent_requests_wanted.
-        p.sessions.show("plug", "c-open", false, Some("d"), &chats);
-        let after_close = p.agent_requests_wanted();
-        assert_eq!(after_close.keys().cloned().collect::<Vec<_>>(), vec!["a-active", "a-open"]);
     }
 }

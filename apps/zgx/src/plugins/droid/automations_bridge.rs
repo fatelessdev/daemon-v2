@@ -323,21 +323,6 @@ async fn open(method: &str, params: Json) -> Result<String, String> {
     Ok(chat)
 }
 
-/// Active chat on `here` holding Droid session `session`, skipping archived
-/// chats so automation clicks never route into an archived duplicate.
-fn held_session_chat(chats: &Json, here: Option<&str>, session: &str) -> Option<String> {
-    chats
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|c| {
-            c["harnessSessionId"].as_str() == Some(session)
-                && c["deviceId"].as_str() == here
-                && c["archived"].as_bool() != Some(true)
-        })
-        .and_then(|c| c["id"].as_str().map(str::to_string))
-}
-
 /// Droid session `session` opened as a chat on this device, as the GPUI
 /// shell opens a run's (`open_droid_search_hit`, the page's
 /// `AutomationsPageEvent::OpenSession`): the chat that holds it, else a new
@@ -345,7 +330,15 @@ fn held_session_chat(chats: &Json, here: Option<&str>, session: &str) -> Option<
 /// folder, on this device, if one is), bound to the session and named
 /// `title`. Its id.
 async fn open_session(session: &str, title: Option<&str>) -> Result<String, String> {
-    let (here, held) = crate::sessions::with_chats(|here, chats| (here.map(str::to_string), held_session_chat(chats, here, session)));
+    let (here, held) = crate::sessions::with_chats(|here, chats| {
+        let held = chats
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|c| c["harnessSessionId"].as_str() == Some(session) && c["deviceId"].as_str() == here)
+            .and_then(|c| c["id"].as_str().map(str::to_string));
+        (here.map(str::to_string), held)
+    });
     if let Some(chat) = held {
         return Ok(chat);
     }
@@ -399,24 +392,4 @@ fn space_at(cwd: &str, here: &str) -> Option<String> {
             .find(|s| s["path"].as_str().is_some_and(|p| p.trim_end_matches(['/', '\\']).to_lowercase() == wanted))
             .and_then(|s| s["id"].as_str().map(str::to_string))
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn held_session_chat_skips_archived_chats_and_selects_active_ones() {
-        let only_archived = json!([
-            { "id": "c-old", "deviceId": "d", "harnessSessionId": "s1", "archived": true },
-            { "id": "c-far", "deviceId": "other", "harnessSessionId": "s1", "archived": false },
-        ]);
-        assert_eq!(held_session_chat(&only_archived, Some("d"), "s1"), None);
-
-        let archived_before_active = json!([
-            { "id": "c-old", "deviceId": "d", "harnessSessionId": "s1", "archived": true },
-            { "id": "c-active", "deviceId": "d", "harnessSessionId": "s1", "archived": false },
-        ]);
-        assert_eq!(held_session_chat(&archived_before_active, Some("d"), "s1").as_deref(), Some("c-active"));
-    }
 }

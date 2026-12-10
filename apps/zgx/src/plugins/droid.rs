@@ -1088,8 +1088,11 @@ mod tests {
             chat("c-new", "d", None, json!({ "title": "Billing cleanup", "config": v2(), "lastMessageAt": "2026-11-06T00:00:00Z" })),
             // A lead on another device (not read): by its chat too, as the section does.
             chat("c-far", "far", Some("far-lead"), json!({ "config": v2(), "createdAt": "2026-11-02T00:00:00Z" })),
-            // Listed already: no second row.
+            // Listed already: no second row (archived duplicate before active chat).
+            chat("c-a-old", "d", Some("lead-a"), json!({ "config": v2(), "archived": true })),
             chat("c-a", "d", Some("lead-a"), json!({ "config": v2() })),
+            // Archived listing with an unarchived lead chat: no ghost row.
+            chat("c-c", "d", Some("lead-c"), json!({ "config": v2(), "title": "Archived in Droid" })),
             // Archived, a side chat, not Missions 2.0: none.
             chat("c-gone", "d", None, json!({ "config": v2(), "archived": true })),
             chat("c-side", "d", None, json!({ "config": v2(), "parentChatId": "c-a" })),
@@ -1099,9 +1102,10 @@ mod tests {
         assert_eq!(ids(&rows), ["c-new", "lead-b", "lead-a", "far-lead"]);
         assert_eq!(rows[0], json!({ "id": "c-new", "chat": "c-new", "title": "Billing cleanup", "agents": 0, "team": "idle", "symbol": null, "sessions": [], "ledger": false, "profile": null }));
         assert_eq!(rows[2]["chat"], "c-a");
+        assert_eq!(rows[2]["agents"], 2);
         // Nothing listed (the read failed): the chats alone.
-        // (c-a by its session, which it has.)
-        assert_eq!(ids(&super::tests::rows(&Json::Null, &chats)), ["c-new", "far-lead", "lead-a"]);
+        // (c-a and c-c by their sessions, which they have.)
+        assert_eq!(ids(&super::tests::rows(&Json::Null, &chats)), ["c-new", "far-lead", "lead-a", "lead-c"]);
     }
 
     /// A lead's row gives its team's state as Factory's `sGe` rolls it up
@@ -1306,26 +1310,5 @@ mod tests {
         }
         assert_eq!(proxy.published()["workstreams"][1]["team"], "idle", "a2's live status kept");
         assert!(proxy.live.len() <= MAX_LIVE);
-    }
-
-    #[test]
-    fn archived_listings_never_reemit_ghost_rows_and_active_chats_win_over_archived_duplicates() {
-        let chats = json!([
-            // Archived listing lead-c still has unarchived lead chats here and elsewhere: no ghost rows.
-            chat("c-c-here", "d", Some("lead-c"), json!({ "config": v2(), "title": "Ghost here" })),
-            chat("c-c-far", "far", Some("lead-c"), json!({ "config": v2(), "title": "Ghost far" })),
-            // Active listing lead-a has an archived chat before its active chat on this device.
-            chat("c-a-old", "d", Some("lead-a"), json!({ "config": v2(), "archived": true, "title": "Old parser" })),
-            chat("c-a-new", "d", Some("lead-a"), json!({ "config": v2(), "title": "Active parser" })),
-            // Active listing lead-b is archived locally on this device while another device still has an unarchived chat.
-            chat("c-b-old", "d", Some("lead-b"), json!({ "config": v2(), "archived": true })),
-            chat("c-b-far", "far", Some("lead-b"), json!({ "config": v2(), "title": "Far ghost" })),
-        ]);
-        let rows = rows(&listing(), &chats);
-        assert_eq!(ids(&rows), ["lead-a"], "lead-c and locally-archived lead-b must not re-appear as ghost rows");
-        assert_eq!(rows[0]["chat"], "c-a-new");
-        assert_eq!(rows[0]["title"], "Active parser");
-        assert_eq!(rows[0]["agents"], 2, "must not degrade into a Loop 2 stub row");
-        assert_eq!(rows[0]["team"], "working");
     }
 }

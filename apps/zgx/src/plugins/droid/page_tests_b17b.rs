@@ -424,36 +424,3 @@ fn a_link_into_the_leads_shared_folder_opens_shared_files_at_it() {
     assert_eq!((&tab["session"], &tab["kind"], &tab["data"]["chat"]), (&json!("c-lead"), &json!("droid-files"), &json!("c-lead")), "{tab}");
     ok(&app, &told, "opened");
 }
-
-/// An archived lead chat preceding an active lead chat for the same workstream
-/// must not shadow the active chat: the rendered lead activity line and roster
-/// remain visible instead of being suppressed by `lead_cards::line`.
-#[test]
-fn archived_lead_chat_preceding_active_lead_chat_keeps_activity_line_and_roster_visible() {
-    let play = Rc::new(Play::default());
-    let v2 = json!({ "harness": "droid", "modelOptions": { "missionMode": "v2" } });
-    play.proxy.borrow_mut().chats_read(
-        Some("d"),
-        &json!([
-            { "id": "c-lead-old", "deviceId": "d", "title": "Archived Lead", "archived": true, "createdAt": "2026-11-01T00:00:00Z", "harnessSessionId": "lead", "parentChatId": null, "config": v2 },
-            { "id": "c-lead", "deviceId": "d", "title": "Active Lead", "archived": false, "createdAt": "2026-11-02T00:00:00Z", "harnessSessionId": "lead", "parentChatId": null, "config": v2 },
-        ]),
-    );
-    let (mut app, told) = page(play.clone());
-    publish(&app, &play);
-    pump(&mut app, &play);
-    {
-        let mut p = play.proxy.borrow_mut();
-        let ticket = p.read_wanted().unwrap();
-        p.read_answered(
-            ticket,
-            Some(json!([{ "sessionId": "lead", "agents": [
-                { "sessionId": "a1", "status": "working", "title": "Parser" },
-            ] }])),
-        );
-    }
-    pump(&mut app, &play);
-    assert!(app.wait_until(|a| a.find("role:button \"Parser\"").is_some()), "{}", app.tree());
-    assert!(app.wait_until(|a| a.find("#droid-activity-line").is_some()), "activity line suppressed: {}", app.tree());
-    ok(&app, &told, "active lead line and roster visible");
-}
