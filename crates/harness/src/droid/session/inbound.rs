@@ -269,6 +269,16 @@ impl Runner {
                 if let Some(request) = n["requestId"].as_str() {
                     self.deliveries.remove(request);
                 }
+                if let Some(ids) = n["drainedRequestIds"].as_array() {
+                    for id in ids.iter().filter_map(Value::as_str) {
+                        self.deliveries.remove(id);
+                    }
+                }
+                if let Some(messages) = n["messages"].as_array() {
+                    for id in messages.iter().filter_map(|m| m["requestId"].as_str()) {
+                        self.deliveries.remove(id);
+                    }
+                }
                 self.steer_lost().await?;
             }
             // The daemon unloaded the session (`session_inactivity`,

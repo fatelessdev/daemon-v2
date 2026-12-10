@@ -495,13 +495,15 @@ impl Store {
             "background_processes_changed" => {
                 state.background_processes = processes(n);
             }
-            "queued_messages_discarded" => {
-                pause_after_stop(state, n["requestId"].as_str());
-                let text = string(n, "text");
-                if !text.is_empty() {
-                    let revision = state.returned_draft.as_ref().map_or(0, |d| d.revision) + 1;
-                    state.returned_draft = Some(ReturnedDraft { revision, text: text.to_owned() });
+            "queued_message_handed_back" => {
+                if let Some(request) = n["requestId"].as_str() {
+                    hand_back_one(state, request);
                 }
+                return_draft(state, string(n, "text"));
+            }
+            "queued_messages_discarded" if !is_hand_back_copy_for_older_clients(n) => {
+                pause_after_stop(state, n);
+                return_draft(state, string(n, "text"));
             }
             // The daemon let the session go: it loads again on next use, as
             // the app's store goes `NotLoaded` on each of these
@@ -564,11 +566,53 @@ impl Store {
     }
 }
 
+/// The copy of a single hand-back Droid sends for older clients
+/// (`isHandBackCopyForOlderClients`, `queued-message-hand-back.ts:36`).
+fn is_hand_back_copy_for_older_clients(n: &Value) -> bool {
+    n.get("drainedRequestIds").and_then(Value::as_array).is_some_and(Vec::is_empty)
+}
+
+fn return_draft(state: &mut DroidSessionState, text: &str) {
+    if !text.is_empty() {
+        let revision = state.returned_draft.as_ref().map_or(0, |d| d.revision) + 1;
+        state.returned_draft = Some(ReturnedDraft { revision, text: text.to_owned() });
+    }
+}
+
+/// Droid handed back one queued prompt unsent (`queued_message_handed_back`):
+/// update only that entry, leaving the rest of the queue running.
+fn hand_back_one(state: &mut DroidSessionState, request_id: &str) {
+    let messages = std::mem::take(&mut state.queued_messages);
+    state.queued_messages = messages
+        .into_iter()
+        .filter_map(|mut message| {
+            if message.request_id != request_id {
+                return Some(message);
+            }
+            if message.image_paths.is_empty() {
+                return None;
+            }
+            message.paused = true;
+            Some(message)
+        })
+        .collect();
+}
+
 /// A stop drained Droid's queue (`pauseDaemonQueuedMessagesAfterEsc`,
-/// renderer :100710). A steering message's text goes back to the composer, so
-/// its row goes; one with images, whose images can't, stays paused. What was
-/// waiting for the turn to end stays paused too.
-fn pause_after_stop(state: &mut DroidSessionState, discarded: Option<&str>) {
+/// `SessionQueue.ts:492`). Scopes to `drainedRequestIds` when present, and
+/// uses `messages[].requestId` as the handed-back set when present; a
+/// handed-back message's text goes back to the composer, so its row goes
+/// (unless it has images, which stay paused), and the rest stays paused.
+fn pause_after_stop(state: &mut DroidSessionState, n: &Value) {
+    let drained: Option<Vec<&str>> = n
+        .get("drainedRequestIds")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect());
+    let handed_back: Option<Vec<&str>> = n
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(|m| m["requestId"].as_str()).collect());
+    let discarded = n["requestId"].as_str();
     let messages = std::mem::take(&mut state.queued_messages);
     state.queued_messages = messages
         .into_iter()
@@ -576,8 +620,16 @@ fn pause_after_stop(state: &mut DroidSessionState, discarded: Option<&str>) {
             if message.paused {
                 return Some(message);
             }
-            let steering = message.placement != "end_of_loop" || discarded == Some(message.request_id.as_str());
-            if steering && message.image_paths.is_empty() {
+            if let Some(ids) = &drained
+                && !ids.contains(&message.request_id.as_str())
+            {
+                return Some(message);
+            }
+            let returning = match &handed_back {
+                Some(ids) => ids.contains(&message.request_id.as_str()),
+                None => message.placement != "end_of_loop" || discarded == Some(message.request_id.as_str()),
+            };
+            if returning && message.image_paths.is_empty() {
                 return None;
             }
             message.paused = true;

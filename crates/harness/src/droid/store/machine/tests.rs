@@ -211,6 +211,51 @@ fn a_stop_returns_steering_text_and_pauses_the_rest() {
     store.loaded(&json!({"settings": {}, "queuedMessages": [{"requestId": "new", "text": "n"}]}));
     let left: Vec<&str> = store.state().queued_messages.iter().map(|m| m.request_id.as_str()).collect();
     assert_eq!(left, ["steer-image", "wait", "new"]);
+
+    // Droid 1.28.0 single hand-back + legacy copy leaves unrelated queued messages untouched.
+    let mut store = self::store();
+    store.queue(waiting("hb", "end_of_turn", 0));
+    store.queue(waiting("other-steer", "end_of_turn", 0));
+    store.queue(waiting("other-wait", "end_of_loop", 0));
+    store.notification(&json!({
+        "type": "queued_message_handed_back",
+        "requestId": "hb",
+        "text": "hb",
+    }));
+    store.notification(&json!({
+        "type": "queued_messages_discarded",
+        "requestId": "hb",
+        "text": "hb",
+        "drainedRequestIds": [],
+        "messages": [],
+    }));
+    let left: Vec<(&str, bool)> = store
+        .state()
+        .queued_messages
+        .iter()
+        .map(|m| (m.request_id.as_str(), m.paused))
+        .collect();
+    assert_eq!(left, [("other-steer", false), ("other-wait", false)]);
+    let draft = store.state().returned_draft.clone().unwrap();
+    assert_eq!((draft.revision, draft.text.as_str()), (1, "hb"));
+
+    // A scoped drain only touches `drainedRequestIds` and uses `messages[].requestId` as handed-back.
+    store.queue(waiting("kept", "end_of_turn", 0));
+    store.notification(&json!({
+        "type": "queued_messages_discarded",
+        "drainedRequestIds": ["other-steer", "other-wait"],
+        "messages": [{"requestId": "other-steer", "text": "other-steer"}],
+        "text": "other-steer",
+    }));
+    let left: Vec<(&str, bool)> = store
+        .state()
+        .queued_messages
+        .iter()
+        .map(|m| (m.request_id.as_str(), m.paused))
+        .collect();
+    assert_eq!(left, [("other-wait", true), ("kept", false)]);
+    let draft = store.state().returned_draft.clone().unwrap();
+    assert_eq!((draft.revision, draft.text.as_str()), (2, "other-steer"));
 }
 
 #[test]
