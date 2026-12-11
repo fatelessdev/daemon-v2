@@ -136,7 +136,7 @@ export type HbSandbox = {
   surface?: 'code' | 'web3' | 'web' | 'mobile';
   /** Hackbot v8 transparent web proxy URL (`http://127.0.0.1:<port>`) exported as HTTP_PROXY/HTTPS_PROXY when `allowNetwork` is true. */
   proxyUrl?: string;
-  /** Hackbot v8 combined CA bundle path mounted read-only and exported as SSL_CERT_FILE/REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE/NODE_EXTRA_CA_CERTS. */
+  /** Hackbot v8 combined CA bundle path mounted read-only and exported as SSL_CERT_FILE/REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE/NODE_EXTRA_CA_CERTS/AGENT_BROWSER_CA_CERT. */
   proxyCaFile?: string;
   /** Optional NO_PROXY override (empty string for local fixture labs so loopback goes through the proxy). */
   proxyNoProxy?: string;
@@ -223,6 +223,7 @@ const SYSTEM_RO_BINDS = [
   '/etc/ld.so.cache',
   '/etc/alternatives',
   '/etc/localtime',
+  '/etc/fonts',
 ];
 /** What name resolution needs, for a session with the network. */
 const NETWORK_RO_BINDS = ['/etc/resolv.conf', '/etc/hosts', '/etc/nsswitch.conf', '/etc/gai.conf'];
@@ -449,6 +450,7 @@ export function airgapEnvironment(
                 ['REQUESTS_CA_BUNDLE', proxyCaFile],
                 ['CURL_CA_BUNDLE', proxyCaFile],
                 ['NODE_EXTRA_CA_CERTS', proxyCaFile],
+                ['AGENT_BROWSER_CA_CERT', proxyCaFile],
               ] as Array<[string, string]>)
             : []),
         ]

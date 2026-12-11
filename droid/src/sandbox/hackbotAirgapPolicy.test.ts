@@ -393,7 +393,9 @@ describe('hackbot-airgap', () => {
     expect(env.CURL_HOME).toBe('/tmp');
     expect(env.REQUESTS_CA_BUNDLE).toBe('/work/shared/proxy-ca-bundle.pem');
     expect(env.NODE_EXTRA_CA_CERTS).toBe('/work/shared/proxy-ca-bundle.pem');
+    expect(env.AGENT_BROWSER_CA_CERT).toBe('/work/shared/proxy-ca-bundle.pem');
     expect(env.HB_SOCKET).toBe('/tmp/custom-hb.sock');
+    expect(mounted(argv, '--ro-bind-try', '/etc/fonts')).toBe(true);
     expect(mounted(argv, '--ro-bind-try', '/work/shared/proxy-ca-bundle.pem')).toBe(true);
     expect(mounted(argv, '--bind-try', '/tmp/custom-hb.sock')).toBe(true);
 
@@ -406,6 +408,7 @@ describe('hackbot-airgap', () => {
     const offlineEnv = envOf(offlineArgv);
     expect(offlineEnv.HTTP_PROXY).toBeUndefined();
     expect(offlineEnv.SSL_CERT_FILE).toBeUndefined();
+    expect(offlineEnv.AGENT_BROWSER_CA_CERT).toBeUndefined();
   });
 
   test('airgapped Read reaches own Script logs and scrubbed tool-outputs while keeping .factory secrets, writes, and other sessions denied', () => {
