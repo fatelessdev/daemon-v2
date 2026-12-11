@@ -3817,6 +3817,9 @@ impl RpcService for EngineRpc {
                 // (Its Antigravity process holds the conversation as it is:
                 // stopped before the cut, so the next turn loads it cut.)
                 self.sessions.terminate(&p.chat_id).await.map_err(|e| RpcError::Failed(e.to_string()))?;
+                if self.sessions.has_run(&p.chat_id) || self.sessions.turn_in_flight(&p.chat_id) || self.sessions.holds_background_work(&p.chat_id) {
+                    return Err(RpcError::Failed("Antigravity is still stopping, try again.".into()));
+                }
                 let handle = self.doc_host.open(&p.chat_id).map_err(|e| RpcError::Failed(e.to_string()))?;
                 let entries = handle.doc().read_entries().map_err(|e| RpcError::Failed(e.to_string()))?;
                 let chat = crate::antigravity_rewind::rewind(&self.workspace, &self.doc_host, &source, &file, &entries, &p.message_id, &p.new_chat_id)

@@ -240,21 +240,29 @@ pub(crate) fn rewind(
     new_id: &str,
 ) -> Result<Chat, String> {
     let at = entries.iter().position(|e| e.id == message).ok_or("That message isn't in this chat.")?;
-    let conn = open(file)?;
-    let (_, found) = found(entries, &conn)?;
-    let k = *found.get(message).ok_or("That message isn't in Antigravity's conversation.")?;
     if workspace.chat(new_id).map_err(|e| e.to_string())?.is_some() {
         return Err("Chat id already exists".into());
     }
+    let conn = open(file)?;
     back_up(&conn, file, chrono::Utc::now().timestamp_millis())?;
     conn.execute_batch("begin immediate").map_err(|e| e.to_string())?;
-    let made = cut(&conn, k).and_then(|()| make_chat(workspace, doc_host, source, &entries[..at], new_id));
+    let made = found(entries, &conn)
+        .and_then(|(_, found)| found.get(message).copied().ok_or_else(|| "That message isn't in Antigravity's conversation.".into()))
+        .and_then(|k| cut(&conn, k))
+        .and_then(|()| make_chat(workspace, doc_host, source, &entries[..at], new_id));
     match made {
-        Ok(chat) => {
-            conn.execute_batch("commit").map_err(|e| e.to_string())?;
-            let _ = conn.execute_batch("pragma wal_checkpoint(truncate)");
-            Ok(chat)
-        }
+        Ok(chat) => match conn.execute_batch("commit") {
+            Ok(()) => {
+                let _ = conn.execute_batch("pragma wal_checkpoint(truncate)");
+                Ok(chat)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("rollback");
+                let _ = workspace.delete_chat(new_id);
+                doc_host.purge_chat(new_id);
+                Err(e.to_string())
+            }
+        },
         Err(e) => {
             let _ = conn.execute_batch("rollback");
             Err(e)
@@ -278,26 +286,34 @@ fn make_chat(workspace: &WorkspaceHost, doc_host: &DocHost, source: &Chat, kept:
     chat.room_gen = Some(2);
     chat.harness_session_harness = Some(HarnessId::Antigravity.as_str().to_owned());
     let target = doc_host.open(&chat.id).map_err(failed)?;
-    for entry in kept {
-        let mut entry = entry.clone();
-        for part in &mut entry.parts {
-            match part {
-                MessagePart::Input { resolved, answers, .. } => {
-                    if !*resolved {
-                        *answers = Some(Vec::new());
+    let write = || -> Result<(), String> {
+        for entry in kept {
+            let mut entry = entry.clone();
+            for part in &mut entry.parts {
+                match part {
+                    MessagePart::Input { resolved, answers, .. } => {
+                        if !*resolved {
+                            *answers = Some(Vec::new());
+                        }
+                        *resolved = true;
                     }
-                    *resolved = true;
+                    MessagePart::Tool { subagent_status, .. } if *subagent_status == Some(zeron_doc::SubagentStatus::Running) => {
+                        *subagent_status = Some(zeron_doc::SubagentStatus::Failed);
+                    }
+                    _ => {}
                 }
-                MessagePart::Tool { subagent_status, .. } if *subagent_status == Some(zeron_doc::SubagentStatus::Running) => {
-                    *subagent_status = Some(zeron_doc::SubagentStatus::Failed);
-                }
-                _ => {}
             }
+            target.doc().push_message(&entry).map_err(|e| e.to_string())?;
         }
-        target.doc().push_message(&entry).map_err(|e| e.to_string())?;
+        doc_host.persist_fork(&target).map_err(failed)?;
+        workspace.import_chat_row(&chat).map_err(failed)?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        drop(target);
+        doc_host.purge_chat(&chat.id);
+        return Err(e);
     }
-    doc_host.persist_fork(&target).map_err(failed)?;
-    workspace.import_chat_row(&chat).map_err(failed)?;
     Ok(chat)
 }
 
@@ -520,6 +536,76 @@ mod tests {
             // Every message is there, so every one is found.
             prop_assert_eq!(found.len(), messages.len());
         }
+    }
+
+    #[tokio::test]
+    async fn rewind_rolls_back_chat_when_commit_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("conv.db");
+        let (mem, _) = conversation(&[Turn { calls: vec![(0, false)] }, Turn { calls: vec![(0, false)] }]);
+        mem.execute("vacuum into ?1", [db_path.to_string_lossy()]).unwrap();
+        drop(mem);
+
+        let store = std::sync::Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+        let doc_host = DocHost::new(
+            store.clone(),
+            crate::doc_host::DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Antigravity,
+                edge: None,
+            },
+        );
+        let workspace = WorkspaceHost::open(
+            store.clone(),
+            crate::workspace_host::WorkspaceHostConfig {
+                device_id: "host".into(),
+                device_name: "Test host".into(),
+                platform: "linux".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+                local_only: true,
+            },
+        )
+        .unwrap();
+        workspace.create_chat("src-chat", None, Some("host"), None, None).unwrap();
+        let source = workspace.chat("src-chat").unwrap().unwrap();
+        let entries = vec![
+            SessionMessageEntry {
+                id: "m0".into(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text { id: "p0".into(), text: "message 0".into() }],
+                created_at: 1,
+                device_id: "host".into(),
+                status: None,
+                continuation_of: None,
+                duration_ms: None,
+            },
+            SessionMessageEntry {
+                id: "m1".into(),
+                role: MessageRole::User,
+                parts: vec![MessagePart::Text { id: "p1".into(), text: "message 1".into() }],
+                created_at: 2,
+                device_id: "host".into(),
+                status: None,
+                continuation_of: None,
+                duration_ms: None,
+            },
+        ];
+
+        // Hold a SHARED lock in rollback-journal mode: VACUUM INTO, BEGIN IMMEDIATE,
+        // cut(), and make_chat() all succeed, then COMMIT fails with SQLITE_BUSY.
+        let reader = Connection::open(&db_path).unwrap();
+        reader.execute_batch("begin deferred; select count(*) from steps;").unwrap();
+
+        let err = rewind(&workspace, &doc_host, &source, &db_path, &entries, "m1", "rewound-chat");
+        assert!(err.is_err(), "commit should fail while another connection holds a shared lock");
+        drop(reader);
+
+        assert!(workspace.chat("rewound-chat").unwrap().is_none(), "failed commit must not leave an unarchived chat");
+        assert!(!store.has_snapshot("rewound-chat").unwrap(), "failed commit must purge the new chat snapshot");
+        let check = Connection::open(&db_path).unwrap();
+        assert_eq!(user_steps(&check).unwrap().len(), 2, "failed commit must roll back the conversation cut");
     }
 
 }
