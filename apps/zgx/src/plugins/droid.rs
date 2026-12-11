@@ -514,6 +514,12 @@ pub struct Proxy<S, W, E> {
     /// The window's chats followed while the Missions page or a mission
     /// shows (missions_page_bridge.rs).
     pub mission_follow: Vec<E>,
+    /// The OpenCode Go allowance poll is running for this window
+    /// (custom_models_bridge.rs).
+    pub go_poll_started: bool,
+    /// Shared-file picture keys already lent (or known undecodable) on this
+    /// window's ScriptHost (bridge.rs `host_pictures`).
+    pub lent_images: HashMap<String, bool>,
 }
 
 /// The engine's calls behind it.
@@ -555,6 +561,8 @@ impl<S, W, E> Default for Proxy<S, W, E> {
             missions: Default::default(),
             missions_page: Default::default(),
             mission_follow: Vec::new(),
+            go_poll_started: false,
+            lent_images: HashMap::new(),
         }
     }
 }

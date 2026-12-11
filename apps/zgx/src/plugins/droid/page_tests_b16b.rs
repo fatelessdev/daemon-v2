@@ -118,9 +118,10 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
 
 /// The proxy publishing, the lead's row listed with its chat.
 fn publish(app: &TestApp, play: &Play) {
-    let mut out = play.proxy.borrow().published();
+    let mut proxy = play.proxy.borrow_mut();
+    let mut out = proxy.published();
     out["workstreams"] = LEAD_ROWS();
-    super::bridge::host_pictures(&app.host, &mut out);
+    super::bridge::host_pictures(&app.host, &mut proxy.lent_images, &mut out);
     app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&out));
 }
 
@@ -851,21 +852,30 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
         let missing_path = std::env::temp_dir().join(format!("{missing_stem}.png"));
         let _ = std::fs::remove_file(&missing_path);
         let mut out = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/png", "file": missing_path.to_string_lossy() } } } } });
-        super::bridge::host_pictures(&app.host, &mut out);
+        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut out);
         assert!(out["files"]["lead"]["open"]["doc"].get("image").is_none(), "missing file must not set image");
         std::fs::write(&missing_path, &png).unwrap();
-        super::bridge::host_pictures(&app.host, &mut out);
-        let _ = std::fs::remove_file(&missing_path);
+        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut out);
         assert_eq!(out["files"]["lead"]["open"]["doc"]["image"], json!(format!("host:droid-file-{missing_stem}")));
+
+        // A second window's ScriptHost on the same thread must also receive host.image for the same key.
+        let host2 = ScriptHost::new(&zgx::reactive::Runtime::new(), &crate::ui_dir().join("droid_files_fixture.luau"));
+        let mut proxy2 = Plain::default();
+        let before = host2.image_cache_stats().0;
+        let mut out2 = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/png", "file": missing_path.to_string_lossy() } } } } });
+        super::bridge::host_pictures(&host2, &mut proxy2.lent_images, &mut out2);
+        let _ = std::fs::remove_file(&missing_path);
+        assert_eq!(out2["files"]["lead"]["open"]["doc"]["image"], json!(format!("host:droid-file-{missing_stem}")));
+        assert_eq!(host2.image_cache_stats().0, before + 1, "second ScriptHost on same thread must receive host.image");
 
         let bad_stem = format!("droid-bad-{}", std::process::id());
         let bad_path = std::env::temp_dir().join(format!("{bad_stem}.svg"));
         std::fs::write(&bad_path, b"<svg/>").unwrap();
         let mut bad = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/svg+xml", "file": bad_path.to_string_lossy() } } } } });
-        super::bridge::host_pictures(&app.host, &mut bad);
+        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut bad);
         assert!(bad["files"]["lead"]["open"]["doc"].get("image").is_none(), "undecodable image must not set image");
         std::fs::write(&bad_path, &png).unwrap();
-        super::bridge::host_pictures(&app.host, &mut bad);
+        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut bad);
         let _ = std::fs::remove_file(&bad_path);
         assert!(bad["files"]["lead"]["open"]["doc"].get("image").is_none(), "decode failure must stay cached");
     }

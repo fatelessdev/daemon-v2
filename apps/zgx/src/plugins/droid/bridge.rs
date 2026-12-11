@@ -485,7 +485,7 @@ impl Bridge {
         let spaces = self.droid.borrow().lead_spaces();
         self.host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
         let (value, to): (Value, Vec<Shared>) = {
-            let d = self.droid.borrow();
+            let mut d = self.droid.borrow_mut();
             let to = d
                 .showing()
                 .into_iter()
@@ -493,7 +493,7 @@ impl Bridge {
                 .filter_map(|p| d.shared.get(p).cloned())
                 .collect();
             let mut published = d.published();
-            host_pictures(&self.host, &mut published);
+            host_pictures(&self.host, &mut d.lent_images, &mut published);
             (json_value(&published), to)
         };
         // (Set with no borrow held: the plugins' effects run at once.)
@@ -509,9 +509,8 @@ impl Bridge {
 /// come only from its folder). `doc.image` names it; a picture that won't
 /// decode has none (Factory's `Foc` falls back to "Could not show this
 /// file").
-pub(super) fn host_pictures(host: &ScriptHost, published: &mut Json) {
+pub(super) fn host_pictures(host: &ScriptHost, lent_images: &mut HashMap<String, bool>, published: &mut Json) {
     thread_local! {
-        static LENT: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
         static LOGGED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
     let Some(files) = published.get_mut("files").and_then(Json::as_object_mut) else { return };
@@ -521,7 +520,7 @@ pub(super) fn host_pictures(host: &ScriptHost, published: &mut Json) {
         let picture = doc["content_type"].as_str().is_some_and(|t| t.starts_with("image/"));
         let Some(file) = doc["file"].as_str().filter(|_| picture).map(str::to_owned) else { continue };
         let key = format!("droid-file-{}", std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        let lent = match LENT.with_borrow(|lent| lent.get(&key).copied()) {
+        let lent = match lent_images.get(&key).copied() {
             Some(ok) => ok,
             None => match std::fs::read(&file) {
                 Err(e) => {
@@ -543,7 +542,7 @@ pub(super) fn host_pictures(host: &ScriptHost, published: &mut Json) {
                             false
                         }
                     };
-                    LENT.with_borrow_mut(|lent| lent.insert(key.clone(), ok));
+                    lent_images.insert(key.clone(), ok);
                     ok
                 }
             },
