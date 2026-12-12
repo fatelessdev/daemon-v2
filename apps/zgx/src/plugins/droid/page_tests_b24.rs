@@ -197,6 +197,7 @@ fn the_mission_tab_lists_features_by_milestone_in_factorys_order_and_a_worker_pi
         { "id": "opus", "label": "Opus", "efforts": ["low", "medium", "high"] },
     ]);
     let answer: Answer = Rc::new(|v: &Json| match super::call(v, |p| p == "droid") {
+        Ok(super::Asked::Mission(MissionOp::Settings { .. })) => Err("refused".into()),
         Ok(_) => Ok(json!({ "ok": true })),
         Err(e) => Err(e),
     });
@@ -251,6 +252,17 @@ fn the_mission_tab_lists_features_by_milestone_in_factorys_order_and_a_worker_pi
         other => panic!("{other:?}"),
     }
     assert!(!heard(&told, "agents").iter().any(|v| v["op"] == json!("set_model")), "the chat's own model left alone");
+    // The rejected mission_settings answer toasts and reverts the Worker picker to the old model (Sonnet).
+    assert!(heard(&told, "toast").iter().any(|v| v.to_string().contains("refused")), "rejected pick toasts: {:?}", told.borrow());
+    assert!(
+        app.wait_until(|a| {
+            let t = a.tree();
+            let s = &t[t.find("#droid-mission-model-worker").unwrap()..t.find("#droid-mission-model-validator").unwrap()];
+            s.contains("text \"Sonnet\"") && !s.contains("text \"Opus\"")
+        }),
+        "Worker picker reverts to Sonnet: {}",
+        app.tree()
+    );
     assert_eq!(app.error(), None);
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }

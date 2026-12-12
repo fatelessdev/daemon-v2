@@ -83,9 +83,10 @@ return function(zeron, droid, parts)
 
 	-- A workstream's fields. `current` reads it as last listed (its choices
 	-- follow the lead's model); a pick or a rename reloads the list.
-	local Fields = ui.component(function(props: { chat: string, current: () -> any, reload: () -> () }): Node
+	local Fields = ui.component(function(props: { chat: string, current: () -> any, reload: (done: (() -> ())?) -> () }): Node
 		local first = props.current()
 		local name = ui.use_state(first.title or "")
+		local saving = ui.use_state(false)
 		-- The name as saved: Factory's `B` (GPUI's harness/workstream_settings.rs
 		-- 5-6): Enter or leaving the field saves it; an empty or unchanged
 		-- name puts the field back. (A save on its way counts as saved: Enter
@@ -99,7 +100,9 @@ return function(zeron, droid, parts)
 			end
 			local before = saved
 			saved = title
-			droid.workstream_settings.rename(props.chat, title):after(props.reload, function(err: any)
+			droid.workstream_settings.rename(props.chat, title):after(function()
+				props.reload()
+			end, function(err: any)
 				saved = before
 				name:set(before)
 				parts.fail(err)
@@ -124,6 +127,9 @@ return function(zeron, droid, parts)
 					value = value,
 					name = zeron.t(`ws_settings.{key}`),
 					w = SELECT_W,
+					disabled = function(): boolean
+						return saving:get()
+					end,
 					options = function(): { any }
 						local w = props.current()
 						local out = {}
@@ -133,11 +139,20 @@ return function(zeron, droid, parts)
 						return out
 					end,
 					on_change = function(v: any)
+						if saving:peek() then
+							return
+						end
 						local w = props.current()
 						local before = if w then w.fields[key].value else nil
-						droid.workstream_settings.pick(props.chat, key, v):after(props.reload, function(err: any)
+						saving:set(true)
+						droid.workstream_settings.pick(props.chat, key, v):after(function()
+							props.reload(function()
+								saving:set(false)
+							end)
+						end, function(err: any)
 							value:set(before)
 							parts.fail(err)
+							saving:set(false)
 						end)
 					end,
 				},
@@ -180,15 +195,21 @@ return function(zeron, droid, parts)
 			droid.workstreams()
 			local list = ui.use_state(nil :: any)
 			local failed = ui.use_state(false)
-			local function reload()
+			local function reload(done: (() -> ())?)
 				droid.workstream_settings.list():after(function(answer: any)
 					failed:set(false)
 					list:set(answer.workstreams or {})
+					if done then
+						done()
+					end
 				end, function(err: any)
 					if list:peek() == nil then
 						failed:set(true)
 					end
 					parts.fail(err)
+					if done then
+						done()
+					end
 				end)
 			end
 			ui.effect(function()
