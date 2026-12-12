@@ -337,6 +337,25 @@
 --     .draft(name, description)  Create with Droid: { draft? (the new
 --                         chat's composer text; none without a
 --                         description), suggestions }
+--
+-- Daemon extensions in zeron.luau (used only by this plugin):
+--   zeron.open { session, beside = lead, add? }  a Droid lead's agent split
+--                         beside it (`screens/shell/agent_split`)
+--   zeron.need("panel").open_tab { kind, title, icon?, data?, replace? }
+--                         `replace`: the tab there by `data.key` is swapped
+--                         for this one when its data differs
+--   zeron.palette_search(find)  command palette (⌘K) search (two letters or
+--                         more): `find(query)` gives rows, or a promise of
+--                         them, each `{ id, label, run, section?, hint?,
+--                         chat?, time?, mark?, snippets? }`: `chat` a chat it
+--                         stands for (drawn as the palette draws it), else
+--                         `time` when it last moved and `mark` its agent's;
+--                         `hint` a word at its end; `snippets` lines under it,
+--                         `{ text, at? }` (`at` the bytes to mark); `run` what
+--                         choosing it does. Nil: none.
+--   zeron.panel_shown()   active panel `{ key, open, tab }` (`key` "chat:<id>",
+--                         `tab` `{ kind, plugin?, plugin_kind? }`), reactive;
+--                         nil with none
 
 return function(id: string): any
 	local prefix = `plugin.{id}`

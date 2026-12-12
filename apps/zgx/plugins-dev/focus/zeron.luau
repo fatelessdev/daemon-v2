@@ -1,159 +1,9 @@
 --!strict
--- Zeron's helpers for a plugin. A copy sits in every plugin Zeron makes
--- (`zeron plugin new`, New plugin, or an agent's create_plugin), and it is
--- part of what the plugin's signature covers. Use it from init.luau:
---
---   local zeron = require("./zeron")("my-plugin")   -- the plugin's own id
---
--- Where your plugin shows, by selector: any element of Zeron's by its id, its
--- class or its role and name (`describe_elements`, one of Zeron's MCP tools,
--- lists them, and what each part of the window gives to what sits in it):
---
---   zeron.place { at = ".session-row", after = Badge }
---   zeron.place { at = "#session-header", before = Timer }
---   zeron.place { at = 'role:button "Send"', after = Hint }
---   zeron.place { at = "#chat-home", replace = Welcome }   (needs "ui.change"
---                                                           on that selector)
---   zeron.place { at = "slot:git.branch", after = PrButton }  (a slot another
---                                                           plugin offers:
---                                                           zeron.slot("branch"))
---
--- `Badge` is a function that builds a node (`function() return ui.text { … }
--- end`): it's built where each match is, once per match (a badge per session
--- row), as a component of its own (`ui.use_state` works in it), and reads
--- what that place gives it:
---
---   zeron.context("session")   the session there, or nil where there's none
---                              (in a tool: the one open in the window)
---   zeron.need("session")      the same, or: draw nothing here, and Settings
---                              → Plugins says "Focus timer needs a session,
---                              but it's in the title bar"
---
--- What's given: `session` (a sidebar row; the session page and all in it),
--- `sessions` (the sidebar), `message` (a message), `file` (a file's row or
--- tab), `panel` (a panel's tab), `code` (a reply's code block: { lang,
--- source }; `.md-code.lang-mermaid` is one in that language), `tex` (its
--- math), `tab` and `page` (your own tabs and pages), and everywhere
--- `profile`, `appearance`, `route`. A node that replaces another stands
--- where it stood and reads what's given above it: Zeron gives each of
--- these on what holds the element you replace. A record carries only what you were allowed (fields you weren't
--- are absent, not an error):
---
---   session   { id }  + title, status, project, device, updated, created
---                       with "sessions.read"
---   message   { id }  + role, text with "messages.read"
---   profile   { }     + id, name, username, avatar with "profile.read",
---                       email with "account.email" (unless you hide emails)
---   file      { id }  + path, name with "files.read" (else an id of its own)
---   appearance "light" | "dark";  route { name, session?, page? }
---
--- What else each part needs, in zeron-plugin.json's `permissions`:
---
---   zeron.place                  "ui.add" (adding), "ui.change" (replacing)
---   zeron.tool { name, run }
---       a tool agents can call; `run(args, call)` returns the answer, or
---       runs as a task and returns it later; error() fails the call
---       (the tool is listed in the manifest's "tools") ("tools")
---   zeron.menu { kind, id, label, run, only }
---       an item in Zeron's menus: kind "session" (a session's row; run
---       gets { id }), "file" (a file's row; { path, session }), or a menu
---       another plugin offers ("git.commit": a History row's) ("ui.add");
---       `only`, a list of session ids, shows a "session" item on those
---       rows alone (left out, on every row); call again with the same id
---       to change it
---   zeron.menu_entries(name, context)
---       the items others added to a menu this plugin offers ("<id>.<name>"),
---       as ContextMenu entries, run in their plugin with `context`
---   zeron.send(to, data)
---       data (anything JSON, 64 KB at most) to the same plugin on another of
---       your devices (a device id), or to all of them ("*"); a promise of
---       what happened on each: delivered, not_installed, not_allowed,
---       not_open or offline                                  ("devices")
---   zeron.on_message(function(message) end)
---       what arrives: { from = { id, name }, data, at }      ("devices")
---   zeron.open(route)    "home", { session = id }, { settings = page } ("navigate")
---                        (Daemon: { session, beside = lead, add? }, a Droid
---                        lead's agent split beside it: screens/shell/agent_split)
---   zeron.compose(text, { replace?, session? })
---                        text into the message box, for you to send: after
---                        what's there, or in place of its words (`replace =
---                        true`, its chips kept); the chat shown's draft, or
---                        `session`'s                                ("compose")
---   zeron.focus_composer()  the message box given the keys (Daemon)    ("compose")
---   zeron.panel_shown()  the panel on show: { key, open, tab } (Daemon, H3)
---   zeron.compose_comment { file, line, note, to?, side?, snippet?, key?, session? }
---                        a review comment chip on a session's draft, sent as
---                        Zeron's review comments block (file:line, the note,
---                        the code under it)                              ("compose")
---   zeron.composed()     in a build: your comments still on a draft, by key
---                        ({ [key] = { session, hovered } }), reactive    ("compose")
---   zeron.draft()        the composer's draft as you type it: { session?,
---                        text, attachments = { { kind, name } } }, reactive
---                                                                 ("draft")
---   zeron.take_draft(key), zeron.put_draft(key), zeron.swap_draft(key),
---   zeron.drop_draft(key)
---                        the draft taken whole (words, chips, quotes) and
---                        kept by Zeron under your key, the composer
---                        cleared; put back on the draft shown; the two
---                        traded; let go                           ("draft")
---   zeron.drafts()       what Zeron keeps for you, by key: { session?, text,
---                        attachments, at }, reactive              ("draft")
---   zeron.draft_of(session)
---                        a promise of another chat's draft, as `draft()`
---                        says it, read once ("" a new chat's)     ("draft")
---   zeron.toast(text, opts?)  a short note at the window's foot; opts = { tone?, title?, label?, open? } (always; opts Daemon, T1)
---   zeron.notify { title, body?, session? }  a notification, as Zeron's
---                        own (Settings → Notifications)     ("notifications")
---   zeron.open_url(url)  a web link, where you open links (Settings →
---                        Links: the browser beside the chat, or yours)
---                                                            ("links.open")
---   zeron.need("panel").open_tab { kind, title, icon?, data?, replace? }
---       a tab of your own in the open chat's panel (on a page of yours,
---       the page's own panel), kept with its tabs; `replace`: the one
---       there by `data.key` is swapped for this one when its data differs
---                                                            ("panel.tabs")
---   zeron.need("panel").close_tab { key }
---       your tab whose `data.key` is `key` closed, as a person's close
---                                                            ("panel.tabs")
---   zeron.tab(kind, function(tab) return <node> end)
---       how a kind of your tabs draws; `tab` is { kind, title, data }
---                                                            ("panel.tabs")
---   zeron.page { id, title, icon?, build = function(page) return <node> end }
---       a page of your own, listed in the sidebar           ("pages.add")
---       (Daemon: `badge`, a function of `{ n, tone = "info" | "warning" }`
---       or nil, followed: a count on its sidebar row, none at 0.)
---       (Daemon: a built-in plugin's page with `settings = "Daemon"` is
---       listed in Settings under that heading instead: hook S1.)
---       (What a place gives, `page` and `tab` among it, is read-only: hand
---       a component props of its own, `Board { page = page }`, not `page`.)
---   zeron.store(key, default)  what it keeps between runs: :get(), :set(v)
---   zeron.db.exec(sql, params) / zeron.db.query(sql, params)  its own
---       SQLite database (no permission; a promise)
---   zeron.run(program, args, { cwd, stdin, timeout, env })  a program its
---       manifest's "commands" names, as you: { status, stdout, stderr } ("commands")
---   zeron.settings()           its settings' values by id (declared in
---       zeron-plugin.json's "settings"; Zeron draws their page in Settings,
---       under Plugins, while the plugin is on), followed where read
---   zeron.setting(id)          one of them: :get() (followed), :peek()
---   zeron.on_setting(function(id, value, was) end)  told as one changes
---   zeron.set_status(id, { badge, tone?, text? })  what Zeron says of one
---       beside its control: a short badge in a tone ("neutral", "success",
---       "warning", "danger") and words in its description's place, plain
---       text; nil clears it
---   zeron.every(seconds, fn)   now and then, 30 seconds at least
---   zeron.github.watch_pr(session_id)  in a build function: a function
---       reading that session's pull request as it changes ("github"; your
---       GitHub sign-in stays Zeron's: no token reaches the plugin)
---
--- zgx's own plugin API works too (ui.contribute, ui.filter, ui.override);
--- zeron.place is ui.contribute with what's above around it. Some elements
--- are never reachable, whatever the selector: signing in, allowing plugins,
--- plugin and template settings.
 
 type Call = { id: string, kind: string, tool: string?, item: string?, args: any, chat: string? }
 type Message = { seq: number, from: { id: string, name: string }, data: any, at: number }
 type Tool = { name: string, run: (args: any, call: { chat: string? }) -> any }
-type Item = { kind: string, id: string, label: string, run: (context: any) -> (), only: { string }? }
+type Item = { kind: string, id: string, label: string, run: (context: any) -> () }
 
 local made: { [string]: any } = {}
 
@@ -272,7 +122,7 @@ return function(id: string): any
 		elseif name == "panel" then
 			local panel = value
 			local session, page = panel.session, panel.page
-			panel.open_tab = function(tab: { kind: string, title: string, icon: string?, data: any?, replace: boolean? })
+			panel.open_tab = function(tab: { kind: string, title: string, icon: string?, data: any? })
 				ui.invoke(`{prefix}.open_tab`, {
 					session = session,
 					page = page,
@@ -280,12 +130,7 @@ return function(id: string): any
 					title = tab.title,
 					icon = tab.icon,
 					data = if tab.data == nil then ui.null else tab.data,
-					replace = tab.replace == true,
 				})
-			end
-			-- (Daemon: H6.)
-			panel.close_tab = function(tab: { key: string })
-				ui.invoke(`{prefix}.close_tab`, { session = session, page = page, key = tab.key })
 			end
 			return panel
 		elseif name == "file" then
@@ -475,23 +320,20 @@ return function(id: string): any
 
 	local pages: { [string]: (page: any) -> Node } = {}
 	local pages_placed = false
-	function M.page(page: { id: string, title: string | () -> string, icon: string?, badge: (() -> any)?, build: (page: any) -> Node })
+	function M.page(page: { id: string, title: string | () -> string, icon: string?, build: (page: any) -> Node })
 		pages[page.id] = page.build
-		if type(page.title) == "function" or page.badge then
+		if type(page.title) == "function" then
+			local title = page.title :: () -> string
 			local said: string? = nil
 			ui.effect(function()
-				local now = if type(page.title) == "function" then (page.title :: () -> string)() else page.title :: string
-				local b = if page.badge then (page.badge :: () -> any)() else nil
-				local n = if type(b) == "table" then tonumber(b.n) or 0 else 0
-				local tone = if type(b) == "table" then b.tone else nil
-				local key = `{now}|{n}|{tone or ""}`
-				if key ~= said then
-					said = key
-					ui.invoke(`{prefix}.add_page`, { id = page.id, title = now, icon = page.icon, settings = page.settings, count = n, count_tone = tone })
+				local now = title()
+				if now ~= said then
+					said = now
+					ui.invoke(`{prefix}.add_page`, { id = page.id, title = now, icon = page.icon })
 				end
 			end)
 		else
-			ui.invoke(`{prefix}.add_page`, { id = page.id, title = page.title, icon = page.icon, settings = page.settings })
+			ui.invoke(`{prefix}.add_page`, { id = page.id, title = page.title, icon = page.icon })
 		end
 		if pages_placed then
 			return
@@ -773,10 +615,6 @@ return function(id: string): any
 
 	local tools: { [string]: Tool } = {}
 	local items: { [string]: Item } = {}
-	-- Daemon: this plugin's search in the command palette, and what its
-	-- rows do, by id (`M.palette_search`).
-	local palette_find: ((string) -> any)? = nil
-	local palette_runs: { [string]: () -> () } = {}
 
 	local function answer(call: Call, ok: boolean, value: any)
 		if ok then
@@ -801,72 +639,9 @@ return function(id: string): any
 		return { placements = out }
 	end
 
-	-- Daemon: a palette search's rows as plain data, what each does kept.
-	local function palette_rows(rows: any): { any }
-		local out = {}
-		-- (Kept across searches, so a row from one a moment ago still runs;
-		-- let go once they pile up.)
-		local held = 0
-		for _ in palette_runs do
-			held += 1
-		end
-		if held > 500 then
-			palette_runs = {}
-		end
-		for _, r in (if type(rows) == "table" then rows else {}) :: { any } do
-			if type(r) == "table" and type(r.id) == "string" and type(r.label) == "string" then
-				if type(r.run) == "function" then
-					palette_runs[r.id] = r.run
-				end
-				table.insert(out, {
-					id = r.id,
-					label = r.label,
-					section = r.section,
-					hint = r.hint,
-					chat = r.chat,
-					time = r.time,
-					mark = r.mark,
-					snippets = r.snippets,
-				})
-			end
-		end
-		return out
-	end
-
 	local function run(call: Call)
 		if call.kind == "where" then
 			answer(call, true, where())
-			return
-		end
-		if call.kind == "palette_search" then
-			local find = palette_find
-			if not find then
-				answer(call, true, {})
-				return
-			end
-			local ok, found = pcall(find, (call :: any).query or "")
-			if not ok then
-				answer(call, false, found)
-			elseif type(found) == "table" and type(found.after) == "function" then
-				found:after(function(rows: any)
-					answer(call, true, palette_rows(rows))
-				end, function(why: any)
-					answer(call, false, why)
-				end)
-			else
-				answer(call, true, palette_rows(found))
-			end
-			return
-		end
-		if call.kind == "palette_open" then
-			local open = palette_runs[(call :: any).row or ""]
-			if open then
-				local ok, why = pcall(open)
-				if not ok then
-					print(`{id}: a palette row failed: {why}`)
-				end
-			end
-			answer(call, true, nil)
 			return
 		end
 		if call.kind == "menu" then
@@ -923,7 +698,7 @@ return function(id: string): any
 	local function publish_items()
 		local list = {}
 		for _, item in items do
-			table.insert(list, { kind = item.kind, id = item.id, label = item.label, only = item.only })
+			table.insert(list, { kind = item.kind, id = item.id, label = item.label })
 		end
 		table.sort(list, function(a, b)
 			return a.id < b.id
@@ -934,18 +709,6 @@ return function(id: string): any
 	function M.menu(item: Item)
 		items[item.id] = item
 		publish_items()
-	end
-
-	-- Daemon: what this plugin finds as the command palette (⌘K) is typed
-	-- in (two letters or more): `find(query)` gives rows, or a promise of
-	-- them, each `{ id, label, run, section?, hint?, chat?, time?, mark?,
-	-- snippets? }`: `chat` a chat it stands for (drawn as the palette draws
-	-- it), else `time` when it last moved and `mark` its agent's; `hint` a
-	-- word at its end; `snippets` lines under it, `{ text, at? }` (`at` the
-	-- bytes to mark); `run` what choosing it does. Nil: none.
-	function M.palette_search(find: ((query: string) -> any)?)
-		palette_find = find
-		ui.invoke(`{prefix}.palette_source`, find ~= nil)
 	end
 
 	local offered = ui.shared(`{prefix}.menu_items`, {} :: { any })
@@ -1217,19 +980,6 @@ return function(id: string): any
 		end
 	end
 
-	-- Daemon (row 142): the message box given the keys, as Factory's review
-	-- panel gives them back once a spec is sent back (`Plu` R:900984-900987).
-	function M.focus_composer()
-		ui.invoke("zeron.compose.focus", nil)
-	end
-
-	-- Daemon (H3, findings 5.22): the panel on show, `{ key, open, tab }`
-	-- (`key` "chat:<id>", whose tabs; `tab` its active one, `{ kind,
-	-- plugin?, plugin_kind? }`), read as it changes; nil with none.
-	function M.panel_shown(): any
-		return ui.shared("zeron.panel_shown", nil :: any):get()
-	end
-
 	function M.compose_comment(c: { file: string, line: number, note: string, to: number?, side: string?, snippet: string?, key: string?, session: string? })
 		ui.invoke(`{prefix}.compose_comment`, {
 			file = c.file,
@@ -1279,32 +1029,8 @@ return function(id: string): any
 		return ui.call(`{prefix}.draft_of`, session)
 	end
 
-	-- (Daemon, hook T1: optional `tone`, `title`, and `{ label, open }` for
-	-- a button that opens a place as `M.open` does: New Workstream's "Go there".)
-	function M.toast(
-		text: string,
-		opts: {
-			tone: ("neutral" | "info" | "success" | "warning" | "danger")?,
-			title: string?,
-			label: string?,
-			open: any?,
-		}?
-	)
-		if opts then
-			local payload: { [string]: any } = { text = text }
-			if opts.tone ~= nil then
-				payload.tone = opts.tone
-			end
-			if opts.title ~= nil then
-				payload.title = opts.title
-			end
-			if opts.label ~= nil and opts.open ~= nil then
-				payload.action = { label = opts.label, open = opts.open }
-			end
-			ui.invoke(`{prefix}.toast`, payload)
-		else
-			ui.invoke(`{prefix}.toast`, text)
-		end
+	function M.toast(text: string)
+		ui.invoke(`{prefix}.toast`, text)
 	end
 
 	made[id] = M
