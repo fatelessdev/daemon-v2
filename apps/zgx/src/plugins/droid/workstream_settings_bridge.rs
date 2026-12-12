@@ -47,11 +47,14 @@ impl Bridge {
                 .ok_or(ws::MODEL_SAVE_FAILED)?;
                 let models = list_models().await.map_err(|e| ws::model_failure(&e))?;
                 let config = ws::picked(&config, field, value.as_deref(), &models);
-                call(MUTATE, json!({ "op": "setChatConfig", "chatId": chat, "config": config })).await.map_err(|e| ws::model_failure(&e))?;
                 let params = crate::sessions::with_chats(|here, chats| session_action(chats, here, &chat, ws::apply_action(&config)));
                 if let Some(params) = params {
                     call(DROID_SESSION_ACTION, params).await.map_err(|e| ws::model_failure(&e))?;
                 }
+                call(MUTATE, json!({ "op": "setChatConfig", "chatId": chat, "config": config })).await.map_err(|e| {
+                    eprintln!("zeron-zgx: plugins: workstream settings: setChatConfig failed: {e}");
+                    ws::model_failure(&e)
+                })?;
                 Ok(Json::Null)
             }
         }
