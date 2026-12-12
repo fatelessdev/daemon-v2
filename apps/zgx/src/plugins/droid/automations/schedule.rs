@@ -25,7 +25,7 @@ mod preview;
 mod words;
 
 pub use humanize::{humanize, label};
-pub use preview::{preview, until_next};
+pub use preview::preview;
 pub use cron::{is_valid_input, to_cron};
 use cron::*;
 use humanize::*;

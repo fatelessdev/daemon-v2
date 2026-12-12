@@ -5,7 +5,6 @@
 //! these can't walk returns `None`, and isn't added (`metadata-not-removed`).
 //! Carried with its tests from the frozen GPUI app's
 //! `crates/ui/src/harness/photo_metadata.rs` (B16a); shared_upload.rs calls it.
-#![allow(dead_code)]
 
 /// `e8r`: the bytes to upload for `content_type`.
 pub fn without_metadata(bytes: &[u8], content_type: &str) -> Option<Vec<u8>> {
