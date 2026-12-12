@@ -1193,6 +1193,7 @@
       "loading": "Loading tasks",
       "empty": "No tasks yet",
       "empty_description": "Tasks show here as the Droids pick up work.",
+      "failed": "Could not load tasks",
       "no_match_title": "No tasks match these filters",
       "no_match_description": "Clear a filter to see more."
     },

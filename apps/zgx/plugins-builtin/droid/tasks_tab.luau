@@ -102,13 +102,60 @@ return function(zeron: any, droid: any, Agents: any)
 		return zeron.s(`tasks.state.{said.key}`)
 	end
 
+	-- A value kept here and in the proxy: set here, it is sent; set there,
+	-- it is followed. What comes back of what was sent is its echo, not a change.
+	local function kept(published: () -> string, send: (string) -> ()): any
+		local here = ui.use_state(published())
+		local last = here:peek()
+		local heard = last
+		local pending: { string } = {}
+		ui.effect(function()
+			local v = published()
+			if v == heard then
+				return
+			end
+			heard = v
+			local at = table.find(pending, v)
+			if at then
+				for _ = 1, at do
+					table.remove(pending, 1)
+				end
+				return
+			end
+			table.clear(pending)
+			last = v
+			here:set(v)
+		end)
+		ui.effect(function()
+			local v = here:get()
+			if v == last then
+				return
+			end
+			last = v
+			table.insert(pending, v)
+			send(v)
+		end)
+		return here
+	end
+
 	M.View = ui.component(function(props: { chat: string? }): Node
 			local chat = props.chat or ""
 			local workstream = workstream_of(chat)
 			local now = droid.tasks(workstream)
 			local panel = zeron.context("panel")
+			local function set_view(fields: { [string]: any })
+				local ws = workstream()
+				if ws then
+					droid.tasks_view(ws, fields):after(function() end, function() end)
+				end
+			end
 			local query = ui.use_state("")
-			local layout = ui.use_state("list")
+			local layout = kept(function(): string
+				local t = now()
+				return if type(t) == "table" and type(t.layout) == "string" then t.layout else "list"
+			end, function(v: string)
+				set_view({ layout = v })
+			end)
 			local open_rows = ui.use_state({} :: { [string]: boolean })
 			-- (What the person changes goes to the proxy, which lays it out:
 			-- once a change, as each answer publishes again and the
@@ -123,9 +170,6 @@ return function(zeron: any, droid: any, Agents: any)
 			end
 			ui.effect(function()
 				send("query", query:get())
-			end)
-			ui.effect(function()
-				send("layout", layout:get())
 			end)
 
 			local function has_in(list: { string }?, value: string): boolean
@@ -162,13 +206,6 @@ return function(zeron: any, droid: any, Agents: any)
 					return t.ui.descending
 				end
 				return true
-			end
-
-			local function set_view(fields: { [string]: any })
-				local ws = workstream()
-				if ws then
-					droid.tasks_view(ws, fields):after(function() end, function() end)
-				end
 			end
 
 			local function toggle_filter(field: "statuses" | "agents", value: string)
@@ -532,7 +569,9 @@ return function(zeron: any, droid: any, Agents: any)
 					local t = now()
 					if type(t) ~= "table" or t.state == "loading" then
 						return EmptyState { icon = "clipboard", title = zeron.s("tasks.list.loading"), fill = true }
-					elseif t.state == "unavailable" or t.state == "failed" or (t.count or 0) == 0 then
+					elseif t.state == "failed" then
+						return EmptyState { icon = "clipboard", title = zeron.s("tasks.list.failed"), fill = true }
+					elseif t.state == "unavailable" or (t.count or 0) == 0 then
 						return EmptyState { icon = "clipboard", title = zeron.s("tasks.list.empty"), body = zeron.s("tasks.list.empty_description"), fill = true }
 					elseif t.none and (t.query or "") ~= "" then
 						return EmptyState { icon = "search", title = zeron.s("tasks.search.no_match_title", { query = t.query }), body = zeron.s("tasks.search.no_match_description"), fill = true }
