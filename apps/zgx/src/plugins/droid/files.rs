@@ -671,7 +671,7 @@ fn shown_file(cache: &RefCell<HashMap<(String, String), String>>, id: &str, vers
         _ => return None,
     };
     let key = (id.to_string(), version.to_string());
-    if let Some(path) = cache.borrow().get(&key) {
+    if let Some(path) = cache.borrow().get(&key).filter(|p| std::path::Path::new(p.as_str()).is_file()) {
         return Some(path.clone());
     }
     let mut hasher = DefaultHasher::new();
