@@ -4,20 +4,6 @@
 //! for now; the rest when connectors land, `references/backlog.md`).
 //!
 //! Moved from the retired GPUI app (`git show b81032c7:crates/ui/src/automations/welcome.rs`).
-use std::path::Path;
-
-/// Factory's mark (`oSd`, `factory:automations:welcome-seen:v1`), kept as a
-/// file beside Zeron's other settings.
-const SEEN_FILE: &str = "automations-welcome-seen-v1";
-
-pub fn seen(data_dir: &Path) -> bool {
-    data_dir.join(SEEN_FILE).exists()
-}
-
-pub fn mark_seen(data_dir: &Path) {
-    let _ = std::fs::create_dir_all(data_dir);
-    let _ = std::fs::write(data_dir.join(SEEN_FILE), b"1");
-}
 
 /// One card: its title and body (`<term>` spans are emphasised).
 pub struct Card {
@@ -58,21 +44,6 @@ pub fn eyebrow(step: usize) -> String {
     format!("Automations · Welcome · {} of 3", step + 1)
 }
 
-/// `body` as one line of text with the byte ranges of its `<term>` spans, for
-/// drawing as a single wrapped paragraph.
-pub fn paragraph(body: &str) -> (String, Vec<std::ops::Range<usize>>) {
-    let mut text = String::new();
-    let mut terms = Vec::new();
-    for (run, term) in runs(body) {
-        let start = text.len();
-        text.push_str(&run);
-        if term {
-            terms.push(start..text.len());
-        }
-    }
-    (text, terms)
-}
-
 /// Splits `<term>…</term>` into (text, emphasised) runs.
 pub fn runs(body: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
@@ -104,9 +75,6 @@ mod tests {
             runs(&cards[1].body)[1],
             ("schedule".to_owned(), true)
         );
-        let (text, terms) = paragraph(&cards[0].body);
-        assert!(text.starts_with("An automation is a prompt plus a trigger."), "{text}");
-        assert_eq!(&text[terms[0].clone()], "automation");
         assert_eq!(eyebrow(0), "Automations · Welcome · 1 of 3");
     }
 }
