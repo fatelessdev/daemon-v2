@@ -536,6 +536,51 @@ mod tests {
             // Every message is there, so every one is found.
             prop_assert_eq!(found.len(), messages.len());
         }
+
+        /// `body` strips Zeron's instructions block and attachment list, folds
+        /// whitespace runs to single spaces, and maps the attachment-only
+        /// stand-in to empty.
+        #[test]
+        fn body_strips_wrappers_folds_whitespace_and_empties_attachment_only(
+            words in prop::collection::vec("[A-Za-z0-9]{1,8}", 1..8),
+            seps in prop::collection::vec(prop_oneof![" ", "  ", "\t", "\n", " \t\n "], 0..8),
+            lead in prop_oneof!["", " ", "\t\n"],
+            trail in prop_oneof!["", " ", "\n\t"],
+            instructions in "[A-Za-z0-9 \n_-]{0,40}",
+            attachments in "[A-Za-z0-9 /._\n-]{0,40}",
+        ) {
+            let mut w = lead;
+            for (i, word) in words.iter().enumerate() {
+                if i > 0 {
+                    w.push_str(seps.get(i - 1).map_or(" ", String::as_str));
+                }
+                w.push_str(word);
+            }
+            w.push_str(&trail);
+
+            let expected = words.join(" ");
+            prop_assert_eq!(body(&w), expected);
+
+            let with_instructions = format!("{INSTRUCTIONS_OPEN}{instructions}{INSTRUCTIONS_CLOSE}{w}");
+            prop_assert_eq!(body(&with_instructions), body(&w));
+
+            let with_attachments = format!("{w}\n\n{}{attachments}", crate::doc_host::ATTACHMENT_PROMPT_HEADER);
+            prop_assert_eq!(body(&with_attachments), body(&w));
+
+            let with_both = format!(
+                "{INSTRUCTIONS_OPEN}{instructions}{INSTRUCTIONS_CLOSE}{w}\n\n{}{attachments}",
+                crate::doc_host::ATTACHMENT_PROMPT_HEADER
+            );
+            prop_assert_eq!(body(&with_both), body(&w));
+
+            prop_assert_eq!(body(crate::doc_host::ATTACHMENT_ONLY_PROMPT), "");
+            let wrapped_attachment_only = format!(
+                "{INSTRUCTIONS_OPEN}{instructions}{INSTRUCTIONS_CLOSE}{}\n\n{}{attachments}",
+                crate::doc_host::ATTACHMENT_ONLY_PROMPT,
+                crate::doc_host::ATTACHMENT_PROMPT_HEADER
+            );
+            prop_assert_eq!(body(&wrapped_attachment_only), "");
+        }
     }
 
     #[tokio::test]
