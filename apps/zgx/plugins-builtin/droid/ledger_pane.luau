@@ -312,7 +312,7 @@ return function(zeron: any, droid: any, P: any)
 					else nil,
 				mark(working),
 				Text { name, style = "caption", tone = if named then "primary" else "tertiary", truncate = true, min_w = 0, grow = 1 },
-				ui.text { state, shrink = 0, text_size = "$font.size.xs", color = if working then SUCCESS else "$text.tertiary" },
+				ui.text { state, literal = true, shrink = 0, text_size = "$font.size.xs", color = if working then SUCCESS else "$text.tertiary" },
 			},
 		}
 	end
@@ -326,6 +326,7 @@ return function(zeron: any, droid: any, P: any)
 		if #agents > 0 then
 			count = ui.text {
 				if e.working > 0 then zeron.s("progress.working_count", { count = e.working }) else zeron.s("progress.idle"),
+				literal = true,
 				shrink = 0,
 				text_size = "$font.size.xs",
 				color = if e.working > 0 then SUCCESS else "$text.tertiary",
@@ -424,7 +425,7 @@ return function(zeron: any, droid: any, P: any)
 					gap = "$space.2",
 					section(zeron.t("progress.now")),
 					ui.div { grow = 1, h = 1, bg = "$border.subtle" },
-					ui.text { updated, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" },
+					ui.text { updated, literal = true, shrink = 0, text_size = "$font.size.xs", color = "$text.tertiary" },
 				},
 				if status_line ~= "" or summary ~= ""
 					then ui.column {

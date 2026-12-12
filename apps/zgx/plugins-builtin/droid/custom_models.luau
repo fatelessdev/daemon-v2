@@ -159,7 +159,7 @@ return function(zeron, droid, parts)
 					hover = { color = "$text.primary" },
 					on_click = close,
 					Icon { name = "alt-arrow-left", size = 14 },
-					ui.text { label, text_size = "$font.size.sm", line_height = "$font.line.sm" },
+					ui.text { label, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm" },
 				}
 			end
 			local function editable(): boolean

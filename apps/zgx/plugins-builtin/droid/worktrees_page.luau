@@ -57,7 +57,7 @@ return function(zeron, droid, parts)
 		}
 	end
 	local function note(text: any): Node
-		return ui.text { text, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
+		return ui.text { text, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary", wrap = true }
 	end
 
 	-- `lWu`: the intro, each blocker after a bullet, the branch note.
@@ -341,7 +341,7 @@ return function(zeron, droid, parts)
 				return ui.column {
 					w_full = true,
 					gap = "$space.2",
-					ui.text { title, px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", weight = "$font.weight.medium", color = "$text.secondary" },
+					ui.text { title, literal = true, px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", weight = "$font.weight.medium", color = "$text.secondary" },
 					if #items == 0 then ui.div { px = SettingsUI.inset(), note(empty) } else SettingsUI.Group(items :: any),
 				}
 			end
@@ -408,6 +408,7 @@ return function(zeron, droid, parts)
 					if type(s.chat) == "string" then
 						table.insert(sessions, ui.text {
 							s.title,
+							literal = true,
 							role = "link",
 							cursor = "pointer",
 							focusable = true,
@@ -420,7 +421,7 @@ return function(zeron, droid, parts)
 							end,
 						})
 					else
-						table.insert(sessions, ui.text { s.title, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" })
+						table.insert(sessions, ui.text { s.title, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" })
 					end
 				end
 				if #sessions == 0 then
@@ -436,8 +437,8 @@ return function(zeron, droid, parts)
 						grow = 1,
 						min_w = 0,
 						gap = "$space.2",
-						if type(w.project) == "string" then ui.text { w.project, text_size = "$font.size.sm", color = "$text.tertiary" } else nil,
-						ui.text { w.path, text_size = "$font.size.sm", line_height = "$font.line.sm", wrap = true },
+						if type(w.project) == "string" then ui.text { w.project, literal = true, text_size = "$font.size.sm", color = "$text.tertiary" } else nil,
+						ui.text { w.path, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", wrap = true },
 						ui.column { gap = "$space.1", table.unpack(sessions) },
 					},
 					Button {
@@ -463,7 +464,7 @@ return function(zeron, droid, parts)
 				return ui.column {
 					w_full = true,
 					gap = "$space.2",
-					ui.text { zeron.s(word, { total = #rows }), px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" },
+					ui.text { zeron.s(word, { total = #rows }), literal = true, px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" },
 					SettingsUI.Group(items :: any),
 				}
 			end
@@ -502,7 +503,7 @@ return function(zeron, droid, parts)
 					table.insert(repos, ui.column {
 						w_full = true,
 						gap = "$space.3",
-						ui.text { r.root, px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", weight = "$font.weight.medium" },
+						ui.text { r.root, literal = true, px = SettingsUI.inset(), text_size = "$font.size.sm", line_height = "$font.line.sm", weight = "$font.weight.medium" },
 						lifecycle("wt.ephemeral_count", r.ephemeral),
 						lifecycle("wt.persistent_count", r.persistent),
 					})
