@@ -766,7 +766,8 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
         told.borrow()
     );
     let after = app.tree();
-    assert!(after.contains("#droid-sd-override-model") && after.contains("Opus"), "chosen model stays: {after}");
+    let at = after.find("button \"Model compaction override model\"").unwrap();
+    assert!(after[at..at + 120].contains("text \"Opus\""), "chosen model stays: {after}");
     assert!(after.contains("#droid-sd-override-limit") && after.contains("\"0\""), "typed limit stays: {after}");
     app.click("role:button \"Orchestrator compaction budget\"");
     app.frames(5);
