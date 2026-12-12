@@ -781,6 +781,30 @@ fn a_workstreams_tasks_are_offered_and_laid_out_as_factorys_tasks_tab() {
     assert!(columns.windows(2).all(|w| w[0] < w[1]), "{columns:?}: {tree}");
     assert!(tree.contains("\"Nothing is waiting on you\"") && tree.contains("\"Old cleanup\""), "{tree}");
     ok(&app, &told, "board");
+
+    // Reopening the tab keeps Board and does not send layout = "list" on mount.
+    app.host.set_state("droid_migration_fixture.mode", Value::from("tab")).unwrap();
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("#droid-tasks").is_none()), "{}", app.tree());
+    app.host.set_state("droid_migration_fixture.mode", Value::from("tasks")).unwrap();
+    pump(&mut app, &play);
+    assert!(app.wait_until(|a| a.find("#droid-tasks-board").is_some()), "{}", app.tree());
+    let list_views: Vec<_> = asked(&told, "tasks_view")
+        .into_iter()
+        .filter(|v| v.get("layout").and_then(Json::as_str) == Some("list"))
+        .collect();
+    assert!(list_views.is_empty(), "reopening sent layout=list: {list_views:?}");
+    ok(&app, &told, "reopened");
+
+    // Failed listing with no cached tasks shows the failure copy instead of "No tasks yet".
+    let mut failed = play.proxy.borrow().published();
+    failed["workstreams"] = LEAD_ROWS();
+    failed["tasks"]["lead"]["state"] = json!("failed");
+    failed["tasks"]["lead"]["count"] = json!(0);
+    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&failed));
+    assert!(app.wait_until(|a| a.tree().contains("Could not load tasks")), "{}", app.tree());
+    assert!(!app.tree().contains("No tasks yet"), "{}", app.tree());
+    ok(&app, &told, "failed");
 }
 
 fn at_or(tree: &str, what: &str) -> usize {
