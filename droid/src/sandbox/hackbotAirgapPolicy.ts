@@ -8,9 +8,12 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 
+import type { z } from 'zod';
+
 import { MissionV2SessionKind } from '@factory/common/session';
 import { loopCommandNames } from '@factory/droid-core/tools/definitions/cli/constants';
 import { droidCommandToolNames } from '@factory/droid-core/tools/definitions/cli/droidCli';
+import type { HbSandboxSchema } from '@factory/droid-sdk-core/protocol/droid/schemas/client';
 import { expandTilde } from '@factory/runtime/shell/path-expansion';
 import { getFactoryDirName } from '@factory/utils/environment';
 import { scriptLogPathSegment } from '@factory/utils/messages';
@@ -116,33 +119,7 @@ const TOOLS_ROOT = '/opt/hb-tools';
  * every other airgapped session is offline with it read-only. Host tools are
  * read-only at /opt/hb-tools; nothing of the Operator's home is mounted.
  */
-export type HbSandbox = {
-  allowNetwork?: boolean;
-  cacheDir?: string;
-  toolsDir?: string;
-  hostsFile?: string;
-  /**
-   * Hackbot v7: folders bound at their own host path, so the file tools and
-   * commands see the same paths. Set either and the session's folder is no
-   * longer bound or allowed on its own.
-   */
-  readOnlyRoots?: string[];
-  writableRoots?: string[];
-  /** Hackbot v7: each command runs in its own transient scope under this user slice. */
-  cgroupSlice?: string;
-  /** Hackbot v7: a warm Cargo build folder kept across a role's candidates. */
-  cargoTargetDir?: string;
-  /** Hackbot v8: active surface (`code` | `web3` | `web` | `mobile`) exported as HB_SURFACE for CLI help filtering and inherited by workstream children. */
-  surface?: 'code' | 'web3' | 'web' | 'mobile';
-  /** Hackbot v8 transparent web proxy URL (`http://127.0.0.1:<port>`) exported as HTTP_PROXY/HTTPS_PROXY when `allowNetwork` is true. */
-  proxyUrl?: string;
-  /** Hackbot v8 combined CA bundle path mounted read-only and exported as SSL_CERT_FILE/REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE/NODE_EXTRA_CA_CERTS/AGENT_BROWSER_CA_CERT. */
-  proxyCaFile?: string;
-  /** Optional NO_PROXY override (empty string for local fixture labs so loopback goes through the proxy). */
-  proxyNoProxy?: string;
-  /** Optional isolated HB_SOCKET path (defaults to `/run/hackbot/hb.sock`). */
-  socketPath?: string;
-};
+export type HbSandbox = z.infer<typeof HbSandboxSchema>;
 
 /** What a file tool does to a path. */
 export type AirgapAccess = 'read' | 'write';
