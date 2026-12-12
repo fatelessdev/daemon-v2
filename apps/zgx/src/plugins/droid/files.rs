@@ -27,6 +27,7 @@
 //!
 //! Pure state, unit-tested here; files_bridge.rs spawns and publishes.
 
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
@@ -197,6 +198,10 @@ pub struct Files {
     /// What the highlighter knows (5.25 Q7), as the plugin sent it.
     languages: Languages,
     finds: u64,
+    /// Temp-file paths written for binary documents, cached by `(id, version)`
+    /// so `shown_file` hashes bytes once per document version instead of on
+    /// every publish.
+    shown: RefCell<HashMap<(String, String), String>>,
 }
 
 /// The shared folder of workstream `workstream` (its lead's session), from
@@ -480,7 +485,7 @@ impl Files {
         };
         let open = tab.open.as_ref().map(|open| {
             let folder = Folder { space: space.unwrap_or_default(), docs: &docs, pending, error, truncated };
-            open_view(open, &folder, folders, &self.languages, tab.reload.is_some_and(|r| space.is_some_and(|s| folders.listings(s).0 < r)))
+            open_view(open, &folder, folders, &self.languages, &self.shown, tab.reload.is_some_and(|r| space.is_some_and(|s| folders.listings(s).0 < r)))
         });
         json!({
             "space": space,
@@ -570,10 +575,17 @@ struct Folder<'a> {
 /// state (`fileState`), whether a Deleted one still shows its last version,
 /// whether it is reloading, and the document for Zeron's file viewer (5.25
 /// Q5: its states and words), none while a banner says it all.
-fn open_view(open: &Opened, folder: &Folder, folders: &Folders, languages: &Languages, reloading: bool) -> Json {
+fn open_view<'a>(
+    open: &'a Opened,
+    folder: &'a Folder<'a>,
+    folders: &'a Folders,
+    languages: &Languages,
+    shown: &RefCell<HashMap<(String, String), String>>,
+    reloading: bool,
+) -> Json {
     let space = folder.space;
-    let read_of = |d: &Document| folders.contents(space, &d.id, &d.version);
-    let last_of = |id: &str| folders.last_read(space).filter(|(last, _, _)| *last == id).map(|(_, _, contents)| contents);
+    let read_of = |d: &'a Document| folders.contents(space, &d.id, &d.version).map(|c| (d.id.as_str(), d.version.as_str(), c));
+    let last_of = |id: &str| folders.last_read(space).filter(|(last, _, _)| *last == id);
     let (state, by, id, path, read, failed, reading) = match open {
         Opened::Id { id, path, .. } => {
             let d = folder.docs.iter().find(|d| d.id == *id);
@@ -607,16 +619,16 @@ fn open_view(open: &Opened, folder: &Folder, folders: &Folders, languages: &Lang
     };
     let banner = state != "present";
     let doc = match read {
-        Some(Some(Contents::Text(text))) => Some(json!({ "path": path, "state": "ready", "text": text })),
-        Some(Some(Contents::Bytes { content_type, bytes })) => Some(json!({
+        Some((_, _, Some(Contents::Text(text)))) => Some(json!({ "path": path, "state": "ready", "text": text })),
+        Some((doc_id, doc_version, Some(Contents::Bytes { content_type, bytes }))) => Some(json!({
             "path": path,
             "state": "binary",
             "content_type": content_type,
             "size": bytes.len(),
-            "file": shown_file(content_type, bytes),
+            "file": shown_file(shown, doc_id, doc_version, content_type, bytes),
         })),
         // (Read, and nothing there: as Factory's 404 read, an error.)
-        Some(None) => Some(json!({ "path": path, "state": "error" })),
+        Some((_, _, None)) => Some(json!({ "path": path, "state": "error" })),
         None if banner => None,
         None if failed => Some(json!({ "path": path, "state": "error" })),
         None => Some(json!({ "path": path, "state": "loading" })),
@@ -633,7 +645,7 @@ fn open_view(open: &Opened, folder: &Folder, folders: &Folders, languages: &Lang
         "file_state": state,
         // (Deleted: "You're viewing its last version." with something to
         // show, else "Its contents are no longer available.")
-        "last_version": state == "deleted" && matches!(read, Some(Some(_))),
+        "last_version": state == "deleted" && matches!(read, Some((_, _, Some(_)))),
         "reloading": reloading || reading,
         "doc": doc,
         // The tree beside the file (`Goc`): every file of the folder, by
@@ -645,8 +657,9 @@ fn open_view(open: &Opened, folder: &Folder, folders: &Folders, languages: &Lang
 /// Where an image's or a PDF's bytes are shown from (B16c): a file of its
 /// own in the temp folder, named by its bytes, so Zeron's image view and
 /// the plugin's web view read it as Factory's `Foc` and `Uoc` read a blob.
-/// Written once; none for any other kind (`$oc`: "Could not show this file").
-fn shown_file(content_type: &str, bytes: &[u8]) -> Option<String> {
+/// Written once and cached by `(id, version)`; none for any other kind
+/// (`$oc`: "Could not show this file").
+fn shown_file(cache: &RefCell<HashMap<(String, String), String>>, id: &str, version: &str, content_type: &str, bytes: &[u8]) -> Option<String> {
     let ext = match content_type {
         "application/pdf" => "pdf",
         "image/png" => "png",
@@ -657,6 +670,10 @@ fn shown_file(content_type: &str, bytes: &[u8]) -> Option<String> {
         "image/bmp" => "bmp",
         _ => return None,
     };
+    let key = (id.to_string(), version.to_string());
+    if let Some(path) = cache.borrow().get(&key).filter(|p| std::path::Path::new(p.as_str()).is_file()) {
+        return Some(path.clone());
+    }
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     let dir = std::env::temp_dir().join("zeron-droid-files");
@@ -665,7 +682,9 @@ fn shown_file(content_type: &str, bytes: &[u8]) -> Option<String> {
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(&file, bytes).ok()?;
     }
-    Some(file.to_string_lossy().into_owned())
+    let path = file.to_string_lossy().into_owned();
+    cache.borrow_mut().insert(key, path.clone());
+    Some(path)
 }
 
 #[cfg(test)]
