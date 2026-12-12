@@ -756,12 +756,14 @@ mod tests {
             asks,
             gap,
             listed("req", "Req", MissionV2AgentStatus::Working, t),
+            listed("owed", "Owed", MissionV2AgentStatus::Idle, t),
         ]);
         w.broadcast.insert("busy".into(), live("executing_tool", 7));
         // Live says idle: the listing's Working no longer counts (`wcu`).
         w.broadcast.insert("stale".into(), live("idle", 9));
         // Waiting live, the request not here yet: the listing's count words it (Q8).
         w.broadcast.insert("gap".into(), live("waiting_for_tool_confirmation", 11));
+        w.broadcast.insert("owed".into(), live("awaiting_background_work", 13));
         // The live request: its own words and time win over everything.
         w.snapshot.agent_attention.insert("req".into(), zeron_proto::mission::AgentAttention::Permission);
         w.snapshot.agent_attention_summary.insert("req".into(), "Needs approval to run Execute".into());
@@ -776,6 +778,7 @@ mod tests {
         assert_eq!((of("gap").status, line(&of("gap"))), (Status::WaitingOnYou, Some(("Needs your approval".into(), false))));
         assert_eq!((of("req").status, of("req").since, line(&of("req"))), (Status::WaitingOnYou, 42, Some(("Needs approval to run Execute".into(), false))));
         assert_eq!(line(&of("busy")), Some(("Working".into(), true)));
+        assert_eq!((of("owed").status, line(&of("owed"))), (Status::Working, Some(("Working".into(), true))));
         assert_eq!(line(&of("stale")), None, "idle says nothing");
     }
 
