@@ -1457,6 +1457,67 @@ async fn a_stop_pauses_the_queue(backend: Backend) {
     ends(stream, controls).await;
 }
 
+/// A stop reaches Droid's daemon directly when no Zeron run holds the turn
+/// (`interrupt_session_on`) and ends the queued turn cancelled. Live only.
+async fn a_stop_reaches_the_daemon_without_a_run(backend: Backend) {
+    use zeron_harness::droid::{interrupt_session_on, store};
+    let s = setup(backend, "daemon_interrupt");
+    let port = daemon_port(&s);
+    let (run, controls) = answering("Yes");
+    let mut stream = s
+        .harness
+        .run(
+            s.request("Reply with exactly: READY. Use no tools.", AccessMode::FullAccess),
+            run,
+        )
+        .await
+        .unwrap();
+    let events = turn(&mut stream).await;
+    let (status, error, session) = done(&events);
+    assert_eq!(status, DoneStatus::Completed, "{error:?}");
+    let session = session.expect("the session started");
+    ends(stream, controls).await;
+
+    let mut state = store::watch(port, &session).await.unwrap();
+    let mut watched = store::watch_thread(port, &session).await.unwrap();
+    let count = if cfg!(windows) { "-n" } else { "-c" };
+    store::queue_message(
+        port,
+        &session,
+        &format!(
+            "Run `ping {count} 30 127.0.0.1` with the Execute tool and wait for it, then reply with one word."
+        ),
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(TURN, async {
+        loop {
+            if !state.borrow_and_update().tools.is_empty() {
+                return;
+            }
+            state.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("Droid started the queued turn's tool");
+
+    interrupt_session_on(port, &session).await.unwrap();
+    let view = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let view = store::thread_view(port, &session).expect("watched");
+            if !view.working && view.stopped_at.is_some() {
+                return view;
+            }
+            watched.revisions.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("the daemon interrupt ended the turn cancelled");
+    assert!(view.stopped_at.is_some(), "{view:?}");
+}
+
 /// The session store follows a session on Droid's daemon while a run drives
 /// it, as the Factory desktop app's store follows the session it shows: the
 /// session works, an Execute's output streams into its tool, a background
@@ -2108,6 +2169,12 @@ mod run {
     #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
     async fn live_a_stop_pauses_the_queue() {
         super::a_stop_pauses_the_queue(super::Backend::Live).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "real Droid: DROID_EXECUTABLE, DROID_LIVE_HOME, DROID_LIVE_MODEL; spends tokens"]
+    async fn live_a_stop_reaches_the_daemon_without_a_run() {
+        super::a_stop_reaches_the_daemon_without_a_run(super::Backend::Live).await;
     }
 
     #[tokio::test]

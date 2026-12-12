@@ -6739,7 +6739,19 @@ impl DocHost {
                         .collect();
                     sessions.cancel_sent_messages(&handle.chat_id, earlier);
                 }
+                let local =
+                    sessions.turn_in_flight(chat_id) || sessions.holds_background_work(chat_id);
                 self.interrupt_and_pause_queue(sessions, handle).await?;
+                if !local
+                    && let Some(session) = self
+                        .workspace()
+                        .and_then(|w| w.chat(chat_id).ok().flatten())
+                        .filter(crate::droid_transcript::is_droid_chat)
+                        .and_then(|chat| crate::droid_transcript::session_of(&chat))
+                    && let Err(err) = zeron_harness::droid::interrupt_session(&session).await
+                {
+                    return Ok((SessionCommandStatus::Rejected, Some(err.to_string())));
+                }
                 Ok((SessionCommandStatus::Applied, None))
             }
             SessionCommandPayload::RespondInput {
