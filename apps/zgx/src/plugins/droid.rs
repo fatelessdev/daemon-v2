@@ -517,9 +517,18 @@ pub struct Proxy<S, W, E> {
     /// The OpenCode Go allowance poll is running for this window
     /// (custom_models_bridge.rs).
     pub go_poll_started: bool,
-    /// Shared-file picture keys already lent (or known undecodable) on this
-    /// window's ScriptHost (bridge.rs `host_pictures`).
-    pub lent_images: HashMap<String, bool>,
+    /// Shared-file picture keys already lent, loading, or known undecodable on
+    /// this window's ScriptHost (bridge.rs `host_pictures`).
+    pub lent_images: HashMap<String, PictureState>,
+}
+
+/// State of a shared-file picture lent to a window's ScriptHost
+/// (bridge.rs `host_pictures`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PictureState {
+    Loading,
+    Ready,
+    Failed,
 }
 
 /// The engine's calls behind it.

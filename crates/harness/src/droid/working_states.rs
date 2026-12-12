@@ -43,6 +43,16 @@ pub async fn watch(port: u16) -> Result<BoxStream<'static, WorkingStateBroadcast
     .boxed())
 }
 
+/// Display working state for the roster: `idle` paired with
+/// `awaiting_background_work` folds to `"awaiting_background_work"`, else the
+/// reported state unchanged (Droid 1.28.0 `decodeDisplayState`).
+pub(super) fn decode_display_state(state: &str, activity: Option<&str>) -> String {
+    match (state, activity) {
+        ("idle", Some("awaiting_background_work")) => "awaiting_background_work".to_owned(),
+        _ => state.to_owned(),
+    }
+}
+
 /// The working-state change a daemon frame carries, if it is one.
 fn change(frame: &Value, now_ms: i64) -> Option<WorkingStateBroadcast> {
     if frame["type"] != "notification" || frame["method"] != super::daemon_client::SESSION_NOTIFICATION {
@@ -56,7 +66,7 @@ fn change(frame: &Value, now_ms: i64) -> Option<WorkingStateBroadcast> {
     Some(WorkingStateBroadcast {
         session_id: params["sessionId"].as_str().filter(|s| !s.is_empty())?.to_owned(),
         activity: WorkerActivity {
-            state: notification["newState"].as_str()?.to_owned(),
+            state: decode_display_state(notification["newState"].as_str()?, notification["activity"].as_str()),
             changed_at_ms: now_ms,
         },
     })
@@ -77,12 +87,27 @@ mod tests {
 
     #[test]
     fn a_working_state_broadcast_is_a_change_stamped_on_arrival() {
-        let change = change(&frame(json!({"type": "droid_working_state_changed", "newState": "executing_tool"})), 42);
+        let got = change(&frame(json!({"type": "droid_working_state_changed", "newState": "executing_tool"})), 42);
         assert_eq!(
-            change,
+            got,
             Some(WorkingStateBroadcast {
                 session_id: "agent-1".into(),
                 activity: WorkerActivity { state: "executing_tool".into(), changed_at_ms: 42 },
+            })
+        );
+        let awaiting = change(
+            &frame(json!({
+                "type": "droid_working_state_changed",
+                "newState": "idle",
+                "activity": "awaiting_background_work",
+            })),
+            43,
+        );
+        assert_eq!(
+            awaiting,
+            Some(WorkingStateBroadcast {
+                session_id: "agent-1".into(),
+                activity: WorkerActivity { state: "awaiting_background_work".into(), changed_at_ms: 43 },
             })
         );
     }

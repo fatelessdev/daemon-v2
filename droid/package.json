@@ -3,16 +3,17 @@
   "version": "1.28.0",
   "private": true,
   "type": "module",
-  "description": "Factory Droid CLI 1.0.0, rebuilt from its recovered source, with daemon's changes on top.",
+  "description": "Factory Droid CLI 1.28.0, rebuilt from its recovered source, with daemon's changes on top.",
   "packageManager": "bun@1.4.5",
   "engines": {
-    "bun": "1.4.4"
+    "bun": "1.4.5"
   },
   "workspaces": [
     "packages/*"
   ],
   "scripts": {
     "start": "bun src/index.ts",
+    "test": "bun scripts/stub-natives.ts && bun test",
     "build": "bun scripts/build.ts",
     "natives": "bun scripts/natives.ts",
     "check:deps": "bun scripts/check-dependencies.ts",
@@ -112,7 +113,7 @@
     "zod-to-json-schema": "3.25.2"
   },
   "devDependencies": {
-    "@types/bun": "1.4.4",
+    "@types/bun": "1.4.5",
     "@types/hast": "3.0.5",
     "@types/mdast": "4.0.4",
     "@types/react": "19.3.0",

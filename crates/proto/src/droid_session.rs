@@ -498,6 +498,9 @@ pub struct ReturnedDraft {
 /// A Droid chat's autonomy level, kept in its config's model options: Zeron's
 /// three access modes can't say Medium.
 pub const AUTONOMY_OPTION: &str = "droidAutonomy";
+/// A Droid chat's Script mode choice (`on` / `off`), kept in its config's
+/// model options.
+pub const SCRIPT_MODE_OPTION: &str = "scriptMode";
 /// The model a Droid chat plans with in Spec mode (`specModeModelId`), and
 /// its reasoning effort.
 pub const SPEC_MODEL_OPTION: &str = "droidSpecModel";

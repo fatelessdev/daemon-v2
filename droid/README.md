@@ -19,12 +19,12 @@ A new Droid release is imported on `droid/upstream` and merged into
 `daemon/droid`, the same way zeron upstream is merged. Git then shows Factory's
 changes and ours apart.
 
-Imports so far: 1.0.0, then 1.27.0 directly. The releases between were
-skipped: an import replaces Factory's whole tree (`import-upstream.ts`), so
-importing each one would end on the same files. 1.27.0 was imported from the
-Windows extract with the Linux release binary's module graph, which supplies
-the two Linux-only sources and the assets; the Windows binary gives the same
-tree apart from asset line endings.
+Imports so far: 1.0.0, then 1.27.0 directly, then 1.28.0. The releases between
+1.0.0 and 1.27.0 were skipped: an import replaces Factory's whole tree
+(`import-upstream.ts`), so importing each one would end on the same files.
+1.27.0 was imported from the Windows extract with the Linux release binary's
+module graph, which supplies the two Linux-only sources and the assets; the
+Windows binary gives the same tree apart from asset line endings.
 
 `.gitattributes` stores Factory's files byte for byte (`* -text`), so
 imports diff exactly. The files this repo adds (`scripts/`, the manifests,
@@ -49,14 +49,14 @@ droid/
 
 ## Build
 
-Droid 1.27.0 was compiled with Bun 1.4.5, and the build refuses any other
+Droid 1.28.0 was compiled with Bun 1.4.5, and the build refuses any other
 version (`bun upgrade --version 1.4.5`).
 
 ```bash
 bun install
-bun scripts/natives.ts "<droid-re>/runtime/bin/1.27.0-linux/droid"
-bun scripts/reconstruct.ts "<droid-re>/extracted/1.27.0"   # after importing a release
-bun scripts/check-dependencies.ts "<droid-re>/extracted/1.27.0"
+bun scripts/natives.ts "<droid-re>/runtime/bin/1.28.0-linux/droid"
+bun scripts/reconstruct.ts "<droid-re>/extracted/1.28.0"   # after importing a release
+bun scripts/check-dependencies.ts "<droid-re>/extracted/1.28.0"
 bun scripts/build.ts
 ```
 
@@ -71,9 +71,17 @@ missing natives. `build.ts` writes `dist/droid`.
 
 `bun src/index.ts` runs Droid from source without building.
 
+### Tests
+
+On a clean clone, run `bun install`, then `bun run test`. The `test` script
+runs `scripts/stub-natives.ts` first to create empty placeholders for the
+embedded files under `src/generated/` (without overwriting real natives), so
+the test suite runs with no Factory release. Building `dist/droid` still
+requires staging real natives with `scripts/natives.ts`.
+
 ### How this build differs from Factory's
 
-`scripts/build.ts` uses the build-time values compiled into Factory's 1.27.0
+`scripts/build.ts` uses the build-time values compiled into Factory's 1.28.0
 (`FACTORY_RELEASE_DEFINES`), except for three in `HARNESS_DEFINES`:
 
 - **Auto-update off.** Otherwise Factory's updater would replace this build
@@ -143,6 +151,7 @@ Behaviour changes in Factory's code (commits on `daemon/droid`):
 | --- | --- |
 | `build.ts` | Compiles `dist/droid.exe`. |
 | `natives.ts` | Stages the embedded native binaries from an extracted release. |
+| `stub-natives.ts` | Creates empty placeholders under `src/generated/` for clean-clone tests without overwriting real natives. |
 | `import-upstream.ts` | Replaces Factory's files with one release's (on `droid/upstream` only). |
 | `reconstruct.ts` | Regenerates the modules the sourcemaps don't carry (below). |
 | `check-dependencies.ts` | Compares installed npm packages with the release's bundled copies, file by file; writes patches. |

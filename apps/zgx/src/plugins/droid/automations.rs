@@ -23,15 +23,9 @@ use zeron_proto::automation::{AutomationHistory, AutomationListing, AutomationRu
 
 use super::{Answer, Asked};
 
-// (Copied whole: what no surface reads, the welcome's "seen" file (a
-// `zeron.store` key on zgx, deviation 66) and the like, stays as copied.)
-#[allow(dead_code)]
 pub mod model;
-#[allow(dead_code)]
 pub mod schedule;
-#[allow(dead_code)]
 pub mod templates;
-#[allow(dead_code)]
 pub mod welcome;
 
 use model::{Chip, Outcome, PaneStatus, Row, RunStats, Status, TitleSort, Tone, TriggerFilter};

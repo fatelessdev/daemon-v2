@@ -275,6 +275,7 @@ The testing policy is on `daemon/droid` (AGENTS.md "Tests"; proptest and fast-ch
 | `briefs/B6-in-app-check.md` | The in-app check's method and evidence rules (run 1 of B5/B6); the template for the round's final check | The planning session |
 | `reference/README.md` | The rules for builders' references | The planning session |
 | `reference/zgx-plugin-ui.md` | zgx's `ds` components, plugin SDK, page layouts; timers inside effects, burst tests, the design lint and a relaunch in page tests (R41) | From keep-files |
+| `reference/zgx-theming.md` | Zeron theming: standard and `zeron.*` tokens, `crates/theme`, host/palette wiring, material/glass, MCP theme tools, and plugin colour rules | From live code |
 | `reference/zgx-droid-proxy.md` | The Droid proxy's read code, actions, published shape | From keep-files |
 | `reference/zgx-droid-session-watch.md` | B7: the session watch, `chat.turn_word`, the turn foot hook, `OWN_ACTIONS`; B28a's loops pill | From B7's keep-file |
 | `reference/droid-background-tasks.md` | B9: Zeron's task-list surface and Droid's driver pieces | From B9's keep-file |

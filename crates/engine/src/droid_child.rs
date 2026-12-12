@@ -3,7 +3,7 @@
 //! to that session (docs/adr/0004). The desktop app opens any session id on
 //! its one session page (`o7e`); in Daemon that page is a chat, so the child
 //! gets a chat row the first time it's opened, and the same row after that.
-use zeron_proto::droid_session::{AUTONOMY_OPTION, Autonomy, DroidSessionSettings};
+use zeron_proto::droid_session::{AUTONOMY_OPTION, Autonomy, DroidSessionSettings, SCRIPT_MODE_OPTION};
 use zeron_proto::{Chat, ChatConfig, HarnessId};
 
 /// The child chat already bound to `session` under `parent`, if there is one
@@ -23,6 +23,7 @@ pub(crate) fn child_config(parent: &Chat) -> Option<ChatConfig> {
     let mut config = parent.config.clone()?;
     config.harness = HarnessId::Droid;
     config.model_options.remove(zeron_proto::mission::MISSION_MODE_OPTION);
+    config.model_options.remove(SCRIPT_MODE_OPTION);
     config.plan = false;
     Some(config)
 }
@@ -108,13 +109,14 @@ mod tests {
         let mut lead = chat("lead", None, None);
         let mut config: ChatConfig = serde_json::from_value(serde_json::json!({
             "harness": zeron_proto::DROID_SLUG, "model": "m", "reasoning": null, "sandbox": "workspace-write",
-            "modelOptions": {"missionMode": "v2", "autonomy": "high"}, "plan": true,
+            "modelOptions": {"missionMode": "v2", "autonomy": "high", "scriptMode": "on"}, "plan": true,
         }))
         .expect("config");
         config.plan = true;
         lead.config = Some(config);
         let child = child_config(&lead).expect("config");
         assert!(!zeron_proto::mission::mission_v2(&child.model_options));
+        assert!(!child.model_options.contains_key(SCRIPT_MODE_OPTION));
         assert_eq!(child.model_options.get("autonomy"), Some(&serde_json::json!("high")));
         assert_eq!(child.model.as_deref(), Some("m"));
         assert!(!child.plan);
