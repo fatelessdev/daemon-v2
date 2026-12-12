@@ -270,6 +270,19 @@ pub async fn answer_question_on(
     store::answer(port, session, request, answers).await
 }
 
+/// Stop a session's turn on Droid's daemon when no Zeron run holds it.
+/// Idempotent on an idle session.
+pub async fn interrupt_session(session: &str) -> Result<(), HarnessError> {
+    interrupt_session_on(daemon_client::port(&Default::default()), session).await
+}
+
+/// [`interrupt_session`] on the daemon on `port`.
+pub async fn interrupt_session_on(port: u16, session: &str) -> Result<(), HarnessError> {
+    store::call(port, "daemon.interrupt_session", json!({"sessionId": session}))
+        .await
+        .map(drop)
+}
+
 /// A person's image in a watched session, by its part's id: (media type,
 /// base64 data).
 pub fn thread_image(session: &str, part: &str) -> Option<(String, String)> {
