@@ -7280,6 +7280,43 @@ export class SessionService implements SessionLike {
     setSecureFilePermissionsSync(sessionPath);
   }
 
+  // Daemon (Hackbot ADR-0003): kept in the session's own settings file,
+  // never in the user's settings, so a load restores them.
+  private static daemonInitialSettings(
+    initialSettings?: CreateSessionInitialSettings
+  ) {
+    return {
+      ...(initialSettings?.allowedSkills !== undefined && {
+        allowedSkills: [...initialSettings.allowedSkills],
+      }),
+      ...(initialSettings?.droidShieldEnabled !== undefined && {
+        droidShieldEnabled: initialSettings.droidShieldEnabled,
+      }),
+      ...(initialSettings?.sandboxProfile !== undefined && {
+        sandboxProfile: initialSettings.sandboxProfile,
+        ...(initialSettings.hbCapToken !== undefined && {
+          hbCapToken: initialSettings.hbCapToken,
+        }),
+        ...(initialSettings.hbSandbox !== undefined && {
+          hbSandbox: initialSettings.hbSandbox,
+        }),
+        ...(initialSettings.hbStopHook !== undefined && {
+          hbStopHook: initialSettings.hbStopHook,
+        }),
+        ...(initialSettings.hbPreCompactHook !== undefined && {
+          hbPreCompactHook: initialSettings.hbPreCompactHook,
+        }),
+      }),
+      ...(initialSettings?.orchestratorCompactionTokenLimit !== undefined && {
+        orchestratorCompactionTokenLimit:
+          initialSettings.orchestratorCompactionTokenLimit,
+      }),
+      ...(initialSettings?.workstreamProfile !== undefined && {
+        workstreamProfile: initialSettings.workstreamProfile,
+      }),
+    };
+  }
+
   /**
    * Whether a create of `sessionId` in `cwd` may run: the transcript it
    * opens instead of writing one, null when it writes one, or the refusal it
@@ -7603,6 +7640,10 @@ export class SessionService implements SessionLike {
         this.sessionSettings.standardModelsToRestoreWhenUsageIsAvailable =
           initialSettings.standardModelsToRestoreWhenUsageIsAvailable;
       }
+      Object.assign(
+        this.sessionSettings,
+        SessionService.daemonInitialSettings(initialSettings)
+      );
       if (
         requireAllowedInitialModels.model ||
         requireAllowedInitialModels.specModeModel ||
@@ -8038,36 +8079,7 @@ export class SessionService implements SessionLike {
         standardModelsToRestoreWhenUsageIsAvailable:
           initialSettings.standardModelsToRestoreWhenUsageIsAvailable,
       }),
-      // Daemon (Hackbot ADR-0003): kept in the session's own settings file,
-      // never in the user's settings, so a load restores them.
-      ...(initialSettings?.allowedSkills !== undefined && {
-        allowedSkills: [...initialSettings.allowedSkills],
-      }),
-      ...(initialSettings?.droidShieldEnabled !== undefined && {
-        droidShieldEnabled: initialSettings.droidShieldEnabled,
-      }),
-      ...(initialSettings?.sandboxProfile !== undefined && {
-        sandboxProfile: initialSettings.sandboxProfile,
-        ...(initialSettings.hbCapToken !== undefined && {
-          hbCapToken: initialSettings.hbCapToken,
-        }),
-        ...(initialSettings.hbSandbox !== undefined && {
-          hbSandbox: initialSettings.hbSandbox,
-        }),
-        ...(initialSettings.hbStopHook !== undefined && {
-          hbStopHook: initialSettings.hbStopHook,
-        }),
-        ...(initialSettings.hbPreCompactHook !== undefined && {
-          hbPreCompactHook: initialSettings.hbPreCompactHook,
-        }),
-      }),
-      ...(initialSettings?.orchestratorCompactionTokenLimit !== undefined && {
-        orchestratorCompactionTokenLimit:
-          initialSettings.orchestratorCompactionTokenLimit,
-      }),
-      ...(initialSettings?.workstreamProfile !== undefined && {
-        workstreamProfile: initialSettings.workstreamProfile,
-      }),
+      ...SessionService.daemonInitialSettings(initialSettings),
       ...(sessionFusion === true && { fusion: true }),
       ...(tags ? { tags } : {}),
       // The lists saved at its birth, or named since.
@@ -8530,6 +8542,7 @@ export class SessionService implements SessionLike {
         standardModelsToRestoreWhenUsageIsAvailable:
           initialSettings.standardModelsToRestoreWhenUsageIsAvailable,
       }),
+      ...SessionService.daemonInitialSettings(initialSettings),
       ...(initialSettings?.fusion === true && { fusion: true }),
       ...(tags !== undefined && { tags }),
       ...sessionToolLists({ enabledToolIds, disabledToolIds, restrictToolIds }),
