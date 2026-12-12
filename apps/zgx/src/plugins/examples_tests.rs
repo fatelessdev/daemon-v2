@@ -3627,20 +3627,10 @@ zeron.toast("bad", { tone = "bogus" :: any })
 
 #[test]
 fn sdk_copies_match_canonical() {
+    // Only droid uses Daemon's SDK extensions; the other plugin copies stay
+    // upstream's bytes, and packaging stamps the canonical SDK over them.
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let canonical = std::fs::read(root.join("plugins-sdk/zeron.luau")).unwrap();
-    let mut seen = 0;
-    let mut stale = Vec::new();
-    for group in ["plugins-builtin", "plugins-dev"] {
-        for entry in std::fs::read_dir(root.join(group)).unwrap().flatten() {
-            let copy = entry.path().join("zeron.luau");
-            let Ok(bytes) = std::fs::read(&copy) else { continue };
-            seen += 1;
-            if bytes != canonical {
-                stale.push(copy.strip_prefix(root).unwrap().display().to_string());
-            }
-        }
-    }
-    assert!(seen >= 14, "expected the SDK in every builtin and example, found {seen}");
-    assert!(stale.is_empty(), "stale SDK copies (re-copy plugins-sdk/zeron.luau): {stale:?}");
+    let droid = std::fs::read(root.join("plugins-builtin/droid/zeron.luau")).unwrap();
+    assert_eq!(droid, canonical, "stale SDK copy in plugins-builtin/droid/zeron.luau (re-copy plugins-sdk/zeron.luau)");
 }

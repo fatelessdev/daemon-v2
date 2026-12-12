@@ -67,6 +67,7 @@ Rules for this file (the user, 2026-11-10):
 - [niri-blur-race](#niri-blur-race): niri 26.04 (8ed0da4) keeps a window's old blur when the change arrives while a frame is in flight; Settings → Glass picks hit it, a relaunch applies them
 - [droid-update-2026-12](#droid-update-2026-12): The Droid 1.28.0 update, merged into daemon/droid 2026-12-05 before the user's in-app try (their call); the user confirmed the thread choices in deviation 256
 - [stitch-loop-audit](#stitch-loop-audit): Auditing the Stitch Loop software factory's issues (2026-12-10): one fresh Sonnet-high agent per issue, a fixed brief, runnable checks; state in stitch-loop/audit/PROGRESS.md
+- [plugin-sdk-copies](#plugin-sdk-copies): Daemon's SDK hooks live only in plugins-sdk/zeron.luau and droid's copy; the other 16 plugin copies stay upstream bytes
 
 ## pwsh7-audit-gate
 
@@ -865,3 +866,12 @@ Later on 2026-12-10, the user's goal: Stitch does all the heavy work (code, reba
   - Don't review a PR before commenting: post the audit findings first, and review only after Stitch pushes its fixes (PR #1 got a push and a reply about 5 minutes after the comment).
 - Reviews run in the worktree `../daemon-train`. It reuses the main checkout's cargo targets through `CARGO_TARGET_DIR`, and has links to `references/re/*-re` and `stitch-loop`. The brief is `stitch-loop/audit/REVIEW-BRIEF.md`.
 - Wave 1 merged on 2026-12-11 (all 18 PRs, head 4429967f1): `stitch-loop/audit/train/merge.sh <pr>` squash-merges a PR pinned to its head, with a `Verified:` line. When several PRs add the same deviation row, merge base into the later PR branch and renumber its row (that time: 258, 259, 260). `references/factory-deviations.md` has CRLF line endings, so edit it with `newline=''` or the whole file shows as changed. 2.7, 2.8 and 3.9 have patched specs (`train/specs/`) and still need Start in the Stitch UI; the links are in `train/specs/START-LINKS.md`.
+
+## plugin-sdk-copies
+
+*project*
+
+2026-12-12: Daemon's SDK hooks live only in `apps/zgx/plugins-sdk/zeron.luau` and `apps/zgx/plugins-builtin/droid/zeron.luau`. The other 16 plugin copies (`plugins-builtin/{git,github,parallax-scenes}` and the 13 under `plugins-dev`) stay upstream bytes; `sdk_copies_match_canonical` checks only droid's copy, and packaging stamps the canonical SDK over each plugin at package time.
+
+**Why:** copying Daemon's SDK edits into all 16 upstream plugins added ~4,800 redundant diff lines and caused merge noise even though none of those plugins uses a Daemon extension.
+**How to apply:** on an upstream SDK change, take upstream for the 16 plugin copies, resolve `apps/zgx/plugins-sdk/zeron.luau` once, and `cp apps/zgx/plugins-sdk/zeron.luau apps/zgx/plugins-builtin/droid/zeron.luau`.
