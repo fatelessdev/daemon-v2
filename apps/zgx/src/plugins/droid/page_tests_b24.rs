@@ -721,3 +721,446 @@ fn a_hackbot_hq_team_is_marked_in_its_rows_composers_and_leads_panel() {
     assert_eq!(app.error(), None);
     assert!(heard(&told, "problem").is_empty(), "{:?}", told.borrow());
 }
+
+#[test]
+#[ignore = "a measurement: cargo test --release --locked --features beta --bin zeron-zgx droid_publish_measured -- --ignored --nocapture"]
+fn droid_publish_measured() {
+    use std::collections::HashMap;
+    use std::time::Instant;
+    use zeron_proto::mission::{FeatureStatus, FeatureSuccessState, MissionFeature, MissionSnapshot, MissionState, ProgressLogEntry, WorkerStateInfo};
+    use super::shared_folder::{Listed, Pace};
+    use super::{Proxy, tasks};
+
+    let told = Told::default();
+    let app = page_in("droid_missions_fixture.luau", told, Rc::new(|_| Ok(Json::Null)), Rc::new(|_| Ok(Json::Null)));
+
+    let mut proxy: Proxy<zgx_script::Shared, (), ()> = Proxy::default();
+    let shared = app.host.shared("plugin.droid.droid", json_value(&json!({})));
+    proxy.shared.insert("droid".into(), shared);
+    proxy.watching.insert("droid".into());
+
+    // 5 workstreams with 8 agents each, plus chats for leads, agents, mission orchestrator, and 20 workers.
+    let mut listing = Vec::new();
+    let mut chats = Vec::new();
+    for w in 0..5 {
+        let ws = format!("ws-{w}");
+        let lead_chat = format!("lead-{w}");
+        let space = format!("space-{w}");
+        chats.push(json!({
+            "id": lead_chat,
+            "deviceId": "d",
+            "title": format!("Workstream {w}"),
+            "archived": false,
+            "createdAt": "2026-12-12T10:00:00Z",
+            "lastMessageAt": "2026-12-12T11:00:00Z",
+            "harnessSessionId": ws,
+            "parentChatId": null,
+            "config": { "modelOptions": { "missionMode": "v2" } },
+        }));
+        let mut agents = Vec::new();
+        for a in 0..8 {
+            let sid = format!("agent-{w}-{a}");
+            agents.push(json!({
+                "sessionId": sid,
+                "title": format!("Agent {w}.{a}"),
+                "status": if a % 3 == 0 { "working" } else { "idle" },
+                "updatedAt": "2026-12-12T10:30:00Z",
+            }));
+            chats.push(json!({
+                "id": format!("agent-chat-{w}-{a}"),
+                "deviceId": "d",
+                "title": format!("Agent {w}.{a}"),
+                "archived": false,
+                "createdAt": "2026-12-12T10:05:00Z",
+                "harnessSessionId": sid,
+                "parentChatId": lead_chat,
+                "config": null,
+            }));
+        }
+        listing.push(json!({
+            "sessionId": ws,
+            "title": format!("Workstream {w}"),
+            "cwd": format!("/repo/ws-{w}"),
+            "updatedAt": "2026-12-12T11:00:00Z",
+            "spaceId": space,
+            "agents": agents,
+        }));
+        let _ = proxy.roster.show("droid", &ws, true, Some(&lead_chat));
+    }
+
+    // One shown mission with 20 workers.
+    chats.push(json!({
+        "id": "m-chat",
+        "deviceId": "d",
+        "title": "Benchmark mission",
+        "archived": false,
+        "createdAt": "2026-12-12T09:00:00Z",
+        "harnessSessionId": "m-root",
+        "parentChatId": null,
+        "config": { "modelOptions": { "missionMode": "on" } },
+    }));
+    let mut features = Vec::new();
+    let mut worker_session_ids = Vec::new();
+    let mut worker_states = std::collections::BTreeMap::new();
+    let mut progress_log = Vec::new();
+    for k in 0..20 {
+        let wid = format!("mw-{k}");
+        let fid = format!("feat-{k}");
+        let done = k < 12;
+        chats.push(json!({
+            "id": format!("mw-chat-{k}"),
+            "deviceId": "d",
+            "title": format!("Worker #{}: {fid}", k + 1),
+            "archived": false,
+            "createdAt": "2026-12-12T09:05:00Z",
+            "harnessSessionId": wid,
+            "parentChatId": "m-chat",
+            "childKind": "worker",
+            "config": null,
+        }));
+        worker_session_ids.push(wid.clone());
+        worker_states.insert(
+            wid.clone(),
+            WorkerStateInfo {
+                started_at: format!("2026-12-12T09:{:02}:00Z", k),
+                completed_at: done.then(|| format!("2026-12-12T09:{:02}:30Z", k + 1)),
+                exit_code: done.then_some(0),
+            },
+        );
+        features.push(MissionFeature {
+            id: fid.clone(),
+            description: format!("Implement feature {k}"),
+            status: if done { FeatureStatus::Completed } else { FeatureStatus::InProgress },
+            skill_name: if k % 5 == 4 { "scrutiny-validator".into() } else { "worker".into() },
+            preconditions: Vec::new(),
+            expected_behavior: Vec::new(),
+            fulfills: None,
+            milestone: Some(format!("milestone-{}", k / 5)),
+            worker_session_ids: Some(vec![wid.clone()]),
+            current_worker_session_id: (!done).then(|| wid.clone()),
+            completed_worker_session_id: done.then(|| wid.clone()),
+        });
+        progress_log.push(ProgressLogEntry::WorkerStarted {
+            timestamp: format!("2026-12-12T09:{:02}:00Z", k),
+            worker_session_id: wid.clone(),
+            spawn_id: format!("sp-{k}"),
+            feature_id: Some(fid.clone()),
+            model_id: None,
+            substituted_from_model_id: None,
+        });
+        if done {
+            progress_log.push(ProgressLogEntry::WorkerCompleted {
+                timestamp: format!("2026-12-12T09:{:02}:30Z", k + 1),
+                worker_session_id: wid,
+                feature_id: fid,
+                success_state: FeatureSuccessState::Success,
+                return_to_orchestrator: false,
+                commit_id: None,
+                repo_path: None,
+                exit_code: 0,
+                validators_passed: None,
+                handoff: None,
+            });
+        }
+    }
+    let snapshot = MissionSnapshot {
+        state: MissionState::Running,
+        title: Some("Benchmark mission".into()),
+        working_directory: Some("/repo/mission".into()),
+        features,
+        worker_session_ids,
+        worker_states,
+        progress_log,
+        ..Default::default()
+    };
+
+    proxy.chats_read(Some("d"), &Json::Array(chats));
+    let list_ticket = proxy.read_wanted().expect("listing ticket");
+    proxy.read_answered(list_ticket, Some(Json::Array(listing)));
+
+    let watches = proxy.missions.show("droid", "m-chat", true);
+    let m_ticket = watches.tries[0].ticket;
+    proxy.missions.heard("m-chat", m_ticket, &serde_json::to_value(&snapshot).unwrap(), |_| false);
+
+    // 100 task documents on a shown Tasks tab (ws-0 / space-0).
+    proxy.tasks.show("droid", "ws-0", true);
+    let wanted = HashMap::from([("space-0".to_string(), Pace::Shown)]);
+    proxy.folders.read_only(tasks::READER, &wanted, tasks::picks);
+    let f_ticket = proxy.folders.list_wanted("space-0").expect("folder ticket");
+    let statuses = ["todo", "in_progress", "in_review", "done", "canceled"];
+    let mut docs = Vec::new();
+    let mut bodies = HashMap::new();
+    for i in 0..100 {
+        let id = format!("t-{i:03}");
+        let doc_id = format!("doc-{i:03}");
+        docs.push(json!({
+            "id": doc_id,
+            "path": format!("tasks/{id}/task.json"),
+            "version": "1",
+            "retiredAt": null,
+            "file": null,
+            "updatedAt": format!("2026-12-12T10:{:02}:{:02}Z", i / 60, i % 60),
+        }));
+        let body = json!({
+            "id": id,
+            "title": format!("Task {i}: wire up component {i}"),
+            "notes": format!("Detailed notes for task {i} covering workstream ws-0"),
+            "status": statuses[i % statuses.len()],
+            "created_at": format!("2026-12-12T08:{:02}:{:02}Z", i / 60, i % 60),
+            "links": [
+                { "session_id": format!("agent-0-{}", i % 8) },
+                { "document": { "path": format!("docs/spec-{i}.md"), "label": format!("Spec {i}") } },
+            ],
+        });
+        bodies.insert(doc_id, body.to_string());
+    }
+    let Listed::Done { reads, .. } = proxy.folders.listed("space-0", f_ticket, Some(&json!({ "documents": docs, "truncated": false }))) else {
+        panic!("expected Listed::Done");
+    };
+    assert_eq!(reads.len(), 100);
+    for r in reads {
+        let body = bodies.get(&r.id).expect("body");
+        proxy.folders.read_landed("space-0", &r.id, &r.version, r.ticket, Some(&json!({ "text": body })));
+    }
+    let check = proxy.published();
+    assert_eq!(check["tasks"]["ws-0"]["count"], json!(100), "all 100 tasks parsed");
+    assert_eq!(check["tasks"]["ws-0"]["unreadable"], json!(0), "no unreadable tasks");
+    assert_eq!(check["mission"]["m-chat"]["state"], json!("ready"), "mission ready");
+    assert_eq!(check["workstreams"].as_array().map(Vec::len), Some(5), "5 workstreams");
+
+    let droid = RefCell::new(proxy);
+    // Warm up.
+    for _ in 0..5 {
+        super::bridge::publish(&app.host, &droid, |p| p == "droid");
+    }
+    const RUNS: usize = 50;
+    let mut total_ms = 0.0f64;
+    let mut worst_ms = 0.0f64;
+    for _ in 0..RUNS {
+        let t0 = Instant::now();
+        super::bridge::publish(&app.host, &droid, |p| p == "droid");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        total_ms += ms;
+        if ms > worst_ms {
+            worst_ms = ms;
+        }
+    }
+    let mean_ms = total_ms / RUNS as f64;
+    eprintln!("DROID_PUBLISH_MEASURED runs={RUNS} mean={mean_ms:.3}ms worst={worst_ms:.3}ms");
+}
+
+mod publish_idempotence {
+    use super::*;
+    use proptest::prelude::*;
+    use std::collections::{BTreeMap, HashMap};
+    use zeron_proto::mission::{FeatureStatus, FeatureSuccessState, MissionFeature, MissionSnapshot, MissionState, ProgressLogEntry, WorkerStateInfo};
+    use super::super::shared_folder::{Listed, Pace};
+    use super::super::{Proxy, tasks};
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn publishing_twice_with_identical_inputs_gives_identical_json(
+            n_ws in 1usize..=3,
+            n_agents in 1usize..=4,
+            n_tasks in 0usize..=10,
+            n_workers in 1usize..=6,
+            mission_running in any::<bool>(),
+            task_statuses in prop::collection::vec(0usize..5, 10),
+        ) {
+            let now_ms: i64 = 1_797_100_000_000;
+            let mut proxy: Proxy<(), (), ()> = Proxy::default();
+            proxy.watching.insert("droid".into());
+
+            let mut listing = Vec::new();
+            let mut chats = Vec::new();
+            for w in 0..n_ws {
+                let ws = format!("ws-{w}");
+                let lead_chat = format!("lead-{w}");
+                let space = format!("space-{w}");
+                chats.push(json!({
+                    "id": lead_chat,
+                    "deviceId": "d",
+                    "title": format!("Workstream {w}"),
+                    "archived": false,
+                    "createdAt": "2026-12-12T10:00:00Z",
+                    "lastMessageAt": "2026-12-12T11:00:00Z",
+                    "harnessSessionId": ws,
+                    "parentChatId": null,
+                    "config": { "modelOptions": { "missionMode": "v2" } },
+                }));
+                let mut agents = Vec::new();
+                for a in 0..n_agents {
+                    let sid = format!("agent-{w}-{a}");
+                    agents.push(json!({
+                        "sessionId": sid,
+                        "title": format!("Agent {w}.{a}"),
+                        "status": if a % 2 == 0 { "working" } else { "idle" },
+                        "updatedAt": "2026-12-12T10:30:00Z",
+                    }));
+                    chats.push(json!({
+                        "id": format!("agent-chat-{w}-{a}"),
+                        "deviceId": "d",
+                        "title": format!("Agent {w}.{a}"),
+                        "archived": false,
+                        "createdAt": "2026-12-12T10:05:00Z",
+                        "harnessSessionId": sid,
+                        "parentChatId": lead_chat,
+                        "config": null,
+                    }));
+                }
+                listing.push(json!({
+                    "sessionId": ws,
+                    "title": format!("Workstream {w}"),
+                    "cwd": format!("/repo/ws-{w}"),
+                    "updatedAt": "2026-12-12T11:00:00Z",
+                    "spaceId": space,
+                    "agents": agents,
+                }));
+                let _ = proxy.roster.show("droid", &ws, true, Some(&lead_chat));
+            }
+
+            chats.push(json!({
+                "id": "m-chat",
+                "deviceId": "d",
+                "title": "Mission",
+                "archived": false,
+                "createdAt": "2026-12-12T09:00:00Z",
+                "harnessSessionId": "m-root",
+                "parentChatId": null,
+                "config": { "modelOptions": { "missionMode": "on" } },
+            }));
+            let mut features = Vec::new();
+            let mut worker_session_ids = Vec::new();
+            let mut worker_states = BTreeMap::new();
+            let mut progress_log = Vec::new();
+            for k in 0..n_workers {
+                let wid = format!("mw-{k}");
+                let fid = format!("feat-{k}");
+                let done = k % 2 == 0;
+                chats.push(json!({
+                    "id": format!("mw-chat-{k}"),
+                    "deviceId": "d",
+                    "title": format!("Worker #{}", k + 1),
+                    "archived": false,
+                    "createdAt": "2026-12-12T09:05:00Z",
+                    "harnessSessionId": wid,
+                    "parentChatId": "m-chat",
+                    "childKind": "worker",
+                    "config": null,
+                }));
+                worker_session_ids.push(wid.clone());
+                worker_states.insert(
+                    wid.clone(),
+                    WorkerStateInfo {
+                        started_at: format!("2026-12-12T09:{:02}:00Z", k),
+                        completed_at: done.then(|| format!("2026-12-12T09:{:02}:30Z", k + 1)),
+                        exit_code: done.then_some(0),
+                    },
+                );
+                features.push(MissionFeature {
+                    id: fid.clone(),
+                    description: format!("Feature {k}"),
+                    status: if done { FeatureStatus::Completed } else { FeatureStatus::InProgress },
+                    skill_name: if k % 3 == 2 { "scrutiny-validator".into() } else { "worker".into() },
+                    preconditions: Vec::new(),
+                    expected_behavior: Vec::new(),
+                    fulfills: None,
+                    milestone: Some(format!("milestone-{}", k / 2)),
+                    worker_session_ids: Some(vec![wid.clone()]),
+                    current_worker_session_id: (!done).then(|| wid.clone()),
+                    completed_worker_session_id: done.then(|| wid.clone()),
+                });
+                progress_log.push(ProgressLogEntry::WorkerStarted {
+                    timestamp: format!("2026-12-12T09:{:02}:00Z", k),
+                    worker_session_id: wid.clone(),
+                    spawn_id: format!("sp-{k}"),
+                    feature_id: Some(fid.clone()),
+                    model_id: None,
+                    substituted_from_model_id: None,
+                });
+                if done {
+                    progress_log.push(ProgressLogEntry::WorkerCompleted {
+                        timestamp: format!("2026-12-12T09:{:02}:30Z", k + 1),
+                        worker_session_id: wid,
+                        feature_id: fid,
+                        success_state: FeatureSuccessState::Success,
+                        return_to_orchestrator: false,
+                        commit_id: None,
+                        repo_path: None,
+                        exit_code: 0,
+                        validators_passed: None,
+                        handoff: None,
+                    });
+                }
+            }
+            let snapshot = MissionSnapshot {
+                state: if mission_running { MissionState::Running } else { MissionState::Paused },
+                title: Some("Mission".into()),
+                working_directory: Some("/repo/mission".into()),
+                features,
+                worker_session_ids,
+                worker_states,
+                progress_log,
+                ..Default::default()
+            };
+
+            proxy.chats_read(Some("d"), &Json::Array(chats));
+            let list_ticket = proxy.read_wanted().unwrap();
+            proxy.read_answered(list_ticket, Some(Json::Array(listing)));
+
+            let watches = proxy.missions.show("droid", "m-chat", true);
+            proxy.missions.heard("m-chat", watches.tries[0].ticket, &serde_json::to_value(&snapshot).unwrap(), |_| false);
+
+            proxy.tasks.show("droid", "ws-0", true);
+            let wanted = HashMap::from([("space-0".to_string(), Pace::Shown)]);
+            proxy.folders.read_only(tasks::READER, &wanted, tasks::picks);
+            let f_ticket = proxy.folders.list_wanted("space-0").unwrap();
+            let statuses = ["todo", "in_progress", "in_review", "done", "canceled"];
+            let mut docs = Vec::new();
+            let mut bodies = HashMap::new();
+            for i in 0..n_tasks {
+                let id = format!("t-{i:03}");
+                let doc_id = format!("doc-{i:03}");
+                docs.push(json!({
+                    "id": doc_id,
+                    "path": format!("tasks/{id}/task.json"),
+                    "version": "1",
+                    "retiredAt": null,
+                    "file": null,
+                    "updatedAt": format!("2026-12-12T10:00:{:02}Z", i),
+                }));
+                let body = json!({
+                    "id": id,
+                    "title": format!("Task {i}"),
+                    "status": statuses[task_statuses[i] % statuses.len()],
+                    "created_at": format!("2026-12-12T08:00:{:02}Z", i),
+                    "links": [{ "session_id": format!("agent-0-{}", i % n_agents) }],
+                });
+                bodies.insert(doc_id, body.to_string());
+            }
+            let Listed::Done { reads, .. } = proxy.folders.listed("space-0", f_ticket, Some(&json!({ "documents": docs, "truncated": false }))) else {
+                panic!("expected Listed::Done");
+            };
+            for r in reads {
+                proxy.folders.read_landed("space-0", &r.id, &r.version, r.ticket, Some(&json!({ "text": bodies[&r.id] })));
+            }
+
+            let run = |p: &mut Proxy<(), (), ()>| {
+                p.sync_progress();
+                let (_, teams) = p.roster_settle_teams(now_ms);
+                let launches = p.launches.published();
+                let mission_sessions = p.mission_sessions(now_ms);
+                let locks = p.mission_locks_with(&mission_sessions);
+                let published = p.published_with(now_ms, launches, Some(&teams), &mission_sessions);
+                (published, locks)
+            };
+
+            let first = run(&mut proxy);
+            let second = run(&mut proxy);
+            prop_assert_eq!(first, second);
+        }
+    }
+}
+

@@ -117,39 +117,58 @@ impl<S, W, E> Proxy<S, W, E> {
         }
     }
 
-    /// Workstream `workstream`'s roster as it reads now.
-    fn team(&self, workstream: &str, now_ms: i64) -> Vec<roster::Agent> {
+    /// Workstream `workstream`'s roster as it reads now, reusing prebuilt
+    /// `titles` and `requests` maps.
+    fn team_with(
+        &self,
+        workstream: &str,
+        titles: &HashMap<String, String>,
+        requests: &HashMap<String, Vec<AttentionRequest>>,
+        now_ms: i64,
+    ) -> Vec<roster::Agent> {
         let listed = self.listed_agents(workstream);
         let (snapshot, spawns) = self.roster.lead(workstream);
-        // (`pF`: the title the app last heard; an agent's is its chat's,
-        // which a rename changes, Q3.)
-        let titles: HashMap<String, String> =
-            self.agent_chats().into_iter().filter_map(|(s, c)| Some((s.to_string(), c.title.clone()?))).collect();
-        let requests = self.agent_requests.all();
         roster::agents(&roster::Inputs {
             listed: &listed,
             snapshot,
             broadcast: &self.roster.broadcast,
             spawns,
             lead_working: self.lead_state(workstream) != "idle",
-            titles: &titles,
+            titles,
             unread: self.roster.unread(),
             returned: self.roster.returned(),
-            requests: &requests,
+            requests,
             now_ms,
         })
+    }
+
+    /// Workstream `workstream`'s roster as it reads now.
+    fn team(&self, workstream: &str, now_ms: i64) -> Vec<roster::Agent> {
+        // (`pF`: the title the app last heard; an agent's is its chat's,
+        // which a rename changes, Q3.)
+        let titles: HashMap<String, String> =
+            self.agent_chats().into_iter().filter_map(|(s, c)| Some((s.to_string(), c.title.clone()?))).collect();
+        let requests = self.agent_requests.all();
+        self.team_with(workstream, &titles, &requests, now_ms)
     }
 
     /// What a Tasks tab says of the sessions its tasks link (`J4h`'s
     /// `sessions`): the lead (its chat's title; waiting on you while it
     /// asks, working while Droid works) and each roster agent, by name and
     /// status.
-    pub fn task_sessions(&self, workstream: &str, now_ms: i64) -> super::tasks::Sessions {
-        let mut out: super::tasks::Sessions = self
-            .team(workstream, now_ms)
-            .into_iter()
+    pub fn task_sessions_with(&self, workstream: &str, team: Option<&[roster::Agent]>, now_ms: i64) -> super::tasks::Sessions {
+        let owned;
+        let team = match team {
+            Some(t) => t,
+            None => {
+                owned = self.team(workstream, now_ms);
+                &owned
+            }
+        };
+        let mut out: super::tasks::Sessions = team
+            .iter()
             .filter(|a| a.pending.is_none())
-            .map(|a| (a.session, (Some(a.name), Some(a.status.key()))))
+            .map(|a| (a.session.clone(), (Some(a.name.clone()), Some(a.status.key()))))
             .collect();
         let lead = self.lead_chat(workstream);
         let status = if lead.is_some_and(|c| self.roster.asking.contains(&c.id)) {
@@ -200,17 +219,48 @@ impl<S, W, E> Proxy<S, W, E> {
             .collect()
     }
 
+    /// Settles unread marks for each shown roster and returns the settled
+    /// teams (including any workstream whose Tasks tab is shown) so publish
+    /// computes `team` once per workstream.
+    pub fn roster_settle_teams(&mut self, now_ms: i64) -> (bool, HashMap<String, Vec<roster::Agent>>) {
+        let agent_chats = self.agent_chats();
+        let visible: HashSet<String> =
+            agent_chats.iter().filter(|(_, c)| self.sessions.shown(&c.id)).map(|(s, _)| (*s).to_string()).collect();
+        let titles: HashMap<String, String> =
+            agent_chats.iter().filter_map(|(s, c)| Some(((*s).to_string(), c.title.clone()?))).collect();
+        let requests = self.agent_requests.all();
+        let roster_ws: Vec<String> = self.roster.workstreams().cloned().collect();
+        let mut teams: HashMap<String, Vec<roster::Agent>> = HashMap::new();
+        for w in &roster_ws {
+            teams.insert(w.clone(), self.team_with(w, &titles, &requests, now_ms));
+        }
+        for w in self.tasks.showing.keys() {
+            if !teams.contains_key(w) {
+                teams.insert(w.clone(), self.team_with(w, &titles, &requests, now_ms));
+            }
+        }
+        let mut moved = false;
+        for w in &roster_ws {
+            if let Some(team) = teams.get(w) {
+                moved |= self.roster.settle(team, |s| visible.contains(s));
+            }
+        }
+        if moved {
+            let unread = self.roster.unread();
+            for team in teams.values_mut() {
+                for a in team.iter_mut().filter(|a| a.pending.is_none()) {
+                    a.unread = unread.contains(&a.session);
+                }
+            }
+        }
+        (moved, teams)
+    }
+
     /// The unread marks brought up to date with what each shown roster
     /// reads and which chats are on show: whether one moved.
+    #[cfg(test)]
     pub fn roster_settle(&mut self, now_ms: i64) -> bool {
-        let visible: HashSet<String> =
-            self.agent_chats().into_iter().filter(|(_, c)| self.sessions.shown(&c.id)).map(|(s, _)| s.to_string()).collect();
-        let teams: Vec<Vec<roster::Agent>> = self.roster.workstreams().map(|w| self.team(w, now_ms)).collect();
-        let mut moved = false;
-        for team in teams {
-            moved |= self.roster.settle(&team, |s| visible.contains(s));
-        }
-        moved
+        self.roster_settle_teams(now_ms).0
     }
 
     /// `roster`: each shown workstream's `{ state ("loading" until a read
@@ -218,10 +268,13 @@ impl<S, W, E> Proxy<S, W, E> {
     /// lead's), rows (in the groups' order, each sorted, roster.rs `row`),
     /// waiting (the agents with a live request, `xYd`: the Agents button's
     /// badge, R:785182), card?, line? (lead_cards.rs) }`.
-    pub fn roster_published(&self, now_ms: i64) -> Json {
+    pub fn roster_published_with(&self, teams: Option<&HashMap<String, Vec<roster::Agent>>>, now_ms: i64) -> Json {
         let mut out = Map::new();
         for w in self.roster.workstreams() {
-            let team = self.team(w, now_ms);
+            let team = match teams.and_then(|t| t.get(w)) {
+                Some(t) => t.clone(),
+                None => self.team(w, now_ms),
+            };
             let lead = self.lead_chat(w);
             let state = match (self.answered, &self.listing) {
                 (false, _) => "loading",
@@ -249,6 +302,11 @@ impl<S, W, E> Proxy<S, W, E> {
             );
         }
         Json::Object(out)
+    }
+
+    #[cfg(test)]
+    pub fn roster_published(&self, now_ms: i64) -> Json {
+        self.roster_published_with(None, now_ms)
     }
 
     /// Agent `session` of workstream `workstream` opened from its roster
@@ -318,14 +376,16 @@ impl<S, W, E> Proxy<S, W, E> {
 
     pub fn peers(&self) -> crate::droid_agent_group::Peers {
         let mut peers = crate::droid_agent_group::Peers::default();
+        let agent_chats = self.agent_chats();
         for w in self.listing.as_ref().and_then(Json::as_array).into_iter().flatten() {
             let Some(lead) = w["sessionId"].as_str() else { continue };
             peers.leads.insert(lead.to_owned(), self.lead_chat(lead).and_then(|c| c.title.clone()));
             for a in w["agents"].as_array().into_iter().flatten() {
-                if let Some(session) = a["sessionId"].as_str()
-                    && let Some(name) = self.agent_name(session)
-                {
-                    peers.names.insert(session.to_owned(), name);
+                if let Some(session) = a["sessionId"].as_str() {
+                    peers.names.entry(session.to_owned()).or_insert_with(|| {
+                        let heard = agent_chats.get(session).and_then(|c| c.title.as_deref());
+                        roster::name(heard, a["title"].as_str(), session)
+                    });
                 }
             }
         }

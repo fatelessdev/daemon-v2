@@ -294,15 +294,15 @@ pub struct Group {
 /// `FZu`: the sessions under their milestones, the plan's milestones in
 /// `eLo`'s order first (empty ones too), a milestone only a session names
 /// after them. The "Unassigned" group is drawn without a heading (`VZu`).
-pub fn groups(snapshot: &MissionSnapshot, root: Option<&str>, now_ms: i64) -> Vec<Group> {
+pub fn groups(snapshot: &MissionSnapshot, known: &[Session]) -> Vec<Group> {
     let mut groups: Vec<Group> =
         milestones(&snapshot.features).into_iter().map(|m| Group { milestone: m.name, index: m.index, sessions: Vec::new() }).collect();
-    for s in sessions(snapshot, root, now_ms) {
+    for s in known {
         match groups.iter_mut().find(|g| g.milestone == s.milestone) {
-            Some(g) => g.sessions.push(s),
+            Some(g) => g.sessions.push(s.clone()),
             None => {
                 let index = groups.len() + 1;
-                groups.push(Group { milestone: s.milestone.clone(), index, sessions: vec![s] });
+                groups.push(Group { milestone: s.milestone.clone(), index, sessions: vec![s.clone()] });
             }
         }
     }
@@ -320,12 +320,12 @@ pub const VALIDATOR_COMPLETED: &str = "Validator has completed. Return to the or
 /// orchestrator's own chat. A worker's role and doneness come from the
 /// mission's sessions (`cYd`, `lYd`); one the mission doesn't name reads as
 /// a worker that isn't done.
-pub fn lock(snapshot: &MissionSnapshot, root: Option<&str>, worker: Option<&str>, now_ms: i64) -> Option<&'static str> {
+pub fn lock(snapshot: &MissionSnapshot, known: &[Session], worker: Option<&str>) -> Option<&'static str> {
     let Some(worker) = worker else {
         let running = matches!(snapshot.state, MissionState::Running | MissionState::OrchestratorTurn);
         return running.then_some(MISSION_RUNNING);
     };
-    let s = sessions(snapshot, root, now_ms).into_iter().find(|s| s.session == worker)?;
+    let s = known.iter().find(|s| s.session == worker)?;
     match (s.done, s.role) {
         (true, Role::Validator) => Some(VALIDATOR_COMPLETED),
         (true, _) => Some(WORKER_COMPLETED),
@@ -621,9 +621,8 @@ pub struct Seen<'a> {
 /// A mission as a plugin draws it (`mission[chat]`): the header, the Mission
 /// tab's models, features and log, the Sessions tab's groups, and per worker
 /// its handoff. Times are Unix ms (`*_from` anchors tick on the page).
-pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
+pub fn published(snapshot: &MissionSnapshot, known: &[Session], seen: &Seen) -> Json {
     let (root, now) = (seen.root, seen.now_ms);
-    let known = sessions(snapshot, root, now);
     let state = snapshot.state;
     let resuming = seen.resuming && state == MissionState::Paused;
     let done = snapshot.features.iter().filter(|f| f.status == FeatureStatus::Completed).count();
@@ -688,8 +687,8 @@ pub fn published(snapshot: &MissionSnapshot, seen: &Seen) -> Json {
             (f.id.clone(), page)
         })
         .collect();
-    let log: Vec<Json> = snapshot.progress_log.iter().rev().map(|e| log_row(e, snapshot, root, &known)).collect();
-    let groups: Vec<Json> = groups(snapshot, root, now)
+    let log: Vec<Json> = snapshot.progress_log.iter().rev().map(|e| log_row(e, snapshot, root, known)).collect();
+    let groups: Vec<Json> = groups(snapshot, known)
         .iter()
         .map(|g| {
             json!({
@@ -860,7 +859,8 @@ mod tests {
         #[test]
         fn sessions_sit_under_their_milestones_and_the_lock_is_factorys(s in snapshot()) {
             let now = 1_800_000_000_000;
-            let groups = groups(&s, Some(ROOT), now);
+            let known = sessions(&s, Some(ROOT), now);
+            let groups = groups(&s, &known);
             let listed: Vec<&Session> = groups.iter().flat_map(|g| &g.sessions).collect();
             let ids: Vec<&str> = listed.iter().map(|x| x.session.as_str()).collect();
             let unique: HashSet<&str> = ids.iter().copied().collect();
@@ -886,12 +886,12 @@ mod tests {
             prop_assert_eq!(names_set.len(), names.len());
             // The lock.
             let running = matches!(s.state, MissionState::Running | MissionState::OrchestratorTurn);
-            prop_assert_eq!(lock(&s, Some(ROOT), None, now).is_some(), running);
+            prop_assert_eq!(lock(&s, &known, None).is_some(), running);
             for x in &listed {
                 let f = x.feature.as_deref().and_then(|id| s.features.iter().find(|f| f.id == id));
                 let done = s.worker_states.get(&x.session).is_some_and(|w| w.completed_at.is_some())
                     || f.is_some_and(|f| matches!(f.status, FeatureStatus::Completed | FeatureStatus::Cancelled));
-                prop_assert_eq!(lock(&s, Some(ROOT), Some(&x.session), now).is_some(), done);
+                prop_assert_eq!(lock(&s, &known, Some(&x.session)).is_some(), done);
             }
         }
     }

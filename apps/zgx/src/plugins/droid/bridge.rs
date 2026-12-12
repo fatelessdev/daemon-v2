@@ -469,34 +469,7 @@ impl Bridge {
 
     /// What the window holds, to each plugin that shows it and may.
     pub(super) fn droid_publish(&self) {
-        // (The Ledger's reports read since, parsed once a version; the
-        // rosters' unread marks brought up to date.)
-        self.droid.borrow_mut().sync_progress();
-        self.droid.borrow_mut().roster_settle(chrono::Utc::now().timestamp_millis());
-        // (The lead's agent tool rows name agents as the roster does.)
-        crate::droid_agent_group::set_peers(self.droid.borrow().peers());
-        // (The message box's words in a lead's chat: H4.)
-        let leads = self.droid.borrow().lead_chats();
-        self.host.shared(LEADS, json_value(&json!([]))).set(json_value(&json!(leads)));
-        // (A launching lead's message box holds its Send: hook C1.)
-        let launches = self.droid.borrow().launches.published();
-        self.host.shared(LAUNCHES, json_value(&json!({}))).set(json_value(&launches));
-        // (A mission chat's message box holds its Send: `dYd`.)
-        self.droid_mission_locks();
-        let spaces = self.droid.borrow().lead_spaces();
-        self.host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
-        let (value, to, to_load): (Value, Vec<Shared>, Vec<(String, String)>) = {
-            let mut d = self.droid.borrow_mut();
-            let to = d
-                .showing()
-                .into_iter()
-                .filter(|p| self.item(p).is_some_and(|i| i.may("droid")))
-                .filter_map(|p| d.shared.get(p).cloned())
-                .collect();
-            let mut published = d.published();
-            let to_load = host_pictures(&self.host, &mut d.lent_images, &mut published);
-            (json_value(&published), to, to_load)
-        };
+        let to_load = publish(&self.host, &self.droid, |p| self.item(p).is_some_and(|i| i.may("droid")));
         for (key, file) in to_load {
             let me = Rc::downgrade(&self.me());
             self.tasks.spawn(async move {
@@ -511,11 +484,59 @@ impl Bridge {
                 }
             });
         }
-        // (Set with no borrow held: the plugins' effects run at once.)
+    }
+}
+
+/// Core of `Bridge::droid_publish`: updates the host's Droid shared values
+/// and each showing plugin's `plugin.<id>.droid`, returning any newly opened
+/// shared pictures for the caller to decode off-thread.
+pub(super) fn publish<W, E>(
+    host: &ScriptHost,
+    droid: &RefCell<super::Proxy<Shared, W, E>>,
+    may: impl Fn(&str) -> bool,
+) -> Vec<(String, String)> {
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // (The Ledger's reports read since, parsed once a version; the
+    // rosters' unread marks brought up to date.)
+    droid.borrow_mut().sync_progress();
+    let (_, teams) = droid.borrow_mut().roster_settle_teams(now_ms);
+    // (The lead's agent tool rows name agents as the roster does.)
+    crate::droid_agent_group::set_peers(droid.borrow().peers());
+    // (The message box's words in a lead's chat: H4.)
+    let leads = droid.borrow().lead_chats();
+    host.shared(LEADS, json_value(&json!([]))).set(json_value(&json!(leads)));
+    // (A launching lead's message box holds its Send: hook C1.)
+    let launches = droid.borrow().launches.published();
+    host.shared(LAUNCHES, json_value(&json!({}))).set(json_value(&launches));
+    // (A mission chat's message box holds its Send: `dYd`.)
+    let mission_sessions = droid.borrow().mission_sessions(now_ms);
+    let locks = droid.borrow().mission_locks_with(&mission_sessions);
+    host.shared(super::mission_bridge::LOCKS, json_value(&json!({}))).set(json_value(&json!(locks)));
+    let spaces = droid.borrow().lead_spaces();
+    host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
+    let (value, to, to_load): (Option<Value>, Vec<Shared>, Vec<(String, String)>) = {
+        let mut d = droid.borrow_mut();
+        let to: Vec<Shared> = d
+            .showing()
+            .into_iter()
+            .filter(|p| may(p))
+            .filter_map(|p| d.shared.get(p).cloned())
+            .collect();
+        if to.is_empty() {
+            (None, to, Vec::new())
+        } else {
+            let mut published = d.published_with(now_ms, launches, Some(&teams), &mission_sessions);
+            let to_load = host_pictures(host, &mut d.lent_images, &mut published);
+            (Some(json_value(&published)), to, to_load)
+        }
+    };
+    // (Set with no borrow held: the plugins' effects run at once.)
+    if let Some(value) = value {
         for shared in to {
             shared.set(value.clone());
         }
     }
+    to_load
 }
 
 /// Result of reading and decoding a shared picture off the UI thread.
