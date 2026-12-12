@@ -61,7 +61,7 @@ return function(zeron, droid, parts)
 				chosen:set(nil)
 			end,
 			Icon { name = "alt-arrow-left", size = 14 },
-			ui.text { label, text_size = "$font.size.sm", line_height = "$font.line.sm" },
+			ui.text { label, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm" },
 		}
 	end
 	local function centred(...: Node): Node

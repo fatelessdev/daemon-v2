@@ -246,6 +246,7 @@ return function(zeron: any, droid: any)
 				ui.span { " " },
 				ui.span {
 					title,
+					literal = true,
 					color = "$text.primary",
 					underline = true,
 					underline_offset = 4,

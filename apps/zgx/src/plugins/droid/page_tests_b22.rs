@@ -272,9 +272,9 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                         // has a chat here, as has another worktree's.
                         Wt::Managed => {
                             let gone = heard.borrow().iter().any(|(k, _)| k == "cleanup");
-                            let mut worktrees = vec![json!({ "path": "C:/wt/shop-feature", "repoRoot": "C:/work/shop", "lifecycle": "persistent", "branch": "feature", "sessions": [] })];
+                            let mut worktrees = vec![json!({ "path": "C:/wt/shop-feature-${SHELL_VAR}", "repoRoot": "C:/work/shop", "lifecycle": "persistent", "branch": "feature", "sessions": [] })];
                             if !gone {
-                                worktrees.push(json!({ "path": "C:/wt/shop-fix", "repoRoot": "C:/work/shop", "lifecycle": "ephemeral", "branch": "fix-login", "sessions": [{ "sessionId": "s-fix", "title": "Fix login" }] }));
+                                worktrees.push(json!({ "path": "C:/wt/shop-fix", "repoRoot": "C:/work/shop", "lifecycle": "ephemeral", "branch": "fix-login", "sessions": [{ "sessionId": "s-fix", "title": "Fix login {x}" }] }));
                             }
                             Ok(super::worktree_rules::managed_repos(&json!({ "worktrees": worktrees }), &worktree_chats))
                         }
@@ -1046,7 +1046,7 @@ fn managed_worktrees_delete_a_dirty_one_and_archive_its_chat() {
     app.ui.scene.borrow_mut().resize(1300., 2400.);
     assert!(app.wait_until(|a| a.tree().contains("C:/wt/shop-fix")), "{}", app.tree());
     let tree = app.tree();
-    for text in ["Managed worktrees", "C:/work/shop", "Ephemeral · 1", "Persistent · 1", "shop (shop-feature)", "Fix login", "No active sessions"] {
+    for text in ["Managed worktrees", "C:/work/shop", "Ephemeral · 1", "Persistent · 1", "shop (shop-feature-${SHELL_VAR})", "C:/wt/shop-feature-${SHELL_VAR}", "Fix login {x}", "No active sessions"] {
         assert!(tree.contains(text), "{text}: {tree}");
     }
     app.click("role:button \"Delete C:/wt/shop-fix\"");

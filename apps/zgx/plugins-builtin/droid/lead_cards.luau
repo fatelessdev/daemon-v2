@@ -100,7 +100,7 @@ local function ActivityPill(props: { count: () -> number, live: () -> boolean, v
 			focus = control.ring,
 			label = props.view_label,
 			on_click = props.view,
-			ui.text { props.view_label, text_size = "$font.size.sm", weight = "$font.weight.medium" },
+			ui.text { props.view_label, literal = true, text_size = "$font.size.sm", weight = "$font.weight.medium" },
 		},
 	}, "menu")
 	p.shadow = "$shadow.md"

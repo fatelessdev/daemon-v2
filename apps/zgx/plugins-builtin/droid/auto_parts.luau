@@ -159,6 +159,7 @@ return function(zeron: any, droid: any)
 			if item.on_click then
 				table.insert(out, ui.text {
 					item.label,
+					literal = true,
 					class = "droid-automation-crumb",
 					role = "link",
 					focusable = true,

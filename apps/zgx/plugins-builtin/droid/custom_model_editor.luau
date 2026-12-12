@@ -28,10 +28,10 @@ return function(zeron, droid, parts)
 	local M = {}
 
 	local function quiet(text: any): Node
-		return ui.text { text, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" }
+		return ui.text { text, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$text.secondary" }
 	end
 	local function danger(text: any): Node
-		return ui.text { text, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$danger" }
+		return ui.text { text, literal = true, text_size = "$font.size.sm", line_height = "$font.line.sm", color = "$danger" }
 	end
 
 	-- A text, number or key field: what is typed is sent as it changes.
@@ -305,7 +305,7 @@ return function(zeron, droid, parts)
 						px = SettingsUI.inset(),
 						py = "$space.3",
 						gap = "$space.2",
-						ui.text { c.title, weight = "$font.weight.medium" },
+						ui.text { c.title, literal = true, weight = "$font.weight.medium" },
 						quiet(c.endpoint),
 						quiet(c.format),
 						quiet(zeron.t("cm.change_retained")),

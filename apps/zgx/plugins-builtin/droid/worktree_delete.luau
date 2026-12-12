@@ -55,6 +55,7 @@ return function(zeron, droid, parts)
 	local function line(text: any, tone: string?): Node
 		return ui.text {
 			text,
+			literal = true,
 			text_size = "$font.size.sm",
 			line_height = "$font.line.sm",
 			color = tone or "$text.primary",
@@ -180,7 +181,7 @@ return function(zeron, droid, parts)
 						gap = "$space.1",
 						items = "baseline",
 						line(zeron.t("wt.del.path")),
-						ui.text { t.path, text_size = "$font.size.sm", color = "$text.secondary", font = "$font.mono", wrap = true, min_w = 0 },
+						ui.text { t.path, literal = true, text_size = "$font.size.sm", color = "$text.secondary", font = "$font.mono", wrap = true, min_w = 0 },
 					})
 				end
 				local branch = (f and type(f.branch) == "string" and f.branch) or t.branch

@@ -74,7 +74,7 @@ return function(zeron: any, droid: any)
 		color = "$text.tertiary",
 	}
 	local function chip_words(words: any): Node
-		return ui.text { words, text_size = "$font.size.sm", mb = "$zeron.space.hair" }
+		return ui.text { words, literal = true, text_size = "$font.size.sm", mb = "$zeron.space.hair" }
 	end
 
 	-- The composer's foot, before the model.

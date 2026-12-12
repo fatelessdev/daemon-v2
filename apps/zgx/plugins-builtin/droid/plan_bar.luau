@@ -196,7 +196,7 @@ return function(zeron: any)
 					submit({ approve = true, new_chat = false })
 				end,
 				spinner,
-				ui.text { word },
+				ui.text { word, literal = true },
 			}
 		end
 		-- (`lh`: the button opens where the approved spec is built, above it.)
@@ -226,6 +226,7 @@ return function(zeron: any)
 		local savings = if type(review.savings) == "number"
 			then ui.text {
 				zeron.s("plan.savings", { savings = math.floor(review.savings + 0.5) }),
+				literal = true,
 				text_size = "$font.size.xs",
 				color = "$text.tertiary",
 			}
