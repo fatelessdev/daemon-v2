@@ -98,6 +98,10 @@ impl Surface {
         self.inactive = true;
     }
 
+    pub(super) fn is_inactive(&self) -> bool {
+        self.inactive
+    }
+
     pub(super) fn loaded(&mut self) {
         self.inactive = false;
     }
