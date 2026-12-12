@@ -28,15 +28,20 @@ import { graphRoot, readModuleGraph } from './lib/bun-module-graph';
 const droidRoot = join(import.meta.dir, '..');
 const generated = join(droidRoot, 'src', 'generated');
 
+/** Required natives embedded from src/generated/ (original name -> import target). */
+export const GENERATED: Record<string, string> = {
+  rg: join(generated, 'bin', 'rg'),
+  keytar: join(generated, 'bin', 'keytar'),
+  'script-runtime': join(generated, 'bin', 'script-runtime'),
+  'agent-browser': join(generated, 'agent-browser', 'agent-browser'),
+};
+
 /** Original file name -> where its import resolves. */
 function destinations(): Record<string, string> {
   const require = createRequire(join(droidRoot, 'package.json'));
   const bunPty = join(dirname(require.resolve('bun-pty/package.json')), 'rust-pty', 'target', 'release');
   return {
-    rg: join(generated, 'bin', 'rg'),
-    keytar: join(generated, 'bin', 'keytar'),
-    'script-runtime': join(generated, 'bin', 'script-runtime'),
-    'agent-browser': join(generated, 'agent-browser', 'agent-browser'),
+    ...GENERATED,
     'rust_pty.dll': join(bunPty, 'rust_pty.dll'),
     'rust_pty_arm64.dll': join(bunPty, 'rust_pty_arm64.dll'),
     'librust_pty.so': join(bunPty, 'librust_pty.so'),
@@ -47,7 +52,7 @@ function destinations(): Record<string, string> {
 }
 
 /** Embedded when the release carries them, else empty. */
-const OPTIONAL: Record<string, string> = {
+export const OPTIONAL: Record<string, string> = {
   'apply-seccomp': join(generated, 'bin', 'apply-seccomp'),
   'wxc-exec': join(generated, 'bin', 'wxc-exec'),
   'libsqlite3.dylib': join(generated, 'bin', 'libsqlite3.dylib'),
@@ -65,9 +70,10 @@ export function originalName(bundled: string): string {
   return match[1] + ext;
 }
 
-/** True when every native the build embeds is in place. */
+/** True when every native the build embeds is in place and rg is not a zero-byte stub. */
 export function nativesStaged(): boolean {
-  return [...Object.values(destinations()), ...Object.values(OPTIONAL)].every(existsSync);
+  const all = [...Object.values(destinations()), ...Object.values(OPTIONAL)];
+  return all.every(existsSync) && statSync(GENERATED.rg).size > 0;
 }
 
 /** The release's top-level files, by original name. */
