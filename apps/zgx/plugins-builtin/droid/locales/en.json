@@ -463,7 +463,18 @@
     "copy_markdown": "Copy as Markdown",
     "copied_markdown": "Copied session as Markdown",
     "copy_markdown_failed": "Failed to copy session as Markdown",
-    "clipboard_unavailable": "Clipboard is unavailable. Try again."
+    "clipboard_unavailable": "Clipboard is unavailable. Try again.",
+    "fork": "Fork"
+  },
+  "fork_session": {
+    "title": "Fork Session",
+    "field_label": "Session title",
+    "field_placeholder": "Enter session title",
+    "cancel": "Cancel",
+    "fork": "Fork",
+    "forking": "Forking...",
+    "empty_error": "Give the session a title.",
+    "generic_error": "Failed to fork session. Please try again."
   },
   "create_skill": {
     "title": "Create Skill",

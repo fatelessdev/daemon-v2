@@ -50,11 +50,12 @@
 
 return function(zeron: any, droid: any)
 	local CreateSkill = require("./create_skill")(zeron, droid)
+	local ForkSession = require("./fork_session")(zeron, droid)
 	local Breakdown = require("./context_breakdown")(zeron, droid)
 	local Rewind = require("./rewind")(zeron, droid)
 
-	-- The dialog open: nil | { kind ("create_skill" | "breakdown" |
-	-- "rewind"), chat, text?, points?, message?, n (each asked anew) }.
+	-- The dialog open: nil | { kind ("create_skill" | "fork_session" |
+	-- "breakdown" | "rewind"), chat, text?, points?, message?, n (each asked anew) }.
 	local dialog = ui.state("droid.session.dialog", nil :: any)
 	local asked = 0
 	local function ask_dialog(kind: string, chat: string, text: string?, more: { points: { any }?, message: string? }?)
@@ -172,6 +173,19 @@ return function(zeron: any, droid: any)
 				end
 			end,
 		}
+		zeron.menu {
+			kind = "session",
+			id = "fork",
+			label = zeron.s("session_commands.fork"),
+			only = copies,
+			run = function(context: any)
+				if type(context) == "table" and type(context.id) == "string" then
+					local s = zeron.context_of("session", context.id)
+					local title = if type(s) == "table" and type(s.title) == "string" then s.title else ""
+					ask_dialog("fork_session", context.id, title)
+				end
+			end,
+		}
 	end
 
 	-- A dialog's open state; the dialog forgotten once it has shut (as
@@ -208,6 +222,8 @@ return function(zeron: any, droid: any)
 		local open = opened(d.n)
 		if d.kind == "create_skill" then
 			return CreateSkill { chat = d.chat, text = d.text or "", open = open }
+		elseif d.kind == "fork_session" then
+			return ForkSession { chat = d.chat, title = d.text or "", open = open }
 		elseif d.kind == "rewind" then
 			return Rewind.Dialog { chat = d.chat, points = d.points or {}, message = d.message, open = open, done = rewound }
 		end
