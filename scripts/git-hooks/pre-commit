@@ -1,0 +1,22 @@
+#!/bin/sh
+# Installed by `git config core.hooksPath scripts/git-hooks`.
+set -eu
+
+if ! git diff --cached --name-only | grep -qE '^droid/(src|packages|scripts)/'; then
+  exit 0
+fi
+
+root="$(git rev-parse --show-toplevel)"
+
+if ! command -v bun >/dev/null 2>&1; then
+  echo "pre-commit: skipping droid tests (bun not on PATH)"
+  exit 0
+fi
+
+if [ ! -d "$root/droid/node_modules" ]; then
+  echo "pre-commit: skipping droid tests (droid/node_modules missing; run bun install in droid/)"
+  exit 0
+fi
+
+cd "$root/droid"
+exec bun run test
