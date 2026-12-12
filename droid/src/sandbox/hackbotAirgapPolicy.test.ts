@@ -14,6 +14,7 @@ import { fetchUrlTool } from '@factory/droid-core/tools/definitions/web/fetchUrl
 import { webSearchTool } from '@factory/droid-core/tools/definitions/web/webSearchTool';
 
 import { partitionDeferredTools } from '@/agent/deferredTools';
+import { checkHackbotAirgapViolations } from '@/sandbox/hackbotAirgap';
 import {
   AIRGAP_AGENT_TOOL_IDS,
   AIRGAP_BASE_TOOL_IDS,
@@ -22,10 +23,12 @@ import {
   AIRGAP_SUBAGENT_TOOL_IDS,
   airgapPathDenial,
   buildAirgapBwrapArgv,
+  HACKBOT_AIRGAP_PROFILE,
   resolveAirgapRestrictToolIds,
   shouldSearchWebLocally,
   staysDeferred,
 } from '@/sandbox/hackbotAirgapPolicy';
+import { getSessionService } from '@/services/SessionService';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hb-airgap-')));
 const home = path.join(root, 'home');
@@ -501,5 +504,47 @@ describe('hackbot-airgap', () => {
     expect(mounted(symlinkTmpArgv, '--bind', '/tmp')).toBe(false);
     expect(mounted(symlinkTmpArgv, '--bind', expectedTmp)).toBe(false);
     expect(fs.existsSync(path.join(outsideDir, '.curlrc'))).toBe(false);
+  });
+
+  test('airgapped Task image_paths follow the file-tool rule', () => {
+    const ss = getSessionService();
+    const orig = ss.getSandboxProfile.bind(ss);
+    (ss as unknown as { getSandboxProfile: () => string | undefined }).getSandboxProfile = () =>
+      HACKBOT_AIRGAP_PROFILE;
+    try {
+      const denied = checkHackbotAirgapViolations(
+        'Task',
+        { image_paths: ['~/.ssh/id_rsa'] },
+        { id: 'task-cli' },
+        cwd
+      );
+      expect(denied.length).toBeGreaterThan(0);
+
+      const malformed = checkHackbotAirgapViolations(
+        'Task',
+        { image_paths: '~/.ssh/id_rsa' },
+        { id: 'task-cli' },
+        cwd
+      );
+      expect(malformed.length).toBeGreaterThan(0);
+
+      const allowed = checkHackbotAirgapViolations(
+        'Task',
+        { image_paths: [path.join(cwd, 'shot.png')] },
+        { id: 'task-cli' },
+        cwd
+      );
+      expect(allowed).toEqual([]);
+
+      const omitted = checkHackbotAirgapViolations(
+        'Task',
+        { prompt: 'check' },
+        { id: 'task-cli' },
+        cwd
+      );
+      expect(omitted).toEqual([]);
+    } finally {
+      (ss as unknown as { getSandboxProfile: () => string | undefined }).getSandboxProfile = orig;
+    }
   });
 });

@@ -826,27 +826,33 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
         );
         return;
     }
-    if notification["type"] == "droid_working_state_changed" {
+    let kind = notification["type"].as_str().unwrap_or_default();
+    let relayed_here = if matches!(
+        kind,
+        "droid_working_state_changed" | "session_inactivity" | "session_process_exited"
+    ) {
         // Counted as `getPendingPermissionCountForSession` counts (R:101652):
         // a permission another session holds that surfaces on this one.
-        let relayed_here = watched
+        watched
             .iter()
             .filter(|((p, s), _)| *p == port && s != session)
             .flat_map(|(_, other)| &other.store.asked)
             .filter(|held| held.surfaces.iter().any(|id| id == session))
-            .count();
-        if let Some(entry) = watched.get_mut(&key) {
-            entry.store.working_state_moved(notification["newState"].as_str().unwrap_or_default(), relayed_here);
-        }
-    }
+            .count()
+    } else {
+        0
+    };
     let Some(entry) = watched.get_mut(&key) else {
         return;
     };
-    if entry.store.notification(notification) {
+    if kind == "droid_working_state_changed" {
+        entry.store.working_state_moved(notification["newState"].as_str().unwrap_or_default(), relayed_here);
+    }
+    if entry.store.notification_with_relayed(notification, relayed_here) {
         entry.tx.send_replace(entry.store.state().clone());
     }
     entry.publish_revision();
-    if matches!(notification["type"].as_str(), Some("permission_resolved" | "ask_user_resolved")) {
+    if matches!(kind, "permission_resolved" | "ask_user_resolved" | "session_closed") {
         drain_concurrent(&mut watched, port);
     }
     // A subagent started: follow its own session, as the app keeps a store

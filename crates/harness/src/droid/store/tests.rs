@@ -410,6 +410,15 @@ async fn a_session_keeping_something_for_the_person_is_not_evicted() {
     show_and_leave(port, "o", 1..=20).await;
     assert!(thread_view(port, "s").is_some(), "the question was evicted");
     assert!(thread_view(port, "o1").is_none());
+    let watch = watch_thread(port, "s").await.unwrap();
+    assert!(watch.keeps_for_person());
+    apply(
+        &registry(),
+        port,
+        &json!({"type": "notification", "method": "daemon.session_notification", "params": {"sessionId": "s", "notification": {"type": "session_closed"}}}),
+    );
+    assert!(!watch.keeps_for_person());
+    drop(watch);
 
     let (port, _) = plain_daemon().await;
     let watch = watch_thread(port, "s").await.unwrap();
@@ -467,9 +476,24 @@ async fn an_inactive_sessions_question_waits_for_its_next_load() {
     .await;
     let _watch = watch_thread(port, "s").await.unwrap();
     within("the question shows", || thread_view(port, "s").is_some_and(|view| !view.asked.is_empty())).await;
-    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    within("the session goes inactive", || {
+        registry()
+            .lock()
+            .unwrap()
+            .get(&(port, "s".to_owned()))
+            .is_some_and(|w| w.store.surface.is_inactive())
+    })
+    .await;
+    assert_eq!(
+        registry().lock().unwrap().get(&(port, "s".to_owned())).unwrap().store.state().working_state,
+        "waiting_for_tool_confirmation",
+    );
     apply(&registry(), port, &state_note("idle"));
     assert_eq!(thread_view(port, "s").unwrap().asked.len(), 1);
+    assert_eq!(
+        registry().lock().unwrap().get(&(port, "s".to_owned())).unwrap().store.state().working_state,
+        "waiting_for_tool_confirmation",
+    );
 }
 
 #[test]

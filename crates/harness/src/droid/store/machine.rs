@@ -322,6 +322,12 @@ impl Store {
     /// Apply one of the session's notifications. True when what it shows
     /// changed.
     pub fn notification(&mut self, n: &Value) -> bool {
+        self.notification_with_relayed(n, 0)
+    }
+
+    /// Apply one of the session's notifications, with `relayed_here` counting
+    /// other sessions' permissions surfacing on this one.
+    pub(super) fn notification_with_relayed(&mut self, n: &Value, relayed_here: usize) -> bool {
         let kind = string(n, "type");
         // Streamed text only ends a retry notice: the hot path doesn't copy
         // and compare the whole state for it.
@@ -352,7 +358,15 @@ impl Store {
         let state = &mut self.state;
         match kind {
             "droid_working_state_changed" => {
-                state.working_state = string(n, "newState").to_owned();
+                let new_state = string(n, "newState");
+                state.working_state = if new_state == "idle"
+                    && self.surface.is_inactive()
+                    && has_pending_user_action(&self.asked, relayed_here)
+                {
+                    "waiting_for_tool_confirmation".into()
+                } else {
+                    new_state.to_owned()
+                };
                 state.background_work = count(&n["backgroundWork"]);
             }
             "llm_retry" => {
@@ -508,8 +522,34 @@ impl Store {
             // The daemon let the session go: it loads again on next use, as
             // the app's store goes `NotLoaded` on each of these
             // (`SessionStateManager.ts:1760-1809`). A load on its way stands.
-            "session_inactivity" | "session_process_exited" | "session_closed"
-            | "session_unsubscribed" => {
+            "session_inactivity" | "session_process_exited" => {
+                state.working_state = if has_pending_user_action(&self.asked, relayed_here) {
+                    "waiting_for_tool_confirmation".into()
+                } else {
+                    "idle".into()
+                };
+                state.background_processes.clear();
+                state.tools.clear();
+                state.retry = None;
+                if self.loading.is_none() && state.loaded {
+                    self.stale = true;
+                }
+            }
+            "session_closed" => {
+                if !self.asked.is_empty() {
+                    self.asked.clear();
+                    self.revision += 1;
+                }
+                self.surface.drained();
+                state.working_state = "idle".into();
+                state.background_processes.clear();
+                state.tools.clear();
+                state.retry = None;
+                if self.loading.is_none() && state.loaded {
+                    self.stale = true;
+                }
+            }
+            "session_unsubscribed" => {
                 state.working_state = "idle".into();
                 state.background_processes.clear();
                 state.tools.clear();
@@ -564,6 +604,18 @@ impl Store {
             self.state.queued_messages.push(message);
         }
     }
+}
+
+/// Whether the session still waits on the person for a permission, blocking
+/// question, picker, or permission relayed from another session.
+fn has_pending_user_action(asked: &[Held], relayed_here: usize) -> bool {
+    relayed_here > 0
+        || asked.iter().any(|held| {
+            matches!(
+                held.prompt,
+                Prompt::Permission { .. } | Prompt::Question { blocking: true } | Prompt::Pick
+            )
+        })
 }
 
 /// The copy of a single hand-back Droid sends for older clients

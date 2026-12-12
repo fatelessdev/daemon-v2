@@ -203,6 +203,24 @@ function fileToolTargets(
           : []),
       ]);
     }
+    case 'Task':
+    case 'task-cli': {
+      const imagePaths = toolInput.image_paths;
+      if (imagePaths === undefined) return null;
+      if (
+        !Array.isArray(imagePaths) ||
+        !imagePaths.every(
+          (entry): entry is string =>
+            typeof entry === 'string' && entry.trim() !== ''
+        )
+      ) {
+        return 'malformed image_paths';
+      }
+      return imagePaths.map((entry) => ({
+        path: resolveTarget(entry.trim(), cwd),
+        operations: read,
+      }));
+    }
     default:
       return null;
   }
