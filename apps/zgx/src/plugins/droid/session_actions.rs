@@ -14,6 +14,10 @@
 //!   kept: Factory neither archives it nor moves its pin), the fork loaded,
 //!   in Spec mode, its skills listed, then Factory's first message sent there
 //!   (`addUserMessage`); answered `{ chat }` for the plugin to open.
+//! - `fork { chat, title }`: Factory's Fork Session (`forkSession`, deviation
+//!   23): the session forked with `title`, an independent chat made on the
+//!   fork (new_chat.rs, the source kept: no archive, no pin move); answered
+//!   `{ chat }` for the plugin to open.
 //! - `rewind { chat, message }`: the desktop app's `LZd` (R:867180-867215,
 //!   rewind.rs): the session rewound to just before the message into a fork
 //!   titled as the chat, a chat made on the fork, the pin moved to it, the
@@ -51,6 +55,7 @@ pub enum Op {
     Act { chat: String, action: Json },
     Breakdown { chat: String },
     CreateSkill { chat: String, description: String },
+    Fork { chat: String, title: String },
     /// Daemon (B15b): `rewind { chat, message }`, the desktop app's `LZd`
     /// (rewind.rs, session_actions_bridge.rs `rewind_chat`).
     Rewind { chat: String, message: String },
@@ -77,6 +82,11 @@ pub fn call(op: &str, asked: &Json) -> Option<Result<Op, String>> {
             let description = asked["description"].as_str().map(str::trim).filter(|d| !d.is_empty());
             let description = description.ok_or("Describe the workflow you want to capture (one sentence is enough).")?;
             Ok(Op::CreateSkill { chat, description: description.to_owned() })
+        }),
+        "fork" => chat().and_then(|chat| {
+            let title = asked["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
+            let title = title.ok_or("Give the session a title.")?;
+            Ok(Op::Fork { chat, title: title.to_owned() })
         }),
         "rewind" => chat().and_then(|chat| {
             // (`fWd`'s Rewind is disabled with no message picked.)
