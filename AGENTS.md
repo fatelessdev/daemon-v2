@@ -12,7 +12,7 @@ Daemon is a Zeron fork (`crates/`) with a rebuilt Factory Droid (`droid/`); Droi
 
 Keep few tests, each the highest-value check for what it guards; tests that restate the implementation cost tokens and catch nothing.
 
-- E2E through public behaviour first, each run leaving an artifact (screenshot, output file, log): the live Droid journeys in `crates/harness/tests/droid.rs` (its header says how to run them), zgx's `apps/zgx/scripts/smoke.sh`. Property tests (proptest, fast-check) for logic. Below E2E, test the largest unit possible.
+- E2E through public behaviour first, each run leaving an artifact (screenshot, output file, log): the live Droid journeys in `crates/harness/tests/droid.rs` (its header says how to run them), zgx's `apps/zgx/scripts/smoke.sh` (macOS only; only `--explore` works because its driver smoke.py is not in the tree). Property tests (proptest, fast-check) for logic. Below E2E, test the largest unit possible.
 - Add a test only for behaviour a person would notice breaking, extending an existing test before adding one. A new test must fail without the change, then pass; a bug fix gets the one test that would have caught its whole class.
 - Never weaken a test or rerun a flaky one until it passes: find the cause or delete it and say why. Banned: tests written after the code that restate it, tautologies, change-detectors, mocking the thing under test, coverage targets, mutation testing.
 - If a check still fails after three attempts to fix it, stop and ask the user.
