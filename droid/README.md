@@ -77,7 +77,9 @@ On a clean clone, run `bun install`, then `bun run test`. The `test` script
 runs `scripts/stub-natives.ts` first to create empty placeholders for the
 embedded files under `src/generated/` (without overwriting real natives), so
 the test suite runs with no Factory release. Building `dist/droid` still
-requires staging real natives with `scripts/natives.ts`.
+requires staging real natives with `scripts/natives.ts`. `bun test` imports
+Droid's sources, which need `bun install` first (and the staged natives, which
+`bun run test` stubs).
 
 ### How this build differs from Factory's
 
