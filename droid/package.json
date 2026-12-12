@@ -14,6 +14,8 @@
   "scripts": {
     "start": "bun src/index.ts",
     "test": "bun scripts/stub-natives.ts && bun test",
+    "typecheck": "bun scripts/check-free-names.ts",
+    "check": "bun run test && bun run typecheck",
     "build": "bun scripts/build.ts",
     "natives": "bun scripts/natives.ts",
     "check:deps": "bun scripts/check-dependencies.ts",
