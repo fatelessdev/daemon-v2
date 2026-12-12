@@ -109,7 +109,10 @@ import {
   isOwnerFusionContext,
 } from '@/models/fusionSidekick';
 import { getAgentWorkingDirectory } from '@/runtime/agent/AgentRuntimeScope';
-import { airgapChildSettings } from '@/sandbox/hackbotAirgap';
+import {
+  airgapChildSettings,
+  isHackbotAirgapSession,
+} from '@/sandbox/hackbotAirgap';
 import { DISK_CLEANUP_ADVICE } from '@/runtime/agent/constants';
 import { TOOL_EXECUTION_HEARTBEAT_INTERVAL_MS } from '@/services/constants';
 import { getHostResourceFailureMessage } from '@/services/daemon/daemonErrorMessages';
@@ -949,6 +952,21 @@ export class TaskCliExecutor implements ClientToolExecutor<
       const previousInvocation = parameters.resume
         ? getTaskInvocationByChildSessionId(parameters.resume)
         : undefined;
+      if (
+        isHackbotAirgapSession() &&
+        parameters.resume &&
+        (!callerSessionId ||
+          previousInvocation?.parentSessionId !== callerSessionId)
+      ) {
+        yield {
+          type: DraftToolFeedbackType.Result,
+          isError: true,
+          errorType: ToolExecutionErrorType.InvalidParameterLLMError,
+          llmError: 'an airgapped Task can only resume its own subagent',
+          userError: 'an airgapped Task can only resume its own subagent',
+        };
+        return;
+      }
       // A resume keeps the worker type its first call recorded.
       const fusionWorker =
         ownerFusionActive &&
