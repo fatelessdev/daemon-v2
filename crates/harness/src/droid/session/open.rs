@@ -53,7 +53,12 @@ impl Runner {
                             }
                         }
                     }
-                    let params = self.update_params();
+                    let mut params = self.update_params();
+                    if self.tool_execution_mode().is_none()
+                        && let Some(p) = params.as_object_mut()
+                    {
+                        p.remove("toolExecutionMode");
+                    }
                     // The session runs on what this run just asked for, not
                     // on what the load answered with before that: reported as
                     // loaded, the chat's model flipped back to the session's

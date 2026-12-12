@@ -3,6 +3,7 @@ import { posix as pathPosix } from 'path';
 import { Server, ServerWebSocket } from 'bun';
 
 import { WebSocketCloseCode } from '@factory/common/shared';
+import { CONTEXT_API_PATH } from '@factory/droid-sdk-core/protocol/context/constants';
 import {
   DAEMON_SERVE_BIND_INITIAL_DELAY_MS,
   DAEMON_SERVE_BIND_MAX_RETRIES,
@@ -41,6 +42,7 @@ import { UnauthedWebSocketConnection } from './unauthed-web-socket-connection';
 import {
   advertiseLocalContextApi,
   answerLocalContextRequest,
+  refuseBrowserRequest,
 } from '../context-store/serve';
 
 import type {
@@ -342,6 +344,21 @@ export class DaemonWebSocketServer implements DaemonTransportServer {
 
       // Shared folders: airgapped, this daemon is the Context API.
       if (this.config.runtimeAuthConfig?.airgapEnabled) {
+        const isContextPath =
+          url.pathname === CONTEXT_API_PATH ||
+          url.pathname.startsWith(`${CONTEXT_API_PATH}/`);
+        const isJsonRpcUpgrade =
+          req.headers.get('upgrade')?.toLowerCase() === 'websocket' &&
+          !url.pathname.startsWith('/port-proxy/');
+        if (isContextPath || isJsonRpcUpgrade) {
+          const refused = refuseBrowserRequest(
+            req,
+            'host' in this.config ? this.config.host : undefined
+          );
+          if (refused) {
+            return refused;
+          }
+        }
         const answer = answerLocalContextRequest(req, url);
         if (answer) {
           return answer.then(

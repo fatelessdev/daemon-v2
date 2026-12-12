@@ -4,6 +4,10 @@
 // Droid's, carry nothing of Claude Code's own messages, keep Droid's cache
 // marks (and add none), and carry a billing code that matches the messages
 // actually sent.
+import { chmodSync, existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
 import { describe, expect, test } from 'bun:test';
 import fc from 'fast-check';
 
@@ -12,6 +16,7 @@ import {
   billingCode,
   firstUserText,
 } from '@factory/droid-core/llms/provider/anthropic/claude-plan/relay/fingerprint';
+import { WorkerPool } from '@factory/droid-core/llms/provider/anthropic/claude-plan/relay/workers';
 
 const CC_ONLY = 'CC-ONLY-MARKER';
 const VERSION = '2.1.329';
@@ -134,5 +139,40 @@ describe('the Claude plan relay', () => {
       ),
       { numRuns: 300 }
     );
+  });
+
+  test('shutdown kills the worker and removes the scratch folder', async () => {
+    const fakeDir = mkdtempSync(join(tmpdir(), 'relay-fake-claude-'));
+    const isWindows = process.platform === 'win32';
+    const fakeClaude = join(fakeDir, isWindows ? 'claude.cmd' : 'claude');
+    writeFileSync(
+      fakeClaude,
+      isWindows ? '@echo off\r\nping -n 60 127.0.0.1 >nul\r\n' : '#!/bin/sh\nexec sleep 60\n'
+    );
+    if (!isWindows) chmodSync(fakeClaude, 0o755);
+
+    const before = new Set(
+      readdirSync(tmpdir()).filter((name) => name.startsWith('daemon-claude-plan-'))
+    );
+    const pool = new WorkerPool(fakeClaude, (turnId) => `http://127.0.0.1:1/t/${turnId}`);
+    try {
+      const worker = pool.take('claude-haiku-5-5');
+      const created = readdirSync(tmpdir()).filter(
+        (name) => name.startsWith('daemon-claude-plan-') && !before.has(name)
+      );
+      expect(created).toHaveLength(1);
+      const scratchRoot = join(tmpdir(), created[0]!);
+      expect(existsSync(scratchRoot)).toBe(true);
+      expect(worker.alive).toBe(true);
+
+      pool.shutdown();
+
+      expect(existsSync(scratchRoot)).toBe(false);
+      await worker.exited;
+      expect(worker.alive).toBe(false);
+    } finally {
+      pool.dispose();
+      rmSync(fakeDir, { recursive: true, force: true });
+    }
   });
 });

@@ -279,7 +279,10 @@ impl Mission {
             "droid_working_state_changed" => vec![update(MissionUpdate::WorkerActivity {
                 worker_session_id: worker.to_owned(),
                 activity: WorkerActivity {
-                    state: string(n, "newState").to_owned(),
+                    state: super::working_states::decode_display_state(
+                        string(n, "newState"),
+                        n["activity"].as_str(),
+                    ),
                     changed_at_ms: chrono::Utc::now().timestamp_millis(),
                 },
             })],

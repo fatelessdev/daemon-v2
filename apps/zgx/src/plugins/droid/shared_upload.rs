@@ -5,7 +5,6 @@
 //! Carried with its tests from the frozen GPUI app's
 //! `crates/ui/src/harness/shared_upload.rs` (B16a); it reads the picked,
 //! dropped or pasted paths with `std::fs` on the window's side.
-#![allow(dead_code)]
 use std::path::{Path, PathBuf};
 
 /// `q_e`: the largest text file.

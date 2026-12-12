@@ -1,5 +1,5 @@
-import { spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 
@@ -38,10 +38,10 @@ export function locateClaude(): string | undefined {
   return existsSync(native) ? native : undefined;
 }
 
-let scratch: { cwd: string; stub: string; settings: string } | undefined;
+let scratch: { root: string; cwd: string; stub: string; settings: string } | undefined;
 
 /** An empty working folder, the one-line system prompt and empty settings, made once per process. */
-function scratchFiles(): { cwd: string; stub: string; settings: string } {
+function scratchFiles(): { root: string; cwd: string; stub: string; settings: string } {
   if (scratch && existsSync(scratch.cwd) && existsSync(scratch.stub)) {
     return scratch;
   }
@@ -50,8 +50,20 @@ function scratchFiles(): { cwd: string; stub: string; settings: string } {
   writeFileSync(stub, 'You relay one request.\n');
   const settings = join(root, 'settings.json');
   writeFileSync(settings, '{}');
-  scratch = { cwd: mkdtempSync(join(root, 'work-')), stub, settings };
+  scratch = { root, cwd: mkdtempSync(join(root, 'work-')), stub, settings };
   return scratch;
+}
+
+/** Removes the process's scratch folder after workers have exited. */
+export function removeScratchFiles(): void {
+  const root = scratch?.root;
+  scratch = undefined;
+  if (!root) return;
+  try {
+    rmSync(root, { recursive: true, force: true });
+  } catch {
+    // Windows may hold a handle briefly (EBUSY); exit cleanup must not throw.
+  }
 }
 
 export function claudeArgs(model: string): string[] {
@@ -187,4 +199,18 @@ export function killTree(child: { pid?: number; exitCode: number | null; signalC
   } catch {
     // Already gone.
   }
+}
+
+/** Synchronous tree kill for process exit. */
+export function killTreeSync(child: ChildProcessWithoutNullStreams): void {
+  if (IS_WINDOWS && child.pid !== undefined) {
+    const res = spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    if (!res.error && res.status === 0) return;
+    child.kill('SIGKILL');
+    return;
+  }
+  child.kill();
 }

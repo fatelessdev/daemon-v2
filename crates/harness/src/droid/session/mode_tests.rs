@@ -29,12 +29,15 @@ fn planning() -> RunRequest {
     }
 }
 
-/// A run on a fake daemon that records the methods it is asked for.
-async fn runner() -> (Runner, mpsc::Receiver<Result<AgentEvent, HarnessError>>, Arc<Mutex<Vec<String>>>) {
+/// A run on a fake daemon that records the methods and params it is asked for.
+async fn runner() -> (Runner, mpsc::Receiver<Result<AgentEvent, HarnessError>>, Arc<Mutex<Vec<(String, Value)>>>) {
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = asked.clone();
     let port = fake_daemon(move |frame| {
-        log.lock().unwrap().push(frame["method"].as_str().unwrap_or_default().to_owned());
+        log.lock().unwrap().push((
+            frame["method"].as_str().unwrap_or_default().to_owned(),
+            frame["params"].clone(),
+        ));
         vec![json!({"type": "response", "id": frame["id"], "result": {}})]
     })
     .await;
@@ -98,10 +101,52 @@ async fn the_next_message_after_an_approval_does_not_plan_again() {
     steer.config = Some(Box::new(next));
     runner.steer(steer).await.unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while !asked.lock().unwrap().iter().any(|m| m == "daemon.add_user_message") {
+    while !asked.lock().unwrap().iter().any(|(m, _)| m == "daemon.add_user_message") {
         assert!(tokio::time::Instant::now() < deadline, "the message reached Droid");
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let asked = asked.lock().unwrap().clone();
-    assert!(!asked.iter().any(|m| m == "daemon.update_session_settings"), "{asked:?}");
+    assert!(!asked.iter().any(|(m, _)| m == "daemon.update_session_settings"), "{asked:?}");
+}
+
+/// Resuming a session with no Script pick leaves its own toolExecutionMode
+/// alone, while a later live clear still sends null.
+#[tokio::test]
+async fn resuming_without_a_script_pick_keeps_the_sessions_own_mode() {
+    let (mut runner, _events, asked) = runner().await;
+    runner.request.resume = Some("s-child".into());
+    let mut backlog = Vec::new();
+    runner.open(&mut backlog).await.unwrap();
+    {
+        let asked = asked.lock().unwrap();
+        let opened = asked
+            .iter()
+            .find(|(m, _)| m == "daemon.update_session_settings")
+            .expect("open updates session settings");
+        assert!(
+            opened.1.get("toolExecutionMode").is_none(),
+            "open should omit toolExecutionMode when unset: {}",
+            opened.1
+        );
+    }
+    runner.update_settings().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while asked
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "daemon.update_session_settings")
+        .count()
+        < 2
+    {
+        assert!(tokio::time::Instant::now() < deadline, "live update reached Droid");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let asked = asked.lock().unwrap();
+    let cleared = asked
+        .iter()
+        .filter(|(m, _)| m == "daemon.update_session_settings")
+        .nth(1)
+        .expect("live clear updates session settings");
+    assert_eq!(cleared.1.get("toolExecutionMode"), Some(&Value::Null));
 }

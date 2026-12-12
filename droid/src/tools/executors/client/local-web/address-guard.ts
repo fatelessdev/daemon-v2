@@ -1,5 +1,5 @@
 import { lookup } from 'node:dns/promises';
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 
 /**
  * The targets FetchUrl's description tells the model it does not fetch:
@@ -8,11 +8,12 @@ import { isIP } from 'node:net';
  * WHATWG URL parser already turns hex, octal and integer IPv4 spellings into
  * dotted quads, so only the parsed host is checked.
  *
- * A host name is resolved and refused only when none of its addresses is
- * public: fake-ip resolvers (proxy and VPN tools) pair a public A record with
- * a private AAAA for every name, and refusing those would refuse the web.
- * Bun's fetch cannot be pinned to the checked address, so this narrows
- * rebinding rather than ruling it out.
+ * A host name is resolved and refused when any of its addresses is not public,
+ * with one exception: a `fc00::/7` ULA AAAA record beside an all-public A set
+ * (fake-ip VPN and proxy resolvers pair public A records with a ULA AAAA).
+ * Private A records, `fe80::/10`, loopback and IPv6 transition ranges are
+ * refused. DNS rebinding is not closed because Bun's `fetch` cannot be pinned
+ * to the checked address.
  */
 export async function blockedTarget(url: URL): Promise<string | null> {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
@@ -48,8 +49,8 @@ export async function blockedTarget(url: URL): Promise<string | null> {
     // Unresolvable here (or only through a proxy): the fetch reports it.
     return null;
   }
-  if (addresses.length > 0 && !addresses.some(isPublicAddress)) {
-    return `Refusing to fetch ${host}: it resolves only to private addresses`;
+  if (addresses.length > 0 && !isAllowedResolution(addresses)) {
+    return `Refusing to fetch ${host}: it resolves to a private or reserved address`;
   }
   return null;
 }
@@ -60,39 +61,52 @@ const METADATA_HOSTS = new Set([
   'instance-data',
 ]);
 
-export function isPublicAddress(address: string): boolean {
+const BLOCKED_ADDRESSES = new BlockList();
+// IPv4 reserved/private ranges (BlockList also matches IPv4-mapped IPv6 against these).
+BLOCKED_ADDRESSES.addSubnet('0.0.0.0', 8, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('10.0.0.0', 8, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('100.64.0.0', 10, 'ipv4'); // CGNAT, Alibaba metadata
+BLOCKED_ADDRESSES.addSubnet('127.0.0.0', 8, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('169.254.0.0', 16, 'ipv4'); // link-local, cloud metadata
+BLOCKED_ADDRESSES.addSubnet('172.16.0.0', 12, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('192.168.0.0', 16, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('192.0.0.0', 24, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('192.0.2.0', 24, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('198.18.0.0', 15, 'ipv4');
+BLOCKED_ADDRESSES.addSubnet('224.0.0.0', 3, 'ipv4'); // multicast and reserved
+// IPv6 reserved, private, and transition ranges.
+BLOCKED_ADDRESSES.addSubnet('::', 96, 'ipv6'); // unspecified, loopback, IPv4-compatible
+BLOCKED_ADDRESSES.addSubnet('64:ff9b::', 96, 'ipv6'); // NAT64 well-known prefix
+BLOCKED_ADDRESSES.addSubnet('64:ff9b:1::', 48, 'ipv6'); // NAT64 local-use prefix
+BLOCKED_ADDRESSES.addSubnet('2002::', 16, 'ipv6'); // 6to4
+BLOCKED_ADDRESSES.addSubnet('2001::', 32, 'ipv6'); // Teredo
+BLOCKED_ADDRESSES.addSubnet('2001:db8::', 32, 'ipv6'); // documentation
+BLOCKED_ADDRESSES.addSubnet('fe80::', 10, 'ipv6'); // link-local
+BLOCKED_ADDRESSES.addSubnet('fec0::', 10, 'ipv6'); // site-local
+BLOCKED_ADDRESSES.addSubnet('fc00::', 7, 'ipv6'); // unique-local
+BLOCKED_ADDRESSES.addSubnet('ff00::', 8, 'ipv6'); // multicast
+BLOCKED_ADDRESSES.addSubnet('::ffff:0:0:0', 96, 'ipv6'); // SIIT
+
+const ULA_IPV6 = new BlockList();
+ULA_IPV6.addSubnet('fc00::', 7, 'ipv6');
+
+function isPublicAddress(address: string): boolean {
   const version = isIP(address);
-  if (version === 4) return isPublicIpv4(address);
-  if (version !== 6) return false;
-  const v6 = address.toLowerCase();
-  const mapped = /^(?:::ffff:|64:ff9b::)(\d+\.\d+\.\d+\.\d+)$/.exec(v6);
-  if (mapped) return isPublicIpv4(mapped[1]);
-  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(v6);
-  if (hexMapped) {
-    const high = Number.parseInt(hexMapped[1], 16);
-    const low = Number.parseInt(hexMapped[2], 16);
-    return isPublicIpv4(
-      `${high >> 8}.${high & 0xff}.${low >> 8}.${low & 0xff}`
-    );
-  }
-  if (v6 === '::' || v6 === '::1') return false;
-  const first = Number.parseInt(v6.split(':')[0] || '0', 16);
-  // fc00::/7 unique-local, fe80::/10 link-local, ff00::/8 multicast.
-  if ((first & 0xfe00) === 0xfc00) return false;
-  if ((first & 0xffc0) === 0xfe80) return false;
-  if ((first & 0xff00) === 0xff00) return false;
-  return true;
+  return (
+    version !== 0 &&
+    !BLOCKED_ADDRESSES.check(address, version === 6 ? 'ipv6' : 'ipv4')
+  );
 }
 
-function isPublicIpv4(address: string): boolean {
-  const [a, b, c] = address.split('.').map(Number);
-  if (a === 0 || a === 10 || a === 127) return false;
-  if (a === 100 && b >= 64 && b <= 127) return false; // CGNAT, Alibaba metadata
-  if (a === 169 && b === 254) return false; // link-local, cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return false;
-  if (a === 192 && b === 168) return false;
-  if (a === 192 && b === 0 && (c === 0 || c === 2)) return false;
-  if (a === 198 && (b === 18 || b === 19)) return false;
-  if (a >= 224) return false; // multicast and reserved
-  return true;
+function isAllowedResolution(addresses: string[]): boolean {
+  if (addresses.every(isPublicAddress)) return true;
+  // Fake-ip VPN/proxy resolvers pair public A records with a ULA AAAA.
+  return (
+    addresses.some((address) => isIP(address) === 4) &&
+    addresses.every(
+      (address) =>
+        isPublicAddress(address) ||
+        (isIP(address) === 6 && ULA_IPV6.check(address, 'ipv6'))
+    )
+  );
 }

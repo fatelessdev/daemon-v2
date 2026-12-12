@@ -68,7 +68,7 @@ async fn pooled<T: 'static, R: 'static, F: Future<Output = R> + 'static>(
 
 /// `work` on a thread of its own (a batch's files read, a zip made, a
 /// file written: up to 1 GB, never on the window's thread).
-async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+pub(super) async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     let (tx, mut rx) = zgx::task::latest();
     std::thread::spawn(move || {
         tx.send(work());

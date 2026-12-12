@@ -116,13 +116,32 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
     (app, told)
 }
 
+/// The proxy publishing, the lead's row listed with its chat, spawning any
+/// newly-needed off-thread picture decodes on `executor`.
+fn publish_now(host: &ScriptHost, executor: &Rc<RefCell<zgx::task::LocalExecutor>>, play: &Rc<Play>) {
+    let (out, to_load) = {
+        let mut proxy = play.proxy.borrow_mut();
+        let mut out = proxy.published();
+        out["workstreams"] = LEAD_ROWS();
+        let to_load = super::bridge::host_pictures(host, &mut proxy.lent_images, &mut out);
+        (out, to_load)
+    };
+    for (key, file) in to_load {
+        let (host, exec, play) = (host.clone(), executor.clone(), play.clone());
+        executor.borrow_mut().spawn(async move {
+            let outcome = super::bridge::load_picture(file.clone()).await;
+            let republish = super::bridge::picture_loaded(&host, &mut play.proxy.borrow_mut().lent_images, &key, &file, outcome);
+            if republish {
+                publish_now(&host, &exec, &play);
+            }
+        });
+    }
+    host.shared("plugin.droid.droid", Value::Nil).set(json_value(&out));
+}
+
 /// The proxy publishing, the lead's row listed with its chat.
-fn publish(app: &TestApp, play: &Play) {
-    let mut proxy = play.proxy.borrow_mut();
-    let mut out = proxy.published();
-    out["workstreams"] = LEAD_ROWS();
-    super::bridge::host_pictures(&app.host, &mut proxy.lent_images, &mut out);
-    app.host.shared("plugin.droid.droid", Value::Nil).set(json_value(&out));
+fn publish(app: &TestApp, play: &Rc<Play>) {
+    publish_now(&app.host, &app.executor, play);
 }
 
 /// The folder listed now, if the test lets it land.
@@ -155,7 +174,7 @@ fn land(play: &Play, space: &str) {
 
 /// What the plugin asked, done as the bridge does it, then published; a few
 /// rounds, so what a change asks next is done too.
-fn pump(app: &mut TestApp, play: &Play) {
+fn pump(app: &mut TestApp, play: &Rc<Play>) {
     for _ in 0..4 {
         app.frames(3);
         let watches: Vec<Json> = play.watches.borrow_mut().drain(..).collect();
@@ -840,51 +859,82 @@ fn an_open_file_shows_beside_its_folders_tree_with_factorys_header() {
     assert!(std::path::Path::new(&file).is_file(), "the bytes in a file of their own: {doc}");
     assert_eq!(play.proxy.borrow().published()["files"]["lead"]["open"]["doc"]["content_type"], "image/png");
     assert!(app.wait_until(|a| a.tree().contains("\"Image home.png\"") || a.tree().contains("img \"home.png\"")), "{}", app.tree());
+    let while_open = app.host.image_cache_stats().0;
     assert!(!app.tree().contains("Copy contents"), "no Copy for a picture: {}", app.tree());
     ok(&app, &told, "image");
 
-    // host_pictures: a missing file is retried once it appears; a bad file is
-    // negatively cached and not retried even if later replaced with a PNG.
+    // host_pictures: off-thread decode + eviction. A missing file is retried
+    // once it appears; a bad file stays Failed even if later replaced with a
+    // PNG; a second window's ScriptHost receives host.image for the same key;
+    // closing the picture's tab evicts it.
     {
         use base64::Engine as _;
         let png = base64::engine::general_purpose::STANDARD.decode(PNG).unwrap();
+        let pump_pictures = |app: &mut TestApp, host: &ScriptHost, lent: &Rc<RefCell<std::collections::HashMap<String, super::PictureState>>>, out: &mut Json| {
+            let to_load = super::bridge::host_pictures(host, &mut lent.borrow_mut(), out);
+            for (key, file) in to_load {
+                let (host, lent) = (host.clone(), lent.clone());
+                app.executor.borrow_mut().spawn(async move {
+                    let outcome = super::bridge::load_picture(file.clone()).await;
+                    super::bridge::picture_loaded(&host, &mut lent.borrow_mut(), &key, &file, outcome);
+                });
+            }
+            assert!(app.wait_until(|_| !lent.borrow().values().any(|s| *s == super::PictureState::Loading)), "picture load did not settle");
+        };
+
+        let host1 = app.host.clone();
+        let lent = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let before_app = host1.image_cache_stats().0;
         let missing_stem = format!("droid-missing-{}", std::process::id());
         let missing_path = std::env::temp_dir().join(format!("{missing_stem}.png"));
         let _ = std::fs::remove_file(&missing_path);
         let mut out = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/png", "file": missing_path.to_string_lossy() } } } } });
-        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut out);
+        pump_pictures(&mut app, &host1, &lent, &mut out);
         assert!(out["files"]["lead"]["open"]["doc"].get("image").is_none(), "missing file must not set image");
+        assert!(lent.borrow().is_empty(), "read failure must not be cached");
         std::fs::write(&missing_path, &png).unwrap();
-        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut out);
+        pump_pictures(&mut app, &host1, &lent, &mut out);
+        assert!(super::bridge::host_pictures(&host1, &mut lent.borrow_mut(), &mut out).is_empty());
         assert_eq!(out["files"]["lead"]["open"]["doc"]["image"], json!(format!("host:droid-file-{missing_stem}")));
+        assert_eq!(host1.image_cache_stats().0, before_app + 1);
 
         // A second window's ScriptHost on the same thread must also receive host.image for the same key.
         let host2 = ScriptHost::new(&zgx::reactive::Runtime::new(), &crate::ui_dir().join("droid_files_fixture.luau"));
-        let mut proxy2 = Plain::default();
-        let before = host2.image_cache_stats().0;
+        let lent2 = Rc::new(RefCell::new(std::collections::HashMap::new()));
+        let before2 = host2.image_cache_stats().0;
         let mut out2 = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/png", "file": missing_path.to_string_lossy() } } } } });
-        super::bridge::host_pictures(&host2, &mut proxy2.lent_images, &mut out2);
+        pump_pictures(&mut app, &host2, &lent2, &mut out2);
         let _ = std::fs::remove_file(&missing_path);
+        assert!(super::bridge::host_pictures(&host2, &mut lent2.borrow_mut(), &mut out2).is_empty());
         assert_eq!(out2["files"]["lead"]["open"]["doc"]["image"], json!(format!("host:droid-file-{missing_stem}")));
-        assert_eq!(host2.image_cache_stats().0, before + 1, "second ScriptHost on same thread must receive host.image");
+        assert_eq!(host2.image_cache_stats().0, before2 + 1, "second ScriptHost on same thread must receive host.image");
+
+        // Closing the picture's tab evicts it from the host cache.
+        let mut closed = json!({ "files": { "lead": {} } });
+        assert!(super::bridge::host_pictures(&host2, &mut lent2.borrow_mut(), &mut closed).is_empty());
+        assert_eq!(host2.image_cache_stats().0, before2, "closing the picture's tab must evict it");
+        assert!(lent2.borrow().is_empty());
 
         let bad_stem = format!("droid-bad-{}", std::process::id());
         let bad_path = std::env::temp_dir().join(format!("{bad_stem}.svg"));
         std::fs::write(&bad_path, b"<svg/>").unwrap();
         let mut bad = json!({ "files": { "lead": { "open": { "doc": { "content_type": "image/svg+xml", "file": bad_path.to_string_lossy() } } } } });
-        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut bad);
+        pump_pictures(&mut app, &host1, &lent, &mut bad);
         assert!(bad["files"]["lead"]["open"]["doc"].get("image").is_none(), "undecodable image must not set image");
+        assert_eq!(lent.borrow().get(&format!("droid-file-{bad_stem}")), Some(&super::PictureState::Failed));
+        assert_eq!(host1.image_cache_stats().0, before_app, "replacing open picture must evict the previous one");
         std::fs::write(&bad_path, &png).unwrap();
-        super::bridge::host_pictures(&app.host, &mut play.proxy.borrow_mut().lent_images, &mut bad);
+        pump_pictures(&mut app, &host1, &lent, &mut bad);
         let _ = std::fs::remove_file(&bad_path);
         assert!(bad["files"]["lead"]["open"]["doc"].get("image").is_none(), "decode failure must stay cached");
     }
 
-    // Escape: back to the files.
+    // Escape: back to the files (and evicts home.png from app.host).
     app.keys("Escape");
     pump(&mut app, &play);
     assert_eq!(asked(&told, "files_back").len(), 3, "{:?}", told.borrow());
     assert!(app.wait_until(|a| a.shown("role:button \"home.png\"")), "the explorer, the file's row: {}", app.tree());
+    assert_eq!(app.host.image_cache_stats().0, while_open - 1, "closing home.png tab must evict it");
     ok(&app, &told, "back");
 }
 
