@@ -6866,6 +6866,7 @@ export class JsonRpcStreamingExecRunner {
         hbStopHook,
         hbPreCompactHook,
         workstreamProfile,
+        orchestratorCompactionTokenLimit,
         structuredOutputFormat,
         callingMetadata: explicitCallingMetadata,
         importedHistory,
@@ -7024,6 +7025,9 @@ export class JsonRpcStreamingExecRunner {
               ...(hbPreCompactHook !== undefined && { hbPreCompactHook }),
             }),
             ...(workstreamProfile !== undefined && { workstreamProfile }),
+            ...(orchestratorCompactionTokenLimit !== undefined && {
+              orchestratorCompactionTokenLimit,
+            }),
             importedHistory,
             startCause,
             hasActiveLiveTurn: () => this.hasActiveLiveTurn(),

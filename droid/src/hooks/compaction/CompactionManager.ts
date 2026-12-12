@@ -823,6 +823,7 @@ async function runPreCompactHooks(params: {
   signal: AbortSignal | undefined;
 }): Promise<{ refused: boolean; customInstructions: string | undefined }> {
   const { sessionId, trigger, messages, signal, customInstructions } = params;
+  pendingPreCompactReminders.delete(sessionId);
   try {
     const outcome = await executeHooksWithDisplay(
       HookEventName.PreCompact,
@@ -842,18 +843,21 @@ async function runPreCompactHooks(params: {
       },
       { sessionId, ...(signal && { abortSignal: signal }) }
     );
+    const blocks = outcome.kind === 'block' || outcome.kind === 'stop';
+    const refused = blocks && trigger === 'manual';
     // Daemon (Hackbot v8): the hooks' contexts also reach the agent itself,
     // injected after the compaction (AgentLoop), not only the summarizer.
-    const contexts = outcome.contexts
-      .map((text) => text.trim())
-      .filter((text) => text.length > 0);
-    if (contexts.length > 0) {
-      pendingPreCompactReminders.set(
-        sessionId,
-        `<system-reminder>\n${contexts.join('\n\n')}\n</system-reminder>`
-      );
+    if (!refused) {
+      const contexts = outcome.contexts
+        .map((text) => text.trim())
+        .filter((text) => text.length > 0);
+      if (contexts.length > 0) {
+        pendingPreCompactReminders.set(
+          sessionId,
+          `<system-reminder>\n${contexts.join('\n\n')}\n</system-reminder>`
+        );
+      }
     }
-    const blocks = outcome.kind === 'block' || outcome.kind === 'stop';
     if (blocks) {
       logInfo(
         trigger === 'manual'
@@ -863,7 +867,7 @@ async function runPreCompactHooks(params: {
       );
     }
     return {
-      refused: blocks && trigger === 'manual',
+      refused,
       customInstructions:
         [customInstructions, ...outcome.contexts]
           .filter(Boolean)

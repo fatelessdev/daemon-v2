@@ -280,6 +280,54 @@ export const ClientCapabilitiesSchema = z.object({
   nonBlockingAskUser: z.literal(true).optional(),
 });
 
+/**
+ * Daemon (Hackbot ADR-0011): what Hackbot tells Daemon about a run's sandbox.
+ * Source hunters (`code`, `web3`) get the network and their program cache
+ * writable; every other airgapped session is offline with it read-only. Host
+ * tools are read-only at /opt/hb-tools; nothing of the Operator's home is
+ * mounted.
+ */
+export const HbSandboxSchema = z
+  .object({
+    allowNetwork: z.boolean().optional(),
+    cacheDir: z.string().min(1).optional(),
+    toolsDir: z.string().min(1).optional(),
+    hostsFile: z.string().min(1).optional(),
+    /**
+     * Hackbot v7: folders bound at their own host path, so the file tools and
+     * commands see the same paths. Set either and the session's folder is no
+     * longer bound or allowed on its own.
+     */
+    readOnlyRoots: z.array(z.string().regex(/^\//)).optional(),
+    writableRoots: z.array(z.string().regex(/^\//)).optional(),
+    /** Hackbot v7: each command runs in its own transient scope under this user slice. */
+    cgroupSlice: z.string().regex(/^[A-Za-z0-9_.-]+\.slice$/).optional(),
+    /** Hackbot v7: a warm Cargo build folder kept across a role's candidates. */
+    cargoTargetDir: z.string().regex(/^\//).optional(),
+    /** Hackbot v8: active surface (`code` | `web3` | `web` | `mobile`) exported as HB_SURFACE for CLI help filtering and inherited by workstream children. */
+    surface: z.enum(['code', 'web3', 'web', 'mobile']).optional(),
+    /** Hackbot v8 transparent web proxy URL (`http://127.0.0.1:<port>`) exported as HTTP_PROXY/HTTPS_PROXY when `allowNetwork` is true. */
+    proxyUrl: z.string().min(1).optional(),
+    /** Hackbot v8 combined CA bundle path mounted read-only and exported as SSL_CERT_FILE/REQUESTS_CA_BUNDLE/CURL_CA_BUNDLE/NODE_EXTRA_CA_CERTS/AGENT_BROWSER_CA_CERT. */
+    proxyCaFile: z.string().regex(/^\//).optional(),
+    /** Optional NO_PROXY override (empty string for local fixture labs so loopback goes through the proxy). */
+    proxyNoProxy: z.string().optional(),
+    /** Optional isolated HB_SOCKET path (defaults to `/run/hackbot/hb.sock`). */
+    socketPath: z.string().regex(/^\//).optional(),
+  })
+  .strict();
+
+/**
+ * Daemon (Hackbot v7/v8): per-session host hook command (`hbStopHook` /
+ * `hbPreCompactHook`) run on the host for `hackbot-airgap` sessions only.
+ */
+export const HbHookSchema = z
+  .object({
+    command: z.string().min(1),
+    timeout: z.number().int().positive().optional(),
+  })
+  .strict();
+
 export const InitializeSessionRequestParamsSchema = z
   .object({
     machineId: z.string(),
@@ -378,19 +426,19 @@ export const InitializeSessionRequestParamsSchema = z
      * Daemon (Hackbot ADR-0011): the run's sandbox (network for source
      * hunters, program cache, tools folder, hosts file).
      */
-    hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional(), readOnlyRoots: z.array(z.string().regex(/^\//)).optional(), writableRoots: z.array(z.string().regex(/^\//)).optional(), cgroupSlice: z.string().regex(/^[A-Za-z0-9_.-]+\.slice$/).optional(), cargoTargetDir: z.string().regex(/^\//).optional(), surface: z.enum(['code', 'web3', 'web', 'mobile']).optional(), proxyUrl: z.string().min(1).optional(), proxyCaFile: z.string().regex(/^\//).optional(), proxyNoProxy: z.string().optional(), socketPath: z.string().regex(/^\//).optional() }).strict().optional(),
+    hbSandbox: HbSandboxSchema.optional(),
     /**
      * Daemon (Hackbot v7): a Stop hook of this session alone, run on the
      * host even with hooks off or the folder untrusted (`hackbot-airgap`
      * sessions only).
      */
-    hbStopHook: z.object({ command: z.string().min(1), timeout: z.number().int().positive().optional() }).strict().optional(),
+    hbStopHook: HbHookSchema.optional(),
     /**
      * Daemon (Hackbot v8): a PreCompact hook of this session alone (e.g.
      * `hb compact-brief`), inherited by spawned workstream agents and run on
      * the host even when hooks are disabled (`hackbot-airgap` sessions only).
      */
-    hbPreCompactHook: z.object({ command: z.string().min(1), timeout: z.number().int().positive().optional() }).strict().optional(),
+    hbPreCompactHook: HbHookSchema.optional(),
     /**
      * Daemon (Hackbot v8): optional per-session orchestrator compaction token
      * limit so Workstream leads compact early without touching global settings.

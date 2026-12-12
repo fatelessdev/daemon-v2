@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
 import {
+  HbHookSchema,
+  HbSandboxSchema,
+} from '@factory/droid-sdk-core/protocol/droid/schemas/client';
+import {
   ROUTER_MODEL_IDS,
   ApiProvider,
   CUSTOM_MODEL_ID_PREFIX,
@@ -362,21 +366,21 @@ export const SessionSettingsSchema = SessionDefaultSettingsSchema.extend({
    * Daemon (Hackbot ADR-0011): the run's sandbox: network for source hunters,
    * its program cache, the read-only tools folder, a hosts file.
    */
-  hbSandbox: z.object({ allowNetwork: z.boolean().optional(), cacheDir: z.string().min(1).optional(), toolsDir: z.string().min(1).optional(), hostsFile: z.string().min(1).optional(), readOnlyRoots: z.array(z.string().regex(/^\//)).optional(), writableRoots: z.array(z.string().regex(/^\//)).optional(), cgroupSlice: z.string().regex(/^[A-Za-z0-9_.-]+\.slice$/).optional(), cargoTargetDir: z.string().regex(/^\//).optional(), surface: z.enum(['code', 'web3', 'web', 'mobile']).optional(), proxyUrl: z.string().min(1).optional(), proxyCaFile: z.string().regex(/^\//).optional(), proxyNoProxy: z.string().optional(), socketPath: z.string().regex(/^\//).optional() }).strict().optional(),
+  hbSandbox: HbSandboxSchema.optional(),
 
   /**
    * Daemon (Hackbot v7): a Stop hook of this session alone (Hackbot's
    * coverage check), run on the host even when hooks are off or the folder
    * is untrusted, for a `hackbot-airgap` session only.
    */
-  hbStopHook: z.object({ command: z.string().min(1), timeout: z.number().int().positive().optional() }).strict().optional(),
+  hbStopHook: HbHookSchema.optional(),
 
   /**
    * Daemon (Hackbot v8): a PreCompact hook of this session alone (e.g.
    * `hb compact-brief`), inherited by spawned workstream agents and run on
    * the host even when hooks are disabled (`hackbot-airgap` sessions only).
    */
-  hbPreCompactHook: z.object({ command: z.string().min(1), timeout: z.number().int().positive().optional() }).strict().optional(),
+  hbPreCompactHook: HbHookSchema.optional(),
 
   /**
    * Daemon (Hackbot v8): per-session orchestrator compaction token limit.
