@@ -3,7 +3,7 @@ import { statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
-import { killTree, spawnClaude } from './cli';
+import { killTree, killTreeSync, removeScratchFiles, spawnClaude } from './cli';
 
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 
@@ -111,7 +111,7 @@ export class Worker {
 
   /** Synchronous, for process exit. */
   killNow(): void {
-    if (this.alive) this.child.kill();
+    if (this.alive) killTreeSync(this.child);
   }
 }
 
@@ -131,7 +131,7 @@ export class WorkerPool {
     private readonly executable: string,
     private readonly baseUrlFor: (turnId: string) => string
   ) {
-    process.once('exit', () => this.dispose());
+    process.once('exit', () => this.shutdown());
   }
 
   /** A started `claude` for this turn; starts the next one for the model behind it. */
@@ -192,6 +192,11 @@ export class WorkerPool {
     this.warm.clear();
     for (const worker of this.running) worker.killNow();
     this.running.clear();
+  }
+
+  shutdown(): void {
+    this.dispose();
+    removeScratchFiles();
   }
 
   private start(model: string): Worker {
