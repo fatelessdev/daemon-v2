@@ -38,7 +38,7 @@ pub const WATCH: &str = "WatchMission";
 const COMMAND: &str = "MissionCommand";
 
 /// The window's message-box locks (`{ [chat] = words }`).
-const LOCKS: &str = "chat.droid_locks";
+pub(super) const LOCKS: &str = "chat.droid_locks";
 
 /// Factory's resume prompt (`vPo`, `zxd` R:738277).
 pub const RESUME_PROMPT: &str = "[resume the mission]";
@@ -111,14 +111,20 @@ impl<S, W, E> Proxy<S, W, E> {
         self.chats.iter().filter(|c| c.worker && c.parent.as_deref() == Some(chat)).filter_map(|c| Some((c.id.clone(), c.session.clone()?))).collect()
     }
 
-    /// `mission`: each shown mission (mission_watch.rs `published`).
-    pub fn missions_published(&self, now_ms: i64) -> Map<String, Json> {
-        self.missions.published(|c| self.mission_root(c), now_ms)
+    /// Precomputes `mission::sessions` once per shown mission.
+    pub fn mission_sessions(&self, now_ms: i64) -> HashMap<String, Vec<super::mission::Session>> {
+        self.missions.sessions_map(|c| self.mission_root(c), now_ms)
     }
 
-    /// The window's `chat.droid_locks`.
-    pub fn mission_locks(&self, now_ms: i64) -> HashMap<String, String> {
-        self.missions.locks(|c| self.mission_root(c), |c| self.worker_chats(c), now_ms)
+    /// `mission`: each shown mission (mission_watch.rs `published`), reusing
+    /// precomputed `sessions`.
+    pub fn missions_published_with(&self, sessions: &HashMap<String, Vec<super::mission::Session>>, now_ms: i64) -> Map<String, Json> {
+        self.missions.published_with(sessions, |c| self.mission_root(c), now_ms)
+    }
+
+    /// The window's `chat.droid_locks`, reusing precomputed `sessions`.
+    pub fn mission_locks_with(&self, sessions: &HashMap<String, Vec<super::mission::Session>>) -> HashMap<String, String> {
+        self.missions.locks_with(sessions, |c| self.worker_chats(c))
     }
 
     /// Worker `worker` of orchestrator chat `chat`'s mission opened:
@@ -241,13 +247,6 @@ impl Bridge {
                 b.droid_mission_start(t);
             }
         });
-    }
-
-    /// The window's `chat.droid_locks`, as the shown missions leave them
-    /// (bridge.rs `droid_publish`).
-    pub(super) fn droid_mission_locks(&self) {
-        let locks = self.droid.borrow().mission_locks(now_ms());
-        self.host.shared(LOCKS, json_value(&json!({}))).set(json_value(&json!(locks)));
     }
 
     /// What a plugin asked of a mission, done.

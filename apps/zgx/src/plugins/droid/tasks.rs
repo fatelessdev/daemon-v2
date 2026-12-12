@@ -24,8 +24,9 @@
 //!
 //! Pure: the proxy reads and publishes.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value as Json, json};
 
@@ -115,6 +116,12 @@ fn text(v: &Json) -> Option<&str> {
 /// Task `id`'s file, its body and its `updatedAt` (`p4h`, `B4h`): none when
 /// unreadable.
 pub fn parse(id: &str, body: &str, updated_at: Option<&str>, sessions: &Sessions) -> Option<Task> {
+    parse_raw(id, body, updated_at).map(|t| with_sessions(&t, sessions))
+}
+
+/// Parses a task document independent of live session names/activities so the
+/// result can be cached by `(document id, version)`.
+fn parse_raw(id: &str, body: &str, updated_at: Option<&str>) -> Option<Task> {
     let v: Json = serde_json::from_str(body).ok()?;
     if text(&v["id"]) != Some(id) {
         return None;
@@ -132,7 +139,7 @@ pub fn parse(id: &str, body: &str, updated_at: Option<&str>, sessions: &Sessions
     }
     let links = match &v["links"] {
         Json::Null => Vec::new(),
-        Json::Array(list) if list.iter().all(Json::is_object) => list.iter().filter_map(|l| link(l, sessions)).collect(),
+        Json::Array(list) if list.iter().all(Json::is_object) => list.iter().filter_map(link_raw).collect(),
         _ => return None,
     };
     Some(Task {
@@ -146,16 +153,27 @@ pub fn parse(id: &str, body: &str, updated_at: Option<&str>, sessions: &Sessions
     })
 }
 
-/// `x4h`: a link the app shows, or none.
-fn link(l: &Json, sessions: &Sessions) -> Option<Link> {
+/// Applies current roster session names and activities to a parsed task.
+fn with_sessions(task: &Task, sessions: &Sessions) -> Task {
+    let mut out = task.clone();
+    for l in &mut out.links {
+        if let Link::Session { session, name, activity } = l {
+            let (n, status) = sessions.get(session).cloned().unwrap_or((None, None));
+            *name = n;
+            *activity = status.map(|s| match s {
+                "waiting_on_you" => Activity::WaitingOnYou,
+                "working" => Activity::Working,
+                _ => Activity::Idle,
+            });
+        }
+    }
+    out
+}
+
+/// `x4h`: a link the app shows, or none (session links resolved in `with_sessions`).
+fn link_raw(l: &Json) -> Option<Link> {
     if let Some(session) = text(&l["session_id"]) {
-        let (name, status) = sessions.get(session).cloned().unwrap_or((None, None));
-        let activity = status.map(|s| match s {
-            "waiting_on_you" => Activity::WaitingOnYou,
-            "working" => Activity::Working,
-            _ => Activity::Idle,
-        });
-        return Some(Link::Session { session: session.to_string(), name, activity });
+        return Some(Link::Session { session: session.to_string(), name: None, activity: None });
     }
     if let Some(url) = text(&l["pr_url"]) {
         if !web(url) {
@@ -420,6 +438,9 @@ pub fn row(t: &Task) -> Json {
 pub struct Shown {
     pub showing: HashMap<String, BTreeSet<String>>,
     views: HashMap<String, (String, String, Ui)>,
+    /// Per folder, each task document parsed once per `(document id, version)`
+    /// (none: unreadable); dropped when its document leaves the listing.
+    parsed: RefCell<HashMap<String, HashMap<(String, String), Option<Task>>>>,
 }
 
 impl Shown {
@@ -501,6 +522,7 @@ impl Shown {
     /// `statuses`/`agents` the filters' choices with their counts (`X$l`).
     pub fn published(&self, listing: Option<&Json>, folders: &Folders, sessions: impl Fn(&str) -> Sessions) -> Map<String, Json> {
         let mut out = Map::new();
+        let mut active_spaces = HashSet::new();
         for workstream in self.showing.keys() {
             let space = listing
                 .and_then(Json::as_array)
@@ -516,18 +538,38 @@ impl Shown {
                 out.insert(workstream.clone(), entry);
                 continue;
             };
+            active_spaces.insert(space.to_string());
             let sessions = sessions(workstream);
             let (mut tasks, mut unreadable, mut pending) = (Vec::new(), 0, false);
-            for d in folders.documents(space).iter().filter(|d| picks(d)) {
-                let id = task_id(&d.path).unwrap_or_default();
-                match folders.text(space, d) {
-                    Some(body) => match parse(id, body, d.updated_at.as_deref(), &sessions) {
-                        Some(t) => tasks.push(t),
-                        None => unreadable += 1,
-                    },
-                    None if folders.settled(space, d) => unreadable += 1,
-                    None => pending = true,
+            {
+                let mut parsed = self.parsed.borrow_mut();
+                let cache = parsed.entry(space.to_string()).or_default();
+                let mut listed = HashSet::new();
+                for d in folders.documents(space).iter().filter(|d| picks(d)) {
+                    let key = (d.id.clone(), d.version.clone());
+                    listed.insert(key.clone());
+                    if let Some(cached) = cache.get(&key) {
+                        match cached {
+                            Some(raw) => tasks.push(with_sessions(raw, &sessions)),
+                            None => unreadable += 1,
+                        }
+                        continue;
+                    }
+                    let id = task_id(&d.path).unwrap_or_default();
+                    match folders.text(space, d) {
+                        Some(body) => {
+                            let raw = parse_raw(id, body, d.updated_at.as_deref());
+                            match &raw {
+                                Some(t) => tasks.push(with_sessions(t, &sessions)),
+                                None => unreadable += 1,
+                            }
+                            cache.insert(key, raw);
+                        }
+                        None if folders.settled(space, d) => unreadable += 1,
+                        None => pending = true,
+                    }
                 }
+                cache.retain(|k, _| listed.contains(k));
             }
             let state = match folders.listing(space) {
                 Listing::Waiting => "loading",
@@ -585,6 +627,7 @@ impl Shown {
             entry["agents"] = json!(agents);
             out.insert(workstream.clone(), entry);
         }
+        self.parsed.borrow_mut().retain(|s, _| active_spaces.contains(s));
         out
     }
 }

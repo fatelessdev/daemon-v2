@@ -214,10 +214,32 @@ impl<W> Missions<W> {
         self.unread.remove(session)
     }
 
+    /// Computes `mission::sessions` once per shown mission that has a snapshot.
+    pub fn sessions_map(&self, root: impl Fn(&str) -> Option<String>, now_ms: i64) -> HashMap<String, Vec<mission::Session>> {
+        let mut out = HashMap::new();
+        for (chat, s) in &self.shown {
+            let Some(snapshot) = &s.snapshot else { continue };
+            let root = root(chat);
+            out.insert(chat.clone(), mission::sessions(snapshot, root.as_deref(), now_ms));
+        }
+        out
+    }
+
     /// `mission = { [chat] = { state ("loading" | "none" | "ready"), ... } }`:
     /// each shown mission as mission.rs publishes it; `root` the
     /// orchestrator's session for a chat.
     pub fn published(&self, root: impl Fn(&str) -> Option<String>, now_ms: i64) -> Map<String, Json> {
+        let sessions = self.sessions_map(&root, now_ms);
+        self.published_with(&sessions, root, now_ms)
+    }
+
+    /// Like `published`, reusing precomputed `sessions` per shown mission.
+    pub fn published_with(
+        &self,
+        sessions: &HashMap<String, Vec<mission::Session>>,
+        root: impl Fn(&str) -> Option<String>,
+        now_ms: i64,
+    ) -> Map<String, Json> {
         let mut out = Map::new();
         for (chat, s) in &self.shown {
             let value = match (&s.snapshot, s.heard) {
@@ -225,8 +247,10 @@ impl<W> Missions<W> {
                 (None, true) => json!({ "state": "none" }),
                 (Some(snapshot), true) => {
                     let root = root(chat);
+                    let known = sessions.get(chat).map(Vec::as_slice).unwrap_or(&[]);
                     let mut v = mission::published(
                         snapshot,
+                        known,
                         &mission::Seen { root: root.as_deref(), unread: &self.unread, resuming: s.resuming.is_some(), now_ms },
                     );
                     v["state"] = json!("ready");
@@ -240,17 +264,22 @@ impl<W> Missions<W> {
 
     /// The message box's lock for each shown mission's chats: the
     /// orchestrator's chat, and each worker's chat (`worker_chats`: the
-    /// window's chats bound to a worker session under that orchestrator).
-    pub fn locks(&self, root: impl Fn(&str) -> Option<String>, worker_chats: impl Fn(&str) -> Vec<(String, String)>, now_ms: i64) -> HashMap<String, String> {
+    /// window's chats bound to a worker session under that orchestrator),
+    /// reusing precomputed `sessions` per shown mission.
+    pub fn locks_with(
+        &self,
+        sessions: &HashMap<String, Vec<mission::Session>>,
+        worker_chats: impl Fn(&str) -> Vec<(String, String)>,
+    ) -> HashMap<String, String> {
         let mut out = HashMap::new();
         for (chat, s) in &self.shown {
             let Some(snapshot) = &s.snapshot else { continue };
-            let root = root(chat);
-            if let Some(why) = mission::lock(snapshot, root.as_deref(), None, now_ms) {
+            let known = sessions.get(chat).map(Vec::as_slice).unwrap_or(&[]);
+            if let Some(why) = mission::lock(snapshot, known, None) {
                 out.insert(chat.clone(), why.to_string());
             }
             for (worker_chat, session) in worker_chats(chat) {
-                if let Some(why) = mission::lock(snapshot, root.as_deref(), Some(&session), now_ms) {
+                if let Some(why) = mission::lock(snapshot, known, Some(&session)) {
                     out.insert(worker_chat, why.to_string());
                 }
             }

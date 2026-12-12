@@ -678,7 +678,13 @@ impl<S, W, E> Proxy<S, W, E> {
     /// listed, the rows the chats alone give. `automations` null until read
     /// (automations.rs `published`). `sessions` the shown Droid chats'
     /// (session_watch.rs `published`).
-    pub fn published(&self) -> Json {
+    pub fn published_with(
+        &self,
+        now_ms: i64,
+        launches: Json,
+        teams: Option<&HashMap<String, Vec<roster::Agent>>>,
+        mission_sessions: &HashMap<String, Vec<mission::Session>>,
+    ) -> Json {
         let rows = self.answered.then(|| self.rows_of(self.listing.as_ref().unwrap_or(&Json::Null)));
         let automations = self.automations.published();
         let progress = self.reports.published(self.listing.as_ref(), &self.folders, &self.live, &chrono::Local::now());
@@ -688,17 +694,25 @@ impl<S, W, E> Proxy<S, W, E> {
             "sessions": self.sessions.published(),
             "rewinds": self.sessions.rewinds(),
             "progress": progress,
-            "tasks": self.tasks.published(self.listing.as_ref(), &self.folders, |w| self.task_sessions(w, chrono::Utc::now().timestamp_millis())),
+            "tasks": self.tasks.published(self.listing.as_ref(), &self.folders, |w| self.task_sessions_with(w, teams.and_then(|t| t.get(w)).map(Vec::as_slice), now_ms)),
             "reviews": self.reviews.published(&crate::droid_spec::reviews()),
             "files": self.files_published(),
-            "roster": self.roster_published(chrono::Utc::now().timestamp_millis()),
-            "launches": self.launches.published(),
-            "mission": self.missions_published(chrono::Utc::now().timestamp_millis()),
+            "roster": self.roster_published_with(teams, now_ms),
+            "launches": launches,
+            "mission": self.missions_published_with(mission_sessions, now_ms),
             "missions": (!self.missions_page.watching.is_empty()).then(|| self.missions_page.published(&self.chats, self.here.as_deref())),
             "mission_chats": self.mission_chats(),
             "mission_workers": self.chats.iter().filter(|c| c.worker).filter_map(|c| Some((c.id.clone(), json!(c.session.clone()?)))).collect::<serde_json::Map<_, _>>(),
             "hackbot_chats": self.hackbot_chats(),
         })
+    }
+
+    #[cfg(test)]
+    pub fn published(&self) -> Json {
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let launches = self.launches.published();
+        let mission_sessions = self.mission_sessions(now_ms);
+        self.published_with(now_ms, launches, None, &mission_sessions)
     }
 
     /// Daemon (Hackbot HQ): `hackbot_chats = { [chat] = { role, cwd?,
