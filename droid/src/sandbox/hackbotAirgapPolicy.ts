@@ -537,17 +537,58 @@ export function buildAirgapBwrapArgv({
   session?: AirgapSessionIdentity;
 }): string[] {
   const allowNetwork = hbSandbox?.allowNetwork === true;
+  const realCwd = realTarget(cwd);
   const cwdWritable =
     !hasRoots(hbSandbox) ||
-    (hbSandbox?.writableRoots ?? []).some((dir) => isWithin(path.resolve(cwd), path.resolve(dir)));
+    (hbSandbox?.writableRoots ?? []).some((dir) => isWithin(realCwd, realTarget(dir)));
   let sandboxTmpDir: string | undefined;
   if (cwdWritable && fs.existsSync(cwd)) {
-    sandboxTmpDir = path.join(path.resolve(cwd), '.tmp');
-    fs.mkdirSync(sandboxTmpDir, { recursive: true });
-    // Disable curl URL globbing globally so query params like `?a[0]=1` never fail with exit code 3.
-    const curlrcPath = path.join(sandboxTmpDir, '.curlrc');
-    if (!fs.existsSync(curlrcPath)) {
-      fs.writeFileSync(curlrcPath, 'globoff\n', 'utf8');
+    const candidate = path.join(path.resolve(cwd), '.tmp');
+    let mkdirOk = true;
+    try {
+      fs.mkdirSync(candidate);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+        mkdirOk = false;
+      }
+    }
+    if (mkdirOk) {
+      try {
+        const stat = fs.lstatSync(candidate);
+        const uid = process.getuid?.();
+        if (
+          stat.isDirectory() &&
+          !stat.isSymbolicLink() &&
+          (uid === undefined || stat.uid === uid) &&
+          realTarget(candidate) === path.join(realCwd, '.tmp')
+        ) {
+          sandboxTmpDir = candidate;
+          // Disable curl URL globbing globally so query params like `?a[0]=1` never fail with exit code 3.
+          const curlrcPath = path.join(sandboxTmpDir, '.curlrc');
+          try {
+            const fd = fs.openSync(
+              curlrcPath,
+              fs.constants.O_WRONLY |
+                fs.constants.O_CREAT |
+                fs.constants.O_EXCL |
+                (fs.constants.O_NOFOLLOW ?? 0),
+              0o600
+            );
+            try {
+              fs.writeFileSync(fd, 'globoff\n', 'utf8');
+            } finally {
+              fs.closeSync(fd);
+            }
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException).code;
+            if (code !== 'EEXIST' && code !== 'ELOOP') {
+              throw err;
+            }
+          }
+        }
+      } catch {
+        sandboxTmpDir = undefined;
+      }
     }
   }
   const argv = [
@@ -611,6 +652,14 @@ export function buildAirgapBwrapArgv({
   if (hbSandbox?.cargoTargetDir) {
     fs.mkdirSync(hbSandbox.cargoTargetDir, { recursive: true });
     argv.push('--bind', hbSandbox.cargoTargetDir, hbSandbox.cargoTargetDir);
+  }
+  if (sandboxTmpDir) {
+    // Bind <cwd>/.tmp onto itself so it is a mountpoint inside the sandbox and
+    // cannot be renamed or replaced with a symlink. If cwd is deeper than its
+    // writable root, a sandbox could still swap an intermediate directory; in
+    // Hackbot's setup cwd is the root itself (already a mountpoint), so this is
+    // accepted.
+    argv.push('--bind', sandboxTmpDir, sandboxTmpDir);
   }
   if (allowNetwork && hbSandbox?.proxyCaFile) {
     argv.push('--ro-bind-try', hbSandbox.proxyCaFile, hbSandbox.proxyCaFile);

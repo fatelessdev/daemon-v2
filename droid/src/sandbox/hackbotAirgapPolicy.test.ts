@@ -460,5 +460,46 @@ describe('hackbot-airgap', () => {
     expect(mounted(bwrapArgv, '--bind', '/tmp')).toBe(true);
     expect(mounted(bwrapArgv, '--tmpfs', '/tmp')).toBe(false);
     expect(bwrapArgv[bwrapArgv.indexOf('--bind') + 1]).toBe(expectedTmp);
+    // <cwd>/.tmp is also bound onto itself after the cwd bind so sandboxed commands cannot swap it.
+    const cwdBindIdx = bwrapArgv.findIndex(
+      (arg, i) => arg === '--bind' && bwrapArgv[i + 1] === cwd && bwrapArgv[i + 2] === cwd
+    );
+    const selfBindIdx = bwrapArgv.findIndex(
+      (arg, i) => arg === '--bind' && bwrapArgv[i + 1] === expectedTmp && bwrapArgv[i + 2] === expectedTmp
+    );
+    expect(cwdBindIdx).toBeGreaterThanOrEqual(0);
+    expect(selfBindIdx).toBeGreaterThan(cwdBindIdx);
+    expect(fs.readFileSync(path.join(expectedTmp, '.curlrc'), 'utf8')).toBe('globoff\n');
+
+    // Dangling .tmp/.curlrc symlink must not create a file outside cwd; symlinked .tmp must fall back to --tmpfs /tmp.
+    const outsideDir = path.join(root, 'outside-tmp');
+    fs.mkdirSync(outsideDir, { recursive: true });
+    const escapedCurlrc = path.join(outsideDir, 'escaped-curlrc');
+    fs.rmSync(path.join(expectedTmp, '.curlrc'), { force: true });
+    fs.symlinkSync(escapedCurlrc, path.join(expectedTmp, '.curlrc'));
+    buildAirgapBwrapArgv({
+      cwd,
+      command: ['true'],
+      capToken: undefined,
+      home,
+      hbSandbox: { writableRoots: [cwd] },
+      session: { id: 'sess-own-1', title: 'test' },
+    });
+    expect(fs.existsSync(escapedCurlrc)).toBe(false);
+
+    fs.rmSync(expectedTmp, { recursive: true, force: true });
+    fs.symlinkSync(outsideDir, expectedTmp);
+    const symlinkTmpArgv = buildAirgapBwrapArgv({
+      cwd,
+      command: ['true'],
+      capToken: undefined,
+      home,
+      hbSandbox: { writableRoots: [cwd] },
+      session: { id: 'sess-own-1', title: 'test' },
+    });
+    expect(symlinkTmpArgv.some((arg, i) => arg === '--tmpfs' && symlinkTmpArgv[i + 1] === '/tmp')).toBe(true);
+    expect(mounted(symlinkTmpArgv, '--bind', '/tmp')).toBe(false);
+    expect(mounted(symlinkTmpArgv, '--bind', expectedTmp)).toBe(false);
+    expect(fs.existsSync(path.join(outsideDir, '.curlrc'))).toBe(false);
   });
 });
