@@ -164,9 +164,9 @@ fn chat_on<'a>(chats: &'a HashMap<String, Tracked>, session: &str) -> Option<&'a
 }
 
 /// Whether a working-state broadcast says Droid is at work in the session:
-/// every state but `idle`.
+/// every state but `idle` and `awaiting_background_work`.
 fn wakes(state: &str) -> bool {
-    state != "idle"
+    !matches!(state, "idle" | "awaiting_background_work")
 }
 
 /// The chat's run on this device, as the copy sees it.
