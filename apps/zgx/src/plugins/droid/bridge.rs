@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::{rc::Rc, time::Duration};
 
 use serde_json::{Value as Json, json};
@@ -15,7 +16,7 @@ use zgx_script::{ScriptHost, Shared, Value};
 
 use super::super::{Bridge, call, json_value};
 use super::automations::{Landed, READ_BOUND};
-use super::{Heard, WORKING_STATES, WORKSTREAMS};
+use super::{Heard, PictureState, WORKING_STATES, WORKSTREAMS};
 
 /// The window's lead chats, for the message box's words in them
 /// (ui/screens/chat/droid_words, H4).
@@ -484,7 +485,7 @@ impl Bridge {
         self.droid_mission_locks();
         let spaces = self.droid.borrow().lead_spaces();
         self.host.shared(SPACES, json_value(&json!({}))).set(json_value(&spaces));
-        let (value, to): (Value, Vec<Shared>) = {
+        let (value, to, to_load): (Value, Vec<Shared>, Vec<(String, String)>) = {
             let mut d = self.droid.borrow_mut();
             let to = d
                 .showing()
@@ -493,9 +494,23 @@ impl Bridge {
                 .filter_map(|p| d.shared.get(p).cloned())
                 .collect();
             let mut published = d.published();
-            host_pictures(&self.host, &mut d.lent_images, &mut published);
-            (json_value(&published), to)
+            let to_load = host_pictures(&self.host, &mut d.lent_images, &mut published);
+            (json_value(&published), to, to_load)
         };
+        for (key, file) in to_load {
+            let me = Rc::downgrade(&self.me());
+            self.tasks.spawn(async move {
+                let outcome = load_picture(file.clone()).await;
+                let Some(b) = me.upgrade() else { return };
+                let republish = {
+                    let mut d = b.droid.borrow_mut();
+                    picture_loaded(&b.host, &mut d.lent_images, &key, &file, outcome)
+                };
+                if republish {
+                    b.droid_publish();
+                }
+            });
+        }
         // (Set with no borrow held: the plugins' effects run at once.)
         for shared in to {
             shared.set(value.clone());
@@ -503,52 +518,101 @@ impl Bridge {
     }
 }
 
-/// An open shared file that is a picture, as a plugin may show it (B16c):
-/// its bytes, kept as a file by the proxy (files.rs `shown_file`), decoded
-/// once and lent as the host's image (`host:<key>`; a plugin's own images
-/// come only from its folder). `doc.image` names it; a picture that won't
-/// decode has none (Factory's `Foc` falls back to "Could not show this
-/// file").
-pub(super) fn host_pictures(host: &ScriptHost, lent_images: &mut HashMap<String, bool>, published: &mut Json) {
+/// Result of reading and decoding a shared picture off the UI thread.
+pub(super) enum PictureOutcome {
+    Ready(Arc<zgx::image::ImageData>),
+    ReadFailed(String),
+    DecodeFailed(String),
+}
+
+/// Reads and decodes `file` off the UI thread.
+pub(super) async fn load_picture(file: String) -> PictureOutcome {
+    super::files_transfers_bridge::off_thread(move || match std::fs::read(&file) {
+        Err(e) => PictureOutcome::ReadFailed(e.to_string()),
+        Ok(bytes) => match zgx_gpu::assets::decode_image(&bytes) {
+            Ok(image) => PictureOutcome::Ready(image),
+            Err(e) => PictureOutcome::DecodeFailed(e.to_string()),
+        },
+    })
+    .await
+    .unwrap_or_else(|| PictureOutcome::ReadFailed("worker exited".into()))
+}
+
+/// Applies an off-thread picture load result on the UI thread. Returns `true`
+/// when the picture became `Ready` and callers should re-publish.
+pub(super) fn picture_loaded(
+    host: &ScriptHost,
+    lent_images: &mut HashMap<String, PictureState>,
+    key: &str,
+    file: &str,
+    outcome: PictureOutcome,
+) -> bool {
     thread_local! {
         static LOGGED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     }
-    let Some(files) = published.get_mut("files").and_then(Json::as_object_mut) else { return };
-    for tab in files.values_mut() {
-        // (`get_mut`: indexing would make an `open` where none is.)
-        let Some(doc) = tab.get_mut("open").and_then(|o| o.get_mut("doc")).filter(|d| d.is_object()) else { continue };
-        let picture = doc["content_type"].as_str().is_some_and(|t| t.starts_with("image/"));
-        let Some(file) = doc["file"].as_str().filter(|_| picture).map(str::to_owned) else { continue };
-        let key = format!("droid-file-{}", std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        let lent = match lent_images.get(&key).copied() {
-            Some(ok) => ok,
-            None => match std::fs::read(&file) {
-                Err(e) => {
-                    if LOGGED.with_borrow_mut(|logged| logged.insert(key.clone())) {
-                        eprintln!("zeron-zgx: plugins: shared picture {file}: read failed: {e}");
-                    }
-                    false
-                }
-                Ok(bytes) => {
-                    let ok = match zgx_gpu::assets::decode_image(&bytes) {
-                        Ok(image) => {
-                            host.image(&key, Some(image));
-                            true
-                        }
-                        Err(e) => {
-                            if LOGGED.with_borrow_mut(|logged| logged.insert(key.clone())) {
-                                eprintln!("zeron-zgx: plugins: shared picture {file}: decode failed: {e}");
-                            }
-                            false
-                        }
-                    };
-                    lent_images.insert(key.clone(), ok);
-                    ok
-                }
-            },
-        };
-        if lent {
-            doc["image"] = json!(format!("host:{key}"));
+    if lent_images.get(key) != Some(&PictureState::Loading) {
+        return false;
+    }
+    match outcome {
+        PictureOutcome::Ready(image) => {
+            host.image(key, Some(image));
+            lent_images.insert(key.to_string(), PictureState::Ready);
+            true
+        }
+        PictureOutcome::ReadFailed(e) => {
+            lent_images.remove(key);
+            if LOGGED.with_borrow_mut(|logged| logged.insert(key.to_string())) {
+                eprintln!("zeron-zgx: plugins: shared picture {file}: read failed: {e}");
+            }
+            false
+        }
+        PictureOutcome::DecodeFailed(e) => {
+            lent_images.insert(key.to_string(), PictureState::Failed);
+            if LOGGED.with_borrow_mut(|logged| logged.insert(key.to_string())) {
+                eprintln!("zeron-zgx: plugins: shared picture {file}: decode failed: {e}");
+            }
+            false
         }
     }
+}
+
+/// An open shared file that is a picture, as a plugin may show it (B16c):
+/// its bytes, kept as a file by the proxy (files.rs `shown_file`), decoded
+/// off-thread once and lent as the host's image (`host:<key>`; a plugin's own
+/// images come only from its folder). `doc.image` names it once ready; a
+/// picture that is still loading or won't decode has none (Factory's `Foc`
+/// falls back to "Could not show this file"). Pictures no longer open in any
+/// tab are evicted from `host` and `lent_images`. Returns `(key, file)` pairs
+/// newly marked `Loading` for the caller to decode off-thread.
+pub(super) fn host_pictures(host: &ScriptHost, lent_images: &mut HashMap<String, PictureState>, published: &mut Json) -> Vec<(String, String)> {
+    let mut open = HashSet::new();
+    let mut to_load = Vec::new();
+    if let Some(files) = published.get_mut("files").and_then(Json::as_object_mut) {
+        for tab in files.values_mut() {
+            // (`get_mut`: indexing would make an `open` where none is.)
+            let Some(doc) = tab.get_mut("open").and_then(|o| o.get_mut("doc")).filter(|d| d.is_object()) else { continue };
+            let picture = doc["content_type"].as_str().is_some_and(|t| t.starts_with("image/"));
+            let Some(file) = doc["file"].as_str().filter(|_| picture).map(str::to_owned) else { continue };
+            let key = format!("droid-file-{}", std::path::Path::new(&file).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+            open.insert(key.clone());
+            match lent_images.get(&key).copied() {
+                Some(PictureState::Ready) => {
+                    doc["image"] = json!(format!("host:{key}"));
+                }
+                Some(PictureState::Loading | PictureState::Failed) => {}
+                None => {
+                    lent_images.insert(key.clone(), PictureState::Loading);
+                    to_load.push((key, file));
+                }
+            }
+        }
+    }
+    lent_images.retain(|key, _| {
+        if open.contains(key) {
+            return true;
+        }
+        host.image(key, None);
+        false
+    });
+    to_load
 }

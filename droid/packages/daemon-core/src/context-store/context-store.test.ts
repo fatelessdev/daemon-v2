@@ -31,6 +31,7 @@ import {
 import { ContextApiError } from '../../../droid-sdk-ext/src/errors';
 
 import { ContextStore, handleContextRequest } from './index';
+import { refuseBrowserRequest } from './serve';
 
 const TOKEN = 'airgapped-token';
 let dir: string;
@@ -197,4 +198,24 @@ describe('sessions', () => {
     const listed = await listContextSessions({ ...api, spaceId: space.id, parentSessionId });
     expect(listed.items.map((s) => s.sessionId)).toEqual([sessionId]);
   });
+});
+
+test('browser origins and rebound hosts are refused on loopback', () => {
+  const req = (headers: Record<string, string>) =>
+    new Request('http://127.0.0.1:37643/api/context/spaces', { headers });
+
+  expect(refuseBrowserRequest(req({ Host: 'rebind.example:37643' }), '127.0.0.1')?.status).toBe(403);
+  expect(refuseBrowserRequest(req({ Host: 'rebind.example:37643' }), undefined)?.status).toBe(403);
+  expect(
+    refuseBrowserRequest(req({ Host: '127.0.0.1:37643', Origin: 'http://rebind.example:37643' }), '127.0.0.1')?.status
+  ).toBe(403);
+  expect(
+    refuseBrowserRequest(req({ Host: '127.0.0.1:37643', Origin: 'null' }), '0.0.0.0')?.status
+  ).toBe(403);
+
+  expect(refuseBrowserRequest(req({ Host: '127.0.0.1:37643' }), '127.0.0.1')).toBeUndefined();
+  expect(refuseBrowserRequest(req({ Host: 'localhost' }), '127.0.0.1')).toBeUndefined();
+  expect(refuseBrowserRequest(req({ Host: '[::1]:37643' }), '::1')).toBeUndefined();
+  expect(refuseBrowserRequest(req({ Host: '127.0.0.1:37643' }), undefined)).toBeUndefined();
+  expect(refuseBrowserRequest(req({ Host: 'rebind.example:37643' }), '0.0.0.0')).toBeUndefined();
 });

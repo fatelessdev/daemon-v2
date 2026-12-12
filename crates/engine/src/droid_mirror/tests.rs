@@ -230,6 +230,7 @@ fn a_broadcast_finds_its_chat_and_work_wakes_it() {
     assert_eq!(chat_on(&chats, "s-subagent"), None, "a session no chat is on");
     assert!(wakes("streaming_assistant_message") && wakes("executing_tool") && wakes("waiting_for_tool_confirmation"));
     assert!(!wakes("idle"));
+    assert!(!wakes("awaiting_background_work"));
 }
 
 #[test]

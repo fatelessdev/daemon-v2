@@ -709,10 +709,10 @@ async function readDeliveryOrganizationId(
  * dies midway loses nothing and at worst delivers twice. The run's tallies
  * are left for the next session to log.
  *
- * Factory telemetry is dropped once telemetry consent is denied, and on
- * customer-prem deployments regardless of consent. It was
- * sealed while consent allowed it, but a telemetry-only spool waits for the
- * next session's courier, so an opt-out made in between still applies. An
+ * Factory telemetry is dropped once telemetry consent is denied, on
+ * customer-prem deployments, and under Airgap Mode regardless of consent. It
+ * was sealed while consent allowed it, but a telemetry-only spool waits for
+ * the next session's courier, so an opt-out made in between still applies. An
  * answer still unknown when the courier stops waiting is settled from the
  * org policy the courier loads: the lines go out if it allows them, are
  * dropped if it denies them, and are held for the next courier while it
@@ -744,7 +744,9 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
   // key is its own whatever is selected; the identity answer goes by the
   // selection, as whoami requests do.
   const config = getRuntimeAuthConfig();
-  const customerPrem = config.deployment?.kind === 'customer-prem';
+  const factoryTelemetryOff =
+    config.deployment?.kind === 'customer-prem' ||
+    config.airgapEnabled === true;
   const [organizationId, selectedOrganizationId, factoryConsent] =
     await Promise.all([
       readDeliveryOrganizationId(config),
@@ -759,15 +761,16 @@ export async function deliverExitSpools(deadlineMs: number): Promise<void> {
   const cloudSync: CloudSyncEnvelope[] = [];
   const undelivered: Requeueable[] = [];
   for (const envelope of envelopes) {
-    // Customer-hosted (customer-prem) installs never send Factory telemetry,
-    // so a sealed batch bound for any Factory destination is dropped rather
-    // than replayed, whatever consent said when it was sealed. Each source
-    // leg already suppresses itself on prem; this replay gate is the
-    // backstop for batches sealed before that, or by an older process. The
-    // deployment kind is read from the loaded config itself, as
-    // CustomerOtelClient does.
+    // Customer-hosted (customer-prem) installs and Airgap Mode never send
+    // Factory telemetry, so a sealed batch bound for any Factory destination
+    // is dropped rather than replayed, whatever consent said when it was
+    // sealed. Each source leg already suppresses itself on prem and under
+    // Airgap Mode; this replay gate is the backstop for batches sealed before
+    // that, or by an older process. The deployment kind and airgap flag are
+    // read from the loaded config itself, as CustomerOtelClient does.
     if (
-      (factoryConsent === FactoryTelemetryConsent.Denied || customerPrem) &&
+      (factoryConsent === FactoryTelemetryConsent.Denied ||
+        factoryTelemetryOff) &&
       isFactoryTelemetry(envelope)
     ) {
       tally.add(envelope.kind, ExitDeliveryOutcome.Dropped);

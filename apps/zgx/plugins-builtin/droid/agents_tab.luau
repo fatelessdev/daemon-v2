@@ -305,6 +305,9 @@ return function(zeron: any, droid: any)
 		local function group_rows(group: string): { any }
 			return shown(rows(), group, query:get(), hours())
 		end
+		local function present(g: string): boolean
+			return #shown(rows(), g, query:get(), nil) > 0
+		end
 		-- The open groups' agents in order, "New agent" rows left out (`Vru`).
 		local function order(): { string }
 			local out: { string } = {}
@@ -448,7 +451,7 @@ return function(zeron: any, droid: any)
 				}
 			end
 			return ui.show(function(): boolean
-				return #these() > 0
+				return present(group)
 			end, ui.column {
 				id = `droid-agents-group-{group}`,
 				w_full = true,
@@ -519,7 +522,7 @@ return function(zeron: any, droid: any)
 				return "failed"
 			end
 			for _, g in GROUPS do
-				if #group_rows(g) > 0 then
+				if present(g) then
 					return "rows"
 				end
 			end

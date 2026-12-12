@@ -108,9 +108,13 @@ impl<S, W, E> Proxy<S, W, E> {
     }
 
     /// The lead's Droid working state as last broadcast; idle when none was
-    /// heard (`wcu`'s `?? Ai.Idle`).
+    /// heard (`wcu`'s `?? Ai.Idle`) or when only awaiting background work
+    /// (`isOrchestratorWorking` reads the turn state).
     fn lead_state(&self, workstream: &str) -> &str {
-        self.roster.broadcast.get(workstream).map_or("idle", |l| l.state.as_str())
+        match self.roster.broadcast.get(workstream).map(|l| l.state.as_str()) {
+            None | Some("awaiting_background_work") => "idle",
+            Some(state) => state,
+        }
     }
 
     /// Workstream `workstream`'s roster as it reads now.

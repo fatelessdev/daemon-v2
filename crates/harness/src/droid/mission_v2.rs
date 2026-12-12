@@ -346,7 +346,10 @@ fn listings_from_daemon(sessions: &[Value]) -> Vec<MissionV2Listing> {
         };
         let count = |key: &str| session[key].as_u64().unwrap_or_default() as u32;
         let (questions, permissions) = (count("pendingAskUserRequestCount"), count("pendingPermissionRequestCount"));
-        let state = session["workingState"].as_str();
+        let state = session["workingState"]
+            .as_str()
+            .map(|s| super::working_states::decode_display_state(s, session["activity"].as_str()));
+        let state = state.as_deref();
         let status = if questions > 0 || permissions > 0 || state == Some("waiting_for_tool_confirmation") {
             MissionV2AgentStatus::WaitingOnYou
         } else if state.is_some_and(|s| s != "idle") {
@@ -444,11 +447,13 @@ mod tests {
             serde_json::json!({"sessionId": "busy", "createdAt": 50, "updatedAt": 120, "tags": tag("agent", "lead")}),
             serde_json::json!({"sessionId": "gone", "updatedAt": 90, "archivedAt": "2026-11-01T00:00:00Z", "tags": tag("agent", "lead")}),
             serde_json::json!({"sessionId": "rest", "updatedAt": 95, "tags": tag("agent", "lead")}),
+            serde_json::json!({"sessionId": "owed", "updatedAt": 115, "tags": tag("agent", "lead")}),
             serde_json::json!({"sessionId": "other", "updatedAt": 1, "tags": tag("agent", "elsewhere")}),
         ];
         let opened = vec![
             serde_json::json!({"sessionId": "busy", "updatedAt": 130, "workingState": "executing_tool"}),
             serde_json::json!({"sessionId": "rest", "updatedAt": 96, "workingState": "idle"}),
+            serde_json::json!({"sessionId": "owed", "updatedAt": 116, "workingState": "idle", "activity": "awaiting_background_work"}),
             // Spawned a moment ago: opened, not listed yet.
             serde_json::json!({"sessionId": "new", "updatedAt": 140, "workingState": "streaming_assistant_message", "tags": tag("agent", "lead")}),
         ];
@@ -465,6 +470,7 @@ mod tests {
                 ("gone", MissionV2AgentStatus::Archived),
                 ("rest", MissionV2AgentStatus::Idle),
                 ("asks", MissionV2AgentStatus::WaitingOnYou),
+                ("owed", MissionV2AgentStatus::Working),
                 ("new", MissionV2AgentStatus::Working),
             ]
         );

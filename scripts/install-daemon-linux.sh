@@ -67,7 +67,8 @@ printf '%s\n' "$VERSION" >"$STAGE/zgx-package"
 # engine was built with. Same shape as scripts/package-linux.sh writes.
 ENGINE_VERSION="$("$ENGINE" --version | sed -n 's/^zeron-engine //p')"
 [[ -n "$ENGINE_VERSION" ]] || fail "cannot read the engine's version"
-ENGINE_DIGEST="$("$ENGINE" --builtin-plugins-digest 2>/dev/null | tr -d '\r\n' || true)"
+ENGINE_DIGEST="$("$ENGINE" --builtin-plugins-digest | tr -d '\r\n')"
+[[ "$ENGINE_DIGEST" =~ ^[0-9a-f]{64}$ ]] || fail "$ENGINE didn't report a valid --builtin-plugins-digest (got '$ENGINE_DIGEST'); rebuild zeron-engine from this checkout"
 python3 - "$STAGE" "$ENGINE_VERSION" "$ENGINE_DIGEST" <<'PY' || fail "package manifest"
 import hashlib, json, os, struct, sys
 stage, engine_version, engine_digest = sys.argv[1:4]
@@ -88,14 +89,13 @@ m = {
     "builtins": {i: files(os.path.join(plugins, i)) for i in ids},
     "builtins_sha256": {i: {f: sha(os.path.join(plugins, i, f)) for f in files(os.path.join(plugins, i))} for i in ids},
 }
-if engine_digest:
-    h = hashlib.sha256(b"zeron-builtins-v1\n")
-    for i in ids:
-        for f in sorted(m["builtins_sha256"][i], key=lambda s: s.encode()):
-            for part in (i.encode(), f.encode(), m["builtins_sha256"][i][f].encode()):
-                h.update(struct.pack("<Q", len(part)) + part)
-    if h.hexdigest() != engine_digest:
-        sys.exit(f"built-in plugins digest {h.hexdigest()} isn't the engine's {engine_digest}: rebuild the engine from this checkout")
+h = hashlib.sha256(b"zeron-builtins-v1\n")
+for i in ids:
+    for f in sorted(m["builtins_sha256"][i], key=lambda s: s.encode()):
+        for part in (i.encode(), f.encode(), m["builtins_sha256"][i][f].encode()):
+            h.update(struct.pack("<Q", len(part)) + part)
+if h.hexdigest() != engine_digest:
+    sys.exit(f"built-in plugins digest {h.hexdigest()} isn't the engine's {engine_digest}: rebuild the engine from this checkout")
 json.dump(m, open(os.path.join(stage, "package-manifest.json"), "w"), indent=2)
 PY
 

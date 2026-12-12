@@ -1,18 +1,14 @@
 //! `droid.list_models` → [`Model`]s, and the reasoning efforts both ways.
 use serde_json::{Map, Value};
+use zeron_proto::droid_session::SCRIPT_MODE_OPTION;
 use zeron_proto::{Model, ModelOption, ModelOptionChoice, ReasoningLevel};
 
 use super::normalize::string;
 
-/// The chat's Script mode choice (`model_options`), offered on every model.
-/// Its default is the model's own surface; either explicit choice wins for
-/// any model, keeping the model's prompt and tool variants.
-pub(super) const SCRIPT_MODE: &str = "scriptMode";
-
 /// Droid's `toolExecutionMode` for the chat's choice; `None` leaves the
 /// model's default.
 pub(super) fn tool_execution_mode(options: &Map<String, Value>) -> Option<&'static str> {
-    match options.get(SCRIPT_MODE)?.as_str()? {
+    match options.get(SCRIPT_MODE_OPTION)?.as_str()? {
         "on" => Some("script_only"),
         "off" => Some("direct_only"),
         _ => None,
@@ -26,7 +22,7 @@ fn script_mode(row: &Value) -> ModelOption {
         "off"
     };
     ModelOption {
-        id: SCRIPT_MODE.into(),
+        id: SCRIPT_MODE_OPTION.into(),
         label: "Script mode".into(),
         choices: [("off", "Off"), ("on", "On")]
             .into_iter()
@@ -174,11 +170,11 @@ mod tests {
             .collect();
         assert_eq!(
             defaults,
-            [(SCRIPT_MODE, "on"), (SCRIPT_MODE, "off"), (SCRIPT_MODE, "off")]
+            [(SCRIPT_MODE_OPTION, "on"), (SCRIPT_MODE_OPTION, "off"), (SCRIPT_MODE_OPTION, "off")]
         );
         let pick = |choice: &str| {
             let mut options = Map::new();
-            options.insert(SCRIPT_MODE.into(), json!(choice));
+            options.insert(SCRIPT_MODE_OPTION.into(), json!(choice));
             tool_execution_mode(&options)
         };
         assert_eq!(pick("on"), Some("script_only"));

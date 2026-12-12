@@ -79,14 +79,17 @@ return function(zeron, droid, parts)
 						end
 						return if now and now.which == "custom" then now.path else nil
 					end,
-					detail_action = Button {
+					detail_action = ui.show(function(): boolean
+						local now = row(key)
+						return now ~= nil and now.which == "custom" and now.locked == nil
+					end, Button {
 						zeron.s("sd.browse"),
 						tone = "secondary",
 						size = "xs",
 						on_click = function()
 							browse(function() end)
 						end,
-					},
+					}),
 					disabled = function(): boolean
 						local now = row(key)
 						return now ~= nil and now.locked ~= nil
@@ -197,8 +200,6 @@ return function(zeron, droid, parts)
 						return
 					end
 					set_override(m, limit:peek(), function() end)
-					model:set(nil)
-					limit:set("400000")
 				end
 				return SettingsUI.Row {
 					label = zeron.t("sd.add_override"),
@@ -231,6 +232,10 @@ return function(zeron, droid, parts)
 							zeron.s("sd.add"),
 							tone = "secondary",
 							size = "sm",
+							disabled = function(): boolean
+								local m = model:get()
+								return m == nil or m == ""
+							end,
 							on_click = add,
 						},
 					},

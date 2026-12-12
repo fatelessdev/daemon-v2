@@ -229,6 +229,14 @@ fn the_agents_tab_draws_the_proxys_roster_and_opens_an_agent_under_its_lead() {
     assert_eq!((&kept["panes"]["lead"]["folded"]["idle"], &kept["panes"]["lead"]["window"]), (&json!(true), &json!("4h")), "the fold kept beside the window");
     app.click("droid-agents-head-idle");
     app.frames(20);
+    // No idle row recent enough (only Docs matches, 30h idle under 4h window):
+    // the Idle header and its window menu stay, Docs is not drawn.
+    app.fill(SEARCH, "docs");
+    app.frames(5);
+    assert!(app.find("droid-agents-head-idle").is_some(), "{}", app.tree());
+    assert!(drawn(&mut app, &["Docs"]).is_empty(), "{}", app.tree());
+    app.fill(SEARCH, "");
+    app.frames(5);
     ok(&app, &told, "window and fold");
 
     // A click opens the agent's child chat under the lead; Down the next.

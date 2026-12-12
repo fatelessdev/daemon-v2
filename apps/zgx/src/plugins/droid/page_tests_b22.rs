@@ -17,6 +17,8 @@ type Told = Rc<RefCell<Vec<(String, Json)>>>;
 thread_local! {
     /// The platform of the daemon's host, as `ws_host` answers it.
     static HOST: RefCell<&'static str> = const { RefCell::new("windows") };
+    /// A gate held on `ws_pick` so a test can try a second pick while the first is in flight.
+    static HOLD_WS_PICK: RefCell<Option<Rc<RefCell<(bool, Option<std::task::Waker>)>>>> = const { RefCell::new(None) };
 }
 
 fn page(told: Told) -> TestApp {
@@ -114,23 +116,34 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                 // the proxy's rows from a Droid answer, the same after a
                 // save. Nobody saved the validator's model: Droid answers
                 // the orchestrator's (row 199).
-                Ok(super::Asked::SessionDefaults(_)) => Ok(super::session_defaults::page(&json!({
-                    "modelId": "opus",
-                    "reasoningEffort": "high",
-                    "availableModels": [
-                        { "id": "opus", "displayName": "Opus", "supportedReasoningEfforts": ["low", "high"] },
-                        { "id": "haiku", "displayName": "Haiku", "supportedReasoningEfforts": ["low"] },
-                        { "id": "old", "displayName": "Old", "disabled": true },
-                    ],
-                    "compactionTokenLimitPerModel": { "haiku": 300000 },
-                    "missionOrchestratorModel": "haiku",
-                    "missionSettings": { "workerModel": "opus", "validationWorkerModel": "haiku", "skipScrutiny": true },
-                    "orchestratorCompactionTokenLimit": 300000,
-                    "management": {
-                        "interactionMode": { "disabled": true, "source": "project" },
-                        "mission": { "validationWorkerModel": { "disabled": false, "source": null } },
-                    },
-                }))),
+                Ok(super::Asked::SessionDefaults(op)) => {
+                    let valid = match op {
+                        super::session_defaults::Op::Override { model, limit } => {
+                            super::session_defaults::with_override(&json!({ "haiku": 300000 }), &model, limit.as_deref()).map(|_| ())
+                        }
+                        _ => Ok(()),
+                    };
+                    valid.map(|()| {
+                        super::session_defaults::page(&json!({
+                            "modelId": "opus",
+                            "reasoningEffort": "high",
+                            "availableModels": [
+                                { "id": "opus", "displayName": "Opus", "supportedReasoningEfforts": ["low", "high"] },
+                                { "id": "haiku", "displayName": "Haiku", "supportedReasoningEfforts": ["low"] },
+                                { "id": "old", "displayName": "Old", "disabled": true },
+                            ],
+                            "compactionTokenLimitPerModel": { "haiku": 300000 },
+                            "missionOrchestratorModel": "haiku",
+                            "missionSettings": { "workerModel": "opus", "validationWorkerModel": "haiku", "skipScrutiny": true },
+                            "orchestratorCompactionTokenLimit": 300000,
+                            "management": {
+                                "interactionMode": { "disabled": true, "source": "project" },
+                                "specSaveDir": { "disabled": true, "source": "project" },
+                                "mission": { "validationWorkerModel": { "disabled": false, "source": null } },
+                            },
+                        }))
+                    })
+                }
                 // Custom Models (B26e, B26f): the proxy's rows from Droid's
                 // list of two, one invalid; a removal answers with the first
                 // alone; the editor is the proxy's own, a save adding its
@@ -339,7 +352,22 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
                 Ok(_) => Ok(Json::Null),
                 Err(e) => Err(e),
             };
-            async move { answer.map(|a| json_value(&a)) }
+            let hold = if v["op"] == "ws_pick" { HOLD_WS_PICK.with(|h| h.borrow_mut().take()) } else { None };
+            async move {
+                if let Some(gate) = hold {
+                    std::future::poll_fn(|cx| {
+                        let mut g = gate.borrow_mut();
+                        if g.0 {
+                            std::task::Poll::Ready(())
+                        } else {
+                            g.1 = Some(cx.waker().clone());
+                            std::task::Poll::Pending
+                        }
+                    })
+                    .await;
+                }
+                answer.map(|a| json_value(&a))
+            }
         });
         host.set_plugins(item.plugin().into_iter().collect());
         host
@@ -651,11 +679,28 @@ fn workstream_settings_lists_each_workstream_and_saves_its_fields() {
         assert!(tree.contains(text), "{text}: {tree}");
     }
     // Zeron's Select, named by its row (settings/general.luau).
+    let gate = Rc::new(RefCell::new((false, None::<std::task::Waker>)));
+    HOLD_WS_PICK.with(|h| *h.borrow_mut() = Some(gate.clone()));
     app.click("role:button \"Agent model\"");
     app.frames(5);
     app.click("role:menuitem \"Haiku\"");
     app.frames(5);
+    // While the first pick is in flight, a second pick asks nothing.
+    app.click("role:button \"Orchestrator model\"");
+    app.frames(5);
+    if app.find("role:menuitem \"Haiku\"").is_some() {
+        app.click("role:menuitem \"Haiku\"");
+        app.frames(5);
+    }
     assert_eq!(asked(&told, "ws_pick"), vec![json!({ "op": "ws_pick", "chat": "c-lead", "field": "agent_model", "value": "haiku" })], "{:?}", told.borrow());
+    {
+        let mut g = gate.borrow_mut();
+        g.0 = true;
+        if let Some(w) = g.1.take() {
+            w.wake();
+        }
+    }
+    app.frames(5);
     // Enter saves the name; leaving the field after it saves nothing more.
     app.type_text("role:textbox \"Name\"", " now");
     app.key(zgx::input::Key::Enter);
@@ -690,6 +735,7 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
         assert!(tree.contains(text), "{text}: {tree}");
     }
     assert!(!tree.contains("Discard"), "no draft yet: {tree}");
+    assert!(!tree.contains("Browse…"), "locked specSaveDir hides Browse: {tree}");
     app.click("role:button \"Default model\"");
     app.frames(5);
     assert!(app.tree().contains("Old (unavailable)"), "{}", app.tree());
@@ -700,6 +746,29 @@ fn session_defaults_shows_droids_defaults_and_saves_a_pick() {
     // (The three pages one under the other: all of them on screen.)
     app.ui.scene.borrow_mut().resize(1300., 4000.);
     app.frames(5);
+    // A rejected override limit toasts and keeps the chosen model and typed limit.
+    app.click("#droid-sd-override-model");
+    app.frames(5);
+    app.click("role:menuitem \"Opus\"");
+    app.frames(5);
+    app.click("#droid-sd-override-limit");
+    app.frames(2);
+    for _ in 0..6 {
+        app.key(zgx::input::Key::Backspace);
+    }
+    app.type_text("#droid-sd-override-limit", "0");
+    app.frames(5);
+    app.click("role:button \"Add\"");
+    app.frames(5);
+    assert!(
+        told.borrow().iter().any(|(k, v)| k == "toast" && v.to_string().contains(super::session_defaults::OVERRIDE_INVALID)),
+        "invalid override toasts: {:?}",
+        told.borrow()
+    );
+    let after = app.tree();
+    let at = after.find("button \"Model compaction override model\"").unwrap();
+    assert!(after[at..at + 120].contains("text \"Opus\""), "chosen model stays: {after}");
+    assert!(after.contains("#droid-sd-override-limit") && after.contains("\"0\""), "typed limit stays: {after}");
     app.click("role:button \"Orchestrator compaction budget\"");
     app.frames(5);
     app.click("role:menuitem \"500K\"");
