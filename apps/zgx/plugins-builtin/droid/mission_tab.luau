@@ -136,7 +136,7 @@ return function(zeron: any, droid: any)
 	-- `onUpdateSettings({ modelId, reasoningEffort })`); a level moved, alone.
 	-- What the picker fills in itself (an unset level shown as the model's
 	-- own) is no pick and isn't sent.
-	local ModelRow = ui.component(function(props: { row_id: string, label: string, model: () -> string?, effort: () -> string?, send: (model: string?, effort: string?) -> () }): Node
+	local ModelRow = ui.component(function(props: { row_id: string, label: string, model: () -> string?, effort: () -> string?, send: (model: string?, effort: string?, revert: () -> ()) -> () }): Node
 		local held_model = follow(props.model)
 		local held_effort = follow(props.effort)
 		local model = {
@@ -147,13 +147,18 @@ return function(zeron: any, droid: any)
 				return held_model:peek()
 			end,
 			set = function(_, v: string?)
-				if v == nil or v == held_model:peek() then
+				local before_m = held_model:peek()
+				if v == nil or v == before_m then
 					return
 				end
-				local e = effort_for(v, held_effort:peek())
+				local before_e = held_effort:peek()
+				local e = effort_for(v, before_e)
 				held_model:set(v)
 				held_effort:set(e)
-				props.send(v, e)
+				props.send(v, e, function()
+					held_model:set(before_m)
+					held_effort:set(before_e)
+				end)
 			end,
 		}
 		local effort = {
@@ -170,7 +175,9 @@ return function(zeron: any, droid: any)
 				end
 				held_effort:set(v)
 				if not (was == nil and v == own_effort(held_model:peek())) then
-					props.send(nil, v)
+					props.send(nil, v, function()
+						held_effort:set(was)
+					end)
 				end
 			end,
 		}
@@ -252,7 +259,7 @@ return function(zeron: any, droid: any)
 	end
 
 	-- A skip switch: its words, Experimental, the switch.
-	local function skip(id: string, key: string, on: () -> boolean, send: (boolean) -> ()): Node
+	local function skip(id: string, key: string, on: () -> boolean, send: (boolean, () -> ()) -> ()): Node
 		local value = ui.use_state(on())
 		ui.effect(function()
 			local v = on()
@@ -276,7 +283,15 @@ return function(zeron: any, droid: any)
 				},
 				Text { zeron.t(`mission.models.{key}_description`), style = "caption", tone = "secondary" },
 			},
-			Switch { value = value, label = zeron.s(`mission.models.{key}`), on_change = send },
+			Switch {
+				value = value,
+				label = zeron.s(`mission.models.{key}`),
+				on_change = function(v: boolean)
+					send(v, function()
+						value:set(not v)
+					end)
+				end,
+			},
 		}
 	end
 
@@ -413,8 +428,13 @@ return function(zeron: any, droid: any)
 			own:set(if type(m) == "table" then m else {})
 		end, function(_err: any) end)
 
-		local function settings(patch: { [string]: any })
-			droid.mission.settings(chat, patch):after(function() end, failed)
+		local function settings(patch: { [string]: any }, revert: (() -> ())?)
+			droid.mission.settings(chat, patch):after(function() end, function(err: any)
+				if revert then
+					revert()
+				end
+				failed(err)
+			end)
 		end
 		local function model_of(role: string): () -> string?
 			return function(): string?
@@ -441,12 +461,17 @@ return function(zeron: any, droid: any)
 					effort = function(): string?
 						return own:get().effort
 					end,
-					send = function(model: string?, effort: string?)
-						local now = table.clone(own:peek())
+					send = function(model: string?, effort: string?, revert: () -> ())
+						local before = own:peek()
+						local now = table.clone(before)
 						now.model = model or now.model
 						now.effort = effort or now.effort
 						own:set(now)
-						zeron.set_model({ chat = chat, model = model, effort = effort }):after(function() end, failed)
+						zeron.set_model({ chat = chat, model = model, effort = effort }):after(function() end, function(err: any)
+							own:set(before)
+							revert()
+							failed(err)
+						end)
 					end,
 				},
 				ModelRow {
@@ -454,8 +479,8 @@ return function(zeron: any, droid: any)
 					label = zeron.s("mission.models.worker"),
 					model = model_of("worker"),
 					effort = effort_of("worker"),
-					send = function(model: string?, effort: string?)
-						settings({ worker_model = model, worker_effort = effort })
+					send = function(model: string?, effort: string?, revert: () -> ())
+						settings({ worker_model = model, worker_effort = effort }, revert)
 					end,
 				},
 				ModelRow {
@@ -463,21 +488,21 @@ return function(zeron: any, droid: any)
 					label = zeron.s("mission.models.validator"),
 					model = model_of("validator"),
 					effort = effort_of("validator"),
-					send = function(model: string?, effort: string?)
-						settings({ validator_model = model, validator_effort = effort })
+					send = function(model: string?, effort: string?, revert: () -> ())
+						settings({ validator_model = model, validator_effort = effort }, revert)
 					end,
 				},
 				skip("droid-mission-skip-scrutiny", "skip_scrutiny", function(): boolean
 					local m = ready()
 					return m ~= nil and m.models.skip_scrutiny == true
-				end, function(on: boolean)
-					settings({ skip_scrutiny = on })
+				end, function(on: boolean, revert: () -> ())
+					settings({ skip_scrutiny = on }, revert)
 				end),
 				skip("droid-mission-skip-user-testing", "skip_user_testing", function(): boolean
 					local m = ready()
 					return m ~= nil and m.models.skip_user_testing == true
-				end, function(on: boolean)
-					settings({ skip_user_testing = on })
+				end, function(on: boolean, revert: () -> ())
+					settings({ skip_user_testing = on }, revert)
 				end)
 			)
 		end

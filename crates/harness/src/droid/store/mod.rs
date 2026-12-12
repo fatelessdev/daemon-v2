@@ -816,6 +816,16 @@ fn apply(registry: &Registry, port: u16, frame: &Value) {
         return;
     }
     let notification = &params["notification"];
+    if notification["type"] == "spec_handoff_session_created" {
+        super::permission::store_spec_handoff(
+            session,
+            super::permission::SpecHandoff {
+                new_session_id: notification["newSessionId"].as_str().unwrap_or_default().to_owned(),
+                initial_prompt: notification["initialPrompt"].as_str().unwrap_or_default().to_owned(),
+            },
+        );
+        return;
+    }
     if notification["type"] == "droid_working_state_changed" {
         // Counted as `getPendingPermissionCountForSession` counts (R:101652):
         // a permission another session holds that surfaces on this one.

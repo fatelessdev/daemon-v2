@@ -55,7 +55,7 @@ sources:
 ## Window side (zgx proxy)
 
 - **Ops.** `droid.rs` `call` dispatches `session_actions::call` to `Asked::SessionOp(Op)`. `automations_bridge.rs` answers it with `Bridge::droid_session_op` (in `session_actions_bridge.rs`).
-  - Ops: `session_act { chat, action }` (whitelist `ACTIONS`), `context_breakdown { chat }`, `create_skill { chat, description }`.
+  - Ops: `session_act { chat, action }` (whitelist `ACTIONS`), `context_breakdown { chat }`, `create_skill { chat, description }`, `fork { chat, title }`.
 - **Taking the outcome.** `session_watch_bridge.rs` `droid_session_heard` calls `droid_take_app_command(chat)` after each frame. `Sessions::to_take` gives the target and `seq`, and `session_actions::taken` maps the answer to:
   - `Taken::Event`, published as an event on the chat;
   - `Taken::Handoff`, which makes the chat (`handoff()`), records `continue_from`, and publishes the event `{ kind = "handoff", chat }`.

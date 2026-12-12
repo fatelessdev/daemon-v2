@@ -59,6 +59,7 @@ impl Bridge {
                 act(&target, &DroidSessionAction::ContextBreakdown).await.map(|b| context_breakdown::shaped(&b))
             }
             Op::CreateSkill { chat, description } => create_skill_chat(&chat, &description).await.map(|new| json!({ "chat": new })),
+            Op::Fork { chat, title } => fork_chat(&chat, &title).await.map(|new| json!({ "chat": new })),
             Op::Rewind { chat, message } => rewind_chat(&chat, &message).await.map(|new| json!({ "chat": new })),
         }
     }
@@ -135,6 +136,18 @@ async fn create_skill_chat(chat: &str, description: &str) -> Result<String, Stri
     let home = device.is_none().then(|| std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).ok()).flatten();
     let text = create_skill::first_message(description, home.as_deref(), &skills);
     act(&fork, &DroidSessionAction::StartSkillCreation { text }).await?;
+    Ok(new)
+}
+
+/// Factory's Fork Session for chat `chat` with `title`: an independent chat on
+/// the forked session, the source left as it is (no archive, no pin move).
+async fn fork_chat(chat: &str, title: &str) -> Result<String, String> {
+    let (source, target) = chat_and_target(chat)?;
+    let forked = act(&target, &DroidSessionAction::Fork { title: title.to_string() }).await?;
+    let fork = forked["newSessionId"].as_str().filter(|s| !s.is_empty()).ok_or("Droid forked no session")?.to_string();
+    let new = crate::sessions::new_id();
+    let config = source["config"].clone();
+    make(&NewChat { source: &source, config, session: &fork, device: target.device.as_deref(), title: Some(title), archive_source: false }, &new).await?;
     Ok(new)
 }
 

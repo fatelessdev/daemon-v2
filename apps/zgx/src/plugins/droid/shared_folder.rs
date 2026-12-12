@@ -209,9 +209,8 @@ struct Folder {
     looping: bool,
     /// The documents each reader asks for on demand (`want`).
     demand: HashMap<&'static str, HashSet<Key>>,
-    /// The demanded reads whose latest try failed: whether as bytes that
-    /// don't match their size and hash (`MISMATCH`), not tried again by a
-    /// listing.
+    /// The reads whose latest try failed: whether as bytes that don't match
+    /// their size and hash (`MISMATCH`), not tried again by a listing.
     unread: HashMap<Key, bool>,
     /// The last demanded read that landed: its id, version and contents.
     last_read: Option<(String, String, Option<Contents>)>,
@@ -237,7 +236,7 @@ impl Folder {
         let demand = &self.demand;
         let demanded = |k: &Key| demand.values().any(|keys| keys.contains(k));
         self.texts.retain(|k, c| demanded(k) || (listed.contains(k) && !matches!(c, Some(Contents::Bytes { .. }))));
-        self.unread.retain(|k, _| demanded(k));
+        self.unread.retain(|k, _| demanded(k) || listed.contains(k));
     }
 }
 
@@ -350,11 +349,7 @@ impl Folders {
         folder.on_way.remove(&key);
         let demanded = folder.demanded(&key);
         let Some(answer) = answer else {
-            // (Nothing new for a picking reader; a demanded read says so.)
-            if demanded {
-                folder.unread.insert(key, false);
-            }
-            return demanded;
+            return folder.unread.insert(key, false).is_none();
         };
         folder.unread.remove(&key);
         // (`notFound`: read, with nothing.)
@@ -402,7 +397,7 @@ impl Folders {
         Some(read.as_ref())
     }
 
-    /// Whether demanded document `id` at `version` failed its latest read.
+    /// Whether document `id` at `version` failed its latest read.
     pub fn failed(&self, space: &str, id: &str, version: &str) -> bool {
         self.spaces.get(space).is_some_and(|f| f.unread.contains_key(&(id.to_string(), version.to_string())))
     }
@@ -555,8 +550,13 @@ mod tests {
         want(&mut f, &[("sp", Pace::Background)]);
         let docs = || Some(listing(&[("a", "listeners/a/listener.json", "1")]));
         let Listed::Done { reads, .. } = list(&mut f, "sp", docs()) else { panic!() };
-        assert!(!f.read_landed("sp", "a", "1", reads[0].ticket, None), "failed: nothing to show");
-        assert_eq!(super::tests::reads(&list(&mut f, "sp", docs())), [("a", "1")], "read again");
+        assert!(f.read_landed("sp", "a", "1", reads[0].ticket, None), "first failure moves what's shown");
+        assert!(f.failed("sp", "a", "1"));
+        let retry = list(&mut f, "sp", docs());
+        assert_eq!(super::tests::reads(&retry), [("a", "1")], "read again");
+        let Listed::Done { reads, .. } = retry else { panic!() };
+        assert!(!f.read_landed("sp", "a", "1", reads[0].ticket, None), "repeat failure doesn't move again");
+        assert!(f.failed("sp", "a", "1"));
         // A failed listing keeps what was listed and reads nothing; it moves
         // what readers see once (the Ledger says so), not again.
         assert_eq!(f.listing("sp"), Listing::Answered);
@@ -619,7 +619,7 @@ mod tests {
         // hung one's late answer is dropped.
         let hung_read = reads[0].ticket;
         assert_eq!(super::tests::reads(&list(&mut f, "sp", Some(docs()))), Vec::<(&str, &str)>::new(), "on its way");
-        assert!(!f.read_landed("sp", "a", "1", hung_read, None));
+        assert!(f.read_landed("sp", "a", "1", hung_read, None));
         let Listed::Done { reads, .. } = list(&mut f, "sp", Some(docs())) else { panic!() };
         assert_eq!(reads.len(), 1);
         assert!(!f.read_landed("sp", "a", "1", hung_read, Some(&json!({ "text": "late" }))), "stale");

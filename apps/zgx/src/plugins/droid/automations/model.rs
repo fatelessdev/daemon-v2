@@ -38,8 +38,6 @@ pub struct Row {
     pub id: String,
     pub name: String,
     pub description: Option<String>,
-    /// The device whose disk holds it.
-    pub device: String,
     /// `None` while it is only a setup.
     pub listing: Option<AutomationListing>,
     pub pending: Option<Pending>,
@@ -109,7 +107,6 @@ pub fn rows(
                 id: setup.automation_uuid.clone(),
                 name: "Setting up…".into(),
                 description: Some(SETUP_IN_PROGRESS.into()),
-                device: device.clone(),
                 listing: None,
                 pending: Some(Pending {
                     session_id: setup.session_id.clone(),
@@ -123,7 +120,6 @@ pub fn rows(
                 id: listing.id.clone(),
                 name: listing.name.clone(),
                 description: listing.description.clone(),
-                device: device.clone(),
                 pending: pending_of(listing, setups),
                 listing: Some(listing.clone()),
             });
@@ -257,15 +253,6 @@ pub enum TriggerFilter {
 }
 
 impl TriggerFilter {
-    pub const ALL: [TriggerFilter; 2] = [TriggerFilter::All, TriggerFilter::Scheduled];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            TriggerFilter::All => "All",
-            TriggerFilter::Scheduled => "Scheduled",
-        }
-    }
-
     /// Every automation here is scheduled.
     pub fn admits(self, _row: &Row) -> bool {
         true
@@ -352,8 +339,6 @@ pub enum PaneStatus {
 }
 
 impl PaneStatus {
-    pub const ALL: [PaneStatus; 2] = [PaneStatus::Active, PaneStatus::Paused];
-
     pub fn of(row: &Row) -> Self {
         if row.paused() { PaneStatus::Paused } else { PaneStatus::Active }
     }
@@ -602,7 +587,6 @@ mod tests {
             id: listing.id.clone(),
             name: listing.name.clone(),
             description: None,
-            device: "here".into(),
             pending: None,
             listing: Some(listing),
         }

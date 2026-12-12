@@ -62,10 +62,6 @@ pub const USE_CASES: [Template; 1] = [CODE_HEALTH];
 /// "Start from scratch" (`marketplaceSections.blank`).
 pub const FROM_SCRATCH: [Template; 1] = [CUSTOM_SCHEDULED];
 
-pub fn by_id(id: &str) -> Option<Template> {
-    USE_CASES.into_iter().chain(FROM_SCRATCH).find(|t| t.id == id)
-}
-
 /// The gallery search (`JDu`): over name and description.
 pub fn matches(template: &Template, query: &str) -> bool {
     let query = query.trim().to_lowercase();

@@ -86,6 +86,10 @@
 --                         chat's session forked, a chat made on the fork and
 --                         skill creation started there; a promise of `{
 --                         chat }`, the new chat, or the failure's message
+--   droid.fork(chat, title)  Fork Session: the chat's session forked with
+--                         `title` and an independent chat made on the fork;
+--                         a promise of `{ chat }`, the new chat, or the
+--                         failure's message
 --   droid.rewind(chat, message)  Rewind's modal confirmed (`LZd`): the
 --                         chat's session rewound to just before `message`
 --                         (Droid's id) into a fork, a chat made on it, the
@@ -959,6 +963,10 @@ return function(id: string): any
 
 	function M.create_skill(chat: string, description: string): any
 		return ask("create_skill", { chat = chat, description = description })
+	end
+
+	function M.fork(chat: string, title: string): any
+		return ask("fork", { chat = chat, title = title })
 	end
 
 	function M.rewind_offer(chat: string): any

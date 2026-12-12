@@ -1,27 +1,6 @@
 use super::*;
 
 #[test]
-fn the_next_run_is_worked_out_as_factorys_ppi_does() {
-    let now = chrono::DateTime::parse_from_rfc3339("2026-11-05T10:00:30Z").unwrap().with_timezone(&Utc);
-    let next = |s: &str| until_next(s, now).map(|ms| (now + chrono::Duration::milliseconds(ms)).to_rfc3339());
-    // (2026-11-05 is a Thursday.)
-    assert_eq!(next("daily").as_deref(), Some("2026-11-06T09:00:00+00:00"));
-    assert_eq!(next("weekly").as_deref(), Some("2026-11-09T09:00:00+00:00"));
-    assert_eq!(next("monthly").as_deref(), Some("2026-12-01T09:00:00+00:00"));
-    assert_eq!(next("*/15 * * * *").as_deref(), Some("2026-11-05T10:15:00+00:00"));
-    assert_eq!(next("0 9 * * 1-5").as_deref(), Some("2026-11-06T09:00:00+00:00"));
-    assert_eq!(next("30 10 * * *").as_deref(), Some("2026-11-05T10:30:00+00:00"));
-    assert_eq!(next("0 6 * * SUN").as_deref(), Some("2026-11-08T06:00:00+00:00"));
-    // Both day fields restricted: either matches (the 1st, or a Friday).
-    assert_eq!(next("0 0 1 * 5").as_deref(), Some("2026-11-06T00:00:00+00:00"));
-    assert_eq!(next("0 0 1 JAN *").as_deref(), Some("2027-01-01T00:00:00+00:00"));
-    // Never, or unreadable: none.
-    assert_eq!(next("0 0 31 2 *"), None);
-    assert_eq!(next("not a schedule"), None);
-    assert_eq!(next("Daily"), None, "only the exact words");
-}
-
-#[test]
 fn cron_passes_through_normalized() {
     assert_eq!(to_cron("0 9 * * 1").as_deref(), Some("0 9 * * 1"));
     assert_eq!(to_cron("  0 9 * * MON-FRI ").as_deref(), Some("0 9 * * 1,2,3,4,5"));

@@ -486,3 +486,34 @@ fn an_app_commands_outcome_is_taken_once_when_it_has_finished() {
     assert_eq!(take_app_command(port, session, seq), Some(done));
     assert_eq!(take_app_command(port, session, seq), None, "taken once");
 }
+
+#[tokio::test]
+async fn a_spec_handoff_notification_is_captured_without_a_runner() {
+    let (port, _) = plain_daemon().await;
+    let session = "spec-handoff-store";
+    let _watch = watch_thread(port, session).await.unwrap();
+    apply(
+        &registry(),
+        port,
+        &json!({
+            "type": "notification",
+            "method": "daemon.session_notification",
+            "params": {
+                "sessionId": session,
+                "notification": {
+                    "type": "spec_handoff_session_created",
+                    "newSessionId": "handoff-child-1",
+                    "initialPrompt": "Implement the approved spec",
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        super::super::permission::take_spec_handoff(session),
+        Some(super::super::permission::SpecHandoff {
+            new_session_id: "handoff-child-1".into(),
+            initial_prompt: "Implement the approved spec".into(),
+        }),
+    );
+    assert_eq!(super::super::permission::take_spec_handoff(session), None, "taken once");
+}

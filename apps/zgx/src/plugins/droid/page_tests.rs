@@ -1313,6 +1313,7 @@ fn session_commands_act_once_and_open_their_dialogs() {
                     "droids": [],
                 }))),
                 Ok(super::Asked::SessionOp(super::session_actions::Op::CreateSkill { .. })) => Ok(json!({ "chat": "c-skill" })),
+                Ok(super::Asked::SessionOp(super::session_actions::Op::Fork { .. })) => Ok(json!({ "chat": "c-fork" })),
                 Ok(super::Asked::SessionOp(super::session_actions::Op::Act { chat, action })) if action["kind"] == "markdown" => {
                     if chat == "chat-a" { Ok(json!({ "markdown": "## User" })) } else { Err("Session file not found".to_string()) }
                 }
@@ -1382,16 +1383,18 @@ fn session_commands_act_once_and_open_their_dialogs() {
     assert!(app.wait_until(|a| a.tree().contains("Show less")), "{}", app.tree());
     assert!(app.tree().contains("skill-1"), "{}", app.tree());
 
-    // B15c, "Copy as Markdown": on the Droid chats shown, not a mission's
-    // agent; picked, Droid's text read and copied (a headless window has no
-    // clipboard: Factory's "unavailable" toast); a failure to read it
-    // toasted with Droid's words.
+    // B15c, "Copy as Markdown" and "Fork": on the Droid chats shown, not a
+    // mission's agent; picked, Copy reads and copies Droid's text (a headless
+    // window has no clipboard: Factory's "unavailable" toast) and a failure to
+    // read it is toasted with Droid's words; Fork opens the title dialog
+    // prefilled with the source chat's title and opens the new independent chat.
     assert_eq!((&last[1]["kind"], &last[1]["id"], &last[1]["label"], &last[1]["only"]), (&json!("session"), &json!("copy_markdown"), &json!("Copy as Markdown"), &json!(["chat-a", "chat-b"])), "{menus:?}");
+    assert_eq!((&last[2]["kind"], &last[2]["id"], &last[2]["label"], &last[2]["only"]), (&json!("session"), &json!("fork"), &json!("Fork"), &json!(["chat-a", "chat-b"])), "{menus:?}");
     publish(&app, json!({ "sessions": { "chat-a": { "events": more }, "chat-b": { "missionAgent": true } } }));
     assert!(app.wait_until(|_| {
         let menus: Vec<serde_json::Value> = said(&told, "menus").iter().map(|m| serde_json::from_str(m).unwrap()).collect();
-        menus.last().is_some_and(|m| m[1]["only"] == json!(["chat-a"]))
-    }), "a mission's agent isn't offered it: {:?}", told.borrow());
+        menus.last().is_some_and(|m| m[1]["only"] == json!(["chat-a"]) && m[2]["only"] == json!(["chat-a"]))
+    }), "a mission's agent isn't offered Copy or Fork: {:?}", told.borrow());
     let before = toasts(&told).len();
     app.host.shared("plugin.droid.calls", Value::Nil).set(json_value(&json!([{ "id": "m2", "kind": "menu", "item": "copy_markdown", "args": { "id": "chat-a" } }])));
     assert!(app.wait_until(|_| toasts(&told).len() == before + 1), "{:?}", told.borrow());
@@ -1401,6 +1404,21 @@ fn session_commands_act_once_and_open_their_dialogs() {
     app.host.shared("plugin.droid.calls", Value::Nil).set(json_value(&json!([{ "id": "m3", "kind": "menu", "item": "copy_markdown", "args": { "id": "chat-b" } }])));
     assert!(app.wait_until(|_| toasts(&told).len() == before + 2), "{:?}", told.borrow());
     assert_eq!(toasts(&told)[before + 1], json!({ "text": "Failed to copy session as Markdown: Session file not found", "tone": "danger" }));
+
+    // Fork from the session row menu: prefilled with the chat's title, Fork
+    // calls `droid.fork`, closes the dialog, and opens the new independent chat.
+    app.host.shared("plugin.droid.records", Value::Nil).set(json_value(&json!({ "sessions": { "chat-a": { "title": "Parser" } } })));
+    app.host.shared("plugin.droid.calls", Value::Nil).set(json_value(&json!([{ "id": "m4", "kind": "menu", "item": "fork", "args": { "id": "chat-a" } }])));
+    assert!(app.wait_until(|a| a.find("droid-fork-session").is_some()), "{}", app.tree());
+    let tree = app.tree();
+    assert!(tree.contains("Fork Session") && tree.contains("Session title") && tree.contains("Parser"), "{tree}");
+    let opens_before = said(&window, "zeron.open").len();
+    app.click("role:button \"Fork\"");
+    assert!(app.wait_until(|_| said(&window, "zeron.open").len() == opens_before + 1), "{:?}", window.borrow());
+    let asked: Vec<serde_json::Value> = said(&window, "droid_call").iter().map(|c| serde_json::from_str(c).unwrap()).collect();
+    assert!(asked.iter().any(|a| a["op"] == "fork" && a["chat"] == "chat-a" && a["title"] == "Parser"), "{asked:?}");
+    assert_eq!(said(&window, "zeron.open")[opens_before], json!({ "session": "c-fork" }).to_string());
+    assert!(app.wait_until(|a| a.find("droid-fork-session").is_none()), "closed: {}", app.tree());
     assert_eq!(app.error(), None);
     assert!(said(&told, "problem").is_empty(), "{:?}", told.borrow());
 }

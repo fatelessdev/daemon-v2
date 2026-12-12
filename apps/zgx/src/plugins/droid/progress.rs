@@ -122,7 +122,12 @@ impl Reports {
         let read = current
             .and_then(|(_, read)| read.as_ref())
             .or_else(|| self.last.get(space).filter(|last| last.document_id == d.id));
-        ledger::content(ContentInputs { read, listing_failed: false, pending: current.is_none(), unreadable: current.is_some() })
+        ledger::content(ContentInputs {
+            read,
+            listing_failed: folders.failed(space, &d.id, &d.version),
+            pending: current.is_none(),
+            unreadable: current.is_some(),
+        })
     }
 
     /// What's published for each shown Ledger workstream, by its lead's
@@ -309,7 +314,8 @@ mod tests {
         if let super::super::shared_folder::Listed::Done { reads, .. } = folders.listed(space, ticket, answer.as_ref()) {
             for r in reads {
                 if let Some((_, text)) = texts.iter().find(|(id, _)| *id == r.id) {
-                    folders.read_landed(space, &r.id, &r.version, r.ticket, Some(&json!({ "text": text })));
+                    let body = text.map(|t| json!({ "text": t }));
+                    folders.read_landed(space, &r.id, &r.version, r.ticket, body.as_ref());
                 }
             }
         }
@@ -376,9 +382,14 @@ mod tests {
         let s = state(&mut r, &f, &l, &live);
         assert_eq!(s["state"], "unreadable");
         assert_eq!(s["file"]["path"], "ledger/progress.json");
+        // A listed report whose read failed: unavailable, then ready once a
+        // retry lands.
+        list(&mut f, "sp", Some(docs(&[("r", "ledger/progress.json", "3")])), &[("r", None)]);
+        assert_eq!(state(&mut r, &f, &l, &live)["state"], "unavailable");
+        list(&mut f, "sp", Some(docs(&[("r", "ledger/progress.json", "3")])), &[("r", Some(REPORT))]);
+        assert_eq!(state(&mut r, &f, &l, &live)["state"], "ready");
         // A failed listing with a report listed before: it still shows (a
         // report wins, then the failure is only the document's).
-        list(&mut f, "sp", Some(docs(&[("r", "ledger/progress.json", "3")])), &[("r", Some(REPORT))]);
         list(&mut f, "sp", None, &[]);
         assert_eq!(state(&mut r, &f, &l, &live)["state"], "ready");
     }
