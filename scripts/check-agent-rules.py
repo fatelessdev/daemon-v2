@@ -6,7 +6,7 @@
 
 Exit 1 and one line per problem when a rule is broken.
 """
-import pathlib, re, subprocess, sys
+import pathlib, re, shutil, subprocess, sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 # Folders `scripts/unpack-re.sh` makes from the zips; git ignores them.
@@ -85,6 +85,11 @@ def theme_colours(folder="apps/zgx/plugins-builtin/droid"):
     return problems
 
 
+def commit_lines(path):
+    lines = [l for l in pathlib.Path(path).read_text().splitlines() if not l.startswith("#")]
+    return [] if not lines or re.match(r"(Merge |fixup! |squash! |amend! )", lines[0]) else lines
+
+
 def commit_msg(path, files):
     """Every commit says how it was verified, on a line starting 'Verified:'.
 
@@ -92,8 +97,8 @@ def commit_msg(path, files):
     difference from Factory: it adds or updates its row in
     references/factory-deviations.md, or says why none is needed on a line
     starting 'Deviation:' (an import of Factory's source, a build fix)."""
-    lines = [l for l in pathlib.Path(path).read_text().splitlines() if not l.startswith("#")]
-    if not lines or re.match(r"(Merge |fixup! |squash! |amend! )", lines[0]):
+    lines = commit_lines(path)
+    if not lines:
         return []
     problems = []
     if not any(l.startswith("Verified:") for l in lines):
@@ -106,6 +111,25 @@ def commit_msg(path, files):
     return problems
 
 
+def unformatted_new_rust():
+    """New .rs files staged in this commit are rustfmt-formatted (edition 2024)."""
+    files = subprocess.run(
+        ["git", "-C", str(ROOT), "diff", "--cached", "--name-only", "--diff-filter=A", "--", "*.rs"],
+        capture_output=True, text=True, check=True,
+    ).stdout.splitlines()
+    if not files:
+        return []
+    if not shutil.which("rustfmt"):
+        print("rustfmt not found; skipping format check for new Rust files", file=sys.stderr)
+        return []
+    res = subprocess.run(["rustfmt", "--edition", "2024", "--check", *files], cwd=ROOT, capture_output=True, text=True)
+    if res.returncode == 0:
+        return []
+    dirty = {pathlib.Path(p).resolve() for p in re.findall(r"^Diff in (.+?)(?::\d+| at line \d+):$", res.stdout, re.M)}
+    bad = [f for f in files if (ROOT / f).resolve() in dirty]
+    return [f"new Rust files are not formatted: run rustfmt --edition 2024 {' '.join(bad)}"] if bad else []
+
+
 def changed_files(commit=None):
     cmd = ["git", "-C", str(ROOT)] + (["show", "--name-only", "--format=", commit] if commit else ["diff", "--cached", "--name-only"])
     return subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.split()
@@ -115,6 +139,8 @@ def main(argv):
     if argv[:1] == ["commit-msg"]:
         # commit-msg MSGFILE [COMMIT]: the staged files, or COMMIT's files (CI).
         problems = commit_msg(argv[1], changed_files(argv[2] if len(argv) > 2 else None))
+        if len(argv) <= 2 and commit_lines(argv[1]):
+            problems += unformatted_new_rust()
     else:
         checks = {"AGENTS.md": doc_paths, "MEMORY.md": memory_index, "references/factory-deviations.md": deviation_rows}
         problems = [p for doc, check in checks.items() if (ROOT / doc).exists() for p in check()]
