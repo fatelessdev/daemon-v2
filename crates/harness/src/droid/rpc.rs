@@ -13,9 +13,9 @@ use std::sync::{
 };
 use tokio::sync::mpsc;
 
-/// The protocol release this driver speaks (Droid 1.0.0's
+/// The protocol release this driver speaks (the tree's Droid
 /// `FACTORY_PROTOCOL_VERSION`); Droid tolerates other releases.
-pub(super) const PROTOCOL_VERSION: &str = "1.286.0";
+pub(super) const PROTOCOL_VERSION: &str = "1.406.0";
 /// The envelope's legacy version: the protocol requires exactly this value.
 const LEGACY_API_VERSION: &str = "1.0.0";
 /// JSON-RPC `ENTITY_NOT_FOUND`: the session to load does not exist.
