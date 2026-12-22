@@ -11,6 +11,8 @@ use std::path::PathBuf;
 
 use zgx_script::{ScriptHost, testing::TestApp};
 
+use crate::plugins::SetPlugins;
+
 fn ui() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
 }

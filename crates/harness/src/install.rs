@@ -59,7 +59,7 @@ fn methods(id: HarnessId, platform: Platform) -> Vec<Method> {
     use Method::*;
     let windows = platform == Platform::Windows;
     match id {
-        Mock | Registry(_) => vec![],
+        Mock | Registry(_) | Unrecognized(_) => vec![],
         Fx if windows => vec![],
         Fx => vec![Shell("curl -fsSL https://fx.sh/setup.sh | bash", "bash")],
         Antigravity => vec![Archive],
@@ -105,6 +105,8 @@ fn methods(id: HarnessId, platform: Platform) -> Vec<Method> {
             Shell("curl -fsSL https://pi.dev/install.sh | sh", "sh"),
             Npm("@earendil-works/pi-coding-agent", true),
         ],
+        Omp if windows => vec![PowerShell("irm https://omp.sh/install.ps1 | iex")],
+        Omp => vec![Shell("curl -fsSL https://omp.sh/install | sh", "sh")],
         Grok if windows => vec![Npm("@xai-official/grok", false)],
         Grok => vec![
             Shell("curl -fsSL https://x.ai/cli/install.sh | bash", "bash"),
@@ -179,12 +181,13 @@ pub fn manual_command(id: HarnessId) -> Option<&'static str> {
         Opencode => "npm install -g @opencode/cli",
         Pi => "npm install -g --ignore-scripts @earendil-works/pi-coding-agent",
         Droid => "npm install -g droid",
+        Omp => "curl -fsSL https://omp.sh/install | sh",
         Grok => "npm install -g @xai-official/grok",
         Hermes => "curl -fsSL https://hermes-agent.nousresearch.com/install.sh | bash",
         Devin => "curl -fsSL https://cli.devin.ai/install.sh | bash",
         Muse => "curl -fsSL https://dev.meta.ai/install.sh | bash",
         Fx => "curl -fsSL https://fx.sh/setup.sh | bash",
-        Antigravity | Mock | Registry(_) => return None,
+        Antigravity | Mock | Registry(_) | Unrecognized(_) => return None,
     })
 }
 
@@ -197,12 +200,14 @@ fn cli_and_dir(id: HarnessId) -> (&'static str, &'static str) {
         Opencode => ("opencode", "~/.opencode/bin or the npm global bin"),
         Pi => ("pi", "the npm global bin"),
         Droid => ("droid", "~/.local/bin, the Homebrew bin or the npm global bin"),
+        Omp => ("omp", "~/.local/bin or ~/.bun/bin"),
         Grok => ("grok", "~/.grok/bin or the npm global bin"),
         Hermes => ("hermes", "~/.local/bin or ~/.hermes/bin"),
         Devin => ("devin", "~/.local/bin"),
         Antigravity => ("antigravity", "~/.zeron/adapters"),
         Muse => ("muse", "~/.local/bin"),
         Mock => ("mock", "PATH"),
+        Unrecognized(unknown) => (unknown.slug(), "PATH"),
         Fx => ("fx", "~/.local/bin"),
         Registry(agent) => (agent.registry_id(), "~/.zeron/agents"),
     }
@@ -217,12 +222,13 @@ pub fn installed(id: HarnessId) -> bool {
         Opencode => crate::OpencodeHarness::new().installed(),
         Pi => crate::PiHarness::new().installed(),
         Droid => crate::DroidHarness::new().installed(),
+        Omp => crate::OmpHarness::new().installed(),
         Grok => crate::AcpHarness::grok().installed(),
         Hermes => crate::AcpHarness::hermes().installed(),
         Devin => crate::AcpHarness::devin().installed(),
         Antigravity => crate::AcpHarness::antigravity().installed(),
         Muse => crate::MuseHarness::new().installed(),
-        Mock => false,
+        Mock | Unrecognized(_) => false,
         Fx => crate::AcpHarness::fx().installed(),
         Registry(agent) => crate::acp_registry::installed(agent),
     }
@@ -470,13 +476,14 @@ async fn run(
 mod tests {
     use super::*;
 
-    const IDS: [HarnessId; 12] = [
+    const IDS: [HarnessId; 13] = [
         HarnessId::ClaudeCode,
         HarnessId::Codex,
         HarnessId::Cursor,
         HarnessId::Opencode,
         HarnessId::Pi,
         HarnessId::Droid,
+        HarnessId::Omp,
         HarnessId::Grok,
         HarnessId::Hermes,
         HarnessId::Fx,
@@ -522,7 +529,7 @@ mod tests {
                 for method in methods(id, platform) {
                     if let Method::Shell(script, shell) = method {
                         assert!(script.ends_with(&format!("| {shell}")), "{id:?}: `{script}` isn't run by {shell}");
-                        let posix = matches!(id, HarnessId::Codex | HarnessId::Pi | HarnessId::Droid);
+                        let posix = matches!(id, HarnessId::Codex | HarnessId::Pi | HarnessId::Omp | HarnessId::Droid);
                         assert_eq!(shell, if posix { "sh" } else { "bash" }, "{id:?}");
                     }
                 }

@@ -586,9 +586,11 @@ return ui.component(function(props: Props): Node
 		return editor:peek()
 	end
 
+	local guessed = false
 	local function build(): boolean
 		local h = room:peek().h
-		if h <= 0 then
+		guessed = h <= 0
+		if guessed then
 			h = 800
 		end
 		local first = math.floor(offset:peek() / LINE)
@@ -2676,11 +2678,18 @@ return ui.component(function(props: Props): Node
 			w_full = true,
 			h_full = true,
 			on_resize = function(size, el)
-				if size.h ~= room:peek().h then
+				local prev = room:peek()
+				if math.abs(size.h - prev.h) >= 0.5 then
 					point_at(nil)
 				end
-				room:set({ w = size.w, h = size.h })
+				if math.abs(size.w - prev.w) >= 0.5 or math.abs(size.h - prev.h) >= 0.5 then
+					room:set({ w = size.w, h = size.h })
+				end
 				viewport_el = el
+				if guessed and size.h > 0 then
+					build()
+					push()
+				end
 			end,
 			ui.div {
 				w_full = true,

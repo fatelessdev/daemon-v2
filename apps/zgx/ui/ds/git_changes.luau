@@ -673,15 +673,19 @@ local List = ui.component(function(props: ListProps): Node
 		}
 	end
 	return ui.div {
-		id = id,
+		id = if props.id then nil else id,
 		on_hover = function(inside: boolean) hovered:set(inside) end,
 		w_full = true,
 		grow = 1,
 		min_h = 0,
 		relative = true,
 		on_resize = function(size, el)
-			seen:set(size.h)
-			view_w:set(size.w)
+			if math.abs(seen:peek() - size.h) >= 0.5 then
+				seen:set(size.h)
+			end
+			if math.abs(view_w:peek() - size.w) >= 0.5 then
+				view_w:set(size.w)
+			end
 			if props.on_frame then
 				props.on_frame(el)
 			end

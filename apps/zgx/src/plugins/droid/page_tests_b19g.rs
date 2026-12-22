@@ -10,7 +10,7 @@ use serde_json::json;
 use tokio::sync::oneshot;
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::super::{SetPlugins, builtin_dir, examples_tests::builtin, serve_own, serve_surface, json_value, lend_design_system, locales, value_json};
 
 type Told = Rc<RefCell<Vec<(String, String)>>>;
 type Held = Rc<RefCell<Option<oneshot::Sender<serde_json::Value>>>>;
@@ -25,8 +25,8 @@ fn page() -> (TestApp, Told, Held) {
     let (heard, holder) = (told.clone(), held.clone());
     let app = TestApp::new(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
-        expose_surface(&host);
-        expose_own(&host, "droid");
+        serve_surface(&host);
+        serve_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
         for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
             let (heard, key) = (heard.clone(), name.to_string());

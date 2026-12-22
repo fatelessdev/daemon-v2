@@ -13,8 +13,8 @@
 //! An end's `id` is the script id of the text it is in (a text given one,
 //! as `@ds/markdown` names each paragraph of a marked text; zgx draws such a
 //! text inside a box of that id), missing when it has none; `offset` is the
-//! UTF-8 byte offset into that text. Behind the capability `daemon.selection`, which the
-//! "droid" permission grants (plugins/grants.rs), with `clear_selection`.
+//! UTF-8 byte offset into that text. Any plugin may call it: plugins
+//! are fully trusted (Zeron 0.3.39 removed their grants).
 //!
 //! A function (`ui.call_sync`), not an action and a shared state: the
 //! answer is wanted at once, as a press is let go.
@@ -51,9 +51,9 @@ pub fn install(host: &ScriptHost, ui: WeakUi, handle: ViewHandle) {
             }
             Value::record(end)
         };
-        let mut out: Vec<(std::rc::Rc<str>, Value)> = fields.iter().cloned().collect();
-        out.push(("anchor".into(), end(anchor)));
-        out.push(("focus".into(), end(focus)));
+        let mut out: Vec<zgx_script::Field> = fields.iter().cloned().collect();
+        out.push(("anchor", end(anchor)).into());
+        out.push(("focus", end(focus)).into());
         Value::record(out)
     });
 }

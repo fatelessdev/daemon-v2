@@ -14,7 +14,7 @@ sources:
   - apps/zgx/src/plugins/droid/bridge.rs
   - apps/zgx/src/plugins/droid/automations_bridge.rs
   - apps/zgx/src/plugins/droid/session_watch.rs
-  - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/src/plugins/mod.rs
   - crates/engine/src/droid_roster.rs
   - crates/engine/src/rpc.rs
 ---

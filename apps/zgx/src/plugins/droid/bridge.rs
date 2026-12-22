@@ -14,7 +14,7 @@ use std::{rc::Rc, time::Duration};
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Shared, Value};
 
-use super::super::{Bridge, call, json_value};
+use super::super::{Bridge, Own, call, json_value};
 use super::automations::{Landed, READ_BOUND};
 use super::{Heard, PictureState, WORKING_STATES, WORKSTREAMS};
 
@@ -59,7 +59,8 @@ impl Bridge {
         self.me().droid_go_usage();
         let me = Rc::downgrade(&self.me());
         let plugin = id.to_string();
-        host.async_action(format!("plugin.{id}.droid_call"), {
+        let own = Own { host, id };
+        own.async_action("droid_call", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| {
                 let (me, plugin) = (me.clone(), plugin.clone());
@@ -70,11 +71,11 @@ impl Bridge {
                 async move { Bridge::droid_answer(me, plugin, asked).await }
             }
         });
-        host.function(format!("plugin.{id}.droid_rule"), {
+        own.function("droid_rule", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked| Bridge::droid_rule(&me, &plugin, &asked)
         });
-        host.action(format!("plugin.{id}.droid_watch_automations"), {
+        own.action("droid_watch_automations", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |on: Value| {
                 if let Some(b) = me.upgrade() {
@@ -82,7 +83,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.droid_watch_session"), {
+        own.action("droid_watch_session", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
@@ -90,7 +91,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.droid_watch_progress"), {
+        own.action("droid_watch_progress", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
@@ -99,7 +100,7 @@ impl Bridge {
             }
         });
         // A workstream's Tasks tab drawn (tasks_bridge.rs).
-        host.action(format!("plugin.{id}.droid_watch_tasks"), {
+        own.action("droid_watch_tasks", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
@@ -108,7 +109,7 @@ impl Bridge {
             }
         });
         // A workstream's Shared files tab drawn (files_bridge.rs).
-        host.action(format!("plugin.{id}.droid_watch_files"), {
+        own.action("droid_watch_files", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
@@ -117,7 +118,7 @@ impl Bridge {
             }
         });
         // The Missions page shown (missions_page_bridge.rs).
-        host.action(format!("plugin.{id}.droid_watch_missions"), {
+        own.action("droid_watch_missions", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |on: Value| {
                 if let Some(b) = me.upgrade() {
@@ -126,7 +127,7 @@ impl Bridge {
             }
         });
         // Daemon: a mission shown (mission_bridge.rs).
-        host.action(format!("plugin.{id}.droid_watch_mission"), {
+        own.action("droid_watch_mission", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
@@ -135,7 +136,7 @@ impl Bridge {
             }
         });
         // A workstream's roster shown (roster_bridge.rs).
-        host.action(format!("plugin.{id}.droid_watch_roster"), {
+        own.action("droid_watch_roster", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
@@ -144,7 +145,7 @@ impl Bridge {
             }
         });
         // Daemon: the reviews the chats wait on (spec_bridge.rs).
-        host.action(format!("plugin.{id}.droid_watch_reviews"), {
+        own.action("droid_watch_reviews", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |on: Value| {
                 if let Some(b) = me.upgrade() {
@@ -152,7 +153,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.droid_turn_word"), {
+        own.action("droid_turn_word", {
             let (me, plugin) = (me.clone(), plugin.clone());
             move |asked: Value| {
                 if let Some(b) = me.upgrade() {
@@ -160,7 +161,7 @@ impl Bridge {
                 }
             }
         });
-        host.action(format!("plugin.{id}.droid_watch"), move |on: Value| {
+        own.action("droid_watch", move |on: Value| {
             if let Some(b) = me.upgrade() {
                 b.droid_watch(&plugin, on.truthy());
             }

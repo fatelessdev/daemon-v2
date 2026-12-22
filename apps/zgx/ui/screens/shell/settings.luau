@@ -12,7 +12,6 @@ export type Page = {
 	icon: string?,
 	view: () -> Node,
 	before: string?,
-	private: boolean?,
 	group: string?,
 	tile: { label: string, hue: string? }?,
 }
@@ -209,6 +208,8 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 			relative = true,
 			rounded = if inset then "$zeron.inset.radius" else nil,
 			bg = if inset then "$zeron.inset.bg" else nil,
+			border = if inset then 1 else nil,
+			border_color = if inset then "$zeron.inset.edge" else nil,
 			overflow = if inset then "hidden" else nil,
 			w = if inset
 				then function(): number
@@ -362,7 +363,6 @@ function M.View(props: { inset: boolean?, collapsed: State<boolean>? }?): Node
 						end
 						local page = M.page(id) :: Page
 						return ui.column {
-							hook = if page.private then false else nil,
 							w_full = true,
 							items = "center",
 							page.view(),

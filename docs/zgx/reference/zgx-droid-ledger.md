@@ -10,7 +10,6 @@ sources:
   - apps/zgx/src/plugins/droid.rs
   - apps/zgx/src/plugins/droid/bridge.rs
   - apps/zgx/src/plugins/droid/page_tests.rs
-  - apps/zgx/src/plugins/grants.rs
   - apps/zgx/src/plugins/mod.rs
   - apps/zgx/plugins-builtin/droid/droid.luau
   - apps/zgx/plugins-builtin/droid/ledger_pane.luau

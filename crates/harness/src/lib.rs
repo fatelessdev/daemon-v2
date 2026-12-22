@@ -1,3 +1,4 @@
+
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use tokio::sync::{mpsc, oneshot};
@@ -61,6 +62,7 @@ pub struct TurnControl {
     processes: std::sync::Arc<background::BackgroundWork>,
     agent_pid: std::sync::Arc<std::sync::atomic::AtomicU32>,
     missions: MissionCommands,
+    resume_path: Option<tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>>,
     recovery_prompt: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -84,6 +86,22 @@ impl Default for MissionCommands {
 }
 
 impl TurnControl {
+    pub fn with_resume_path(
+        mut self,
+        path: tokio::sync::watch::Receiver<(Option<tokio::time::Instant>, bool)>,
+    ) -> Self {
+        self.resume_path = Some(path);
+        self
+    }
+
+    fn stop_pending(&self) -> bool {
+        self.stop_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pending
+            .is_some()
+    }
+
     pub fn enable_generation_scoped_stop(&self) {
         self.generation_scoped_stop
             .store(true, std::sync::atomic::Ordering::Release);
@@ -287,6 +305,18 @@ impl TurnControl {
 
     pub async fn woke(&self) {
         self.processes.woke().await;
+    }
+
+    pub fn watch_wakes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.processes.watch_wakes()
+    }
+
+    pub fn set_wake_pending(&self, pending: Option<bool>) {
+        self.processes.set_wake_pending(pending);
+    }
+
+    pub fn take_wake_pending(&self) -> Option<bool> {
+        self.processes.take_wake_pending()
     }
 
     pub fn mark_awaited(
@@ -539,6 +569,7 @@ pub(crate) mod lossy_lines;
 pub mod mock;
 pub mod muse;
 pub mod model_context;
+pub mod omp;
 pub mod opencode;
 pub mod pi;
 pub mod process;
@@ -873,6 +904,7 @@ pub use cursor::CursorHarness;
 pub use droid::DroidHarness;
 pub use opencode::OpencodeHarness;
 pub use muse::MuseHarness;
+pub use omp::OmpHarness;
 pub use pi::PiHarness;
 
 pub(crate) async fn shutdown_agent(

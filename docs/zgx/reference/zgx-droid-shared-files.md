@@ -13,7 +13,7 @@ sources:
   - apps/zgx/src/plugins/droid/bridge.rs
   - apps/zgx/src/plugins/droid/automations_bridge.rs
   - apps/zgx/src/plugins/droid.rs
-  - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/src/plugins/mod.rs
   - apps/zgx/plugins-builtin/droid/files_tab.luau
   - apps/zgx/plugins-builtin/droid/files_keys.luau
   - apps/zgx/plugins-builtin/droid/files_link.luau

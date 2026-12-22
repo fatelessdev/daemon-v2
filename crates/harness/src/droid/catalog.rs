@@ -36,7 +36,7 @@ fn script_mode(row: &Value) -> ModelOption {
 }
 
 /// Droid's effort for a Zeron reasoning level. Levels Droid has no effort
-/// for (`ultra`, `ultracode`, `ultrathink`) leave the model's default.
+/// for (`ultra`, `persistent`, `ultracode`, `ultrathink`) leave the model's default.
 pub(super) fn effort(level: Option<ReasoningLevel>) -> Option<&'static str> {
     Some(match level? {
         ReasoningLevel::Minimal => "minimal",
@@ -45,7 +45,10 @@ pub(super) fn effort(level: Option<ReasoningLevel>) -> Option<&'static str> {
         ReasoningLevel::High => "high",
         ReasoningLevel::XHigh => "xhigh",
         ReasoningLevel::Max => "max",
-        ReasoningLevel::Ultra | ReasoningLevel::Ultracode | ReasoningLevel::Ultrathink => {
+        ReasoningLevel::Ultra
+        | ReasoningLevel::Persistent
+        | ReasoningLevel::Ultracode
+        | ReasoningLevel::Ultrathink => {
             return None;
         }
     })

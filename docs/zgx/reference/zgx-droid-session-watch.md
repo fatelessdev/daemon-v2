@@ -10,7 +10,7 @@ sources:
   - apps/zgx/src/plugins/droid/session_watch.rs
   - apps/zgx/src/plugins/droid/session_watch_bridge.rs
   - apps/zgx/src/plugins/droid/page_tests.rs
-  - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/src/plugins/mod.rs
   - apps/zgx/plugins-builtin/droid/droid.luau
   - apps/zgx/plugins-builtin/droid/status_line.luau
   - apps/zgx/plugins-builtin/droid/init.luau

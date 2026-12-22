@@ -18,12 +18,13 @@ import {
 } from "../vault/src/api";
 import type { Verified } from "./auth";
 import type { Env } from "./env";
+import { callDurableObjectRpc } from "./forward";
 import { json, readJsonBody } from "./http";
 import { cloudAccountName } from "./cloud/policy";
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
-const MAX_BODY_BYTES = 64 * 1024;
+const MAX_BODY_BYTES = 512 * 1024;
 const MAX_AUTHORIZED_DEVICES = 64;
 const MAX_CONNECTION_BATCH = 100;
 
@@ -253,16 +254,22 @@ export const handleVaultRoute = async (
     }
     let inheritFrom: string | undefined;
     if (auth.kind === "runner" && provider === "github") {
-      const cloud =
-        env.CLOUD_ACCOUNTS && auth.orgId
-          ? env.CLOUD_ACCOUNTS.get(env.CLOUD_ACCOUNTS.idFromName(cloudAccountName(auth.orgId, auth.userId)))
+      const cloudAccounts = env.CLOUD_ACCOUNTS;
+      const cloudOrgId = auth.orgId;
+      const owner = { orgId: cloudOrgId ?? "", userId: auth.userId };
+      const getCloudStub = () =>
+        cloudAccounts!.get(cloudAccounts!.idFromName(cloudAccountName(cloudOrgId!, auth.userId)));
+      const own =
+        cloudAccounts && cloudOrgId
+          ? await callDurableObjectRpc(getCloudStub, (s) => s.repoOfDevice(owner, deviceId), { safeToRetry: true })
           : undefined;
-      const owner = { orgId: auth.orgId ?? "", userId: auth.userId };
-      const own = cloud ? await cloud.repoOfDevice(owner, deviceId) : undefined;
       if (!own || typeof repo !== "string" || repo.toLowerCase() !== own.toLowerCase()) {
         return json({ error: "forbidden", message: "A Cloud machine may only get GitHub access to its own chat's repository." }, 403);
       }
-      inheritFrom = await cloud?.parentDeviceOf(owner, deviceId);
+      inheritFrom =
+        cloudAccounts && cloudOrgId
+          ? await callDurableObjectRpc(getCloudStub, (s) => s.parentDeviceOf(owner, deviceId), { safeToRetry: true })
+          : undefined;
     }
     const req: GrantRequest = {
       ...(b.supportsClaudeBaseUrl === true ? { supportsClaudeBaseUrl: true } : {}),
@@ -419,10 +426,13 @@ export const handleVaultRoute = async (
         }
         let scopes: string[] | undefined;
         if (b.scopes !== undefined) {
-          if (!Array.isArray(b.scopes) || !b.scopes.every((s) => typeof s === "string")) {
-            return bad("scopes must be a list of strings.");
+          if (typeof b.scopes === "string") {
+            scopes = b.scopes.split(/\s+/).filter(Boolean);
+          } else if (Array.isArray(b.scopes) && b.scopes.every((s) => typeof s === "string")) {
+            scopes = b.scopes as string[];
+          } else {
+            return bad("scopes must be a list of strings or one space-separated string.");
           }
-          scopes = b.scopes as string[];
         }
         const req: PutConnectionRequest = {
           name: b.name,

@@ -63,6 +63,8 @@ fn config() -> ChatConfig {
         model: None,
         reasoning: None,
         model_options: Default::default(),
+        unrecognized_reasoning: None,
+        unrecognized_sandbox: None,
         sandbox: SandboxLevel::WorkspaceWrite,
         access: AccessMode::FullAccess,
         plan: false,

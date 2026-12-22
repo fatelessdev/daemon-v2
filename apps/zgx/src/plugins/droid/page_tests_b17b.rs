@@ -10,7 +10,7 @@ use std::{cell::RefCell, rc::Rc};
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::super::{SetPlugins, builtin_dir, examples_tests::builtin, serve_own, serve_surface, json_value, lend_design_system, locales, value_json};
 
 type Told = Rc<RefCell<Vec<(String, String)>>>;
 type Plain = super::Proxy<(), (), ()>;
@@ -36,8 +36,8 @@ fn page(play: Rc<Play>) -> (TestApp, Told) {
         // (The app's lint, as its entry turns it on: what the plugin draws
         // here keeps to the theme's tokens, R41 A.)
         host.design_lint(zgx_script::DesignLint::Warn);
-        expose_surface(&host);
-        expose_own(&host, "droid");
+        serve_surface(&host);
+        serve_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
         for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_turn_word", "droid_watch_files", "droid_watch_progress", "droid_watch_reviews", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
             let (heard, key) = (heard.clone(), name.to_string());

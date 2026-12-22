@@ -213,6 +213,8 @@ async fn an_antigravity_chat_rewinds_in_place_and_keeps_the_cache() {
         model: Some(MODEL.into()),
         reasoning: Some(ReasoningLevel::Low),
         model_options: Default::default(),
+        unrecognized_reasoning: None,
+        unrecognized_sandbox: None,
         sandbox: SandboxLevel::DangerFullAccess,
         access: AccessMode::FullAccess,
         plan: false,

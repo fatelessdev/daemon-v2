@@ -4,7 +4,7 @@ kind: builder's notes (not a finding)
 checked: 26417de422a29327ac1dbbf74a03570244b921cf
 sources:
   - apps/zgx/src/plugins/droid.rs
-  - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/src/plugins/mod.rs
   - apps/zgx/ui/ds/sidebar.luau
   - apps/zgx/ui/screens/shell/droid_workstreams.luau
   - apps/zgx/ui/screens/shell/sidebar.luau

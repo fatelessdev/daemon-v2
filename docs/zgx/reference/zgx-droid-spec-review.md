@@ -35,7 +35,6 @@ sources:
   - apps/zgx/plugins-sdk/zeron.luau
   - apps/zgx/src/plugins/mod.rs
   - apps/zgx/src/plugins/surfaces.rs
-  - apps/zgx/src/plugins/grants.rs
   - apps/zgx/ui/screens/plugins/init.luau
   - apps/zgx/ui/screens/panel/plugin_tab_close.luau
   - apps/zgx/src/plugins/droid/page_tests.rs

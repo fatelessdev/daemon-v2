@@ -23,7 +23,7 @@ sources:
   - apps/zgx/ui/screens/chat/composer.luau
   - apps/zgx/ui/ds/composer.luau
   - apps/zgx/ui/ds/transcript.luau
-  - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/src/plugins/mod.rs
   - apps/zgx/ui/droid_missions_fixture.luau
   - apps/zgx/ui/droid_mission_fixture.luau
   - apps/zgx/ui/droid_mission_mode_fixture.luau

@@ -236,6 +236,8 @@ pub fn lead_config() -> ChatConfig {
         model: None,
         reasoning: None,
         model_options: options,
+        unrecognized_reasoning: None,
+        unrecognized_sandbox: None,
         sandbox: SandboxLevel::WorkspaceWrite,
         access: AccessMode::default(),
         plan: false,

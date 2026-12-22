@@ -18,6 +18,7 @@ sources:
   - apps/zgx/src/themes.rs
   - apps/zgx/src/transparency.rs
   - apps/zgx/src/window_glass.rs
+  - apps/zgx/src/heavier_text.rs
   - apps/zgx/src/plugins/looks.rs
   - apps/zgx/src/plugins/retired_themes.rs
   - crates/engine/src/plugins/themes.rs
@@ -34,7 +35,7 @@ Where Zeron's tokens, palettes, themes, glass/material, and plugin colour rules 
 ## Tokens
 
 - **Standard tokens** live in `apps/zgx/ui/ds/themes/zeron-dark.json` (`extends: "zgx-dark"`) and `zeron-light.json` (`extends: "zgx-light"`): `background`, `glass.tint`, `popover.bg`, `surface.{sunken,base,raised,overlay}`, `text.{primary,secondary,tertiary,disabled}`, `border`, `border.{subtle,strong}`, `accent`, `accent.{hover,text}`, `danger`, `warning`, `success`, `info`, `hover`, `pressed`, `selection.item`, `focus.ring`, `backdrop`, `shadow.{sm,md,lg}`, `font.{sans,mono,size,line}`, `radius.{sm,md,lg,xl}` (4, 6, 8, 12), `control.height` (32), and the spacing scale `$space.1`..`$space.8` = 4, 8, 12, 16, 24, 32, 48, 64. Saving either JSON restyles open windows in place.
-- **Zeron tokens (`zeron.*`)** are declared in `apps/zgx/ui/ds/tokens.luau` (`M.setup()`, exported as `ds.setup`) via `ui.theme.tokens` in terms of standard tokens (`{text.primary}`, `alpha({accent}, 0.14)`, etc.) so any theme restyles them. Half-step spacing is for controls only: `zeron.space.hair` (2), `tight` (6), `snug` (10) (`tokens.luau:17`). Concentric radii are computed with `control.nest` (`tokens.luau:460-476`).
+- **Zeron tokens (`zeron.*`)** are declared in `apps/zgx/ui/ds/tokens.luau` (`M.setup()`, exported as `ds.setup`) via `ui.theme.tokens` in terms of standard tokens (`{text.primary}`, `alpha({accent}, 0.14)`, etc.) so any theme restyles them. Half-step spacing is for controls only: `zeron.space.hair` (2), `tight` (6), `snug` (10) (`tokens.luau:17`). Concentric radii are computed with `control.nest` (`tokens.luau:461-477`).
 - **Design-system rules** (the three layers, spacing scale, concentric corners, even container inset, in-place updates): see `apps/zgx/README.md` ("The design system's rules", lines 162–220).
 
 ## Where themes come from and are chosen
@@ -49,6 +50,7 @@ Where Zeron's tokens, palettes, themes, glass/material, and plugin colour rules 
   - `themes.rs`: `install()` publishes `themes.library` shared state, subscribes to engine `WatchThemes` for live updates, and wires `themes.{import,remove,rename,choose}` actions.
   - `transparency.rs`: publishes `system.popups_blur` (`!cfg!(windows)`) and `system.reduced_transparency` (watching Windows' `EnableTransparency` registry key).
   - `window_glass.rs`: Daemon's `window.glass_blur` shared state toggles `WindowHandle::set_glass` for Clear vs Frosted/Opaque.
+  - `heavier_text.rs`: Settings → Appearance's Heavier text (macOS only): text is thin by default, `appearance.set_heavier_text` brings the heavier smoothing back.
   - `plugins/looks.rs`: `Cache` reads template `theme.luau` (`luau_data::parse`) and `ds/themes/zeron-{light,dark}.json` (`json5`) with file-stamp caching.
   - `plugins/retired_themes.rs`: `retire()` migrates legacy `theme-<key>` templates written by Zeron back to the default template with `theme-choice.json` set, removing only unmodified Zeron-authored folders.
 - **Settings UI**: `apps/zgx/ui/screens/themes/` (Settings → Themes) and Settings → Appearance.
@@ -58,13 +60,14 @@ Where Zeron's tokens, palettes, themes, glass/material, and plugin colour rules 
 - **Base scale (`apps/zgx/ui/ds/palette.luau`)**: 18 hues × 50–950 steps, registered under `palette.*` in `tokens.luau:4`.
 - **Palette shape (`apps/zgx/ui/ds/palettes.luau:3-22`)**: 9 required colours (`background`, `raised`, `text`, `muted`, `faint`, `accent`, `danger`, `warning`, `success`), `syntax` (12 colours in order: comment, keyword, string, number, type, function, property, variable, punctuation, tag, attribute, invalid), plus optional `shell`, `card`, `terminal`, and `ansi` (16 colours).
 - **Derivation & legibility (`palettes.luau:173-348`)**: `M.tokens(p)` expands a palette into standard, `zeron.*`, and `terminal.*` tokens; `M.ensure()` clamps contrast toward black/white (4.5:1 for text, tone inks, most syntax; 3:1 for faint text, fills, comments, punctuation).
-- **Separate light/dark choice (`palettes.luau:350-406`)**: `M.slots(own)` picks `light` and `dark` independently from `themes.library.chosen` (`<data>/theme-choice.json`), falling back to the running template's `theme.luau` and then `zeron-{light,dark}`. `M.wear()` registers `theme-light` and `theme-dark` extending `zeron-{light,dark}`, and `tokens.luau:426` binds `ui.theme.follow_system(palettes.scheme)`.
+- **Separate light/dark choice (`palettes.luau:350-468`)**: `M.slots(own)` picks `light` and `dark` independently from `themes.library.chosen` (`<data>/theme-choice.json`), falling back to the running template's `theme.luau` and then `zeron-{light,dark}`. `M.wear()` registers `theme-light` and `theme-dark` extending `zeron-{light,dark}`, and `tokens.luau:427` binds `ui.theme.follow_system(palettes.scheme)`.
+- **A template's own values (Zeron 0.3.39)**: `theme.luau`'s `tokens` (nested tables or dotted keys; values may refer to other tokens) are flattened by `M.template_tokens(own)` (`palettes.luau:418`) and passed as `M.wear(slots, extra)`, laid over both `theme-light` and `theme-dark` whichever theme is worn. If they don't register, the theme is worn without them. A `theme.luau` with only `tokens` adds no theme to the Themes page.
 - **Material & glass (`apps/zgx/ui/ds/material.luau`, `glass_tint.luau`, `window_glass.luau`)**: `M.frosted`, `M.blur`, `see_through()`, `menus_see_through()`, `glass_theme()`, `solid_theme()`, and `pick(tint, solid)` govern frosted vs solid surfaces and menu transparency (`tokens.luau:6-14`). Daemon's `window_glass.luau` exposes `"frosted" | "clear" | "opaque"` modes.
 
 ## Theme tools and user docs
 
 - **Engine & MCP tools**: `crates/engine/src/plugins/themes.rs` and `crates/mcp/src/tools/themes.rs` expose `list_themes`, `get_theme`, `create_theme` (palettes or `vscode` JSON), `update_theme`, `delete_theme`, and `use_theme` (`slot`: `"light"`, `"dark"`, or `"both"`). Built-in and template themes are read-only.
-- **User guides**: `apps/zgx/docs/themes.md` (tool reference, palette table, legibility) and `apps/zgx/docs/templates.md` ("Colours and themes", lines 69–79).
+- **User guides**: `apps/zgx/docs/themes.md` (tool reference, palette table, legibility) and `apps/zgx/docs/templates.md` ("Colours and themes", lines 69–90).
 
 ## How plugins use themes
 

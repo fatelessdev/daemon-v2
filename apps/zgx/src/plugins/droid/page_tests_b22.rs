@@ -9,7 +9,7 @@ use std::{cell::RefCell, rc::Rc};
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::super::{SetPlugins, builtin_dir, examples_tests::builtin, serve_own, serve_surface, json_value, lend_design_system, locales, value_json};
 use super::new_workstream::{Form, Launches, Op, Step};
 
 type Told = Rc<RefCell<Vec<(String, Json)>>>;
@@ -30,8 +30,8 @@ fn page_in(fixture: &str, told: Told) -> TestApp {
     let item = builtin("droid");
     let mut app = TestApp::new(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
-        expose_surface(&host);
-        expose_own(&host, "droid");
+        serve_surface(&host);
+        serve_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
         for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_reviews", "droid_watch_automations", "droid_watch_progress", "droid_watch_files", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
             let (heard, key) = (told.clone(), name.to_string());
@@ -403,14 +403,14 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     publish(&mut app, &launches);
 
     app.click("#droid-new-workstream-open");
-    assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "{}", app.tree());
+    assert!(app.wait_until(|a| a.shown("role:dialog \"New Workstream\"")), "{}", app.tree());
     // (The project's path as Windows writes it, whatever slashes it was kept with.)
     assert!(app.wait_until(|a| a.texts().iter().any(|t| t.starts_with(r"The orchestrator starts in C:\work\billing."))), "{:?}", app.texts());
     assert!(app.tree().contains("0/120"), "the count: {}", app.tree());
     app.type_text("role:textbox \"Workstream name\"", "  Port billing ");
     app.frames(5);
     app.click("role:button \"Start\"");
-    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "the dialog closes: {}", app.tree());
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"New Workstream\"")), "the dialog closes: {}", app.tree());
     let start = asked(&told, "ws_start");
     assert_eq!(start, vec![json!({ "op": "ws_start", "title": "Port billing", "symbol": "flag", "path": r"C:\work/billing", "space": "sp1" })]);
     assert!(told.borrow().iter().any(|(k, v)| k == "zeron.open" && v == &json!({ "session": "c-new" })), "{:?}", told.borrow());
@@ -437,7 +437,7 @@ fn new_workstream_opens_the_lead_at_once_and_its_chat_shows_the_launch() {
     }
     assert!(!tree.contains("Starting your workstream"), "{tree}");
     app.click("role:button \"Discard\"");
-    assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "the dialog again: {}", app.tree());
+    assert!(app.wait_until(|a| a.shown("role:dialog \"New Workstream\"")), "the dialog again: {}", app.tree());
     assert_eq!(asked(&told, "ws_discard"), vec![json!({ "op": "ws_discard", "chat": "c-new" })]);
     // (Its chat gone, the window goes home, as Factory's to its sessions list:
     // the Workstreams page is retired, B28b.)
@@ -481,7 +481,7 @@ fn hackbot_hq_starts_only_on_a_linux_daemon_host_and_welcomes_its_team() {
     app.frames(5);
     assert!(asked(&told, "ws_start").is_empty(), "Start held off a Linux host: {:?}", told.borrow());
     app.click("role:button \"Cancel\"");
-    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "closed: {}", app.tree());
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"New Workstream\"")), "closed: {}", app.tree());
 
     HOST.with(|h| *h.borrow_mut() = "linux");
     open(&mut app);
@@ -531,7 +531,7 @@ fn new_workstream_lines_up_as_zerons_dialogs_and_starts_only_when_asked() {
     app.key(zgx::input::Key::Escape);
     app.frames(5);
     app.click("role:button \"Cancel\"");
-    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "closed: {}", app.tree());
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"New Workstream\"")), "closed: {}", app.tree());
 
     // The title bar built again (another route, then back): the dialog
     // stays closed.
@@ -597,7 +597,7 @@ fn new_workstream_launches_in_the_worktree_its_branch_field_chose() {
     let named = r"The orchestrator starts in a new worktree of C:\work\shop on droid/ship-tags-task, cut from dev. Agents on this machine share it.";
     assert!(app.wait_until(|a| a.texts().iter().any(|t| t == named)), "{:?}", app.texts());
     app.click("role:button \"Start\"");
-    assert!(app.wait_until(|a| !a.shown("#droid-new-workstream")), "{}", app.tree());
+    assert!(app.wait_until(|a| !a.shown("role:dialog \"New Workstream\"")), "{}", app.tree());
     let launch = told.borrow().iter().find(|(k, _)| k == super::new_workstream::LAUNCH_DROID_WORKSTREAM).map(|(_, v)| v.clone()).expect("launched");
     assert_eq!(launch["cwd"], "C:/work/shop");
     assert_eq!(
@@ -1164,7 +1164,7 @@ fn a_workstreams_lead_is_listed_in_its_section_and_its_plus_opens_new_workstream
     app.hover("\"Workstreams\"");
     assert!(app.wait_until(|a| a.find("role:button \"New Workstream\"").is_some()), "{}", app.tree());
     app.click("role:button \"New Workstream\"");
-    assert!(app.wait_until(|a| a.shown("#droid-new-workstream")), "{}", app.tree());
+    assert!(app.wait_until(|a| a.shown("role:dialog \"New Workstream\"")), "{}", app.tree());
     assert_eq!(app.error(), None);
     assert!(!told.borrow().iter().any(|(k, _)| k == "problem"), "{:?}", told.borrow());
 }

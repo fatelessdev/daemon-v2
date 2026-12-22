@@ -30,6 +30,7 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "glass", title = ui.t("settings.appearance.glass.label"), terms = ui.t("settings.appearance.glass.terms") },
 	{ key = "interface_font", title = ui.t("settings.appearance.interface_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.interface_font.terms") },
 	{ key = "text_size", title = ui.t("settings.appearance.text_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.text_size.terms") },
+	{ key = "heavier_text", title = ui.t("settings.appearance.heavier_text.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.heavier_text.terms") },
 	{ key = "code_font", title = ui.t("settings.appearance.code_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.code_font.terms") },
 	{ key = "code_font_size", title = ui.t("settings.appearance.code_font_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.code_font_size.terms") },
 	{ key = "conversation_width", title = ui.t("settings.appearance.conversation_width.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.conversation_width.terms") },
@@ -47,7 +48,23 @@ local function row(key: string, props: any): Node
 	return search.anchor(key, ds.Settings.Row(props))
 end
 
-local later = ds.Settings.Later
+local function settings_rule(): Node
+	if ds.Settings.Rule then
+		return ds.Settings.Rule()
+	end
+	return ui.div {
+		class = "settings-rule",
+		h = 1,
+		w_full = true,
+		shrink = 0,
+		bg = "$zeron.settings.rule",
+		aria_hidden = true,
+	}
+end
+
+local later = ds.Settings.Later or function(on: () -> boolean, row: Node): Node
+	return ui.show(on, ui.column { w_full = true, settings_rule(), row })
+end
 
 local installed = ui.state("settings_installed_fonts", nil :: { { family: string, mono: boolean } }?)
 local asked = false
@@ -284,11 +301,11 @@ local function theme_rows(): Node
 		end, theme_row("light")),
 		ui.show(function(): boolean
 			return scheme:get() == "system"
-		end, ds.Settings.Rule()),
+		end, settings_rule()),
 		ui.show(function(): boolean
 			return scheme:get() ~= "light"
 		end, theme_row("dark")),
-		ds.Settings.Rule(),
+		settings_rule(),
 		row("themes", {
 			label = ui.t("settings.appearance.theme.more"),
 			description = ui.t("settings.appearance.theme.more_description"),
@@ -394,6 +411,14 @@ function M.view(): Node
 						end,
 					},
 				}),
+				ui.show(function(): boolean
+					local p = ds.Locale.platform()
+					return p ~= "linux" and p ~= "windows"
+				end, row("heavier_text", {
+					label = ui.t("settings.appearance.heavier_text.label"),
+					description = ui.t("settings.appearance.heavier_text.description"),
+					control = ds.Switch { value = prefs.heavier_text, label = ui.t("settings.appearance.heavier_text.label") },
+				})),
 				row("code_font", {
 					label = ui.t("settings.appearance.code_font.label"),
 					description = ui.t("settings.appearance.code_font.description"),

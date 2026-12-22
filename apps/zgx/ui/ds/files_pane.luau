@@ -231,7 +231,7 @@ local made = ui.component(function(props: Props): Node
 	box.relative = true
 	box.overflow = "hidden"
 	box.on_resize = function(size: { w: number, h: number })
-		if room:peek() ~= size.w then
+		if math.abs(room:peek() - size.w) >= 0.5 then
 			room:set(size.w)
 		end
 		if not settled then
@@ -252,9 +252,12 @@ local made = ui.component(function(props: Props): Node
 		h_full = true,
 		w = dock_w,
 	}
-	box[#box + 1] = toggle_button
 	box[#box + 1] = tree
 	box[#box + 1] = FileViewer(viewer_props)
+	-- Daemon: last, so it is over the file's header. With a plugin loaded that
+	-- targets a class or a name, zgx (09144063) holds each child in a box of
+	-- its own (`mount_point`), and a `z` inside one raises nothing.
+	box[#box + 1] = toggle_button
 	return ui.row(box)
 end)
 

@@ -951,6 +951,7 @@ local function todo_row(t: Todo, row: State<Todo>, live: () -> boolean): Node
 		ui.div { h = 18, shrink = 0, items = "center", glyph },
 		ui.text {
 			t.text,
+			literal = true,
 			wrap = true,
 			grow = 1,
 			min_w = 0,
@@ -1047,7 +1048,6 @@ local function ask_card(t: Task, asked: () -> Ask?, props: Props): Node
 		}
 	end
 	return ui.column {
-		hook = false,
 		w_full = true,
 		pl = ui.raw(34, "under the row's words: its inset, the glyph and the gap"),
 		pr = "$space.2",

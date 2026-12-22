@@ -12,7 +12,7 @@ sources:
   - apps/zgx/src/plugins/droid/automations.rs
   - apps/zgx/src/plugins/droid/automations/schedule.rs
   - apps/zgx/src/plugins/droid/page_tests.rs
-  - apps/zgx/src/plugins/grants.rs
+  - apps/zgx/src/plugins/mod.rs
   - apps/zgx/plugins-builtin/droid/droid.luau
   - apps/zgx/plugins-builtin/droid/auto_pane.luau
   - apps/zgx/plugins-builtin/droid/auto_flow.luau

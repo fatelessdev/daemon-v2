@@ -840,33 +840,6 @@ return function(zeron: any, droid: any)
 				add_paths(e.files)
 				return true
 			end,
-			ui.show(function(): boolean
-				return hovering:get()
-			end, ui.column {
-				id = "droid-files-drop",
-				absolute = true,
-				left = 0,
-				top = 0,
-				right = 0,
-				bottom = 0,
-				z = 5,
-				items = "center",
-				justify = "center",
-				bg = "$surface.overlay",
-				border = 2,
-				border_color = "$accent",
-				rounded = "$radius.md",
-				pointer_events = "none",
-				ui.text {
-					function(): string
-						local e = explorer()
-						local name = if e and e.folder_name ~= nil and e.folder_name ~= "" then e.folder_name else zeron.s("files.root")
-						return zeron.s("files.add.drop_here", { folder = name })
-					end,
-					text_size = "$font.size.md",
-					color = "$text.primary",
-				},
-			}),
 			ui.column {
 				w_full = true,
 				shrink = 0,
@@ -898,6 +871,35 @@ return function(zeron: any, droid: any)
 				px = "$space.3",
 				py = "$space.2",
 				Text { zeron.s("files.showing_first", { count = CAP }), style = "label", tone = "tertiary" },
+			}),
+			-- Last, so it is over the files: a `z` alone raises nothing here (see
+			-- ds/files_pane.luau, `toggle_button`).
+			ui.show(function(): boolean
+				return hovering:get()
+			end, ui.column {
+				id = "droid-files-drop",
+				absolute = true,
+				left = 0,
+				top = 0,
+				right = 0,
+				bottom = 0,
+				z = 5,
+				items = "center",
+				justify = "center",
+				bg = "$surface.overlay",
+				border = 2,
+				border_color = "$accent",
+				rounded = "$radius.md",
+				pointer_events = "none",
+				ui.text {
+					function(): string
+						local e = explorer()
+						local name = if e and e.folder_name ~= nil and e.folder_name ~= "" then e.folder_name else zeron.s("files.root")
+						return zeron.s("files.add.drop_here", { folder = name })
+					end,
+					text_size = "$font.size.md",
+					color = "$text.primary",
+				},
 			}),
 		}
 

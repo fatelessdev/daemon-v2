@@ -122,7 +122,13 @@ export function createExtension(config) {
     child = undefined;
   }
   function rpc(method, params, signal) {
-    if (!child?.stdin.writable) return Promise.reject(new Error("Zeron MCP is not connected"));
+    if (!child?.stdin.writable) {
+      return Promise.reject(
+        new Error(
+          "Zeron MCP is not connected — use the `zeron` CLI in your shell instead (`zeron tool list`, `zeron tool call <name> --stdin`, `zeron mcp call <server> <tool> --stdin`)."
+        )
+      );
+    }
     if (signal?.aborted) return Promise.reject(new Error("Zeron MCP request cancelled"));
     return new Promise((resolve, reject) => {
       const id = ++nextId;
@@ -192,6 +198,7 @@ export function createExtension(config) {
       pi.registerTool({
         name: fullName, label: `${config.name === "zeron" ? "Zeron" : config.name}: ${tool.name}`,
         description: tool.description, parameters: tool.inputSchema,
+        loadMode: "essential",
         async execute(_id, args, signal) {
           if (!activeCatalog.has(fullName)) {
             throw new Error(`Zeron tool "${tool.name}" is no longer available`);

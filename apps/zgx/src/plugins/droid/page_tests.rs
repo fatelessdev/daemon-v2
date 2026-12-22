@@ -8,7 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 use serde_json::json;
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::super::{SetPlugins, builtin_dir, examples_tests::builtin, serve_own, serve_surface, json_value, lend_design_system, locales, value_json};
 
 type Told = Rc<RefCell<Vec<(String, String)>>>;
 
@@ -21,8 +21,8 @@ fn page_in(fixture: &str, more: impl Fn(&ScriptHost) + 'static) -> (TestApp, Tol
     let heard = told.clone();
     let app = TestApp::new(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
-        expose_surface(&host);
-        expose_own(&host, "droid");
+        serve_surface(&host);
+        serve_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
         for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_automations", "droid_watch_progress", "droid_watch_reviews", "droid_watch_session", "droid_watch_tasks", "open_tab", "close_tab", "store_set", "cost", "palette_source"] {
             let (heard, key) = (heard.clone(), name.to_string());
@@ -94,7 +94,7 @@ return ui.column {
     let heard = told.clone();
     let mut app = TestApp::new(move |runtime| {
         let host = ScriptHost::new(runtime, &entry);
-        expose_own(&host, "droid");
+        serve_own(&host, "droid");
         let (heard, key) = (heard.clone(), "droid_watch_automations".to_string());
         host.action("plugin.droid.droid_watch_automations", move |v: Value| heard.borrow_mut().push((key.clone(), v.to_json())));
         host.function("plugin.droid.droid_rule", |asked: Value| match super::call(&value_json(&asked), |p| p == "droid") {

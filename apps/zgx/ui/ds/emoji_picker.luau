@@ -267,7 +267,9 @@ return ui.component(function(props: Props): Node
 		w_full = true,
 		h = props.height or 232,
 		on_resize = function(size)
-			seen:set(size.h)
+			if math.abs(seen:peek() - size.h) >= 0.5 then
+				seen:set(size.h)
+			end
 			local side = math.max(30, math.floor(size.w / columns))
 			if side ~= cell_side:peek() then
 				cell_side:set(side)
@@ -514,7 +516,6 @@ return ui.component(function(props: Props): Node
 	}
 
 	return ui.column {
-		id = props.id,
 		w_full = true,
 		gap = "$space.2",
 		top,

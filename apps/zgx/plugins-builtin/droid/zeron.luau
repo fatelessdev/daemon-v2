@@ -790,6 +790,12 @@ return function(id: string): any
 		ui.invoke(`{prefix}.palette_source`, find ~= nil)
 	end
 
+	function M.command(spec: { [string]: any })
+		local named = table.clone(spec)
+		named.id = `{id}/{spec.id}`
+		ui.command(named)
+	end
+
 	local offered = ui.shared(`{prefix}.menu_items`, {} :: { any })
 	function M.menu_entries(name: string, context: { [string]: any }?): { any }
 		local kind = `{id}.{name}`

@@ -115,6 +115,7 @@ M.CommentCard = ui.component(function(props: Comment & { on_edit: (() -> ())?, o
 			},
 			props.content or SelectionMenu { w_full = true, ui.text {
 				props.body,
+				literal = true,
 				wrap = true,
 				text_size = "$font.size.md",
 				line_height = 20,
@@ -151,6 +152,7 @@ export type ComposerProps = {
 M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 	local open = ui.use_state(props.open == true or props.value:peek() ~= "")
 	local value = props.value
+	local submitter: TextArea.Submitter = { dictating = ui.use_state(false) }
 	local function send()
 		local text = value:peek()
 		if string.match(text, "%S") == nil then
@@ -190,9 +192,8 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 					max_rows = 12,
 					w_full = true,
 					autofocus = true,
-					on_submit = function()
-						send()
-					end,
+					submitter = submitter,
+					on_submit = send,
 					on_key = function(e)
 						if e.key == "Escape" then
 							cancel()
@@ -211,9 +212,18 @@ M.ReplyComposer = ui.component(function(props: ComposerProps): Node
 						props.submit or locale.t("ds.comment.comment"),
 						size = "sm",
 						disabled = function()
-							return string.match(value:get(), "%S") == nil
+							return string.match(value:get(), "%S") == nil and not submitter.dictating:get()
 						end,
-						on_click = send,
+						on_press = function()
+							if submitter.press then
+								submitter.press()
+							end
+						end,
+						on_click = function()
+							if submitter.send then
+								submitter.send()
+							end
+						end,
 					},
 				},
 			},

@@ -8,7 +8,7 @@ use std::{cell::RefCell, rc::Rc};
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::super::{SetPlugins, builtin_dir, examples_tests::builtin, serve_own, serve_surface, json_value, lend_design_system, locales, value_json};
 use super::automations::{Bound, RESUME_MISSION, session_calls};
 use super::mission_bridge::Op as MissionOp;
 use super::mission_watch::Missions;
@@ -28,8 +28,8 @@ fn page_in(fixture: &str, told: Told, answer: Answer, agents: Answer) -> TestApp
     // (With a clipboard: a message's Copy.)
     let app = TestApp::with_desktop(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
-        expose_surface(&host);
-        expose_own(&host, "droid");
+        serve_surface(&host);
+        serve_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
         for name in [
             "result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_session", "droid_watch_reviews", "droid_watch_automations",

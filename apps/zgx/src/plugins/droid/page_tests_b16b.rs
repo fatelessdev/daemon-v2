@@ -12,7 +12,7 @@ use std::{cell::RefCell, rc::Rc};
 use serde_json::{Value as Json, json};
 use zgx_script::{ScriptHost, Value, testing::TestApp};
 
-use super::super::{builtin_dir, examples_tests::builtin, expose_own, expose_surface, json_value, lend_design_system, locales, value_json};
+use super::super::{SetPlugins, builtin_dir, examples_tests::builtin, serve_own, serve_surface, json_value, lend_design_system, locales, value_json};
 use super::shared_files::tests::sample_docs;
 
 type Told = Rc<RefCell<Vec<(String, String)>>>;
@@ -53,8 +53,8 @@ fn page_in(fixture: &str, play: Rc<Play>) -> (TestApp, Told) {
     let heard = told.clone();
     let app = TestApp::new(move |runtime| {
         let host = lend_design_system(ScriptHost::new(runtime, &entry), &entry);
-        expose_surface(&host);
-        expose_own(&host, "droid");
+        serve_surface(&host);
+        serve_own(&host, "droid");
         locales::publish(&host, "droid", &builtin_dir().join("droid"));
         for name in ["result", "ack", "menus", "toast", "problem", "add_page", "droid_watch", "droid_watch_progress", "droid_watch_session", "open_tab", "close_tab", "cost", "palette_source", "open_url"] {
             let (heard, key) = (heard.clone(), name.to_string());
